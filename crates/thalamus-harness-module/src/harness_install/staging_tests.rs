@@ -388,7 +388,7 @@ async fn artifact_staging_signed_archives_and_bare_files_cover_each_platform() {
         );
         assert_eq!(progress.last().unwrap().received_bytes, length);
         assert_eq!(fs::read(job.staged_entry().unwrap()).unwrap(), raw);
-        job.clear_scratch().unwrap();
+        job.clear_scratch();
         job.record_placement(|| Ok(target.clone())).unwrap();
         let state = serde_json::to_value(rig.store.layout(harness).read().unwrap()).unwrap();
         let inventory = state["versions"]["2"]["inventory"].as_object().unwrap();

@@ -436,23 +436,15 @@ unreduced until the provider's first view applies.
 The module opens its main SQLite store at the path the daemon gives in `HELLO_ACK`,
 through `cortexkit-store` under the daemon's single-writer lease. The separate payer
 store records who paid for each model request.
-The main store has twenty-seven migration chains: the runner schema, delivery ledger,
-and restore high-water state, plus independent chains for open routing admissions,
-agent-data moves, head stream discard, the media digest boundary, superseded
-head backup cleanup, the tool-call tombstone expiry index, pending session erasure,
-the delivery index for retirement lookups by host session, chat imports, pending
-budget releases, held model steps, Pi payer rows waiting for their run, block order,
-stopped-step facts, the submit-call lookup indexes, chat import preparations,
-tool-result format proofs and cut facts, the restart indexes for tool calls,
-deliveries and queued routing reports, the idle checks for runs and sends, the
-sealed parts of chats, the lookup of a message that an app sends again, the checks before
-tool calls, the pictures of Antigravity steps, and how far a backup has read a chat's own
-database.
+The main store has one migration chain for the runner schema, one for the delivery ledger and
+one for the restore high-water state. Each group of tables or indexes that came later has a
+chain of its own, which an older build ignores; the
+[data model](docs/data-model.md#2-migration-chains) lists them all.
 `--migration-chains` prints them, and a test requires a fresh store to record exactly
-those chains. In-place upgrades require all versions from the last build before the squash;
-see the [migration chains](docs/data-model.md#2-migration-chains). Migrations only go
-forward, and a migration that has shipped is never edited: a test starts a store from a
-committed schema baseline and requires the same schema a fresh store gets.
+those chains. In-place upgrades require all versions from the last build before the squash.
+Migrations only go forward, and a migration that has shipped is never edited: a test starts a
+store from the committed schema of an earlier build, one of them the first public version, and
+requires the same schema a fresh store gets.
 
 When the runner cuts a tool result for the model (llm-runner §11.3.1), it records
 the two omitted counts. These are runner-owned metadata, kept apart from the provider's
