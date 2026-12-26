@@ -2,8 +2,12 @@
 //! can run. It is given at admission, before anything is recorded, so the same request can
 //! be made again once the program is installed.
 use super::{host, session_lock::SessionGuard, Refusal, Runner, SessionRecord};
-use cortexkit_role_llm_runner::errors::{HARNESS_BROKEN, HARNESS_NOT_INSTALLED};
+use cortexkit_role_llm_runner::errors::{
+    CAUSE_SWITCHED_OFF, HARNESS_BROKEN, HARNESS_NOT_INSTALLED, TRANSIENT,
+};
+use cortexkit_role_llm_runner::ops;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 
@@ -16,6 +20,9 @@ pub enum NoProgram {
     /// The only copies found are of an earlier generation, which this module never runs. An
     /// import can go on with a copy that this module installs, whatever the old one holds.
     Outdated(String),
+    /// One is there and didn't say its version in time, which a busy computer or an update of
+    /// the program causes. The next try usually works.
+    NoAnswer(String),
 }
 
 /// [`host::Host::program_refusal`]'s answer, once its search finished.
@@ -26,6 +33,7 @@ impl NoProgram {
         match self {
             Self::NotInstalled => HARNESS_NOT_INSTALLED,
             Self::Broken(_) | Self::Outdated(_) => HARNESS_BROKEN,
+            Self::NoAnswer(_) => TRANSIENT,
         }
     }
 
@@ -38,6 +46,13 @@ impl NoProgram {
                 &missing
             }
             Self::Broken(reason) | Self::Outdated(reason) => reason,
+            Self::NoAnswer(reason) => {
+                missing = format!(
+                    "{} didn't answer in time, which a busy computer can cause. Try again in a moment. ({reason})",
+                    display_name(harness)
+                );
+                &missing
+            }
         };
         Refusal::new(
             self.code(),
@@ -70,6 +85,54 @@ impl NoProgram {
     }
 }
 
+/// The harnesses that this module knows and the person switched off, with the name each one has
+/// in the apps. The module's assembly fills it in ([`Runner::set_switched_off`]).
+pub type SwitchedOff = BTreeMap<String, String>;
+
+/// What the person was about to do, which the refusal's last words name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Wanted {
+    Send,
+    Read,
+    Import,
+    Other,
+}
+
+impl Wanted {
+    pub(super) fn of(method: &str) -> Self {
+        match method {
+            ops::SESSION_SEND => Self::Send,
+            ops::SESSION_PLAN_VIEW
+            | ops::SESSION_BASELINE
+            | ops::SESSION_MEDIA_READ
+            | ops::SESSION_OUTPUT_REFS
+            | ops::SESSION_OUTPUT_REF_READ
+            | ops::RUN_TOOL_CALLS
+            | super::export::SESSION_EXPORT => Self::Read,
+            method if super::recovery_reads::stored_read(method) => Self::Read,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// The refusal of work for `harness`, called `name` in the apps, while it is switched off. Its
+/// program may be there and fine, so an app must not offer to install it: `cause` says so.
+fn switched_off(harness: &str, name: &str, wanted: Wanted) -> Refusal {
+    let then = match wanted {
+        Wanted::Send => ", then send your message again",
+        Wanted::Read => ", to read this chat",
+        Wanted::Import => ", then import the chat again",
+        Wanted::Other => ", then try again",
+    };
+    Refusal::new(
+        HARNESS_BROKEN,
+        &format!(
+            "{name} is switched off. Switch it on in Alfonso's settings, under Third-Party Harnesses{then}."
+        ),
+        Some(json!({"subject": {"harness": harness}, "cause": CAUSE_SWITCHED_OFF})),
+    )
+}
+
 fn display_name(harness: &str) -> &str {
     match harness {
         host::CLAUDE_CODE => "Claude Code",
@@ -81,6 +144,39 @@ fn display_name(harness: &str) -> &str {
 }
 
 impl Runner {
+    /// Name the harnesses that the person switched off. Called once, before anything is served.
+    pub fn set_switched_off(&self, harnesses: SwitchedOff) {
+        let _ = self.switched_off.set(harnesses);
+    }
+
+    /// The refusal of `wanted` work for `harness` while the person has it switched off. `None`
+    /// for a harness that has a host here, and for a name that this module doesn't know.
+    pub(super) fn switched_off(&self, harness: &str, wanted: Wanted) -> Option<Refusal> {
+        if self.hosts.contains_key(harness) {
+            return None;
+        }
+        let name = self.switched_off.get()?.get(harness)?;
+        Some(switched_off(harness, name, wanted))
+    }
+
+    /// [`Self::switched_off`] for `method` on the session `binding` names. A stored session
+    /// keeps the harness it has, whatever the route says.
+    pub(super) fn method_switched_off(
+        &self,
+        binding: &super::Binding,
+        method: &str,
+    ) -> Result<Option<Refusal>, Refusal> {
+        // Asked for every message and read, so the record is only read when it can matter.
+        if self.switched_off.get().is_none_or(BTreeMap::is_empty) {
+            return Ok(None);
+        }
+        let session = self.session(&binding.session_ref()?)?;
+        let harness = session
+            .as_ref()
+            .map_or(binding.harness(), |session| &session.harness);
+        Ok(self.switched_off(harness, Wanted::of(method)))
+    }
+
     /// Refuse a request that would start a program of `harness` when none can run. `live`
     /// is the session it is for, when that one exists: work its running process can take
     /// starts nothing and is never refused. The search may start a program to ask its
@@ -111,6 +207,9 @@ impl Runner {
     /// Refuse an import into `harness` when none of its programs can run. An import records
     /// nothing before it asks, so the same request goes on once the program is installed.
     pub(super) async fn check_import_program(&self, harness: &str) -> Result<(), Refusal> {
+        if let Some(off) = self.switched_off(harness, Wanted::Import) {
+            return Err(off);
+        }
         let Ok(host) = self.host_for_harness(harness) else {
             return Ok(());
         };
@@ -128,12 +227,17 @@ impl Runner {
     }
 
     /// `refusal` of a request about the session `binding` names, or the reason behind it: a
-    /// host whose chats are read through its program can't answer while none is installed.
+    /// host whose chats are read through its program can't answer while none is installed, and
+    /// a harness that is switched off has no host at all.
     pub(super) async fn explain_missing_program(
         &self,
         binding: &super::Binding,
+        method: &str,
         refusal: Refusal,
     ) -> Refusal {
+        if let Ok(Some(off)) = self.method_switched_off(binding, method) {
+            return off;
+        }
         let session = binding
             .session_ref()
             .ok()

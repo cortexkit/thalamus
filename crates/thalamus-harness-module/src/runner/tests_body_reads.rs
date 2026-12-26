@@ -305,7 +305,7 @@ impl store::harness_content::HarnessContent for StartingStore {
     }
 
     fn messages_later(
-        &self,
+        self: Arc<Self>,
         mids: Vec<String>,
     ) -> futures_util::future::BoxFuture<'static, Result<HashMap<String, Value>, String>> {
         let rows = self.messages(&mids.iter().map(String::as_str).collect::<Vec<_>>());
