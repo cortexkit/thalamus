@@ -4,7 +4,7 @@
 `ck-thalamus-harness`, running as the `thalamus-harness` module and hosting its sessions
 on a stock OpenCode **2.5.1** server, or, with `KIT_HOST=claude-code`, on real Claude
 Code **2.1.358** (see [Claude Code](#claude-code)), or, with `KIT_HOST=pi`, on real
-Pi **1.11.0** for [send-created sessions](#pi). It is an opt-in, Linux-only test
+Pi **1.12.0** for [send-created sessions](#pi). It is an opt-in, Linux-only test
 (`#[ignore]`d, and compiled only on Linux), not a CI job. `real_runner_preflight_spawn` only checks
 that the module and its private daemon start.
 
@@ -124,6 +124,21 @@ has no way to kill the module while a hook is out. Run the cases with:
 
 ```sh
 KIT_CASES_MAX=25 KIT_CASES=pre_user_replace_everywhere,pre_user_replace_queued,pre_user_replace_steer,pre_user_replace_restart,pre_user_replace_reduction_owner,pre_user_replace_ungranted_plan,pre_user_replace_ungranted_answer,pre_user_replace_picture,post_tool_replace_asked_last,hooks_at_acceptance_removed,hooks_at_acceptance_added,hooks_at_acceptance_run_removed,hooks_at_acceptance_run_added,hooks_at_acceptance_run_grant_removed,hooks_at_acceptance_run_ops_narrowed,hooks_at_acceptance_run_tools_narrowed,hook_structured_replaced,hook_structured_not_asked_for,hook_structured_array_refused,hook_structured_null_refused \
+  probes/harness-llm-runner-conformance/filtered-kit.sh
+```
+
+## The whole text of cut tool results
+
+The `saved_output_` cases look into the module's folder below `data/cortexkit/tool-outputs` of
+the run's own root. The scripted provider's catalog has a second tool with the tag
+`output.read/v1` only in the sessions of these cases, so every other case gets the short note.
+`saved_output_text_after_hooks`, `saved_output_same_call_replaces` and
+`saved_output_none_after_hook_bound` are N/A, because the adapter installs no `post_tool` hook
+for the kit; the runner's own tests check the same rules.
+Run them with:
+
+```sh
+KIT_CASES=saved_output_whole_text,saved_output_text_after_hooks,saved_output_same_call_replaces,saved_output_none_when_uncut,saved_output_none_without_reader,saved_output_none_for_unkept_session,saved_output_none_after_hook_bound \
   probes/harness-llm-runner-conformance/filtered-kit.sh
 ```
 

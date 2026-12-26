@@ -676,6 +676,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     if description.is_string() {
                         catalog["tools"][0]["description"] = description;
                     }
+                    // A saved-output case's plan asks for a tool that opens saved outputs,
+                    // beside the scripted one. No model ever calls it.
+                    if body["arguments"]["params"]["output_read"] == true {
+                        let mut reader = catalog["tools"][0].clone();
+                        reader["name"] = json!("conformance_output_read");
+                        reader["capabilities"] =
+                            json!([cortexkit_role_tool_provider::OUTPUT_READ_TOOL_TAG]);
+                        let tools = catalog["tools"].as_array_mut().expect("the scripted tool");
+                        tools.push(reader);
+                    }
                     if fork_read_only {
                         for tool in catalog["tools"].as_array_mut().into_iter().flatten() {
                             if matches!(

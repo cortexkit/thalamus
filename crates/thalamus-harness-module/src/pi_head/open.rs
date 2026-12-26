@@ -16,17 +16,11 @@ pub(crate) fn plugin_protocol() -> String {
     format!("pi-head/{PROTOCOL_VERSION}")
 }
 
-/// The Pi versions tested on real Pi: their session journal and extension interface. A
-/// newer 1.x attaches as well and is served like the newest one here; which versions attach
-/// is [`crate::harness_versions::pi_refusal`]. The extension keeps the same list
-/// (`SUPPORTED_VERSIONS` in pi-extension/thalamus/head/bootstrap.ts), and a test keeps the
-/// two equal.
+/// The newest release tested on real Pi, which a newer one is served like. All tested ones are
+/// in pi-extension/thalamus/test/pi-versions.ts; which others attach is
+/// [`crate::harness_versions::pi_refusal`].
 #[cfg(test)]
-pub(crate) const SUPPORTED_PI_VERSIONS: &[&str] = &[
-    "1.6.0", "1.6.1", "1.7.0", "1.8.0", "1.9.0", "1.9.1", "1.10.0", "1.11.0",
-];
-/// The newest release tested, which a newer one is served like.
-pub(crate) const DEFAULT_PI_VERSION: &str = "1.11.0";
+pub(crate) const DEFAULT_PI_VERSION: &str = "1.12.0";
 /// How the module controls an attached Pi's turns, named in the attach reply. The
 /// extension attaches only when the reply names it (`RUN_CONTROL` in
 /// pi-extension/thalamus/head/bootstrap.ts), so an extension and a module that split
@@ -135,12 +129,13 @@ pub struct Endpoint {
 }
 
 /// Use the same wire limits on the run's surface and its model requests. A run without
-/// any has no limits member, which tells the extension to clear a held cap or temperature.
+/// any has no limits member, which tells the extension to clear what it holds of them.
 fn answer_limits(answer: &mut Value, limits: &Value) {
     let temperature = &limits["temperature"];
     if !limits["max_steps"].is_u64()
         && !limits["max_output_tokens"].is_u64()
         && !temperature.is_number()
+        && !limits["service_tier"].is_string()
     {
         return;
     }
@@ -153,6 +148,9 @@ fn answer_limits(answer: &mut Value, limits: &Value) {
     }
     if temperature.is_number() {
         answer["limits"]["temperature"] = temperature.clone();
+    }
+    if limits["service_tier"].is_string() {
+        answer["limits"]["service_tier"] = limits["service_tier"].clone();
     }
 }
 
@@ -233,7 +231,6 @@ impl Endpoint {
             Some(host.clone() as Arc<dyn crate::runner::host::Host>),
         );
         tools.fence_interrupts(crate::pi_head::HARNESS);
-        host.set_interrupt_tools(&tools);
         Arc::new_cyclic(|this: &std::sync::Weak<Self>| {
             let endpoint = this.clone();
             let weak_host = Arc::downgrade(&host);
@@ -739,6 +736,10 @@ impl Endpoint {
             );
         }
         if let Err(reason) = &result {
+            if path == shim_v4::PI_ROUTING {
+                // A billing report that reached neither store must not get a success reply.
+                return (StatusCode::SERVICE_UNAVAILABLE, json!({"error":reason}));
+            }
             // The extension retries some refusals silently, so the module names each one.
             tracing::warn!(target: "pi_head", %session, %path, %reason, "Pi head request refused");
         }
@@ -801,7 +802,7 @@ impl Endpoint {
                         .pi_fork_routing(reference, fork_session, &value)
                         .await);
                 }
-                return Ok(self.runner.route_account_reply(reference, &value).await);
+                return self.runner.try_route_account_reply(reference, &value).await;
             }
             shim_v4::PI_FORK_TAKE => return Ok(self.runner.pi_fork_take(reference, &value).await),
             shim_v4::PI_FORK_ANSWER => return Ok(self.runner.pi_fork_answer(reference, &value)),

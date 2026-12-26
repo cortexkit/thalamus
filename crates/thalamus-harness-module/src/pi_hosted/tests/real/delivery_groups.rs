@@ -442,28 +442,40 @@ async fn real_pi_retention_expires_a_worker_and_does_not_expire_a_listed_head() 
     hosted.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs --features test-support, the pinned Pi in PI_BIN, Node and python3"]
-async fn real_pi_interrupt_waits_for_a_running_tool_and_starts_its_own_turn() {
-    let rig = delivery_rig().await;
-    open_tests::name_senders(&rig.f);
-    let provider = open_tests::provider(&rig.f);
-    provider.tool_replies.lock().unwrap().insert(
-        ("aft".into(), "bash".into()),
-        json!({
-            "content": [{"type":"text", "text":"WAITED_TOOL_RESULT"}]
-        }),
-    );
-    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
-    *provider.tool_gate.lock().unwrap() = Some(gate.clone());
+/// A turn whose reply made two parallel calls. The first runs at its provider, which never
+/// answers it. The second was prepared by Pi, and its request is held on its way to the
+/// module until [`Self::release_second`].
+struct RunningBatch {
+    rig: Rig,
+    hosted: Hosted,
+    runner: std::sync::Arc<crate::runner::Runner>,
+    core: crate::runner::Binding,
+    provider: std::sync::Arc<crate::runner::test_fakes::FakeProvider>,
+    /// The run of the turn, as its send was answered.
+    first: Value,
+}
 
-    // Pi 1.6.0 prepares the whole parallel batch before any tool executes. Pause
-    // the second execute at the extension's HTTP boundary, after preparation, so
-    // only the first reaches the runner before the interrupt is recorded.
-    std::fs::write(
-        rig.home
-            .join("auth/node_modules/@cortexkit/pi-anthropic-auth/index.js"),
-        r#"
+const BATCH_PROMPT: &str = "RUNNING_BATCH ABORT_TOOL_BATCH";
+
+impl RunningBatch {
+    async fn start() -> Self {
+        let rig = delivery_rig().await;
+        open_tests::name_senders(&rig.f);
+        let provider = open_tests::provider(&rig.f);
+        provider.tool_replies.lock().unwrap().insert(
+            ("aft".into(), "bash".into()),
+            json!({"content": [{"type":"text", "text":"TOOL_RAN_TO_ITS_END"}]}),
+        );
+        *provider.tool_gate.lock().unwrap() =
+            Some(std::sync::Arc::new(tokio::sync::Semaphore::new(0)));
+
+        // Pi prepares the whole parallel batch before any tool executes. Pause the
+        // second execute at the extension's HTTP boundary, after preparation, so only
+        // the first reaches the module before the turn is stopped.
+        std::fs::write(
+            rig.home
+                .join("auth/node_modules/@cortexkit/pi-anthropic-auth/index.js"),
+            r#"
 import { existsSync, writeFileSync } from "node:fs";
 import { setTimeout } from "node:timers/promises";
 export default function () {
@@ -472,7 +484,7 @@ export default function () {
     if (String(url).endsWith("/pi/tools/execute")
         && JSON.parse(init.body).call_id === "call_batch_second") {
       const probe = process.env.HOSTED_TEST_PROBE;
-      const end = Date.now() + 20_000;
+      const end = Date.now() + 60_000;
       while (!existsSync(`${probe}.allow-second`) && Date.now() < end) await setTimeout(10);
       const reply = await fetch(url, init);
       writeFileSync(`${probe}.second-answer`, await reply.clone().text());
@@ -482,25 +494,37 @@ export default function () {
   };
 }
 "#,
-    )
-    .unwrap();
-    let hosted = rig.start().await;
-    let runner = open_tests::runner(&rig.f);
-    let core = rig.core();
-    let phone = open_tests::head_binding(&rig.session, "stopper");
-    rig.adopt(&runner, true).await;
-    let grant = call(&runner, &phone, "session.head", json!({})).await;
-    assert_eq!(grant["sender"]["interrupt"], true, "{grant}");
-    let first = open_tests::went_out(
-        &runner,
-        &core,
-        &json!({
-            "send_id":"before-interrupt", "prompt":"BEFORE_INTERRUPT_TOOL ABORT_TOOL_BATCH"
-        }),
-    )
-    .await;
-    let started_keys = || -> Vec<Value> {
-        provider
+        )
+        .unwrap();
+        let hosted = rig.start().await;
+        let runner = open_tests::runner(&rig.f);
+        let core = rig.core();
+        rig.adopt(&runner, true).await;
+        let first = open_tests::went_out(
+            &runner,
+            &core,
+            &json!({"send_id":"batch", "prompt":BATCH_PROMPT}),
+        )
+        .await;
+        let batch = Self {
+            rig,
+            hosted,
+            runner,
+            core,
+            provider,
+            first,
+        };
+        until("first provider call", 20, &batch.rig.stderr, || {
+            !batch.sent_calls().is_empty()
+        })
+        .await;
+        assert_eq!(batch.sent_calls(), [json!("call_batch_first")]);
+        batch
+    }
+
+    /// The ids of the calls that reached their provider, in order.
+    fn sent_calls(&self) -> Vec<Value> {
+        self.provider
             .requests
             .lock()
             .unwrap()
@@ -508,116 +532,229 @@ export default function () {
             .filter(|(module, body)| module == "aft" && body["name"] == "bash")
             .map(|(_, body)| body["tool_call_id"].clone())
             .collect()
-    };
-    until("first provider call", 20, &rig.stderr, || {
-        !started_keys().is_empty()
-    })
-    .await;
-    assert_eq!(started_keys(), [json!("call_batch_first")]);
-    let pipe = rig.pipe(&runner);
-    let aborts = pipe.aborts();
-    let successor =
-        json!({"send_id":"interrupt", "prompt":"AFTER_INTERRUPT_TOOL", "delivery":"interrupt"});
-    let sending = tokio::spawn({
-        let runner = runner.clone();
-        let phone = phone.clone();
-        let successor = successor.clone();
-        async move { open_tests::call_as(&runner, &phone, "session.send", successor).await }
-    });
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let pending = loop {
-        let reply = open_tests::call_as(
-            &runner,
-            &phone,
-            "session.send_status",
-            json!({"send_id":"interrupt"}),
+    }
+
+    fn call_key(&self, call: &str) -> String {
+        let journal = std::fs::read_to_string(&self.rig.session_file).unwrap();
+        let mid = journal
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|row| {
+                row["message"]["role"] == "assistant" && row["message"].to_string().contains(call)
+            })
+            .expect("Pi stores a reply before it runs its calls")["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        format!("{}/{mid}/{call}", self.rig.session)
+    }
+
+    /// The running call is taken back while its provider still holds it and while the
+    /// second call is still on its way.
+    async fn first_is_taken_back(&self) {
+        let key = self.call_key("call_batch_first");
+        let outcome = || {
+            self.runner
+                .tool_call_record(&self.rig.reference(), &key)
+                .unwrap()
+                .and_then(|record| record.outcome)
+        };
+        for _ in 0..200 {
+            if outcome().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let Some(outcome) = outcome() else {
+            let run = json!({"run_id":self.first["run_id"]});
+            let run = call(&self.runner, &self.core, "run.status", run).await;
+            let head = call(&self.runner, &self.core, "session.head", json!({})).await;
+            let record = self
+                .runner
+                .tool_call_record(&self.rig.reference(), &key)
+                .unwrap();
+            let pi = std::fs::read_to_string(&self.rig.stderr).unwrap_or_default();
+            panic!(
+                "the running call wasn't taken back: run {run}\nhead {head}\ncall {record:?}\nPi: {pi}"
+            );
+        };
+        assert_eq!(outcome, json!({"outcome":"cancelled"}));
+        assert!(!self.rig.probe.with_extension("second-answer").exists());
+    }
+
+    /// Let the second call's request go on to the module, which refuses it.
+    async fn release_second(&self) {
+        std::fs::write(self.rig.probe.with_extension("allow-second"), "").unwrap();
+        let file = self.rig.probe.with_extension("second-answer");
+        let answer = || std::fs::read_to_string(&file).unwrap_or_default();
+        until(
+            "the second call to be refused or sent",
+            20,
+            &self.rig.stderr,
+            || answer().contains('}') || self.sent_calls().len() > 1,
         )
         .await;
-        match reply {
-            Ok(reply) if reply["state"] == "pending" => break reply,
-            Err(refusal) if refusal.code == "unknown_send" => {}
-            other => panic!("expected an interrupt waiting for the tool: {other:?}"),
+        assert_eq!(self.sent_calls(), [json!("call_batch_first")]);
+        assert!(answer().contains("call_not_run"), "{}", answer());
+    }
+
+    /// The stopped run's status and result, once it ended. It ends once, without a reason,
+    /// and neither of its calls reached a provider after the stop.
+    async fn stopped_run(&self) -> (Value, Value) {
+        let run_id = &self.first["run_id"];
+        let status = open_tests::run_end(&self.runner, &self.core, run_id).await;
+        let result = call(
+            &self.runner,
+            &self.core,
+            "run.result",
+            json!({"run_id":run_id}),
+        )
+        .await;
+        for reply in [&status, &result] {
+            assert_eq!(reply["state"], "cancelled", "{reply}");
+            assert!(reply.get("reason").is_none(), "{reply}");
         }
-        assert!(
-            Instant::now() < deadline,
-            "the interrupt was not durably pending"
+        let calls = call(
+            &self.runner,
+            &self.core,
+            "run.tool_calls",
+            json!({"run_id":run_id}),
+        )
+        .await;
+        let outcomes: Vec<_> = calls["calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|call| (call["tool_call_id"].clone(), call["outcome"].clone()))
+            .collect();
+        assert_eq!(
+            outcomes,
+            [
+                (json!("call_batch_first"), json!("failed")),
+                (json!("call_batch_second"), json!("failed")),
+            ],
+            "{calls}"
         );
-        if sending.is_finished() {
-            panic!(
-                "the interrupt did not wait for the tool: {:?}",
-                sending.await.unwrap()
-            );
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    };
+        // Only the first was ever sent to a provider.
+        assert_eq!(calls["calls"][0]["dispatched_to"], "aft", "{calls}");
+        assert!(calls["calls"][1].get("dispatched_to").is_none(), "{calls}");
+        assert_eq!(self.sent_calls(), [json!("call_batch_first")]);
+        (status, result)
+    }
+
+    /// How many `kind` events of run `run_id` the session's subscribers are told.
+    async fn run_events(&self, kind: &str, run_id: &Value) -> usize {
+        let from = json!({"from":cortexkit_role_llm_runner::subscribe::SubscribeFrom::Start});
+        let mut events = self.runner.subscribe(&self.core, &from).await.unwrap();
+        self.runner
+            .poll_later(&mut events)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|frame| frame["event"]["type"] == kind && &frame["event"]["run_id"] == run_id)
+            .count()
+    }
+
+    /// The model requests that hold `text`, and those of them that don't hold `other`.
+    fn requests_with(&self, text: &str, other: &str) -> (usize, usize) {
+        let bodies: Vec<_> = open_tests::captures(self.rig.mock.1)
+            .iter()
+            .map(|capture| capture["body"]["messages"].to_string())
+            .filter(|messages| messages.contains(text))
+            .collect();
+        let without = bodies.iter().filter(|body| !body.contains(other)).count();
+        (bodies.len(), without)
+    }
+}
+
+/// An interrupting message takes back the call that runs, without waiting for its tool.
+/// The other call of the reply, which hadn't reached the module, is never sent. The message
+/// starts one run of its own, and the stopped turn makes no further model request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs --features test-support, the pinned Pi in PI_BIN, Node and python3"]
+async fn real_pi_interrupt_takes_back_a_running_batch_and_starts_its_own_turn() {
+    const NEXT: &str = "AFTER_INTERRUPT_TOOL";
+    let batch = RunningBatch::start().await;
+    let (runner, core) = (&batch.runner, &batch.core);
+    let phone = open_tests::head_binding(&batch.rig.session, "stopper");
+    let grant = call(runner, &phone, "session.head", json!({})).await;
+    assert_eq!(grant["sender"]["interrupt"], true, "{grant}");
+    let sending = tokio::spawn({
+        let (runner, phone) = (runner.clone(), phone.clone());
+        let successor = json!({"send_id":"interrupt", "prompt":NEXT, "delivery":"interrupt"});
+        async move { open_tests::call_as(&runner, &phone, "session.send", successor).await }
+    });
+    batch.first_is_taken_back().await;
+
+    // Pi's turn isn't over while the second call is on its way, so the message waits.
+    let pending = call(
+        runner,
+        &phone,
+        "session.send_status",
+        json!({"send_id":"interrupt"}),
+    )
+    .await;
+    assert_eq!(pending["state"], "pending", "{pending}");
     let retract = call(
-        &runner,
-        &core,
+        runner,
+        core,
         "session.retract",
-        json!({
-            "submission_id":pending["submission_id"]
-        }),
+        json!({"submission_id":pending["submission_id"]}),
     )
     .await;
     assert_eq!(retract, "already_started");
-    std::fs::write(rig.probe.with_extension("allow-second"), "").unwrap();
-    let second_answer = rig.probe.with_extension("second-answer");
-    stored(&second_answer, "call_not_run", &rig.stderr).await;
-    assert_eq!(
-        pipe.aborts(),
-        aborts,
-        "Pi was aborted before the running tool returned"
-    );
-    assert_eq!(started_keys(), [json!("call_batch_first")]);
-    assert_eq!(
-        call(
-            &runner,
-            &core,
-            "run.status",
-            json!({"run_id":first["run_id"]})
-        )
-        .await["state"],
-        "active"
-    );
-    assert!(rig.models_asked_for("AFTER_INTERRUPT_TOOL").is_empty());
-    gate.add_permits(1);
+    assert!(batch.rig.models_asked_for(NEXT).is_empty());
+
+    batch.release_second().await;
     let send_reply = sending.await.unwrap().unwrap();
-    let stopped = open_tests::run_end(&runner, &core, &first["run_id"]).await;
-    let result = call(
-        &runner,
-        &core,
-        "run.result",
-        json!({"run_id":first["run_id"]}),
-    )
-    .await;
-    for reply in [&stopped, &result] {
-        assert_eq!(reply["state"], "cancelled", "{reply}");
-        assert!(reply.get("reason").is_none(), "{reply}");
-    }
-    let landed = super::turn_end::delivered_turn(&rig, &runner, &phone, "interrupt").await;
-    assert_ne!(landed["run_id"], first["run_id"]);
-    let completed = open_tests::run_end(&runner, &core, &landed["run_id"]).await;
+    let (stopped, result) = batch.stopped_run().await;
+    let landed = super::turn_end::delivered_turn(&batch.rig, runner, &phone, "interrupt").await;
+    assert_ne!(landed["run_id"], batch.first["run_id"]);
+    let completed = open_tests::run_end(runner, core, &landed["run_id"]).await;
     assert_eq!(completed["state"], "completed", "{completed}");
-    assert_eq!(started_keys(), [json!("call_batch_first")]);
-    assert_eq!(rig.models_asked_for("AFTER_INTERRUPT_TOOL").len(), 1);
-    let leaked: Vec<_> = open_tests::captures(rig.mock.1)
-        .into_iter()
-        .filter(|capture| {
-            let request = capture["body"].to_string();
-            request.contains("WAITED_TOOL_RESULT") && !request.contains("AFTER_INTERRUPT_TOOL")
-        })
-        .collect();
-    assert!(
-        leaked.is_empty(),
-        "a model request escaped the interrupt fence: {leaked:?}"
+    assert_eq!(
+        batch
+            .run_events("run_finished", &batch.first["run_id"])
+            .await,
+        1
     );
+    assert_eq!(batch.run_events("run_started", &landed["run_id"]).await, 1);
+    let journal = std::fs::read_to_string(&batch.rig.session_file).unwrap();
+    assert_eq!(journal.matches(NEXT).count(), 1, "{journal}");
+    assert_eq!(batch.requests_with(NEXT, NEXT).0, 1);
+    // The stopped turn's only request is the one whose reply made the calls.
+    assert_eq!(batch.requests_with(BATCH_PROMPT, NEXT).1, 1);
     record(
         "interrupt",
         &json!({"sender_head":grant, "pending_send_status":pending, "retract_while_waiting":retract,
         "send_reply":send_reply, "stopped_run_status":stopped, "stopped_run_result":result,
         "successor_send_status":landed, "successor_run_status":completed}),
     );
-    hosted.shutdown().await;
+    batch.hosted.shutdown().await;
+}
+
+/// A stop takes the running call back and never sends the other call of the reply, as an
+/// interrupting message does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs --features test-support, the pinned Pi in PI_BIN, Node and python3"]
+async fn real_pi_stop_takes_back_a_running_batch() {
+    let batch = RunningBatch::start().await;
+    let stopping = tokio::spawn({
+        let (runner, core) = (batch.runner.clone(), batch.core.clone());
+        let run = json!({"run_id":batch.first["run_id"]});
+        async move { open_tests::call_as(&runner, &core, "run.cancel", run).await }
+    });
+    batch.first_is_taken_back().await;
+    batch.release_second().await;
+    assert_eq!(stopping.await.unwrap().unwrap(), "ack");
+    batch.stopped_run().await;
+    assert_eq!(
+        batch
+            .run_events("run_finished", &batch.first["run_id"])
+            .await,
+        1
+    );
+    batch.hosted.shutdown().await;
 }
 
 /// Pin the order of an already handed steer and an interrupting message when a model
