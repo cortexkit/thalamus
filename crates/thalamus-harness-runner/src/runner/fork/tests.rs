@@ -929,18 +929,11 @@ async fn a_fork_without_a_known_account_goes_out_on_the_one_routing_names() {
     f.runner
         .set_routing(crate::routing::Relay::new(fake.clone()));
     let flight = |model: Value| {
-        Flight::new(
-            "fork_1".into(),
-            "ask".into(),
-            1,
-            "fork-run".into(),
-            reference.clone(),
-            "ses_child".into(),
-            json!({}),
-            None,
-            json!({}),
-        )
-        .with_model(&model)
+        let mut fork = retired(&reference);
+        fork.model = model;
+        let record = serde_json::from_value(json!({
+            "attempt": 1, "run_id": "fork-run", "question_mid": "msg_question"}));
+        Flight::of(&fork, "ask", &record.unwrap(), json!({}), json!({}))
     };
     let known = flight(json!({"providerID": "anthropic", "id": "opus"}));
     f.runner.fork_admit(&known).await.unwrap();
@@ -949,6 +942,31 @@ async fn a_fork_without_a_known_account_goes_out_on_the_one_routing_names() {
     assert_eq!(asked["provider"], "anthropic");
     assert_eq!(asked["model"], "opus");
     assert!(asked.get("requested_account").is_none(), "{asked}");
+
+    // A company gateway's model is named by the provider it serves; routing gets its own name.
+    let gateway = std::collections::BTreeMap::from([("acme".to_owned(), "anthropic".to_owned())]);
+    f.runner.serves.1.replace(gateway);
+    f.runner
+        .store
+        .write(&reference, |tx| {
+            let mut session = tx.session::<SessionRecord>()?.unwrap();
+            session.head_selection = Default::default();
+            session.launch.model = Some(OpenModel {
+                provider: "acme".into(),
+                id: "opus".into(),
+            });
+            tx.put_session(&session, f.runner.now())
+        })
+        .unwrap();
+    for (model, provider) in [("opus", "acme"), ("haiku", "anthropic")] {
+        let asks = flight(json!({"providerID": "anthropic", "id": model}));
+        f.runner.fork_admit(&asks).await.unwrap();
+        let asked = fake.account_requests().pop().unwrap();
+        assert_eq!(
+            (&asked["provider"], &asked["model"]),
+            (&json!(provider), &json!(model))
+        );
+    }
 
     *fake.answer.lock().unwrap() = Err(json!({"code": "account_pool_exhausted"}));
     let refused = flight(json!({"providerID": "anthropic", "id": "opus"}));

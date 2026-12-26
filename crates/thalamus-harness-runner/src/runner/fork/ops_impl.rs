@@ -857,21 +857,8 @@ impl Runner {
             "system_text": surface["system_text"],
             "tools": surface["tools"],
         });
-        Arc::new(
-            Flight::new(
-                fork.fork_id.clone(),
-                ask_id.to_owned(),
-                record.attempt,
-                record.run_id.clone(),
-                fork.session_ref.clone(),
-                fork.child.clone(),
-                step,
-                fork.account.clone(),
-                tools,
-            )
-            .with_effort(record.effort_change.clone())
-            .with_model(&fork.model),
-        )
+        let flight = Flight::of(fork, ask_id, record, step, tools);
+        Arc::new(flight.with_effort(record.effort_change.clone()))
     }
 
     /// Legacy OpenCode callback: the tool-free protocol has no run identity on this path.
@@ -1083,10 +1070,24 @@ impl Runner {
         let Some(relay) = relay else {
             return Ok(());
         };
-        let Some((provider, model)) = flight.route() else {
+        let Some((mut provider, model)) = flight.route() else {
             return Err(held(None));
         };
         let account = flight.account.as_ref();
+        if account.is_none() {
+            // The host names a company gateway's model by the provider it serves. Routing knows
+            // the gateway by its own name, which the chat's model has.
+            let session = self.session(&flight.session_ref)?;
+            let chosen = session
+                .as_ref()
+                .and_then(crate::runner::model_unavailable::selected);
+            let chosen = chosen.map(crate::runner::provider_names::fleet_model);
+            if let Some(chosen) = chosen.filter(|chosen| {
+                chosen.id == model && self.served_provider(&chosen.provider) == provider
+            }) {
+                provider = chosen.provider;
+            }
+        }
         let head_key = account.map_or(&flight.session_ref, |account| &account.head_key);
         let conversation_key = keys::conversation_key(&flight.fork_id, head_key);
         let admission_id = keys::admission_id(&flight.fork_id, &flight.ask_id, flight.attempt);

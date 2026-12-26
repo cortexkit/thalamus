@@ -218,17 +218,8 @@ impl ForkHost for AntigravityHost {
         _question: &str,
         record: &FlightRecord,
     ) -> Arc<Flight> {
-        Arc::new(Flight::new(
-            fork.fork_id.clone(),
-            ask_id.to_owned(),
-            record.attempt,
-            record.run_id.clone(),
-            fork.session_ref.clone(),
-            fork.child.clone(),
-            json!({"at": fork.at, "based_at_ms": fork.based_at_ms}),
-            fork.account.clone(),
-            Value::Null,
-        ))
+        let step = json!({"at": fork.at, "based_at_ms": fork.based_at_ms});
+        Arc::new(Flight::of(fork, ask_id, record, step, Value::Null))
     }
 
     /// Read the fork's base, have routing admit the chat's account, and send the question

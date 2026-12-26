@@ -116,17 +116,7 @@ impl ForkHost for ClaudeCodeHost {
         if let Some(hint) = record.effort_hint {
             step["effort"] = json!(hint.effort);
         }
-        Arc::new(Flight::new(
-            fork.fork_id.clone(),
-            ask_id.to_owned(),
-            record.attempt,
-            record.run_id.clone(),
-            fork.session_ref.clone(),
-            fork.child.clone(),
-            step,
-            fork.account.clone(),
-            Value::Null,
-        ))
+        Arc::new(Flight::of(fork, ask_id, record, step, Value::Null))
     }
 
     /// Take the fork's base, have routing admit the head's account, and send the question
