@@ -174,7 +174,13 @@ fn version_and_migration_chains_are_offline() {
     let output = Command::new(&binary).arg("--version").output().unwrap();
     assert!(output.status.success());
     let version = String::from_utf8(output.stdout).unwrap();
-    assert!(version.starts_with("ck-thalamus-harness 0.1.0 (") && version.ends_with(")\n"));
+    assert!(
+        version.starts_with(concat!(
+            "ck-thalamus-harness ",
+            env!("CARGO_PKG_VERSION"),
+            " ("
+        )) && version.ends_with(")\n")
+    );
     let output = Command::new(&binary)
         .arg("--migration-chains")
         .output()
