@@ -78,6 +78,21 @@ fn the_folder_is_cleaned_once_at_a_time_and_once_more_for_later_files() {
     });
 }
 
+/// A module can run for weeks without writing a file, and the old ones still go.
+#[tokio::test(start_paused = true)]
+async fn the_folder_is_cleaned_every_day() {
+    let (files, go) = Waiting::new();
+    drop(go);
+    let keeper = Keeper::with(files.clone());
+    keeper.clean_daily();
+    for day in 1..=3 {
+        tokio::time::sleep(DAY).await;
+        until("a day passed without a cleaning", || {
+            files.cleaned.load(Ordering::SeqCst) >= day
+        });
+    }
+}
+
 /// A writer that hangs keeps its file's name to itself: it takes the file away when it ends,
 /// which must not hit the file of the same call's next attempt.
 #[tokio::test]

@@ -21,6 +21,8 @@ use crate::runner::{SessionRecord, HOST_TOOLS};
 /// session's folder.
 const WAIT: Duration = Duration::from_secs(1);
 
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// The file operations, so that a test can put a slow or broken disk in their place.
 pub(crate) trait Files: Send + Sync {
     fn save(&self, call: &Call, text: &str) -> io::Result<SavedOutput>;
@@ -135,6 +137,19 @@ impl Keeper {
             tracing::warn!(target: "native_tools", kind = ?error.kind(),
                 "old saved outputs were not removed");
         }
+    }
+
+    /// Clean now and once a day, for as long as somebody has this keeper. Each new file asks for
+    /// a cleaning too, but there may be none for weeks, and people are told how long a file stays.
+    pub(crate) fn clean_daily(self: &Arc<Self>) {
+        let keeper = Arc::downgrade(self);
+        tokio::spawn(async move {
+            while let Some(keeper) = keeper.upgrade() {
+                keeper.clean_soon();
+                drop(keeper);
+                tokio::time::sleep(DAY).await;
+            }
+        });
     }
 
     fn clean(&self) {

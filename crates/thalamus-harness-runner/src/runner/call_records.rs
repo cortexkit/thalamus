@@ -336,7 +336,7 @@ impl Runner {
     pub fn save_outputs_below(&self, data_folder: std::path::PathBuf) {
         match Keeper::below(data_folder) {
             Ok(keeper) => {
-                keeper.clean_soon();
+                keeper.clean_daily();
                 let _ = self.saved_outputs.set(keeper);
             }
             Err(error) => tracing::warn!(target: "runner", kind = ?error.kind(),
