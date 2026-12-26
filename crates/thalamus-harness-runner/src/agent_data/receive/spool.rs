@@ -30,7 +30,7 @@ impl File {
         self.file.path()
     }
 
-    pub(super) fn open(&self) -> io::Result<fs::File> {
+    pub(crate) fn open(&self) -> io::Result<fs::File> {
         let opened = crate::private_fs::open_regular(self.file.path())?;
         #[cfg(unix)]
         {
@@ -324,7 +324,7 @@ impl Records {
         }
     }
 
-    pub(super) fn snapshot(&mut self, input: impl Read, offset: u64) -> Result<Vec<u8>, ErrorBody> {
+    pub(crate) fn snapshot(&mut self, input: impl Read, offset: u64) -> Result<Vec<u8>, ErrorBody> {
         self.snapshot_with_budget(input, offset, &Budget::new(ITEM_BYTES))
     }
 
@@ -373,7 +373,7 @@ impl Records {
         })
     }
 
-    pub(super) fn return_import_seq(&mut self) -> Result<u64, ErrorBody> {
+    pub(crate) fn return_import_seq(&mut self) -> Result<u64, ErrorBody> {
         // OpenCode's session import numbers the settled messages in payload order
         // from 1. Reject a return it would filter rather than replacing the closed copy
         // with a history that cannot pass the receiver's exact verification.
@@ -402,7 +402,7 @@ impl Records {
             .exists([after])
     }
 
-    pub(super) fn import_body(&mut self, info: &[u8], folder: &str) -> Result<File, ErrorBody> {
+    pub(crate) fn import_body(&mut self, info: &[u8], folder: &str) -> Result<File, ErrorBody> {
         let check = |bytes: &[u8]| {
             serde_json::from_slice::<&RawValue>(bytes)
                 .map(drop)
@@ -474,7 +474,7 @@ impl Records {
         database: &Path,
         native: &str,
         info: &[u8],
-    ) -> Result<crate::agent_streams::cursor::Position, crate::Error> {
+    ) -> Result<Result<crate::agent_streams::cursor::Position, &'static str>, crate::Error> {
         let expected = self.count()?;
         let tx = self.db.transaction()?;
         let position = {
@@ -484,7 +484,9 @@ impl Records {
                     .map(|rows| rows == 1)
             })?
         };
-        tx.commit()?;
+        if position.is_ok() {
+            tx.commit()?;
+        }
         Ok(position)
     }
 

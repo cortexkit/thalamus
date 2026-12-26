@@ -1,0 +1,56 @@
+{
+  "first_ordinal": 1,
+  "head": {
+    "session": "00e01c18b76c0892",
+    "sub_index": 1,
+    "wal_seq": 8
+  },
+  "history_version": 0,
+  "incarnation": "inc_0e2dcb347ea74ff4b19574762956537e",
+  "input": {
+    "attachments": "unknown"
+  },
+  "last_ordinal": 3,
+  "last_run_state": {
+    "run_id": "run_1e0cf4770ac6c74f13c8f365",
+    "state": "active"
+  },
+  "model": {
+    "model": "model-a",
+    "provider": "anthropic"
+  },
+  "retention_policy": {
+    "archive_after_days": 0,
+    "backup": false,
+    "keep": "forever",
+    "request_dumps": false
+  },
+  "retention_state": {
+    "source": "runner"
+  },
+  "sender": {
+    "interrupt": true,
+    "modes": [
+      "tool_result",
+      "turn_system_cleared",
+      "steer",
+      "idle_start"
+    ],
+    "owner": true
+  },
+  "service_tier": "standard",
+  "updated_at": 1000050,
+  "usage": {
+    "by_model": [
+      {
+        "model": "",
+        "provider": "",
+        "steps": 1,
+        "unreported_steps": 1
+      }
+    ],
+    "since": "run_3e23cafd5945de8e60b80dbb",
+    "steps": 1,
+    "unreported_steps": 1
+  }
+}

@@ -20,18 +20,18 @@
 //! module's MCP server; both are wired in by the module ([`ClaudeCodeHost::set_gateway`],
 //! [`ClaudeCodeHost::set_tools`]), and the host answers the gateway which launch each
 //! session's requests come from ([`super::gateway::GatewaySessions`]).
-use super::gateway::{AdmittedRun, KnownMessage, RunRefusals, WrittenMarker};
+use super::gateway::{AdmittedRun, KnownMessage, NotRead, RunRefusals, WrittenMarker};
 use super::journal::{Journal, JournalError};
 use super::process::{self, Spec};
 use super::stream::{self, Event, Progress};
 use super::{billing, gateway, mcp, tool_names};
 use crate::management::SharedLedger;
 use crate::runner::host::{
-    canonicalize_project_root, Host, HostState, Launch, Launched, SteerHandoff, TurnEnding,
-    UntakenSteers,
+    canonicalize_project_root, ChatPlace, Host, HostState, Launch, Launched, SteerHandoff,
+    TurnEnding, UntakenSteers,
 };
 use crate::runner::store::harness_content::ContentLocator;
-use crate::runner::Runner;
+use crate::runner::{Runner, SessionRecord};
 use async_trait::async_trait;
 use serde_json::{json, value::RawValue, Value};
 use sha2::{Digest, Sha256};
@@ -65,6 +65,7 @@ use prompt::Prompt;
 mod program;
 mod result_cuts;
 mod resume_merges;
+mod returned;
 mod run_start;
 use resume_merges::ResumeMerges;
 mod start_error;
@@ -854,6 +855,7 @@ pub struct ClaudeCodeHost {
     clock: Mutex<Option<u64>>,
     ledger: SharedLedger,
     gateway: RwLock<Option<String>>,
+    logins: OnceLock<crate::listed_logins::ListedLogins>,
     tools: RwLock<Option<Tools>>,
     runner: OnceLock<Weak<Runner>>,
     version_checked: tokio::sync::OnceCell<&'static str>,
@@ -914,6 +916,7 @@ impl ClaudeCodeHost {
             clock: Mutex::new(None),
             ledger,
             gateway: RwLock::new(None),
+            logins: OnceLock::new(),
             tools: RwLock::new(None),
             runner: OnceLock::new(),
             version_checked: tokio::sync::OnceCell::new(),
@@ -1542,6 +1545,26 @@ impl ClaudeCodeHost {
                 Some(why),
             );
         }
+    }
+
+    /// Stop the process whose turn a limit paused. It wouldn't take that turn up again.
+    fn stop_paused_generation(session: Arc<Session>, reason: &'static str) {
+        let Some(generation) = session
+            .process
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|live| live.generation)
+        else {
+            return;
+        };
+        tracing::info!(target: "claude_code", session = %session.reference, generation, reason,
+            "a limit paused the run; stopping Claude Code until it resumes");
+        // Exiting can drop the handler that asked for the stop. In a separate task,
+        // stop only the generation that failed, not a process started by the resume.
+        tokio::spawn(async move {
+            Self::stop_generation(&session, Some(generation)).await;
+        });
     }
 
     /// The hosted session the runner names `session_ref`.
@@ -2908,23 +2931,7 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         let Some(session) = self.by_reference(session_ref) else {
             return;
         };
-        let Some(generation) = session
-            .process
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_ref()
-            .map(|live| live.generation)
-        else {
-            return;
-        };
-        tracing::info!(target: "claude_code", session = %session_ref, generation,
-            "a spending limit paused the run; stopping Claude Code until it resumes");
-        // Stopped on its own task: Claude Code drops the refused request as it exits, and
-        // the request's handler with it. Only the process that sent the request is
-        // stopped, never one the resume already started.
-        tokio::spawn(async move {
-            Self::stop_generation(&session, Some(generation)).await;
-        });
+        Self::stop_paused_generation(session, "spend_limit");
     }
 
     async fn route_account(&self, session_ref: &str, request: Value) -> Value {
@@ -2936,7 +2943,7 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
 
     async fn bill_attempt(&self, session_ref: &str, report: Value, run_id: Option<&str>) {
         if let Some(runner) = self.runner() {
-            runner.take_billing_report_for_run(session_ref, &report, run_id);
+            runner.take_gateway_report(session_ref, report, run_id);
         }
     }
 
@@ -3529,18 +3536,25 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         }
     }
 
-    fn warm_policy(&self, session_ref: &str) -> Option<cortexkit_role_llm_runner::cache::Cache> {
-        self.runner()?.request_cache(session_ref).ok().flatten()
+    fn warm_policy(
+        &self,
+        session_ref: &str,
+    ) -> Result<Option<cortexkit_role_llm_runner::cache::Cache>, NotRead> {
+        let runner = self.runner().ok_or(NotRead)?;
+        runner.request_cache(session_ref).map_err(|_| NotRead)
     }
 
-    fn warmable(&self, session_ref: &str) -> bool {
-        let Some(runner) = self.runner() else {
-            return false;
-        };
-        let session = runner.session(session_ref).ok().flatten();
-        session.is_some_and(|session| {
+    fn warmable(&self, session_ref: &str) -> Result<bool, NotRead> {
+        let runner = self.runner().ok_or(NotRead)?;
+        let session = runner.session(session_ref).map_err(|_| NotRead)?;
+        Ok(session.is_some_and(|session| {
             session.harness == super::HARNESS && session.expired_at.is_none()
-        }) && !runner.has_left(session_ref)
+        }) && !runner.is_held(session_ref)
+            && !runner.stopped_at_spending_limit(session_ref))
+    }
+
+    fn warm_held(&self, session_ref: &str) -> bool {
+        self.runner().is_some_and(|runner| runner.held(session_ref))
     }
 
     fn warm_report(&self, session_ref: &str, report: Value) {
@@ -3549,11 +3563,10 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         }
     }
 
-    fn warm_run(&self, session_ref: &str) -> Option<String> {
-        self.runner()?
-            .admitted_run(session_ref)
-            .ok()?
-            .map(|run| run.run_id)
+    fn warm_run(&self, session_ref: &str) -> Result<Option<String>, NotRead> {
+        let runner = self.runner().ok_or(NotRead)?;
+        let run = runner.admitted_run(session_ref).map_err(|_| NotRead)?;
+        Ok(run.map(|run| run.run_id))
     }
 
     fn warm_dir(&self, session_ref: &str) -> Option<std::path::PathBuf> {
@@ -3901,6 +3914,10 @@ impl ClaudeCodeHost {
 
 #[async_trait]
 impl Host for ClaudeCodeHost {
+    fn ends_with_module(&self) -> bool {
+        true
+    }
+
     fn catalog_turn(
         &self,
         _key: &str,
@@ -4250,6 +4267,20 @@ impl Host for ClaudeCodeHost {
         )
     }
 
+    async fn model_unavailable(
+        &self,
+        model: &crate::management::OpenModel,
+    ) -> Option<crate::runner::host::ModelUnavailable> {
+        self.sign_in(&model.provider).await.problem()
+    }
+
+    async fn model_login(
+        &self,
+        model: &crate::management::OpenModel,
+    ) -> crate::runner::host::ModelLogin {
+        self.sign_in(&model.provider).await
+    }
+
     /// A selection's variant is the run's effort level, which must be one Claude Code
     /// names ([`EFFORTS`]).
     fn selects_variant(&self, _model: &crate::management::OpenModel, variant: &str) -> bool {
@@ -4280,6 +4311,44 @@ impl Host for ClaudeCodeHost {
             "modalities": ["text", "image", "pdf"],
             "mime_types": mime_types,
         }))?)
+    }
+
+    async fn place_here(
+        &self,
+        reference: &str,
+        session: &SessionRecord,
+        project: &std::path::Path,
+    ) -> Result<ChatPlace, (String, String)> {
+        self.returned_place(reference, session, project)
+    }
+
+    fn before_restored_file_replacement(
+        &self,
+        path: &std::path::Path,
+        reference: &str,
+        native: &str,
+        bytes: u64,
+    ) -> Result<(), String> {
+        self.billing()
+            .advance_return_cut(path, reference, native, bytes)
+    }
+
+    async fn take_in_stored(
+        &self,
+        runner: &Runner,
+        _reference: &str,
+        session: &SessionRecord,
+    ) -> Result<(), crate::Error> {
+        self.take_in_file(runner, session).await
+    }
+
+    async fn declare_returned(
+        &self,
+        _runner: &Runner,
+        reference: &str,
+        session: &SessionRecord,
+    ) -> Result<(), crate::Error> {
+        self.declare_file(reference, session)
     }
 
     async fn catch_up(&self, key: &str, session: &SessionId) -> Result<(), crate::Error> {
@@ -4478,66 +4547,8 @@ impl Host for ClaudeCodeHost {
         process::prepare_folder(&folder)
             .map_err(|error| LaunchPrerequisite::Configuration.refusal(error))?;
         let file = process::session_file(&folder, &project, id);
-        // The host-text rules the runner recorded the session with when it was created,
-        // so a deploy never changes what an existing session's requests and reads hold.
-        let rules = launch.host_text_rules.unwrap_or(0);
-        // The messages of the file that a restart or a stop left behind.
-        let left_out = self
-            .runner()
-            .map_or(Ok(Default::default()), |runner| {
-                runner.excluded_host_messages(&launch.session_ref)
-            })
-            .map_err(|_| {
-                refusal(
-                    "restart_history_unavailable",
-                    "the session's left-out messages could not be read",
-                )
-            })?;
-        let resume_continuations = if left_out.is_empty() {
-            0
-        } else {
-            RESUME_CONTINUATION_HISTORY
-        };
-        let session = Arc::new(Session {
-            reference: launch.session_ref.clone(),
-            id,
-            project,
-            model,
-            folder,
-            file: file.clone(),
-            launch_secret: Mutex::new(None),
-            state: Mutex::new(State::default()),
-            process: Mutex::new(None),
-            starting: tokio::sync::Mutex::new(()),
-            // Every read of the file notes where the runner's hand-outs of plan tool calls
-            // stood just before it, whichever reader makes it.
-            journal: Arc::new(tokio::sync::Mutex::new(
-                Journal::for_session(&file, rules)
-                    .recognizing_restart_continuations(
-                        self.runner()
-                            .is_some_and(|runner| runner.resume_after_restart()),
-                    )
-                    .leaving_out(left_out)
-                    .noting_reads(self.read_marks()),
-            )),
-            handed: Mutex::new(None),
-            syncing: tokio::sync::Mutex::new(()),
-            wake: tokio::sync::Notify::new(),
-            closed: AtomicBool::new(false),
-            barrier_since: Mutex::new(None),
-            tool_uses: Mutex::default(),
-            reasoning: Mutex::default(),
-            observed_steps: Mutex::default(),
-            live: Mutex::default(),
-            launched: Mutex::default(),
-            installing: Mutex::default(),
-            selection: Mutex::default(),
-            steps: Mutex::default(),
-            image_notes: super::journal::image_note::Notes::for_session(&file, rules),
-            continuations_out: super::journal::held_continuation::applies(rules),
-            resume_continuations: AtomicU8::new(resume_continuations),
-            resume_merges: Default::default(),
-        });
+        let session = Arc::new(self.session_of(launch, id, model, (project, folder, file))?);
+        let file = session.file.clone();
         let (installed, replaced) = {
             let mut sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
             if self.closing.load(Ordering::SeqCst) {
@@ -4606,6 +4617,12 @@ impl Host for ClaudeCodeHost {
             .map_err(|_| DeliverError::TransportUnavailable)
     }
 
+    fn plan_paused(&self, key: &str, native: &SessionId) {
+        if let Some(session) = self.matching(key, native) {
+            Self::stop_paused_generation(session, "account_limit");
+        }
+    }
+
     /// Ask Claude Code to resume its interrupted turn from the session file. Keep the
     /// original prompt's UUID for bookkeeping; do not write the prompt to stdin again.
     async fn restart_turn(
@@ -4621,8 +4638,20 @@ impl Host for ClaudeCodeHost {
         let Some(delivery) = original_delivery else {
             return Err("restart_prompt_missing");
         };
-        if !session.file.exists() {
-            return Err("restart_transcript_missing");
+        match std::fs::metadata(&session.file) {
+            Ok(metadata) if metadata.is_file() => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err("restart_transcript_missing");
+            }
+            // An unsuccessful look doesn't prove the transcript is gone.
+            _ => return Ok(false),
+        }
+        match std::fs::File::open(&session.file) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err("restart_transcript_missing");
+            }
+            Err(_) => return Ok(false),
         }
         let uuid = delivery_uuid(&DeliveryId(delivery.to_owned()));
         match self.ensure_running_for(&session, Some(&uuid)).await {
@@ -4710,9 +4739,12 @@ impl Host for ClaudeCodeHost {
                 return Ok(receipt);
             }
             ledger
-                .transition(&id, ReceiptState::HandedToHost, crate::now())
+                .hand_to_host(&id, crate::now())
                 .map_err(|_| DeliverError::TransportUnavailable)?
         };
+        if receipt.state == ReceiptState::Accepted {
+            return Ok(receipt);
+        }
         let uuid = delivery_uuid(&id);
         let steer = request.class == DeliveryClass::Steer;
         session.mark(|state| {

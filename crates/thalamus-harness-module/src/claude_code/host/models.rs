@@ -1,6 +1,7 @@
 //! Which models Claude Code runs, and their limits.
 
 use super::{ClaudeCodeHost, PROVIDER};
+use crate::runner::host::ModelLogin;
 
 /// The context window and output limit, in tokens, of each Claude 5 or later model Claude
 /// Code 2.1.318 runs, as that release itself gives them: the window is what its
@@ -69,4 +70,32 @@ impl ClaudeCodeHost {
             .known()
             .then(|| gateways.served(provider) == PROVIDER)
     }
+
+    /// The vault that the gateway reads its accounts from.
+    pub(crate) fn set_logins(&self, logins: crate::listed_logins::ListedLogins) {
+        let _ = self.logins.set(logins);
+    }
+
+    /// Why no turn could run on a model of `provider`: the gateway would find neither a Claude
+    /// subscription nor, for another provider, a company gateway of that name in the vault. A
+    /// provider that people sign in to elsewhere is no gateway, and no sign-in would help.
+    pub(super) async fn sign_in(&self, provider: &str) -> ModelLogin {
+        use crate::runner::serves::{is_gateway, is_vendor};
+
+        let Some(logins) = self.logins.get() else {
+            return ModelLogin::Unverified;
+        };
+        if provider == PROVIDER {
+            logins.check(super::gateway::takes_subscription).await
+        } else if !is_vendor(provider) {
+            logins
+                .check(|row| is_gateway(row) && row.provider_ids.iter().any(|id| id == provider))
+                .await
+        } else {
+            ModelLogin::Available
+        }
+    }
 }
+
+#[cfg(test)]
+mod tests;

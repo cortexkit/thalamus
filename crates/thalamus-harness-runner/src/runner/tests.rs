@@ -56,6 +56,9 @@ mod repeated_sends;
 #[path = "tests_run_reads.rs"]
 mod run_reads;
 
+#[cfg(test)]
+#[path = "tests_plan_wait.rs"]
+mod plan_wait;
 #[path = "tests_retract.rs"]
 mod retract_tests;
 #[cfg(test)]
@@ -67,7 +70,6 @@ mod send_answers_early;
 #[cfg(test)]
 #[path = "tests_send_host_reads.rs"]
 mod send_host_reads;
-#[cfg(test)]
 #[path = "tests_send_model_required.rs"]
 mod send_model_required;
 #[cfg(test)]
@@ -125,6 +127,50 @@ pub fn record_host_parity_sample(name: &str, body: &Value) {
     let mut encoded = serde_json::to_vec_pretty(body).unwrap();
     encoded.push(b'\n');
     std::fs::write(directory.join(name), encoded).unwrap();
+}
+
+/// `text` with the same word for every chat's incarnation, which is random.
+fn without_incarnations(text: &str) -> String {
+    let mut parts = text.split("inc_");
+    let mut said = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        let random = part.len() >= 32 && part.bytes().take(32).all(|b| b.is_ascii_hexdigit());
+        said += "inc_";
+        said += if random { &part[32..] } else { part };
+    }
+    said
+}
+
+/// Compare `samples` with the published set in the folder `published`, its README and its sums
+/// included, or write them into the folder that the environment variable `record` names.
+pub fn check_samples(published: &str, record: &str, mut samples: BTreeMap<String, String>) {
+    use sha2::{Digest, Sha256};
+    use std::path::Path;
+
+    for (name, text) in &samples {
+        assert!(private(text).is_none(), "personal data in {name}");
+    }
+    if let Some(folder) = std::env::var_os(record) {
+        let folder = Path::new(&folder);
+        std::fs::create_dir_all(folder).unwrap();
+        for (name, text) in samples {
+            std::fs::write(folder.join(name), text).unwrap();
+        }
+        return;
+    }
+    let read = |name: &str| std::fs::read_to_string(Path::new(published).join(name)).unwrap();
+    samples.insert("README.md".into(), read("README.md"));
+    let mut sums = String::new();
+    for (name, text) in &samples {
+        let kept = read(name);
+        assert_eq!(
+            without_incarnations(&kept),
+            without_incarnations(text),
+            "{name}: publish a new version of the set"
+        );
+        sums += &format!("{:x}  {name}\n", Sha256::digest(kept));
+    }
+    assert_eq!(read("SHA256SUMS"), sums);
 }
 
 pub fn record_runner_entry_sample(name: &str, body: &Value) {

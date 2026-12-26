@@ -46,8 +46,10 @@ fn unversioned(text: &str) -> String {
 
 /// Pin the wire bytes with turn notes named either way. The dispatched fixture uses
 /// the note switch off; the switch-on bytes are the `-cleared` fixtures.
+/// With `THALAMUS_DESCRIBE_PIN_DIR` the answers are written there instead of compared.
 #[tokio::test]
 async fn every_role_describe_matches_the_pinned_wire_bytes() {
+    let output = std::env::var_os("THALAMUS_DESCRIBE_PIN_DIR").map(std::path::PathBuf::from);
     let f = fixture();
     f.runner.set_turn_system_cleared(false);
     let served = f
@@ -80,7 +82,13 @@ async fn every_role_describe_matches_the_pinned_wire_bytes() {
         ("fallback", describe().to_string()),
         ("fallback-all-limits", describe_with(all_limits).to_string()),
     ] {
-        assert_eq!(unversioned(&now), recorded(name), "{name}");
+        match &output {
+            Some(folder) => {
+                std::fs::create_dir_all(folder).unwrap();
+                std::fs::write(folder.join(format!("{name}.json")), unversioned(&now)).unwrap();
+            }
+            None => assert_eq!(unversioned(&now), recorded(name), "{name}"),
+        }
         check_describe(&serde_json::from_str(&now).unwrap())
             .unwrap_or_else(|error| panic!("{name}'s describe is refused: {error:?}"));
     }

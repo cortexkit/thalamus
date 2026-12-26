@@ -35,6 +35,8 @@ async fn a_finished_run_releases_its_no_choice_log_key() {
 }
 use std::collections::VecDeque;
 
+#[cfg(test)]
+mod after_sleep;
 mod fork_of;
 #[cfg(test)]
 mod request_order;
@@ -93,6 +95,8 @@ pub struct Fake {
     pub calls: Mutex<Vec<(String, String, Value)>>,
     pub scoped_calls: Mutex<Vec<(SessionScope, String, Value)>>,
     pub answer: Mutex<Result<Value, Value>>,
+    /// What routing says about a used-up plan.
+    pub pool_block: Mutex<Result<Value, CallFailure>>,
     pub account_script: Mutex<VecDeque<AccountAnswer>>,
     pub module: Mutex<Option<String>>,
     pub capabilities: Mutex<Option<BTreeSet<String>>>,
@@ -129,6 +133,7 @@ impl Fake {
             answer: Mutex::new(Ok(
                 json!({"account":{"account_id":"a","credential_id":"c"}}),
             )),
+            pool_block: Mutex::new(Ok(json!({"blocked": false}))),
             account_script: Mutex::new(VecDeque::new()),
             module: Mutex::new(Some("router".into())),
             capabilities: Mutex::new(Some(BTreeSet::from(["account_warm_credential".into()]))),
@@ -254,7 +259,9 @@ impl Provider for Fake {
             .unwrap()
             .push((module.into(), method.into(), params.clone()));
         self.changed.notify_one();
-        if method == "budget.release" {
+        if method == "route.pool_block" {
+            self.pool_block.lock().unwrap().clone()
+        } else if method == "budget.release" {
             self.budget_release_reply.lock().unwrap().clone()
         } else if method == "budget.verdict" {
             let reply = self.verdict_reply.lock().unwrap().clone();
@@ -3701,93 +3708,82 @@ async fn a_real_refusal_deletes_and_logs_the_code() {
     assert_eq!(stored(&store), vec![]);
 }
 
-/// An answer that came back but can't be read isn't routing being away, and sending the
-/// same observation again would only get the same answer: it is parked, kept and marked
-/// with why, and the ones behind it are delivered. Health hears how many are parked and
-/// the oldest. The next start tries a parked observation once more: unreadable again, it
-/// stays parked; read, it is deleted and health clears.
+/// A direct reply without an acknowledgement holds the row, not the queue. An unreadable
+/// reply on the next try extends its wait; a racing duplicate still acknowledges it.
 #[tokio::test(start_paused = true)]
-async fn an_unreadable_answer_parks_its_row_while_the_rows_behind_it_are_delivered() {
+async fn an_unacknowledged_direct_report_retries_off_the_queue_under_its_original_id() {
     let log = RoutingLog::default();
     let _capture = crate::test_tracing::enter(log.clone());
     let fake = Fake::new();
     fake.observation_replies.lock().unwrap().extend([
         Ok(json!({"observation":{"duplicate":false}})), // The hand-over start.
-        Ok(json!({"observation":{"id":"o1","duplicate":false}})),
-        Err(CallFailure::Unreadable),
+        Ok(json!({})),                                  // Success envelope, no acknowledgement.
+        Ok(json!({"observation":{"id":"o2","duplicate":false}})),
+        Err(CallFailure::Unreadable), // The first retry of report 1.
+        Ok(json!({"observation":{"id":"o1","duplicate":true}})),
     ]);
-    let store = scratch_store("routing-parked");
+    let store = scratch_store("routing-delayed-acknowledgement");
     let (sink, heard) = parked_sink();
     let (relay, id) = admitted(&fake, &store, Some(sink)).await;
-    for sequence in 1..=4 {
-        relay.report("s", sequence, &exhausted());
-    }
+    relay.report("s", 1, &exhausted());
+    relay.report("s", 2, &exhausted());
+    until(|| sent_event_ids(&fake).len() == 3).await;
+    assert_eq!(sent_event_ids(&fake), [start_id(&fake), id(1), id(2)]);
+    assert!(
+        stored(&store).iter().any(|(event, _)| event == &id(1)),
+        "no early deletion without an acknowledgement"
+    );
     holding(&relay, 1).await;
+    tokio::time::advance(Duration::from_secs(60)).await;
+    until(|| relay.snapshot()["observations"]["parked"] == 2).await;
     assert_eq!(
         sent_event_ids(&fake),
-        std::iter::once(start_id(&fake))
-            .chain([1, 2, 3, 4].map(&id))
-            .collect::<Vec<_>>()
+        [start_id(&fake), id(1), id(2), id(1)]
     );
+    assert_eq!(stored(&store)[0].0, id(1));
+
+    tokio::time::advance(Duration::from_secs(60)).await;
+    tokio::task::yield_now().await;
     assert_eq!(
-        stored(&store),
-        vec![(id(2), Some("unreadable_answer".to_owned()))]
+        sent_event_ids(&fake).len(),
+        4,
+        "the second retry waits longer"
     );
-    let parked = format!(
-        "1 routing observations parked; first {} (unreadable_answer)",
-        id(2)
+    tokio::time::advance(Duration::from_secs(60)).await;
+    holding(&relay, 0).await;
+    assert_eq!(
+        sent_event_ids(&fake),
+        [start_id(&fake), id(1), id(2), id(1), id(1)]
     );
-    assert_eq!(heard.lock().unwrap().last(), Some(&Some(parked.clone())));
+    until(|| heard.lock().unwrap().last() == Some(&None)).await;
+    assert_eq!(stored(&store), vec![]);
+
+    // A daemon timeout still takes the existing short retry and holds FIFO order.
+    fake.observation_replies
+        .lock()
+        .unwrap()
+        .push_back(Err(CallFailure::Daemon(json!({"code":"module_timeout"}))));
+    relay.report("s", 3, &exhausted());
+    relay.report("s", 4, &exhausted());
+    holding(&relay, 0).await;
+    assert_eq!(&sent_event_ids(&fake)[5..], [id(3), id(3), id(4)]);
+    assert_eq!(relay.snapshot()["observations"]["away"], 1);
+
+    *fake.observation_answer.lock().unwrap() = Err(CallFailure::Unreadable);
+    relay.report("s", 5, &exhausted());
+    until(|| relay.snapshot()["observations"]["parked"] == 3).await;
+    tokio::time::advance(Duration::from_secs(24 * 60 * 60)).await;
+    holding(&relay, 0).await;
+    assert_eq!(stored(&store), vec![]);
+    assert_eq!(sent_event_ids(&fake).last(), Some(&id(5)));
+    until(|| !log.warnings("account_limit_exhausted").is_empty()).await;
     assert_eq!(
         log.warnings("account_limit_exhausted"),
         vec![(
-            "account observation would meet the same answer again; parked until the next start"
-                .to_owned(),
-            id(2)
+            "account observation lost after a day without a usable acknowledgement".to_owned(),
+            id(5)
         )]
     );
-    assert_eq!(
-        relay.snapshot()["observations"],
-        observations(json!({"total":5,"sent":4,"parked":1,"held":1}))
-    );
-    // This run never tries it again: a later observation is sent, the parked one isn't.
-    relay.report("s", 5, &exhausted());
-    holding(&relay, 1).await;
-    assert_eq!(
-        sent_event_ids(&fake),
-        std::iter::once(start_id(&fake))
-            .chain([1, 2, 3, 4, 5].map(&id))
-            .collect::<Vec<_>>()
-    );
-    drop(relay);
-
-    // The next start tries it once more, and its answer is unreadable again.
-    let again = Fake::new();
-    again
-        .observation_replies
-        .lock()
-        .unwrap()
-        .push_back(Err(CallFailure::Unreadable));
-    let (sink, heard) = parked_sink();
-    let restarted = Relay::open(again.clone(), store.clone(), Some(sink)).unwrap();
-    assert_eq!(heard.lock().unwrap().first(), Some(&Some(parked.clone())));
-    until(|| restarted.snapshot()["observations"]["parked"] == 1).await;
-    assert_eq!(sent_event_ids(&again), vec![id(2)]);
-    assert_eq!(
-        stored(&store),
-        vec![(id(2), Some("unreadable_answer".to_owned()))]
-    );
-    assert_eq!(heard.lock().unwrap().last(), Some(&Some(parked)));
-    drop(restarted);
-
-    // A start whose routing can read the answer delivers it, and health clears.
-    let fixed = Fake::new();
-    let (sink, heard) = parked_sink();
-    let restarted = Relay::open(fixed.clone(), store.clone(), Some(sink)).unwrap();
-    holding(&restarted, 0).await;
-    assert_eq!(sent_event_ids(&fixed), vec![id(2)]);
-    assert_eq!(heard.lock().unwrap().last(), Some(&None));
-    assert_eq!(stored(&store), vec![]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -4179,7 +4175,7 @@ async fn a_fork_admission_asks_for_the_heads_account_and_is_released_on_its_own(
             model: "opus",
             conversation_key: "fork:k",
             admission_id: "fork:a",
-            requested: &requested,
+            requested: Some(&requested),
         })
         .await;
     assert_eq!(
@@ -4232,10 +4228,10 @@ async fn a_fork_admission_asks_for_the_heads_account_and_is_released_on_its_own(
                 model: "opus",
                 conversation_key: "fork:k",
                 admission_id: "fork:b",
-                requested: &requested,
+                requested: Some(&requested),
             })
             .await,
-        ForkAdmission::Refused("account_hold".into())
+        ForkAdmission::Refused(json!({"code": "account_hold"}))
     );
     *fake.answer.lock().unwrap() =
         Ok(json!({"account":{"account_id":"a","credential_id":"c"},"service_tier_chosen":"fast"}));
@@ -4247,7 +4243,7 @@ async fn a_fork_admission_asks_for_the_heads_account_and_is_released_on_its_own(
             model: "opus",
             conversation_key: "fork:k",
             admission_id: "fork:c",
-            requested: &requested,
+            requested: Some(&requested),
         })
         .await
     else {
@@ -4694,6 +4690,7 @@ fn each_account_event_builds_its_run_error() {
             provider_code: "account_limit_exhausted",
             retry_after_secs: Some(120.0),
             limit_window: Some("seven_day".into()),
+            cause: None,
             withheld: true,
         }),
         json!({"class": "transient",
@@ -4707,6 +4704,7 @@ fn each_account_event_builds_its_run_error() {
             provider_code: "account_selection_refused",
             retry_after_secs: Some(30.0),
             limit_window: None,
+            cause: None,
             withheld: true,
         }),
         json!({"class": "transient",
@@ -4720,6 +4718,7 @@ fn each_account_event_builds_its_run_error() {
             provider_code: "account_selection_final",
             retry_after_secs: Some(60.0),
             limit_window: None,
+            cause: None,
             withheld: true,
         }),
         json!({"class": "permanent",
@@ -4750,6 +4749,7 @@ fn each_account_event_builds_its_run_error() {
             provider_code: "auth_required",
             retry_after_secs: None,
             limit_window: None,
+            cause: None,
             withheld: true,
         }),
         json!({"class": "auth_required",
@@ -4904,6 +4904,7 @@ async fn account_events_build_a_run_error_only_when_they_explain_its_end() {
             provider_code: "account_limit_exhausted",
             retry_after_secs: Some(30.0),
             limit_window: Some("seven_day".into()),
+            cause: None,
             withheld: true,
         })
     );
@@ -4919,6 +4920,7 @@ async fn account_events_build_a_run_error_only_when_they_explain_its_end() {
             provider_code: "account_limit_exhausted",
             retry_after_secs: Some(5.0),
             limit_window: None,
+            cause: None,
             withheld: true,
         })
     );
@@ -4948,6 +4950,7 @@ async fn account_events_build_a_run_error_only_when_they_explain_its_end() {
             provider_code: "auth_required",
             retry_after_secs: None,
             limit_window: None,
+            cause: None,
             withheld: true,
         })
     );

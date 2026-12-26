@@ -1,0 +1,42 @@
+{
+  "result": {
+    "harnesses": [
+      {
+        "can_install": true,
+        "download_bytes": 4,
+        "harness": "claude-code",
+        "sign_ins": [
+          "oauth:anthropic"
+        ],
+        "state": "not_installed"
+      },
+      {
+        "can_install": true,
+        "harness": "antigravity",
+        "sign_ins": [
+          "antigravity:google"
+        ],
+        "state": "not_installed"
+      },
+      {
+        "can_install": false,
+        "harness": "opencode",
+        "sign_ins": [],
+        "state": "not_installed"
+      },
+      {
+        "can_install": true,
+        "download_bytes": 16000000,
+        "harness": "pi",
+        "label": "verified",
+        "path": "/fixture/npm/bin/pi",
+        "received_bytes": 100,
+        "sign_ins": [],
+        "source": "person",
+        "state": "installing",
+        "total_bytes": 16000000,
+        "version": "1.11.0"
+      }
+    ]
+  }
+}

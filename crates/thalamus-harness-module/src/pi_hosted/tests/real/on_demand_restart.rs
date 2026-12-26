@@ -17,6 +17,98 @@ pub(super) fn boot(rig: &Rig) -> Hosted {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
+async fn real_pi_plan_pause_resumes_the_request_after_a_tool() {
+    let rig = rig().await;
+    assert_eq!(
+        run(args(&[
+            "remove",
+            "--data",
+            rig.data.to_str().unwrap(),
+            "--name",
+            "demo"
+        ])),
+        0
+    );
+    let agent = crate::pi_hosted::sessions::prepare_agent(&rig.data, None).unwrap();
+    std::fs::write(
+        agent.join("models.json"),
+        probe_models(rig.mock.1).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        agent.join("settings.json"),
+        json!({
+            "defaultProvider":"probe", "defaultModel":"probe", "compaction":{"enabled":false},
+            "cacheWarming":"off", "retry":{"enabled":false}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut owner = crate::runner::stand_in::owner();
+    owner.identity.harness = "pi".into();
+    owner.identity.session = "on-demand-plan-pause".into();
+    owner.set_folder(rig.data.parent().unwrap().join("work"));
+    owner.stamp.as_mut().unwrap().kind = subc_protocol::scope::ScopeKind::Head;
+    let hosted = boot(&rig);
+    let runner = open_tests::runner(&rig.f);
+    runner.set_plan_pauses(true);
+    let provider = open_tests::provider(&rig.f);
+    let mut plan = open_tests::head_plan(false, false, false);
+    provider.no_argument_probes(&mut plan, "aft");
+    let turn = open_tests::went_out(&runner, &owner, &json!({"send_id":"plan-wait", "prompt":"NO_PROPERTIES_PROBE PI_PLAN_PAUSE SAYS:The same answer continued on Pi.",
+        "plan":plan, "model":{"provider":"probe", "model":"probe"}})).await;
+    let run = &turn["run_id"];
+    let paused = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let status = open_tests::call_as(&runner, &owner, "run.status", json!({"run_id": run}))
+                .await
+                .unwrap();
+            if status["state"] != "active" {
+                break status;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("Pi did not report the refusal");
+    assert_eq!(paused["state"], "paused", "{paused}");
+    assert_eq!(paused["reason"], "account_limit");
+    let requests = || {
+        open_tests::captures(rig.mock.1)
+            .into_iter()
+            .map(|mut capture| capture["body"]["messages"].take())
+            .filter(|messages| {
+                messages.to_string().contains("PI_PLAN_PAUSE")
+                    && messages.as_array().is_some_and(|messages| {
+                        messages
+                            .last()
+                            .is_some_and(|message| message["role"] == "tool")
+                    })
+            })
+            .collect::<Vec<_>>()
+    };
+    let before = requests();
+    assert_eq!(before.len(), 1, "{before:?}");
+    runner.advance_clock_for_test(301_000);
+    runner.sweep().await;
+    let done = ended(&runner, &owner, run, 60).await;
+    assert_eq!(done["state"], "completed", "{done}");
+    assert_eq!(requests(), [before[0].clone(), before[0].clone()]);
+    let page = runner
+        .dispatch(&owner, br#"{"method":"session.read","params":{}}"#)
+        .await
+        .unwrap();
+    assert!(!page.contains("PROBE_PI_PLAN_LIMIT"), "{page}");
+    assert_eq!(
+        page.matches("The same answer continued on Pi.").count(),
+        2,
+        "the user prompt and one answer: {page}"
+    );
+    hosted.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a real Pi install (PI_BIN), Node and python3; also runs on the macOS restart-survival builder"]
 async fn real_pi_session_turn_survives_module_restart() {
     let mut rig = rig().await;

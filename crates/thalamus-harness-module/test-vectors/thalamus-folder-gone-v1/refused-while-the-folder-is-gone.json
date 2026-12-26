@@ -1,0 +1,9 @@
+{
+  "code": "invalid_params",
+  "detail": {
+    "field": "scope",
+    "path": "/tmp/project",
+    "problem": "workdir_missing"
+  },
+  "message": "This chat's folder isn't on this computer: /tmp/project"
+}

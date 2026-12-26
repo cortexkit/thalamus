@@ -150,7 +150,7 @@ pub struct FakeProvider {
     pub handed_back_wake: tokio::sync::Notify,
     /// Per module, its answer to `tool.stop_session`; `{"items": []}` when absent.
     pub stop_replies: Mutex<BTreeMap<String, Value>>,
-    /// Modules that never answer `tool.stop_session`.
+    /// Modules that don't answer `tool.stop_session` for as long as they are in here.
     pub stop_hangs: Mutex<BTreeSet<String>>,
     /// While set, a catalog request (a plan item's tools or system text) waits for a
     /// permit, so a test can act while admission fetches.
@@ -896,14 +896,12 @@ impl Route for FakeRoute {
             return Ok(answer);
         }
         if body["name"] == "tool.stop_session" {
-            if self
-                .provider
-                .stop_hangs
-                .lock()
-                .unwrap()
-                .contains(&self.module)
-            {
-                std::future::pending::<()>().await;
+            let hangs = || {
+                let hanging = self.provider.stop_hangs.lock().unwrap();
+                hanging.contains(&self.module)
+            };
+            while hangs() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
             return Ok(self
                 .provider
@@ -1198,6 +1196,7 @@ impl Provider for ProviderHandle {
         let declared = match capability {
             cortexkit_role_tool_provider::CALL_YIELD_V1 => &self.0.call_yield,
             cortexkit_role_tool_provider::STOP_SESSION_V1 => &self.0.stop_session,
+            cortexkit_role_tool_provider::PROVIDES => &self.0.modules,
             cortexkit_role_tool_provider::HELD_RELEASE_V1 => {
                 return Ok(self
                     .0

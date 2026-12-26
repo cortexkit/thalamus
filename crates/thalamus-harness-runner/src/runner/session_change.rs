@@ -1123,6 +1123,7 @@ impl Runner {
                 &Value::Object(request.plan.clone()),
                 &session.harness,
                 &session.project_root,
+                false,
             )
             .await?;
         // A change replaces the tools, the system text and the plan's senders. It may add
@@ -1390,7 +1391,8 @@ impl Runner {
         }
         // So does the selected model: a changed `plan.model` governs the next run, with
         // no wait for a tools or text rebuild. An unchanged or absent one records nothing.
-        if session.head_selection.plan_accepted(plan_model, self.now()) {
+        let another_model = session.head_selection.plan_accepted(plan_model, self.now());
+        if another_model {
             tracing::info!(target: "runner", session = %session.session, generation = request.generation, model = ?session.head_selection.current, "a plan change selected the session's model");
         }
         if session.change.pending.is_none() || session.change.pending_since_ms.is_none() {
@@ -1432,6 +1434,9 @@ impl Runner {
                         self.now(),
                     )?;
                     tx.put_output_ref_catalog(&catalog, &admitted.reference_slots)?;
+                    if another_model {
+                        super::head_selection::take_choice(tx, session)?;
+                    }
                     Self::fork_callers_accepted(tx, &session.harness, &request.plan)
                 },
             )?
@@ -1439,6 +1444,7 @@ impl Runner {
                 Refusal::transient("session vanished while a plan change was fetched")
             })?;
         self.fork_revoked(&session.harness, &revoked);
+        self.plan_looks.now(&session_ref);
         // Who may read the session changed with this write: an open subscription is woken
         // to check its reader against the new plan, and one the plan dropped ends here.
         self.store.window_changed(&session_ref);
@@ -2095,6 +2101,7 @@ impl Runner {
                 self.end_run_before_delivery(
                     session_ref,
                     &send.run_id,
+                    cortexkit_role_llm_runner::send::REASON_START_REFUSED,
                     cortexkit_role_llm_runner::run::RunError::new(class, reason, class),
                 )?;
                 Ok(false)
@@ -2178,6 +2185,8 @@ impl Runner {
             Some(&pending.plan_identity),
             pending.generation,
         );
+        let previous_word =
+            super::turn_end_stamp::plan_reply(&session).and_then(|reply| reply.turn_end_word);
         session.plan_identity = Some(pending.plan_identity.clone());
         session.senders = pending.senders.clone();
         session.readers = pending.readers.clone();
@@ -2270,14 +2279,18 @@ impl Runner {
             cortexkit_role_llm_runner::capabilities::RICH_UI_STAMP,
         );
         let reply_method_enabled = super::reply_method::enabled(&session.harness);
+        let word = super::turn_end_stamp::from_applied_word(pending.turn_end_word.as_ref());
+        let word_changed = self.serves_turn_end_stamps() && previous_word != word;
         // Reserve the display position without holding the display lock across the
         // store write. The next step cannot start until this apply returns.
         let order = mid_run
             .as_ref()
-            .filter(|_| rich_ui_enabled || reply_method_enabled)
+            .filter(|_| rich_ui_enabled || reply_method_enabled || word_changed)
             .map(|_| self.next_display_order(session_ref));
         let (floored, stamp_control) = self.store.write(session_ref, |tx| {
-            use cortexkit_role_llm_runner::live::{LiveEvent, ReplyMethodChanged, RichUiChanged};
+            use cortexkit_role_llm_runner::live::{
+                LiveEvent, ReplyMethodChanged, RichUiChanged, TurnEndWordChanged,
+            };
 
             let mut stamp_control = None;
             if let Some((applied, ordinal)) = &mid_run {
@@ -2302,7 +2315,17 @@ impl Runner {
                         reply_method: pending.reply_method,
                     });
                 }
-                if rich_ui_changed || method_changed {
+                let stamp_changed = run
+                    .turn_end_stamp
+                    .as_deref()
+                    .and_then(|stamp| stamp.latest())
+                    != word.as_ref();
+                if stamp_changed {
+                    run.turn_end_stamp
+                        .get_or_insert_with(Default::default)
+                        .change(*ordinal, word.clone());
+                }
+                if rich_ui_changed || method_changed || stamp_changed {
                     tx.put_run_state(&applied.run_id, &run)?;
                 }
                 if let Some(order) = order {
@@ -2314,7 +2337,16 @@ impl Runner {
                     });
                     // These controls are the first events in the batch. Fence at the
                     // last one so a page split cannot deliver words between them.
-                    for (index, event) in rich.into_iter().chain(method).enumerate() {
+                    let closing_word = word
+                        .clone()
+                        .filter(|_| word_changed)
+                        .map(|word| LiveEvent::TurnEndWordChanged(TurnEndWordChanged::new(word)));
+                    for (index, event) in rich
+                        .into_iter()
+                        .chain(method)
+                        .chain(closing_word)
+                        .enumerate()
+                    {
                         let wal_seq = tx.first_event(json!({"event": event, "_order": order}))?;
                         stamp_control = Some((wal_seq, index as u64));
                     }

@@ -1,6 +1,6 @@
 use super::spend_check::{BudgetDenial, Question, SpendPause, SpendPauseRef, Stop};
 use super::*;
-use crate::routing::{Choice, Reasked, ReaskedChoice, Relay, VERDICT_WAIT};
+use crate::routing::{Choice, PlacedHold, Reasked, ReaskedChoice, Relay, VERDICT_WAIT};
 use cortexkit_role_budget::{SpendLimitReached, Verdict};
 use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
@@ -106,7 +106,7 @@ pub enum Grant {
     },
     Verdict {
         ordinal: u64,
-        question: Question,
+        question: Box<Question>,
     },
 }
 
@@ -315,10 +315,31 @@ impl Runner {
                 }
                 Ok(())
             })?,
-            Answer::Verdict(question, ordinal) => self.store.write(session, |tx| {
+            Answer::Ended(error) => self.store.write(session, |tx| {
                 if let Some(mut run) = current(tx)? {
-                    allow(&mut run, now, Grant::Verdict { ordinal, question })?;
+                    run.error = Some(json!(error));
+                    super::restart::end(tx, &mut run, now, "error", None)?;
+                }
+                Ok(())
+            })?,
+            Answer::Verdict(question, ordinal, placed) => self.store.write(session, |tx| {
+                if let Some(mut run) = current(tx)? {
+                    if let Some(hold) = &placed {
+                        super::spend_holds::install_selection_hold(
+                            tx,
+                            &mut run,
+                            Some(hold),
+                            question.credential_id().unwrap_or_default(),
+                        )?;
+                    }
+                    let grant = Grant::Verdict {
+                        ordinal,
+                        question: Box::new(question),
+                    };
+                    allow(&mut run, now, grant)?;
                     tx.put_run_state(&run.run_id, &run)?;
+                } else if let Some(hold) = &placed {
+                    tx.owe_budget_release(hold, asked.scope.as_ref())?;
                 }
                 Ok(())
             })?,
@@ -395,6 +416,9 @@ impl Runner {
         if !applicable {
             return Ok(None);
         }
+        if self.held(session) && run.is_waiting_for_restart() {
+            return Err(Stop::Paused(grant.refusal.clone()));
+        }
         let request = request.ok_or_else(|| Stop::Paused(grant.refusal.clone()))?;
         if grant.request.is_some() {
             return Ok(Some(grant.kind.clone()));
@@ -417,6 +441,9 @@ impl Runner {
                 else {
                     return Ok(Err(Stop::RunEnded));
                 };
+                if super::hold::in_store(tx)? {
+                    return Ok(Err(Stop::Paused(grant.refusal.clone())));
+                }
                 match grant.applicable(Some(request), main, plugin) {
                     Err(stop) => return Ok(Err(stop)),
                     Ok(false) => return Ok(Ok(None)),
@@ -490,7 +517,10 @@ fn allow(run: &mut RunRecord, now: u64, kind: Grant) -> rusqlite::Result<()> {
 enum Answer {
     None,
     Denied(SpendPause),
-    Verdict(Question, u64),
+    Ended(Box<cortexkit_role_llm_runner::run::RunError>),
+    /// The allowed question, its step, and the hold that the owner placed for it, when the run
+    /// had none.
+    Verdict(Question, u64, Option<PlacedHold>),
     Routing(Box<ReaskedChoice>),
 }
 
@@ -507,11 +537,25 @@ async fn ask(
             .budget_verdict(
                 run.scope.as_ref(),
                 &pause.question,
+                run.refuses_limit,
                 tokio::time::Instant::now() + VERDICT_WAIT,
             )
             .await
         {
-            Some(Verdict::Allow { .. }) => Answer::Verdict(pause.question.clone(), pause.ordinal),
+            Some(Verdict::Allow {
+                hold_id,
+                hold_expires_at_ms,
+            }) => {
+                let placed = hold_id
+                    .zip(hold_expires_at_ms)
+                    .filter(|_| run.budget_hold.is_none())
+                    .map(|(hold_id, expires_at_ms)| PlacedHold {
+                        hold_id,
+                        expires_at_ms,
+                        admission_id: pause.question.request_id().to_owned(),
+                    });
+                Answer::Verdict(pause.question.clone(), pause.ordinal, placed)
+            }
             Some(Verdict::Refuse { limit, .. }) => {
                 Answer::Denied(SpendPause::Verdict(super::spend_check::VerdictPause {
                     spend_limit: SpendLimitReached::new(limit),
@@ -554,6 +598,7 @@ async fn ask(
                 .await
             {
                 Some(Reasked::Chosen(choice)) => Answer::Routing(choice),
+                Some(Reasked::Ended(error)) => Answer::Ended(error),
                 Some(Reasked::Denied(spend_limit)) => {
                     let mut pause = pause.clone();
                     pause.denial.spend_limit = spend_limit;

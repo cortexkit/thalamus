@@ -27,7 +27,7 @@ pub(super) fn copy_store(from: &Path, to: &Path) {
 
 /// The database and its log. The shared-memory file holds only readers' marks, and an
 /// OpenCode that is asked for its version puts folders of its own beside them.
-fn digests(store: &Path) -> Vec<(String, String)> {
+pub(super) fn digests(store: &Path) -> Vec<(String, String)> {
     let mut files: Vec<_> = fs::read_dir(store)
         .unwrap()
         .map(|entry| entry.unwrap().path())

@@ -79,11 +79,44 @@ impl Runner {
         session: &SessionRecord,
         send: &SendRecord,
     ) -> Result<bool, Error> {
+        if self.stops_everything(session_ref) {
+            return Ok(false);
+        }
+        // A plan-paused run still owns its turn even if the host looks idle. Don't check or
+        // offer the next prompt until that run resumes and ends.
+        if self.takes_plan_pauses()
+            && self.store.snapshot(session_ref, |tx| {
+                Ok(tx
+                    .live_runs_on::<super::read::RunMeta>(&session.lineage)?
+                    .iter()
+                    .any(|run| run.plan_pause().is_some()))
+            })?
+        {
+            return Ok(false);
+        }
+        if self.held(session_ref) {
+            // A later send may still join the turn whose prompt has already gone out.
+            return self.store.snapshot(session_ref, |tx| {
+                let Some(run) = tx.run_summary::<super::read::RunMeta>(&send.run_id)? else {
+                    return Ok(false);
+                };
+                if run.send_id == send.send_id || run.terminal() {
+                    return Ok(false);
+                }
+                if run.state == "pending" {
+                    return tx
+                        .send::<SendRecord>(&run.send_id)?
+                        .map_or(Ok(false), |starter| super::hold::handed_in(tx, &starter));
+                }
+                Ok(run.state == "active" && !super::hold::paused_in(tx, &run.run_id)?)
+            });
+        }
         // The fence is for held-host recovery. Hosts without a holder keep their
         // existing paths; Claude Code already hands its starts over one at a time.
-        if !self
-            .host_for(session)?
-            .holder_managed(session.content.as_ref())
+        if session.hold.is_none()
+            && !self
+                .host_for(session)?
+                .holder_managed(session.content.as_ref())
         {
             return Ok(true);
         }
@@ -106,6 +139,14 @@ impl Runner {
                 if run.state != "pending" {
                     return Ok(false);
                 }
+            }
+            if session.hold.is_some()
+                && tx
+                    .live_runs::<RunRecord>()?
+                    .iter()
+                    .any(super::hold::waiting_run)
+            {
+                return Ok(false);
             }
             let sends = tx.live_sends_on(&session.lineage)?;
             Ok(self
