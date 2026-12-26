@@ -297,10 +297,12 @@ deletion rule below.
   sequence. A copy with no loss keeps its incarnation.
 - **Sessions.** `payer_session` is written for the hosts the module configuration's
   `payer.declare` names ([module surface](module-surface.md#21-configuration);
-  `claude_code`, `opencode`, and `pi` by default): in the runner write that records a
-  session with its host session (created, adopted or relaunched), and at start for every session already
+  `claude_code`, `opencode`, and `pi` by default): right after the commit of the runner
+  write that records a session with its host session (created, adopted or relaunched),
+  before that write returns, and at start for every session already
   recorded, so it exists before the session's first request goes out, and a host added
-  to the setting has its live sessions declared at the start that adds it.
+  to the setting has its live sessions declared at the start that adds it. A runner write
+  that is rolled back changes neither the declaration nor which sessions count as ended.
   `harness` is the step feed's host name (`claude-code`, `opencode`, `pi`), `session`
   the host's own session id, `owner_principal` the attested owner. Rows of a host the
   setting leaves out are written all the same.

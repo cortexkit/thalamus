@@ -617,6 +617,9 @@ pub struct Tx<'a> {
     /// The payer store, on a write the store opened while it is open: a session record
     /// written declares its session there, and a stored step is matched to its payer row.
     payer: Option<&'a crate::payer::Payer>,
+    /// What the session record this transaction wrote last says of the session's payer. The
+    /// payer store learns of it once the transaction has committed.
+    payer_observed: std::cell::RefCell<Option<crate::payer::Observed>>,
 }
 
 /// What a step's hint takes from the session's record, kept for the next step the same
@@ -712,6 +715,7 @@ impl<'a> Tx<'a> {
             transport: Default::default(),
             hinted_session: Default::default(),
             payer: None,
+            payer_observed: Default::default(),
         }
     }
 
@@ -1053,10 +1057,13 @@ impl Tx<'_> {
         if native != native_sessions::Association::of(&old) {
             *self.native_session.borrow_mut() = Some(native);
         }
-        // The payer store learns of the session in the write that records it with its host
-        // session, so its declaration is written before any request of it goes out.
-        if let Some(payer) = self.payer {
-            payer.observe(self.session_ref, &next);
+        // The write can still be rolled back, so what the record says of the session's payer
+        // waits here for the commit.
+        if self.payer.is_some() {
+            if let Some(observed) = crate::payer::Observed::of(&next) {
+                let mut waiting = self.payer_observed.borrow_mut();
+                *waiting = Some(observed.after(waiting.take()));
+            }
         }
         Ok(())
     }
@@ -1882,6 +1889,7 @@ impl Store {
                     transport: Default::default(),
                     hinted_session: Default::default(),
                     payer: None,
+                    payer_observed: Default::default(),
                 }
                 .rebuild_projections(&lineage, count)
             })?;
@@ -2196,6 +2204,7 @@ impl Store {
                     transport: Default::default(),
                     hinted_session: Default::default(),
                     payer: payer.as_deref(),
+                    payer_observed: Default::default(),
                 };
                 let result = if harness_release {
                     super::harness_move::retiring_source(tx, session_ref, || f(&mut handle))
@@ -2237,6 +2246,7 @@ impl Store {
                     None
                 };
                 let touched = handle.session_record_changes.take();
+                let payer_observed = handle.payer_observed.take();
                 budget_release_added.set(handle.budget_release_added.get());
                 let appended = handle.flush()?;
                 let session_records = self.session_record_commit(touched);
@@ -2250,6 +2260,10 @@ impl Store {
                         next,
                     )
                 });
+                let payer_change = payer
+                    .as_deref()
+                    .zip(payer_observed)
+                    .map(|(payer, observed)| payer.commit(session_ref, observed));
                 // The session-event notices' bodies are stored here, in this transaction,
                 // so nothing after the commit stores them; the publisher's queue stays
                 // locked until they are queued after the commit (`Publisher::stage`).
@@ -2275,6 +2289,7 @@ impl Store {
                     native,
                     refusal,
                     session_records,
+                    payer_change,
                 ))
             })
             .map_err(|error| match frozen {
@@ -2290,12 +2305,14 @@ impl Store {
             native,
             refusal,
             session_records,
+            payer_change,
         ) = result?;
         #[cfg(any(test, feature = "test-seams"))]
         pause::at(pause::Point::WriteCommitted);
         // The step right after the commit: it releases every guard this transaction
-        // took (`session_records`, `native`, `refusal` and the publisher's queue) and
-        // never takes the store. Its order is the order these took effect in before.
+        // took (`session_records`, `native`, `refusal`, `payer_change` and the publisher's
+        // queue) and never takes the store. Its order is the order these took effect in
+        // before.
         for (mid, harness) in block_order_mismatches.into_inner() {
             self.block_order_mismatch(session_ref, &mid, harness);
         }
@@ -2318,8 +2335,9 @@ impl Store {
             self.event_prune.raise(session_ref);
         }
         self.written.mark(session_ref);
-        for lease in launch_commits.into_inner() {
-            lease.committed();
+        let payer_changed = payer_change.is_some();
+        if let Some(committed) = payer_change {
+            committed.publish();
         }
         // The transaction has committed. Queueing never waits on the bus or the store.
         if let Some((staged, missing)) = notices {
@@ -2337,7 +2355,16 @@ impl Store {
         // The caller releases the guards it carried out of the transaction.
         let value = after_commit(value);
         // The tail: no guard taken in the transaction is held from here on, so this may
-        // take the store's writer again (routing's outbox, when a run ended).
+        // take the payer store's writer, or this store's again (routing's outbox, when a
+        // run ended).
+        if let Some(payer) = payer.as_ref().filter(|_| payer_changed) {
+            payer.declare_known(session_ref);
+        }
+        // A committed launch may send the session's first request, so it goes on only once
+        // the session is declared.
+        for lease in launch_commits.into_inner() {
+            lease.committed();
+        }
         self.finish_routing(session_ref, answered, finished);
         self.prepare_next_fold(session_ref, ended);
         if let Some(payer) = &payer {
@@ -2375,11 +2402,11 @@ impl Store {
         // before anything reaches the journal, where the next open would replay it.
         // No fence check is added here, which is why the workspace requires 0.4.1: in
         // 0.4.0 `remove` appended first and did not fence the erase.
+        let payer = self.payer.read().unwrap_or_else(|p| p.into_inner()).clone();
         let mut out = None;
         let line_changed = std::cell::Cell::new(false);
         let event_anchor = std::cell::Cell::new(false);
         let budget_release_added = std::cell::Cell::new(false);
-        let payer = self.payer.read().unwrap_or_else(|p| p.into_inner()).clone();
         let timing = WriterTiming::new(session_ref);
         // Within the erase: when the retirement's own work ends, and when the batched
         // writes it left are flushed, so a long erase names which of the three took it.
@@ -2419,6 +2446,7 @@ impl Store {
                     transport: Default::default(),
                     hinted_session: Default::default(),
                     payer: payer.as_deref(),
+                    payer_observed: Default::default(),
                 };
                 let value = f(&mut handle)?;
                 work_ended.set(Some(std::time::Instant::now()));
@@ -2444,6 +2472,7 @@ impl Store {
                     handle.turns_reread.get(),
                 );
                 let touched = handle.session_record_changes.take();
+                let payer_observed = handle.payer_observed.take();
                 budget_release_added.set(handle.budget_release_added.get());
                 let appended = handle.flush()? || lifetime;
                 flushed.set(Some(std::time::Instant::now()));
@@ -2457,6 +2486,10 @@ impl Store {
                     )
                 });
                 let refusal = (refusal_index, refusal);
+                let payer_change = payer
+                    .as_deref()
+                    .zip(payer_observed)
+                    .map(|(payer, observed)| payer.commit(session_ref, observed));
                 out = Some((
                     value,
                     appended,
@@ -2464,6 +2497,7 @@ impl Store {
                     native,
                     refusal,
                     session_records,
+                    payer_change,
                 ));
                 Ok(())
             })
@@ -2502,6 +2536,7 @@ impl Store {
             native,
             (mut refusal_index, refusal),
             session_records,
+            payer_change,
         ) = out.expect("a removal that committed ran its erase");
         if let Some(committed) = session_records {
             committed.publish();
@@ -2511,8 +2546,15 @@ impl Store {
         }
         refusal_index.update(session_ref, refusal);
         drop(refusal_index);
+        let payer_changed = payer_change.is_some();
+        if let Some(committed) = payer_change {
+            committed.publish();
+        }
         // Every guard the removal took inside its transaction is released above, so the
         // tail may take the store's writer again, as [`Store::write`]'s does.
+        if let Some(payer) = payer.as_ref().filter(|_| payer_changed) {
+            payer.declare_known(session_ref);
+        }
         self.finish_routing(session_ref, answered, finished);
         self.prepare_next_fold(session_ref, ended);
         if let Some(payer) = &payer {
@@ -2799,6 +2841,7 @@ impl Store {
             transport: Default::default(),
             hinted_session: Default::default(),
             payer: None,
+            payer_observed: Default::default(),
         }
     }
 

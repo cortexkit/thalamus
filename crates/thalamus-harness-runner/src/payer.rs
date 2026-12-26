@@ -3,10 +3,11 @@
 //! for the schema, admission and run attribution, and deletion rule.
 //!
 //! - **Sessions.** A session of a host listed in the user setting `payer.declare` is
-//!   declared (`payer_session`) before its first request goes out: in the runner write
-//!   that records it with its host session (created, adopted or relaunched), and at start
-//!   for every session that already exists, so a host added to the setting has its live
-//!   sessions declared at the start that adds it.
+//!   declared (`payer_session`) before its first request goes out: as soon as the runner
+//!   write that records it with its host session (created, adopted or relaunched) has
+//!   committed, before that write returns, and at start for every session that already
+//!   exists, so a host added to the setting has its live sessions declared at the start
+//!   that adds it.
 //! - **Rows.** One `payer_record` per physical request that reached the provider. The
 //!   Claude Code gateway reports each request it forwarded; OpenCode 2's and Pi's auth
 //!   plugins report theirs through the routing accessor (`billing` reports). The runner
@@ -23,7 +24,7 @@ use std::{
     collections::{HashMap, HashSet},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard,
     },
     time::Duration,
 };
@@ -88,11 +89,92 @@ pub struct Known {
     pub declared: bool,
 }
 
+/// What a runner session record says of its session's payer: read from the record as it is
+/// written, and taken over into [`Payer::sessions`] once that write has committed.
+pub(crate) struct Observed {
+    harness: &'static str,
+    /// The host's own session id. A host being relaunched has none until it is back.
+    session: Option<String>,
+    owner: Option<String>,
+    done: bool,
+}
+
+impl Observed {
+    /// `None` for a host whose requests the module doesn't see.
+    pub(crate) fn of(record: &Value) -> Option<Self> {
+        Some(Self {
+            harness: record["harness"].as_str().and_then(feed_name)?,
+            session: record["host"]["native_id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned),
+            owner: owner_principal(&record["owner"]),
+            done: !record["expired_at"].is_null() || !record["ended_reason"].is_null(),
+        })
+    }
+
+    pub(crate) fn session(&self) -> Option<&str> {
+        self.session.as_deref()
+    }
+
+    /// This record, written after `earlier` in the same transaction: it keeps the host
+    /// session `earlier` named when it names none itself.
+    pub(crate) fn after(mut self, earlier: Option<Self>) -> Self {
+        self.session = self
+            .session
+            .or_else(|| earlier.and_then(|earlier| earlier.session));
+        self
+    }
+
+    fn apply(self, session_ref: &str, sessions: &mut HashMap<String, Known>) {
+        // A session whose host is being relaunched keeps the id it had.
+        let Some(session) = self
+            .session
+            .or_else(|| sessions.get(session_ref).map(|known| known.session.clone()))
+        else {
+            return;
+        };
+        let known = sessions.entry(session_ref.to_owned()).or_insert(Known {
+            harness: self.harness,
+            session: session.clone(),
+            owner: self.owner.clone(),
+            done: self.done,
+            declared: false,
+        });
+        if known.session != session || known.owner != self.owner {
+            known.declared = false;
+        }
+        known.session = session;
+        known.owner = self.owner;
+        known.done = self.done;
+    }
+}
+
+/// A runner write's change to the known sessions, with their map locked across the write's
+/// commit, so changes take effect in commit order. Dropped with a write that didn't commit,
+/// it changes nothing.
+pub(crate) struct Commit<'a> {
+    sessions: MutexGuard<'a, HashMap<String, Known>>,
+    session_ref: &'a str,
+    observed: Observed,
+}
+
+impl Commit<'_> {
+    /// Take the change over once the write has committed, and release the map. The caller
+    /// then declares the session ([`Payer::declare_known`]).
+    pub(crate) fn publish(mut self) {
+        self.observed.apply(self.session_ref, &mut self.sessions);
+    }
+}
+
 /// The payer store, open, with what the module knows of its sessions.
 pub struct Payer {
     store: Arc<SqliteStore>,
     high_water: Arc<HighWater>,
     pub sessions: Mutex<HashMap<String, Known>>,
+    /// Held while a runner session's declaration is written, so of two writes that change
+    /// its owner, the declaration of the later one is the one that stays.
+    declaring: Mutex<()>,
     /// A runner write left rows in the outbox: [`run`] writes them once it commits.
     dirty: AtomicBool,
     wake: tokio::sync::Notify,
@@ -167,6 +249,7 @@ impl Payer {
             store,
             high_water,
             sessions: Mutex::default(),
+            declaring: Mutex::default(),
             dirty: AtomicBool::new(false),
             wake: tokio::sync::Notify::new(),
             astrocyte,
@@ -355,63 +438,62 @@ impl Payer {
         }
     }
 
-    /// Take in the runner's record of `session_ref` as it is being written, and declare
-    /// the session when it is live, its host is one the configuration declares, and it is
-    /// not yet declared with this owner. `record` is the
-    /// stored form of the session record. The declaration is written before this returns,
-    /// so before the write that records the session lets any request of it go out. A
-    /// failed declaration is logged and never fails the runner's write: the session's
-    /// calls are then recorded without their payer, as they were before this store.
+    /// Take in the runner's record of `session_ref` as it is stored, and declare the
+    /// session when it needs it ([`Self::declare_known`]). `record` is the stored form of
+    /// the session record. A write that changes the record goes through [`Self::commit`]
+    /// instead, because it can still be rolled back.
     pub fn observe(&self, session_ref: &str, record: &Value) {
-        let Some(harness) = record["harness"].as_str().and_then(feed_name) else {
+        let Some(observed) = Observed::of(record) else {
             return;
         };
-        let done = !record["expired_at"].is_null() || !record["ended_reason"].is_null();
-        let owner = owner_principal(&record["owner"]);
-        let declare = {
-            let mut sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
-            // A host being relaunched has no handle until it is back; its session keeps
-            // the id it had.
-            let session = record["host"]["native_id"]
-                .as_str()
-                .filter(|id| !id.is_empty())
-                .map(str::to_owned)
-                .or_else(|| sessions.get(session_ref).map(|known| known.session.clone()));
-            let Some(session) = session else {
-                return;
-            };
-            let known = sessions.entry(session_ref.to_owned()).or_insert(Known {
-                harness,
-                session: session.clone(),
-                owner: owner.clone(),
-                done,
-                declared: false,
-            });
-            if known.session != session || known.owner != owner {
-                known.declared = false;
-            }
-            known.session = session;
-            known.owner = owner;
-            known.done = done;
-            // Only a host the configuration declares; its rows are written
-            // all the same.
-            let declared_host = self.declare.contains(harness);
-            (!known.declared && !done && declared_host)
-                .then(|| (known.session.clone(), known.owner.clone()))
-        };
-        let Some((session, owner)) = declare else {
+        observed.apply(
+            session_ref,
+            &mut self.sessions.lock().unwrap_or_else(|p| p.into_inner()),
+        );
+        self.declare_known(session_ref);
+    }
+
+    /// Lock the known sessions for a runner write about to commit, which changed
+    /// `session_ref` as `observed` says.
+    pub(crate) fn commit<'a>(&'a self, session_ref: &'a str, observed: Observed) -> Commit<'a> {
+        Commit {
+            sessions: self.sessions.lock().unwrap_or_else(|p| p.into_inner()),
+            session_ref,
+            observed,
+        }
+    }
+
+    /// Declare `session_ref` when it is live, its host is one the configuration declares,
+    /// and it is not yet declared with its owner. The declaration is written before this
+    /// returns, so a runner write that calls this after its commit lets no request of the
+    /// session go out undeclared. A module that stops in between declares the session at
+    /// its next start. A failed declaration is logged and fails nothing: the session's
+    /// calls are then recorded without their payer, as they were before this store.
+    pub(crate) fn declare_known(&self, session_ref: &str) {
+        let _one = self.declaring.lock().unwrap_or_else(|p| p.into_inner());
+        // Only a host the configuration declares; its rows are written all the same.
+        let Some(known) = self
+            .known(session_ref)
+            .filter(|known| !known.declared && !known.done && self.declare.contains(known.harness))
+        else {
             return;
         };
-        match store::declare(&self.store, harness, &session, owner.as_deref(), self.now()) {
+        match store::declare(
+            &self.store,
+            known.harness,
+            &known.session,
+            known.owner.as_deref(),
+            self.now(),
+        ) {
             Ok(()) => {
-                if let Some(known) = self
+                if let Some(now) = self
                     .sessions
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .get_mut(session_ref)
-                    .filter(|known| known.session == session && known.owner == owner)
+                    .filter(|now| now.session == known.session && now.owner == known.owner)
                 {
-                    known.declared = true;
+                    now.declared = true;
                 }
             }
             Err(error) => {

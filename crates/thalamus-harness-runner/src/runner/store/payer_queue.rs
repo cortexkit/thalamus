@@ -125,11 +125,17 @@ impl Tx<'_> {
         let Some(feed) = crate::payer::feed_name(&harness) else {
             return Ok(None);
         };
-        let session = native.filter(|id| !id.is_empty()).or_else(|| {
-            self.payer
-                .and_then(|payer| payer.known(self.session_ref))
-                .map(|known| known.session)
-        });
+        let session = native
+            .filter(|id| !id.is_empty())
+            .or_else(|| {
+                let observed = self.payer_observed.borrow();
+                observed.as_ref()?.session().map(str::to_owned)
+            })
+            .or_else(|| {
+                self.payer
+                    .and_then(|payer| payer.known(self.session_ref))
+                    .map(|known| known.session)
+            });
         Ok(session.map(|session| (feed, session)))
     }
 
