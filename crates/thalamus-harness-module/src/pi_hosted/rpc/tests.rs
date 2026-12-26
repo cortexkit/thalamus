@@ -180,7 +180,8 @@ impl FakePi {
         tokio::spawn(async move {
             let mut reader = tokio::io::BufReader::new(pi_in);
             let mut line = Vec::new();
-            while let Ok(Some(_)) = next_record(&mut reader, &mut line, MAX_RECORD_BYTES).await {
+            while let Ok(Some(_)) = next_record(&mut reader, &mut line, |_| MAX_RECORD_BYTES).await
+            {
                 let Ok(command) = serde_json::from_slice::<Value>(&line) else {
                     continue;
                 };
@@ -764,6 +765,28 @@ async fn a_stop_completes_when_pis_answer_to_the_clear_is_too_long_to_read() {
     );
     assert_eq!(pi.kinds(), ["clear_queue", "abort"]);
     assert_eq!(pi.rpc.busy(), Some(false));
+}
+
+/// A person with keys for several services can have thousands of models, and Pi lists them
+/// in one record. A message of that length is still kept only in part.
+#[tokio::test]
+async fn a_list_of_thousands_of_models_is_read_whole() {
+    let pi = FakePi::start();
+    let name = "a-model-with-a-rather-long-name-".repeat(8);
+    let models: Vec<Value> = (0..6_000)
+        .map(|n| json!({"provider": "gateway", "id": format!("{name}{n}")}))
+        .collect();
+    assert!(json!(models).to_string().len() > MAX_RECORD_BYTES);
+    pi.state.lock().unwrap().models = models.clone();
+    let listed = pi.rpc.model_roster().await.unwrap();
+    assert_eq!(listed.models.len(), models.len());
+
+    let long = json!({"type": "message_update", "text": "x".repeat(2 * MAX_RECORD_BYTES)});
+    let mut line = Vec::new();
+    let record = format!("{long}\n");
+    let whole = next_record(&mut record.as_bytes(), &mut line, record_limit).await;
+    assert_eq!(whole.unwrap(), Some(false));
+    assert_eq!(line.len(), MAX_RECORD_BYTES);
 }
 
 /// Pi writes a record for every streamed delta and repeats a reply in several more, so the

@@ -16,7 +16,8 @@
 //! [`MAX_RECORD_BYTES`] is read but kept only in part: the records acted on are short,
 //! but a stored message or an answer can be long, and the count of stored messages and
 //! the settling of a call must not depend on its length, so the fields acted on are read
-//! from the part kept.
+//! from the part kept. The one exception is the list of models, one record of up to
+//! [`MODEL_LIST_BYTES`]: a person with keys for several services can have thousands of them.
 
 use crate::runner::host_retry::{RetryEvent, RetryScheduled, RetryTime};
 use std::collections::HashMap;
@@ -29,6 +30,21 @@ use tokio::sync::{oneshot, watch};
 
 /// Records longer than this are kept only in part (see the module comment).
 pub const MAX_RECORD_BYTES: usize = 1 << 20;
+/// How long Pi's answer with its models may be. Pi writes 260 to 500 bytes for each, so
+/// this is room for more than 16,000.
+const MODEL_LIST_BYTES: usize = 8 << 20;
+
+/// How much is kept of the record that begins with `start`.
+fn record_limit(start: &[u8]) -> usize {
+    // Pi writes an answer's id, type and command first (`modes/rpc/rpc-mode.js` `success`).
+    const LIST: &[u8] = br#""command":"get_available_models""#;
+    let head = &start[..start.len().min(256)];
+    if head.windows(LIST.len()).any(|part| part == LIST) {
+        MODEL_LIST_BYTES
+    } else {
+        MAX_RECORD_BYTES
+    }
+}
 
 /// What an extension can ask that Pi waits on an answer for.
 const QUESTIONS: [&str; 4] = ["select", "confirm", "input", "editor"];
@@ -1462,7 +1478,7 @@ impl<'de> serde::de::Visitor<'de> for Message<'_> {
 async fn read(rpc: std::sync::Weak<PiRpc>, stdout: impl AsyncRead + Unpin) {
     let mut reader = tokio::io::BufReader::new(stdout);
     let mut line = Vec::new();
-    while let Ok(Some(fits)) = next_record(&mut reader, &mut line, MAX_RECORD_BYTES).await {
+    while let Ok(Some(fits)) = next_record(&mut reader, &mut line, record_limit).await {
         let Some(rpc) = rpc.upgrade() else {
             return;
         };
@@ -1490,13 +1506,14 @@ async fn read(rpc: std::sync::Weak<PiRpc>, stdout: impl AsyncRead + Unpin) {
     }
 }
 
-/// Reads one LF-terminated record into `line`, keeping at most `limit` bytes; the rest of
-/// a longer record is read and dropped so the pipe keeps draining. A CR before the LF is
+/// Reads one LF-terminated record into `line`, keeping at most as many bytes as `limit`
+/// says for the part read so far; the rest of a longer record is read and dropped so the
+/// pipe keeps draining. A CR before the LF is
 /// dropped too. Answers `None` at end of file and otherwise whether the record fit.
 pub(crate) async fn next_record(
     reader: &mut (impl AsyncBufRead + Unpin),
     line: &mut Vec<u8>,
-    limit: usize,
+    limit: impl Fn(&[u8]) -> usize,
 ) -> std::io::Result<Option<bool>> {
     line.clear();
     let mut fits = true;
@@ -1507,7 +1524,7 @@ pub(crate) async fn next_record(
         }
         let end = buffer.iter().position(|byte| *byte == b'\n');
         let chunk = &buffer[..end.unwrap_or(buffer.len())];
-        let room = limit.saturating_sub(line.len());
+        let room = limit(if line.is_empty() { chunk } else { line }).saturating_sub(line.len());
         if chunk.len() > room {
             fits = false;
         }
