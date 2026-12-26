@@ -65,6 +65,7 @@ impl Relay {
         &self,
         scope: Option<&SessionScope>,
         question: &Question,
+        refuses_limit: bool,
         deadline: Instant,
     ) -> Option<Verdict> {
         let deadline = deadline.min(Instant::now() + VERDICT_WAIT);
@@ -81,12 +82,17 @@ impl Relay {
             {
                 return Ok(None);
             }
+            let mut question =
+                serde_json::to_value(question).expect("a verdict question serializes");
+            if refuses_limit {
+                crate::runner::spend_limit::no_card(&mut question);
+            }
             call(
                 self.provider.as_ref(),
                 scope,
                 &module,
                 wire::VERDICT,
-                serde_json::to_value(question).expect("a verdict question serializes"),
+                question,
             )
             .await
             .map(Some)

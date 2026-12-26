@@ -1,4 +1,4 @@
-use crate::runner::store::harness_content::HarnessContent;
+use crate::runner::store::harness_content::{HarnessContent, Row};
 use serde_json::Value;
 use std::{
     collections::{BTreeSet, HashMap},
@@ -63,6 +63,15 @@ impl HarnessContent for ClaudeCodeJournal {
         journal
             .transcript(true, None)
             .map(Option::unwrap_or_default)
+            .map_err(|error| error.to_string())
+    }
+    /// Reads only the rows after `after`.
+    fn transcript_after(&self, after: Option<&str>) -> Result<Option<Vec<Row>>, String> {
+        let mut journal = self.journal.lock().map_err(|_| "journal mutex poisoned")?;
+        journal.refresh().map_err(|error| error.to_string())?;
+        journal
+            .transcript(true, after)
+            .map(|rows| rows.map(|rows| rows.into_iter().map(Arc::new).collect()))
             .map_err(|error| error.to_string())
     }
     fn entry_facts(

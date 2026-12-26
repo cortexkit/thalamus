@@ -19,12 +19,17 @@ pub fn read_header(path: &Path) -> Option<serde_json::Value> {
 /// Read the session file's header, as [`read_header`] does, from a descriptor the caller
 /// has already opened and checked.
 pub fn read_header_from(file: impl Read) -> Option<serde_json::Value> {
+    try_read_header_from(file).ok().flatten()
+}
+
+/// Read the header without mistaking an I/O failure for a missing or invalid header.
+pub fn try_read_header_from(file: impl Read) -> io::Result<Option<serde_json::Value>> {
     let mut reader = io::BufReader::new(file.take(HEADER_SCAN_BYTES));
     let mut line = Vec::new();
     loop {
         line.clear();
-        if reader.read_until(b'\n', &mut line).ok()? == 0 {
-            return None;
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            return Ok(None);
         }
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
@@ -34,6 +39,6 @@ pub fn read_header_from(file: impl Read) -> Option<serde_json::Value> {
         };
         let is_header = entry.get("type").and_then(|v| v.as_str()) == Some("session")
             && entry.get("id").is_some_and(serde_json::Value::is_string);
-        return is_header.then_some(entry);
+        return Ok(is_header.then_some(entry));
     }
 }

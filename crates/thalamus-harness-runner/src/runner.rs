@@ -53,6 +53,7 @@ pub mod answers;
 mod deferred_interrupts;
 pub mod fork;
 mod head_selection;
+mod held_elsewhere;
 pub mod held_ends;
 mod history;
 mod hook_groups;
@@ -61,7 +62,10 @@ pub mod host;
 pub(crate) mod host_drain;
 pub use host_drain::CALLS_SETTLE_WITHIN;
 mod ended_scope;
+pub mod from_backup;
 pub(crate) use send::newer_scope;
+pub(crate) mod hold;
+pub use hold::OP as SESSION_HOLD;
 pub mod host_journal;
 pub mod host_parts;
 pub mod host_retry;
@@ -74,6 +78,7 @@ pub mod lineage;
 mod live_waits;
 pub mod media;
 pub mod media_limits;
+mod model_unavailable;
 pub mod move_hosts;
 mod notices;
 pub mod outbox;
@@ -83,7 +88,9 @@ pub mod pi_model;
 pub mod pi_replay;
 pub mod plan;
 pub mod plan_notes;
+mod plan_pause;
 pub mod plan_view;
+mod plan_wait;
 pub mod program_refusal;
 pub mod promote;
 pub mod provider_names;
@@ -109,7 +116,7 @@ pub mod recovery_reads;
 pub mod request_rides;
 pub mod restored;
 pub mod retention;
-mod returning;
+pub(crate) mod returning;
 mod rich_ui;
 pub mod routing;
 pub mod run_params;
@@ -118,6 +125,7 @@ mod scenario_copy;
 pub mod send;
 pub mod spend_check;
 mod spend_holds;
+pub(crate) mod spend_limit;
 pub mod spend_resume;
 #[cfg(all(any(test, feature = "test-seams"), unix))]
 pub use send::SEND_RECORDED_BARRIER;
@@ -170,7 +178,11 @@ pub mod test_senders_refresh;
 #[cfg(any(test, feature = "test-seams"))]
 pub mod tests;
 #[cfg(test)]
+mod tests_folder_gone;
+#[cfg(test)]
 mod tests_idle_heads;
+#[cfg(any(test, feature = "test-seams"))]
+pub mod tests_intake_cost;
 #[cfg(test)]
 mod tests_isolation;
 #[cfg(test)]
@@ -181,8 +193,10 @@ mod tests_runner_costs;
 pub mod tests_sweep_cost;
 #[cfg(test)]
 mod tests_sweep_sets;
+#[cfg(test)]
+mod tests_switched_off;
 pub mod thinking;
-mod turn_events;
+pub(crate) mod turn_events;
 #[cfg(any(test, feature = "test-seams"))]
 pub use tests::fakes as test_fakes;
 /// Build the publisher's event bodies for comparison with the payer-runs-v1 rows.
@@ -200,6 +214,8 @@ mod tests_hooks_at_acceptance;
 mod tests_live_waits;
 #[cfg(test)]
 mod tests_message_marks;
+#[cfg(test)]
+mod tests_model_unavailable;
 #[cfg(test)]
 mod tests_notices;
 #[cfg(test)]
@@ -233,6 +249,7 @@ mod tests_window_writer_cost;
 pub mod tool_calls;
 pub mod tool_result;
 pub mod turn_notes;
+mod unowned;
 pub mod usage;
 pub mod user_commands;
 mod window;
@@ -596,6 +613,9 @@ pub const GROUPS_PI: &[&str] = &[
     // Either message also lets go a call that its provider holds, for example until a person
     // approves it (`native_tools::held_release`).
     groups::HELD_RELEASE,
+    // A run whose session's scope has ended waits a minute for a later epoch of it, and then
+    // ends with a reason of its own (`crate::scope_epochs`).
+    groups::SCOPE_END_WAIT,
     // `session.stop_all` ends the turn as an immediate Stop does, then asks every tool
     // provider of the plan to stop what it runs for the session (`runner::stop_all`).
     groups::STOP_ALL,
@@ -625,6 +645,9 @@ pub const GROUPS_PI: &[&str] = &[
     // own request showed. A call's result is read from the entry Pi stored for it
     // (`runner::output_refs`).
     groups::OUTPUT_REFS,
+    // The runner cuts every result itself, whichever host runs, and saves what it cuts
+    // (`native_tools::saved_outputs`).
+    groups::SAVED_OUTPUT,
 ];
 /// `description` (a host's `role.describe`) with `restart_survival` declared. The
 /// contract accepts that capability only beside `interrupt_reason` and `live_events`,
@@ -848,6 +871,7 @@ pub const GROUPS_OPENCODE2: &[&str] = &[
     // A reply's output references resolve once it is stored, against the part numbers
     // its own request showed the model, recorded when each part was first numbered.
     groups::OUTPUT_REFS,
+    groups::SAVED_OUTPUT,
     // Run limits: the plugin sets each request's output cap, a `tools: []` session is
     // offered no tools, and the module counts a run's stored steps, refuses a request
     // past the limit and doesn't run the last allowed step's tool calls.
@@ -925,6 +949,9 @@ pub const GROUPS_OPENCODE2: &[&str] = &[
     // Either message also lets go a call that its provider holds, for example until a person
     // approves it (`native_tools::held_release`).
     groups::HELD_RELEASE,
+    // A run whose session's scope has ended waits a minute for a later epoch of it, and then
+    // ends with a reason of its own (`crate::scope_epochs`).
+    groups::SCOPE_END_WAIT,
     // `session.stop_all` ends the turn as an immediate Stop does, then asks every tool
     // provider of the plan to stop what it runs for the session (`runner::stop_all`).
     groups::STOP_ALL,
@@ -1014,6 +1041,9 @@ pub const GROUPS_CLAUDE_CODE: &[&str] = &[
     // Either message also lets go a call that its provider holds, for example until a person
     // approves it (`native_tools::held_release`).
     groups::HELD_RELEASE,
+    // A run whose session's scope has ended waits a minute for a later epoch of it, and then
+    // ends with a reason of its own (`crate::scope_epochs`).
+    groups::SCOPE_END_WAIT,
     groups::STRUCTURED_OUTPUT,
     groups::SUBMIT_STREAMED_SIBLINGS,
     groups::PLANS,
@@ -1194,6 +1224,7 @@ pub const GROUPS_CLAUDE_CODE: &[&str] = &[
     // own request showed. A call's result is read from the message after it in Claude Code's
     // session file (`runner::output_refs`).
     groups::OUTPUT_REFS,
+    groups::SAVED_OUTPUT,
 ];
 pub const OPS_CLAUDE_CODE: &[&str] = &[
     ops::ROLE_DESCRIBE,
@@ -1333,6 +1364,9 @@ pub const GROUPS_ANTIGRAVITY: &[&str] = &[
     // Either message also lets go a call that its provider holds, for example until a person
     // approves it (`native_tools::held_release`).
     groups::HELD_RELEASE,
+    // A run whose session's scope has ended waits a minute for a later epoch of it, and then
+    // ends with a reason of its own (`crate::scope_epochs`).
+    groups::SCOPE_END_WAIT,
     groups::CLIENT_MESSAGE_ID,
     // The shared runner serves these on every host; each is proven on the real agent
     // (`antigravity::host::tests_real::parity`).
@@ -1418,6 +1452,7 @@ pub const GROUPS_ANTIGRAVITY: &[&str] = &[
     // own request showed. A call's result is read from its own step, without the notes the
     // tool server put at its end (`runner::output_refs`).
     groups::OUTPUT_REFS,
+    groups::SAVED_OUTPUT,
 ];
 
 /// The delivery modes Antigravity sessions take. The agent has no place for a system text in
@@ -1815,6 +1850,7 @@ pub fn serves(method: &str, _params: Option<&Value>) -> bool {
         || OPS_PI.contains(&method)
         || method == HOST_START_EXTENSION
         || method == export::SESSION_EXPORT
+        || method == SESSION_HOLD
         || fork::OPS.contains(&method)
         || compaction::COMPACTION_RUNNER_OPS.contains(&method)
 }
@@ -1921,6 +1957,28 @@ impl Refusal {
         )
     }
 }
+/// Whether something couldn't be stored because this computer has no room left.
+fn is_full_disk(error: &(dyn std::error::Error + 'static)) -> bool {
+    use cortexkit_store::StoreError;
+    use std::io::{self, ErrorKind};
+    let full = |error: &io::Error| {
+        matches!(
+            error.kind(),
+            ErrorKind::StorageFull | ErrorKind::QuotaExceeded
+        )
+    };
+    if let Some(error) = error.downcast_ref::<StoreError>() {
+        return match error {
+            StoreError::Io(error) => full(error),
+            error => error.is_storage_full(),
+        };
+    }
+    if let Some(error) = error.downcast_ref::<rusqlite::Error>() {
+        return error.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull);
+    }
+    error.downcast_ref::<io::Error>().is_some_and(full)
+}
+
 impl From<Error> for Refusal {
     fn from(error: Error) -> Self {
         if let Some(frozen) = error.downcast_ref::<crate::agent_data::freeze::Frozen>() {
@@ -1937,6 +1995,13 @@ impl From<Error> for Refusal {
                     errors::SERVED_BYTES_CHANGED,
                     "a message changed in the harness's store since it was served",
                     serde_json::to_value(errors::ServedBytesChangedDetail::new(mid.clone())).ok(),
+                );
+            }
+            if is_full_disk(current) {
+                return Self::new(
+                    errors::TRANSIENT,
+                    "This computer's disk is full. Free some space, then try again.",
+                    Some(json!({"cause": "disk_full"})),
                 );
             }
             source = match current.downcast_ref::<rusqlite::Error>() {
@@ -2041,7 +2106,7 @@ impl Binding {
 }
 
 pub fn route_session_ref(harness: &str, session: &str) -> String {
-    crate::move_sessions::session_ref(crate::runner_module(harness), harness, session)
+    crate::move_sessions::session_ref(crate::MODULE_ID, harness, session)
 }
 
 /// The project root as the daemon spells it on every route bind (`cortexkit-paths`'s
@@ -2147,6 +2212,8 @@ pub struct SessionRecord {
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     stopped_message_ids: std::collections::BTreeSet<String>,
     pub owner: Owner,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hold: Option<hold::State>,
     /// True when the daemon stamped this session's own scope as a head scope: the
     /// session is a long-lived agent a person talks to. The routing relay tells the
     /// router so on each account question (`head_turn`), and the router ranks a head's
@@ -2387,7 +2454,12 @@ pub struct SendRecord {
     /// Kept across restarts so recovering a host cannot restart the five-minute wait.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_wait: Option<host_wait::HostWait>,
-    /// A pending send held for a host update or startup recovery.
+    /// Whether the send waits here while its plan's limit is used up ([`plan_wait`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wait_for_account: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refuses_limit: bool,
+    /// A pending send held for a host update, for startup recovery or for its plan's reset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub send_awaits: Option<Box<cortexkit_role_llm_runner::awaits::RunAwaits>>,
     /// The prompt, kept only until the host ledger holds it in a receipt, so a crash
@@ -2507,6 +2579,8 @@ pub struct RunRecord {
     pub budget_hold: Option<crate::routing::PlacedHold>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spend_checks: Option<spend_check::Checks>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refuses_limit: bool,
     /// `pending` until its prompt lands, then `active`, then a terminal state.
     pub state: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2619,7 +2693,7 @@ impl RunRecord {
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
 pub struct Runner {
-    self_ref: std::sync::Weak<Runner>,
+    pub(crate) self_ref: std::sync::Weak<Runner>,
     pub store: Store,
     ledger: crate::management::SharedLedger,
     /// Delivery receipts, read without holding `ledger` or the store's writer: a plain
@@ -2647,6 +2721,8 @@ pub struct Runner {
     /// may; health names it instead ([`Runner::held_stall_reason`]).
     held_stalls: Mutex<BTreeMap<String, (Vec<String>, u64)>>,
     stalled_starters: Mutex<BTreeMap<String, delivery::StarterStall>>,
+    /// The sessions with a wait for their host that is past its time ([`host_wait`]).
+    overdue_waits: Mutex<BTreeMap<String, host_wait::Overdue>>,
     /// Sessions of a restored store whose repair waits until their host's history can be
     /// read ([`Runner::restore_lost`]); recovery repairs each ([`restored`]).
     restore_pending: Mutex<BTreeMap<String, restored::Pending>>,
@@ -2656,8 +2732,12 @@ pub struct Runner {
     /// The chats without harness data that somebody asked for ([`returning`]).
     returning: returning::Asked,
     clock: Clock,
+    #[cfg(any(test, feature = "test-seams"))]
+    clock_advance: std::sync::atomic::AtomicU64,
     /// Set by a module start, and empty for an offline command ([`steady_clock`]).
     steady_clock: std::sync::OnceLock<steady_clock::SteadyClock>,
+    /// Set by a module start ([`Runner::save_outputs_below`]).
+    saved_outputs: std::sync::OnceLock<Arc<crate::native_tools::saved_outputs::Keeper>>,
     pub compaction: std::sync::RwLock<Option<Arc<Compacting>>>,
     pub recovery: Mutex<events::Recovery>,
     recovery_changed: tokio::sync::Notify,
@@ -2682,7 +2762,8 @@ pub struct Runner {
     command_tasks: user_commands::Tasks,
     /// What each running model can take as input, keyed by session, host session and
     /// model (see [`Runner::attachment_input`]).
-    model_inputs: Mutex<BTreeMap<String, cortexkit_role_llm_runner::read::HeadInput>>,
+    /// What a host said about a model's inputs, with the time until it is used.
+    model_inputs: Mutex<BTreeMap<String, (cortexkit_role_llm_runner::read::HeadInput, u64)>>,
     /// Unsupported operations already logged for each session, so a retrying caller
     /// leaves one useful warning rather than filling the log with the same refusal.
     unserved_ops: Mutex<std::collections::HashSet<(String, String)>>,
@@ -2720,7 +2801,7 @@ pub struct Runner {
     pub daemon_upgrade: Arc<daemon_upgrade::Upgrade>,
     shutdown_tools: Arc<shutdown_tools::Calls>,
     move_cover: std::sync::OnceLock<crate::agent_streams::producer::Cover>,
-    move_receiver: std::sync::OnceLock<crate::agent_data::receive::Receiver>,
+    pub(crate) move_receiver: std::sync::OnceLock<crate::agent_data::receive::Receiver>,
     harness_move_root: std::sync::OnceLock<std::path::PathBuf>,
     /// Reads the move packages of other modules.
     package_source: std::sync::OnceLock<Arc<dyn harness_move::PackageSource>>,
@@ -2731,13 +2812,12 @@ pub struct Runner {
     /// One chat of OpenCode 1 is converted at a time; the others wait here in order.
     import_conversions: Arc<tokio::sync::Semaphore>,
     pub move_hosts: Arc<dyn move_hosts::MoveHosts>,
-    /// The host versions a move refusal suggests (`agent_data::receive::check_format`).
-    pub(crate) move_fallbacks: crate::agent_data::receive::MoveFallbacks,
     pi_move_versions: Mutex<BTreeMap<String, (String, String)>>,
     /// Sessions whose recorded scope moved since their tool lane was frozen
     /// ([`Runner::rescoped`]).
     rescoped: Mutex<std::collections::BTreeSet<String>>,
     later_scopes: later_scope::LaterScopes,
+    owned: unowned::Owned,
     /// The providers whose auth plugin reads a session's cache policy, and each session's
     /// cache clock as that plugin reported it ([`cache_policy`]).
     effort_catalog: std::sync::OnceLock<Arc<effort_catalog::Catalog>>,
@@ -2779,9 +2859,18 @@ pub struct Runner {
     carry_containment: std::sync::atomic::AtomicBool,
     deferred_drains: Mutex<std::collections::BTreeSet<String>>,
     route_preflights: Mutex<std::collections::BTreeSet<(String, String)>>,
+    /// When the chats that wait for their plan's reset are looked at next.
+    plan_looks: plan_wait::Looks,
+    /// Whether a send may ask for that wait. Off until the contract names the member: a runner
+    /// that takes a member which it doesn't declare misleads its callers.
+    plan_waits: std::sync::atomic::AtomicBool,
+    session_holds: std::sync::atomic::AtomicBool,
+    spend_limit_refusals: std::sync::atomic::AtomicBool,
+    plan_pauses: std::sync::atomic::AtomicBool,
     /// The exact output cap last answered to each session's host plugin, if any.
     answered_output_caps: Mutex<BTreeMap<String, Option<u64>>>,
     delivery_offers: Mutex<std::collections::BTreeSet<String>>,
+    stopping_everything: Mutex<stop_all::InProgress>,
     /// The parts each session's signed floor leaves out of a request rendered without a
     /// compaction view, kept while nothing they were read from can change
     /// ([`signed_floor::FloorDrops`]).
@@ -2799,6 +2888,14 @@ pub struct Runner {
     /// files. Not set: nothing is sealed.
     seals: closed::seal::Seals,
     closed_files: std::sync::OnceLock<closed::files::ClosedFiles>,
+    /// [`crate::agent_data::parts::MOVES_SEALED_PARTS`], which a test can turn on.
+    pub(crate) moves_sealed_parts: std::sync::atomic::AtomicBool,
+    /// Held while the container of a sealed part is discarded.
+    pub(crate) part_discards: tokio::sync::Mutex<()>,
+    folder_look: std::sync::RwLock<send::folder::FolderLook>,
+    switched_off: std::sync::OnceLock<program_refusal::SwitchedOff>,
+    #[cfg(any(test, feature = "test-seams"))]
+    pub part_stops: crate::agent_data::parts::stops::Stops,
     /// The provider reads refused because the store or the host couldn't be read, tried
     /// again in the background ([`compaction::read_retry`]).
     read_retries: compaction::read_retry::ReadRetries,
@@ -3060,6 +3157,9 @@ impl Runner {
     /// harness's sessions are served every op this surface recognizes. Which caller may
     /// use them is decided per route at dispatch.
     pub(crate) fn serves_method(&self, harness: &str, method: &str) -> bool {
+        if method == hold::OP {
+            return self.takes_session_holds();
+        }
         harness != crate::runner::host::PI
             || OPS_PI.contains(&method)
             || compaction::COMPACTION_RUNNER_OPS.contains(&method)
@@ -3089,12 +3189,12 @@ impl Runner {
         daemon_upgrade: Arc<daemon_upgrade::Upgrade>,
         adapters: &'static dyn store::harness_content::ContentAdapters,
         move_hosts: Box<dyn move_hosts::MoveHosts>,
-        move_fallbacks: crate::agent_data::receive::MoveFallbacks,
     ) -> Result<Arc<Self>, Error> {
         #[cfg(all(feature = "runner-crash-hooks", debug_assertions))]
         crash_hook::arm_handoff();
         let wake = Arc::new(tokio::sync::Notify::new());
         let store = Store::open_with_adapters(store, adapters)?.with_high_water(high_water);
+        store.load_session_holds()?;
         let restart_display_gaps = subscribe::restart_display_gaps(&store)?;
         // A late result of a call whose record still waits for it is kept however old it
         // gets, since the record takes it only once the module runs again.
@@ -3125,6 +3225,7 @@ impl Runner {
                 plans.as_ref().map(Arc::downgrade),
             ));
             held.before_receipt_commit(Arc::new(send_events::receipt_changed));
+            held.set_handover_gate(Arc::new(hold::handover_allowed));
             held.receipts()
         };
         let commands_started = clock();
@@ -3151,6 +3252,7 @@ impl Runner {
             observation_errors: Mutex::new(BTreeMap::new()),
             held_stalls: Mutex::new(BTreeMap::new()),
             stalled_starters: Mutex::new(BTreeMap::new()),
+            overdue_waits: Mutex::new(BTreeMap::new()),
             restore_pending: Mutex::new(BTreeMap::new()),
             model_inputs: Mutex::new(BTreeMap::new()),
             unserved_ops: Default::default(),
@@ -3163,6 +3265,9 @@ impl Runner {
             returning: Default::default(),
             clock,
             steady_clock: Default::default(),
+            #[cfg(any(test, feature = "test-seams"))]
+            clock_advance: Default::default(),
+            saved_outputs: Default::default(),
             compaction: std::sync::RwLock::new(None),
             recovery: Mutex::new(events::Recovery::default()),
             recovery_changed: tokio::sync::Notify::new(),
@@ -3198,10 +3303,10 @@ impl Runner {
             import_running: Default::default(),
             import_conversions: Arc::new(tokio::sync::Semaphore::new(1)),
             move_hosts: move_hosts.into(),
-            move_fallbacks,
             pi_move_versions: Default::default(),
             rescoped: Default::default(),
             later_scopes: Default::default(),
+            owned: Default::default(),
             effort_catalog: Default::default(),
             budget_release_worker: Default::default(),
             media_starts: Default::default(),
@@ -3231,14 +3336,26 @@ impl Runner {
             carry_containment: std::sync::atomic::AtomicBool::new(false),
             deferred_drains: Mutex::new(std::collections::BTreeSet::new()),
             route_preflights: Mutex::new(std::collections::BTreeSet::new()),
+            plan_looks: Default::default(),
+            plan_waits: Default::default(),
+            session_holds: Default::default(),
+            spend_limit_refusals: Default::default(),
+            plan_pauses: Default::default(),
             answered_output_caps: Mutex::default(),
             delivery_offers: Mutex::new(std::collections::BTreeSet::new()),
+            stopping_everything: Mutex::default(),
             floor_drops: Default::default(),
             message_numbers: Default::default(),
             hook_times: Default::default(),
             number_fill: Default::default(),
             seals: Default::default(),
             closed_files: std::sync::OnceLock::new(),
+            moves_sealed_parts: crate::agent_data::parts::MOVES_SEALED_PARTS.into(),
+            part_discards: Default::default(),
+            folder_look: std::sync::RwLock::new(send::folder::not_there),
+            switched_off: Default::default(),
+            #[cfg(any(test, feature = "test-seams"))]
+            part_stops: Default::default(),
             read_retries: Default::default(),
             #[cfg(any(test, feature = "test-seams"))]
             transcript_reads: std::sync::atomic::AtomicU64::new(0),
@@ -3538,11 +3655,28 @@ impl Runner {
             .clone()
     }
     pub fn now(&self) -> u64 {
-        (self.clock)()
+        let now = (self.clock)();
+        #[cfg(any(test, feature = "test-seams"))]
+        let now = now.saturating_add(
+            self.clock_advance
+                .load(std::sync::atomic::Ordering::Relaxed),
+        );
+        now
+    }
+
+    /// Drive deadline checks in an integration rig that uses the default runner clock.
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn advance_clock_for_test(&self, ms: u64) {
+        self.clock_advance
+            .fetch_add(ms, std::sync::atomic::Ordering::Relaxed);
+        self.wake.notify_one();
     }
 
     pub fn host_for_harness(&self, harness: &str) -> Result<&Arc<dyn host::Host>, Refusal> {
         self.hosts.get(harness).ok_or_else(|| {
+            if let Some(off) = self.switched_off(harness, program_refusal::Wanted::Other) {
+                return off;
+            }
             // The name goes in the message as well as the detail: a caller's log often
             // keeps only the message, and a stale or mistyped harness is then visible there.
             Refusal::new(
@@ -3880,6 +4014,7 @@ impl Runner {
         }
         if let Ok(reference) = binding.session_ref() {
             self.check_left(&reference, method)?;
+            self.check_held_elsewhere(&reference, method)?;
         }
         self.check_returning(binding, method)?;
         self.check_move_operation(binding, method)?;
@@ -3899,6 +4034,13 @@ impl Runner {
         }
         if !self.serves_route_method(binding.harness(), &binding.identity.session, method) {
             return Err(self.unserved_method(binding, method)?);
+        }
+        // A hold only changes stored scheduling state, even when the host is missing.
+        if method == hold::OP {
+            return self
+                .session_hold(binding, &params)
+                .await
+                .map(|v| v.to_string());
         }
         if matches!(
             method,
@@ -3945,11 +4087,34 @@ impl Runner {
         if method != ops::ROLE_DESCRIBE {
             self.follow_later_scope(&binding.session_ref()?).await?;
         }
+        // Nothing of a harness that is switched off comes back by itself, so nothing waits for it
+        // here. What is stored still answers: a read, and the repeat of a message that was
+        // accepted before.
+        if (method == ops::SESSION_SEND && !provider_notice)
+            || program_refusal::Wanted::of(method) == program_refusal::Wanted::Read
+            || recovery_reads::command_replay(method)
+        {
+            if let Some(off) = self.method_switched_off(binding, method)? {
+                let stored = self.stored_during_recovery(binding, method, &params, deadline);
+                return match Box::pin(stored).await {
+                    Err(refusal)
+                        if program_refusal::host_may_be_missing(&refusal)
+                            || refusal.code == off.code =>
+                    {
+                        tracing::info!(target: "runner", session = ?binding.session_ref().ok(), method,
+                            "refused: the harness is switched off");
+                        Err(off)
+                    }
+                    answered => answered,
+                };
+            }
+        }
         // Refuse a reasoning mode that the harness doesn't serve before recovery or send
         // replay can touch the store, even when the caller supplied no send_id.
         if method == ops::SESSION_SEND {
-            self.check_reasoning_mode(binding.harness(), &params)
-                .await?;
+            // Boxed: held in place, both would add to the stack of every request.
+            Box::pin(self.check_reasoning_mode(binding.harness(), &params)).await?;
+            Box::pin(self.check_owned(binding)).await?;
         }
         if matches!(
             method,
@@ -4002,14 +4167,14 @@ impl Runner {
                 return match Box::pin(stored).await {
                     // A host without its program isn't on its way back.
                     Err(refusal) if program_refusal::host_may_be_missing(&refusal) => {
-                        Err(self.explain_missing_program(binding, refusal).await)
+                        Err(self.explain_missing_program(binding, method, refusal).await)
                     }
                     answered => answered,
                 };
             }
             if method != ops::RUN_CANCEL && method != ops::SESSION_STOP_ALL {
                 let refusal = recovery_reads::recovering();
-                return Err(self.explain_missing_program(binding, refusal).await);
+                return Err(self.explain_missing_program(binding, method, refusal).await);
             }
         }
         if method != ops::ROLE_DESCRIBE
@@ -4117,7 +4282,13 @@ impl Runner {
             .await;
         let answered = match answered {
             Err(refusal) if program_refusal::host_may_be_missing(&refusal) => {
-                Err(self.explain_missing_program(binding, refusal).await)
+                // A provider's notice keeps the refusal that lets it be tried again: nobody
+                // reads there that the harness is switched off.
+                let off = self.method_switched_off(binding, method)?.is_some();
+                if provider_notice && off {
+                    return Err(refusal);
+                }
+                Err(self.explain_missing_program(binding, method, refusal).await)
             }
             answered => answered,
         };
@@ -4466,7 +4637,7 @@ impl Runner {
             .map(|mut model| {
                 model.provider = self.served_provider(&model.provider);
                 model.service_tier = applied_tier
-                    .and_then(service_tier::provider_value)
+                    .and_then(|tier| service_tier::provider_value(tier, &model.provider))
                     .map(str::to_owned);
                 model
             });

@@ -53,6 +53,7 @@ impl Runner {
         }
         let binding = super::app::admit_session_route(binding)?;
         let reference = binding.session_ref()?;
+        self.check_held_elsewhere(&reference, METHOD)?;
         let staged = |tx: &rusqlite::Connection| state::at_destination(tx, &reference);
         let not_staged = || refused("no staged session waits for a first view here");
         let found = self

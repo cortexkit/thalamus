@@ -406,6 +406,8 @@ mod gateways {
     async fn gateway_credential_with_a_plan_sends_no_charge_basis() {
         let mut fake = FakeVault::new();
         fake.rows
+            .get_mut()
+            .unwrap()
             .iter_mut()
             .find(|row| row.id == ONE)
             .unwrap()

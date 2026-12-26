@@ -1390,7 +1390,8 @@ impl Runner {
         }
         // So does the selected model: a changed `plan.model` governs the next run, with
         // no wait for a tools or text rebuild. An unchanged or absent one records nothing.
-        if session.head_selection.plan_accepted(plan_model, self.now()) {
+        let another_model = session.head_selection.plan_accepted(plan_model, self.now());
+        if another_model {
             tracing::info!(target: "runner", session = %session.session, generation = request.generation, model = ?session.head_selection.current, "a plan change selected the session's model");
         }
         if session.change.pending.is_none() || session.change.pending_since_ms.is_none() {
@@ -1432,6 +1433,9 @@ impl Runner {
                         self.now(),
                     )?;
                     tx.put_output_ref_catalog(&catalog, &admitted.reference_slots)?;
+                    if another_model {
+                        super::head_selection::take_choice(tx, session)?;
+                    }
                     Self::fork_callers_accepted(tx, &session.harness, &request.plan)
                 },
             )?
@@ -1439,6 +1443,7 @@ impl Runner {
                 Refusal::transient("session vanished while a plan change was fetched")
             })?;
         self.fork_revoked(&session.harness, &revoked);
+        self.plan_looks.now(&session_ref);
         // Who may read the session changed with this write: an open subscription is woken
         // to check its reader against the new plan, and one the plan dropped ends here.
         self.store.window_changed(&session_ref);
@@ -2095,6 +2100,7 @@ impl Runner {
                 self.end_run_before_delivery(
                     session_ref,
                     &send.run_id,
+                    cortexkit_role_llm_runner::send::REASON_START_REFUSED,
                     cortexkit_role_llm_runner::run::RunError::new(class, reason, class),
                 )?;
                 Ok(false)
