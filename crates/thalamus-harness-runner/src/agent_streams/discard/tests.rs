@@ -485,6 +485,8 @@ async fn a_failed_discard_is_not_repeated_after_the_chat_went_elsewhere() {
     door.refuse_next("session.discard", "unavailable", Value::Null);
     assert_eq!(worker.one().await.unwrap(), Some(0));
     assert_eq!(rig.discards().len(), 1);
+    // Also after a stop here the next try asks first.
+    assert!(fenced(&rig.runner.store).unwrap().is_empty());
 
     let elsewhere = json!({"place":"another_computer", "inUse":true, "computerName":"Example"});
     door.set_status(&rig.container(), elsewhere);

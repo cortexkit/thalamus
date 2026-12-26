@@ -262,7 +262,7 @@ impl Pending {
             tx.execute(
                 "UPDATE harness_runner_stream_discard SET active_container=?2, legacy_container=?3,
                      first_deleted_at_ms=?4, confirmed=?5, failures=?6, due_at_ms=?7, warning=?8
-                     WHERE session_ref=?1 AND (confirmed=0 OR ?5 OR agent_id='')",
+                     WHERE session_ref=?1 AND (confirmed=0 OR ?5)",
                 params![
                     self.session,
                     self.active,
@@ -453,6 +453,7 @@ impl Worker {
                 pending.save(&self.store)?;
                 return Ok(Some(0));
             }
+            // The answer counts for this try alone, also when the module stops in the middle.
             let asked = !pending.confirmed;
             if asked && !self.is_ours(&mut pending).await? {
                 return Ok(Some(0));
@@ -475,11 +476,10 @@ impl Worker {
                     }
                 }
             }
+            pending.confirmed = true;
             self.discard(&mut pending).await?;
-            if asked && pending.active.is_some() {
-                // Another computer can take the stream before the next try.
-                pending.confirmed = false;
-            }
+            // Another computer can take the stream before the next try.
+            pending.confirmed = !asked || pending.active.is_none();
             if pending.ends_with_session() && pending.active.is_none() && pending.warning.is_none()
             {
                 self.forget(&pending.session)?;
@@ -579,8 +579,6 @@ impl Worker {
         };
         let error = match place {
             Ok(Place::ThisComputer | Place::Free | Place::None) => {
-                pending.confirmed = true;
-                pending.save(&self.store)?;
                 return Ok(true);
             }
             Ok(Place::AnotherComputer | Place::MovedAway) => {

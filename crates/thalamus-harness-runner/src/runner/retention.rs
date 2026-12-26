@@ -873,12 +873,13 @@ impl Runner {
             .await
     }
 
-    /// The discard worker runs this only after the agent registry confirmed deletion twice.
+    /// The discard worker runs this only after the agent registry confirmed deletion twice, or
+    /// for a chat without an agent, after Engram said that the chat is this computer's.
     pub(crate) async fn erase_closed_move(&self, session_ref: &str) -> Result<bool, Error> {
         let _gate = self.send_gate(session_ref).await;
         let mut guard = Some(self.lock(session_ref).await);
         if !self.store.cuts.gate.closed(session_ref) || !self.store.cuts.db.with_read(|conn| {
-            conn.query_row("SELECT EXISTS(SELECT 1 FROM harness_runner_stream_discard WHERE session_ref=?1 AND confirmed=1)",
+            conn.query_row("SELECT EXISTS(SELECT 1 FROM harness_runner_stream_discard WHERE session_ref=?1 AND (confirmed=1 OR agent_id=''))",
                 [session_ref], |row| row.get::<_, bool>(0))
         })? {
             return Ok(true);

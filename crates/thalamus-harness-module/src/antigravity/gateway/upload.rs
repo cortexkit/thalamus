@@ -10,7 +10,7 @@ use hyper_util::client::legacy::{connect::Connect, Client};
 
 use super::Refusal;
 use crate::upload::{Ended, Reached};
-pub(super) use crate::upload::{Patience, Upload};
+pub(super) use crate::upload::{Patience, Progress, Upload};
 
 /// The codes of the four ways a request ends without an answer.
 ///
@@ -43,8 +43,9 @@ pub(super) async fn send<C: Connect + Clone + Send + Sync + 'static>(
     request: Request<()>,
     body: Bytes,
     patience: &Patience,
+    progress: &Arc<Progress>,
 ) -> Result<Response<Incoming>, Refusal> {
-    let sent = crate::upload::send(client, request, body, patience, &Arc::default()).await;
+    let sent = crate::upload::send(client, request, body, patience, progress).await;
     let Ended { reached, error } = match sent {
         Ok(response) => return Ok(response),
         Err(ended) => ended,
@@ -169,7 +170,9 @@ mod tests {
         let request = Request::post(format!("http://{address}/"))
             .body(())
             .unwrap();
-        let sent = send(&client, request, vec![b'x'; size].into(), &PATIENCE);
+        let progress = Arc::default();
+        let body = vec![b'x'; size].into();
+        let sent = send(&client, request, body, &PATIENCE, &progress);
         let accepted = async {
             let (socket, _) = listener.accept().await.unwrap();
             tokio::spawn(serve(socket));
@@ -187,7 +190,8 @@ mod tests {
         let request = Request::post(format!("https://localhost:{}/", address.port()))
             .body(())
             .unwrap();
-        let sent = send(&client, request, Bytes::from_static(b"{}"), &PATIENCE).await;
+        let body = Bytes::from_static(b"{}");
+        let sent = send(&client, request, body, &PATIENCE, &Arc::default()).await;
         let refusal = sent.expect_err("the certificate must not pass");
         assert_eq!(refusal.code, NO_WAY);
         assert!(!was_sent(&refusal));
@@ -252,9 +256,9 @@ mod tests {
         let request = Request::post(format!("http://{address}/"))
             .body(())
             .unwrap();
-        let refusal = send(&client, request, Bytes::from_static(b"x"), &PATIENCE)
-            .await
-            .unwrap_err();
+        let body = Bytes::from_static(b"x");
+        let sent = send(&client, request, body, &PATIENCE, &Arc::default()).await;
+        let refusal = sent.unwrap_err();
         assert_eq!(refusal.code, UNREACHABLE);
         assert!(!was_sent(&refusal));
     }
