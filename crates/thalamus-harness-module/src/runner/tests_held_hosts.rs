@@ -1268,6 +1268,31 @@ async fn a_prompt_a_reattached_held_host_shows_nothing_of_settles_unknown_at_the
     assert_eq!(run_state(&f, &first["run_id"]), "interrupted");
 }
 
+/// A message that waited through the restart can be handed over while recovery still waits for
+/// the held host. It wasn't with the host before the restart, so recovery's first read, which
+/// comes too early to show it, says nothing about it.
+#[tokio::test]
+async fn a_prompt_handed_over_after_the_restart_is_not_given_up_at_the_first_read() {
+    let mut f = held_fixture();
+    let key = owner().session_ref().unwrap();
+    f.restart();
+    let (first, _next) = handed_unproven_then_queued(&f).await;
+    f.host.parked.lock().unwrap().clear();
+    f.runner.recover().await.unwrap();
+    f.observe(&key).await;
+    assert_eq!(
+        (
+            run_state(&f, &first["run_id"]),
+            delivered(&f, &first["run_id"])
+        ),
+        ("pending".to_owned(), None)
+    );
+
+    host_lands(&f, &first["run_id"], "hello");
+    f.observe(&key).await;
+    assert_eq!(delivered(&f, &first["run_id"]).as_deref(), Some("turn"));
+}
+
 #[tokio::test]
 async fn reattach_retries_a_send_settlement_discarded_after_the_ledger_changed() {
     let mut f = held_fixture();

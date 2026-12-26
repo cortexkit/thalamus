@@ -1477,6 +1477,18 @@ impl Tx<'_> {
         })?;
         raw.map(|raw| parse(&raw?, kind)).collect()
     }
+    /// The deliveries of every session's sends that have no settled outcome, for a start.
+    pub(in crate::runner) fn unsettled_deliveries(&self) -> rusqlite::Result<Vec<String>> {
+        self.tx
+            .prepare(concat!(
+                "SELECT json_extract(record,'$.delivery_id')
+                 FROM harness_runner_send INDEXED BY harness_runner_unsettled_send
+                 WHERE json_extract(record,'$.delivery_id') IS NOT NULL AND ",
+                include_str!("idle_send.sql")
+            ))?
+            .query_map([], |row| row.get(0))?
+            .collect()
+    }
     /// Parking must not hide unresolved deliveries retained across a lineage move.
     pub fn has_unsettled_sends(&self) -> rusqlite::Result<bool> {
         self.has_unsettled_sends_except(&BTreeSet::new())

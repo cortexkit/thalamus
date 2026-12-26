@@ -3211,6 +3211,8 @@ impl Runner {
             held.before_receipt_commit(Arc::new(send_events::receipt_changed));
             held.receipts()
         };
+        let waiting = store.snapshot("", |tx| tx.unsettled_deliveries())?;
+        let handed_before = receipts.in_flight_among(waiting.iter().map(String::as_str))?;
         let commands_started = clock();
         let lifecycle = lifecycle::Lifecycle::from_env()?;
         let scopes = daemon_upgrade.scopes.clone();
@@ -3272,7 +3274,7 @@ impl Runner {
             run_waits: Mutex::new(BTreeMap::new()),
             holds: Default::default(),
             step_refusal_whys: Mutex::new(BTreeMap::new()),
-            reattach_evidence: Default::default(),
+            reattach_evidence: reattach_evidence::Windows::starting(handed_before),
             restart_display_gaps,
             dispatched_calls: Default::default(),
             daemon_upgrade,
