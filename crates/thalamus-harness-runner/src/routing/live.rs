@@ -51,8 +51,10 @@ fn failure(error: CallError) -> Failure {
 /// The one running module among `modules` that offers `role`. Without one,
 /// [`Failure::Unprovided`] says that nobody here offers it, and that is only true when no
 /// installed module does. One that restarts, or that has stopped by itself, offers it still and
-/// can't be asked now. A module that somebody switched off counts as not there.
-fn offering(modules: &[CatalogEntry], role: &str) -> Result<String, Failure> {
+/// can't be asked now. A module that somebody switched off counts as not there. `complete` is
+/// `false` while the daemon still adds or removes modules, so that one can be missing for a
+/// moment.
+fn offering(modules: &[CatalogEntry], complete: bool, role: &str) -> Result<String, Failure> {
     let offers = |entry: &&CatalogEntry| {
         let capabilities = entry.capabilities.as_ref();
         capabilities.is_some_and(|list| list.provides.iter().any(|claim| claim == role))
@@ -66,7 +68,7 @@ fn offering(modules: &[CatalogEntry], role: &str) -> Result<String, Failure> {
         (Some(_), Some(_)) => Err(Failure::Refusal(Value::Null)),
         (None, _) => {
             let away = |entry: &CatalogEntry| entry.state != Some(CatalogState::Disabled);
-            Err(if modules.iter().filter(offers).any(away) {
+            Err(if !complete || modules.iter().filter(offers).any(away) {
                 Failure::Daemon(json!({"code": "target_unavailable"}))
             } else {
                 Failure::Unprovided
@@ -122,11 +124,15 @@ impl Connection for DaemonConnection {
         let found = self
             .upgrade
             .replay(Budget::Attempt(TIMEOUT), true, |_| {
-                self.consumer.catalog_list()
+                self.consumer.catalog_snapshot(None)
             })
             .await
             .map_err(failure)
-            .and_then(|list| offering(&list.modules, role));
+            .and_then(|list| {
+                // A daemon from before it could say so gives no answer here.
+                let complete = list.catalog_complete != Some(false);
+                offering(&list.modules, complete, role)
+            });
         let mut offered = self.offered.lock().unwrap_or_else(|p| p.into_inner());
         match &found {
             Ok(module) => offered.insert(role.to_owned(), module.clone()),

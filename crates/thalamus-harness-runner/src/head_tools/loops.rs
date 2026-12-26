@@ -14,7 +14,7 @@ pub(crate) const NEVER_EXECUTED: &str = "not_executed";
 const MAX_PERIOD: usize = 8;
 const STOP_AT: usize = 19;
 const GUIDE_AT: usize = 3;
-const WINDOW: usize = STOP_AT * MAX_PERIOD;
+const WINDOW: usize = (STOP_AT + 1) * MAX_PERIOD;
 const GUIDANCE_PREFIX: &str = "\n\nTool repetition guidance: ";
 
 #[derive(Default)]
@@ -86,7 +86,7 @@ impl Streak {
         self.begin(step);
     }
 
-    /// The calls of the shortest cycle that `rounds` end with `repeats` times.
+    /// The shortest cycle that `rounds` end with `repeats` times: its rounds and its calls.
     fn cycle(rounds: &[&Round], repeats: usize) -> Option<(usize, usize)> {
         let len = rounds.len();
         let period = (1..=MAX_PERIOD).find(|&period| {
@@ -97,31 +97,34 @@ impl Streak {
         Some((period, calls))
     }
 
-    /// The number of calls in the cycle that has run [`STOP_AT`] times, if `call` would finish
-    /// the round that comes next in it once more.
+    /// The number of calls in the cycle that has run [`STOP_AT`] times, if `call` begins it again.
+    ///
+    /// Calls are let in one by one, so nobody knows yet what else its step asks for. A round of
+    /// several calls could be the known ones and a new one, so it is let run once more: only
+    /// when that was the same again, and the next step begins like it, does the run end.
     fn stops(&self, call: &Call) -> Option<usize> {
+        if !self.asked.is_empty() {
+            return None;
+        }
         let rounds: Vec<_> = self.rounds.iter().collect();
-        let mut asked = self.asked.clone();
-        asked.push(call.clone());
-        asked.sort();
-        let (period, calls) = Self::cycle(&rounds, STOP_AT)?;
-        let next = rounds[rounds.len() - period];
-        next.iter()
-            .map(|entry| &entry.call)
-            .eq(&asked)
-            .then_some(calls)
+        [STOP_AT, STOP_AT + 1].into_iter().find_map(|repeats| {
+            let (period, calls) = Self::cycle(&rounds, repeats)?;
+            let next = rounds[rounds.len() - period];
+            let enough = next.len() == 1 || repeats > STOP_AT;
+            (enough && next.iter().any(|entry| entry.call == *call)).then_some(calls)
+        })
     }
 
-    /// The number of calls in the cycle that the open round ends for the third time or later,
-    /// once each of its calls is answered.
-    fn repeats(&self) -> Option<usize> {
+    /// The cycle that the open round ends for the third time or later, once each of its calls is
+    /// answered: its rounds and its calls.
+    fn repeats(&self) -> Option<(usize, usize)> {
         if self.in_flight != 0 {
             return None;
         }
         let mut open = self.answered.clone();
         open.sort();
         let rounds: Vec<_> = self.rounds.iter().chain([&open]).collect();
-        Self::cycle(&rounds, GUIDE_AT).map(|(_, calls)| calls)
+        Self::cycle(&rounds, GUIDE_AT)
     }
 }
 
@@ -158,9 +161,11 @@ impl Ticket {
         let answer = digest.unwrap_or_else(|| answer_digest(result));
         let tool = call.name.clone();
         streak.answered.push(Entry { call, answer });
-        let Some(calls) = streak.repeats() else {
+        let Some((period, calls)) = streak.repeats() else {
             return;
         };
+        // The calls of one step are the same in any order.
+        let order = if period > 1 { " in the same order" } else { "" };
         let mut noted = result.clone();
         if calls == 1 {
             add_guidance(&mut noted, &tool);
@@ -168,7 +173,7 @@ impl Ticket {
             append_guidance(
                 &mut noted,
                 &format!(
-                    "{GUIDANCE_PREFIX}You made the same {calls} tool calls with the same arguments in the same order 3 times in a row, and got the same results. \
+                    "{GUIDANCE_PREFIX}You made the same {calls} tool calls with the same arguments{order} 3 times in a row, and got the same results. \
                      Repeating them is unlikely to help. Change your approach: use different arguments or another tool, or answer with what you have."
                 ),
             );
@@ -558,7 +563,7 @@ mod tests {
     fn tool_loop_counts_the_calls_of_one_step_as_one_round() {
         for at_once in [true, false] {
             let loops = ToolLoops::default();
-            for n in 1..=19 {
+            for n in 1..=20 {
                 let step = n.to_string();
                 let mut files = ["A", "B", "C"];
                 files.rotate_left(n % 3);
@@ -581,11 +586,19 @@ mod tests {
                 running.into_iter().rev().for_each(&mut answered);
                 assert_eq!(noted, usize::from(n >= 3), "step {n}, at once: {at_once}");
             }
-            // A step that asks for something else as well isn't the same round again.
-            let one = start(&loops, "20", json!("B")).unwrap().unwrap();
-            let two = start(&loops, "20", json!("A")).unwrap().unwrap();
-            assert!(matches!(start(&loops, "20", json!("C")), Err((_, 3))));
-            drop((one, two));
+            assert!(matches!(start(&loops, "21", json!("C")), Err((_, 3))));
+        }
+        // After 19 rounds a step asks for the known files first, and then for something new.
+        let loops = ToolLoops::default();
+        for n in 1..=30 {
+            let new = (n >= 20).then(|| json!(["new", n]));
+            let files = [json!("A"), json!("B")].into_iter().chain(new);
+            for file in files {
+                start(&loops, &n.to_string(), file)
+                    .unwrap_or_else(|_| panic!("step {n} was ended before it was known"))
+                    .unwrap()
+                    .answered(&mut json!({"outcome":"completed","result":"same"}));
+            }
         }
         let loops = ToolLoops::default();
         for n in 1..=40 {
@@ -685,7 +698,7 @@ mod tests {
                 .unwrap()
                 .rounds
                 .len(),
-            152
+            160
         );
         assert!(matches!(start(&loops, "161", json!(1)), Err((_, 8))));
     }

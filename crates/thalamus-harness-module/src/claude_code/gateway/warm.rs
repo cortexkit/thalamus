@@ -33,7 +33,7 @@ use super::{
     payer,
     scan::{self, Span},
     stream::Usage,
-    GatewaySessions,
+    GatewaySessions, NotRead,
 };
 use crate::kept_requests::Progress;
 use bytes::Bytes;
@@ -138,7 +138,8 @@ enum Outcome {
     RunEnded,
     /// What had to be done before the send took too long: the cache can be gone.
     Late,
-    /// Anything that may pass: a refusal of the request, a network failure.
+    /// Anything that may pass: a refusal of the request, a network failure, an answer that
+    /// broke off, a store that couldn't be read.
     Failed,
 }
 
@@ -194,7 +195,11 @@ impl Warmer {
         if !touched {
             return;
         }
-        let policy = self.sessions.warm_policy(session_ref);
+        let Ok(policy) = self.sessions.warm_policy(session_ref) else {
+            // Whether the session still asks for warming can't be told now. What is armed goes
+            // on, and its next warm asks again.
+            return;
+        };
         let warming = policy
             .as_ref()
             .is_some_and(|cache| cache.keep_warm() != KeepWarm::Off);
@@ -331,10 +336,16 @@ impl Warmer {
                 Some(reasons::DEADLINE_MISSED),
             );
         }
-        if !self.sessions.warmable(&session_ref) {
-            return self.stop(&session_ref, Some(generation), Some(reasons::SESSION_ENDED));
+        match self.sessions.warmable(&session_ref) {
+            Ok(true) => {}
+            Ok(false) => {
+                return self.stop(&session_ref, Some(generation), Some(reasons::SESSION_ENDED));
+            }
+            Err(NotRead) => return self.again(&session_ref, generation, clock, now),
         }
-        let policy = self.sessions.warm_policy(&session_ref);
+        let Ok(policy) = self.sessions.warm_policy(&session_ref) else {
+            return self.again(&session_ref, generation, clock, now);
+        };
         if let Some(reason) = refusal(policy.as_ref(), &clock, now) {
             return self.stop(&session_ref, Some(generation), reason);
         }
@@ -363,9 +374,13 @@ impl Warmer {
         // account for its next request); with none, the run has ended. One that waits at a
         // spending limit was turned away above.
         let mode = policy.as_ref().map_or(KeepWarm::Off, Cache::keep_warm);
-        let run_id = (mode == KeepWarm::ToolWaits)
-            .then(|| self.sessions.warm_run(&session_ref))
-            .flatten();
+        let run_id = match mode {
+            KeepWarm::ToolWaits => self.sessions.warm_run(&session_ref),
+            _ => Ok(None),
+        };
+        let Ok(run_id) = run_id else {
+            return self.again(&session_ref, generation, clock, now);
+        };
         if mode == KeepWarm::ToolWaits && run_id.is_none() {
             return self.stop(&session_ref, Some(generation), Some(reasons::RUN_ENDED));
         }
@@ -472,9 +487,12 @@ impl Warmer {
             // Leasing and the check above take time. A warm for a run goes out only while that
             // run still waits, never after it or for its successor, and never beside a real
             // request, which warms the cache itself.
-            if run_id.is_some_and(|run| self.sessions.warm_run(session_ref).as_deref() != Some(run))
-            {
-                return Outcome::RunEnded;
+            if let Some(run) = run_id {
+                match self.sessions.warm_run(session_ref) {
+                    Ok(now) if now.as_deref() == Some(run) => {}
+                    Ok(_) => return Outcome::RunEnded,
+                    Err(NotRead) => return Outcome::Failed,
+                }
             }
             let over = matches!(self.kept.progress(session_ref), Progress::Over);
             if !over || self.current(session_ref, generation).is_none() {
@@ -541,7 +559,9 @@ impl Warmer {
                 };
                 continue;
             }
-            if !(200..300).contains(&status) {
+            // An answer that broke off, or that says nothing of the cache, is no word that the
+            // cache is gone.
+            if !(200..300).contains(&status) || usage.is_none() {
                 return Outcome::Failed;
             }
             let count = |pointer: &str| {
@@ -692,7 +712,8 @@ impl Warmer {
                 Err(_) => continue,
             };
             let live = (self.now)().saturating_add(MARGIN_MS) < clock.expires_at_ms;
-            if !live || !self.sessions.warmable(&session_ref) {
+            // One that can't be told is armed: its first warm asks again before it goes out.
+            if !live || self.sessions.warmable(&session_ref) == Ok(false) {
                 tokio::task::spawn_blocking(move || record::remove_file(&path));
                 continue;
             }

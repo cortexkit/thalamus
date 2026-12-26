@@ -129,8 +129,24 @@ impl Runner {
                 let mut run = match self.spend_current(tx, &asked.run_id, revision)? {
                     Ok(run) => run,
                     Err(stop) => {
-                        tx.owe_budget_release(hold, asked.scope.as_ref())?;
-                        return Ok(Err(stop));
+                        // Two steps can ask at once and be given the same hold. The first one
+                        // put the run on it, so it is in use and covers this step, too.
+                        let owner = self.admitted_run_in(tx)?.filter(|run| {
+                            let owned = run.budget_hold.as_ref();
+                            owned.is_some_and(|owned| owned.hold_id == hold.hold_id)
+                        });
+                        let Some(run) = owner else {
+                            tx.owe_budget_release(hold, asked.scope.as_ref())?;
+                            return Ok(Err(stop));
+                        };
+                        let goes_on = run.run_id == asked.run_id
+                            && !run.cancel_requested
+                            && run.spend_stop().is_none();
+                        return Ok(if goes_on {
+                            Ok(run.spend_revision())
+                        } else {
+                            Err(stop)
+                        });
                     }
                 };
                 super::spend_holds::install_selection_hold(

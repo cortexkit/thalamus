@@ -21,13 +21,21 @@ pub(crate) fn platform_path() -> PathBuf {
 
 /// Refuse settings under which the agent's requests or tools wouldn't go through the module.
 pub(crate) fn check(path: &Path) -> Result<(), String> {
-    let refused = |what: &str| {
-        Err(format!(
+    settings(path).map_err(|what| {
+        format!(
             "The company's settings for Antigravity on this computer ({}) {what}, so CortexKit \
              doesn't use Antigravity here.",
             path.display()
-        ))
-    };
+        )
+    })
+}
+
+/// [`check`], naming only what is wrong: the doctor has its own sentence around it.
+pub(crate) fn blocking(path: &Path) -> Result<(), String> {
+    settings(path).map_err(|what| format!("the settings in {} {what}.", path.display()))
+}
+
+fn settings(path: &Path) -> Result<(), &'static str> {
     let text = match std::fs::read(path) {
         Ok(text) => text,
         Err(error)
@@ -38,12 +46,12 @@ pub(crate) fn check(path: &Path) -> Result<(), String> {
         {
             return Ok(());
         }
-        Err(_) => return refused("can't be read"),
+        Err(_) => return Err("can't be read"),
     };
     // Windows tools like to put a byte order mark in front.
     let text = text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&text);
     let Ok(settings) = serde_json::from_slice::<Value>(text) else {
-        return refused("aren't valid");
+        return Err("aren't valid");
     };
     let set = |value: &Value| match value {
         Value::Null => false,
@@ -51,10 +59,10 @@ pub(crate) fn check(path: &Path) -> Result<(), String> {
         _ => true,
     };
     if set(&settings["proxy"]) {
-        return refused("send its requests through a proxy");
+        return Err("send its requests through a proxy");
     }
     if set(&settings["gateway"]) {
-        return refused("decide where its requests go");
+        return Err("decide where its requests go");
     }
     let tools = &settings["mcpControls"];
     let allowed = &tools["mcpAllowlist"]["mcpServers"];
@@ -64,7 +72,7 @@ pub(crate) fn check(path: &Path) -> Result<(), String> {
             .is_some_and(|servers| !servers.is_empty())
     });
     if tools["mcpEnabled"] == false || lists_some {
-        return refused("don't allow the tools that CortexKit gives it");
+        return Err("don't allow the tools that CortexKit gives it");
     }
     Ok(())
 }

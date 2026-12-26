@@ -83,8 +83,20 @@ struct Sessions {
     billed_runs: Mutex<Vec<Option<String>>>,
     /// The trust id the model catalog is read under now; without one, nothing is checked.
     catalog: Mutex<Option<String>>,
+    /// The question that the store doesn't answer now: 0 for whether the session can be warmed,
+    /// 1 for its cache request, 2 for its run.
+    unread: Mutex<Option<usize>>,
     /// What happens while a request waits for the check of its model catalog.
     during_check: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl Sessions {
+    fn read(&self, question: usize) -> Result<(), NotRead> {
+        match *self.unread.lock().unwrap() {
+            Some(unread) if unread == question => Err(NotRead),
+            _ => Ok(()),
+        }
+    }
 }
 
 #[async_trait]
@@ -146,19 +158,22 @@ impl GatewaySessions for Sessions {
             .push(run_id.map(str::to_owned));
         self.billed.lock().unwrap().push(report);
     }
-    fn warm_policy(&self, _session_ref: &str) -> Option<Cache> {
-        self.policy.lock().unwrap().clone()
+    fn warm_policy(&self, _session_ref: &str) -> Result<Option<Cache>, NotRead> {
+        self.read(1)?;
+        Ok(self.policy.lock().unwrap().clone())
     }
-    fn warmable(&self, _session_ref: &str) -> bool {
-        !self.ended.load(Ordering::SeqCst)
+    fn warmable(&self, _session_ref: &str) -> Result<bool, NotRead> {
+        self.read(0)?;
+        Ok(!self.ended.load(Ordering::SeqCst))
     }
-    fn warm_run(&self, _session_ref: &str) -> Option<String> {
+    fn warm_run(&self, _session_ref: &str) -> Result<Option<String>, NotRead> {
+        self.read(2)?;
         let ends = self.ends_when_seen.swap(false, Ordering::SeqCst);
         let running = match ends {
             true => self.running.swap(false, Ordering::SeqCst),
             false => self.running.load(Ordering::SeqCst),
         };
-        running.then(|| "tool-run".to_owned())
+        Ok(running.then(|| "tool-run".to_owned()))
     }
     fn warm_report(&self, _session_ref: &str, report: Value) {
         self.reports.lock().unwrap().push(report);
@@ -577,6 +592,27 @@ async fn a_warm_whose_answer_stalls_ends_and_is_billed() {
         .unwrap();
     tokio::task::yield_now().await;
     assert_eq!(rig.sessions.billed.lock().unwrap().len(), 1);
+    // Nobody knows whether the cache was kept, so the warm is tried again.
+    let clock = warmer.targets.lock().unwrap()[SESSION].clock.clone();
+    assert_eq!((clock.warms, clock.retries), (0, 1));
+}
+
+/// The store can't be read for a moment when a warm is due. That says nothing about the session,
+/// so no warm goes out and none is given up: the next look finds everything as it was.
+#[tokio::test]
+async fn a_store_that_cannot_be_read_ends_no_warming() {
+    for unread in 0..3 {
+        let rig = rig_with(KeepWarm::ToolWaits).await;
+        rig.sessions.running.store(true, Ordering::SeqCst);
+        *rig.provider.reply.lock().unwrap() = answer(10);
+        *rig.sessions.unread.lock().unwrap() = Some(unread);
+        rig.fire().await;
+        assert!(rig.provider.received.lock().unwrap().is_empty());
+        assert_eq!(rig.clock_of().expect("still armed").retries, 1, "{unread}");
+        *rig.sessions.unread.lock().unwrap() = None;
+        rig.fire().await;
+        assert_eq!(rig.clock_of().expect("still armed").warms, 1, "{unread}");
+    }
 }
 
 /// The provider got a warm and closed the connection. It may have worked on it, so a row says
@@ -736,6 +772,23 @@ async fn a_start_resumes_the_warming_a_session_saved() {
     );
     #[cfg(unix)]
     std::fs::set_permissions(&closed, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+
+    // Whether the session is still there can't be told at the start: its first warm asks again.
+    let unsure = Warmer::with_clock(
+        rig.sessions.clone(),
+        Arc::new(Vault::new(Arc::new(FakeVault::new()))),
+        Arc::new(
+            forward::Sender::new(forward::Upstream::plain_http(&rig.provider.authority).unwrap())
+                .unwrap(),
+        ),
+        Arc::default(),
+        Box::new(|| START_MS + 60_000),
+    );
+    *rig.sessions.unread.lock().unwrap() = Some(0);
+    unsure.clone().restore().await;
+    *rig.sessions.unread.lock().unwrap() = None;
+    assert!(unsure.targets.lock().unwrap().contains_key(SESSION));
+    assert!(dir.join(record::FILE).exists());
 
     // An expired record is dropped and its file deleted.
     let late = Warmer::with_clock(

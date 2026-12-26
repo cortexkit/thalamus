@@ -1595,8 +1595,12 @@ impl Opencode2Host {
         if let Some(limits) = self.limits.lock().unwrap().get(&wanted) {
             return Ok(Some(*limits));
         }
-        self.learn_models(directory, &[&model.provider]).await?;
-        Ok(self.limits.lock().unwrap().get(&wanted).copied())
+        let whole = self.learn_models(directory, &[&model.provider]).await?;
+        let limits = self.limits.lock().unwrap().get(&wanted).copied();
+        if limits.is_none() && !whole && catalog_compat::needs_plugin(&model.provider, &model.id) {
+            return Err(crate::runner::host::ModelsUnknown::Unavailable);
+        }
+        Ok(limits)
     }
 
     /// The input kinds the server says `model` takes in `directory`, when it says.

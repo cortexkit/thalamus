@@ -905,13 +905,15 @@ there is one, and otherwise places the note according to the provider's message-
   Code reports that the arguments could not be parsed as JSON. OpenCode 2's Chat
   Completions driver can also fail calls that had complete arguments because it has
   no separate end-of-tool marker.
-- **Tool loops.** The runner looks for cycles of 1–8 rounds among the last 152
+- **Tool loops.** The runner looks for cycles of 1–8 rounds among the last 160
   rounds of calls in the run. A round is the calls of one step of the model; the order in
   which they run doesn't count. A cycle repeats the same rounds in the same order: the same
   tool names and arguments, with byte-identical results. JSON object member
   order in the arguments does not matter. After 19 repetitions, the runner refuses
-  the call that would complete the next round of the cycle once more. It does not
-  dispatch that call and ends the run with a permanent `tool_loop` error. For one
+  the call that begins the cycle again. It does not
+  dispatch that call and ends the run with a permanent `tool_loop` error. When a round of
+  several calls comes next, it runs a 20th time first, because its first calls don't tell
+  yet whether the step also asks for something new. For one
   repeated call the message is “The same tool call returned the same result 19 times
   in a row; the next call was not run.” For a longer cycle it is “The same {k} tool
   calls returned the same results 19 times in a row, in the same order; the next call
@@ -922,7 +924,7 @@ there is one, and otherwise places the note according to the provider's message-
   After the third repetition and on every later result while the cycle continues,
   the model receives `Tool repetition guidance:` in the tool result. The note names
   the tool for a one-call cycle; for a longer cycle it says how many calls repeated
-  with the same arguments, order and results. Both advise using different arguments
+  with the same arguments and results, and in the same order if they came in several steps. Both advise using different arguments
   or another tool, or answering with what the model already has. The runner prefers
   the shortest matching cycle for both the note and the stop and compares raw results
   before adding the note. On OpenCode 2, Pi and Claude Code, the note is appended to

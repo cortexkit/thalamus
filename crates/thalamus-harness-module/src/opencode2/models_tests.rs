@@ -182,7 +182,7 @@ async fn a_model_the_loaded_sign_in_plugin_cannot_honor_is_refused_until_the_ser
 /// The server listed its models and was then too busy to list its plugins. That says nothing
 /// about the models that only a newer sign-in plugin knows.
 #[tokio::test]
-async fn a_plugin_list_that_cannot_be_read_leaves_every_model_unknown() {
+async fn a_plugin_list_that_cannot_be_read_leaves_only_the_newest_models_unknown() {
     let root = tempfile::tempdir().unwrap();
     let auth = root.path().canonicalize().unwrap().join("anthropic-auth");
     std::fs::create_dir(&auth).unwrap();
@@ -190,8 +190,11 @@ async fn a_plugin_list_that_cannot_be_read_leaves_every_model_unknown() {
     std::fs::write(auth.join("package.json"), manifest.to_string()).unwrap();
     let plugins = json!({"data":[{"source":{"type":"local","path":auth},
         "state":{"status":"active"}}]});
-    let models = json!({"data":[{"providerID":"anthropic","id":"claude-opus-5-6",
-        "limit":{"context":1000000,"output":128000}}]});
+    let limit = json!({"context":1000000,"output":128000});
+    let models = json!({"data":[
+        {"providerID":"anthropic","id":"claude-opus-5-5","limit":limit},
+        {"providerID":"anthropic","id":"claude-opus-5-6","limit":limit},
+    ]});
     let server = server(vec![
         (200, plugins.clone()),
         (200, models.clone()),
@@ -213,6 +216,13 @@ async fn a_plugin_list_that_cannot_be_read_leaves_every_model_unknown() {
         matches!(unknown, Err(ModelsUnknown::Unavailable)),
         "{unknown:?}"
     );
+    // Every plugin asks this one as before, so it needs no plugin list.
+    let earlier = OpenModel {
+        id: "claude-opus-5-5".into(),
+        ..model.clone()
+    };
+    assert!(host.model_route(&earlier, FOLDER).await.unwrap().is_some());
+    assert_eq!(requests(&server), ["plugin", "model", "plugin"]);
     let known = host.model_route(&model, FOLDER).await.unwrap();
     assert!(known.is_some());
 }

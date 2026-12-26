@@ -317,6 +317,8 @@ impl Publisher {
         failure_reporter: Arc<dyn FailureReporter>,
     ) -> Result<Arc<Self>, Error> {
         let bodies = Bodies::open(store)?;
+        // Before the queue is filled: what is in it goes out, however old it is.
+        let pruned = bodies.prune(crate::now().0);
         // Every queued notice's body is stored first, so bodies with no recorded publish
         // (the process stopped first, the memory queue had no room, or the publish mark
         // failed) are queued again, oldest first, ahead of new events. They keep their
@@ -325,7 +327,8 @@ impl Publisher {
         // the queue drains. A read that fails says nothing about what waits there, so
         // the worker owes the store another one before any newer notice goes out.
         let mut reason = None;
-        let (notices, refill_owed) = match bodies.unpublished(BUFFER_CAPACITY) {
+        let (notices, refill_owed) = match pruned.and_then(|_| bodies.unpublished(BUFFER_CAPACITY))
+        {
             Ok(notices) => {
                 let full = notices.len() == BUFFER_CAPACITY;
                 (VecDeque::from(notices), full)
@@ -365,13 +368,7 @@ impl Publisher {
                     break;
                 };
                 if tokio::time::Instant::now() >= next_prune {
-                    let bodies = publisher.bodies.clone();
-                    if !tokio::task::spawn_blocking(move || bodies.prune(crate::now().0))
-                        .await
-                        .is_ok_and(|result| result.is_ok())
-                    {
-                        publisher.failure_reporter.report("body_prune_failed");
-                    }
+                    publisher.prune(crate::now().0).await;
                     next_prune = tokio::time::Instant::now() + Duration::from_secs(60);
                 }
                 let connection = tokio::time::timeout(BUS_TIMEOUT, bus.maintain())
@@ -497,6 +494,22 @@ impl Publisher {
             .queued
             .store(buffer.notices.len(), Ordering::Relaxed);
         true
+    }
+    /// Drop the events whose time is over, also from the queue: one that is published without
+    /// its body would be stored again, as new.
+    async fn prune(&self, now: u64) {
+        let bodies = self.bodies.clone();
+        let Ok(Ok(expired)) = tokio::task::spawn_blocking(move || bodies.prune(now)).await else {
+            self.failure_reporter.report("body_prune_failed");
+            return;
+        };
+        if expired.is_empty() {
+            return;
+        }
+        let mut buffer = self.buffer.lock().unwrap_or_else(|p| p.into_inner());
+        let notices = &mut buffer.notices;
+        notices.retain(|notice| !expired.contains(&notice.event_key));
+        self.snapshot.queued.store(notices.len(), Ordering::Relaxed);
     }
     pub(crate) async fn flush_one(&self, bus: &dyn Bus) {
         if !self.refill().await {

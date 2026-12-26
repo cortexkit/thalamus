@@ -7,12 +7,13 @@ impl Opencode2Host {
     /// launch file describes the server we reached, including when a failed sign-in plugin
     /// update left the earlier configuration in place. The read waits until one of
     /// `providers` has models in the catalog, unless the server was started with none of
-    /// them: then none can ever appear, and nothing is learned.
+    /// them: then none can ever appear, and nothing is learned. Answers whether everything in
+    /// the list could be judged ([`catalog_compat::check_rows`]).
     pub(super) async fn learn_models(
         &self,
         directory: &str,
         providers: &[&str],
-    ) -> Result<(), crate::runner::host::ModelsUnknown> {
+    ) -> Result<bool, crate::runner::host::ModelsUnknown> {
         use crate::runner::host::ModelsUnknown;
 
         let client = self.client().await.map_err(|error| {
@@ -27,7 +28,7 @@ impl Opencode2Host {
         let read = async {
             let settings = self.catalog_settings()?;
             if !can_offer_one_of(&settings, providers) {
-                return Ok(Vec::new());
+                return Ok((Vec::new(), true));
             }
             let plugins = settings["plugin"]
                 .as_array()
@@ -41,12 +42,11 @@ impl Opencode2Host {
             )
             .await?;
             // A saved plan can name a model the published list leaves out.
-            catalog_compat::check_rows(&mut models, &client, directory, &settings)
-                .await
-                .map_err(|error| error.to_string())?;
-            Ok::<_, String>(models)
+            let whole =
+                catalog_compat::check_rows(&mut models, &client, directory, &settings).await;
+            Ok::<_, String>((models, whole))
         };
-        let models = read.await.map_err(|error| {
+        let (models, whole) = read.await.map_err(|error| {
             tracing::warn!(target: "opencode2", %directory, ?providers, %error,
                 "the server's model list couldn't be read");
             ModelsUnknown::Unavailable
@@ -77,7 +77,7 @@ impl Opencode2Host {
                 }
             }
         }
-        Ok(())
+        Ok(whole)
     }
 
     pub(super) fn catalog_settings(&self) -> Result<Value, String> {

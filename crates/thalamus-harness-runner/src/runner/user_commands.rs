@@ -427,12 +427,17 @@ impl Runner {
             )
             .await;
         }
-        let stored: Vec<Value> = self
+        let stored = self
             .ledger
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .late_entries(&record.provider, &record.call_key)
-            .map_err(crate::Error::from)?
+            .unwrap_or_else(|error| {
+                tracing::warn!(target: "runner", %error, "a command's stored results can't be read");
+                looked = false;
+                Vec::new()
+            });
+        let stored: Vec<Value> = stored
             .iter()
             .filter_map(|entry| serde_json::from_str(entry).ok())
             .collect();

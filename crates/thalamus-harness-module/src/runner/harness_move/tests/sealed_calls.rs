@@ -464,6 +464,8 @@ impl World {
             Box::new(self.moves.clone()),
         )
         .unwrap();
+        // The chats' folders are made up.
+        runner.look_for_folders(|_| false);
         attach_to_runner(&runner, &self.store, &self.mc);
         for session in &self.claude {
             runner

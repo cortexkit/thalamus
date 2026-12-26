@@ -1716,13 +1716,15 @@ impl Relay {
             .map(|admitted| (admitted.account.clone(), admitted.id.clone()))
     }
 
-    /// Whether the run's newest request of its own went out on a key.
-    pub(crate) fn pays_by_use(&self, session: &str, run: &str) -> bool {
+    /// Whether the run's newest request of its own went out on a key, as routing said. Of a
+    /// kind that it couldn't tell nothing is claimed.
+    pub(crate) fn runs_on_key(&self, session: &str, run: &str) -> bool {
         let admissions = self.admissions.lock().unwrap_or_else(|p| p.into_inner());
         admissions
             .get(&(session.to_owned(), run.to_owned()))
             .and_then(|run| run.held.iter().rev().find(|admitted| !admitted.side))
-            .is_some_and(|admitted| is_paid_by_use(admitted.account.method.as_deref()))
+            .and_then(|admitted| admitted.account.method.as_deref())
+            .is_some_and(|method| REFUSABLE_METHODS.contains(&method) || method == GATEWAY_METHOD)
     }
 
     /// The run's newest admission on `credential_id`, when that sign-in is paid by use.

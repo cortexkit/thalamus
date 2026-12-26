@@ -602,6 +602,8 @@ pub(crate) struct FakeVault {
     reads: Mutex<Vec<String>>,
     failures: Mutex<Vec<(String, u64, u16)>>,
     fail_auth_report: std::sync::atomic::AtomicBool,
+    /// Once a token was reported as refused, the vault answers no read of one.
+    away_after_report: std::sync::atomic::AtomicBool,
     /// The account id every token read names, when it differs from the listing's (the
     /// vault rewrote the row after the gateway listed it).
     read_account: Mutex<Option<String>>,
@@ -653,6 +655,7 @@ impl FakeVault {
             reads: Mutex::default(),
             failures: Mutex::default(),
             fail_auth_report: false.into(),
+            away_after_report: false.into(),
             read_account: Mutex::default(),
         }
     }
@@ -682,6 +685,11 @@ impl CredentialResolver for FakeVault {
     ) -> CredentialResolverFuture<'a, Result<ResolvedCredential, CredentialResolverError>> {
         Box::pin(async move {
             self.reads.lock().unwrap().push(credential_id.to_owned());
+            if self.away_after_report.load(Ordering::SeqCst)
+                && !self.failures.lock().unwrap().is_empty()
+            {
+                return Err(CredentialResolverError::unavailable());
+            }
             let rows = self.rows.lock().unwrap().clone();
             let row = rows
                 .iter()
@@ -2621,6 +2629,22 @@ async fn a_refused_token_the_vault_has_not_replaced_is_not_sent_again() {
         *rig.vault.failures.lock().unwrap(),
         [(ONE.to_owned(), 1, 401)]
     );
+}
+
+/// The vault restarts just when the provider refuses a token. Whether it holds a newer one can't
+/// be told, so Claude Code hears that it should ask again, and not that the sign-in is over.
+#[tokio::test]
+async fn a_refused_token_while_the_vault_is_away_is_asked_for_again() {
+    let rig = rig().await;
+    rig.vault.away_after_report.store(true, Ordering::SeqCst);
+    let replies = &rig.provider.replies;
+    replies.lock().unwrap().push_back(unauthorized_reply());
+    let answer = rig.send_captured(&main_requests()[0], |_| {}).await;
+    assert_eq!(answer.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(rig.received(), 1);
+    // The refused attempt reached the provider, so it has its billing row.
+    let billed = rig.sessions.billed.lock().unwrap().clone();
+    assert_eq!(billed.len(), 1, "{billed:?}");
 }
 
 #[tokio::test]

@@ -4460,7 +4460,7 @@ mod runner_wire_tests {
     async fn a_bind_whose_scope_cannot_be_read_is_refused() {
         let health = Arc::new(Health::default());
         let scope = json!({"owner": {"kind": "reserved", "module_id": "prefrontal-core"},
-            "ref": "scope-1", "scope_epoch": 1, "kind": "head"});
+            "ref": "scope-1", "scope_epoch": 1, "kind": "head", "owner_authorized": false});
         let mut newer = scope.clone();
         newer["added_later"] = json!({"any": "thing"});
         let mut unknown = scope.clone();

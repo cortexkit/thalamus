@@ -778,7 +778,7 @@ async fn flushing_leaves_age_pruning_to_maintenance_and_keeps_unpublished_bodies
         keys().contains(&expired.event_key),
         "flush pruned an old body"
     );
-    publisher.bodies.prune(crate::now().0).unwrap();
+    publisher.prune(crate::now().0).await;
     assert!(!keys().contains(&expired.event_key));
     assert!(
         keys().contains(&unpublished.event_key),
@@ -788,6 +788,48 @@ async fn flushing_leaves_age_pruning_to_maintenance_and_keeps_unpublished_bodies
         !keys().contains(&late.event_key),
         "an event of yesterday would still go out"
     );
+}
+
+/// The bus was away for more than a day, or the computer slept that long: what waited doesn't go
+/// out any more, from the queue of the running module and after a restart alike.
+#[tokio::test]
+async fn an_event_that_waited_longer_than_a_day_never_goes_out() {
+    let (_root, store, publisher) = fixture();
+    let now = crate::now().0;
+    let late = notice();
+    publisher.enqueue(late.clone());
+    let mut fresh = notice();
+    fresh.event_key.push_str("-fresh");
+    publisher.enqueue(fresh.clone());
+    store
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE harness_event_body SET retained_at = ?1 WHERE event_key = ?2",
+                rusqlite::params![
+                    (now - store::SEND_WITHIN_MS - 60_000) as i64,
+                    late.event_key
+                ],
+            )
+        })
+        .unwrap();
+    let sent = async |publisher: &Publisher| {
+        let bus = FakeBus::default();
+        for _ in 0..2 {
+            publisher.flush_one(&bus).await;
+        }
+        let records = bus.records.lock().unwrap();
+        records
+            .iter()
+            .map(|record| record.1["Nats-Msg-Id"].to_string())
+            .collect::<Vec<_>>()
+    };
+    publisher.prune(now).await;
+    assert_eq!(sent(&publisher).await, [fresh.event_key.as_str()]);
+    let waited = now - store::SEND_WITHIN_MS - 60_000;
+    publisher.bodies.insert(&late, waited).unwrap();
+    let restarted = Publisher::open(store, &crate::session_events::Unreported).unwrap();
+    let queue = restarted.buffer.lock().unwrap().notices.len();
+    assert_eq!(queue, 0, "a restart queued the old event again");
 }
 
 #[test]

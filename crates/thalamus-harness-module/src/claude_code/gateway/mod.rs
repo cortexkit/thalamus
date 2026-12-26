@@ -369,6 +369,10 @@ pub struct StepAnswer {
     pub cache_expired: bool,
 }
 
+/// The module's records couldn't be read now, so nothing is known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NotRead;
+
 /// What the gateway asks the module about the sessions it serves.
 #[async_trait]
 pub trait GatewaySessions: Send + Sync {
@@ -630,21 +634,24 @@ pub trait GatewaySessions: Send + Sync {
     /// The cache request the session's requests go out under (llm-runner §9.3.5): its
     /// active run's, or the session's own between runs. `None` when it made none, which
     /// asks for no warming.
-    fn warm_policy(&self, _session_ref: &str) -> Option<cortexkit_role_llm_runner::cache::Cache> {
-        None
+    fn warm_policy(
+        &self,
+        _session_ref: &str,
+    ) -> Result<Option<cortexkit_role_llm_runner::cache::Cache>, NotRead> {
+        Ok(None)
     }
 
     /// Whether the session can still be warmed: the runner holds it, it hasn't ended, and
     /// it is neither frozen for a move nor gone from this computer.
-    fn warmable(&self, _session_ref: &str) -> bool {
-        false
+    fn warmable(&self, _session_ref: &str) -> Result<bool, NotRead> {
+        Ok(false)
     }
 
     /// The session's run in progress: it hasn't ended, so between its model
     /// requests it waits on a tool call (or on an account for its next request). A run
     /// asking `keep_warm: "tool_waits"` is warmed only then.
-    fn warm_run(&self, _session_ref: &str) -> Option<String> {
-        None
+    fn warm_run(&self, _session_ref: &str) -> Result<Option<String>, NotRead> {
+        Ok(None)
     }
 
     /// A cache report about the session (`cache_touch` from a warm, `cache_warm_stopped`),
@@ -1843,21 +1850,26 @@ async fn serve(
         // request is sent once more with a newer token, never again with the same one.
         if status == 401 && !renewed && !chosen.lease.upstream.gateway() {
             renewed = true;
-            if let Ok(fresh) = state.vault.lease(&chosen.lease.account, true).await {
-                if fresh.record_version > chosen.lease.record_version {
-                    payer::answered(
-                        &state.sessions,
-                        hosted,
-                        &chosen,
-                        model,
-                        &response,
-                        main_step.map(|step| step.run_id),
-                        step_token.as_deref(),
-                    )
-                    .refused();
-                    chosen.lease = fresh;
-                    continue;
-                }
+            let fresh = state.vault.lease(&chosen.lease.account, true).await;
+            // A vault that can't be asked now says nothing about the sign-in, so Claude Code is
+            // told to ask again, not that the account was refused.
+            let newer = match &fresh {
+                Ok(lease) => lease.record_version > chosen.lease.record_version,
+                Err(refusal) => refusal.retry,
+            };
+            if newer {
+                payer::answered(
+                    &state.sessions,
+                    hosted,
+                    &chosen,
+                    model,
+                    &response,
+                    main_step.map(|step| step.run_id),
+                    step_token.as_deref(),
+                )
+                .refused();
+                chosen.lease = fresh?;
+                continue;
             }
         }
         let limit = (status == 429 && chosen.by.routed())

@@ -411,6 +411,9 @@ async fn budget_hold_every_terminal_state_owes_release_and_expiry_stops_retries(
 async fn budget_holdless_routing_adds_no_store_transaction_or_budget_discovery() {
     let f = stand_in::fixture();
     let fake = Fake::new();
+    // No limit counts a sign-in to a subscription.
+    *fake.answer.lock().unwrap() =
+        Ok(json!({"account": {"account_id": "a", "credential_id": "c", "method": "oauth"}}));
     let relay = Relay::new(fake.clone());
     f.runner.set_routing(relay.clone());
     f.runner.set_account_reuse(false);

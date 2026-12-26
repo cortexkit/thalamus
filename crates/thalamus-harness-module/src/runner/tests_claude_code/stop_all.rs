@@ -396,6 +396,41 @@ async fn a_stop_whose_turn_doesnt_end_in_time_can_be_repeated() {
     );
 }
 
+/// The turn ended after the refusal, and the next message has its own by the time the request is
+/// repeated. The person stopped the first one: the second goes on, and so does its work.
+#[tokio::test]
+async fn a_repeated_stop_leaves_the_turn_that_began_after_it_alone() {
+    let stopping = Stopping::started("cc-stop-all-next").await;
+    let request = json!({"request_id": "cc-stop-next"});
+    let refused = stopping.stop_all(&stopping.app, request.clone()).await;
+    assert_eq!(refused.unwrap_err().code, errors::TRANSIENT);
+    let interrupts = stopping.reporting.interrupts.load(Ordering::SeqCst);
+    *stopping.reporting.ended.lock().unwrap() = Some(host::TurnEnding::Interrupted);
+    stopping.reporting.busy.store(false, Ordering::SeqCst);
+    stopping.runner.catch_up(&stopping.reference).await;
+    stopping.runner.observe(&stopping.reference).await;
+    let first = stopping.state(&stopping.owner, &stopping.run).await;
+    assert_eq!(first, "cancelled");
+    *stopping.reporting.ended.lock().unwrap() = None;
+    let next = stopping.turn("cc-2", Value::Null, 1, "m-2").await;
+
+    let reply = stopping
+        .stop_all(&stopping.app, request.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        reply["providers"],
+        json!([{"provider": "aft", "outcome": "no_answer"},
+            {"provider": "prefrontal-core", "outcome": "no_answer"}])
+    );
+    assert!(stopping.stop_requests().is_empty());
+    let now = stopping.reporting.interrupts.load(Ordering::SeqCst);
+    assert_eq!(now, interrupts, "the next turn was interrupted");
+    assert_eq!(stopping.state(&stopping.owner, &next).await, "active");
+    let again = stopping.stop_all(&stopping.app, request).await.unwrap();
+    assert_eq!(again, reply);
+}
+
 /// Kit case `stop_all_interrupt_grant_required`: a sender the plan names without the
 /// `interrupt` grant, and a module it doesn't name, are refused `scope_owner_mismatch`
 /// before anything is written: the turn runs on, the host is never asked to stop it, and

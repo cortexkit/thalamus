@@ -229,6 +229,7 @@ async fn claude_spend_gate_reuses_the_verdict_id_for_resent_messages_and_stops_w
 #[tokio::test(start_paused = true)]
 async fn claude_spend_gate_preserves_holdless_routing_and_does_not_write() {
     let rig = claude_rig(false).await;
+    super::subscription(&rig.fake);
     rig.f.runner.set_account_reuse(false);
     let runner = &rig.f.runner;
     let digest = digest("same request");

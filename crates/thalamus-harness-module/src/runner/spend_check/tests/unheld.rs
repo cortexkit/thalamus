@@ -220,3 +220,22 @@ async fn a_gateway_run_without_a_hold_finds_a_limit_too() {
     assert!(on_a_hold, "{went:?}");
     assert_eq!(rig.stored().budget_hold.unwrap().hold_id, "hold-late");
 }
+
+/// Two steps of a run can ask at once, and the owner gives both the same hold. The second answer
+/// doesn't give back the hold that the run stands on.
+#[tokio::test(start_paused = true)]
+async fn two_steps_that_are_given_the_same_hold_at_once_both_go_out_on_it() {
+    let rig = paid(stand_in::owner()).await;
+    rig.main("one").await;
+    rig.counted("step-one");
+    answers(&rig, allow_on("hold-late"));
+    let (waiting, unblock) = rig.stall_owner();
+    let slow = rig.spawn(request("two"));
+    waiting.await.unwrap();
+    assert_eq!(rig.main("two-b").await["choice"]["credential_id"], "key-a");
+    unblock.send(()).unwrap();
+    assert_eq!(slow.await.unwrap()["choice"]["credential_id"], "key-a");
+    let hold = rig.stored().budget_hold.expect("the run keeps the hold");
+    assert_eq!(hold.hold_id, "hold-late");
+    assert_eq!(owed(&rig), None);
+}

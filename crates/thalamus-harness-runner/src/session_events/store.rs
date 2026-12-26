@@ -5,7 +5,7 @@ use cortexkit_bus_naming::may_fetch_event_body;
 use cortexkit_store::SqliteStore;
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 use subc_protocol::{scope::ScopeStamp, Principal};
 
 pub(super) const MAX_AGE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
@@ -20,21 +20,22 @@ impl Bodies {
         crate::store_schema::migrate_main(&store)?;
         Ok(Arc::new(Self(store)))
     }
-    pub(super) fn prune(&self, now: u64) -> Result<(), Error> {
+    /// Delete the bodies whose time is over, and answer the keys of those that were never sent.
+    pub(super) fn prune(&self, now: u64) -> Result<HashSet<String>, Error> {
         let unsent = self.0.with_conn_fenced(|conn| {
-            let unsent = conn.execute(
-                "DELETE FROM harness_event_body WHERE published_at IS NULL AND retained_at < ?1",
-                [sql_i64(now.saturating_sub(SEND_WITHIN_MS))?],
-            )?;
+            let unsent = conn
+                .prepare("DELETE FROM harness_event_body WHERE published_at IS NULL AND retained_at < ?1 RETURNING event_key")?
+                .query_map([sql_i64(now.saturating_sub(SEND_WITHIN_MS))?], |row| row.get(0))?
+                .collect::<rusqlite::Result<HashSet<String>>>()?;
             // The other bounds leave the publisher's only copy of an unsent notice intact.
             conn.execute("DELETE FROM harness_event_body WHERE published_at IS NOT NULL AND retained_at < ?1", [sql_i64(now.saturating_sub(MAX_AGE_MS))?])?;
             conn.execute("DELETE FROM harness_event_body WHERE published_at IS NOT NULL AND event_key IN (SELECT event_key FROM harness_event_body ORDER BY retained_at DESC,rowid DESC LIMIT -1 OFFSET ?1)", [sql_i64(MAX_BODIES)?])?;
             Ok(unsent)
         })?;
-        if unsent > 0 {
-            tracing::warn!(target: "session_events", events = unsent, "events that waited longer than a day were dropped");
+        if !unsent.is_empty() {
+            tracing::warn!(target: "session_events", events = unsent.len(), "events that waited longer than a day were dropped");
         }
-        Ok(())
+        Ok(unsent)
     }
     /// Store `notice`'s body unless one with its key is stored already, and nothing else:
     /// no pruning, so queueing a notice costs one insert.

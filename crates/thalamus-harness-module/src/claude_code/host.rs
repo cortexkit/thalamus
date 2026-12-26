@@ -20,7 +20,7 @@
 //! module's MCP server; both are wired in by the module ([`ClaudeCodeHost::set_gateway`],
 //! [`ClaudeCodeHost::set_tools`]), and the host answers the gateway which launch each
 //! session's requests come from ([`super::gateway::GatewaySessions`]).
-use super::gateway::{AdmittedRun, KnownMessage, RunRefusals, WrittenMarker};
+use super::gateway::{AdmittedRun, KnownMessage, NotRead, RunRefusals, WrittenMarker};
 use super::journal::{Journal, JournalError};
 use super::process::{self, Spec};
 use super::stream::{self, Event, Progress};
@@ -3530,19 +3530,21 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         }
     }
 
-    fn warm_policy(&self, session_ref: &str) -> Option<cortexkit_role_llm_runner::cache::Cache> {
-        self.runner()?.request_cache(session_ref).ok().flatten()
+    fn warm_policy(
+        &self,
+        session_ref: &str,
+    ) -> Result<Option<cortexkit_role_llm_runner::cache::Cache>, NotRead> {
+        let runner = self.runner().ok_or(NotRead)?;
+        runner.request_cache(session_ref).map_err(|_| NotRead)
     }
 
-    fn warmable(&self, session_ref: &str) -> bool {
-        let Some(runner) = self.runner() else {
-            return false;
-        };
-        let session = runner.session(session_ref).ok().flatten();
-        session.is_some_and(|session| {
+    fn warmable(&self, session_ref: &str) -> Result<bool, NotRead> {
+        let runner = self.runner().ok_or(NotRead)?;
+        let session = runner.session(session_ref).map_err(|_| NotRead)?;
+        Ok(session.is_some_and(|session| {
             session.harness == super::HARNESS && session.expired_at.is_none()
         }) && !runner.is_held(session_ref)
-            && !runner.stopped_at_spending_limit(session_ref)
+            && !runner.stopped_at_spending_limit(session_ref))
     }
 
     fn warm_report(&self, session_ref: &str, report: Value) {
@@ -3551,11 +3553,10 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         }
     }
 
-    fn warm_run(&self, session_ref: &str) -> Option<String> {
-        self.runner()?
-            .admitted_run(session_ref)
-            .ok()?
-            .map(|run| run.run_id)
+    fn warm_run(&self, session_ref: &str) -> Result<Option<String>, NotRead> {
+        let runner = self.runner().ok_or(NotRead)?;
+        let run = runner.admitted_run(session_ref).map_err(|_| NotRead)?;
+        Ok(run.map(|run| run.run_id))
     }
 
     fn warm_dir(&self, session_ref: &str) -> Option<std::path::PathBuf> {

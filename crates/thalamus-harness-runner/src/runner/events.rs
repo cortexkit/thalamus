@@ -3602,7 +3602,7 @@ impl Runner {
                 if let Some(error) = run.error.as_mut() {
                     if crate::routing::refuses_credential(error)
                         && error["cause"].is_null()
-                        && relay.pays_by_use(session_ref, &run.run_id)
+                        && relay.runs_on_key(session_ref, &run.run_id)
                     {
                         error["cause"] = json!(crate::routing::KEY_REFUSED);
                     }

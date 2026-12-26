@@ -1,4 +1,4 @@
-use super::{count, evidence, finding, path_value};
+use super::{count, evidence, finding, finding_saying, path_value};
 use crate::antigravity::company;
 use crate::claude_code::host::managed_settings;
 use crate::opencode2::machine_config::Paths;
@@ -11,7 +11,7 @@ pub(super) fn check(settings: &Settings, out: &mut Vec<Finding>) {
         settings,
         Paths::system,
         managed_settings::check_computer,
-        || company::check(&company::platform_path()),
+        || company::blocking(&company::platform_path()),
         out,
     );
 }
@@ -39,18 +39,32 @@ pub(super) fn check_at(
             ]),
         );
     }
-    if settings.claude_code.enabled && claude().is_err() {
-        finding(
-            out,
+    let policies = [
+        (
+            settings.claude_code.enabled.then(claude),
             "claude_code.managed_policy",
-            evidence([("count", count(1))]),
-        );
-    }
-    if settings.antigravity.enabled && antigravity().is_err() {
-        finding(
-            out,
+            "Claude Code",
+        ),
+        (
+            settings.antigravity.enabled.then(antigravity),
             "antigravity.managed_policy",
-            evidence([("count", count(1))]),
-        );
+            "Antigravity",
+        ),
+    ];
+    for (checked, id, program) in policies {
+        if let Some(Err(why)) = checked {
+            let said = blocked(program, &why);
+            finding_saying(out, id, said.as_deref(), evidence([("count", count(1))]));
+        }
     }
+}
+
+/// Whoever manages the computer has to know which rule it is. `why` names it and its place.
+/// `None` when that is longer than the text of a finding may be.
+pub(super) fn blocked(program: &str, why: &str) -> Option<String> {
+    let said = format!(
+        "{program} chats can't start. Ask whoever manages this computer to change this: {why}"
+    );
+    let fits = said.chars().count() <= 200 && !said.chars().any(char::is_control);
+    fits.then_some(said)
 }

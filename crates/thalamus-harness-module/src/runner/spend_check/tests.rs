@@ -257,6 +257,13 @@ fn select(fake: &Fake, account: &str, hold: Option<&str>) {
     *fake.answer.lock().unwrap() = Ok(choice);
 }
 
+/// The account that routing names is a sign-in to a subscription, which no limit counts.
+fn subscription(fake: &Fake) {
+    if let Ok(choice) = fake.answer.lock().unwrap().as_mut() {
+        choice["account"]["method"] = json!("oauth");
+    }
+}
+
 fn request(id: &str) -> Value {
     json!({"op":"account_for","provider":"anthropic","model":"opus", "request_id":id,
         "step":"main", "refusals":true, "agent_id":"forged"})
@@ -351,6 +358,7 @@ async fn budget_check_cached_answers_check_only_main_steps_and_pause_without_rou
 async fn budget_check_holdless_paths_write_nothing_and_discover_nothing() {
     for decision in [false, true] {
         let rig = Rig::start(stand_in::owner(), decision, false).await;
+        subscription(&rig.fake);
         rig.first_step().await;
         let before = rig.f.runner.store.write_transactions();
         assert_eq!(rig.main("two").await["choice"]["credential_id"], "key-a");
