@@ -1047,6 +1047,17 @@ impl Ledger {
         })
     }
 
+    /// [`Ledger::transition_in_transaction`] for a store that is still being opened, when no
+    /// ledger is: nobody listens yet, and whoever follows a receipt reads it when it starts.
+    pub fn transition_before_open(
+        tx: &Transaction<'_>,
+        id: &DeliveryId,
+        to: ReceiptState,
+        now: Timestamp,
+    ) -> Result<Receipt> {
+        Ok(transition_in(tx, id, to, now)?.receipt)
+    }
+
     /// The receipt of delivery `id` as the caller's open transaction `tx` sees it, so a
     /// write that ends a send can check, in that same write, what the ledger holds for it.
     pub fn record_in_transaction(tx: &Transaction<'_>, id: &DeliveryId) -> Result<Option<Receipt>> {

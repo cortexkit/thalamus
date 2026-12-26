@@ -6,6 +6,7 @@
 use crate::agent_data::receive::journal::{io_error, occupied};
 use crate::agent_data::receive::{digest_mismatch, failed, JournalHost};
 use crate::runner::host::PrivateHostPaths;
+use crate::runner::program_refusal::NoProgram;
 use cortexkit_role_agent_data::errors::ErrorBody;
 use std::io::Seek;
 use std::path::{Path, PathBuf};
@@ -17,7 +18,7 @@ impl JournalHost for crate::pi_hosted::on_demand::Supervisor {
         self.data()
     }
 
-    async fn move_version(&self) -> Result<String, String> {
+    async fn move_version(&self) -> Result<String, NoProgram> {
         crate::pi_hosted::on_demand::Supervisor::move_version(self).await
     }
 
@@ -64,7 +65,7 @@ impl JournalHost for crate::claude_code::host::ClaudeCodeHost {
         self.move_data()
     }
 
-    async fn move_version(&self) -> Result<String, String> {
+    async fn move_version(&self) -> Result<String, NoProgram> {
         crate::claude_code::host::ClaudeCodeHost::move_version(self).await
     }
 
@@ -116,7 +117,8 @@ pub(crate) fn pi_target(
 ) -> Result<PathBuf, ErrorBody> {
     use crate::pi_hosted::sessions;
     if let Some(paths) = stored {
-        return sessions::stored_paths(root, paths)
+        return sessions::read_stored_paths(root, paths)
+            .map_err(io_error)?
             .map(|paths| paths.session_file)
             .ok_or_else(occupied);
     }
@@ -147,7 +149,8 @@ pub(crate) fn pi_verify(
     native: &str,
     newest: Option<&str>,
 ) -> Result<bool, ErrorBody> {
-    let header = thalamus_harness_pi::session_file::read_header_from(&mut file);
+    let header =
+        thalamus_harness_pi::session_file::try_read_header_from(&mut file).map_err(io_error)?;
     if !header.is_some_and(|header| header["id"] == native) {
         return Err(digest_mismatch(
             "native_digest_mismatch",
@@ -155,8 +158,12 @@ pub(crate) fn pi_verify(
         ));
     }
     file.rewind().map_err(io_error)?;
-    thalamus_harness_pi::content::Journal::verify_file(path, file, native, newest)
-        .map_err(|why| failed("invalid_cut_journal", why.to_string()))
+    thalamus_harness_pi::content::Journal::verify_file(path, file, native, newest).map_err(|why| {
+        match why {
+            thalamus_harness_pi::content::Error::Io(error) => io_error(error),
+            why => failed("invalid_cut_journal", why.to_string()),
+        }
+    })
 }
 
 /// Where Claude Code session `native`'s journal goes under the canonical data root `root`,
@@ -181,8 +188,17 @@ pub(crate) fn claude_code_verify(
     staging: &Path,
     newest: Option<&str>,
 ) -> Result<bool, ErrorBody> {
-    crate::claude_code::journal::verify_move(file, staging, newest)
-        .map_err(|why| failed("invalid_cut_journal", why.to_string()))
+    crate::claude_code::journal::verify_move(file, staging, newest).map_err(|why| {
+        if why
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() != std::io::ErrorKind::InvalidData)
+            || why.downcast_ref::<rusqlite::Error>().is_some()
+        {
+            io_error(why)
+        } else {
+            failed("invalid_cut_journal", why.to_string())
+        }
+    })
 }
 
 /// A Pi or Claude Code host at a fixture data root, running `version`, that lays out and
@@ -191,7 +207,7 @@ pub(crate) fn claude_code_verify(
 pub(crate) struct FixtureHost {
     pub kind: crate::agent_data::receive::Kind,
     pub root: PathBuf,
-    pub version: String,
+    pub version: Result<String, NoProgram>,
 }
 
 #[cfg(test)]
@@ -201,8 +217,8 @@ impl JournalHost for FixtureHost {
         &self.root
     }
 
-    async fn move_version(&self) -> Result<String, String> {
-        Ok(self.version.clone())
+    async fn move_version(&self) -> Result<String, NoProgram> {
+        self.version.clone()
     }
 
     fn target(

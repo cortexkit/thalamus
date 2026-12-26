@@ -190,3 +190,52 @@ async fn pi_model_inventory_cancelled_after_write_leaves_late_reply_unmatched() 
     assert_eq!(pi.rpc.available_models().await, Ok(models));
     assert_eq!(reads(&pi), 2);
 }
+
+/// A Pi without the key plugin never says that its list is complete. What it learned must be
+/// read all the same, and only once for each notice.
+#[tokio::test]
+async fn pi_model_inventory_is_read_again_when_pi_learned_other_models() {
+    let pi = FakePi::start();
+    let mut revision = pi.rpc.model_revision();
+    let heard = Arc::new(AtomicUsize::new(0));
+    let hears = heard.clone();
+    pi.rpc.on_learned(Arc::new(move || {
+        hears.fetch_add(1, Ordering::SeqCst);
+    }));
+    pi.rpc.available_models().await.unwrap();
+    assert_eq!(revision.borrow_and_update().ready_generation(), None);
+    let models = vec![model("test", "learned")];
+    pi.state.lock().unwrap().models = models.clone();
+    pi.emit(notice(MODELS_CHANGED, "info"));
+    revision.changed().await.unwrap();
+    assert!(revision.borrow_and_update().ready_generation().is_some());
+    assert_eq!(pi.rpc.available_models().await, Ok(models.clone()));
+    assert_eq!(pi.rpc.available_models().await, Ok(models));
+    assert_eq!((reads(&pi), heard.load(Ordering::SeqCst)), (2, 1));
+}
+
+/// The first Ready says that the list is complete. A change before it must not have half a
+/// list read, whether the plugin has said Pending by then or says it only afterwards.
+#[tokio::test]
+async fn pi_model_inventory_waits_for_the_key_plugin_whatever_pi_learned_before() {
+    for before in [
+        [MODELS_PENDING, MODELS_CHANGED],
+        [MODELS_CHANGED, MODELS_PENDING],
+    ] {
+        let pi = FakePi::start();
+        for text in before {
+            pi.emit(notice(text, "info"));
+        }
+        pi.rpc.get_state().await.unwrap();
+        assert_eq!(pi.rpc.model_revision().borrow().ready_generation(), None);
+        let rpc = pi.rpc.clone();
+        let listing = tokio::spawn(async move { rpc.available_models().await });
+        pi.rpc.get_state().await.unwrap();
+        assert_eq!(reads(&pi), 0, "{before:?}: half a list was read");
+        let models = vec![model("test", "learned"), model("keys", "one")];
+        pi.state.lock().unwrap().models = models.clone();
+        pi.emit(notice(MODELS_READY, "info"));
+        assert_eq!(listing.await.unwrap(), Ok(models));
+        assert_eq!(reads(&pi), 1);
+    }
+}

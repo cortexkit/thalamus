@@ -244,6 +244,44 @@ fn format_two_fixture() -> tempfile::TempDir {
     root
 }
 
+/// The saved tool outputs of every module lie side by side, and other programs look for them
+/// under the name that the daemon knows. So the folder above this module's own is taken from
+/// the daemon's path, also when this module's folder is a link to another disk.
+#[cfg(unix)]
+#[test]
+fn the_cortexkit_data_folder_holds_the_modules_folder_and_not_what_it_links_to() {
+    let temp = crate::tests::module_data_dir();
+    let elsewhere = temp.path().join("elsewhere/module");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let data = temp.path().join("cortexkit");
+    std::fs::create_dir(&data).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, data.join("module")).unwrap();
+    let ack = crate::tests::ack(&data.join("module/store.db"));
+    let storage = super::ModuleStorage::from_ack(&ack).unwrap();
+    assert_ne!(storage.root.parent(), Some(data.as_path()));
+    assert_eq!(storage.data_folder(), Some(data));
+}
+
+/// Models and other programs read the path in a note, and few understand the `\\?\` that
+/// Windows puts in front of a canonical path.
+#[cfg(windows)]
+#[test]
+fn the_cortexkit_data_folder_has_its_ordinary_windows_spelling() {
+    let temp = crate::tests::module_data_dir();
+    let data = temp.path().canonicalize().unwrap();
+    assert!(data.to_str().unwrap().starts_with(r"\\?\"));
+    let ordinary = data.to_str().unwrap().strip_prefix(r"\\?\").unwrap();
+    for path in [
+        format!(r"{}\module\store.db", data.display()),
+        format!("{ordinary}/module/store.db"),
+    ] {
+        let ack = crate::tests::ack(std::path::Path::new(&path));
+        let storage = super::ModuleStorage::from_ack(&ack).unwrap();
+        let folder = storage.data_folder().unwrap();
+        assert_eq!(folder.to_str(), Some(ordinary));
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn the_resolved_module_data_root_allows_private_moves_but_not_inner_links() {
@@ -697,6 +735,21 @@ async fn a_start_goes_on_by_itself_once_the_settings_are_corrected_and_the_vault
     assert!(!root.join("store.db").exists());
     let vault = vault(listener, key, daemon_id, version);
     serves(&mut control, Duration::from_secs(20)).await;
+    // The programs' rows name the switches of the settings this start took.
+    let bind = serde_json::json!({
+        "op":"route.bind", "route_channel":2, "epoch":0, "principal":subc_protocol::Principal::Direct,
+        "identity":{"harness":"claude-code", "session":""},
+        "target":{"kind":"management_surface", "module_id":crate::MODULE_ID},
+    });
+    ask(&mut control, 0, bind).await;
+    let status = serde_json::json!({"method":"harness.status", "params":{}});
+    let status = ask(&mut control, 2, status).await;
+    let rows = status["result"]["harnesses"].as_array().unwrap();
+    assert_eq!(rows.len(), 4, "{status}");
+    assert!(
+        rows.iter().all(|row| row["switched_off"] == true),
+        "{status}"
+    );
     drop(control);
     task.await.unwrap().unwrap();
     vault.abort();

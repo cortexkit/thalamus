@@ -103,7 +103,7 @@ impl ClaudeCodeHost {
         {
             return self.check_managed_settings_at(&path);
         }
-        self.check_managed_settings_at(managed_settings::platform_path())
+        self.note_managed_settings(managed_settings::check_computer())
     }
 
     #[cfg(test)]
@@ -114,8 +114,12 @@ impl ClaudeCodeHost {
             .unwrap_or_else(|p| p.into_inner()) = Some(path);
     }
 
+    #[cfg(test)]
     pub(super) fn check_managed_settings_at(&self, path: &std::path::Path) -> Result<(), String> {
-        let result = managed_settings::check(path);
+        self.note_managed_settings(managed_settings::check(path))
+    }
+
+    fn note_managed_settings(&self, result: Result<(), String>) -> Result<(), String> {
         if let Some(health) = self.health.get() {
             health.host_for("claude-code-managed-policy", result.clone().err());
         }
@@ -257,7 +261,9 @@ impl ClaudeCodeHost {
             folder: session.folder.clone(),
             project: session.project.clone(),
             session: session.id,
-            resume: session.file.exists(),
+            // Restart checked the transcript before asking to resume. A second failed
+            // look must not turn that restart into a fresh Claude Code session.
+            resume: interrupted_prompt.is_some() || session.file.exists(),
             resume_interrupted_turn: interrupted_prompt.is_some(),
             model: session.model.clone(),
             // Only the gateway applies a run's final-text instruction. The native
