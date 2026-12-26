@@ -718,9 +718,11 @@ async fn real_opencode2_reimports_a_deleted_chat_under_a_new_session_id() {
     );
     assert_eq!(list_page(&runner, &installed["list"]).await, original_list);
     let (landed, _) = client.messages(destination, "asc", None, 10).await.unwrap();
+    // OpenCode stores the end of a turn as a row of its own, which comes along.
     assert_eq!(
         landed
             .iter()
+            .filter(|row| row["type"] != "idle")
             .map(|row| row["id"].as_str().unwrap())
             .collect::<Vec<_>>(),
         [&asked, answer]
