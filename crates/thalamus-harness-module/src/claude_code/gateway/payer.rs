@@ -1,7 +1,8 @@
 //! The gateway's payer rows: one per request it forwarded to the provider, failures
 //! included, written once the provider's answer ends (`crate::payer`). A request the
 //! gateway holds or refuses never reaches the provider and gets none. One that the provider
-//! got and never answered gets a row whose counts say that they aren't known.
+//! got and never answered, or that Claude Code gave up before, gets a row whose counts say
+//! that they aren't known.
 //!
 //! The gateway hands each row to the runner as a `billing` report, the shape the auth
 //! plugins of the other hosts send, through the routing accessor it already reports
@@ -22,6 +23,7 @@ use super::{
     GatewaySessions, HostedSession,
 };
 use crate::payer::report::names;
+use crate::upload::{Progress, Reached};
 use hyper::HeaderMap;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
@@ -51,12 +53,12 @@ pub(super) struct Attempt {
 pub(super) fn warm(
     lease: &super::credential::Lease,
     model: &str,
-    status: u16,
+    status: Option<u16>,
     headers: &HeaderMap,
     usage: Option<&Value>,
     ttl_ms: u64,
 ) -> Value {
-    let answered = (200..300).contains(&status);
+    let answered = status.is_some_and(|status| (200..300).contains(&status));
     let mut report = json!({
         names::KIND: names::BILLING,
         names::ATTEMPT_ID: uuid::Uuid::new_v4().to_string(),
@@ -65,7 +67,6 @@ pub(super) fn warm(
         names::ACCOUNT_ID: lease.account.account_id,
         names::PROVIDER: PROVIDER,
         names::MODEL: model,
-        names::STATUS: status,
         names::ATTEMPT: 1,
         names::OUTCOME: if answered { names::COMPLETED } else { names::FAILED },
     });
@@ -75,6 +76,11 @@ pub(super) fn warm(
         .filter(|id| !id.is_empty())
     {
         report[names::PROVIDER_REQUEST_ID] = request_id.into();
+    }
+    match status {
+        Some(status) => report[names::STATUS] = status.into(),
+        // It may have cost something, and nobody can say what.
+        None => report[names::USAGE] = json!({}),
     }
     if let Some(usage) = usage {
         report[names::USAGE] = counts(usage);
@@ -135,18 +141,48 @@ pub(super) fn answered<B>(
     Arc::new(attempt)
 }
 
-/// The provider got at least some of a request of `hosted` and never answered it. It may have
-/// worked on it, so the row goes out with counts that say they aren't known.
-pub(super) fn unanswered(
-    sessions: &Arc<dyn GatewaySessions>,
-    hosted: &HostedSession,
-    chosen: &Chosen,
-    model: &str,
-    run_id: Option<&str>,
-    step_token: Option<&str>,
-) {
-    let attempt = attempt(sessions, hosted, chosen, model, run_id, step_token);
-    attempt.send(names::FAILED, Some(Default::default()));
+/// A request of a session on its way to the provider, from before it is sent until the head of
+/// its answer is there. Dropped before that, because the answer never came or Claude Code gave
+/// the request up (after a stop, say), it sends the request's row when the provider got at
+/// least some of it: the provider may have worked on it, and the counts say that they aren't
+/// known.
+pub(super) struct Waiting {
+    attempt: Attempt,
+    progress: Arc<Progress>,
+}
+
+impl Waiting {
+    pub(super) fn new(
+        sessions: &Arc<dyn GatewaySessions>,
+        hosted: &HostedSession,
+        chosen: &Chosen,
+        model: &str,
+        run_id: Option<&str>,
+        step_token: Option<&str>,
+    ) -> Self {
+        Self {
+            attempt: attempt(sessions, hosted, chosen, model, run_id, step_token),
+            progress: Arc::default(),
+        }
+    }
+
+    pub(super) fn progress(&self) -> Arc<Progress> {
+        self.progress.clone()
+    }
+
+    /// The answer's head came. The row of what follows is [`answered`]'s.
+    pub(super) fn answered(self) {
+        self.attempt.forget();
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        if self.progress.reached() != Reached::Nothing {
+            self.attempt.send(names::FAILED, Some(Default::default()));
+        }
+        self.attempt.forget();
+    }
 }
 
 fn attempt(
@@ -215,6 +251,11 @@ impl Attempt {
     /// token or, after a usage limit, on the account routing names: the refused request's row goes to the runner now.
     pub(super) fn refused(&self) {
         self.send(names::FAILED, None);
+    }
+
+    /// No row goes out from here on.
+    fn forget(&self) {
+        self.sent.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     fn send(&self, ended: &str, usage: Option<crate::payer::report::Usage>) {

@@ -39,7 +39,7 @@ use crate::kept_requests::Progress;
 use bytes::Bytes;
 use cortexkit_role_llm_runner::cache::{Cache, Hours, KeepWarm};
 use http_body_util::{BodyExt, Limited};
-use hyper::header::{HeaderValue, ACCEPT_ENCODING};
+use hyper::header::{HeaderMap, HeaderValue, ACCEPT_ENCODING};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -351,7 +351,9 @@ impl Warmer {
                 };
                 let at = clock.due().max(now.saturating_add(RETRY_MS[0]));
                 if at.saturating_add(MARGIN_MS) >= clock.expires_at_ms {
-                    return self.stop(&session_ref, Some(generation), None);
+                    // A whole answer starts anew, but one that breaks off doesn't.
+                    let reason = Some(reasons::DEADLINE_MISSED);
+                    return self.stop(&session_ref, Some(generation), reason);
                 }
                 return self.rearm(&session_ref, generation, at, clock);
             }
@@ -493,12 +495,20 @@ impl Warmer {
                     forward::Wait {
                         since: tokio::time::Instant::now(),
                         streamed: true,
+                        progress: Default::default(),
                     },
                 )
                 .await
             {
                 Ok(response) => response,
-                Err(_) => return Outcome::Failed,
+                Err(refusal) => {
+                    if refusal.sent {
+                        let (model, none) = (&request.model, HeaderMap::new());
+                        let row = payer::warm(&lease, model, None, &none, None, clock.ttl_ms);
+                        self.bill(session_ref, run_id, row);
+                    }
+                    return Outcome::Failed;
+                }
             };
             let status = response.status().as_u16();
             let headers = response.headers().clone();
@@ -515,7 +525,7 @@ impl Warmer {
                 payer::warm(
                     &lease,
                     &request.model,
-                    status,
+                    Some(status),
                     &headers,
                     usage.as_ref(),
                     clock.ttl_ms,

@@ -82,6 +82,7 @@ pub(super) async fn send(
             forward::Wait {
                 since: tokio::time::Instant::now(),
                 streamed: true,
+                progress: Default::default(),
             },
         )
         .await?;

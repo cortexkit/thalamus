@@ -40,6 +40,9 @@ pub(super) struct Asked {
     wake: Arc<tokio::sync::Notify>,
 }
 
+/// The code of a refusal to write back the data of a chat that is over.
+pub(crate) const CHAT_DELETED: &str = "agent_stream_chat_deleted";
+
 impl Runner {
     /// Refuse `method` on a chat that is being brought back, and let that chat jump ahead.
     /// Asked before a host is started or a lock is taken. Any other chat pays one look into
@@ -110,13 +113,24 @@ impl Runner {
         self.store.cuts.gate.set_returning(reference, why);
     }
 
-    /// Hold the chat for the work that writes its harness data back.
+    /// Close a chat that nobody waited for while its harness data are written back.
+    pub(crate) fn begin_returning(&self, reference: &str) {
+        self.store.cuts.gate.begin_returning(reference);
+    }
+
+    /// Hold the chat for the work that writes its harness data back. Refused for one that was
+    /// deleted or ended meanwhile: what the person deleted must not lie on the disk again. No
+    /// deletion begins while the answer is held.
     pub(crate) fn enter_return(&self, reference: &str) -> Result<Activity, Refusal> {
-        self.store
-            .cuts
-            .gate
-            .enter_return(reference)
-            .map_err(Into::into)
+        let activity = self.store.cuts.gate.enter_return(reference)?;
+        let record = self.session(reference)?;
+        if record.is_none_or(|record| record.released.is_some() || record.expired_at.is_some()) {
+            return Err(Refusal::new(
+                CHAT_DELETED,
+                "the chat was deleted, so its data aren't written back",
+            ));
+        }
+        Ok(activity)
     }
 
     /// The folder on this computer that a chat which is brought back works in: the first of

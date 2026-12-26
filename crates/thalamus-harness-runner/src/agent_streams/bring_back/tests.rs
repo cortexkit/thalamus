@@ -618,6 +618,28 @@ async fn a_waiting_chat_can_be_deleted_and_only_our_own_stream_goes() {
     assert_eq!(owed(), [reference("ours")].into());
 }
 
+/// The person deletes the chat while it is asked whether it may come back. Its messages must not
+/// be written after that: nobody would remove them again.
+#[tokio::test]
+async fn a_chat_that_is_deleted_while_it_is_asked_about_is_not_brought_back() {
+    let mut rig = Rig::streaming(&["a"]).await;
+    rig.lose(&["a"]);
+    let mut worker = rig.worker();
+    let runner = rig.f.runner.clone();
+    worker.residence = Arc::new(arrival::Slow(move || {
+        let runner = runner.clone();
+        async move {
+            let release = json!({"method":"session.release", "params":{}}).to_string();
+            let released = runner.dispatch(&binding("a"), release.as_bytes()).await;
+            released.unwrap();
+            json!({"state":"not_registered"})
+        }
+    }));
+    assert_eq!(rig.work(&worker).await, None);
+    assert!(!rig.file("a").exists());
+    assert_eq!(rig.health(&worker).failed, None);
+}
+
 /// The disk is full when the chat is deleted. It isn't deleted then, so it still waits, and
 /// comes back whole without a restart.
 #[tokio::test]

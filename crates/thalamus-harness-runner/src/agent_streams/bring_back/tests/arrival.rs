@@ -652,7 +652,7 @@ async fn a_move_whose_import_failed_still_keeps_the_bring_back_task_away() {
 }
 
 /// Agents and Projects, whose answer is still on its way while something else happens.
-struct Slow<F>(F);
+pub(super) struct Slow<F>(pub(super) F);
 
 #[async_trait::async_trait]
 impl<F, R> Residence for Slow<F>

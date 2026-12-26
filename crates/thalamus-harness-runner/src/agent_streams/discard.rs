@@ -121,6 +121,19 @@ pub(crate) fn owe(tx: &Connection, session: &str, ours: bool, now: u64) -> rusql
     Ok(())
 }
 
+/// Take up again what a build from before [`owe`] gave up. It asked Agents and Projects about
+/// the agent that such a row doesn't name, and stopped at the refusal.
+pub(super) fn take_up_stopped(store: &SqliteStore) -> Result<(), crate::Error> {
+    store.with_conn_fenced(|tx| {
+        tx.execute(
+            "UPDATE harness_runner_stream_discard SET due_at_ms=0, failures=0, warning=NULL
+             WHERE agent_id='' AND confirmed=0 AND due_at_ms IS NULL",
+            [],
+        )
+    })?;
+    Ok(())
+}
+
 /// The sessions whose container is still to be emptied, also those of which Engram hasn't said
 /// yet whether they are this computer's.
 pub(super) fn owed(store: &SqliteStore) -> Result<BTreeSet<String>, crate::Error> {
@@ -249,7 +262,7 @@ impl Pending {
             tx.execute(
                 "UPDATE harness_runner_stream_discard SET active_container=?2, legacy_container=?3,
                      first_deleted_at_ms=?4, confirmed=?5, failures=?6, due_at_ms=?7, warning=?8
-                     WHERE session_ref=?1 AND (confirmed=0 OR ?5)",
+                     WHERE session_ref=?1 AND (confirmed=0 OR ?5 OR agent_id='')",
                 params![
                     self.session,
                     self.active,
@@ -440,7 +453,8 @@ impl Worker {
                 pending.save(&self.store)?;
                 return Ok(Some(0));
             }
-            if !pending.confirmed && !self.is_ours(&mut pending).await? {
+            let asked = !pending.confirmed;
+            if asked && !self.is_ours(&mut pending).await? {
                 return Ok(Some(0));
             }
             if pending.closed {
@@ -462,6 +476,10 @@ impl Worker {
                 }
             }
             self.discard(&mut pending).await?;
+            if asked && pending.active.is_some() {
+                // Another computer can take the stream before the next try.
+                pending.confirmed = false;
+            }
             if pending.ends_with_session() && pending.active.is_none() && pending.warning.is_none()
             {
                 self.forget(&pending.session)?;
@@ -542,9 +560,9 @@ impl Worker {
     }
 
     /// Whether the stream of a session that was deleted here is this computer's to discard, as
-    /// Engram knows it. The answer is stored: the stream of a chat that another computer has is
-    /// forgotten here and never discarded, and without an answer the question is asked again
-    /// later. Asked just before the discard, because until then the chat can go elsewhere.
+    /// Engram knows it. Asked right before every try, because Engram discards a stream without
+    /// looking at who has it now. The stream of a chat that another computer has is forgotten
+    /// here and never discarded; without an answer the question is asked again later.
     async fn is_ours(&self, pending: &mut Pending) -> Result<bool, crate::Error> {
         let container = pending
             .active
@@ -562,7 +580,6 @@ impl Worker {
         let error = match place {
             Ok(Place::ThisComputer | Place::Free | Place::None) => {
                 pending.confirmed = true;
-                pending.failures = 0;
                 pending.save(&self.store)?;
                 return Ok(true);
             }

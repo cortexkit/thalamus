@@ -185,7 +185,8 @@ mod tests {
         f.observe(&reference).await;
         f.observe(&reference).await;
         let run = |id: &str| -> String {
-            let sent = f.runner.store.read(&reference, |tx| tx.send::<Value>(id));
+            let id = json!(["prefrontal-core", id]).to_string();
+            let sent = f.runner.store.read(&reference, |tx| tx.send::<Value>(&id));
             sent.unwrap().unwrap()["run_id"]
                 .as_str()
                 .unwrap()

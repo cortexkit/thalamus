@@ -842,7 +842,7 @@ pub(crate) struct Provider {
     holds: Arc<Mutex<Vec<StreamHold>>>,
     pub(crate) headers_held: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
     /// Read each request and close its connection without an answer.
-    closes: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) closes: Arc<std::sync::atomic::AtomicBool>,
 }
 
 struct StreamHold {
@@ -2826,6 +2826,27 @@ async fn a_request_the_provider_never_answered_is_billed_with_unknown_counts() {
     let answer = rig.send_captured(&main_requests()[0], |_| {}).await;
     assert_eq!(answer.status, StatusCode::BAD_GATEWAY);
     assert_eq!(rig.received(), 1);
+    let billed = eventually(|| rig.sessions.billing_reports().pop()).await;
+    assert_eq!(billed["outcome"], "failed", "{billed}");
+    assert_eq!(billed["usage"], json!({}), "{billed}");
+    assert!(billed.get("status").is_none(), "{billed}");
+}
+
+/// A person stops the chat before the provider begins to answer, so Claude Code closes its
+/// connection. The provider has the request all the same.
+#[tokio::test]
+async fn a_request_given_up_before_its_answer_is_billed_with_unknown_counts() {
+    let rig = rig().await;
+    *rig.provider.headers_held.lock().unwrap() = Some(Arc::default());
+    let requests = main_requests();
+    {
+        let sending = rig.send_captured(&requests[0], |_| {});
+        let arrived = eventually(|| (rig.received() == 1).then_some(()));
+        tokio::select! {
+            _ = sending => panic!("the provider holds its answer back"),
+            () = arrived => {}
+        }
+    }
     let billed = eventually(|| rig.sessions.billing_reports().pop()).await;
     assert_eq!(billed["outcome"], "failed", "{billed}");
     assert_eq!(billed["usage"], json!({}), "{billed}");

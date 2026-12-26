@@ -1101,7 +1101,7 @@ impl RestoreHeads for RunnerRecords {
 
     fn begin_import(&self, session_ref: &str) -> Result<(), crate::Error> {
         match self.0.upgrade() {
-            Some(runner) => super::bring_back::begin_import(runner.db(), session_ref, runner.now()),
+            Some(runner) => super::bring_back::begin_import(&runner, session_ref),
             None => Ok(()),
         }
     }
@@ -1110,9 +1110,6 @@ impl RestoreHeads for RunnerRecords {
         match self.0.upgrade() {
             Some(runner) if runner.is_returning(session_ref) => {
                 super::bring_back::finish(runner.db(), &runner, session_ref)
-            }
-            Some(runner) if super::bring_back::importing(runner.db(), session_ref)? => {
-                super::bring_back::end_import(runner.db(), session_ref)
             }
             _ => Ok(()),
         }

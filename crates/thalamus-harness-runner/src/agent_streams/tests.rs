@@ -2523,7 +2523,8 @@ impl restore::ImportHost for Unheard {
 }
 
 /// The operator restores a chat whose data were lost while the store stayed whole. The import
-/// stops half way, and the next one must not take the half for the chat.
+/// stops half way. Nobody can go on in the half chat, and the next restore must not take it for
+/// the whole one.
 #[tokio::test]
 async fn an_operators_import_that_stopped_half_way_is_made_whole_by_the_next() {
     use crate::runner::host::OPENCODE2;
@@ -2555,6 +2556,8 @@ async fn an_operators_import_that_stopped_half_way_is_made_whole_by_the_next() {
         session: "ses_1".into(),
         server: folder,
     });
+    record.project_root = f._dir.path().display().to_string();
+    record.launch.project_root = record.project_root.clone();
     crate::runner::store::Store::open(f.store.clone())
         .unwrap()
         .write(&key, |tx| tx.put_session(&record, 1))
@@ -2590,14 +2593,18 @@ async fn an_operators_import_that_stopped_half_way_is_made_whole_by_the_next() {
     );
     assert_eq!(server.ids(), ["msg_1", "msg_2"]);
     assert!(importing());
-    // A start would close the chat and finish the import by itself.
+    // A start would finish the import by itself.
     assert!(bring_back::waiting(&f.store).unwrap().contains_key(&key));
+    let next = json!({"prompt":"go on", "send_id":"next"});
+    let refused = f.call(&owner, "session.send", next).await.unwrap_err();
+    assert_eq!(refused.code, "session_restoring");
 
     let whole = restore().await;
     assert_eq!(whole["action"], "rebuilt", "{whole}");
     assert_eq!(server.ids(), ["msg_1", "msg_2", "msg_3"]);
     assert!(!importing());
     assert!(bring_back::waiting(&f.store).unwrap().is_empty());
+    assert!(!f.runner.is_returning(&key));
     assert_eq!(restore().await["action"], "present");
 }
 

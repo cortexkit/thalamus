@@ -24,7 +24,7 @@ use super::sources::Source;
 use crate::agent_data::freeze::{Frozen, Returning};
 use crate::runner::harness_move::state::{hold_at_source, is_left};
 use crate::runner::retention::Wanted;
-use crate::runner::returning::Placed;
+use crate::runner::returning::{Placed, CHAT_DELETED};
 use crate::runner::store::session_parts::decode_record_row;
 use crate::runner::{Runner, SessionRecord};
 use cortexkit_store::SqliteStore;
@@ -288,16 +288,14 @@ pub(crate) fn importing(store: &SqliteStore, session: &str) -> Result<bool, crat
     Ok(state.as_deref() == Some(IMPORTING))
 }
 
-/// An import of the chat starts at `now`. A chat that isn't listed, because the operator
-/// restores it with its store intact, is listed from here on: after a stop half way the next
-/// start closes it and brings it back whole. In this run the background task leaves it to the
-/// operator, so it isn't due soon.
-pub(crate) fn begin_import(
-    store: &SqliteStore,
-    session: &str,
-    now: u64,
-) -> Result<(), crate::Error> {
-    store.with_conn_fenced(|tx| {
+/// An import of the chat starts now. A chat that isn't listed, because the operator restores
+/// it with its store intact, is listed and closed from here on, until it is whole: after a stop
+/// half way the next restore can take the half chat back, and with it all that was written
+/// into it. In this run the background task leaves the chat to the operator, so it isn't due
+/// soon.
+pub(crate) fn begin_import(runner: &Runner, session: &str) -> Result<(), crate::Error> {
+    let now = runner.now();
+    runner.db().with_conn_fenced(|tx| {
         tx.execute(
             "INSERT INTO harness_runner_bring_back(session_ref, state, used_at_ms, due_at_ms)
              VALUES (?1, ?2, ?3, ?4)
@@ -305,17 +303,7 @@ pub(crate) fn begin_import(
             params![session, IMPORTING, sql(now), sql(now + LONGEST_PAUSE)],
         )
     })?;
-    Ok(())
-}
-
-/// The operator's import of a chat that nobody waited for is whole ([`begin_import`]).
-pub(crate) fn end_import(store: &SqliteStore, session: &str) -> Result<(), crate::Error> {
-    store.with_conn_fenced(|tx| {
-        tx.execute(
-            "DELETE FROM harness_runner_bring_back WHERE session_ref=?1 AND state=?2",
-            params![session, IMPORTING],
-        )
-    })?;
+    runner.begin_returning(session);
     Ok(())
 }
 
@@ -884,6 +872,8 @@ impl Worker {
         match brought {
             Ok(()) => finish(&self.store, runner, session),
             Err(refused) if refused.nothing_backed_up => self.not_backed_up(runner, next, now),
+            // It was deleted while Engram was asked.
+            Err(refused) if refused.code == CHAT_DELETED => self.unwanted(runner, &next),
             // A move that brings the chat has begun: its data are the ones that count.
             Err(_) if runner.is_arriving(session) => Ok(()),
             Err(refused) => self.failed(runner, next, now, refused),

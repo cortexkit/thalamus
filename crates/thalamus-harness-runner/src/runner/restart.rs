@@ -910,10 +910,31 @@ impl Runner {
         session: &SessionRecord,
         trigger: &str,
     ) {
-        if self.take_back_trigger(session, trigger).await {
-            return;
+        if !self.take_back_trigger(session, trigger).await {
+            self.end_trigger_turn(reference, session).await;
         }
-        // A message sent since the stop has a run of its own, which isn't to be ended.
+    }
+
+    /// For a host whose answer to resume prompt `trigger` got lost, and which finds later that
+    /// it had taken the prompt: when the run no longer waits for it, end the turn that the
+    /// prompt started. The stop came before the host had the prompt, so it found nothing to
+    /// take back or to end. Called without the session's lock.
+    pub async fn stop_late_trigger(&self, reference: &str, trigger: &str) {
+        let pending = self.restart_trigger_pending(reference, trigger);
+        if let (Ok(false), Ok(Some(session))) = (pending, self.session(reference)) {
+            self.end_trigger_turn(reference, &session).await;
+        }
+    }
+
+    /// End the turn that the resume prompt of a stopped run started, unless a message is there
+    /// to be run: its turn must not be ended in the other's place, so the unwanted one runs on
+    /// before it.
+    async fn end_trigger_turn(&self, reference: &str, session: &SessionRecord) {
+        // No message is accepted between the look and the interrupt. One that is being
+        // accepted right now counts as there.
+        let Ok(_sends) = self.send_mutex(reference).try_lock_owned() else {
+            return;
+        };
         let another = self
             .store
             .snapshot(reference, |tx| Ok(!tx.live_runs::<RunRecord>()?.is_empty()));
@@ -2170,7 +2191,8 @@ mod tests {
 
     /// A person's stop can come before the host has the resume prompt, while its answer is on
     /// the way or lost, or after it. When the host has taken the prompt, its turn is ended. A
-    /// prompt that is taken back starts none.
+    /// prompt that is taken back starts none. The turn of a message that is being accepted
+    /// isn't ended in its place.
     #[tokio::test]
     async fn a_stopped_runs_resume_prompt_starts_no_turn() {
         for (stop_first, answer, taken) in [
@@ -2209,10 +2231,16 @@ mod tests {
                 *f.host.fail_withdraw.lock().unwrap() = taken;
                 stop().await;
             }
-            let interrupts = f.host.session(|session| session.interrupts);
-            assert_eq!(interrupts - before, u32::from(taken), "{case}");
+            let interrupts = || f.host.session(|session| session.interrupts) - before;
+            assert_eq!(interrupts(), u32::from(taken), "{case}");
             let status = f.call(&binding, "run.status", json!({"run_id": run})).await;
             assert_eq!(status.unwrap()["state"], "cancelled", "{case}");
+            let sends = f.runner.send_gate(&reference).await;
+            f.runner.stop_late_trigger(&reference, "late").await;
+            assert_eq!(interrupts(), u32::from(taken), "{case}");
+            drop(sends);
+            f.runner.stop_late_trigger(&reference, "late").await;
+            assert_eq!(interrupts(), u32::from(taken) + 1, "{case}");
         }
     }
 

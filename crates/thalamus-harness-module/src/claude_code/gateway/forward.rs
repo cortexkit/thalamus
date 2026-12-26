@@ -2,7 +2,7 @@
 //! headers that go upstream, and the client that sends them.
 
 use super::{credential::Token, Refusal, Unreached};
-use crate::upload::{self, Patience, Reached, Upload};
+use crate::upload::{self, Patience, Progress, Reached, Upload};
 use bytes::Bytes;
 use hyper::{
     body::Incoming,
@@ -13,7 +13,7 @@ use hyper_util::{
     client::legacy::{connect::HttpConnector, Client},
     rt::TokioExecutor,
 };
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 use tokio::time::Instant;
 
 /// What a request may take until the head of its answer is there.
@@ -39,12 +39,13 @@ const LIMITS: Limits = Limits {
 };
 
 /// What a sender's wait for the head of the answer depends on.
-#[derive(Clone, Copy)]
 pub(super) struct Wait {
     /// When the gateway began with the request.
     pub since: Instant,
     /// Whether the answer is streamed. The head of any other one comes with the whole answer.
     pub streamed: bool,
+    /// How far the request comes.
+    pub progress: Arc<Progress>,
 }
 
 /// The Anthropic API version Claude Code 2.1.318 speaks and the gateway forwards.
@@ -331,14 +332,15 @@ impl Sender {
             head,
             whole,
         } = self.limits;
+        let until = wait.since + whole;
         let patience = Patience {
             connect,
             stall,
             answer: if wait.streamed { head } else { whole },
-            until: Some(wait.since + whole),
+            until: Some(until),
         };
         let sent = if plain {
-            upload::send(&self.plain, request, body, &patience).await
+            upload::send(&self.plain, request, body, &patience, &wait.progress).await
         } else {
             let client = self
                 .tls
@@ -347,14 +349,21 @@ impl Sender {
                 .map_err(|error| {
                     Refusal::upstream(&format!("TLS could not be prepared: {error}"))
                 })?;
-            upload::send(client, request, body, &patience).await
+            upload::send(client, request, body, &patience, &wait.progress).await
         };
         sent.map_err(|ended| {
             let sent = ended.reached != Reached::Nothing;
             let Some(error) = ended.error else {
+                // Without a connection the provider had no part in it. That says nothing when
+                // the request's time was used up before, by the wait for an account.
+                if !sent && Instant::now() < until {
+                    return Refusal {
+                        unreached: Some(Unreached::NoConnection),
+                        ..Refusal::upstream("the provider could not be reached in time")
+                    };
+                }
                 return Refusal {
                     sent,
-                    unreached: (!sent).then_some(Unreached::NoConnection),
                     ..Refusal::upstream_timeout()
                 };
             };
@@ -622,14 +631,17 @@ mod connection_tests {
         Wait {
             since: Instant::now(),
             streamed: true,
+            progress: Arc::default(),
         }
     }
 
     const SHORT: Limits = Limits {
         connect: Duration::from_secs(2),
         stall: Duration::from_secs(1),
-        head: Duration::from_secs(1),
-        whole: Duration::from_secs(6),
+        // Also the time in which the provider reads what the connection still holds of an
+        // upload that is on its way in full.
+        head: Duration::from_secs(3),
+        whole: Duration::from_secs(10),
     };
     const LARGE: usize = 16 * 1024 * 1024;
 
@@ -656,7 +668,11 @@ mod connection_tests {
             "/v1/messages",
             HeaderMap::new(),
             vec![b'x'; size].into(),
-            Wait { since, streamed },
+            Wait {
+                since,
+                streamed,
+                progress: Arc::default(),
+            },
         );
         let accepted = async {
             let (socket, _) = listener.accept().await.unwrap();
@@ -752,6 +768,48 @@ mod connection_tests {
         let refusal = refused(address).await;
         assert_eq!(refusal.unreached, Some(Unreached::NoConnection));
         assert!(refusal.retry && !refusal.sent);
+    }
+
+    /// A network that swallows connections, as one that wants a sign-in first does. That isn't
+    /// the account's fault, so the refusal says that there was no connection. A request whose
+    /// time was used up before it was sent says nothing about the network.
+    #[tokio::test]
+    async fn a_connection_that_never_comes_is_no_connection() {
+        // Its queue is full after one connection that nobody takes, or after a few more.
+        let listener = tokio::net::TcpSocket::new_v4().unwrap();
+        listener.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = listener.listen(1).unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut waiting = Vec::new();
+        while let Ok(Ok(socket)) =
+            tokio::time::timeout(Duration::from_millis(500), TcpStream::connect(address)).await
+        {
+            waiting.push(socket);
+            assert!(waiting.len() < 1_000, "the queue never fills");
+        }
+        for (held, status, unreached) in [
+            (
+                Duration::ZERO,
+                hyper::StatusCode::BAD_GATEWAY,
+                Some(Unreached::NoConnection),
+            ),
+            (SHORT.whole, hyper::StatusCode::GATEWAY_TIMEOUT, None),
+        ] {
+            let base = format!("http://{address}");
+            let upstream = Upstream::SubscriptionStandIn(base.parse().unwrap());
+            let mut sender = Sender::new(upstream.clone()).unwrap();
+            sender.limits = SHORT;
+            let wait = Wait {
+                since: Instant::now() - held,
+                ..soon()
+            };
+            let body = Bytes::from_static(b"{}");
+            let headers = HeaderMap::new();
+            let sent = sender.send(Cleared(()), &upstream, "/v1/messages", headers, body, wait);
+            let refusal = sent.await.expect_err("nobody takes the connection");
+            assert_eq!((refusal.status, refusal.unreached), (status, unreached));
+            assert!(refusal.retry && !refusal.sent);
+        }
     }
 
     #[test]

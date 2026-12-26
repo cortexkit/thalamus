@@ -473,6 +473,54 @@ async fn a_deleted_chats_stream_is_discarded_only_when_engram_says_that_it_is_he
     }
 }
 
+/// Engram discards a stream without looking at who has it now. So a try that failed isn't
+/// repeated once another computer has the chat.
+#[tokio::test(start_paused = true)]
+async fn a_failed_discard_is_not_repeated_after_the_chat_went_elsewhere() {
+    let rig = Rig::asking(false, true, [], false).await;
+    let producer = rig.producer(crate::agent_data::STREAM_NAMING, None);
+    let worker = rig.worker(&producer);
+    rig.release().await;
+    let door = &rig.door.door;
+    door.refuse_next("session.discard", "unavailable", Value::Null);
+    assert_eq!(worker.one().await.unwrap(), Some(0));
+    assert_eq!(rig.discards().len(), 1);
+
+    let elsewhere = json!({"place":"another_computer", "inUse":true, "computerName":"Example"});
+    door.set_status(&rig.container(), elsewhere);
+    rig.advance(MAX_BACKOFF_MS);
+    assert_eq!(worker.one().await.unwrap(), Some(0));
+    assert_eq!(worker.one().await.unwrap(), None);
+    assert_eq!(rig.discards().len(), 1);
+    assert!(owed(&rig.runner.store).unwrap().is_empty());
+}
+
+/// The version before asked about an agent that such a stream doesn't have, and gave up at the
+/// refusal. After the update the stream is discarded all the same.
+#[tokio::test(start_paused = true)]
+async fn a_discard_that_the_version_before_gave_up_is_taken_up_again() {
+    let rig = Rig::asking(false, true, [], false).await;
+    rig.release().await;
+    rig.runner
+        .store
+        .with_conn_fenced(|tx| {
+            tx.execute(
+                "UPDATE harness_runner_stream_discard
+                 SET due_at_ms=NULL, failures=1, warning='agent.resolve refused'",
+                [],
+            )
+        })
+        .unwrap();
+    assert!(owed(&rig.runner.store).unwrap().is_empty());
+    let producer = rig.producer(crate::agent_data::STREAM_NAMING, None);
+    let owed = owed(&rig.runner.store).unwrap();
+    assert_eq!(owed, [rig.session.clone()].into());
+    let worker = rig.worker(&producer);
+    assert_eq!(worker.one().await.unwrap(), Some(0));
+    assert_eq!(rig.discards().len(), 1);
+    assert_eq!(worker.one().await.unwrap(), None);
+}
+
 /// An Engram without `session.status` can still tell a stream that this computer holds.
 #[tokio::test(start_paused = true)]
 async fn an_older_engram_is_asked_by_an_empty_write_whether_the_stream_is_here() {

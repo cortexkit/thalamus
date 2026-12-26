@@ -1,5 +1,6 @@
 //! One request to Google and the ways it ends without an answer.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -43,7 +44,7 @@ pub(super) async fn send<C: Connect + Clone + Send + Sync + 'static>(
     body: Bytes,
     patience: &Patience,
 ) -> Result<Response<Incoming>, Refusal> {
-    let sent = crate::upload::send(client, request, body, patience).await;
+    let sent = crate::upload::send(client, request, body, patience, &Arc::default()).await;
     let Ended { reached, error } = match sent {
         Ok(response) => return Ok(response),
         Err(ended) => ended,

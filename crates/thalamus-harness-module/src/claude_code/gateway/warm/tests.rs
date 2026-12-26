@@ -579,6 +579,21 @@ async fn a_warm_whose_answer_stalls_ends_and_is_billed() {
     assert_eq!(rig.sessions.billed.lock().unwrap().len(), 1);
 }
 
+/// The provider got a warm and closed the connection. It may have worked on it, so a row says
+/// that a warm went out and that nobody knows what it cost.
+#[tokio::test]
+async fn a_warm_that_the_provider_never_answered_is_billed_with_unknown_counts() {
+    let rig = rig_with(KeepWarm::Auto).await;
+    rig.provider.closes.store(true, Ordering::SeqCst);
+    rig.fire().await;
+    tokio::task::yield_now().await;
+    let billed = rig.sessions.billed.lock().unwrap().clone();
+    assert_eq!(billed.len(), 1, "{billed:?}");
+    assert_eq!(billed[0]["request_kind"], "keep_warm", "{billed:?}");
+    assert_eq!(billed[0]["usage"], json!({}), "{billed:?}");
+    assert!(billed[0].get("status").is_none(), "{billed:?}");
+}
+
 /// After a restore the start waits until every saved state is gone, so that none of them warms
 /// a cache for a request that the restored chat doesn't have.
 #[test]

@@ -464,6 +464,7 @@ pub fn spawn(mut parts: Parts) -> Result<Producer, crate::Error> {
 
 fn task(parts: Parts) -> Result<Task, crate::Error> {
     let cursors = Arc::new(Cursors::for_naming(parts.store.clone(), parts.naming)?);
+    super::discard::take_up_stopped(&parts.store)?;
     let fenced = super::discard::fenced(&parts.store)?;
     let export_journal = Journal(parts.store);
     let suspended_exports = export_journal.suspended()?;

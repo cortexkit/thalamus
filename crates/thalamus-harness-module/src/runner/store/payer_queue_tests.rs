@@ -1203,14 +1203,15 @@ fn a_chat_that_moved_away_is_still_billed_here_and_holds_up_no_other() {
         rig.report(reference, primary(reference, 1, "completed", None));
     }
     rig.stored("moved", "waits", opencode2_row(1, 1));
-    let left = |db: &rusqlite::Connection| {
-        db.execute_batch(
+    let db = rig.store.cuts.db.clone();
+    db.with_conn_fenced(|tx| {
+        tx.execute_batch(
             "INSERT INTO runner_move_cut VALUES ('cut','[]','released');
              INSERT INTO runner_move_freeze VALUES ('moved','cut','s','moved');",
         )
-    };
-    rig.store.db().with_conn_fenced(left).unwrap();
-    rig.store = Store::open(rig.store.db().clone()).unwrap();
+    })
+    .unwrap();
+    rig.store = Store::open(db).unwrap();
     rig.start(ALL);
     let write = rig.store.write("moved", |tx| tx.payer_flush(None));
     assert!(write.is_err(), "the chat isn't closed");

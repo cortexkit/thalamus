@@ -465,6 +465,7 @@ impl ForkLane {
         let wait = forward::Wait {
             since: tokio::time::Instant::now(),
             streamed: false,
+            progress: Default::default(),
         };
         let response = tokio::select! {
             biased;
@@ -479,7 +480,7 @@ impl ForkLane {
             Ok(response) => response,
             Err(refusal) => {
                 tracing::warn!(target: "claude_code", reason = %refusal.message,
-                    "a fork's request didn't reach the provider");
+                    "a fork's request got no answer");
                 return Ok(sent);
             }
         };

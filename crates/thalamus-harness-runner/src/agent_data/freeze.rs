@@ -298,6 +298,14 @@ impl Gate {
         }
     }
 
+    /// Close a chat whose data are being written back, although nobody waited for them.
+    pub(crate) fn begin_returning(&self, session: &str) {
+        if let Some(mut state) = self.lock() {
+            let waits = state.returning.entry(session.to_owned());
+            waits.or_insert(Returning::Restoring);
+        }
+    }
+
     #[cfg(any(test, feature = "test-seams"))]
     pub(crate) fn wait_for_test(&self, session: &str, why: Returning) {
         let mut state = self.lock().expect("a gate with a store");
@@ -427,7 +435,7 @@ impl Gate {
     }
 
     /// The work that brings a waiting chat's harness data back: the one thing its wait
-    /// admits. A move still keeps it out.
+    /// admits. A move still keeps it out, and so does the chat's deletion.
     pub(crate) fn enter_return(&self, session: &str) -> Result<Activity, Frozen> {
         let Some(state) = self.0.as_ref() else {
             return Ok(Activity(None));
@@ -440,6 +448,9 @@ impl Gate {
         }
         if let Some(cut) = state.arriving.get(session).and_then(BTreeSet::first) {
             return Err(Frozen::Moving(cut.clone()));
+        }
+        if state.settling.get(session) == Some(&Stage::Deletion) {
+            return Err(Frozen::Returning(Returning::Restoring));
         }
         state.active.entry(key.clone()).or_default()[Work::Write as usize] += 1;
         Ok(Activity(Some((self.clone(), key, Work::Write))))

@@ -51,14 +51,15 @@ pub(crate) struct Ended {
     pub error: Option<Error>,
 }
 
+/// How far a request has come, also for whoever drops the wait for its answer.
 #[derive(Default)]
-struct Progress {
+pub(crate) struct Progress {
     at: AtomicU8,
     moved: Notify,
 }
 
 impl Progress {
-    fn reached(&self) -> Reached {
+    pub(crate) fn reached(&self) -> Reached {
         match self.at.load(Ordering::Acquire) {
             0 => Reached::Nothing,
             1 => Reached::Some,
@@ -106,14 +107,15 @@ impl HttpBody for Upload {
 }
 
 /// Send `request` with `body` and wait for the head of its answer. Whatever isn't answered in
-/// time is cancelled by closing its connection.
+/// time is cancelled by closing its connection. `progress`, a new one for each request, tells
+/// how far it came.
 pub(crate) async fn send<C: Connect + Clone + Send + Sync + 'static>(
     client: &Client<C, Upload>,
     request: Request<()>,
     body: Bytes,
     patience: &Patience,
+    progress: &Arc<Progress>,
 ) -> Result<Response<Incoming>, Ended> {
-    let progress = Arc::new(Progress::default());
     let request = request.map(|()| Upload {
         left: body,
         progress: progress.clone(),

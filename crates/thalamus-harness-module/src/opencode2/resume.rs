@@ -61,9 +61,34 @@ impl Tries {
     fn forget(&self, session: &str) {
         self.0.lock().unwrap().remove(session);
     }
+
+    /// Whether `message` is the resume prompt that was posted to `session` last.
+    fn posted_last(&self, session: &str, message: &str) -> bool {
+        let tries = self.0.lock().unwrap();
+        tries
+            .get(session)
+            .is_some_and(|tried| tried.trigger == message)
+    }
 }
 
 impl Opencode2Host {
+    /// For an input whose answer got lost: the runner and its session, when `message` is the
+    /// resume prompt of a run that doesn't wait for it any more. A person's stop can have come
+    /// while the server still held the request, and found nothing to take back or to end then.
+    pub(super) fn stopped_resume(
+        &self,
+        session: &str,
+        message: &str,
+    ) -> Option<(std::sync::Arc<crate::runner::Runner>, String)> {
+        if !self.resume_tries.posted_last(session, message) {
+            return None;
+        }
+        let runner = self.runner.get().and_then(std::sync::Weak::upgrade)?;
+        let (_, reference) = self.hosted(session)?;
+        let pending = runner.restart_trigger_pending(&reference, message);
+        matches!(pending, Ok(false)).then_some((runner, reference))
+    }
+
     /// Post the prompt `trigger` that resumes the turn a restart cut, unless OpenCode has
     /// taken it already or the turn had finished after all. `false` when it wasn't posted
     /// or OpenCode refused it; the runner then calls again.
@@ -119,10 +144,13 @@ impl Opencode2Host {
             }
         }
         let place = client.place().await;
-        // A person's stop can have ended the run while this waited. It found no prompt to take
-        // back, so none may come after it.
+        // A person's stop can have ended the run while this waited, or the chat can be gone. The
+        // stop found no prompt to take back, so none may come after it.
         let runner = self.runner.get().and_then(std::sync::Weak::upgrade);
-        if let (Some(runner), Some((_, reference))) = (runner, self.hosted(&session.0)) {
+        if let Some(runner) = runner {
+            let Some((_, reference)) = self.hosted(&session.0) else {
+                return false;
+            };
             if !runner
                 .restart_trigger_pending(&reference, trigger)
                 .unwrap_or(false)
