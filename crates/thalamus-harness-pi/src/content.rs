@@ -709,32 +709,44 @@ impl Journal {
         if let Err(error) = self.walk_back(&mut file, &wanted) {
             return Ok(Err(error));
         }
-        let mut out = HashMap::new();
+        // In the order of the file, so that neighbouring entries come from the same block
+        // read: the block kept from the last read runs forward from it. Each place is a line's
+        // offset, the wanted id, and whether the line is the entry's last edit.
+        let mut places = Vec::new();
         for id in wanted {
-            let Some(&offset) = self.index.on_path.get(id) else {
-                continue;
-            };
-            let entry = match self.read_entry(&mut file, offset) {
-                Ok(entry) => entry,
+            if let Some(&offset) = self.index.on_path.get(id) {
+                places.push((offset, id, false));
+                places.extend(self.index.edits.get(id).map(|at| (*at, id, true)));
+            }
+        }
+        places.sort_unstable();
+        let mut out = HashMap::new();
+        let mut edits = Vec::new();
+        for (offset, id, is_edit) in places {
+            let line = match self.read_entry(&mut file, offset) {
+                Ok(line) => line,
                 Err(error) => return Ok(Err(error)),
             };
-            if entry["id"].as_str() != Some(id) {
-                return Err(Rewritten);
-            }
-            let last_edit = match self.index.edits.get(id).copied() {
-                Some(at) => {
-                    let edit = match self.read_entry(&mut file, at) {
-                        Ok(edit) => edit,
-                        Err(error) => return Ok(Err(error)),
-                    };
-                    if edit["type"] != "context_edit" || edit["targetId"].as_str() != Some(id) {
-                        return Err(Rewritten);
-                    }
-                    Some(edit)
+            if is_edit {
+                if line["type"] != "context_edit" || line["targetId"].as_str() != Some(id) {
+                    return Err(Rewritten);
                 }
-                None => None,
-            };
-            out.insert(id.to_owned(), Found { entry, last_edit });
+                edits.push((id, line));
+            } else {
+                if line["id"].as_str() != Some(id) {
+                    return Err(Rewritten);
+                }
+                let found = Found {
+                    entry: line,
+                    last_edit: None,
+                };
+                out.insert(id.to_owned(), found);
+            }
+        }
+        for (id, edit) in edits {
+            if let Some(found) = out.get_mut(id) {
+                found.last_edit = Some(edit);
+            }
         }
         Ok(Ok(out))
     }
