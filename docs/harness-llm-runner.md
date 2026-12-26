@@ -1094,9 +1094,13 @@ there is one, and otherwise places the note according to the provider's message-
    calls. The reply copies valid provider items and
    counts, or reports an outcome such as `not_declared`, `unreachable` or `no_answer`.
    Cancellation, polling for the run's end and provider calls share a 15-second budget.
-   The first complete reply is stored before it is sent. An authorized retry after that
-   write gets the stored reply; concurrent requests that miss the stored reply can both
-   do the work. The runner lists none of its own work yet (`runner.items` is empty).
+   Until every provider has answered or the budget is over, no waiting message starts a
+   turn: a provider stops whatever runs for the session when it is asked. If the turn
+   hasn't ended within the budget, no provider is asked and nothing is stored, and the
+   refusal is `transient`; the same request can be sent again. The first complete reply is
+   stored before it is sent, and an authorized repeat gets it, also one that came while the
+   first was still at work. The runner lists none of its own work yet (`runner.items` is
+   empty).
 - **Routed accounts.** When routing admitted the account a run's model requests went
   out on, the runner reports on that admission (`route.account_observe`, under its
   `admission_id`). Handing on a chosen account queues one `admission_started`, naming

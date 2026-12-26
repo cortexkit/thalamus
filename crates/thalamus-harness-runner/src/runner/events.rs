@@ -1484,6 +1484,9 @@ impl Runner {
                 {
                     continue;
                 }
+                if self.stops_everything(session_ref) {
+                    continue;
+                }
                 if mode == cortexkit_role_llm_runner::delivery_order::Mode::IdleStart
                     && (!starter_turn(send)
                         // Idle can precede the transaction below that ends the
