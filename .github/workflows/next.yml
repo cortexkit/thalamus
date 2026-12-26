@@ -1,0 +1,46 @@
+name: The sign-in plugins of the next card
+# Not for main.
+on:
+  push:
+    branches: ['signins-*']
+permissions:
+  contents: read
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+jobs:
+  run:
+    name: ${{ matrix.host }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix: { host: [OpenCode, Pi] }
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: actions/setup-node@v4
+        with: { node-version: '24' }
+      - uses: taiki-e/install-action@v2
+        with: { tool: nextest }
+      - run: (cd pi-extension/thalamus && npm ci --ignore-scripts --no-audit --no-fund)
+      - name: Programs
+        run: |
+          set -eux
+          H=$RUNNER_TEMP/hosts; mkdir -p $H; S="anthropic-auth@2.31.1 openai-auth@1.34.1 claustrum-auth@0.7.2 antigravity-auth@3.2.14"
+          E() { echo "$1=$2" >> $GITHUB_ENV; }
+          bash probes/opencode-linux/fetch.sh $H/oc 2.6.7; E THALAMUS_OPENCODE2_BIN $H/oc/opencode
+          for p in $S; do npm install --ignore-scripts --no-audit --no-fund --legacy-peer-deps --prefix $H/ocauth/${p%@*} @cortexkit/opencode-$p; done; E THALAMUS_TEST_OPENCODE_AUTH_PACKAGES $H/ocauth
+          npm install -g --prefix $H/ownoc @opencode/cli@2.6.6; E THALAMUS_TEST_OPENCODE_NPM_PREFIX $H/ownoc
+          P=""; for p in $S; do P="$P @cortexkit/pi-$p"; done
+          npm install --ignore-scripts --no-audit --no-fund --prefix $H/piauth @earendil-works/pi-coding-agent@1.11.0 $P; E THALAMUS_TEST_PI_AUTH_PACKAGES $H/piauth/node_modules/@cortexkit
+          npm install -g --prefix $H/ownpi @earendil-works/pi-coding-agent@1.11.0; E THALAMUS_TEST_PERSONS_PI $H/ownpi
+          node probes/pi-sign-ins/set.mjs 1 $H/piset $S; E THALAMUS_TEST_PI_SIGN_INS $H/piset
+          E PI_BIN $PWD/pi-extension/thalamus/node_modules/.bin/pi
+          E THALAMUS_TEST_HOLDER_IMAGE $PWD/target/debug/ck-thalamus-harness
+      - run: cargo build --locked -p thalamus-harness-module --features test-support --bin ck-thalamus-harness
+      - name: Tests
+        run: |
+          if [ "${{ matrix.host }}" = OpenCode ]; then F='test(/tests_opencode2_real::installed/) | test(/tests_opencode2_real::saved_reset/) | test(/catalog_withdrawn_sends/) | test(/import::tests_real::opencode2::installed/)'; else F='test(/sign_in_plugins/) | test(/persons_pi/)'; fi
+          cargo nextest run --locked -p thalamus-harness-module --features test-support --lib --run-ignored only --no-fail-fast -j 2 -E "$F"
