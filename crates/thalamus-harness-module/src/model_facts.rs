@@ -9,6 +9,7 @@ mod cache;
 mod command;
 pub(crate) mod held;
 mod refresh;
+pub(crate) mod server;
 pub(crate) use cache::{cached, folder, prepare, Paths, MARKER, MODELS_PATH};
 pub use command::{run, SUBCOMMAND};
 pub(crate) use refresh::{Refresh, Source};

@@ -1,4 +1,4 @@
-//! Pi's real batch ingest, with the same recorder used by the OpenCode cost gate.
+//! Measure the runner's store work during real Pi batch ingest.
 //! The counter comparison runs in an isolated child test process.
 use super::*;
 use crate::bridge::shim_v4::{Batch, WindowIngest};
@@ -89,21 +89,14 @@ impl Rig {
 
     async fn batch(&self, mut value: Value) -> (Value, crate::step_cost::Totals) {
         value["lineage"] = json!(self.lineage);
-        let bytes = value.to_string().len();
         let batch: Batch = serde_json::from_value(value).unwrap();
         crate::step_cost::start();
-        let ack = crate::step_cost::record_batch(
-            bytes,
-            self.runner.batch(&self.reference, batch),
-            |_| (200, 0),
-        )
-        .await
-        .unwrap();
-        let records = crate::step_cost::finish();
-        assert_eq!(records.len(), 1);
-        let mut ack = serde_json::to_value(ack).unwrap();
+        let (ack, counters) =
+            crate::step_cost::record_batch(self.runner.batch(&self.reference, batch)).await;
+        crate::step_cost::finish();
+        let mut ack = serde_json::to_value(ack.unwrap()).unwrap();
         ack["accepted"] = json!(true);
-        (ack, records[0].counters)
+        (ack, counters)
     }
 
     fn cut(&self, first_mid: &str, marker: &str) -> u64 {
@@ -184,8 +177,6 @@ async fn pi_step_counters_do_not_depend_on_session_length() {
             assert_eq!(ack["assigned"].as_array().unwrap().len(), delta);
             assert_eq!(counters.store_rows_written, delta as u64, "{counters:?}");
             assert!(counters.store_rows_read <= delta as u64 + 4, "{counters:?}");
-            assert_eq!(counters.host_history_reads, 0);
-            assert_eq!(counters.shim_sync_calls, 0);
             counts.push(counters.store_rows_read);
         }
         println!("pi_step_cost N={n} deltas=1,2,3 rows_read={counts:?}");
