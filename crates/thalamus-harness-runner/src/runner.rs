@@ -1945,6 +1945,28 @@ impl Refusal {
         )
     }
 }
+/// Whether something couldn't be stored because this computer has no room left.
+fn is_full_disk(error: &(dyn std::error::Error + 'static)) -> bool {
+    use cortexkit_store::StoreError;
+    use std::io::{self, ErrorKind};
+    let full = |error: &io::Error| {
+        matches!(
+            error.kind(),
+            ErrorKind::StorageFull | ErrorKind::QuotaExceeded
+        )
+    };
+    if let Some(error) = error.downcast_ref::<StoreError>() {
+        return match error {
+            StoreError::Io(error) => full(error),
+            error => error.is_storage_full(),
+        };
+    }
+    if let Some(error) = error.downcast_ref::<rusqlite::Error>() {
+        return error.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull);
+    }
+    error.downcast_ref::<io::Error>().is_some_and(full)
+}
+
 impl From<Error> for Refusal {
     fn from(error: Error) -> Self {
         if let Some(frozen) = error.downcast_ref::<crate::agent_data::freeze::Frozen>() {
@@ -1961,6 +1983,13 @@ impl From<Error> for Refusal {
                     errors::SERVED_BYTES_CHANGED,
                     "a message changed in the harness's store since it was served",
                     serde_json::to_value(errors::ServedBytesChangedDetail::new(mid.clone())).ok(),
+                );
+            }
+            if is_full_disk(current) {
+                return Self::new(
+                    errors::TRANSIENT,
+                    "This computer's disk is full. Free some space, then try again.",
+                    Some(json!({"cause": "disk_full"})),
                 );
             }
             source = match current.downcast_ref::<rusqlite::Error>() {
@@ -2760,8 +2789,6 @@ pub struct Runner {
     /// One chat of OpenCode 1 is converted at a time; the others wait here in order.
     import_conversions: Arc<tokio::sync::Semaphore>,
     pub move_hosts: Arc<dyn move_hosts::MoveHosts>,
-    /// The host versions a move refusal suggests (`agent_data::receive::check_format`).
-    pub(crate) move_fallbacks: crate::agent_data::receive::MoveFallbacks,
     pi_move_versions: Mutex<BTreeMap<String, (String, String)>>,
     /// Sessions whose recorded scope moved since their tool lane was frozen
     /// ([`Runner::rescoped`]).
@@ -3127,7 +3154,6 @@ impl Runner {
         daemon_upgrade: Arc<daemon_upgrade::Upgrade>,
         adapters: &'static dyn store::harness_content::ContentAdapters,
         move_hosts: Box<dyn move_hosts::MoveHosts>,
-        move_fallbacks: crate::agent_data::receive::MoveFallbacks,
     ) -> Result<Arc<Self>, Error> {
         #[cfg(all(feature = "runner-crash-hooks", debug_assertions))]
         crash_hook::arm_handoff();
@@ -3238,7 +3264,6 @@ impl Runner {
             import_running: Default::default(),
             import_conversions: Arc::new(tokio::sync::Semaphore::new(1)),
             move_hosts: move_hosts.into(),
-            move_fallbacks,
             pi_move_versions: Default::default(),
             rescoped: Default::default(),
             later_scopes: Default::default(),
@@ -4514,7 +4539,7 @@ impl Runner {
             .map(|mut model| {
                 model.provider = self.served_provider(&model.provider);
                 model.service_tier = applied_tier
-                    .and_then(service_tier::provider_value)
+                    .and_then(|tier| service_tier::provider_value(tier, &model.provider))
                     .map(str::to_owned);
                 model
             });

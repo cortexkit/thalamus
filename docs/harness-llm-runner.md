@@ -31,6 +31,7 @@ from that harness's lists in `runner.rs`, and the `role.describe` tests pin them
 | capabilities | `tool_routes`, `session_retention`, `structured_output`, `submit_streamed_siblings`, `plans`, `adopt`, `queue`, `steer`, `interrupt`, `interrupt_reason`, `retract`, `retract_own_send`, `send_status`, `run_status`, `run_awaits`, `held_calls`, `run_ops`, `run_usage`, `session_usage`, `finish_reason`, `step_events`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `template_datetime`, `head_sender`, `sender_succession`, `app_readers`, `transcript_reads`, `host_history`, `history_display`, `read_display_facts`, `client_message_id`, `streaming`, `live_events`, `message_senders`, `send_ids`, `call_identity`, `run_tool_calls`, `attachments`, `media_only_send`, `media_refs`, `output_refs`, `saved_output`, `max_steps`, `max_output_tokens`, `temperature`, `no_tools`, `turn_directives`, `user_commands`, `rich_ui_stamp`, `system_text_default`, `retention`, `session_change`, `tool_versions`, `refresh_relaunch`, `plan_notes`, `plan_view`, `turn_end_word`, `head_selection`, `notices`, `message_marks`, `notice_with_speaks_for`, `notice_keep`, `tag_read`, `tag_read_history`, `history_intake`, `call_yield`, `notice_yield`, `held_release`, `scope_end_wait`, `stop_all`, `send_promote`, `fork_answer`, `admission_reports`, `tool_media_refs`, `fork_effort`, `block_order`, `reply_method`, `stopped_reply`, `hook_plan_id`, `hook_structured`, `hooks_at_acceptance`, `pre_user_replace`, `serves`, `agent-data/v1`, `harness_move`, `ordered_hook_phases`, `service_tier` | `tool_routes`, `plan_notes`, `head_sender`, `turn_directives`, `rich_ui_stamp`, `system_text_default`, `run_usage`, `session_usage`, `retract`, `retract_own_send`, `interrupt`, `user_commands`, `streaming`, `retention`, `session_retention`, `max_steps`, `max_output_tokens`, `temperature`, `no_tools`, `plans`, `adopt`, `queue`, `attachments`, `media_only_send`, `media_refs`, `send_status`, `run_status`, `run_awaits`, `held_calls`, `run_ops`, `transcript_reads`, `host_history`, `history_display`, `app_readers`, `sender_succession`, `read_display_facts`, `client_message_id`, `finish_reason`, `step_events`, `structured_output`, `submit_streamed_siblings`, `live_events`, `live_ids`, `message_senders`, `send_ids`, `steer`, `send_promote`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `template_datetime`, `session_change`, `tool_versions`, `refresh_relaunch`, `call_identity`, `run_tool_calls`, `notices`, `message_marks`, `notice_with_speaks_for`, `notice_keep`, `tag_read`, `tag_read_history`, `head_selection`, `call_yield`, `notice_yield`, `held_release`, `scope_end_wait`, `stop_all`, `admission_reports`, `interrupt_reason`, `fork_answer`, `plan_view`, `turn_end_word`, `tool_media_refs`, `output_refs`, `saved_output`, `fork_effort`, `block_order`, `reply_method`, `stopped_reply`, `hook_plan_id`, `hook_structured`, `hooks_at_acceptance`, `pre_user_replace`, `serves`, `agent-data/v1`, `harness_move`, `ordered_hook_phases`, `service_tier` |
 | `delivery_order_modes` | `tool_result`, `turn_system_cleared`, `steer`, `idle_start` (`turn_system` in place of `turn_system_cleared` only with `runner::TURN_SYSTEM_CLEARED` off; see Sends and runs) | the same |
 | `service_tiers` | `openai.chatgpt_responses`: `fast`, `ultrafast`; served level `unknown` | the same |
+| `service_tiers_by_provider` | `openai`: as above; `openai-platform` on `openai.responses`: `fast`, `ultrafast`; `anthropic-platform` on `anthropic.messages`: `fast`; served level `unknown` | the same |
 | `max_bytes` | default 1 MiB, maximum 3 MiB | the same |
 | `session_capabilities_from` | `admission` | the same |
 | `retention` | `max_seconds` 31,536,000 (one year), `delete_within_ms` 300,000 | the same; a listed head refuses a send's `retention` |
@@ -152,8 +153,10 @@ These work as on the other hosts, with what is particular to Antigravity:
   if that is at most two minutes away. The run shows this as a provider retry wait. After the last
   try, or at once for any other refusal, the run ends with Google's status and words. An
   answer that Google's safety rules block ends it with `content_filter`. Google has eleven
-  minutes from the end of the upload to its first byte. A request it took and didn't answer
-  isn't sent again, nor to a second host, and its billing row has no counts.
+  minutes from the end of the upload to its first byte. A request that it left without an
+  answer for so long isn't sent again, nor to a second host, and its billing row has no counts.
+  A connection that breaks is another matter: the request is asked again even if all of it had
+  gone out, because the answer is lost either way. Google can then count both.
 - **Long chats.** The agent sends its whole history with every request until it writes its own
   checkpoint. Past 12 MiB (64 MiB without a compaction provider) the gateway reports a nearly
   full context to it, so that it writes one. With a compaction provider the model never sees
@@ -183,7 +186,8 @@ These work as on the other hosts, with what is particular to Antigravity:
   without tools the gateway takes them out, so no request has `tools` or `toolConfig`. A call
   that the model makes anyway is answered with an error and runs nothing. A run that asks for
   structured output in `submit_tool` mode is offered `submit_result` and nothing else, as on
-  OpenCode 2 and Claude Code.
+  OpenCode 2 and Claude Code. In a session with tools, the plan's tools and those three stay.
+  A tool that a newer agent declares beside them is taken out, and the log names it once.
 - **"/" commands** (`user_commands`) are relayed from the session's owner alone. The agent
   shows no menu of them and never hears of one.
 - **`stop_when.max_steps`** counts the model steps the agent stored for the run, before and
@@ -332,10 +336,16 @@ Samples: [`thalamus-antigravity-plan-changes-v1`](../crates/thalamus-harness-mod
 recorded while these sessions took changes only under `immediately`: the two refusals in it
 no longer happen.
 
-OpenCode 2 and Pi declare Fast and Ultrafast for models that use
-`openai.chatgpt_responses`. Standard is the default and does not need a declaration.
+OpenCode 2 and Pi declare Fast and Ultrafast for a ChatGPT sign-in and for an OpenAI API key
+(`openai-platform`), and Fast for an Anthropic API key (`anthropic-platform`): by provider in
+`service_tiers_by_provider`, and in `service_tiers` for the ChatGPT wire alone. A Claude
+subscription has no faster speed. Standard is the default and does not need a declaration.
 Claude Code and Antigravity do not declare speed choices. A `role.describe` request
 without a harness gets the union of speed levels across the hosted harnesses.
+Fast goes out as `service_tier: "priority"` to OpenAI, and as `speed: "fast"` with the beta
+`fast-mode-2026-02-01` to Anthropic. A provider that refuses the speed ends the run with
+`provider_code: "service_tier_unavailable"`, class `permanent`, and its own words; the run
+isn't sent again at Standard.
 
 On every harness, `retract_own_send` lets a submission's recorded sender
 withdraw it before it starts, using the caller's daemon-attested identity and
@@ -895,18 +905,19 @@ there is one, and otherwise places the note according to the provider's message-
   Code reports that the arguments could not be parsed as JSON. OpenCode 2's Chat
   Completions driver can also fail calls that had complete arguments because it has
   no separate end-of-tool marker.
-- **Tool loops.** The runner looks for cycles of 1–8 calls among the last 152
-  settled calls in the run. A cycle repeats the same tool names and arguments in
-  the same order, with byte-identical results at each position. JSON object member
+- **Tool loops.** The runner looks for cycles of 1–8 rounds among the last 152
+  rounds of calls in the run. A round is the calls of one step of the model; the order in
+  which they run doesn't count. A cycle repeats the same rounds in the same order: the same
+  tool names and arguments, with byte-identical results. JSON object member
   order in the arguments does not matter. After 19 repetitions, the runner refuses
-  the next call if its tool and arguments would continue the cycle. It does not
+  the call that would complete the next round of the cycle once more. It does not
   dispatch that call and ends the run with a permanent `tool_loop` error. For one
   repeated call the message is “The same tool call returned the same result 19 times
   in a row; the next call was not run.” For a longer cycle it is “The same {k} tool
   calls returned the same results 19 times in a row, in the same order; the next call
-  was not run.” Calls with the same known host step ID, or calls that overlap,
-  reset the streak. When no step ID is supplied, calls that run one after another
-  can't be grouped by a host step.
+  was not run.” A host step ID tells which calls belong to one round. Without one, calls that
+  run at the same time do, and a call that runs alone is a round of its own. A call of another
+  step that starts while calls still run resets the streak.
 
   After the third repetition and on every later result while the cycle continues,
   the model receives `Tool repetition guidance:` in the tool result. The note names
@@ -1279,7 +1290,9 @@ The run ends instead when continuing could repeat or lose work:
 - `interrupted`, with the stop's reason, when the host could not record a result
   for a dispatched tool call before the cut;
 - `interrupted` with `restart_loop` when the same step is cut a third time;
-- `interrupted` with `restart_expired` after an hour without continuing;
+- `interrupted` with `restart_expired` when it couldn't go on within 14 days of the cut, in a
+  chat that a person talks to (the daemon stamps its scope `head`), or within an hour in any
+  other session;
 - `cancelled` when its owner had asked to cancel it.
 
 An OpenCode 2 server or a hosted Pi that a module restart keeps running is not cut at
@@ -1475,7 +1488,8 @@ the reply can't be read, or when the module can't read its own records of the ru
 llm-runner contract (§12.1) counts that as `account_selection_unavailable`: the run must
 not go out on a credential the runner chose itself. Only routing's answered
 `account_selection_disabled` means "use your own credential", as does a stack with no
-routing module at all.
+routing module at all. A routing module that is installed and restarts, or has stopped by
+itself, gives no answer; only one that is missing or switched off means that there is none.
 
 - **A run that already holds an account** keeps it: the plugin is answered `null` as
   before and goes on with the login it is using, and the Claude Code gateway answers
@@ -1494,6 +1508,9 @@ routing module at all.
   `{refused: {code: "account_selection_refused", routing_code:
   "account_selection_unavailable", retry_after_secs}}`, with the same 1 s to 30 s
   backoff, and asks again after that long. The run shows the same `awaits` meanwhile.
+  A step of the conversation itself (`step: "main"`) whose run the module doesn't know yet
+  gets the same answer for up to a minute. After that its run has ended, and it is told to
+  send nothing.
 - **A plugin that doesn't send `waits_for_selection`** is still answered `null`, and may
   send on a login of its own. This is a deliberate transition: a plugin that can't wait
   would fail the run on the refusal instead. It ends once every pinned auth plugin
@@ -1741,7 +1758,9 @@ reports from the plugin or gateway.
   while the session's run is in progress with no real request on its way: a Claude Code
   run then waits on a plan tool call, or on an account for its next request. Claude Code
   sends a real request after each call, so each wait starts its cost cap afresh. A due
-  warm finding the run ended stops warming (`run-ended`). Each warm is a `keep_warm`
+  warm finding the run ended stops warming (`run-ended`). Whatever the mode, a warm that
+  finds the run waiting at a spending limit stops warming (`session-ended`), and the next
+  real request starts it again. Each warm is a `keep_warm`
   payer row and a
   `warm` cache touch. A warm that reads no cache, or an account the vault no longer
   serves, stops warming (`unsupported`). Each warming session's last request, account
@@ -2391,7 +2410,9 @@ request prefix so a provider can serve that prefix from its prompt cache.
   no such admission (after a module restart, before the head runs) the request is as
   above. Another account, credential or tier, or a hold, is refused `fork_account_held`;
   any other routing refusal `fork_account_blocked`. Every admission is released with
-  `run_finished`.
+  `run_finished`. A fork prepared after a module restart, before the head has run again, has
+  no account to ask for: the attempt goes out on the one routing names, and is held when
+  routing doesn't answer.
 - **OpenCode 2 billing and cleanup.** A fork's child session is declared to Astrocyte
   in the billing roots file's shared entry before it is created, as its own item:
   `session_ref` is the fork's id and `owner_principal` the head's owner. Once the fork takes no more questions
@@ -2510,10 +2531,12 @@ The observations below that explicitly name 2.1.318 were made on that earlier re
   Code by design.
 - **`run.tool_calls`.** A finished call names the ordinal of the message holding its
   result (`result_ordinal`).
-- **A steer that joins a running turn.** Claude Code hands it to the model as a `role:
-  system` message of its own: `The user sent a new message while you were working:`, the
-  steer's words, then a sentence about how it surfaces such messages. The history keeps
-  that message as Claude Code sent it, and the model gets it unchanged. The reads apps
+- **A steer that joins a running turn.** Claude Code adds it to the person's own turn, as a
+  text block behind the results of the calls that just ended, never inside a result: `The
+  user sent a new message while you were working:`, the steer's words, then a sentence
+  about how it surfaces such messages. Releases up to 2.1.331 send a `role: system` message
+  of its own instead. The history keeps the message as Claude Code sent it, and the model
+  gets it unchanged. The reads apps
   use (`session.read`, `session.history` entries and display rows) serve it as the
   sender's own message when the delivery of a send that joined the run landed at it with
   exactly its words: `role: user`, with that send's `sender`, `send_id` and
@@ -2521,7 +2544,7 @@ The observations below that explicitly name 2.1.318 were made on that earlier re
   Claude Code's wrapper is left out of the app row, because the stored message is one
   block under the one part key `"0"`, and splitting it would need part keys no stored
   message has. `session.entries`, digests, ids and ordinals stay as stored. A wrapper no
-  recorded steer matches stays a system message.
+  recorded steer matches stays as it was stored.
 - **A steer that comes as the turn's last request is already on its way.** No later
   request of that turn can carry it, so Claude Code ends the turn with its `result` and
   then runs one more turn for the steer, which reaches the model as a plain `role: user`
@@ -2807,6 +2830,6 @@ The codes are the contract's. The ones this runner gives most often:
 | `unknown_fork`, `fork_ended`, `fork_busy`, `ask_id_reuse` | A fork that isn't the caller's (or expired, or revoked), an ended fork, a question already in flight on the fork, or an `ask_id` reused with another question. |
 | `fork_base_unavailable` | The head stores no message yet; or the head has sent more requests since the prepare than are kept; or a head with no kept request stored a message after the prepare; or the head no longer holds the messages the base carried or the message it stored at the prepare. Prepare a new fork. |
 | `fork_account_held`, `fork_account_blocked` | Routing couldn't supply the head's account for a fork's question now (retryable), or refused it. |
-| `transient` | The host is unavailable, its transport failed, or the module can't start yet (the message says why); retrying may succeed. When the host's launch failed, `detail.host_error` names the host's own code, including one this runner doesn't know. |
+| `transient` | The host is unavailable, its transport failed, or the module can't start yet (the message says why); retrying may succeed. When the host's launch failed, `detail.host_error` names the host's own code, including one this runner doesn't know. `detail.cause` is `disk_full` when this computer has no room to store what the request needs. |
 | `host_unavailable` | The host can't start sessions until an operator fixes it: its configuration is invalid, its version or platform is unsupported, or its executable is missing. `detail.host_error` names the host's code (`host_configuration_invalid`, `host_version_unsupported`, `host_platform_unsupported`, `host_executable_missing`). Not retried. When a session's host is relaunched after a module restart and meets one of these faults, the runner stops retrying: it parks the session, recording why the relaunch failed, and the session's next send tries the relaunch again. |
 | `catalog_withdrawn` | The [model catalog](model-facts.md#trust) lets no turn start (llm-runner §14.8). Nothing was recorded, so the same `send_id` or `ask_id` can be used again. `detail.cause` is absent while the catalog is withdrawn; otherwise it is `trust_record_unreadable` (neither the trust file nor Model Catalog can tell), `model_list_refresh_failed` (a new catalog is trusted but couldn't be read yet) or, for a fork's question, `model_list_replaced` (the catalog changed since the base was prepared: prepare a new fork). |

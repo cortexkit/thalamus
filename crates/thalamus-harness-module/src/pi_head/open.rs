@@ -19,6 +19,7 @@ pub(crate) fn plugin_protocol() -> String {
 /// The newest release tested on real Pi, which a newer one is served like. All tested ones are
 /// in pi-extension/thalamus/test/pi-versions.ts; which others attach is
 /// [`crate::harness_versions::pi_refusal`].
+#[cfg(test)]
 pub(crate) const DEFAULT_PI_VERSION: &str = "1.12.0";
 /// How the module controls an attached Pi's turns, named in the attach reply. The
 /// extension attaches only when the reply names it (`RUN_CONTROL` in
@@ -128,12 +129,13 @@ pub struct Endpoint {
 }
 
 /// Use the same wire limits on the run's surface and its model requests. A run without
-/// any has no limits member, which tells the extension to clear a held cap or temperature.
+/// any has no limits member, which tells the extension to clear what it holds of them.
 fn answer_limits(answer: &mut Value, limits: &Value) {
     let temperature = &limits["temperature"];
     if !limits["max_steps"].is_u64()
         && !limits["max_output_tokens"].is_u64()
         && !temperature.is_number()
+        && !limits["service_tier"].is_string()
     {
         return;
     }
@@ -146,6 +148,9 @@ fn answer_limits(answer: &mut Value, limits: &Value) {
     }
     if temperature.is_number() {
         answer["limits"]["temperature"] = temperature.clone();
+    }
+    if limits["service_tier"].is_string() {
+        answer["limits"]["service_tier"] = limits["service_tier"].clone();
     }
 }
 

@@ -1946,7 +1946,7 @@ async fn start_real_pi_binary(
             .unwrap();
     }
     #[cfg(windows)]
-    broca_owner_only::create_dir(&root.path().join("sessions")).unwrap();
+    broca_owner_only::create_dir(root.path().join("sessions")).unwrap();
     let agent = root.path().join("agent");
     let mut models = json!({"providers": {"probe": {
         "baseUrl": format!("http://127.0.0.1:{port}/v1"), "api": "openai-completions",

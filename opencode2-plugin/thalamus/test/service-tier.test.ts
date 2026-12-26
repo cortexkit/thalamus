@@ -24,6 +24,33 @@ test("OpenCode transport uses the chosen tier on HTTP and WebSocket requests", a
   clearChosenTier(main.sessionID);
 });
 
+test("an API key's request takes the level as its provider names it", async () => {
+  const sent = async (providerID: string, level: string, headers: Record<string, string> = {}) => {
+    const model = { id: "a-model", providerID };
+    rememberChosenTier(main.sessionID, model.id, level);
+    const request = new Request("http://localhost/v1", { method: "POST", body: '{"model":"a-model"}', headers });
+    const event = { ...main, model, request } as unknown as Parameters<typeof tierHttp>[0];
+    await tierHttp(event);
+    const { request: { headers: out } } = event;
+    return { body: await event.request.json(), hint: out.get("x-codex-routing-hint"), betas: out.get("anthropic-beta"), same: event.request === request };
+  };
+  for (const [level, tier] of [["fast", "priority"], ["ultrafast", "ultrafast"]] as const) {
+    const openai = await sent("openai-platform", level);
+    assert.deepEqual(openai, { body: { model: "a-model", service_tier: tier }, hint: null, betas: null, same: false });
+  }
+  const body = { model: "a-model", speed: "fast" };
+  const beta = "fast-mode-2026-02-01";
+  assert.deepEqual(await sent("anthropic-platform", "fast"), { body, hint: null, betas: beta, same: false });
+  const other = await sent("anthropic-platform", "fast", { "anthropic-beta": "one, two" });
+  assert.equal(other.betas, `one,two,${beta}`);
+  assert.equal((await sent("anthropic-platform", "fast", { "anthropic-beta": beta })).betas, beta);
+  // No request has bytes for these, so they stay as they are.
+  for (const [provider, level] of [["anthropic-platform", "ultrafast"], ["anthropic", "fast"], ["google", "fast"]]) {
+    assert.equal((await sent(provider!, level!)).same, true, `${provider} ${level}`);
+  }
+  clearChosenTier(main.sessionID);
+});
+
 test("a standard answer does not clone, rewrite, or add headers", async () => {
   rememberChosenTier(main.sessionID, main.model.id, "fast");
   rememberChosenTier(main.sessionID, main.model.id, undefined);

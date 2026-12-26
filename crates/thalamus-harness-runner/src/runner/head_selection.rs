@@ -247,14 +247,8 @@ impl super::Runner {
                     .await?
                     .map_err(models_unknown)?;
                 let describe = self.delivery_describe(&session.harness);
-                if cortexkit_role_llm_runner::service_tier::check_send(
-                    Some(tier),
-                    None,
-                    wire.as_deref().unwrap_or_default(),
-                    describe.service_tiers.as_ref(),
-                )
-                .is_err()
-                {
+                let offered = super::service_tier::check;
+                if offered(tier, &current.provider, wire.as_deref(), &describe).is_err() {
                     if let Some(choice) = &mut session.head_selection.current {
                         choice.service_tier = ServiceTier::Standard;
                     }
