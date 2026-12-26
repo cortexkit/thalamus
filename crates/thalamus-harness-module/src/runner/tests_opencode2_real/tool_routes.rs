@@ -41,6 +41,60 @@ async fn real_opencode2_program_only_data_never_reaches_the_model() {
     rig.running.shutdown().await;
 }
 
+/// OpenCode keeps a tool under a name of letters, digits, `_` and `-` only. A plan's tool with
+/// another character in its name still reaches the model under its own name and runs, beside
+/// one whose name differs only there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.6.7 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_runs_a_tool_with_a_dot_in_its_name() {
+    let rig = Rig::start("real-opencode2-dotted-tool").await;
+    let binding = rig.binding("ses_dotted_tool");
+    let mut plan = plan(&["aft", "prefrontal-core"]);
+    rig.provider.probe_tools(
+        &mut plan,
+        "aft",
+        &["probe.search_code", "probe_search_code"],
+    );
+    rig.provider.tool_replies.lock().unwrap().extend([
+        (
+            ("aft".to_owned(), "probe.search_code".to_owned()),
+            json!({"content":[{"type":"text","text":"THE_DOTTED_TOOL_RAN"}]}),
+        ),
+        (
+            ("aft".to_owned(), "probe_search_code".to_owned()),
+            json!({"content":[{"type":"text","text":"THE_OTHER_TOOL_RAN"}]}),
+        ),
+    ]);
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt":"DOTTED_TOOL_PROBE","send_id":"dotted","plan":plan,"model":model()}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let requests = rig.captures();
+    let offered: Vec<_> = requests[0]["body"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|tool| tool["function"]["name"].as_str())
+        .filter(|name| name.starts_with("probe"))
+        .collect();
+    assert_eq!(offered, ["probe.search_code", "probe_search_code"]);
+    let results = model_tool_results(requests.last().unwrap(), false);
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert_eq!(results[0]["content"], "THE_DOTTED_TOOL_RAN");
+    let calls = rig
+        .call(
+            &binding,
+            "run.tool_calls",
+            json!({"run_id":status["run_id"]}),
+        )
+        .await;
+    assert_eq!(calls["calls"][0]["name"], "probe.search_code", "{calls}");
+    rig.running.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.5.0 or 2.5.1 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_delivered_tool_result_errors() {

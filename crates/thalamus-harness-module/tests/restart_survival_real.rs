@@ -68,6 +68,9 @@ mod held_hosts;
 #[path = "restart_survival_real/daemon_shutdown.rs"]
 mod daemon_shutdown;
 
+#[path = "restart_survival_real/public_update.rs"]
+mod public_update;
+
 #[cfg(feature = "real-engram")]
 #[path = "restart_survival_real/real_engram.rs"]
 mod real_engram;

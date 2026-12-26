@@ -26,11 +26,13 @@
 //!
 //! Hosts get the relay's address, its token and a marker that tells plugins never to use
 //! a direct vault connection. If the relay can't start, the module still serves and
-//! passes only the marker ([`HostVault::Unavailable`]).
+//! passes only the marker until it opens. Hosts started without a grant get one at
+//! their next launch, not by interrupting a running host.
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 pub(crate) mod capability;
 pub mod fanout;
@@ -115,6 +117,8 @@ impl Launch {
 #[derive(Clone, Debug)]
 pub enum HostVault {
     Relay(HostedRelay),
+    /// Future launches can get a capability once the relay opens.
+    Opening(Arc<OnceLock<HostedRelay>>),
     /// The relay is switched on but didn't start: the hosted marker alone. Every auth
     /// plugin that reads the vault through the relay then finds no accessor and refuses
     /// ("vault unavailable"), visibly, and never falls back to a vault connection or
@@ -126,6 +130,7 @@ impl HostVault {
     pub(crate) fn relay(&self) -> Option<&HostedRelay> {
         match self {
             Self::Relay(relay) => Some(relay),
+            Self::Opening(relay) => relay.get(),
             Self::Unavailable => None,
         }
     }
@@ -169,7 +174,20 @@ pub struct Opened {
     pub relay: Option<Relay>,
     /// What the hosts' launches carry.
     pub hosts: HostVault,
+    // The task keeps the recovered relay alive just as `relay` does for an immediate open.
+    _retry: Option<Opening>,
 }
+
+struct Opening(tokio::task::JoinHandle<Relay>);
+
+impl Drop for Opening {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+const FIRST_OPEN_RETRY: Duration = Duration::from_secs(1);
+const MAX_OPEN_RETRY: Duration = Duration::from_secs(60);
 
 /// What health says of a relay that didn't open. A path that is too long is the one cause a
 /// person can do something about; any other stands in the log.
@@ -179,7 +197,25 @@ fn shown(error: &crate::Error) -> String {
         return format!("vault relay unavailable: {too_long}");
     }
     let _ = error;
-    "vault relay unavailable".into()
+    "vault relay unavailable; trying again in the background".into()
+}
+
+async fn start(root: &Path, vault: Arc<dyn Vault>) -> Result<Relay, crate::Error> {
+    #[cfg(unix)]
+    {
+        Relay::start(root, vault)
+    }
+    #[cfg(windows)]
+    {
+        Relay::start_wait(root, vault).await
+    }
+}
+
+fn offer(relay: &Relay, secrets: &crate::module_secrets::Secrets) -> HostedRelay {
+    let hosted = relay.hosted();
+    secrets.set_relay(hosted.clone());
+    tracing::info!(target: "vault_relay", "the vault relay is serving the hosts' auth plugins");
+    hosted
 }
 
 /// Open the relay and have the servers `opencode2` starts carry its launch environment.
@@ -188,33 +224,55 @@ pub async fn open_for_hosts(
     vault: impl FnOnce() -> Arc<dyn Vault>,
     opencode2: Option<&crate::opencode2::Opencode2Host>,
     secrets: &crate::module_secrets::Secrets,
-    health: &crate::health::Health,
+    health: &Arc<crate::health::Health>,
 ) -> Opened {
-    #[cfg(unix)]
-    let started = Relay::start(root, vault());
-    #[cfg(windows)]
-    let started = Relay::start_wait(root, vault()).await;
-    let opened = match started {
-        Ok(relay) => {
-            #[cfg(unix)]
-            tracing::info!(target: "vault_relay", address = %relay.hosted().address,
-                "the vault relay is serving the hosts' auth plugins");
-            #[cfg(windows)]
-            tracing::info!(target: "vault_relay", "the vault relay is serving the hosts' auth plugins");
-            let hosted = relay.hosted();
-            secrets.set_relay(hosted.clone());
-            Opened {
-                hosts: HostVault::Relay(hosted),
-                relay: Some(relay),
-            }
-        }
+    let vault = vault();
+    let opened = match start(root, vault.clone()).await {
+        Ok(relay) => Opened {
+            hosts: HostVault::Relay(offer(&relay, secrets)),
+            relay: Some(relay),
+            _retry: None,
+        },
         Err(error) => {
             tracing::error!(target: "vault_relay", %error,
-                "the hosts' auth plugins get no vault until a module start opens the relay");
+                "the vault relay couldn't open; hosts launched without it need another launch for vault access");
             health.vault_relay_unavailable(shown(&error));
+            #[cfg(unix)]
+            if error.is::<place::TooLong>() {
+                let hosts = HostVault::Unavailable;
+                if let Some(host) = opencode2 {
+                    host.set_vault_relay(hosts.clone());
+                }
+                return Opened {
+                    relay: None,
+                    hosts,
+                    _retry: None,
+                };
+            }
+            let ready = Arc::new(OnceLock::new());
+            let hosts = HostVault::Opening(ready.clone());
+            let (root, secrets, health) = (root.to_owned(), secrets.clone(), Arc::clone(health));
+            let retry = tokio::spawn(async move {
+                let mut wait = FIRST_OPEN_RETRY;
+                loop {
+                    tokio::time::sleep(wait).await;
+                    match start(&root, vault.clone()).await {
+                        Ok(relay) => {
+                            let _ = ready.set(offer(&relay, &secrets));
+                            health.vault_relay_recovered();
+                            return relay;
+                        }
+                        Err(error) => {
+                            tracing::debug!(target: "vault_relay", %error, "the vault relay is still unavailable");
+                            wait = (wait * 2).min(MAX_OPEN_RETRY);
+                        }
+                    }
+                }
+            });
             Opened {
                 relay: None,
-                hosts: HostVault::Unavailable,
+                hosts,
+                _retry: Some(Opening(retry)),
             }
         }
     };

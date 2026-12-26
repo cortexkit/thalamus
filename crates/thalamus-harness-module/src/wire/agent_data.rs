@@ -1,6 +1,6 @@
 use super::{refusal_frame, reply, served_once_started, Frame, FrameType, RouteBinding, Serving};
 use crate::{agent_data as data, Error, MODULE_ID};
-use cortexkit_role_agent_data::{self as role, errors::ErrorBody, request::Request};
+use cortexkit_role_agent_data::{self as role, errors::ErrorBody};
 use subc_protocol::{
     manifest::{InternalTransport, ProviderRole},
     RouteTarget,
@@ -33,7 +33,7 @@ pub(super) fn refusal(frame: &Frame, refusal: ErrorBody) -> Result<Frame, Error>
 pub(super) async fn answer(
     serving: tokio::sync::watch::Receiver<Serving>,
     frame: &Frame,
-    request: Request,
+    request: impl Into<data::Incoming>,
 ) -> Result<Frame, Error> {
     let answer = match served_once_started(serving).await {
         Ok((runner, ..)) => runner.agent_data(request).await,

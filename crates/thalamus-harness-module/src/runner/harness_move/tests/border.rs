@@ -207,7 +207,7 @@ pub(super) fn journal_rows(bytes: &[u8]) -> Vec<Value> {
 pub(super) fn pi_rows(bytes: &[u8]) -> Vec<Value> {
     let mut file = tempfile::NamedTempFile::new().unwrap();
     file.write_all(bytes).unwrap();
-    let native = hosts().pi_header(file.path()).unwrap()["id"].clone();
+    let native = hosts().pi_header(file.path()).unwrap().unwrap()["id"].clone();
     hosts()
         .import_pi_rows(file.path(), native.as_str().unwrap())
         .unwrap()
@@ -768,6 +768,7 @@ async fn destination_with(
                     numbers: settled.numbers,
                     border: Some(after.clone()),
                     messages: &moved.finished.list.messages.beside().unwrap(),
+                    runs: &[],
                 },
             )
             .unwrap();
@@ -1466,5 +1467,9 @@ async fn harness_move_costs_the_same_whatever_lies_below_the_border() {
 
 #[path = "list.rs"]
 mod list;
+#[path = "plain_calls.rs"]
+mod plain_calls;
+#[path = "runs.rs"]
+mod runs;
 #[path = "to_pi.rs"]
 mod to_pi;

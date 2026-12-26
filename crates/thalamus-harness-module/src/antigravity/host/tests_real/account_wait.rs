@@ -6,6 +6,76 @@ use crate::routing::tests::{AccountAnswer, Fake};
 /// A little longer than the minute that routing says to wait for a saved reset.
 const WAITS: usize = 13;
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+async fn real_antigravity_plan_pause_resumes_the_request_after_a_tool() {
+    let rig = Rig::new();
+    let (module, routes) = routed(&rig, Vec::new()).await;
+    // Let the quota response end the host's turn rather than switching accounts inside the request.
+    *routes.capabilities.lock().unwrap() = Some(["pool_block_runner".into()].into());
+    *routes.answer.lock().unwrap() = account("own")();
+    *routes.pool_block.lock().unwrap() =
+        Ok(json!({"blocked":true,"resets_at_ms":1_893_456_000_000u64}));
+    module.runner.set_plan_pauses(true);
+    let mut binding = rig.binding();
+    binding.stamp.as_mut().unwrap().kind = subc_protocol::scope::ScopeKind::Head;
+    let run = module
+        .start_run(&binding, "plan-wait", "ANTIGRAVITY_TOOL_THEN_QUOTA_ONCE")
+        .await;
+    let paused = waiting(&module, &binding, &run).await;
+    assert_eq!(paused["reason"], "account_limit", "{paused}");
+    module.runner.sweep().await;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if routes
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, method, _)| method == "route.pool_block")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the runner did not look at the waiting plan");
+    let before = planners_from(&rig, 0);
+    assert_eq!(before.len(), 2, "{before:?}");
+    assert!(before[1]["contents"]
+        .to_string()
+        .contains("functionResponse"));
+    *routes.pool_block.lock().unwrap() = Ok(json!({"blocked":false}));
+    // The first look can still be on its way to the store, which would then count a minute
+    // from the later clock. So the clock goes on until the runner has looked again.
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while planners_from(&rig, 0).len() < 3 {
+            module.runner.advance_clock_for_test(61_000);
+            module.runner.sweep().await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .expect("the turn didn't go on after the reset");
+    let status = settle(&module.runner, &binding, &run, 60).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let after = planners_from(&rig, 0);
+    assert_eq!(after.len(), 3, "{after:#?}");
+    assert_eq!(after[2]["contents"], before[1]["contents"]);
+    let page = module
+        .call(&binding, "session.read", json!({}))
+        .await
+        .to_string();
+    assert!(!page.contains("RESOURCE_EXHAUSTED"), "{page}");
+    assert_eq!(
+        page.matches("Stand-in final response.").count(),
+        1,
+        "{page}"
+    );
+    module.stop().await;
+}
+
 fn at_limit(ask_again_ms: u64) -> AccountAnswer {
     Box::new(move || {
         Err(
