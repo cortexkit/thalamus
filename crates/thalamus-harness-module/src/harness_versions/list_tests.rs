@@ -47,6 +47,16 @@ pub(super) fn envelope(document: &str) -> Vec<u8> {
 }
 
 pub(super) fn trust(purpose: &str, state: &str, cutoff: Option<(u64, &str)>) -> Trust {
+    let (root, bytes) = signed_keys(purpose, state, cutoff);
+    Trust::Fleet(Box::new(cortexkit_trust::verify(&bytes, &root).unwrap()))
+}
+
+/// A list of keys with one signer, and the root that signed it.
+pub(super) fn signed_keys(
+    purpose: &str,
+    state: &str,
+    cutoff: Option<(u64, &str)>,
+) -> (TrustRoot, Vec<u8>) {
     let mut entry = json!({
         "purpose": purpose,
         "key_id": SIGNER_ID,
@@ -72,7 +82,7 @@ pub(super) fn trust(purpose: &str, state: &str, cutoff: Option<(u64, &str)>) -> 
         key_id: ROOT_ID.into(),
         public_key: root().verifying_key(),
     };
-    Trust::Fleet(Box::new(cortexkit_trust::verify(&bytes, &root).unwrap()))
+    (root, bytes)
 }
 
 pub(crate) fn active() -> Trust {

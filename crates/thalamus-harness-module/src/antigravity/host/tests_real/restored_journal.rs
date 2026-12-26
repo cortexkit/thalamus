@@ -565,6 +565,95 @@ async fn real_antigravity_a_chat_of_an_older_release_moves_to_a_newer_one() {
     moves(older, newer).await;
 }
 
+/// The computer of a chat is lost, and its store comes back on a computer whose user has
+/// another home folder and no agent installed yet. The store is older than the chat's stream.
+/// The chat waits for its folder and comes back whole in this computer's places. It goes on
+/// there once the agent is installed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, the module image and python3"]
+async fn real_antigravity_a_chat_comes_back_on_another_computer() {
+    use crate::agent_streams::round_trip::{
+        back_up_store, backed_up, comes_back_on_another_computer, whole_chat, NewComputer,
+    };
+
+    let old = Rig::new();
+    let mut new = Rig::new();
+    let there = old.binding();
+    let reference = there.session_ref().unwrap();
+    let module = old.start().await;
+    let first = json!({"send_id":"first", "prompt":"ANTIGRAVITY_TOOL_CASE", "plan":plan(),
+        "model":{"provider":"google","model":AGENT_MODEL}, "retention_policy":backed_up()});
+    let run = module.start_run_with(&there, first).await;
+    let ended = settle(&module.runner, &there, &run, 60).await;
+    assert_eq!(ended["state"], "completed", "{ended}");
+    let copy = new.root.join("restored");
+    back_up_store(&old.root, &copy);
+    turn(&module, &there, "tool", "ANTIGRAVITY_STREAMED_TOOL show").await;
+    turn(&module, &there, "words", "Please keep these words.").await;
+    let listed = Listed::new(&module.runner, &[&reference]);
+    let mut streaming = Streaming::start(listed, hosts(&module.host));
+    streaming.settle().await;
+    streaming.stop();
+    let said = whole_chat(&module.runner, &there).await;
+    let session = module.host.open_session(&reference).unwrap();
+    let native = session.native;
+    let before = dump(&history::path(&process::home(&session.folder), native));
+    drop(session);
+    let record = module.runner.session(&reference).unwrap().unwrap();
+    let Some(ContentLocator::Antigravity { sha256, .. }) = &record.content else {
+        panic!("the chat has no step journal");
+    };
+    module.stop().await;
+    drop(old);
+    descriptor::forget(sha256);
+
+    (new.store, new.ledger) = crate::tests::open(&copy.join("store.db"));
+    let here = new.binding();
+    let installed = new.config.clone();
+    new.config.executable = new.root.join("not-installed");
+    let module = new.start().await;
+    let computer = NewComputer {
+        opencode2: None,
+        journals: Some(module.host.clone()),
+    };
+    comes_back_on_another_computer(
+        &module.runner,
+        &here,
+        &streaming.door,
+        &computer,
+        &record.project_root,
+    )
+    .await;
+    let place = new.root.join(HARNESS).join(native.to_string());
+    let journal = history::path(&process::home(&place), native);
+    let record = module.runner.session(&reference).unwrap().unwrap();
+    let Some(ContentLocator::Antigravity { file, .. }) = &record.content else {
+        panic!("the chat has no step journal");
+    };
+    assert_eq!(*file, journal);
+    assert_eq!(dump(&journal), before);
+    assert_eq!(whole_chat(&module.runner, &here).await, said);
+    assert_eq!(logged(&new), 0, "nothing was sent to the model");
+    module.stop().await;
+
+    new.config = installed;
+    let module = new.start().await;
+    module.runner.background_recovery().await;
+    assert_eq!(whole_chat(&module.runner, &here).await, said);
+    turn(&module, &here, "next", "What comes on this computer?").await;
+    module.stop().await;
+    let sent = planners(&new, 0);
+    let request = &sent.last().unwrap().contents;
+    for text in [
+        "ANTIGRAVITY_TOOL_CASE",
+        "ANTIGRAVITY_STREAMED_TOOL show",
+        "Please keep these words.",
+        "What comes on this computer?",
+    ] {
+        assert!(request.contains(text), "{text}: {request}");
+    }
+}
+
 /// A chat that was switched here from another harness starts with a marker instead of a plan
 /// text, and its calls name another conversation than its own. Both come from what the
 /// stream holds: restored without them the agent isn't started at all.

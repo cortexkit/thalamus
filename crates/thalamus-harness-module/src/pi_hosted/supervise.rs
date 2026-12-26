@@ -109,6 +109,8 @@ pub(crate) struct Settings {
     /// What this build serves of a head an earlier instance left under its holder; a
     /// holder whose record fails it at `hello` stays Unknown and unattached.
     pub compat: Arc<crate::holder_launch::compat::Compat>,
+    /// How often a Pi is started again for the model catalog while no listed head runs.
+    pub catalog_every: Duration,
     pub update: drain::Settings,
     /// Ends the runs on a head's Pi, by the session file Pi ran on, with a run-ending
     /// reason; whether they were ended. `None` ends nothing (no runner, as in a test).
@@ -125,7 +127,7 @@ pub(crate) struct Settings {
     pub stdin_unknown: Option<Arc<tokio::sync::Notify>>,
 }
 
-mod catalog;
+pub(super) mod catalog;
 #[path = "drain.rs"]
 pub(super) mod drain;
 #[path = "on_demand.rs"]
@@ -314,6 +316,7 @@ pub(crate) fn start(
             reask: thalamus_holder::reask_every(),
             serve_wait: thalamus_holder::hello_wait(),
             compat,
+            catalog_every: catalog::READ_AGAIN,
             update: drain::Settings::new(
                 runner.clone(),
                 crate::config::host_drain_max(drain_max_minutes),
@@ -615,6 +618,9 @@ fn pi_launch_for(
             hosted.auth_file(&settings.home).into(),
         ),
     ];
+    if !hosted.env.contains_key("PI_OFFLINE") {
+        env.push((super::MODEL_LISTS_ENV.into(), "online".into()));
+    }
     env.extend(
         crate::vault_relay::host_environment(&hosted.env, settings.vault_relay.as_ref())
             .into_iter()
@@ -1463,6 +1469,7 @@ fn plugin_link() -> thalamus_holder::plugin::PluginLink {
         token_variable: String::new(),
         token_fd_variable: Some(HOLDER_TOKEN_FD_ENV.into()),
         withhold_token: false,
+        model_list: None,
     }
 }
 
@@ -1536,6 +1543,21 @@ async fn spawn_holder_at(
     let asked = proxy_asked(&mut spec.env, agent_dir.as_deref());
     let proxy = settings.host.proxy.variables(asked).await;
     spec.env.extend(proxy.clone());
+    if let Some(latest) = model_paths.as_ref().map(|paths| paths.facts.clone()) {
+        let written = tokio::task::spawn_blocking(move || {
+            crate::model_facts::server::write_pi_facts(&latest)
+        });
+        match written.await.map_err(std::io::Error::other) {
+            Ok(Ok(file)) => {
+                let file = file.to_string_lossy().into_owned();
+                spec.env.insert(crate::model_facts::MARKER.into(), file);
+            }
+            // It keeps the file that `spec` names, which never changes.
+            Ok(Err(error)) | Err(error) => {
+                tracing::warn!(target: "pi_hosted", %error, "a Pi starts with model facts that stay as they are");
+            }
+        }
+    }
     let launched = secrets
         .launch_with_relay(
             data,

@@ -312,6 +312,14 @@ pub fn move_container(session_ref: &str) -> String {
 pub(crate) const STREAM_NOT_READY: &str = "stream_not_ready";
 pub(crate) const STREAM_SOURCE_MISSING: &str = "stream_source_missing";
 
+/// Whether `cursor` belongs to a chat that a move brought, and its stream isn't known to be
+/// complete. The part up to the cut came from the other computer, and an old build may have left
+/// a cursor from before the move, so nothing is sent at its end unseen.
+fn unfinished_after_move(journal: &Journal, key: &str, cursor: Option<&Cursor>) -> bool {
+    cursor.is_some_and(|cursor| cursor.first_fill_end.is_none())
+        && crate::agent_data::receive::handoff::arrived(&journal.0, key).unwrap_or(true)
+}
+
 fn stream_not_ready() -> DoorError {
     DoorError::new(
         STREAM_NOT_READY,
@@ -814,6 +822,9 @@ impl Task {
             .or_insert_with(|| Stream::new(head.clone()));
         if stream.cursor.is_none() {
             stream.cursor = self.cursors.load(&key)?;
+            if unfinished_after_move(&self.export_journal, &key, stream.cursor.as_ref()) {
+                self.recheck.insert(key.clone());
+            }
         }
         if stream
             .cursor
@@ -850,7 +861,7 @@ impl Task {
             let mut stream = Stream::new(head.clone());
             match self.cursors.load(&key) {
                 Ok(cursor) => {
-                    if self.restored && cursor.is_some() {
+                    if self.checks_first(&key, cursor.as_ref()) {
                         self.recheck.insert(key.clone());
                     }
                     stream.cursor = cursor;
@@ -952,6 +963,12 @@ impl Task {
         wait.max(Duration::from_millis(10))
     }
 
+    /// Whether a stored cursor is compared with Engram before anything is sent from it.
+    fn checks_first(&self, key: &str, cursor: Option<&Cursor>) -> bool {
+        self.restored && cursor.is_some()
+            || unfinished_after_move(&self.export_journal, key, cursor)
+    }
+
     fn check_stream_handoff(&self, key: &str) -> Result<(), DoorError> {
         if crate::agent_data::receive::handoff::fenced(
             &self.export_journal.0,
@@ -1020,7 +1037,7 @@ impl Task {
                     let mut stream = Stream::new(head);
                     match self.cursors.load(&key) {
                         Ok(cursor) => {
-                            if self.restored && cursor.is_some() {
+                            if self.checks_first(&key, cursor.as_ref()) {
                                 self.recheck.insert(key.clone());
                             }
                             stream.cursor = cursor;
@@ -1916,7 +1933,7 @@ impl Task {
 
 /// The runner's backed-up sessions, read from its store. A session record is decoded again only
 /// when its row changed.
-pub(crate) struct RunnerHeads {
+pub struct RunnerHeads {
     store: Arc<SqliteStore>,
     runner: Weak<crate::runner::Runner>,
     cache: Arc<Mutex<HeadCache>>,
@@ -1934,7 +1951,7 @@ struct HeadCache {
 }
 
 impl RunnerHeads {
-    pub(crate) fn new(store: Arc<SqliteStore>, runner: &Arc<crate::runner::Runner>) -> Self {
+    pub fn new(store: Arc<SqliteStore>, runner: &Arc<crate::runner::Runner>) -> Self {
         Self {
             store,
             runner: Arc::downgrade(runner),

@@ -601,6 +601,7 @@ pub(super) fn settings(layout: &Layout, home: &Path, commit: Option<&str>) -> Se
         serve_wait: Duration::from_secs(10),
         reask: Duration::from_secs(1),
         compat: Default::default(),
+        catalog_every: super::supervise::catalog::READ_AGAIN,
         end_runs: None,
         update: Default::default(),
         session_files: Default::default(),
@@ -667,6 +668,7 @@ fn a_start_resolves_this_builds_extension_and_anthropic_auth() {
                 "PI_ANTHROPIC_AUTH_FILE".to_owned(),
                 OsString::from(home.join(".pi/agent/anthropic-auth.json"))
             ),
+            (MODEL_LISTS_ENV.to_owned(), OsString::from("online")),
             (
                 "CLAUSTRUM_SUBC_CONNECTION".to_owned(),
                 OsString::from("/vault/connection.json")
@@ -890,6 +892,12 @@ fn a_head_preparation_drops_vault_settings_and_does_not_yet_carry_a_bearer() {
         ]
     );
     assert_eq!(env["CORTEXKIT_VAULT_HOST"], "thalamus");
+
+    // Pi is started with `--offline` either way, so only this lets its extension look for models.
+    settings.hosted.env.remove("PI_OFFLINE");
+    let launch = launch_for(&head, &settings, "the-launch-token").unwrap();
+    let online = (MODEL_LISTS_ENV.to_owned(), OsString::from("online"));
+    assert!(launch.env.contains(&online), "{:?}", launch.env);
 }
 
 /// The module process for `vault_relay::identity_tests::a_started_pi_head_holds_no_daemon_identity`:

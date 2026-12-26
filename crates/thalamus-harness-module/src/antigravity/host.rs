@@ -25,6 +25,7 @@ mod tests_real;
 mod turns;
 
 use super::{acp, descriptor, gateway, history, hook, process, route, tools, Config, HARNESS};
+use crate::agent_streams::journal::ChatFolders;
 use crate::bridge::shim_v4::{StepEnding, StepFacts, StepTiming};
 use crate::claude_code::mcp;
 use crate::harness_programs::Hold;
@@ -33,11 +34,11 @@ use crate::native_tools::HostFailedResults;
 use crate::neutral::antigravity::StepNames;
 use crate::runner::{
     host::{
-        Host, HostState, Launch, LaunchCommit, LaunchLease, Launched, SteerHandoff, TurnEnding,
-        UntakenSteers,
+        ChatPlace, Host, HostState, Launch, LaunchCommit, LaunchLease, Launched, SteerHandoff,
+        TurnEnding, UntakenSteers,
     },
     store::harness_content::ContentLocator,
-    Runner,
+    Runner, SessionRecord,
 };
 use cortexkit_role_llm_runner::run::RunError;
 use cortexkit_role_llm_runner::tool_result_limit::{HostErrorLimit, HostUnit};
@@ -1632,6 +1633,105 @@ impl Host for AntigravityHost {
             turn.interrupt().await?;
         }
         Ok(())
+    }
+
+    async fn place_here(
+        &self,
+        _reference: &str,
+        session: &SessionRecord,
+        _project: &Path,
+    ) -> Result<ChatPlace, (String, String)> {
+        let Some(ContentLocator::Antigravity {
+            file,
+            session: native,
+            executable,
+            version,
+            sha256,
+        }) = &session.content
+        else {
+            return Err((
+                "agent_stream_no_session_record".into(),
+                "the record names no Antigravity chat".into(),
+            ));
+        };
+        let root = std::fs::canonicalize(&self.root).ok();
+        let ours = file.starts_with(&self.root) || root.is_some_and(|root| file.starts_with(root));
+        let file = if ours {
+            file.clone()
+        } else {
+            ChatFolders::journal(self, &self.root.join(native), native)
+                .map_err(|why| ("invalid_cut_stream".to_owned(), why))?
+        };
+        // Without a program here the chat is still read, by the layout of its steps that comes
+        // with it.
+        let (executable, version, sha256) = match self.program().await {
+            Ok(program) => (program.path, program.version, program.sha256),
+            Err(_) if executable.is_file() => (executable.clone(), version.clone(), sha256.clone()),
+            Err(_) => (PathBuf::new(), version.clone(), sha256.clone()),
+        };
+        Ok(ChatPlace {
+            content: ContentLocator::Antigravity {
+                file,
+                session: native.clone(),
+                executable,
+                version,
+                sha256,
+            },
+            private_host_paths: session.launch.private_host_paths.clone(),
+        })
+    }
+
+    /// The steps are read as an open session's are, by a session that isn't installed and has
+    /// no agent.
+    async fn take_in_stored(
+        &self,
+        _runner: &Runner,
+        reference: &str,
+        session: &SessionRecord,
+    ) -> Result<(), crate::Error> {
+        let Some(content) = &session.content else {
+            return Err("the record names no Antigravity chat".into());
+        };
+        let ContentLocator::Antigravity {
+            file,
+            session: native,
+            executable,
+            version,
+            sha256,
+        } = content
+        else {
+            return Err("the record names no Antigravity chat".into());
+        };
+        let native: Uuid = native.parse()?;
+        let folder =
+            ChatFolders::folder(self, file).ok_or("the chat's database lies in no chat folder")?;
+        let launch_id = folder
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.parse().ok())
+            .ok_or("the chat's folder isn't named by an id")?;
+        let decoder = descriptor::recorded(executable, version, sha256, Some(&self.layouts()))?;
+        let names = self.step_names(reference, native)?;
+        let read = Session {
+            reference: reference.to_owned(),
+            journal: Arc::new(history::Journal::new(file.clone(), decoder.clone(), names)),
+            decoder,
+            content: content.clone(),
+            folder,
+            launch_id,
+            native,
+            live: AsyncMutex::new(None),
+            indexing: AsyncMutex::new(()),
+            turn: Mutex::default(),
+            previous: Mutex::default(),
+            tool_order: Mutex::default(),
+            answers: Mutex::default(),
+            streaming: AtomicI64::new(-1),
+            discarded: AtomicI64::new(-1),
+            blocks: Mutex::default(),
+            notes: Default::default(),
+        };
+        self.sync(&read).await
     }
 
     async fn catch_up(&self, key: &str, session: &SessionId) -> Result<(), crate::Error> {
