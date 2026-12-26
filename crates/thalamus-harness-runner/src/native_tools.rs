@@ -569,7 +569,6 @@ pub(crate) fn tool_bind(
 /// route opens under that session's scope, which carries its folder.
 pub struct SubcProvider {
     connection_file: PathBuf,
-    catalog: subc_route::CatalogCache,
     upgrade: Arc<crate::runner::daemon_upgrade::Upgrade>,
 }
 impl SubcProvider {
@@ -579,7 +578,6 @@ impl SubcProvider {
     ) -> Arc<Self> {
         Arc::new(Self {
             connection_file,
-            catalog: Default::default(),
             upgrade,
         })
     }
@@ -618,17 +616,20 @@ impl SubcProvider {
         result
     }
 
-    pub(crate) async fn catalog(&self) -> Result<Value, Outcome> {
+    /// The daemon's list of modules, from the copy that the whole module keeps.
+    pub async fn catalog(&self) -> Result<Value, Outcome> {
         if !self.upgrade.ready().await {
             return Err(Outcome::unavailable());
         }
         let generation = self.upgrade.generation();
         let result = self
+            .upgrade
             .catalog
             .read_generation(&self.connection_file, generation)
             .await;
         if result.is_err() && self.upgrade.cut_off(generation) && self.upgrade.ready().await {
             return self
+                .upgrade
                 .catalog
                 .read_generation(&self.connection_file, self.upgrade.generation())
                 .await;
@@ -638,6 +639,7 @@ impl SubcProvider {
 }
 mod provider_wait;
 pub(crate) mod result_intake;
+pub(crate) mod saved_outputs;
 mod unstored;
 pub(crate) use unstored::release_late;
 pub mod subc_route;
@@ -670,6 +672,7 @@ pub fn cut_reply_for_test(
         failed,
         succeeded,
         reserve: 0,
+        saving: None,
     };
     let intake = Policy::with(Format::V1, settings).runner_made(reply);
     (intake.outcome, intake.cut)
@@ -735,13 +738,15 @@ impl Provider for SubcProvider {
     }
     fn tool_provider_listed(&self, module_id: &str) -> Option<bool> {
         let generation = self.upgrade.generation();
-        let listed = self.catalog.tool_provider_listed(generation, module_id)?;
+        let catalog = &self.upgrade.catalog;
+        let listed = catalog.tool_provider_listed(generation, module_id)?;
         (!self.upgrade.cut_off(generation)).then_some(listed)
     }
 
     fn late_results_declaration(&self, module_id: &str) -> Option<Arc<LateResultsDeclaration>> {
         let generation = self.upgrade.generation();
         let declaration = self
+            .upgrade
             .catalog
             .late_results_declaration(generation, module_id)?;
         (!self.upgrade.cut_off(generation)).then_some(declaration)
@@ -1266,24 +1271,23 @@ pub(crate) async fn probe_plan_catalog(
 
 /// A session-scoped catalog probe for the provider of an inherited call. Unlike
 /// `role.describe`, this checks whether the catalog opts that session into late results.
+/// `None` when the provider couldn't be asked.
 pub(crate) async fn catalog_has_late_results(
     provider: &Arc<dyn Provider>,
     module: &str,
     bind: &subc_protocol::BindIdentity,
     scope: &crate::management::SessionScope,
     request: CatalogRequest,
-) -> bool {
-    tokio::time::timeout(
+) -> Option<bool> {
+    let catalog = tokio::time::timeout(
         Duration::from_millis(DISCOVERY_MS),
         fetch_catalog_inner::<CatalogAnswer>(provider, module, bind, scope, request, true),
     )
     .await
-    .is_ok_and(|answer| {
-        answer.is_ok_and(|catalog| {
-            catalog
-                .declares(cortexkit_role_tool_provider::catalog::session_capabilities::LATE_RESULTS)
-        })
-    })
+    .ok()?
+    .ok()?;
+    use cortexkit_role_tool_provider::catalog::session_capabilities::LATE_RESULTS;
+    Some(catalog.declares(LATE_RESULTS))
 }
 
 /// Whether a lane's call routes to `module_id` opt into `reply_custody` (tool-provider
@@ -2271,13 +2275,14 @@ pub(crate) fn keep_late_source(
 
 /// Have `provider`'s late-results feed read in a read that starts after this call, through
 /// `source` if no other route serves, and wait until that read finished or `limit`
-/// passed. Callers asking before that read starts share it.
+/// passed. Callers asking before that read starts share it. `false` when it brought nothing
+/// because the feed couldn't be read, or not to its end.
 pub async fn read_late_once(
     ledger: &SharedLedger,
     provider: &str,
     source: Arc<dyn LateSource>,
     limit: Duration,
-) {
+) -> bool {
     let feed = late_feed(ledger, provider);
     let mut finished = feed.finished.subscribe();
     let (_lent, target) = {
@@ -2287,6 +2292,8 @@ pub async fn read_late_once(
         (lent, state.started + 1)
     };
     let _ = tokio::time::timeout(limit, finished.wait_for(|read| *read >= target)).await;
+    let read_through = *feed.committed.borrow() >= target;
+    read_through
 }
 
 /// Read after a bus wake, sharing the feed's serialized intake and durable cursor with
@@ -2917,6 +2924,10 @@ impl LateFeed {
                     Err(error)
                 }
             };
+            let more = matches!(&read, Ok(page) if page.more);
+            if read.is_ok() && !more {
+                self.committed.send_replace(self.state().started);
+            }
             self.finished.send_modify(|read| *read += 1);
             let pause = {
                 let mut state = self.state();
@@ -2934,10 +2945,6 @@ impl LateFeed {
                 state.pace = (pause * 2).min(LATE_SLOW);
                 pause
             };
-            let more = matches!(&read, Ok(page) if page.more);
-            if read.is_ok() && !more {
-                self.committed.send_replace(self.state().started);
-            }
             after = (!more).then(|| (tokio::time::Instant::now(), pause));
         }
     }
@@ -3437,7 +3444,7 @@ impl OwnerLane {
         };
         let call_id = identity.call_key;
         let log = identity.log.as_deref();
-        let outcome = finish_withdrawal(reply, log, policy, &identity.hooks).await;
+        let outcome = finish_withdrawal(reply, log, policy.clone(), &identity.hooks).await;
         let unknown = matches!(outcome.outcome, Outcome::OutcomeUnknown { .. });
         if unknown {
             self.watch_late(route, session, tool, identity, target, None, policy);
@@ -3885,7 +3892,7 @@ impl OwnerLane {
             let deadline = tokio::time::Instant::now() + budget;
             let mut policy = Policy::with(
                 Format::at_dispatch(route.as_ref(), tool.result_format.as_ref()),
-                identity.cut,
+                identity.cut.on_route(&self.bind.identity),
             );
             let record = |format| {
                 identity
@@ -4014,7 +4021,7 @@ impl OwnerLane {
             }
             match result {
                 Ok(reply) => {
-                    let result = match reply.read(policy) {
+                    let result = match reply.read(policy.clone()) {
                         Ok(result) => result,
                         Err(outcome) => return outcome.into(),
                     };
@@ -4084,14 +4091,14 @@ impl OwnerLane {
                             let result = self.await_held_result(&route, &session, call_id).await;
                             drop(place);
                             result
-                                .settle(policy, &identity.hooks, ResultKind::Result)
+                                .settle(policy.clone(), &identity.hooks, ResultKind::Result)
                                 .await
                         };
                         tokio::select! {
                             biased;
                             // The held reply ended the request, so a CANCEL no longer
                             // reaches the call: it is withdrawn.
-                            _ = &mut cancelled => self.withdraw(&route, &session, tool, &identity, deadline, target, policy).await,
+                            _ = &mut cancelled => self.withdraw(&route, &session, tool, &identity, deadline, target, policy.clone()).await,
                             // A held call's answer is the provider's terminal late entry
                             // (a result, `not_started` or `expired`), and the provider owns
                             // when it comes: a person may take minutes to consent. The
@@ -4107,13 +4114,12 @@ impl OwnerLane {
                         }
                     } else {
                         tokio::select! {
-                            // A result without hooks is settled at once, before a stop
-                            // could be looked at.
                             biased;
                             settled = result.settle(&identity.hooks, ResultKind::Result) => settled,
                             // Stopped while the hooks are out: nobody gets the result, as
-                            // for a call stopped before its tool answered.
-                            _ = &mut cancelled => Outcome::Cancelled.into(),
+                            // for a call stopped before its tool answered. A result without
+                            // hooks waits at most for its file, so a stop doesn't take it.
+                            _ = &mut cancelled, if identity.hooks.any() => Outcome::Cancelled.into(),
                         }
                     }
                 }
@@ -4126,7 +4132,7 @@ impl OwnerLane {
                         }) {
                             answered_route = Some(choice);
                         }
-                        if self.module_id.starts_with("fed:") {
+                        if tool_routes::on_another_computer(&self.module_id) {
                             failure = failure.across_federation(pure);
                         }
                     }
@@ -4141,7 +4147,7 @@ impl OwnerLane {
                             let late = self.await_held_result(&route, &session, call_id);
                             let late = tokio::time::timeout_at(deadline, late).await.ok()?;
                             Some(
-                                late.settle(policy, &identity.hooks, ResultKind::Result)
+                                late.settle(policy.clone(), &identity.hooks, ResultKind::Result)
                                     .await,
                             )
                         };
@@ -4149,7 +4155,7 @@ impl OwnerLane {
                             biased;
                             // The request ended with its route, so a CANCEL no longer
                             // reaches the call: it is withdrawn, as a held call is.
-                            _ = &mut cancelled => self.withdraw(&route, &session, tool, &identity, deadline, target, policy).await,
+                            _ = &mut cancelled => self.withdraw(&route, &session, tool, &identity, deadline, target, policy.clone()).await,
                             late = settled => match late {
                                 Some(late) => {
                                     match &identity.log {
@@ -4159,7 +4165,7 @@ impl OwnerLane {
                                     late
                                 }
                                 None => {
-                                    self.watch_late(&route, &session, tool, &identity, target, None, policy);
+                                    self.watch_late(&route, &session, tool, &identity, target, None, policy.clone());
                                     failure.settle(policy, &identity.hooks, call_id).await
                                 }
                             },
@@ -4167,13 +4173,19 @@ impl OwnerLane {
                     } else {
                         if failure.unknown().is_some() {
                             self.watch_late(
-                                &route, &session, tool, &identity, target, None, policy,
+                                &route,
+                                &session,
+                                tool,
+                                &identity,
+                                target,
+                                None,
+                                policy.clone(),
                             );
                         }
                         tokio::select! {
                             biased;
                             settled = failure.settle(policy, &identity.hooks, call_id) => settled,
-                            _ = &mut cancelled => Outcome::Cancelled.into(),
+                            _ = &mut cancelled, if identity.hooks.any() => Outcome::Cancelled.into(),
                         }
                     }
                 }

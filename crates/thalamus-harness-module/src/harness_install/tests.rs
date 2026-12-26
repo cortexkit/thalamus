@@ -332,6 +332,67 @@ fn install_state_restored_folder_is_still_ours_only_with_its_exact_files() {
     assert!(rig.folder("1").join(ENTRY).exists());
 }
 
+/// What can't be compared with its record may be ours: the record stays, so that a later removal
+/// finds the folder, and the folder stays too.
+#[cfg(unix)]
+#[test]
+fn install_state_keeps_the_record_of_a_restored_folder_that_cant_be_compared() {
+    let rig = Rig::new();
+    rig.install("1", OutgoingSelection::None);
+    rig.install("2", OutgoingSelection::Usable("1"));
+    fs::rename(rig.folder("1"), rig.root.join("1")).unwrap();
+    copy_files(&rig.folder("1"));
+    let odd = rig.folder("1").join("package/odd");
+    std::os::unix::fs::symlink("license", &odd).unwrap();
+    let store = rig.restart();
+    assert!(store.remove(CC).is_err());
+    assert!(rig.read().versions.contains_key("1"));
+    assert!(rig.folder("1").join(ENTRY).exists());
+    assert!(rig.folder("2").join(ENTRY).exists());
+
+    fs::remove_file(odd).unwrap();
+    store.remove(CC).unwrap();
+    assert!(rig.read().versions.is_empty());
+    assert!(!rig.folder("1").exists() && !rig.folder("2").exists());
+}
+
+#[test]
+fn install_state_clears_a_damaged_copy_but_neither_a_running_nor_a_foreign_one() {
+    let rig = Rig::new();
+    rig.install("1", OutgoingSelection::None);
+    rig.install("2", OutgoingSelection::Usable("1"));
+    let clear = || rig.store.clear_damaged(CC, &target("2"));
+    let license = rig.folder("2").join("package/license");
+    let running = rig.store.selected(CC, SelectionMode::Launch).unwrap();
+    // What Finder leaves is no damage.
+    fs::write(rig.folder("2").join("package/.DS_Store"), b"finder").unwrap();
+    rig.selected("2");
+    clear().unwrap();
+    rig.selected("2");
+
+    fs::remove_file(&license).unwrap();
+    refuse(clear(), "busy");
+    assert!(rig.folder("2").join(ENTRY).exists());
+    drop(running);
+    clear().unwrap();
+    assert!(!rig.folder("2").exists());
+    let state = rig.read();
+    assert_eq!((state.selected, state.rollback), (None, None));
+    assert!(state.versions.contains_key("1") && !state.versions.contains_key("2"));
+
+    // Brought back from a backup, the folder has another number.
+    for (entry, ours) in [("synthetic executable bytes", true), ("another", false)] {
+        rig.install("2", OutgoingSelection::None);
+        fs::rename(rig.folder("2"), rig.root.join(format!("moved-{ours}"))).unwrap();
+        copy_files(&rig.folder("2"));
+        fs::write(&license, b"changed").unwrap();
+        fs::write(rig.folder("2").join(ENTRY), entry).unwrap();
+        clear().unwrap();
+        assert_eq!(rig.folder("2").exists(), !ours);
+        assert_eq!(rig.read().versions.contains_key("2"), !ours);
+    }
+}
+
 #[test]
 fn install_state_refuses_replaced_pending_and_modified_copies_on_reselection() {
     for (committed, extra) in [(true, false), (true, true), (false, false)] {
@@ -750,7 +811,7 @@ fn opencode(revision: &str, package: &str) -> InstallTarget {
         }]}},
     });
     let now = list_tests::now();
-    let list = Document::parse(&list.to_string(), now).unwrap();
+    let list = Document::parse(&list.to_string()).unwrap();
     let default = list.eligible_default(Harness::OpenCode.into(), platform, now);
     InstallTarget::from(&default.unwrap())
 }

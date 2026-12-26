@@ -9,7 +9,23 @@ pub(super) fn bin(name: &str) -> PathBuf {
     fs::canonicalize(std::env::var_os(name).unwrap_or_else(|| panic!("set {name}"))).unwrap()
 }
 
+/// One chat with every kind of message, written by OpenCode 1. Its id.
 pub(super) fn write_v1(writer: &Path, version: &str, data: &Path, folder: &Path) -> String {
+    let [id] = &run_v1(writer, version, data, folder, None)[..] else {
+        panic!("not one chat");
+    };
+    id.clone()
+}
+
+/// Make each of `chats` in OpenCode 1, or go on with it if it names a chat. `write_v1.py` says
+/// what they hold. The chats' ids.
+pub(super) fn run_v1(
+    writer: &Path,
+    version: &str,
+    data: &Path,
+    folder: &Path,
+    chats: Option<Value>,
+) -> Vec<String> {
     let output = process::Command::new(writer)
         .arg("--version")
         .output()
@@ -24,6 +40,7 @@ pub(super) fn write_v1(writer: &Path, version: &str, data: &Path, folder: &Path)
         .arg(data)
         .arg(folder)
         .arg(PIXEL)
+        .args(chats.map(|chats| chats.to_string()))
         .output()
         .unwrap();
     assert!(
@@ -31,9 +48,10 @@ pub(super) fn write_v1(writer: &Path, version: &str, data: &Path, folder: &Path)
         "{version}: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let id = String::from_utf8(output.stdout).unwrap().trim().to_owned();
-    assert!(id.starts_with("ses_"), "{id:?}");
-    id
+    let ids = String::from_utf8(output.stdout).unwrap();
+    let ids: Vec<_> = ids.lines().map(str::to_owned).collect();
+    assert!(ids.iter().all(|id| id.starts_with("ses_")), "{ids:?}");
+    ids
 }
 
 pub(super) fn converted_rows(

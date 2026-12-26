@@ -266,7 +266,7 @@ export type MarkerAnswer = {
 // while rows remain, and `set` naming the rows, which each later page sends back; a page
 // whose `set` no longer names the rows answers `refused: "rows_changed"`.
 export type RowsBody = { session_id: string; marker: string; page?: { from: number; set?: string } };
-export type RowsAnswer = { row_texts?: string[]; set?: string; next?: number; refused?: string };
+export type RowsAnswer = { row_texts?: string[]; set?: string; next?: number; refused?: string; reason?: string };
 
 // POST /oc2/step/refused: a model request the plugin refused, and why. Answers `{}`.
 export type StepRefusedBody = { session_id: string; reason: string; detail?: string; run_id?: string };

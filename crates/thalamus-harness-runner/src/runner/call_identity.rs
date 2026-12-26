@@ -482,7 +482,20 @@ pub(super) fn route_of(
     keyed.recorded(|key| tx.dispatched_route(key))
 }
 
+/// The attribution of the calls of `message`, stored as `mid`. A call that a change of harness
+/// brought here is served as the session it came from served it.
 pub(super) fn attribution_for_entry(
+    tx: &store::Tx<'_>,
+    keys: &CallKeys,
+    message: &Value,
+    mid: &str,
+) -> rusqlite::Result<Vec<ToolCallAttribution>> {
+    let mut calls = own_attribution(tx, keys, message, mid)?;
+    super::read::kept::attribute(tx, mid, &mut calls)?;
+    Ok(calls)
+}
+
+fn own_attribution(
     tx: &store::Tx<'_>,
     keys: &CallKeys,
     message: &Value,

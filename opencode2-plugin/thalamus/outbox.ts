@@ -7,7 +7,7 @@
 // couldn't take it yet) drops the entry; that one, and an entry with no answer, is sent
 // again. A queue that empties takes its file with it, so a host with many sessions
 // leaves no empty files behind.
-import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeSync } from "node:fs";
+import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 
 export type ReportKey = { run_id: string; step: number; attempt: number };
@@ -25,7 +25,8 @@ export type QueuedReport = {
 export type ReportQueue = {
   // Keeps `entry`, durably, before it is sent.
   add(entry: QueuedReport): void;
-  // Every entry kept, oldest first.
+  // Every entry kept, oldest first. Throws when the queue can't be read, as `settle` does;
+  // it is then as it was.
   entries(): QueuedReport[];
   // Drops each of `sent` the module acknowledged (`acks`, in the same order), keeping
   // whatever was added meanwhile.
@@ -39,8 +40,11 @@ export function fileQueue(file: string): ReportQueue {
     let text: string;
     try {
       text = readFileSync(file, "utf8");
-    } catch {
-      return [];
+    } catch (error) {
+      // Only a missing file is an empty queue. After any other failure the reports are still
+      // there, so nothing may be written over them.
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw error;
     }
     return text.split("\n").filter((line) => line.trim() !== "");
   }
@@ -57,7 +61,7 @@ export function fileQueue(file: string): ReportQueue {
       mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
       const fd = openSync(file, "a", 0o600);
       try {
-        writeSync(fd, JSON.stringify(entry) + "\n");
+        writeFileSync(fd, JSON.stringify(entry) + "\n");
         fsyncSync(fd);
       } finally {
         closeSync(fd);
@@ -89,7 +93,7 @@ export function fileQueue(file: string): ReportQueue {
       const next = `${file}.next`;
       const fd = openSync(next, "w", 0o600);
       try {
-        writeSync(fd, left.join("\n") + "\n");
+        writeFileSync(fd, left.join("\n") + "\n");
         fsyncSync(fd);
       } finally {
         closeSync(fd);

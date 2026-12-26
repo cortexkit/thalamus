@@ -928,3 +928,54 @@ async fn a_reply_both_cleaning_rules_clean_alike_raises_nothing() {
     assert_eq!(stored_digest(&rig, &reference, &mid), digest);
     assert_eq!(history_version_of(&rig).await, before);
 }
+
+/// A page read from a host's local journal. The journal can be slow to read, so the read
+/// runs on a blocking thread, and the async thread that asked goes on with the work of other
+/// sessions. The page's messages are read together, not one job for each.
+#[tokio::test]
+async fn a_slow_journal_read_of_a_page_leaves_the_async_thread_free() {
+    let rig = stand_in::fixture();
+    let (reference, ..) = cleaned_session_answered(&rig, "done").await;
+    rig.store
+        .with_conn(|c| {
+            c.execute(
+                "UPDATE harness_runner_entry SET raw=NULL WHERE session_ref=?1 AND origin='host'",
+                [&reference],
+            )
+        })
+        .unwrap();
+    let (entered, reading) = tokio::sync::oneshot::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let reader = Arc::new(BlockingReader {
+        memory: MemoryReader(rig.host.session(|session| session.rows.clone())),
+        entered: Mutex::new(Some(entered)),
+        release: Mutex::new(Some(released)),
+        holds: Mutex::default(),
+        batches: Mutex::default(),
+    });
+    rig.runner.forget_cached_bodies(&reference);
+    rig.runner
+        .store
+        .install_test_reader(&reference, reader.clone());
+    let lineage = rig.runner.session(&reference).unwrap().unwrap().lineage;
+    let store = rig.runner.store.clone();
+    let read = tokio::spawn(async move {
+        store
+            .entry_page_later(&reference, &lineage, 1, 10, 1 << 20)
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), reading)
+        .await
+        .expect("the page asks the journal for its messages")
+        .unwrap();
+    // This test has one async thread. Were the journal read on it, the read would be over,
+    // unreleased, before the test could go on.
+    release
+        .send(())
+        .expect("the journal was read on the async thread");
+    let page = read.await.unwrap().unwrap();
+    assert!(page.entries.len() > 1, "{page:?}");
+    assert!(page.entries.iter().all(|entry| !entry.raw.is_empty()));
+    let mids: Vec<String> = page.entries.iter().map(|entry| entry.mid.clone()).collect();
+    assert_eq!(*reader.batches.lock().unwrap(), [mids]);
+}

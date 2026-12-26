@@ -146,6 +146,29 @@ function notice(seq: number) {
 
 // The outage cases, for the accessor `create` makes clients of.
 export function outageCases(create: (options: RelayOptions) => VaultClient) {
+  test("a read that the vault refuses for now is asked again for a short while, and a report isn't", async () => {
+    const refused = '"reply":{"result":{"error":{"class":"transient","code":"busy"}}}';
+    let refusals = 2;
+    const relay = await new FakeRelay((request) =>
+      request.op === "credential.get_scoped" && refusals-- <= 0 ? `"reply":${RECEIPT}` : refused).start();
+    const client = create({ address: relay.address, token: TOKEN, plugin: "anthropic-auth",
+      retryMs: 5, refusedMs: 200, outageMs: 60_000 });
+    try {
+      const receipt = await client.getScoped({ credentialId: "oauth:anthropic" });
+      assert.equal(receipt.credentialId, "oauth:anthropic");
+      assert.equal(relay.count("credential.get_scoped"), 3);
+      const started = Date.now();
+      await assert.rejects(client.listScoped(), { code: "busy", class: "transient" });
+      assert.ok(Date.now() - started < 5_000, "the plugin can go on with another login");
+      assert.ok(relay.count("credential.list_scoped") > 1);
+      await assert.rejects(client.reportAuthFailureScoped({ credentialId: "oauth:anthropic", providerStatus: 401, recordVersion: 1, reporterSource: "direct" }));
+      assert.equal(relay.count("credential.report_auth_failure"), 1);
+    } finally {
+      client.close();
+      await relay.end();
+    }
+  });
+
   test("a read waits out a relay restart and is answered on the same socket with the same token", async () => {
     const relay = await new FakeRelay(replying).start();
     const client = create({ address: relay.address, token: TOKEN, plugin: "anthropic-auth", retryMs: 10 });

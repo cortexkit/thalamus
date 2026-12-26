@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { RoutingAccessor } from "../routing.ts";
-import { installRouting, MAX_DEADLINE_MS, rememberCache, rememberTurnNotes, toolCallStarted } from "../routing.ts";
+import { installRouting, MAX_DEADLINE_MS, rememberCache, rememberTurnNotes, reportsTaken, toolCallStarted } from "../routing.ts";
+import { createSends } from "../sends.ts";
 import type { ModuleCall } from "../wire.ts";
 import { fake } from "./fakes.ts";
 import type { Recorded } from "./fakes.ts";
@@ -398,4 +399,40 @@ test("a cache touch the module didn't get goes again with the session's next rep
   handleFor("ses_touch_other").report({ kind: "turn_notes_supported", model: "m", supported: false });
   await settle();
   assert.deepEqual(bodies.map(({ session_id }) => session_id), ["ses_touch", "ses_touch_other"]);
+});
+
+// The module reads a failure from OpenCode, and what it means from the report. The report has to
+// be there first, or a used-up plan looks like any other failed request.
+test("a failed request is told only after the reports made before it, within a second", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const takes: (() => void)[] = [];
+  installRouting(fake<ModuleCall>((_path: string, _body: Record<string, unknown>) =>
+    new Promise((resolve) => { takes.push(() => resolve({ accepted: true })); })));
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  const failed = (sessionID: string) => {
+    const seen = { told: false };
+    const event = { sessionID, error: { message: "limit" }, decision: { retry: false } };
+    void createSends(undefined).retry(event as never).then(() => { seen.told = true; });
+    return seen;
+  };
+  handleFor("ses_report").report({ outcome: "exhausted" });
+  const first = failed("ses_report");
+  const other = failed("ses_without_report");
+  await settle();
+  assert.deepEqual([first.told, other.told], [false, true]);
+  takes[0]!();
+  await settle();
+  assert.equal(first.told, true);
+
+  // A module that doesn't answer keeps nobody waiting for good.
+  handleFor("ses_report").report({ outcome: "exhausted" });
+  const second = failed("ses_report");
+  t.mock.timers.tick(999);
+  await settle();
+  assert.equal(second.told, false);
+  t.mock.timers.tick(1);
+  await settle();
+  assert.equal(second.told, true);
+  takes[1]!();
+  await reportsTaken("ses_report");
 });
