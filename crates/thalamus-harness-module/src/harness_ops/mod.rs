@@ -25,7 +25,7 @@ use crate::{
     config::{self, HarnessPaths},
     harness_discovery::{
         self, DiscoverableHarness, FailureKind, PrivateCandidate, SearchPaths, SearchPlatform,
-        Selection, SelectionMode, SelectionRequest, Source, Unusable,
+        Selection, SelectionMode, SelectionRequest, Source, Unusable, SHARED_DIRS,
     },
     harness_install::{
         ArtifactPlatform, DownloadProgress, FailureCause, InstallStore, InstallTarget, JobState,
@@ -207,6 +207,7 @@ struct SearchEnvironment {
     app_data: Option<PathBuf>,
     program_files: Option<PathBuf>,
     data_home: Option<PathBuf>,
+    shared_dirs: Vec<PathBuf>,
     login_dirs: Vec<PathBuf>,
 }
 
@@ -228,6 +229,7 @@ impl SearchEnvironment {
             data_home: std::env::var_os("XDG_DATA_HOME")
                 .filter(|folder| !folder.is_empty())
                 .map(PathBuf::from),
+            shared_dirs: SHARED_DIRS.map(PathBuf::from).to_vec(),
             login_dirs: Vec::new(),
         }
     }
@@ -241,6 +243,7 @@ impl SearchEnvironment {
             app_data: self.app_data.as_deref(),
             program_files: self.program_files.as_deref(),
             data_home: self.data_home.as_deref(),
+            shared_dirs: &self.shared_dirs,
             login_dirs: &self.login_dirs,
         }
     }
@@ -269,6 +272,7 @@ impl StatusReader {
             app_data: None,
             program_files: None,
             data_home: None,
+            shared_dirs: Vec::new(),
             login_dirs: Vec::new(),
         });
         reader
@@ -298,6 +302,7 @@ impl StatusReader {
             app_data,
             program_files: None,
             data_home: None,
+            shared_dirs: Vec::new(),
             login_dirs: Vec::new(),
         });
         reader
@@ -404,6 +409,11 @@ impl StatusReader {
             self.list.fetch_now(operations::LIST_WAIT).await;
         }
         self.listed_pi_sign_ins()
+    }
+
+    /// Whether this computer holds a list of tested versions that still counts.
+    pub(crate) fn has_list(&self) -> bool {
+        self.snapshot().0.is_some()
     }
 
     fn listed_pi_sign_ins(&self) -> Vec<SignInSet> {
@@ -612,6 +622,7 @@ impl StatusReader {
             app_data: None,
             program_files: None,
             data_home: None,
+            shared_dirs: &[],
             login_dirs: &[],
         };
         #[cfg(test)]

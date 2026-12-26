@@ -993,6 +993,10 @@ async fn an_api_key_the_provider_refused_is_reported_as_credential_refused_once(
     let error = ended.error.as_ref().unwrap();
     assert_eq!(error["class"], "auth_required", "{error}");
     assert_eq!(error["status"], 401, "{error}");
+    assert_eq!(
+        error["cause"], "key_refused",
+        "there is no sign-in to renew"
+    );
     let o = observed(&fake, 3).await;
     assert_eq!(
         kinds(&o),
@@ -1019,7 +1023,8 @@ async fn an_api_key_the_provider_refused_is_reported_as_credential_refused_once(
 async fn a_refused_sign_in_or_unknown_method_sends_no_credential_refused() {
     for method in ["oauth", "chatgpt", "antigravity"] {
         let (f, _binding, session, fake) = started_as(method).await;
-        fail(&f, &session, refused_401()).await;
+        let ended = fail(&f, &session, refused_401()).await;
+        assert!(ended.error.unwrap()["cause"].is_null(), "{method}");
         let o = observed(&fake, 2).await;
         assert_eq!(
             kinds(&o),

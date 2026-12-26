@@ -1,4 +1,4 @@
-//! The payer queue in the runner store: sessions declared in the write that records them,
+//! The payer queue in the runner store: sessions declared by the write that records them,
 //! OpenCode 2 and Pi reports matched to their stored rows, and leftovers going out.
 use crate::payer::report::stand_in;
 use crate::payer::report::Read;
@@ -394,8 +394,8 @@ fn owned(rows: &[(&str, &str, Option<&str>)]) -> Vec<(String, String, Option<Str
         .collect()
 }
 
-/// The declaration is written in the write that records the session with its host
-/// session, so it exists before the session's first request can go out; a record with
+/// The declaration is written before the write that records the session with its host
+/// session returns, so it exists before the session's first request can go out; a record with
 /// no host session yet declares nothing, and an adoption moves the owner.
 #[test]
 fn a_session_is_declared_in_the_write_that_records_it() {
@@ -431,6 +431,75 @@ fn a_session_is_declared_in_the_write_that_records_it() {
     let mut hosts: Vec<String> = rig.declared().into_iter().map(|(h, _, _)| h).collect();
     hosts.sort();
     assert_eq!(hosts, ["claude-code", "opencode", "pi"]);
+}
+
+/// A write that is rolled back changes nothing the payer store knows: neither who owns a
+/// session nor whether it ended. The same change takes effect once a write of it commits.
+#[test]
+fn a_rolled_back_write_leaves_the_known_session_and_its_declaration() {
+    let rig = rig();
+    rig.session("oc", "opencode2", "ses_1");
+    let adopted = record("opencode2", Some("ses_1"), "adopter");
+    let mut ended = adopted.clone();
+    ended["expired_at"] = json!(2);
+    for refused in [&adopted, &ended] {
+        let failed = rig.store.write("oc", |tx| {
+            tx.put_session(refused, 2)?;
+            Err::<(), _>(rusqlite::Error::InvalidQuery)
+        });
+        assert!(failed.is_err());
+        let known = rig.payer.known("oc").unwrap();
+        assert_eq!(known.owner.as_deref(), Some("astrocyte-test"));
+        assert!(!known.done, "a live session's rows could be deleted");
+        assert_eq!(
+            rig.declared(),
+            [(
+                "opencode".into(),
+                "ses_1".into(),
+                Some("astrocyte-test".into())
+            )]
+        );
+    }
+    rig.store
+        .write("oc", |tx| tx.put_session(&adopted, 3))
+        .unwrap();
+    assert_eq!(
+        rig.payer.known("oc").unwrap().owner.as_deref(),
+        Some("adopter")
+    );
+    assert_eq!(
+        rig.declared(),
+        [("opencode".into(), "ses_1".into(), Some("adopter".into()))]
+    );
+}
+
+/// A removal ends its session for the payer store when it commits, and not when its erase
+/// fails.
+#[test]
+fn a_removal_ends_the_known_session_only_when_it_commits() {
+    let rig = rig();
+    let remove = |reference: &str, fails: bool| {
+        rig.store.remove(
+            reference,
+            crate::removals::RUNNER_SESSION,
+            vec![reference.to_owned()],
+            |tx| {
+                let mut ended = record("opencode2", Some(reference), "astrocyte-test");
+                ended["expired_at"] = json!(2);
+                tx.put_session(&ended, 2)?;
+                if fails {
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
+                Ok(())
+            },
+        )
+    };
+    rig.session("removed", "opencode2", "removed");
+    rig.session("kept", "opencode2", "kept");
+    remove("removed", false).unwrap();
+    assert!(rig.payer.known("removed").unwrap().done);
+    assert!(remove("kept", true).is_err());
+    assert!(!rig.payer.known("kept").unwrap().done);
 }
 
 /// Sessions the runner recorded before the payer store opened are declared at start.
@@ -1122,6 +1191,37 @@ fn overdue_and_retired_reports_go_out_as_leftovers() {
         owned(&[("old", "main", None), ("new", "failed_before_row", None)])
     );
     assert_eq!(rig.queued("oc"), Vec::<String>::new());
+}
+
+/// A chat moves to another computer while a request of it still waits for its step. This
+/// computer made the request and bills it, also after a restart, and nobody else waits for it.
+#[test]
+fn a_chat_that_moved_away_is_still_billed_here_and_holds_up_no_other() {
+    let mut rig = rig();
+    for reference in ["moved", "other"] {
+        rig.session(reference, "opencode2", reference);
+        rig.report(reference, primary(reference, 1, "completed", None));
+    }
+    rig.stored("moved", "waits", opencode2_row(1, 1));
+    let db = rig.store.cuts.db.clone();
+    db.with_conn_fenced(|tx| {
+        tx.execute_batch(
+            "INSERT INTO runner_move_cut VALUES ('cut','[]','released');
+             INSERT INTO runner_move_freeze VALUES ('moved','cut','s','moved');",
+        )
+    })
+    .unwrap();
+    rig.store = Store::open(db).unwrap();
+    rig.start(ALL);
+    let write = rig.store.write("moved", |tx| tx.payer_flush(None));
+    assert!(write.is_err(), "the chat isn't closed");
+
+    rig.store.payer_settle_due(2_000).unwrap();
+    let billed = kinds_of(&rig.outbox());
+    let kind = |id| (id, "main", None);
+    assert_eq!(billed, owned(&[kind("moved"), kind("other")]));
+    assert!(rig.queued("moved").is_empty());
+    assert!(rig.due(2_000).is_empty());
 }
 
 impl Rig {

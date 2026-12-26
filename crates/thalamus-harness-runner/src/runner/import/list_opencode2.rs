@@ -1,6 +1,6 @@
 use super::{
-    clean_title, nonnegative_integer, opencode1, source_root, text_content, Code, Cursor, Page,
-    Session, State, Subagent, Unsupported,
+    clean_title, decode_session_row, opencode1, source_root, text_content, Code, Cursor, Page,
+    Session, State, Unsupported,
 };
 use crate::{
     host_db,
@@ -200,25 +200,7 @@ fn sessions(
         return Ok(opencode1::sessions(&tx, time, id, limit)?);
     }
     let mut stmt = tx.prepare(PAGE_QUERY)?;
-    let rows = stmt.query_map((time, id, i64::from(limit) + 1), |row| {
-        Ok(Session {
-            session: row.get(0)?,
-            title: row
-                .get::<_, Option<String>>(1)?
-                .as_deref()
-                .and_then(clean_title)
-                .unwrap_or_default(),
-            folder: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
-            created_at_ms: nonnegative_integer(row, 3)?,
-            updated_at_ms: nonnegative_integer(row, 4)?,
-            writer_version: row.get(5)?,
-            message_count: nonnegative_integer(row, 6)?,
-            subagent: Subagent::No,
-            supported: true,
-            unsupported: None,
-            installed: None,
-        })
-    })?;
+    let rows = stmt.query_map((time, id, i64::from(limit) + 1), decode_session_row)?;
     let mut rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
     let indexed_blobs: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND tbl_name='blob_ref_v2'

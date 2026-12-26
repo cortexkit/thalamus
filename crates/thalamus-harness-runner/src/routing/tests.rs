@@ -35,6 +35,8 @@ async fn a_finished_run_releases_its_no_choice_log_key() {
 }
 use std::collections::VecDeque;
 
+#[cfg(test)]
+mod after_sleep;
 mod fork_of;
 #[cfg(test)]
 mod request_order;

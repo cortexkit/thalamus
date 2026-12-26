@@ -38,6 +38,7 @@ fn test_paths(dirs: &[PathBuf]) -> SearchPaths<'_> {
         app_data: None,
         program_files: None,
         data_home: None,
+        shared_dirs: &[],
         login_dirs: &[],
     }
 }

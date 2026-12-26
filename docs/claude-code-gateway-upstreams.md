@@ -94,14 +94,24 @@ request-id header retains the existing response-message-id fallback for the row.
 
 ## Managed policy
 
-Before admission and every process launch, Thalamus checks the following platform path
-for `managed-settings.json` and its sibling `managed-settings.d/` directory:
+Before admission and every process launch, Thalamus checks each place where Claude Code
+looks for a policy on the computer. The system's own places are:
+
+- macOS: the profile `com.anthropic.claudecode`, for the account
+  (`/Library/Managed Preferences/<user>/com.anthropic.claudecode.plist`) and for every
+  account (without `<user>/`)
+- Windows: the text value `Settings` of the registry key `SOFTWARE\Policies\ClaudeCode`,
+  in `HKLM` and in `HKCU`
+
+Claude Code uses the highest-ranked place that has a policy. Thalamus checks each place by
+itself and refuses for any of them, so a chat never depends on which one wins. The file is
+`managed-settings.json`, with its sibling `managed-settings.d/` directory:
 
 - Linux: `/etc/claude-code/managed-settings.json`
 - macOS: `/Library/Application Support/ClaudeCode/managed-settings.json`
 - Windows: `C:\Program Files\ClaudeCode\managed-settings.json`
 
-The file is read first, followed by the folder's non-hidden, lowercase `.json` files
+Among the files, `managed-settings.json` is read first, followed by the folder's non-hidden, lowercase `.json` files
 and symlinks in filename order (JavaScript UTF-16 order); subfolders are not read.
 Later documents override scalars and individual `env` entries, while permission-denial
 arrays combine, so an empty later array does not clear an earlier denial. Omitted or
@@ -110,7 +120,7 @@ Unreadable or malformed policy, managed base URL/API key,
 disabled hooks (`disableAllHooks: true` or restrictive `allowManagedHooksOnly`),
 Model Context Protocol (MCP) denials targeting the `thalamus` server or
 its tools, and forced login/provider policies refuse the host
-as `host_policy_refused`, naming the setting and its document, and degrade module health.
+as `host_policy_refused`, naming the setting and its place, and degrade module health.
 `allowManagedHooksOnly` restricts hooks for `true`, `"true"`, or invalid non-null values;
 `false`, `"false"`, and an unset/null value do not add a restriction. Thalamus's `--plugin-dir`
 plugin is not a managed plugin, so its compaction hook cannot run under this restriction.

@@ -8,7 +8,7 @@
 use super::running::Kept;
 use crate::{
     harness_discovery::{DiscoverableHarness, PrivateCandidate, SelectionMode},
-    harness_install::{self, Installed, JobState, SignInPlugin, VersionPin},
+    harness_install::{self, ErrorCode, Installed, JobState, SignInPlugin, VersionPin},
     harness_programs::{OwnProgram, Program, Programs},
     harness_versions::Harness,
     private_fs,
@@ -250,9 +250,13 @@ impl Programs {
         let deadline = tokio::time::Instant::now() + SIGN_INS_WAIT;
         let mut asked = false;
         loop {
-            let present = store
-                .selected(SIGN_INS, SelectionMode::Launch)
-                .map_err(|error| format!("OpenCode's sign-in plugins: {error}"))?;
+            let present = match store.selected(SIGN_INS, SelectionMode::Launch) {
+                // Damaged ones are downloaded again, like missing ones.
+                Err(error) if error.kind == ErrorCode::Conflict => None,
+                present => {
+                    present.map_err(|error| format!("OpenCode's sign-in plugins: {error}"))?
+                }
+            };
             if let Some(PrivateCandidate {
                 sign_ins,
                 guard: Some(pin),

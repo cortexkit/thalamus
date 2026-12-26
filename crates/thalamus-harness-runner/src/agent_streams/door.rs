@@ -304,6 +304,27 @@ impl<T: Transport + ?Sized> Door<T> {
             .await
     }
 
+    /// The question of [`Self::place`] to an Engram without `session.status`: an empty write at
+    /// an offset that no stream has. It writes nothing and takes nothing over. For a stream that
+    /// this computer doesn't hold, Engram can't tell this way whether the chat goes on elsewhere;
+    /// that is answered as [`Place::Unavailable`].
+    pub(super) async fn probe(&self, container: &str) -> Result<Place, DoorError> {
+        const NOWHERE: u64 = 9_007_199_254_740_991;
+        let Err(error) = self.admit(container, NOWHERE, b"").await else {
+            return Ok(Place::ThisComputer);
+        };
+        match error.code.as_str() {
+            "offset_mismatch" => match error.detail_u64("expectedOffset") {
+                Some(end) if end > 0 => Ok(Place::ThisComputer),
+                _ => Ok(Place::Unavailable),
+            },
+            "container_handed_off" | "cut_pending_handoff" | "lease_held_elsewhere" => {
+                Ok(Place::AnotherComputer)
+            }
+            _ => Err(error),
+        }
+    }
+
     pub async fn discard(&self, container: &str) -> Result<u64, DoorError> {
         #[derive(serde::Deserialize)]
         struct Reply {
