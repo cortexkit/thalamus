@@ -20,7 +20,7 @@ const HARNESSES: [(char, &str); 4] = [
 const WITH_THE_HOST: &str =
     "declared for a session or by a setting, so the module's own answer doesn't have it";
 const NOBODY_ASKS: &str = "nothing sends or reads it yet";
-const NEXT_VERSION: &str = "built, and served from the next version on";
+const NEXT_VERSION: &str = "built, and declared once its readers have passed the samples";
 
 /// Groups that the module's own `role.describe` lacks for these harnesses.
 const GROUPS_NOT_DECLARED: &[(&str, &str, &str)] = &[
