@@ -96,6 +96,25 @@ fn a_hundred_chats_that_left_add_no_triggers() {
         .unwrap();
 }
 
+/// An event that was not sent yet when its chat moved away. The events of all chats go out in
+/// their order, so it has to be stored, marked and pruned like any other.
+#[test]
+fn an_unsent_event_of_a_chat_that_left_holds_up_no_other() {
+    let f = fixture();
+    let rows = f.store.with_conn_fenced(|tx| {
+        let cut = left_behind(tx, 1)?;
+        fences::install(tx, &cut)?;
+        tx.execute_batch(
+            "INSERT INTO harness_event_body
+               (event_key,event_name,body,digest,session_ref,retained_at)
+               VALUES ('event','turn_ended','{}','digest','left-1',1);
+             UPDATE harness_event_body SET published_at=2 WHERE event_key='event';",
+        )?;
+        tx.execute("DELETE FROM harness_event_body", [])
+    });
+    assert_eq!(rows.unwrap(), 1);
+}
+
 /// A transaction that fails takes the fences it set up with it, and the next one sets them up.
 #[test]
 fn fences_of_a_failed_transaction_are_gone_and_come_back() {

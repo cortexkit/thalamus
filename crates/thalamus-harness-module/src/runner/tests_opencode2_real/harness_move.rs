@@ -716,7 +716,7 @@ async fn forward_move(route_name: &str, round_trip: bool, app: Option<AppMove>) 
     assert_eq!(
         list["session"],
         json!({
-            "runner": crate::runner_module(claude_code::HARNESS), "harness": "claude-code", "session": route_name,
+            "runner": crate::MODULE_ID, "harness": "claude-code", "session": route_name,
         })
     );
     let new_native = moved["native_session_id"].as_str().unwrap();
@@ -1262,6 +1262,7 @@ async fn reverse_round_trip(
     .await
     .expect("the adopted OpenCode head did not finish its history intake");
     paged(runner, &destination, &list, tag).await;
+    let moved_runs = same_runs(runner, (source, catalog.end - 1), &destination, &list).await;
     let before = call(
         runner,
         &destination,
@@ -1288,6 +1289,18 @@ async fn reverse_round_trip(
     evidence(&mut samples, "apps/send-destination.json", &accepted);
     let finished = settle(runner, &destination, &accepted["run_id"], 60).await;
     assert_eq!(finished["state"], "completed", "{finished}");
+    let moved_count = moved_runs.len() as u64;
+    assert_eq!(
+        runs(runner, &destination, moved_count).await[..moved_runs.len()],
+        moved_runs[..],
+        "the first new turn changed the runs of the moved messages"
+    );
+    assert!(
+        moved_runs
+            .iter()
+            .all(|(_, run, _)| *run != accepted["run_id"]),
+        "the first new turn has the run of an old one"
+    );
     let messages = rig
         .captures()
         .into_iter()
@@ -1399,6 +1412,66 @@ async fn frozen_reads(
         }
         evidence(samples, &format!("apps/read-{name}-{when}.json"), &answer);
     }
+}
+
+/// The run of each of the first `count` messages that `session.read` serves, by message id, and
+/// whether the message is the run's final one.
+async fn runs(runner: &Runner, binding: &Binding, count: u64) -> Vec<(String, Value, bool)> {
+    let mut runs = Vec::new();
+    let mut next = 1;
+    while next <= count {
+        let request = json!({"from_ordinal":next,"limit":2});
+        let page = call(runner, binding, "session.read", request)
+            .await
+            .unwrap();
+        for message in page["messages"].as_array().unwrap() {
+            let run = &message["run"];
+            runs.push((
+                message["mid"].as_str().unwrap().to_owned(),
+                run["run_id"].clone(),
+                run["final"] == true,
+            ));
+        }
+        next += 2;
+    }
+    runs
+}
+
+/// Each moved message reads under the run it had at the source, and the last message of a run
+/// is its final one.
+async fn same_runs(
+    runner: &Runner,
+    source: (&Binding, u64),
+    destination: &Binding,
+    list: &Value,
+) -> Vec<(String, Value, bool)> {
+    let before = runs(runner, source.0, source.1).await;
+    let count = list["newest"]["ordinal"].as_u64().unwrap();
+    let after = runs(runner, destination, count).await;
+    let find = |rows: &[(String, Value, bool)], mid: &Value| {
+        let row = rows.iter().find(|(own, ..)| *mid == own.as_str());
+        row.unwrap_or_else(|| panic!("{mid} isn't in {rows:?}"))
+            .1
+            .clone()
+    };
+    let mut carried = 0;
+    for row in list["messages"].as_array().unwrap() {
+        if row["entry"].is_null() || row["source_mid"].is_null() {
+            continue;
+        }
+        let run = find(&before, &row["source_mid"]);
+        carried += usize::from(run.is_string());
+        assert_eq!(find(&after, &row["mid"]), run, "{row}");
+    }
+    assert!(
+        carried > 0,
+        "no message of the source has a run: {before:?}"
+    );
+    for (at, (mid, run, is_final)) in after.iter().enumerate() {
+        let last = run.is_string() && after[at + 1..].iter().all(|(_, later, _)| later != run);
+        assert_eq!(*is_final, last, "{mid}: {after:?}");
+    }
+    after
 }
 
 async fn paged(runner: &Runner, destination: &Binding, list: &Value, tag: u64) {

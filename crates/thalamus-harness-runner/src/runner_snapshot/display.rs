@@ -4,7 +4,10 @@ use super::{
 };
 use crate::runner::{
     reply_method::{self, Recorded, ReplyMethod},
-    store::records::{SendFacts, CHANGED_BY},
+    store::{
+        kept_calls::{self, KeptCall},
+        records::{SendFacts, CHANGED_BY},
+    },
 };
 use cortexkit_role_llm_runner::{message_marks::MessageMarks, rich_ui::RichUiStamp};
 
@@ -192,7 +195,8 @@ pub(super) fn collect(tx: &Transaction<'_>, snapshot: &mut Snapshot) -> Result<(
 }
 
 /// Visit one source display record at a time for cross-harness remapping. The first
-/// local value for a source key replaces its previously imported values.
+/// local value for a source key replaces its previously imported values. The calls that an
+/// earlier change brought aren't among them: a move takes each call as the source serves it.
 pub(crate) fn visit_translation(
     tx: &Connection,
     reference: &str,
@@ -202,10 +206,10 @@ pub(crate) fn visit_translation(
     let json = |error| rusqlite::Error::ToSqlConversionFailure(Box::new(error));
     let mut query = tx.prepare(
         "SELECT kind,id,CASE WHEN length(CAST(facts AS BLOB)) <= ?2 THEN facts END
-        FROM harness_runner_imported_display WHERE session_ref=?1 AND kind!='reply_method'
+        FROM harness_runner_imported_display WHERE session_ref=?1 AND kind NOT IN ('reply_method',?3)
         ORDER BY kind,id",
     )?;
-    let mut rows = query.query(params![reference, FACT_BYTES as i64])?;
+    let mut rows = query.query(params![reference, FACT_BYTES as i64, kept_calls::KIND])?;
     while let Some(row) = rows.next()? {
         let kind: String = row.get(0)?;
         let id: String = row.get(1)?;
@@ -328,6 +332,8 @@ pub(crate) fn visit_reply_methods(
          WHERE f.session_ref=?1 AND f.kind='reply_method' AND EXISTS (
             SELECT 1 FROM harness_runner_entry AS e
             WHERE e.session_ref=f.session_ref AND e.mid=f.id AND e.role='assistant' AND e.origin='host'
+            AND e.lineage=(SELECT json_extract(record,'$.lineage')
+                FROM harness_runner_session WHERE session_ref=?1)
          ) ORDER BY f.id",
     )?;
     let mut rows = query.query(params![reference, FACT_BYTES as i64])?;
@@ -359,6 +365,8 @@ fn visit_local_reply_methods(
         "SELECT e.mid,e.ordinal,e.run_id FROM harness_runner_entry AS e
          JOIN harness_runner_run AS r ON r.session_ref=e.session_ref AND r.run_id=e.run_id
          WHERE e.session_ref=?1 AND e.role='assistant' AND e.origin='host'
+         AND e.lineage=(SELECT json_extract(record,'$.lineage')
+             FROM harness_runner_session WHERE session_ref=?1)
          AND (json_type(r.summary,'$.reply_method')='text'
               OR json_type(r.summary,'$.reply_method_steps')='array')
          AND NOT EXISTS (SELECT 1 FROM harness_runner_imported_display AS f
@@ -412,6 +420,9 @@ pub(super) fn validate(snapshot: &Snapshot) -> Result<(), Error> {
                 }
                 "reply_method" => {
                     serde_json::from_str::<ReplyMethod>(facts)?;
+                }
+                kept_calls::KIND => {
+                    serde_json::from_str::<Vec<KeptCall>>(facts)?;
                 }
                 _ => return Err(invalid("unknown imported display fact kind")),
             }

@@ -100,6 +100,15 @@ impl HostedRelay {
         }
     }
 
+    /// The way to `shared`, for a part of the module that asks the relay itself.
+    #[cfg(test)]
+    pub(crate) fn over(shared: &Arc<super::server::Shared>) -> Self {
+        Self {
+            shared: Arc::downgrade(shared),
+            ..Self::stand_in()
+        }
+    }
+
     /// Whether the vault holds nothing that `plugin` could sign in to `provider` with, by what
     /// it listed for the module within the last minute. `false` while that isn't known.
     pub(crate) fn has_no_login(&self, plugin: Plugin, provider: &str) -> bool {
