@@ -1,0 +1,9 @@
+{
+  "code": "harness_not_installed",
+  "detail": {
+    "subject": {
+      "harness": "claude-code"
+    }
+  },
+  "message": "Claude Code isn't installed on this computer"
+}

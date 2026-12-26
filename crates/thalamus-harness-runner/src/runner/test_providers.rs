@@ -54,6 +54,8 @@ pub struct Mc {
     pub catalog_down: AtomicBool,
     /// Hold the next notice before the provider receives it.
     pub notice_gate: Mutex<Option<NoticeGate>>,
+    /// Hold the answer to the next Setup after the provider received it.
+    pub setup_gate: Mutex<Option<NoticeGate>>,
 }
 
 impl Mc {
@@ -164,12 +166,14 @@ impl Route for SessionRoute {
 
     async fn call(&self, body: Vec<u8>, _: Duration) -> Result<Vec<u8>, CallError> {
         let call: Value = serde_json::from_slice(&body).unwrap();
-        if call["method"] == "compaction.notice" {
-            let gate = self.mc.notice_gate.lock().unwrap().take();
-            if let Some((entered, release)) = gate {
-                let _ = entered.send(());
-                let _ = release.await;
-            }
+        let gate = match call["method"].as_str() {
+            Some("compaction.notice") => self.mc.notice_gate.lock().unwrap().take(),
+            Some("compaction.setup") => self.mc.setup_gate.lock().unwrap().take(),
+            _ => None,
+        };
+        if let Some((entered, release)) = gate {
+            let _ = entered.send(());
+            let _ = release.await;
         }
         if let Some(error) = self
             .mc

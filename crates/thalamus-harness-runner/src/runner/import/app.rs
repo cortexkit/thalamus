@@ -87,6 +87,15 @@ pub(super) enum Harness {
     Pi,
 }
 
+impl Harness {
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Opencode2 => "opencode2",
+            Self::Pi => "pi",
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ListSources {
@@ -95,7 +104,7 @@ struct ListSources {
     limit: Option<u16>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Source {
     pub(super) harness: Harness,

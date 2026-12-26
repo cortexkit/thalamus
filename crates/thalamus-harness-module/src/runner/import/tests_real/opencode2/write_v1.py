@@ -1,9 +1,15 @@
-"""Write a disposable chat using OpenCode 1 and a loopback-only model."""
+"""Write disposable chats using OpenCode 1 and a loopback-only model.
+
+Without a sixth argument this writes one chat with every kind of message. A sixth argument is a
+JSON list of `{"session": an id or null, "prompts": [...]}`: each chat is made, or gone on with,
+and to a prompt `SAY_x` the model answers `Said x`.
+"""
 
 import base64
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import re
 from pathlib import Path
 import socket
 import subprocess
@@ -33,7 +39,8 @@ class Model(BaseHTTPRequestHandler):
         tools = {tool['function']['name'] for tool in body.get('tools', [])}
         can_read = 'read' in tools and not any(
             message['role'] == 'tool' for message in messages[latest + 1:])
-        reply = 'Fixture reply.'
+        said = re.search(r'SAY_([A-Z]+)', content)
+        reply = f'Said {said[1]}' if said else 'Fixture reply.'
         if not tools:
             reply = 'Fixture checkpoint.'
         deltas: list[dict[str, Any]] = [{'role': 'assistant'}, {'reasoning_content': 'Fixture reasoning.'}]
@@ -68,19 +75,28 @@ class Model(BaseHTTPRequestHandler):
                              'finish_reason': 'stop'}]}).encode())
 
 
-def write_chat(binary, data, folder, png):
+def write_chat(binary, data, folder, png, chats=None):
     base64.b64decode(png, validate=True)
     (folder / 'existing.txt').write_text('Synthetic read result.\n')
     with ModelServer(('127.0.0.1', 0), Model) as model:
         model.folder = folder
         threading.Thread(target=model.serve_forever, daemon=True).start()
         try:
-            return run_writer(binary, data, folder, png, model.server_port)
+            return run_writer(binary, data, folder, png, model.server_port, chats)
         finally:
             model.shutdown()
 
 
-def run_writer(binary, data, folder, png, model_port):
+def write_turns(request, model, chat):
+    session = chat['session'] or request('/session', {'title': 'Fixture'})['id']
+    for text in chat['prompts']:
+        result = request(f'/session/{session}/message',
+                         {'model': model, 'parts': [{'type': 'text', 'text': text}]})
+        assert result['info']['role'] == 'assistant' and not result['info'].get('error'), result
+    return session
+
+
+def run_writer(binary, data, folder, png, model_port, chats):
     with socket.socket() as available:
         available.bind(('127.0.0.1', 0))
         port = available.getsockname()[1]
@@ -126,9 +142,11 @@ def run_writer(binary, data, folder, png, model_port):
                     if writer.poll() is not None or time.monotonic() >= deadline:
                         raise
                     time.sleep(0.05)
+            model = {'providerID': 'probe', 'modelID': 'probe'}
+            if chats is not None:
+                return '\n'.join(write_turns(request, model, chat) for chat in chats)
             session = request('/session', {'title': 'Converted fixture'})
             path = f'/session/{session["id"]}'
-            model = {'providerID': 'probe', 'modelID': 'probe'}
 
             def prompt(text, image=False):
                 parts = [{'type': 'text', 'text': text}]
@@ -156,5 +174,5 @@ def run_writer(binary, data, folder, png, model_port):
 
 
 if __name__ == '__main__':
-    _, binary, data, folder, png = sys.argv
-    print(write_chat(binary, Path(data), Path(folder), png))
+    _, binary, data, folder, png, *chats = sys.argv
+    print(write_chat(binary, Path(data), Path(folder), png, *map(json.loads, chats)))
