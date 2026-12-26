@@ -469,7 +469,8 @@ Reader samples: [`thalamus-tag-read-history-v1`](../crates/thalamus-harness-modu
   native session if the scope's folder cannot be resolved. It checks before admitting
   the plan, and again before creating the native session. A missing folder does not
   prevent attaching to an existing OpenCode 2 native session. Claude Code requires the
-  folder to resolve when registering the session with the host. A folder refusal is
+  folder to resolve when registering the session with the host, and Pi when it starts for the
+  chat. For Pi a file in the folder's place counts as a missing folder. A folder refusal is
   `invalid_params {field: "scope", problem: "workdir_missing", path}`, where `path` is the folder.
   A message to a chat that this runner already has gets the same refusal, on every host, while
   the chat's folder isn't there. Nothing of the message is kept, and it can be sent again once

@@ -770,12 +770,14 @@ impl Supervisor {
             return Err(error("pi_session_path_taken"));
         }
         request.launch.private_host_paths = Some(paths);
+        let no_folder = || {
+            json!({"ok": false, "error": "invalid_working_directory",
+                "folder": request.launch.project_root})
+        };
         // Only a missing or non-directory path ends recovery. Other I/O failures
         // do not establish that the working directory is gone.
         let working_dir_error = |err: std::io::Error| match err.kind() {
-            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => {
-                error("invalid_working_directory")
-            }
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => no_folder(),
             _ => error("pi_start_failed"),
         };
         let working_dir =
@@ -784,7 +786,7 @@ impl Supervisor {
             .map_err(working_dir_error)?
             .is_dir()
         {
-            return Err(error("invalid_working_directory"));
+            return Err(no_folder());
         }
         // The time a Pi has to attach starts later: a first start copies the person's Pi and
         // fetches its sign-ins.

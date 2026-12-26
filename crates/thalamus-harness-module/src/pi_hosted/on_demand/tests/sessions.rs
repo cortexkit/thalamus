@@ -1465,6 +1465,41 @@ async fn pi_session_send_reports_the_start_rpc_refusal() {
     assert!(!refusal.message.contains("not a reason"), "{refusal:?}");
 }
 
+/// Trying again doesn't bring the folder back, so the refusal says which one is missing. A folder
+/// that can't be looked at may be there.
+#[tokio::test]
+async fn pi_session_first_message_is_refused_with_the_project_folder_that_is_not_there() {
+    let mut rig = SessionRig::new();
+    let project = rig.layout.root.canonicalize().unwrap().join("project");
+    rig.binding.set_folder(&project);
+    for file_in_its_place in [false, true] {
+        if file_in_its_place {
+            std::fs::write(&project, "not a folder").unwrap();
+        }
+        let refusal = rig
+            .send(json!({"prompt":"hello", "send_id":"first"}), None)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(refusal.code, "invalid_params", "{refusal:?}");
+        assert_eq!(
+            refusal.detail,
+            Some(json!({"field":"scope", "problem":"workdir_missing", "path":project}))
+        );
+        assert!(rig.runner.session(&rig.reference).unwrap().is_none());
+        assert!(rig.supervisor.room.lock().unwrap().slots.is_empty());
+    }
+    rig.close().await;
+
+    let rig = Rig::new(true, WAIT);
+    let project = rig.layout.root.join("project");
+    std::os::unix::fs::symlink(&project, &project).unwrap();
+    let mut request = rig.request("behind-a-loop");
+    request.launch.project_root = project.to_str().unwrap().to_owned();
+    refused(rig.supervisor.start(request, || 1).await, "pi_start_failed");
+    rig.close().await;
+}
+
 async fn refuse_start(model: Value, thinking_response: Option<&str>) -> Refusal {
     let rig = SessionRig::new();
     if let Some(response) = thinking_response {

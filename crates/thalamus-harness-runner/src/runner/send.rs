@@ -581,9 +581,9 @@ pub(super) fn launch_refusal(reply: Value, offered: &[(String, Vec<String>)]) ->
         "bootstrap_unsupported" | "bootstrap_invalid" => {
             Refusal::invalid(reply["field"].as_str().unwrap_or("system"))
         }
-        // The folder the route's scope names isn't there: the request's to fix, not the
-        // host's, and the same request meets the same answer.
-        "project_root_missing" => folder::missing(
+        // The folder the route's scope names isn't there, or is a file: the request's to fix,
+        // not the host's, and the same request meets the same answer.
+        "project_root_missing" | "invalid_working_directory" => folder::missing(
             "the folder the route's scope names doesn't exist",
             reply["folder"].as_str(),
         ),
