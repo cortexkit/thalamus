@@ -404,6 +404,9 @@ async fn scenario(source: PathBuf) {
     );
     let theirs: Value = serde_json::from_slice(&theirs.unwrap()).unwrap();
     let version = theirs["version"].as_str().unwrap();
+    // A chat that moves to this computer is taken in only by a Pi that says which one it is.
+    let supervisor = host.session_supervisor().expect("the hosted Pis run");
+    assert_eq!(supervisor.move_version().await.as_deref(), Ok(version));
     let own = fs::read_dir(data.join("hosts/pi"))
         .unwrap()
         .map(|entry| entry.unwrap().path())

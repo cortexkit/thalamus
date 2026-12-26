@@ -2529,6 +2529,7 @@ impl restore::ImportHost for Unheard {
 async fn an_operators_import_that_stopped_half_way_is_made_whole_by_the_next() {
     use crate::runner::host::OPENCODE2;
     use crate::runner::{stand_in, store::harness_content::ContentLocator};
+    use crate::test_assembly::StoreAssembly as _;
     let f = stand_in::fixture_for(OPENCODE2);
     let owner = stand_in::owner();
     let first = json!({"prompt":"hello", "send_id":"first"});
