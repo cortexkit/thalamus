@@ -7,7 +7,7 @@ a real person is used. The recorder pretty-prints the JSON.
 Only the `serves-*` files differ from
 [v1.1](../thalamus-harness-not-installed-v1.1/):
 
-- `absent` stands beside `harnesses` in each of them (llm-runner 0.10.82). It names every
+- `absent` stands beside `harnesses` in each of them (llm-runner 0.10.83). It names every
   harness that no program can run for, with the reason: `not_installed` or `switched_off`,
   or one of this module's own words, as the contract keeps them open. `broken` says that a
   program is on the computer and can't be used, and `harness.status` says why. `not_allowed`

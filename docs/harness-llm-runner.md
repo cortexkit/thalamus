@@ -379,7 +379,7 @@ active vault gateway account that serves Anthropic models. It excludes Opus and 
 5.6 until the executable reports Claude Code 2.1.354 or later. A harness left out of
 the answer is not read yet; an empty list means it serves nothing. `absent` stands beside
 the lists, also when it is empty, and says why no program can run for a harness (llm-runner
-0.10.82): `not_installed`, `switched_off` (the settings switch it off, or the deployment
+0.10.83): `not_installed`, `switched_off` (the settings switch it off, or the deployment
 file), `broken` (a program is there and can't be used on this computer; `harness.status`
 has the reason) or `not_allowed` (a company's settings on this computer keep CortexKit from
 running it; a message to such a chat is refused with what they say). An empty list without a reason there means that the harness runs and no

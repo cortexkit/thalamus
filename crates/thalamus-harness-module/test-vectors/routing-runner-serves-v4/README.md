@@ -1,7 +1,7 @@
 # Why a harness runs no model, v4
 
 `serves` in the answer to `role.describe {"serves": true}` lists the models that each harness runs
-now. Since llm-runner 0.10.82 `absent` stands beside the lists and says why a harness has none.
+now. Since llm-runner 0.10.83 `absent` stands beside the lists and says why a harness has none.
 
 In all five files OpenCode is switched off, Claude Code and Antigravity run every model of their
 provider, and only Pi differs:
