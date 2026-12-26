@@ -1,5 +1,6 @@
 //! Real Pi coverage of the runner's delivery, owner relay and reader surface.
 use super::*;
+use crate::runner::store::tool_call_records::CallState;
 
 const RECORD_DIR: &str = "THALAMUS_PI_DELIVERY_SAMPLES";
 
@@ -553,20 +554,25 @@ export default function () {
     /// second call is still on its way.
     async fn first_is_taken_back(&self) {
         let key = self.call_key("call_batch_first");
-        let outcome = || {
+        let record = || {
             self.runner
                 .tool_call_record(&self.rig.reference(), &key)
                 .unwrap()
-                .and_then(|record| record.outcome)
+                .unwrap()
         };
         until(
             "the running call to be taken back",
             10,
             &self.rig.stderr,
-            || outcome().is_some(),
+            || record().state != CallState::Dispatched,
         )
         .await;
-        assert_eq!(outcome().unwrap(), json!({"outcome":"cancelled"}));
+        // Pi may have stored the call's result by now; the record then keeps no outcome.
+        // `stopped_run` reads how the call ended either way.
+        let record = record();
+        if record.state != CallState::Tombstone {
+            assert_eq!(record.outcome, Some(json!({"outcome":"cancelled"})));
+        }
         assert!(!self.rig.probe.with_extension("second-answer").exists());
     }
 
