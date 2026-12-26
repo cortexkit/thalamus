@@ -297,7 +297,7 @@ export default {
         move || -> Arc<dyn super::Vault> { shared },
         Some(&host),
         &crate::module_secrets::Secrets::stand_in(),
-        &crate::health::Health::default(),
+        &Arc::new(crate::health::Health::default()),
     )
     .await
     .relay
@@ -444,7 +444,7 @@ pub(crate) async fn relayed_host(
         move || -> Arc<dyn super::Vault> { shared },
         Some(&host),
         &crate::module_secrets::Secrets::stand_in(),
-        &crate::health::Health::default(),
+        &Arc::new(crate::health::Health::default()),
     )
     .await
     .relay

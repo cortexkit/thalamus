@@ -11,7 +11,7 @@ use crate::{
     opencode2::installed::own::SIGN_INS,
 };
 
-const VECTORS: &str = "test-vectors/thalamus-harness-install-v1.5";
+const VECTORS: &str = "test-vectors/thalamus-harness-install-v1.6";
 const OUTPUT: &str = "THALAMUS_HARNESS_INSTALL_VECTOR_OUTPUT";
 const STATUS: &str = "harness.status";
 const INSTALL: &str = "harness.install";
@@ -120,7 +120,7 @@ impl<'a> Recorder<'a> {
     }
 }
 
-fn remap_paths(value: &mut Value, from: &str) {
+pub(super) fn remap_paths(value: &mut Value, from: &str) {
     match value {
         Value::String(s) => *s = s.replace(from, "/fixture"),
         Value::Array(values) => values.iter_mut().for_each(|v| remap_paths(v, from)),
@@ -220,13 +220,19 @@ async fn record_refusals(capture: &mut Capture, daemon: &Daemon) {
         (update_required, "update_required"),
         (unsupported_platform, "unsupported_platform"),
         (loopback_list(), "no_list"),
+        (loopback_list(), "list_expired"),
+        (loopback_list(), "clock_wrong"),
         (loopback_list(), "list_damaged"),
         (loopback_list(), "install_state_damaged"),
         (loopback_list(), "unsafe_path"),
     ] {
-        let rig = Rig::for_wire_with_list(harnesses);
+        let rig = match code {
+            "no_list" => Rig::without_list(),
+            _ => Rig::for_wire_with_list(harnesses),
+        };
         match code {
-            "no_list" => rig.expire_list(),
+            "list_expired" => rig.expire_list(),
+            "clock_wrong" => rig.set_clock("2039-12-05T12:00:00Z".parse().unwrap()),
             "list_damaged" => {
                 fs::write(rig.path("harness-versions.high-water.json"), "bad").unwrap()
             }
@@ -252,6 +258,24 @@ async fn record_refusals(capture: &mut Capture, daemon: &Daemon) {
         .await;
         assert_eq!(rig.store().job_state(CLAUDE).unwrap(), None, "{code}");
     }
+}
+
+/// A second install of the same program while the first question waits for its answer.
+async fn record_open_question(capture: &mut Capture, daemon: &Daemon) {
+    let rig = Rig::for_wire_with_list(loopback_list());
+    let mut wire = Recorder::new(daemon, &rig).await;
+    call(&mut wire.wire, CALL + 1, INSTALL, claude()).await;
+    question(&mut wire.wire, INSTALL).await;
+    let refused = wire
+        .record(
+            capture,
+            "refusal-already-asking",
+            INSTALL,
+            claude(),
+            Outcome::Refusal("busy"),
+        )
+        .await;
+    assert_eq!(refused["detail"]["reason"], "already_asking");
 }
 
 async fn record_download(capture: &mut Capture, daemon: &Daemon) {
@@ -380,6 +404,17 @@ async fn record_failed_rows(capture: &mut Capture, daemon: &Daemon) {
     rig.store().fail_job(CLAUDE, full);
     let failed = wire.status(capture, "failed-disk-full").await;
     assert_eq!(failed["result"]["harnesses"][0]["reason_code"], "disk_full");
+    // Nor does it wait two minutes for a program that doesn't answer.
+    let slow = crate::harness_install::InstallError::failed(
+        crate::harness_install::FailureCause::TookTooLong,
+        "--version did not finish within 120 seconds",
+    );
+    rig.store().fail_job(CLAUDE, slow);
+    let failed = wire.status(capture, "failed-took-too-long").await;
+    assert_eq!(
+        failed["result"]["harnesses"][0]["reason_code"],
+        "took_too_long"
+    );
 
     for (case, code) in [
         ("failed-unsafe-path", "unsafe_path"),
@@ -399,6 +434,103 @@ async fn record_failed_rows(capture: &mut Capture, daemon: &Daemon) {
         assert_eq!(row["state"], "failed", "{row}");
         assert_eq!(row["reason_code"], code, "{row}");
     }
+}
+
+/// One failed row for each word of `connection`.
+async fn record_connections(capture: &mut Capture, daemon: &Daemon) {
+    use crate::{harness_install::download_tests::not_connected, runner::connection::Fault};
+
+    // A real one: the server's certificate is signed by nobody.
+    let server = crate::upstream_tls::tests::untrusted_server().await;
+    let rig = Rig::for_wire_with_list(list(&format!("https://{server}/claude.tgz")));
+    let mut wire = Recorder::new(daemon, &rig).await;
+    wire.record(
+        capture,
+        "failed-tls-untrusted-start",
+        INSTALL,
+        claude(),
+        Outcome::Confirmed,
+    )
+    .await;
+    until(|| {
+        matches!(
+            rig.store().job_state(CLAUDE).unwrap(),
+            Some(JobState::Failed { .. })
+        )
+    })
+    .await;
+    let row = async |wire: &mut Recorder<'_>, capture: &mut Capture, case: &str, word: &str| {
+        let failed = wire.status(capture, case).await;
+        let row = &failed["result"]["harnesses"][0];
+        assert_eq!(row["reason_code"], "download_failed", "{row}");
+        assert_eq!(row["connection"], word, "{row}");
+    };
+    row(&mut wire, capture, "failed-tls-untrusted", "tls_untrusted").await;
+
+    // A proxy is set for a whole process, and these certificates need a clock or a name of their
+    // own. So the job ends with the error that such a download ends with.
+    let proxy = "The proxy http://proxy.example:3128 from the environment variables";
+    for (case, words, fault) in [
+        (
+            "failed-tls-expired",
+            "the server's certificate has expired or isn't valid yet".to_owned(),
+            Fault::Expired,
+        ),
+        (
+            "failed-tls-wrong-host",
+            "the server's certificate belongs to another address".to_owned(),
+            Fault::WrongHost,
+        ),
+        (
+            "failed-proxy-unreachable",
+            format!("{proxy} didn't answer."),
+            Fault::ProxyUnreachable,
+        ),
+        (
+            "failed-proxy-refused",
+            format!("{proxy} refused the connection to this server (403)."),
+            Fault::ProxyRefused,
+        ),
+        (
+            "failed-proxy-wants-sign-in",
+            format!("{proxy} wants a name and password."),
+            Fault::ProxyWantsSignIn,
+        ),
+    ] {
+        rig.store().fail_job(CLAUDE, not_connected(&words, fault));
+        row(&mut wire, capture, case, fault.code()).await;
+    }
+}
+
+/// A person's own Pi that can't be used: only `reason` says why.
+async fn record_unusable_pi(capture: &mut Capture, daemon: &Daemon) {
+    let rig = Rig::searching(loopback_list(), &["npm/bin"]);
+    rig.npm_pi("npm", "1.11.0", "v24.1.0");
+    let mut wire = Recorder::new(daemon, &rig).await;
+    // No test can change the package at that very moment.
+    rig.reader.store().fail(
+        PI,
+        "Pi was changed while CortexKit copied it, which an update does. Try again.",
+    );
+    let failed = wire.status(capture, "pi-changed-while-copied").await;
+    let row = &failed["result"]["harnesses"][3];
+    assert_eq!(row["state"], "failed");
+    assert_eq!(row.get("reason_code"), None);
+
+    let rig = Rig::searching(loopback_list(), &["npm/bin"]);
+    rig.npm_pi("npm", "1.11.0", "v24.1.0");
+    let package = rig.path(&format!(
+        "npm/lib/node_modules/{}/package.json",
+        crate::pi_program::find::PACKAGE
+    ));
+    let manifest = fs::read_to_string(&package).unwrap();
+    // More than any Node that the computer of the test itself has.
+    fs::write(&package, manifest.replace(">=22.19.0", ">=99.0.0")).unwrap();
+    let mut wire = Recorder::new(daemon, &rig).await;
+    let failed = wire.status(capture, "pi-needs-newer-node").await;
+    let row = &failed["result"]["harnesses"][3];
+    assert_eq!(row["state"], "failed", "{row}");
+    assert_eq!(row.get("reason_code"), None);
 }
 
 async fn record_remove(capture: &mut Capture, daemon: &Daemon) {
@@ -595,10 +727,12 @@ async fn record_opencode(capture: &mut Capture, daemon: &Daemon) {
         assert_eq!(removed["result"]["state"], "not_installed");
     }
 
-    // A list that has gone on to a version this build can't run, and one that has expired.
+    // A list that has gone on to a version that needs a newer build, and one that has expired.
     let mut unknown = opencode_list(npm.opencode("2.6.7", "20261226-1"));
     unknown["opencode"]["default"] = json!("99.0.0");
     unknown["opencode"]["versions"][0]["version"] = json!("99.0.0");
+    unknown["opencode"]["versions"][0]["min_level"] =
+        json!(crate::harness_versions::HARNESS_LIST_LEVEL + 1);
     let rig = Rig::for_wire_with_list(unknown);
     let mut wire = Recorder::new(daemon, &rig).await;
     wire.record(
@@ -613,9 +747,16 @@ async fn record_opencode(capture: &mut Capture, daemon: &Daemon) {
     assert_eq!(rows["result"]["harnesses"][2]["can_install"], false);
     assert_eq!(rows["result"]["harnesses"][0]["can_install"], true);
     rig.expire_list();
-    let rows = wire.status(capture, "status-no-list").await;
-    let rows = rows["result"]["harnesses"].as_array().unwrap();
-    assert!(rows.iter().all(|row| row["can_install"] == false));
+    let empty = Rig::without_list();
+    let mut without = Recorder::new(daemon, &empty).await;
+    for (wire, case) in [
+        (&mut wire, "status-list-expired"),
+        (&mut without, "status-no-list"),
+    ] {
+        let rows = wire.status(capture, case).await;
+        let rows = rows["result"]["harnesses"].as_array().unwrap();
+        assert!(rows.iter().all(|row| row["can_install"] == false));
+    }
 }
 
 /// The person has an OpenCode 2, which CortexKit doesn't use until it's asked to, and then an
@@ -857,8 +998,10 @@ async fn harness_management_install_vectors_match_recorded_wire_bodies() {
     let mut capture = Capture::default();
     record_explicit_paths(&mut capture, &daemon).await;
     record_refusals(&mut capture, &daemon).await;
+    record_open_question(&mut capture, &daemon).await;
     record_download(&mut capture, &daemon).await;
     record_failed_rows(&mut capture, &daemon).await;
+    record_connections(&mut capture, &daemon).await;
     record_remove(&mut capture, &daemon).await;
     record_opencode_failure(&mut capture, &daemon).await;
     record_opencode(&mut capture, &daemon).await;
@@ -866,5 +1009,6 @@ async fn harness_management_install_vectors_match_recorded_wire_bodies() {
     record_import_with_opencode_1(&mut capture).await;
     record_pi_failure(&mut capture, &daemon).await;
     record_pi(&mut capture, &daemon).await;
+    record_unusable_pi(&mut capture, &daemon).await;
     capture.finish(VECTORS, OUTPUT);
 }

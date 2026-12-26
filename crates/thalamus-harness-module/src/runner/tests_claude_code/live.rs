@@ -75,7 +75,7 @@ pub(super) async fn follow(rig: &Rig, subscription: &mut Subscription, seen: &mu
 }
 
 /// Follow `subscription` until `done` holds for what it has sent.
-async fn until(
+pub(super) async fn until(
     rig: &Rig,
     subscription: &mut Subscription,
     seen: &mut Vec<Value>,
@@ -596,6 +596,83 @@ async fn a_run_its_process_exit_ended_ends_once_after_its_rows() {
         .unwrap();
     assert_eq!(seen[last]["type"], "run_finished", "{seen:#?}");
     assert!(at(&seen, "message_finished", Some("msg_exit"), None) < finished);
+}
+
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn a_failed_transcript_lookup_leaves_the_original_run_waiting_but_absence_ends_it() {
+    use crate::runner::{RestartOfferGate, RESTART_OFFER_GATES};
+    use std::{fs, os::unix::fs::symlink};
+
+    for (name, transient) in [
+        ("cc-restart-unreadable", true),
+        ("cc-restart-missing", false),
+    ] {
+        let rig = played(name).await;
+        let reference = rig.reference();
+        let id = rig.send("let this run resume", "resume-file").await;
+        rig.took(&id, &says("user", "let this run resume"), "resume-file");
+        rig.host.played_gateway_request(&rig.key);
+        rig.catch_up().await;
+        let run = rig
+            .call("session.send_status", json!({"send_id":"resume-file"}))
+            .await["run_id"]
+            .clone();
+        let status = json!({"run_id": run});
+        assert_eq!(
+            rig.call("run.status", status.clone()).await["state"],
+            "active"
+        );
+        rig.runner
+            .seal_session_restart(&reference, "restart")
+            .await
+            .unwrap();
+        assert!(rig.runner.waits_for_restart(&reference).unwrap());
+
+        let (release, wait) = tokio::sync::watch::channel(false);
+        let gate = Arc::new(RestartOfferGate {
+            arrived: Default::default(),
+            release: wait,
+        });
+        RESTART_OFFER_GATES
+            .lock()
+            .unwrap()
+            .insert(reference.clone(), gate.clone());
+        let saved = rig.file.with_extension("saved");
+        let attempt = || async {
+            let mut guard = Some(rig.runner.try_lock(&reference).unwrap());
+            rig.runner
+                .try_restart_turn(&reference, &mut guard)
+                .await
+                .unwrap()
+        };
+        let (waiting, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(attempt(), async {
+                gate.arrived.notified().await;
+                fs::rename(&rig.file, &saved).unwrap();
+                if transient {
+                    // Following a symlink loop fails with an I/O error, even as root.
+                    symlink(&rig.file, &rig.file).unwrap();
+                }
+                release.send(true).unwrap();
+            })
+        })
+        .await
+        .expect("the runner did not offer to restart the original run");
+        RESTART_OFFER_GATES.lock().unwrap().remove(&reference);
+        if transient {
+            assert!(waiting && rig.runner.waits_for_restart(&reference).unwrap());
+            fs::remove_file(&rig.file).unwrap();
+            fs::rename(&saved, &rig.file).unwrap();
+            assert!(!attempt().await);
+            assert!(!rig.runner.waits_for_restart(&reference).unwrap());
+            assert_eq!(rig.call("run.status", status).await["state"], "active");
+        } else {
+            assert!(!waiting && !rig.runner.waits_for_restart(&reference).unwrap());
+            fs::rename(&saved, &rig.file).unwrap();
+            assert_eq!(rig.call("run.status", status).await["state"], "interrupted");
+        }
+    }
 }
 
 #[cfg(unix)]

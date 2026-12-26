@@ -27,6 +27,7 @@ impl Relay {
         scope: Option<&SessionScope>,
         fence: Option<SelectionFence>,
         continuation: Continuation<'_>,
+        refuses_limit: bool,
         deadline: Instant,
         now: impl Fn() -> u64,
     ) -> Option<Selection> {
@@ -81,7 +82,11 @@ impl Relay {
             .await;
         let counters = &self.counters.account_for;
         counters.total.fetch_add(1, Ordering::Relaxed);
-        let params = serde_json::to_value(&question).expect("a continuation question serializes");
+        let mut params =
+            serde_json::to_value(&question).expect("a continuation question serializes");
+        if refuses_limit && capabilities.contains(crate::runner::spend_limit::ACCOUNT_FOR_CARD) {
+            crate::runner::spend_limit::no_card(&mut params);
+        }
         let account_id = previous.account.account_id.clone();
         let denied = |code: String, detail: &Value| {
             let mut selection = refusal(code, detail, now());

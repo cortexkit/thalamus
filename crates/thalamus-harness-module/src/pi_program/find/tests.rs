@@ -56,6 +56,7 @@ impl Home {
             app_data: None,
             program_files: None,
             data_home: None,
+            shared_dirs: &[],
             login_dirs: &[],
         }
     }
@@ -73,12 +74,17 @@ fn npms_link_leads_to_the_package_and_to_the_node_of_its_prefix() {
     assert_eq!(found.version, "1.11.0");
     assert!(found.refusal().is_none());
     let person = home.path("person");
-    let nodes = found.nodes(&pi, &home.search(SearchPlatform::Unix, &person));
+    let everybodys = [home.path("everybody/bin")];
+    let search = SearchPaths {
+        shared_dirs: &everybodys,
+        ..home.search(SearchPlatform::Unix, &person)
+    };
+    let nodes = found.nodes(&pi, &search);
     assert_eq!(
         nodes[..2],
         [home.path("prefix/bin/node"), person.join(".local/bin/node")]
     );
-    assert!(nodes.contains(&"/opt/homebrew/bin/node".into()));
+    assert!(nodes.contains(&everybodys[0].join("node")));
     assert!(found.runs_on("v24.1.0") && !found.runs_on("v22.18.0"));
 }
 

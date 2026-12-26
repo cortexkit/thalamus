@@ -53,6 +53,35 @@ fn write(root: &Path, record: &HolderRecord, facts: &Value) {
     .unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn an_unreadable_opencode_sign_in_record_delays_the_drain_comparison() {
+    use crate::holder_launch::compat::READ_AGAIN_FOR;
+    let root = tempfile::tempdir().unwrap();
+    let mut before = facts("/plugins/original-auth");
+    let current = facts("/plugins/current-auth");
+    // The fallback launch digest alone would require a drain.
+    before["native_tools"] = json!(true);
+    let record = record(&before);
+    let compat = compat(root.path(), &current);
+    let sidecar = path(root.path(), held::HOST_ID);
+    std::fs::create_dir_all(&sidecar).unwrap();
+    let check = || compat.check(&record).unwrap_err();
+    assert!(check().contains("sign-in record can't be read"));
+    assert!(compat.compare(&record, None).is_err());
+    tokio::time::advance(READ_AGAIN_FOR / 2).await;
+    std::fs::remove_dir(&sidecar).unwrap();
+    write(root.path(), &record, &current);
+    assert_eq!(compat.verdict(&record), Verdict::Adopt);
+
+    std::fs::remove_file(&sidecar).unwrap();
+    std::fs::create_dir(&sidecar).unwrap();
+    assert!(check().contains("sign-in record can't be read"));
+    tokio::time::advance(READ_AGAIN_FOR).await;
+    assert!(
+        matches!(compat.verdict(&record), Verdict::Drain(reason) if reason.contains("launch digest"))
+    );
+}
+
 #[test]
 fn auth_plugins_only_paths_or_contents_can_change_in_place() {
     let a = facts("/plugins/anthropic-auth-1.2.3");
@@ -183,7 +212,7 @@ fn auth_plugins_missing_stale_or_corrupt_facts_keep_the_old_digest_rule() {
     let mut stale = record.clone();
     stale.holder.identity.start = "reused-pid".into();
     write(root.path(), &stale, &a);
-    assert!(read(root.path(), &record).is_none());
+    assert!(read(root.path(), &record).unwrap().is_none());
     assert!(matches!(
         compat(root.path(), &b).verdict(&record),
         Verdict::Drain(_)
@@ -197,7 +226,7 @@ fn auth_plugins_missing_stale_or_corrupt_facts_keep_the_old_digest_rule() {
         serde_json::to_vec(&corrupt).unwrap(),
     )
     .unwrap();
-    assert!(read(root.path(), &record).is_none());
+    assert!(read(root.path(), &record).unwrap().is_none());
 }
 
 #[test]
@@ -210,7 +239,10 @@ fn auth_plugins_sidecar_is_authoritative_in_both_update_directions() {
     assert_eq!(compat(root.path(), &b).verdict(&record), Verdict::Adopt);
     write(root.path(), &record, &b);
     assert_eq!(compat(root.path(), &b).verdict(&record), Verdict::Adopt);
-    assert!(read(root.path(), &record).unwrap().needs_update(&a));
+    assert!(read(root.path(), &record)
+        .unwrap()
+        .unwrap()
+        .needs_update(&a));
     assert_eq!(compat(root.path(), &a).verdict(&record), Verdict::Adopt);
     for key in a
         .as_object()
@@ -290,14 +322,14 @@ fn auth_plugins_pending_facts_force_a_check_even_when_the_target_digest_matches(
     let b = facts("b");
     let record = record(&a);
     write(root.path(), &record, &b);
-    let mut pending = read(root.path(), &record).unwrap();
+    let mut pending = read(root.path(), &record).unwrap().unwrap();
     pending.state = State::Pending;
     write_private_atomically(
         &path(root.path(), held::HOST_ID),
         &serde_json::to_vec(&pending).unwrap(),
     )
     .unwrap();
-    let pending = read(root.path(), &record).unwrap();
+    let pending = read(root.path(), &record).unwrap().unwrap();
     assert!(pending.needs_update(&a));
     assert!(pending.needs_update(&b));
     assert_eq!(compat(root.path(), &a).verdict(&record), Verdict::Adopt);

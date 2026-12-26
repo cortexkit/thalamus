@@ -8,9 +8,9 @@
 //! cleanup of expired preparations, holds that source's [`Gate`].
 
 use super::{
-    blocking, busy, clean, cleanup, exactly_one, internal, key_reply, opencode1, opencode2,
-    preflight, prepare, running, store_reply, stored_reply, Claim, Destination, Digests, Gate,
-    Prepared, Reply,
+    blocking, busy, clean, cleanup, deleted, exactly_one, internal, key_reply, opencode1,
+    opencode2, preflight, prepare, running, store_reply, stored_reply, Claim, Destination, Digests,
+    Gate, Prepared, Reply,
 };
 use crate::{
     runner::{
@@ -267,9 +267,14 @@ pub async fn serve_from(
         if let Err(refusal) = opencode2::resolve(location, root) {
             return fail(runner, &request, &dest, &digest, &id, refusal);
         }
-        let store = location.to_owned();
-        (gate, opencode1_store) =
-            blocking(gate, move || opencode1::is_source(&store).then_some(store)).await?;
+        let (store, chat) = (location.to_owned(), native.clone());
+        let is_source;
+        (gate, is_source) = blocking(gate, move || opencode1::is_source(&store, &chat)).await?;
+        match is_source {
+            Ok(true) => opencode1_store = Some(location.to_owned()),
+            Ok(false) => {}
+            Err(refusal) => return fail(runner, &request, &dest, &digest, &id, refusal),
+        }
     }
     if let Some(store) = opencode1_store {
         let work = opencode1::Work {
@@ -308,15 +313,23 @@ pub async fn serve_from(
         request.tag_floor,
     );
     let (_gate, outcome) = blocking(gate, move || {
-        prepare(
+        let location = location.as_deref();
+        let sealed = prepare(
             hosts.as_ref(),
             &stage,
             &root,
-            location.as_deref(),
+            location,
             &native,
             floor,
             before_check,
-        )
+        )?;
+        // The chat can go on in OpenCode 1 meanwhile, which OpenCode 2's tables don't show.
+        if let Some(store) = location.filter(|_| stage.harness == "opencode2") {
+            if opencode1::is_source(store, &native)? {
+                return Err(super::source_changed());
+            }
+        }
+        Ok(sealed)
     })
     .await?;
     finish(runner, &request, &dest, &digest, &id, outcome)
@@ -697,10 +710,10 @@ pub(in crate::runner::import) async fn discard(runner: &Runner, id: &str) -> Rep
 
 impl Runner {
     /// One bounded cleanup pass: end the preparations that expired or were abandoned,
-    /// remove the staging of ended or released preparations, and retry removal of
-    /// committed direct-install staging. Each queue is limited to [`CLEANUP_BATCH`]
-    /// per pass; a source whose gate is held is skipped. Returns how many staging
-    /// folders were cleaned.
+    /// remove the staging of ended or released preparations, retry removal of committed
+    /// direct-install staging, and remove what deleted chats' imports left. Each staging
+    /// queue is limited to [`CLEANUP_BATCH`] per pass; a source whose gate is held is
+    /// skipped. Returns how many staging folders were cleaned.
     pub async fn clean_import_preparations(&self) -> usize {
         let Some(root) = self.harness_move_root.get() else {
             return 0;
@@ -731,6 +744,7 @@ impl Runner {
                 cleaned += removed;
             }
         }
+        deleted::sweep(self).await;
         cleaned + cleanup::sweep(self, root, now).await
     }
 

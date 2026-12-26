@@ -213,6 +213,7 @@ impl Runner {
         // Reservations carried over from an older image may not have a deadline.
         let deadline = match send.reconcile_deadline_ms {
             Some(deadline) => deadline,
+            None if self.held(reference) => u64::MAX,
             None => {
                 let deadline = self.now().saturating_add(DELIVERY_RECONCILE_WAIT_MS);
                 let mut send = send.clone();
@@ -223,7 +224,7 @@ impl Runner {
             }
         };
         let expired = self.now() >= deadline;
-        if !expired && !matches!(state, Idle | Ended) {
+        if !expired && !self.held(reference) && !matches!(state, Idle | Ended) {
             return Ok(Busy);
         }
         let proof = || {
@@ -237,6 +238,24 @@ impl Runner {
         if matches!(evidence, PromotionEvidence::Answered) {
             self.confirm_pi_promotion_in(reference, session, &send.run_id, resume)?;
             return Ok(state);
+        }
+        if self.held(reference) && !matches!(evidence, PromotionEvidence::Triggered) {
+            // Until the host has the resume prompt, it is the hold, not a missing
+            // host answer, that keeps this promotion from settling.
+            if send.reconcile_deadline_ms.is_some() {
+                self.store.write(reference, |tx| {
+                    if let Some(mut current) =
+                        tx.send::<SendRecord>(&send.send_id)?.filter(|current| {
+                            current.delivery_id == send.delivery_id && current.run_id == send.run_id
+                        })
+                    {
+                        current.reconcile_deadline_ms = None;
+                        tx.put_send(&current.send_id, &current)?;
+                    }
+                    Ok(())
+                })?;
+            }
+            return Ok(Busy);
         }
         if self.now() >= deadline
             || state == Ended
@@ -477,13 +496,39 @@ impl Runner {
         if !delivered {
             self.observe_locked(&session_ref, &mut guard).await;
         }
-        let session = self
-            .session(&session_ref)?
-            .ok_or_else(|| Refusal::transient("session record missing"))?;
-        let found = match self.existing_send(binding, Some(&session), &request.send_id)? {
-            None => Found::Answer(PromoteReply::NotQueued),
-            Some(send) => self.promotion_of(&session_ref, &session, send)?,
+        let find = || {
+            let session = self
+                .session(&session_ref)?
+                .ok_or_else(|| Refusal::transient("session record missing"))?;
+            let found = match self.existing_send(binding, Some(&session), &request.send_id)? {
+                None => Found::Answer(PromoteReply::NotQueued),
+                Some(send) => self.promotion_of(&session_ref, &session, send)?,
+            };
+            Ok::<_, Refusal>((session, found))
         };
+        let (mut session, mut found) = find()?;
+        if let Found::Promote(send, run_id) = &found {
+            let mimes = self.store.delivery_upload_types(&send.delivery_id)?;
+            if !mimes.is_empty() {
+                let run_id = run_id.clone();
+                let run: Option<RunRecord> =
+                    self.store.read(&session_ref, |tx| tx.run_state(&run_id))?;
+                let model = run.and_then(|run| run.model);
+                let taken = self
+                    .model_takes(&session_ref, &session, model.as_ref(), &mimes, &mut guard)
+                    .await?;
+                // The lock was given up to ask the host, so what is true of the send is read
+                // again.
+                (session, found) = find()?;
+                let same = matches!(&found, Found::Promote(_, now) if *now == run_id);
+                if !taken && same {
+                    // It keeps its place, and starts a turn on its own model.
+                    found = Found::Answer(PromoteReply::NotPromoted {
+                        reason: PromoteReason::Unknown(errors::MEDIA_UNSUPPORTED.into()),
+                    });
+                }
+            }
+        }
         let now = self.now();
         let kept = |reply: &PromoteReply| {
             json!({"send_id": request.send_id,

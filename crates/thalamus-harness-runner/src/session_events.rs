@@ -30,8 +30,11 @@ pub const EVENT_SUMMARIES: [&str; 4] = [
     "The program behind a chat, such as OpenCode, ends",
 ];
 /// The events also sent as live hints (`ck.{acct}.live.{module}.{event}.v1`).
-pub(crate) const TURN_EVENTS: [&str; 2] = ["turn_started", "turn_ended"];
+pub const TURN_EVENTS: [&str; 2] = ["turn_started", "turn_ended"];
 pub const DIGEST_HEADER: &str = "Ck-Content-Digest";
+/// The header that names a turn event's run, so that a reader can ask for that run's result.
+/// Model Runner's run events use the same name.
+pub const RUN_HEADER: &str = "run_id";
 #[derive(Clone, Copy)]
 pub struct Viewer<'a> {
     pub principal: Option<&'a subc_protocol::Principal>,
@@ -51,6 +54,8 @@ pub struct Notice {
     pub session_ref: String,
     pub agent: Option<String>,
     pub scope: Option<crate::management::SessionScope>,
+    /// The run whose start or end a turn event tells.
+    pub run_id: Option<String>,
 }
 impl Notice {
     pub fn fact(event_name: &str, event_key: String, body: String) -> Self {
@@ -65,6 +70,7 @@ impl Notice {
             session_ref: String::new(),
             agent: None,
             scope: None,
+            run_id: None,
         }
     }
 
@@ -112,6 +118,7 @@ impl Notice {
             session_ref,
             agent,
             scope,
+            run_id: None,
         })
     }
     pub fn new(
@@ -138,6 +145,14 @@ impl Notice {
             session_ref,
             agent,
             scope,
+            run_id: None,
+        }
+    }
+    /// The same notice, naming the run it tells of.
+    pub(crate) fn of_run(self, run_id: &str) -> Self {
+        Self {
+            run_id: Some(run_id.to_owned()),
+            ..self
         }
     }
     pub fn subject(&self, account: &str) -> Result<String, Error> {
@@ -187,6 +202,9 @@ impl Notice {
         if let Some(agent) = &self.agent {
             headers.insert("agent".into(), agent.clone());
         }
+        if let Some(run_id) = &self.run_id {
+            headers.insert(RUN_HEADER.into(), run_id.clone());
+        }
         headers
     }
 }
@@ -217,10 +235,11 @@ impl FailureReporter for TracingFailureReporter {
 #[derive(Default)]
 pub struct Buffer {
     notices: VecDeque<Notice>,
-    // Set while stored notices wait that the memory queue doesn't hold, because it was
-    // full when they arrived. Until a read of the store finds none left behind, every
-    // new notice waits in the store too, so none overtakes an older one.
-    spilled: bool,
+    // Set while stored notices may wait that the memory queue doesn't hold: it was full
+    // when they arrived, or the store couldn't be read when the module started. Until a
+    // read of the store finds none left behind, every new notice waits in the store too,
+    // so none overtakes an older one.
+    refill_owed: bool,
     // How many notices went to the store alone, so a read of the store can tell whether
     // one arrived while it ran and may be missing from what it read.
     spills: u64,
@@ -298,27 +317,37 @@ impl Publisher {
         failure_reporter: Arc<dyn FailureReporter>,
     ) -> Result<Arc<Self>, Error> {
         let bodies = Bodies::open(store)?;
+        // Before the queue is filled: what is in it goes out, however old it is.
+        let pruned = bodies.prune(crate::now().0);
         // Every queued notice's body is stored first, so bodies with no recorded publish
         // (the process stopped first, the memory queue had no room, or the publish mark
         // failed) are queued again, oldest first, ahead of new events. They keep their
         // original keys, so a consumer that deduplicates by key recognizes one the bus
         // did deliver. More than the queue holds wait in the store and are read back as
-        // the queue drains.
-        let notices: VecDeque<Notice> = match bodies.unpublished(BUFFER_CAPACITY) {
-            Ok(notices) => notices.into(),
+        // the queue drains. A read that fails says nothing about what waits there, so
+        // the worker owes the store another one before any newer notice goes out.
+        let mut reason = None;
+        let (notices, refill_owed) = match pruned.and_then(|_| bodies.unpublished(BUFFER_CAPACITY))
+        {
+            Ok(notices) => {
+                let full = notices.len() == BUFFER_CAPACITY;
+                (VecDeque::from(notices), full)
+            }
             Err(_) => {
+                reason = Some("body_replay_failed");
                 failure_reporter.report("body_replay_failed");
-                VecDeque::new()
+                (VecDeque::new(), true)
             }
         };
         let publisher = Arc::new(Self {
             bodies,
             snapshot: Snapshot {
                 queued: AtomicUsize::new(notices.len()),
+                reason: Mutex::new(reason),
                 ..Snapshot::default()
             },
             buffer: Mutex::new(Buffer {
-                spilled: notices.len() == BUFFER_CAPACITY,
+                refill_owed,
                 notices,
                 ..Buffer::default()
             }),
@@ -339,13 +368,7 @@ impl Publisher {
                     break;
                 };
                 if tokio::time::Instant::now() >= next_prune {
-                    let bodies = publisher.bodies.clone();
-                    if !tokio::task::spawn_blocking(move || bodies.prune(crate::now().0))
-                        .await
-                        .is_ok_and(|result| result.is_ok())
-                    {
-                        publisher.failure_reporter.report("body_prune_failed");
-                    }
+                    publisher.prune(crate::now().0).await;
                     next_prune = tokio::time::Instant::now() + Duration::from_secs(60);
                 }
                 let connection = tokio::time::timeout(BUS_TIMEOUT, bus.maintain())
@@ -360,7 +383,7 @@ impl Publisher {
                     publisher.failure_reporter.report(reason);
                 } else {
                     let buffer = publisher.buffer.lock().unwrap_or_else(|p| p.into_inner());
-                    if buffer.notices.is_empty() && !buffer.spilled {
+                    if buffer.notices.is_empty() && !buffer.refill_owed {
                         *publisher
                             .snapshot
                             .reason
@@ -438,12 +461,12 @@ impl Publisher {
     pub(crate) fn stores_in(&self, store: &Arc<cortexkit_store::SqliteStore>) -> bool {
         self.bodies.stored_in(store)
     }
-    /// Once the memory queue has drained, queue the stored notices it had no room for,
-    /// oldest first. False when the store could not be read.
+    /// Once the memory queue has drained, queue the stored notices it doesn't hold, in the
+    /// order they were stored. False when the store could not be read.
     async fn refill(&self) -> bool {
         let seen = {
             let buffer = self.buffer.lock().unwrap_or_else(|p| p.into_inner());
-            if !buffer.notices.is_empty() || !buffer.spilled {
+            if !buffer.notices.is_empty() || !buffer.refill_owed {
                 return true;
             }
             buffer.spills
@@ -453,6 +476,11 @@ impl Publisher {
         let Ok(Ok(stored)) =
             tokio::task::spawn_blocking(move || bodies.unpublished(capacity)).await
         else {
+            *self
+                .snapshot
+                .reason
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = Some("body_replay_failed");
             self.failure_reporter.report("body_replay_failed");
             return false;
         };
@@ -460,11 +488,28 @@ impl Publisher {
         // Notices stay in the store while more wait there than the queue holds, or when one
         // was stored while the read ran and may be missing from it: a later notice must
         // not go out ahead of it.
-        buffer.spilled = stored.len() == capacity || buffer.spills != seen;
+        buffer.refill_owed = stored.len() == capacity || buffer.spills != seen;
         buffer.notices.extend(stored);
         self.snapshot
             .queued
             .store(buffer.notices.len(), Ordering::Relaxed);
+        true
+    }
+    /// Drop the events whose time is over, also from the queue: one that is published without
+    /// its body would be stored again, as new. False when the store refused it.
+    async fn prune(&self, now: u64) -> bool {
+        let bodies = self.bodies.clone();
+        let Ok(Ok(expired)) = tokio::task::spawn_blocking(move || bodies.prune(now)).await else {
+            self.failure_reporter.report("body_prune_failed");
+            return false;
+        };
+        if expired.is_empty() {
+            return true;
+        }
+        let mut buffer = self.buffer.lock().unwrap_or_else(|p| p.into_inner());
+        let notices = &mut buffer.notices;
+        notices.retain(|notice| !expired.contains(&notice.event_key));
+        self.snapshot.queued.store(notices.len(), Ordering::Relaxed);
         true
     }
     pub(crate) async fn flush_one(&self, bus: &dyn Bus) {
@@ -500,7 +545,7 @@ impl Publisher {
                 self.snapshot.queued.store(buffer.notices.len(), Ordering::Relaxed);
             }
             tracing::debug!(target: "session_events", reason = "step_seq_not_increasing", "step hint dropped");
-            if !buffer.notices.is_empty() || buffer.spilled {
+            if !buffer.notices.is_empty() || buffer.refill_owed {
                 self.notify.notify_one();
             }
             true
@@ -523,6 +568,9 @@ impl Publisher {
                 .await
                 .map_err(|_| "body_store_failed")?
                 .map_err(|_| "body_store_failed")?;
+            let Some(notice) = notice else {
+                return Ok(false);
+            };
             match tokio::time::timeout(BUS_TIMEOUT, bus.publish(&notice)).await {
                 Ok(result) => result?,
                 Err(_) => return Err("publish_timeout"),
@@ -545,12 +593,19 @@ impl Publisher {
             .await
             .map_err(|_| "body_store_failed")?
             .map_err(|_| "body_store_failed")?;
-            Ok(())
+            Ok(true)
         }
         .await;
+        if result == Ok(false) {
+            // It waited for more than a day since the last maintenance pass, which drops it.
+            if self.prune(crate::now().0).await {
+                self.notify.notify_one();
+            }
+            return;
+        }
         let mut buffer = self.buffer.lock().unwrap_or_else(|p| p.into_inner());
         match result {
-            Ok(()) => {
+            Ok(_) => {
                 if buffer
                     .notices
                     .front()
@@ -567,7 +622,7 @@ impl Publisher {
                     .reason
                     .lock()
                     .unwrap_or_else(|p| p.into_inner()) = None;
-                if !buffer.notices.is_empty() || buffer.spilled {
+                if !buffer.notices.is_empty() || buffer.refill_owed {
                     self.notify.notify_one();
                 }
             }
@@ -616,8 +671,8 @@ impl Staged<'_> {
         } = self;
         let mut refused = 0;
         for (notice, stored) in notices {
-            if stored && (buffer.spilled || buffer.notices.len() == publisher.capacity) {
-                buffer.spilled = true;
+            if stored && (buffer.refill_owed || buffer.notices.len() == publisher.capacity) {
+                buffer.refill_owed = true;
                 buffer.spills = buffer.spills.wrapping_add(1);
             } else {
                 if buffer.notices.len() == publisher.capacity {
