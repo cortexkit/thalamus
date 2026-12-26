@@ -563,6 +563,30 @@ fn media_size_boundary_moves_as_given_including_legacy_absence() {
     }
 }
 
+/// A chat that came back from a backup has a new history line, and the rows of the one before are
+/// deleted in several writes. A move or a backup between two of them takes the new line alone.
+#[test]
+fn leaves_out_a_line_that_is_being_deleted() {
+    let mut source = store();
+    let source = source.transaction().unwrap();
+    let reference = seed(&source, "claude-code");
+    let whole = snapshot(&source, &reference).unwrap();
+    for sql in [
+        "INSERT INTO harness_runner_lineage(session_ref,lineage,entry_count,host_count,last_mid) VALUES (?1,'left-line',2,2,'user')",
+        "INSERT INTO harness_runner_window VALUES (?1,'left-line',2,0,NULL,1)",
+        "INSERT INTO harness_runner_entry VALUES (?1,'left-line',2,'user',20,'user',NULL,'host','host-digest','entry-digest','old-run','turn',NULL,1,16,NULL)",
+        "INSERT INTO harness_runner_entry_part VALUES (?1,'left-line','user',0,'p0',0,'part-digest')",
+    ] {
+        source.execute(sql, [&reference]).unwrap();
+        assert!(snapshot(&source, &reference).unwrap() == whole, "{sql}");
+    }
+    for table in ["window", "entry_part", "entry", "lineage"] {
+        let sql = format!("DELETE FROM harness_runner_{table} WHERE lineage='left-line'");
+        assert_eq!(source.execute(&sql, []).unwrap(), 1);
+        assert!(snapshot(&source, &reference).unwrap() == whole, "{sql}");
+    }
+}
+
 #[test]
 fn refuses_unknown_version_and_dangling_reference_without_staging() {
     let mut source = store();

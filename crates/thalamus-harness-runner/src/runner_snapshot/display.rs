@@ -332,6 +332,8 @@ pub(crate) fn visit_reply_methods(
          WHERE f.session_ref=?1 AND f.kind='reply_method' AND EXISTS (
             SELECT 1 FROM harness_runner_entry AS e
             WHERE e.session_ref=f.session_ref AND e.mid=f.id AND e.role='assistant' AND e.origin='host'
+            AND e.lineage=(SELECT json_extract(record,'$.lineage')
+                FROM harness_runner_session WHERE session_ref=?1)
          ) ORDER BY f.id",
     )?;
     let mut rows = query.query(params![reference, FACT_BYTES as i64])?;
@@ -363,6 +365,8 @@ fn visit_local_reply_methods(
         "SELECT e.mid,e.ordinal,e.run_id FROM harness_runner_entry AS e
          JOIN harness_runner_run AS r ON r.session_ref=e.session_ref AND r.run_id=e.run_id
          WHERE e.session_ref=?1 AND e.role='assistant' AND e.origin='host'
+         AND e.lineage=(SELECT json_extract(record,'$.lineage')
+             FROM harness_runner_session WHERE session_ref=?1)
          AND (json_type(r.summary,'$.reply_method')='text'
               OR json_type(r.summary,'$.reply_method_steps')='array')
          AND NOT EXISTS (SELECT 1 FROM harness_runner_imported_display AS f
