@@ -152,16 +152,22 @@ fn seed(tx: &Transaction<'_>, harness: &str) -> String {
 fn the_sends_of_the_moved_messages_are_those_of_the_whole_visit() {
     let compare = |tx: &Connection, reference: &str| {
         let mut whole = BTreeMap::<String, Vec<(String, bool)>>::new();
-        display::visit_translation(tx, reference, true, |kind, id, value, replace, element| {
-            if kind == "message" {
-                let kept = whole.entry(id.to_owned()).or_default();
-                if replace {
-                    kept.clear();
+        display::visit_translation(
+            tx,
+            reference,
+            true,
+            false,
+            |kind, id, value, replace, element| {
+                if kind == "message" {
+                    let kept = whole.entry(id.to_owned()).or_default();
+                    if replace {
+                        kept.clear();
+                    }
+                    kept.push((value, element));
                 }
-                kept.push((value, element));
-            }
-            Ok(())
-        })
+                Ok(())
+            },
+        )
         .unwrap();
         let moved = |mids: &[&str]| {
             let mut found = BTreeMap::<String, Vec<(String, bool)>>::new();
@@ -288,6 +294,98 @@ fn reply_method_snapshot_carries_only_the_source_assistant_fact() {
             rows::Cell::Text("{}".into()),
         ]);
     assert!(display::validate(&invalid).is_err());
+}
+
+#[test]
+fn turn_end_stamp_snapshot_preserves_null_and_legacy_bytes() {
+    let mut source = store();
+    let source = source.transaction().unwrap();
+    let reference = seed(&source, crate::runner::host::CLAUDE_CODE);
+    let legacy = snapshot(&source, &reference).unwrap();
+    let put = |mid, word: Value| {
+        source
+            .execute(
+                "INSERT INTO harness_runner_imported_display VALUES (?1,'turn_end_word',?2,?3)",
+                params![reference, mid, word.to_string()],
+            )
+            .unwrap();
+    };
+    put("null-word", Value::Null);
+    put("invalid-word", json!(" "));
+    source.execute(
+        "UPDATE harness_runner_moved_message SET beside=json_set(beside,'$.turn_end_word','sent') WHERE session_ref=?1 AND mid='reply'",
+        [&reference],
+    ).unwrap();
+    assert_eq!(snapshot(&source, &reference).unwrap(), legacy);
+    let bytes = snapshot_with_parts(&source, &reference, None, None, true).unwrap();
+
+    let mut receiver = store();
+    let target = receiver.transaction().unwrap();
+    apply(&target, &bytes).unwrap();
+    write_session(
+        &target,
+        &reference,
+        &json!({"harness":"claude-code","session":NATIVE,"lineage":"destination-line"}),
+    );
+    assert!(take_pending(&target, &reference).unwrap());
+    let tx = Tx::detached(&target, &reference);
+    assert_eq!(
+        tx.imported_display::<Value>("turn_end_word", "reply")
+            .unwrap(),
+        Some(json!("sent"))
+    );
+    assert_eq!(
+        tx.imported_display::<Value>("turn_end_word", "null-word")
+            .unwrap(),
+        Some(Value::Null)
+    );
+    assert_eq!(
+        tx.imported_display::<Value>("turn_end_word", "invalid-word")
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        tx.imported_display::<Value>("turn_end_word", "user")
+            .unwrap(),
+        None
+    );
+}
+
+/// A build from before sealed parts takes the snapshot versions 1 to 3 and refuses any other. It
+/// would take in a chat with sealed messages without them, so the version has to stop it.
+#[test]
+fn an_older_build_refuses_a_chat_whose_older_messages_are_sealed() {
+    use crate::runner::store::closed_parts::carried::OwnPart;
+    use thalamus_harness_archive::HARNESSES;
+
+    const OLDER_BUILD_TAKES: std::ops::RangeInclusive<u64> = 1..=3;
+    let earlier = json!([{
+        "store": HARNESSES, "locator": "p1.00000000000000aa.identity",
+        "incarnation": "incarnation", "position": "position", "first": 1, "tag_before": 0,
+        "through": {"ordinal": 1, "mid": "before-cut", "tag_checkpoint": 80},
+    }]);
+    let sealed = SealedHistory {
+        first: 2,
+        undo_floor: 1,
+        earlier: serde_json::from_value(earlier).unwrap(),
+        given: Vec::new(),
+        own: OwnPart {
+            part: "part_own".into(),
+            first: 2,
+            tag_before: 80,
+            reference: None,
+        },
+    };
+    let mut source = store();
+    let source = source.transaction().unwrap();
+    let reference = seed(&source, crate::runner::host::PI);
+    let version = |history: Option<SealedHistory>| {
+        let bytes = snapshot_with_parts(&source, &reference, None, history, false).unwrap();
+        let written: Value = serde_json::from_slice(&bytes).unwrap();
+        written["version"].as_u64().unwrap()
+    };
+    assert!(OLDER_BUILD_TAKES.contains(&version(None)));
+    assert!(!OLDER_BUILD_TAKES.contains(&version(Some(sealed))));
 }
 
 fn round_trip(harness: &str) {
@@ -523,6 +621,30 @@ fn media_size_boundary_moves_as_given_including_legacy_absence() {
             saved.get("media_size_boundary").and_then(Value::as_i64),
             boundary
         );
+    }
+}
+
+/// A chat that came back from a backup has a new history line, and the rows of the one before are
+/// deleted in several writes. A move or a backup between two of them takes the new line alone.
+#[test]
+fn leaves_out_a_line_that_is_being_deleted() {
+    let mut source = store();
+    let source = source.transaction().unwrap();
+    let reference = seed(&source, "claude-code");
+    let whole = snapshot(&source, &reference).unwrap();
+    for sql in [
+        "INSERT INTO harness_runner_lineage(session_ref,lineage,entry_count,host_count,last_mid) VALUES (?1,'left-line',2,2,'user')",
+        "INSERT INTO harness_runner_window VALUES (?1,'left-line',2,0,NULL,1)",
+        "INSERT INTO harness_runner_entry VALUES (?1,'left-line',2,'user',20,'user',NULL,'host','host-digest','entry-digest','old-run','turn',NULL,1,16,NULL)",
+        "INSERT INTO harness_runner_entry_part VALUES (?1,'left-line','user',0,'p0',0,'part-digest')",
+    ] {
+        source.execute(sql, [&reference]).unwrap();
+        assert!(snapshot(&source, &reference).unwrap() == whole, "{sql}");
+    }
+    for table in ["window", "entry_part", "entry", "lineage"] {
+        let sql = format!("DELETE FROM harness_runner_{table} WHERE lineage='left-line'");
+        assert_eq!(source.execute(&sql, []).unwrap(), 1);
+        assert!(snapshot(&source, &reference).unwrap() == whole, "{sql}");
     }
 }
 

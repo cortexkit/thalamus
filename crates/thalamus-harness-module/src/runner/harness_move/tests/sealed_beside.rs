@@ -58,7 +58,7 @@ fn calls_of(row: &Value) -> Vec<(String, u64)> {
 /// Two turns in use after the border. A module wrote the first one's prompt, which has a photo.
 /// An app sent the second one's, in which a module replaced a word; it is one ended run, whose second call failed, and a module's
 /// notice went out with the result of its first.
-async fn chat_with_records(shape: Shape) -> (World, Rig) {
+pub(super) async fn chat_with_records(shape: Shape) -> (World, Rig) {
     let turn = per_turn(shape);
     let mut rows = chat(shape, 9);
     for row in &mut rows[8 * turn..] {
@@ -396,6 +396,65 @@ fn moved_rows(world: &World, session: &str) -> i64 {
             )
         })
         .unwrap()
+}
+
+#[tokio::test]
+async fn turn_end_stamp_survives_a_harness_change_there_and_back_with_switch_off() {
+    let (system, tools) = surface();
+    let from = Shape::Opencode2;
+    let to = Shape::ClaudeCode;
+    let (mut world, mut first) = chat_with_records(from).await;
+    first.runner = world.runner();
+    let first_reply = seed_turn_end_stamps(&first);
+
+    let moved = move_chat(&mut world, &mut first, "one", to.harness()).await;
+    let used = border_of(&moved.frozen) + 1;
+    assert!(first_reply >= used);
+    let mut second = chat_at(&world, &first, to, &moved.intent, &moved.view);
+    second.step(&system, &tools).await;
+    assert_turn_end_stamps(&second, used).await;
+
+    take_turns(&mut second, 1).await;
+    let back = move_chat(&mut world, &mut second, "two", from.harness()).await;
+    let mut third = chat_at(&world, &second, from, &back.intent, &back.view);
+    third.step(&system, &tools).await;
+    assert_turn_end_stamps(&third, used).await;
+}
+
+pub(super) fn seed_turn_end_stamps(rig: &Rig) -> u64 {
+    rig.runner.store.write(&rig.key, |tx| {
+        let boundary: u64 = tx.tx.query_row(
+            "SELECT MIN(ordinal) FROM harness_runner_entry WHERE session_ref=?1 AND run_id=?2 AND role='assistant'",
+            rusqlite::params![rig.key, RUN], |row| crate::sqlite_integer::read_u64(row, 0),
+        )?;
+        let stamp = json!({"start":"sent","changes":[{"after_ordinal":boundary,"word":null}]});
+        tx.tx.execute("UPDATE harness_runner_run SET summary=json_set(summary,'$.turn_end_stamp',json(?3)) WHERE session_ref=?1 AND run_id=?2",
+            rusqlite::params![rig.key, RUN, stamp.to_string()])?;
+        Ok(boundary)
+    }).unwrap()
+}
+
+pub(super) async fn assert_turn_end_stamps(rig: &Rig, from_ordinal: u64) {
+    rig.runner.set_turn_end_stamps(true);
+    let page = dispatch(
+        &rig.runner,
+        &owner_of(rig),
+        "session.read",
+        json!({
+            "from_ordinal":from_ordinal,"include_turn_end_word":true,"limit":100,
+        }),
+    )
+    .await
+    .unwrap();
+    rig.runner.set_turn_end_stamps(false);
+    let words: Vec<_> = page["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| row.get("turn_end_word"))
+        .collect();
+    // The turn has three replies, and the word was taken back after the first.
+    assert_eq!(words, [&json!("sent"), &Value::Null, &Value::Null]);
 }
 
 /// The messages in use read alike on the other harness and back on the first, also once they

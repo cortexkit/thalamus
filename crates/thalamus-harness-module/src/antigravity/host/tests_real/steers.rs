@@ -236,9 +236,7 @@ pub(super) fn session_of(module: &Module, binding: &Binding) -> Arc<Session> {
 /// The billing rows of the model steps of `run`.
 fn billed(module: &Module, run: &Value) -> i64 {
     module
-        .runner
         .payer()
-        .unwrap()
         .store()
         .with_read(|db| {
             db.query_row(

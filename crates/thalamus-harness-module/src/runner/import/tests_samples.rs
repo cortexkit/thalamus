@@ -440,7 +440,8 @@ async fn refused_install(f: &stand_in::Fixture, project: &Path, installed: &Valu
     let params: app::Install = serde_json::from_value(op["params"].clone()).unwrap();
     let digest = app::request_digest(&params).unwrap();
     // Install classifies the staged copy. Truncate it after the header to fail the
-    // rest of that read without racing a writer or changing the source journal.
+    // rest of that read without racing a writer or changing the source journal. A copy that
+    // couldn't be read says nothing about the chat: the same question succeeds later.
     let image = f
         ._dir
         .path()
@@ -448,7 +449,16 @@ async fn refused_install(f: &stand_in::Fixture, project: &Path, installed: &Valu
         .join(digest)
         .join("image");
     let _truncate = TruncateAfterHeader::arm(image);
-    refusals.push(refusal(&op, management(f, &op).await));
+    assert_eq!(
+        management(f, &op).await.unwrap_err().code,
+        "host_unavailable"
+    );
+    // Readers still meet this answer, for a chat whose stored messages can't be decoded.
+    refusals.push(json!({"method": op["method"], "reply": {
+        "code": "unsupported",
+        "message": "the source chat cannot be imported",
+        "detail": {"code": "unreadable", "entry": null},
+    }}));
 
     let op = install("second-key", CHAT);
     let already = refusal(&op, management(f, &op).await);
@@ -884,9 +894,7 @@ async fn import_record_listing_samples_v2_3() {
 #[tokio::test]
 async fn import_record_converted_samples_v4() {
     use crate::runner_tests::runner_import_install_tests::Hosts;
-    use thalamus_harness_runner::test_assembly::{
-        use_module_assembly, ModuleAssembly, TEST_MOVE_FALLBACKS,
-    };
+    use thalamus_harness_runner::test_assembly::{use_module_assembly, ModuleAssembly};
 
     const CHILD: &str = "THALAMUS_TEST_IMPORT_CONVERTED_V3_CHILD";
     let Some(root) = std::env::var_os(CHILD) else {
@@ -931,7 +939,6 @@ async fn import_record_converted_samples_v4() {
     use_module_assembly(ModuleAssembly {
         adapters: crate::runner_assembly::adapters(),
         move_hosts: |_| Box::new(Hosts::default()),
-        fallbacks: TEST_MOVE_FALLBACKS,
     });
     let f = fixture_for("opencode2");
     f.runner.set_harness_move_root(f._dir.path().to_owned());
@@ -1024,13 +1031,9 @@ async fn import_record_opencode1_samples_v3() {
     record_opencode1_samples(3).await;
 }
 
-async fn record_opencode1_samples(set: u8) {
-    use crate::runner::{import::install::free_bytes_for_test, move_hosts::NotConverted};
-    use crate::runner_tests::runner_import_install_tests::Hosts;
-    use thalamus_harness_runner::test_assembly::{
-        use_module_assembly, ModuleAssembly, TEST_MOVE_FALLBACKS,
-    };
-
+/// The folder of the process that records the set, with an empty store of OpenCode 1. `None`
+/// in the test's own process, after the other one has ended.
+fn opencode1_recorder(set: u8) -> Option<(std::path::PathBuf, rusqlite::Connection)> {
     const CHILD: &str = "THALAMUS_TEST_IMPORT_OPENCODE1_CHILD";
     let Some(root) = std::env::var_os(CHILD) else {
         let isolated = tempfile::tempdir().unwrap();
@@ -1045,12 +1048,161 @@ async fn record_opencode1_samples(set: u8) {
             .status()
             .unwrap();
         assert!(status.success() && root.join("checked").is_file());
+        return None;
+    };
+    let root = std::path::PathBuf::from(root);
+    let folder = root.join("opencode");
+    fs::create_dir_all(&folder).unwrap();
+    let conn = store::create(&folder.join("opencode.db"), store::SCHEMA_1_19);
+    Some((root, conn))
+}
+
+/// Hosts whose converter is [`shared_converter`].
+fn use_converting_hosts() {
+    use crate::runner_tests::runner_import_install_tests::Hosts;
+    use thalamus_harness_runner::test_assembly::{use_module_assembly, ModuleAssembly};
+    use_module_assembly(ModuleAssembly {
+        adapters: crate::runner_assembly::adapters(),
+        move_hosts: |_| Box::new(Hosts::converting(shared_converter())),
+    });
+}
+
+fn check_opencode1_samples(set: u8, root: &Path, recording: Recording) {
+    let vectors = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(format!("test-vectors/thalamus-import-opencode1-v{set}"));
+    let output = format!("THALAMUS_TEST_IMPORT_OPENCODE1_V{set}_DIR");
+    publish_or_check(&vectors, recording, &output);
+    fs::write(root.join("checked"), []).unwrap();
+}
+
+/// OpenCode 2 has converted the store, and the person went on in OpenCode 1: with a chat that
+/// OpenCode 2 has as it was then, and with one that it doesn't know.
+#[tokio::test(start_paused = true)]
+async fn import_record_opencode1_samples_v4() {
+    let Some((root, conn)) = opencode1_recorder(4) else {
         return;
     };
-    let root = Path::new(&root);
-    let path = root.join("opencode").join("opencode.db");
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let conn = store::create(&path, store::SCHEMA_1_19);
+    const NOT_CONVERTED: &str = "ses_0a11b22c3ffeExample000001";
+    const WENT_ON: &str = "ses_0a11b22c3ffeExample000002";
+    const AS_CONVERTED: &str = "ses_0a11b22c3ffeExample000003";
+    const CONVERTED: i64 = 1_796_720_000_000;
+    let add = |id: &str, title: &str, updated: i64| {
+        store::chat(&conn, id, title, "1.19.6", updated);
+        store::turns(&conn, id, 2);
+        conn.execute(
+            "UPDATE message SET time_created=time_created+?2, time_updated=time_updated+?2
+             WHERE session_id=?1",
+            rusqlite::params![id, updated - 60_000],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE session SET directory='/home/example/work/sample', time_created=?2 WHERE id=?1",
+            rusqlite::params![id, updated - 60_000],
+        )
+        .unwrap();
+    };
+    add(WENT_ON, "Review the example", CONVERTED - 2_000_000);
+    add(AS_CONVERTED, "Name the example", CONVERTED - 1_000_000);
+    store::open_opencode_2(&conn);
+    conn.execute(
+        "UPDATE kv SET time_created=?1, time_updated=?1",
+        [CONVERTED],
+    )
+    .unwrap();
+    store::go_on(&conn, WENT_ON, CONVERTED + 1_000_000);
+    add(
+        NOT_CONVERTED,
+        "Write another example",
+        CONVERTED + 4_000_000,
+    );
+    drop(conn);
+    use_converting_hosts();
+    let fixture = || {
+        let f = fixture_for("opencode2");
+        f.runner.set_harness_move_root(f._dir.path().to_owned());
+        f.clock.store(1_797_523_200_000, Ordering::SeqCst);
+        f
+    };
+    let mut recording = Recording::new();
+    let list = request(app::LIST_SOURCES, json!({"harness":"opencode2"}));
+    let mut listed = management(&fixture(), &list).await.unwrap();
+    listed["source"]["location"] = json!("/home/example/.local/share/opencode/opencode.db");
+    let rows: Vec<_> = listed["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| (row["session"].as_str().unwrap(), row.get("read_from")))
+        .collect();
+    let from_1 = json!("opencode1");
+    assert_eq!(
+        rows,
+        [
+            (NOT_CONVERTED, None),
+            (WENT_ON, Some(&from_1)),
+            (AS_CONVERTED, None)
+        ]
+    );
+    record_json(&mut recording, "list-sources.request.json", &list);
+    record_json(
+        &mut recording,
+        "list-sources.reply.json",
+        &json!({"result":listed}),
+    );
+    for (chat, messages, names) in [
+        (
+            NOT_CONVERTED,
+            4,
+            [
+                "not-converted-install.request.json",
+                "not-converted-install.reply.json",
+                "not-converted-list-page.request.json",
+                "not-converted-list-page.reply.json",
+            ],
+        ),
+        (
+            WENT_ON,
+            6,
+            [
+                "went-on-install.request.json",
+                "went-on-install.reply.json",
+                "went-on-list-page.request.json",
+                "went-on-list-page.reply.json",
+            ],
+        ),
+    ] {
+        // The stand-in host has room for one chat.
+        let f = fixture();
+        let mut install = request(
+            app::PREPARE,
+            json!({"request_key":format!("prepare-{chat}"),"import_id":"import-example",
+                   "tag_floor":FLOOR,"source":{"harness":"opencode2","session":chat}}),
+        );
+        let ready = management(&f, &install).await.unwrap();
+        install["method"] = json!(app::INSTALL);
+        install["params"]["request_key"] = json!(format!("install-{chat}"));
+        install["params"]["prepare_id"] = ready["prepared"]["prepare_id"].clone();
+        let installed = management(&f, &install).await.unwrap();
+        assert_eq!(installed["installed"]["list"]["messages"], messages);
+        let page = request(
+            LIST_PAGE,
+            json!({"list_id":installed["installed"]["list"]["id"],"offset":0,"limit":65536}),
+        );
+        let answer = call(&f.runner, &page).await.unwrap();
+        let bodies = [install, json!({"result":installed}), page, answer];
+        for (name, body) in names.into_iter().zip(&bodies) {
+            record_json(&mut recording, name, body);
+        }
+    }
+    check_opencode1_samples(4, &root, recording);
+}
+
+async fn record_opencode1_samples(set: u8) {
+    use crate::runner::{import::install::free_bytes_for_test, move_hosts::NotConverted};
+
+    let Some((root, conn)) = opencode1_recorder(set) else {
+        return;
+    };
+    let path = root.join("opencode/opencode.db");
     const NEWEST: &str = "ses_0a11b22c3ffeExample000001";
     const SECOND: &str = "ses_0a11b22c3ffeExample000002";
     const OLD: &str = "ses_0a11b22c3ffeExample000003";
@@ -1084,11 +1236,7 @@ async fn record_opencode1_samples(set: u8) {
     )
     .unwrap();
     drop(conn);
-    use_module_assembly(ModuleAssembly {
-        adapters: crate::runner_assembly::adapters(),
-        move_hosts: |_| Box::new(Hosts::converting(shared_converter())),
-        fallbacks: TEST_MOVE_FALLBACKS,
-    });
+    use_converting_hosts();
     let converter = shared_converter();
     let f = fixture_for("opencode2");
     f.runner.set_harness_move_root(f._dir.path().to_owned());
@@ -1215,9 +1363,5 @@ async fn record_opencode1_samples(set: u8) {
     record_json(&mut recording, "list-page.request.json", &page);
     record_json(&mut recording, "list-page.reply.json", &answer);
 
-    let vectors = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join(format!("test-vectors/thalamus-import-opencode1-v{set}"));
-    let output = format!("THALAMUS_TEST_IMPORT_OPENCODE1_V{set}_DIR");
-    publish_or_check(&vectors, recording, &output);
-    fs::write(root.join("checked"), []).unwrap();
+    check_opencode1_samples(set, &root, recording);
 }

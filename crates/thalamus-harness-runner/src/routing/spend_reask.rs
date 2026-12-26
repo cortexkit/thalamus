@@ -5,6 +5,8 @@ use rusqlite::{params, Connection};
 
 pub(crate) enum Reasked {
     Denied(cortexkit_role_budget::SpendLimitReached),
+    /// Asking again would bring the same answer, so the paused run ends with this error.
+    Ended(Box<cortexkit_role_llm_runner::run::RunError>),
     Chosen(Box<ReaskedChoice>),
 }
 
@@ -132,6 +134,17 @@ impl Relay {
             || matches!(&answer, Some((_, Err(CallFailure::Refused(body)))) if body["code"].is_string()));
         let (module, answer) = answer?;
         let denied = |code: &str, detail: &Value| {
+            if let Some(cause) = placement_changed(code, detail["reason"].as_str()) {
+                let refused = AccountEvent::Refused {
+                    code: code.to_owned(),
+                    provider_code: run_error_code(code),
+                    retry_after_secs: None,
+                    limit_window: None,
+                    cause: Some(cause),
+                    withheld: true,
+                };
+                return Some(Reasked::Ended(Box::new(refused.run_error())));
+            }
             (code == cortexkit_role_budget::SPEND_LIMIT_REACHED)
                 .then(|| {
                     serde_json::from_value(detail.clone())
@@ -202,7 +215,7 @@ impl Relay {
         Some(Reasked::Chosen(Box::new(ReaskedChoice {
             admitted: Admitted {
                 id: id.into(),
-                chosen_at: self.outbox.now_ms(),
+                chosen_at: crate::now().0,
                 used: continuation.is_some(),
                 model_retirement: Default::default(),
                 side: false,

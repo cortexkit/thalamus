@@ -157,11 +157,17 @@ async fn write_from(
         tag: border.tag_checkpoint,
     });
     let mut from = after.map_or(1, |border| border.ordinal + 1);
+    let stamps = runner.serves_turn_end_stamps();
     while from <= newest.0 {
         let mut page = runner
             .in_use_page(history, from, PAGE, PAGE_BYTES, base)
             .await?;
         leave_out_carried_notes(runner, reference, &mut page.messages)?;
+        if !stamps {
+            for message in &mut page.messages {
+                message.message.facts.remove("turn_end_word");
+            }
+        }
         base = page.next;
         from = page
             .next
