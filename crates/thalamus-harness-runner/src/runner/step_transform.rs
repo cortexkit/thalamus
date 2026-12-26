@@ -9,11 +9,12 @@
 //! A plan subscribing any other hook, or a `pre_tool` phase that asks a person, is refused by
 //! name, so a provider never believes a hook runs that this runner doesn't call.
 use super::Refusal;
-use crate::compaction::client::Client;
+use crate::compaction::client::{self, Client};
 use crate::neutral::provider::Route;
 use cortexkit_role_llm_runner::errors;
 use cortexkit_role_step_transform_provider::{
     answer::HookAnswer,
+    errors::runner_codes::PLAN_STEP_TRANSFORM_ITEMS,
     grant::UserGrant,
     subscription::{
         check_item_with_optional_preset, Declaration, DeclareRequest, Hook, Phase, Subscription,
@@ -136,15 +137,13 @@ pub(crate) async fn admit(
         }
         let answer = client
             .step_transform("transform.declare", &request, DECLARE_BUDGET)
-            .await
-            .map_err(|_| unavailable(&item.provider))?;
-        let declaration: Declaration =
-            serde_json::from_value(answer).map_err(|_| unavailable(&item.provider))?;
+            .await;
+        let declaration = declared(index, &item.provider, answer)?;
         check_item_with_optional_preset(
             index,
             &item.provider,
             item.preset.as_deref(),
-            Some(&declaration),
+            declaration.as_ref(),
             &item.subscriptions,
             reduction_owner,
             grants,
@@ -161,11 +160,59 @@ pub(crate) async fn admit(
     Ok(())
 }
 
-/// A provider that can't be reached, doesn't answer `transform.declare` in time, or
-/// answers something that isn't a declaration: the step item, a required plan item, could
-/// not be fetched. Refused `fetch_unavailable`, the code for any plan item whose provider
-/// didn't answer at admission (a tool provider's catalog, say), which a caller retries: a
-/// provider that is restarting answers a moment later.
+/// What the provider of plan item `index` answered `transform.declare`: its declaration, or
+/// `None` when it doesn't know the item's preset. Asking the same again can't change any
+/// other refusal of the provider's, so it refuses the plan and says what the provider said;
+/// so does an answer that isn't a declaration.
+fn declared(
+    index: usize,
+    provider: &str,
+    answer: Result<Value, client::Error>,
+) -> Result<Option<Declaration>, Refusal> {
+    let (code, message) = match answer {
+        Ok(answer) => match serde_json::from_value(answer) {
+            Ok(declaration) => return Ok(Some(declaration)),
+            Err(error) => ("invalid_declaration".to_owned(), error.to_string()),
+        },
+        Err(client::Error::Refused {
+            code,
+            message,
+            detail,
+        }) => {
+            let field = detail.as_ref().and_then(|detail| detail.get("field"));
+            if code == errors::INVALID_PARAMS && field.is_some_and(|field| field == "preset") {
+                return Ok(None);
+            }
+            if errors::is_retryable(&code) {
+                return Err(unavailable(provider));
+            }
+            (code, message)
+        }
+        Err(client::Error::Malformed) => (
+            "invalid_declaration".to_owned(),
+            "the answer is not JSON".to_owned(),
+        ),
+        Err(_) => return Err(unavailable(provider)),
+    };
+    tracing::warn!(target: "runner", %provider, %code, refusal_message = %message,
+        "a step-transform provider refused the plan's declaration");
+    Err(Refusal::new(
+        errors::INVALID_PARAMS,
+        "a step-transform provider refused the plan",
+        Some(json!({
+            "field": PLAN_STEP_TRANSFORM_ITEMS,
+            "item": index,
+            "provider": provider,
+            "provider_code": code,
+            "provider_message": message,
+        })),
+    ))
+}
+
+/// A provider that can't be reached, or doesn't answer `transform.declare` in time: the step
+/// item, a required plan item, could not be fetched. Refused `fetch_unavailable`, the code
+/// for any plan item whose provider didn't answer at admission (a tool provider's catalog,
+/// say), which a caller retries: a provider that is restarting answers a moment later.
 fn unavailable(provider: &str) -> Refusal {
     Refusal::new(
         errors::FETCH_UNAVAILABLE,
@@ -275,6 +322,7 @@ impl super::Runner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     fn item(on_unavailable: &str) -> StepItem {
         serde_json::from_value(json!({
@@ -300,6 +348,77 @@ mod tests {
         assert_eq!(
             refusal.detail,
             Some(json!({"provider": "magic-context", "reason": "timeout"}))
+        );
+    }
+
+    struct Answers(Result<Vec<u8>, client::Error>);
+    #[async_trait::async_trait]
+    impl client::Transport for Answers {
+        async fn request(&self, _: Vec<u8>, _: Duration) -> Result<Vec<u8>, client::Error> {
+            self.0.clone()
+        }
+    }
+
+    async fn refusal_for(answer: Result<Vec<u8>, client::Error>) -> Refusal {
+        let provider = |_: &str| Some(Client::new(Arc::new(Answers(answer.clone()))));
+        admit(&[item("pass")], provider, &Map::new(), None, &[])
+            .await
+            .unwrap_err()
+    }
+
+    fn refused(code: &str, detail: Option<Value>) -> Result<Vec<u8>, client::Error> {
+        Err(client::Error::Refused {
+            code: code.into(),
+            message: "the plan lacks the provider this one needs".into(),
+            detail,
+        })
+    }
+
+    /// The caller must neither send the same plan again nor look for a provider that hangs.
+    #[tokio::test]
+    async fn a_provider_that_refuses_its_declaration_refuses_the_plan_in_its_own_words() {
+        let refusal = refusal_for(refused("needs_other_provider", None)).await;
+        assert!(!errors::is_retryable(&refusal.code), "{refusal:?}");
+        assert_eq!(refusal.code, errors::INVALID_PARAMS);
+        assert_eq!(
+            refusal.detail,
+            Some(json!({
+                "field": "plan.step_transform_items",
+                "item": 0,
+                "provider": "magic-context",
+                "provider_code": "needs_other_provider",
+                "provider_message": "the plan lacks the provider this one needs",
+            }))
+        );
+
+        for answer in [&b"{\"subscriptions\":3}"[..], b"not json"] {
+            let refusal = refusal_for(Ok(answer.to_vec())).await;
+            assert_eq!(refusal.code, errors::INVALID_PARAMS);
+            assert_eq!(
+                refusal.detail.unwrap()["provider_code"],
+                "invalid_declaration"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_that_may_pass_and_a_lost_answer_stay_retryable() {
+        for answer in [refused("transient", None), Err(client::Error::Unavailable)] {
+            let refusal = refusal_for(answer).await;
+            assert_eq!(refusal.code, errors::FETCH_UNAVAILABLE);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_preset_the_provider_no_longer_knows_makes_the_plan_stale() {
+        let detail = Some(json!({"field": "preset"}));
+        let refusal = refusal_for(refused("invalid_params", detail)).await;
+        assert_eq!(refusal.code, errors::PLAN_STALE);
+        assert_eq!(
+            refusal.detail,
+            Some(json!({"differences": [
+                {"kind": "preset_missing", "provider": "magic-context", "preset": "head"}
+            ]}))
         );
     }
 

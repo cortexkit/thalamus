@@ -1,0 +1,74 @@
+{
+  "history_version": 0,
+  "incarnation": "inc_23c0f862fbbc4c47822844d7a2f31851",
+  "messages": [
+    {
+      "mid": "step-0",
+      "ordinal": 1,
+      "row": {
+        "parts": [
+          {
+            "part": "0",
+            "text": "ANTIGRAVITY_HOLD zero",
+            "type": "text"
+          }
+        ],
+        "role": "user",
+        "sender": "prefrontal-core",
+        "text": "ANTIGRAVITY_HOLD zero"
+      },
+      "written_at": 1798247499183
+    },
+    {
+      "mid": "step-2",
+      "ordinal": 2,
+      "row": {
+        "parts": [
+          {
+            "part": "0",
+            "text": "ANTIGRAVITY_another way 0",
+            "type": "text"
+          }
+        ],
+        "role": "user",
+        "sender": "prefrontal-core",
+        "text": "ANTIGRAVITY_another way 0"
+      },
+      "written_at": 1798247500468
+    },
+    {
+      "mid": "step-3",
+      "ordinal": 3,
+      "row": {
+        "parts": [],
+        "role": "system",
+        "text": ""
+      },
+      "written_at": 1798247500483
+    },
+    {
+      "mid": "step-4",
+      "ordinal": 4,
+      "row": {
+        "model": "antigravity-gemini-4-neon",
+        "output_refs": {
+          "count": 0,
+          "dialect": "rich-ui/1",
+          "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "mid": "step-4",
+          "set_id": "empty-reply:step-4"
+        },
+        "parts": [
+          {
+            "part": "0",
+            "text": "Stand-in final response.",
+            "type": "text"
+          }
+        ],
+        "role": "assistant",
+        "text": "Stand-in final response."
+      },
+      "written_at": 1798247500486
+    }
+  ]
+}

@@ -1,6 +1,6 @@
 [package]
 name = "thalamus-harness-archive"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license.workspace = true
 publish = false
@@ -25,3 +25,6 @@ thiserror = "2"
 base64 = "0.22"
 tempfile = { workspace = true }
 tokio = { workspace = true }
+
+[target.'cfg(windows)'.dev-dependencies]
+broca-owner-only = { git = "https://github.com/cortexkit/broca.git", rev = "6909d6ea35af8fe1bc9afa6f2148c37898540ccb" }

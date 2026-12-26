@@ -427,11 +427,16 @@ async fn answer(
 
         let named = retry_after(&response);
         drop(attempt);
-        let answer = super::native_forward::collect(response, MAX_ERROR_BYTES)
-            .await
-            .unwrap_or_default();
+        let answer = super::native_forward::collect(response, MAX_ERROR_BYTES).await;
+        // Why Google refused stands in the body. One that broke off says nothing for good, so
+        // the request goes out again, as often as after Google's own trouble.
+        let outcome = match &answer {
+            None if status != StatusCode::UNAUTHORIZED => Outcome::Unavailable,
+            read => provider_error::classify(status, read.as_deref().unwrap_or_default()),
+        };
+        let answer = answer.unwrap_or_default();
         let named = named.or_else(|| provider_error::retry_delay(&answer));
-        match provider_error::classify(status, &answer) {
+        match outcome {
             Outcome::Exhausted { resets_at_ms } => {
                 deps.routing
                     .report(
