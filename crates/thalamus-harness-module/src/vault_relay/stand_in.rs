@@ -202,6 +202,21 @@ impl StandIn {
         })
     }
 
+    /// From now on, list only the logins with these ids.
+    pub(crate) fn list_only(&self, ids: &[&str]) {
+        let mut body: Value = serde_json::from_str(&listing()).unwrap();
+        let rows = body["result"]["credentials"].as_array_mut().unwrap();
+        rows.retain(|row| ids.contains(&row["id"].as_str().unwrap()));
+        assert_eq!(rows.len(), ids.len(), "no such login: {ids:?}");
+        *self.listing.lock().unwrap() = body.to_string();
+    }
+
+    /// How often the vault was asked for its logins.
+    pub(crate) fn listings(&self) -> usize {
+        self.sent(Service::Claustrum, "credential.list_scoped")
+            .len()
+    }
+
     /// Answer every request as a daemon that can't be reached would.
     #[cfg(unix)]
     pub(crate) fn set_unreachable(&self, unreachable: bool) {

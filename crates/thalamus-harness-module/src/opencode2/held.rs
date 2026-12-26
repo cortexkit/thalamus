@@ -20,6 +20,10 @@ pub(crate) use crate::runner::host::{
     OPENCODE2_HOLDER as HOST_ID, OPENCODE2_WORKERS_HOLDER as WORKERS_HOST_ID,
 };
 
+pub(crate) fn is_server(host_id: &str) -> bool {
+    matches!(host_id, HOST_ID | WORKERS_HOST_ID)
+}
+
 /// An attachment to the shared server's holder.
 pub(crate) struct Held {
     /// The holder's record as it attached.

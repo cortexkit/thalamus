@@ -382,6 +382,39 @@ impl Tx<'_> {
             .collect()
     }
 
+    /// The modules on other computers that calls between two times went to, each with the name
+    /// that the plan had for its computer then.
+    pub(crate) fn routed_calls_between(
+        &self,
+        from: u64,
+        to: u64,
+    ) -> rusqlite::Result<Vec<(String, String)>> {
+        use crate::native_tools::tool_routes::RecordedRoute;
+        let bound = |at: u64| i64::try_from(at).unwrap_or(i64::MAX);
+        let mut routed = self.tx.prepare(
+            "SELECT provider, tool_route FROM harness_runner_tool_call
+             WHERE session_ref=?1 AND tool_route IS NOT NULL AND changed_at BETWEEN ?2 AND ?3",
+        )?;
+        let routed =
+            routed.query_map(params![self.session_ref, bound(from), bound(to)], |row| {
+                let route = row.get::<_, String>(1)?;
+                let route: RecordedRoute = serde_json::from_str(&route).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        1,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })?;
+                Ok((row.get(0)?, route))
+            })?;
+        let named = |(provider, route): (String, RecordedRoute)| {
+            Some((provider, route.remote()?.value.clone()))
+        };
+        routed
+            .filter_map(|row| row.map(named).transpose())
+            .collect()
+    }
+
     /// Calls that reached dispatch and acquired a terminal record during this run,
     /// but whose record has not been retired after the host recorded its result.
     pub(crate) fn unjournaled_dispatches_since(

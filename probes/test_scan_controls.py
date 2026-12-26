@@ -116,15 +116,65 @@ class ScanControls(unittest.TestCase):
 
     def test_ignored_unit_probe_refuses_a_planted_unlisted_test(self):
         planted = "thalamus-core tests::ordinary_test_parked_as_ignored"
-        names = ignored_unit_tests.REGISTERED | {planted}
-        output = io.StringIO()
-        # Keep the real classifier and refusal path. Only Cargo's listing is a
-        # fixture; every registered ignored test remains present in both listings.
-        with patch.object(ignored_unit_tests, "listed", return_value=names):
-            with contextlib.redirect_stdout(output):
-                code = ignored_unit_tests.main()
+        code, output = self.ignored_unit_probe(default=lambda names: names | {planted})
         self.assertEqual(code, 1, "planted ignored unit test was not refused")
-        self.assertIn(f"RUNS NOWHERE  {planted}", output.getvalue())
+        self.assertIn(f"RUNS NOWHERE  {planted}", output)
+
+    def ignored_unit_probe(self, default=set, feature=set):
+        """Run the probe over a clean workspace whose listings `default` and `feature` edit.
+
+        Only cargo's output is a fixture. What is listed, and how the listings are compared
+        with the register, is the probe's own.
+        """
+        live = {
+            name for name in ignored_unit_tests.REGISTERED
+            if name.startswith(ignored_unit_tests.CONFORMANCE_LIVE)
+        }
+        workspace = ignored_unit_tests.REGISTERED - live
+
+        def cargo(command, **_):
+            if "--manifest-path" in command:
+                names = live
+            elif "thalamus-harness-module/test-support" in command:
+                names = feature(workspace | ignored_unit_tests.TEST_SUPPORT_ONLY)
+            else:
+                names = default(workspace)
+            listing = "\n".join(sorted(names))
+            return subprocess.CompletedProcess(command, 0, stdout=listing, stderr="")
+
+        output = io.StringIO()
+        with patch.object(ignored_unit_tests.subprocess, "run", side_effect=cargo):
+            with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+                code = ignored_unit_tests.main()
+        return code, output.getvalue()
+
+    def test_ignored_unit_probe_accepts_the_registered_tests_of_both_builds(self):
+        code, output = self.ignored_unit_probe()
+        self.assertEqual(code, 0, output)
+        self.assertEqual(output.count("all registered"), 2, output)
+
+    def test_ignored_unit_probe_refuses_a_removed_feature_only_test(self):
+        removed = max(ignored_unit_tests.TEST_SUPPORT_ONLY)
+        code, output = self.ignored_unit_probe(feature=lambda names: names - {removed})
+        self.assertEqual(code, 1, "a removed feature-only test was not missed")
+        self.assertIn(f"VANISHED  {removed}", output)
+
+    def test_ignored_unit_probe_refuses_an_unregistered_feature_only_test(self):
+        planted = "thalamus-harness-module tests::feature_only_test_parked_as_ignored"
+        code, output = self.ignored_unit_probe(feature=lambda names: names | {planted})
+        self.assertEqual(code, 1, "planted feature-only ignored test was not refused")
+        self.assertIn(f"RUNS NOWHERE  {planted}", output)
+
+    def test_ignored_unit_probe_refuses_a_test_gone_from_the_default_build_only(self):
+        removed = max(ignored_unit_tests.REGISTERED)
+        code, output = self.ignored_unit_probe(default=lambda names: names - {removed})
+        self.assertEqual(code, 1, "a test missing without the feature was not missed")
+        self.assertIn(f"VANISHED  {removed}", output)
+
+    def test_ignored_unit_probe_exits_two_when_one_build_lists_nothing(self):
+        code, output = self.ignored_unit_probe(feature=lambda names: set())
+        self.assertEqual(code, 2, output)
+        self.assertIn("tests found at all", output)
 
     def test_ckdev_name_probe_distinguishes_daemons_from_holder_self_spawns(self):
         output = io.StringIO()

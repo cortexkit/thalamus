@@ -417,18 +417,29 @@ async fn a_note_expires_in_a_frozen_chat() {
     assert_eq!(told(&rig, "late"), ["pending", "expired"]);
 }
 
-/// The coordinator ends the switch when it reads `paused`, so only a wait that needs a person
-/// is named. A run that a restart cut goes on by itself, also while the chat is held.
+/// A restart wait may go on during the switch. An account or spending pause is
+/// reported to the coordinator so it can stop the run and request the freeze again.
 #[tokio::test]
-async fn only_a_wait_for_a_person_is_named_to_the_coordinator() {
+async fn freeze_names_spending_and_account_pauses_but_not_restart_waits() {
     let (world, rig) = at_rest().await;
     turn(&world, &rig, true);
-    for (kind, paused) in [("restart", None), ("spend", Some("spend_limit"))] {
+    for (kind, paused) in [
+        ("restart", None),
+        ("spend", Some("spend_limit")),
+        ("plan", Some("account_limit")),
+    ] {
         rig.runner
             .store
             .write(&rig.key, |tx| {
                 let mut run = tx.runs::<RunRecord>()?.remove(0);
-                let waits = json!({"through": null, "cuts": 0, "kind": kind, "since_ms": 1});
+                let waits = if kind == "plan" {
+                    json!({"through":null,"cuts":0,"since_ms":1,"plan": {
+                        "error":{"provider_code":"account_limit_exhausted"},"since_ms":1,
+                        "last_try_ms":1,"tries":0,"proved_blocked":false,"going_on":false
+                    }})
+                } else {
+                    json!({"through": null, "cuts": 0, "kind": kind, "since_ms": 1})
+                };
                 run.restart = Some(serde_json::from_value(waits).unwrap());
                 tx.put_run(&run.run_id.clone(), &run)
             })
