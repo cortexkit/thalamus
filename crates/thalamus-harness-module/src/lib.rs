@@ -92,6 +92,8 @@ pub mod pi_head;
 pub mod pi_hosted;
 pub(crate) mod pi_program;
 pub mod preflight;
+#[cfg(target_os = "linux")]
+pub mod process_name;
 #[cfg(test)]
 mod program_only_data;
 mod publish_new;

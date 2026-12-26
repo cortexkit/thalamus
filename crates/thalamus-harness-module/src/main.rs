@@ -8,6 +8,8 @@ use thalamus_harness_module::{
 fn main() -> std::process::ExitCode {
     use std::process::Termination;
 
+    #[cfg(target_os = "linux")]
+    thalamus_harness_module::process_name::restore();
     let args = thalamus_harness_module::cli::arguments(std::env::args_os());
     if args.first().is_some_and(|arg| arg == "doctor") {
         return thalamus_harness_module::doctor::run(&args[1..]);
