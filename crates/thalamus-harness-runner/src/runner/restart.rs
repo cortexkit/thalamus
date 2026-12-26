@@ -287,11 +287,6 @@ impl Restart {
         self.trigger.as_deref()
     }
 
-    /// The id of the resume prompt chosen for this cut, once one was offered.
-    pub(super) fn trigger(&self) -> Option<&str> {
-        self.trigger.as_deref()
-    }
-
     pub(super) fn resumed(&mut self) {
         self.since_ms = None;
         self.awaiting_step = false;
