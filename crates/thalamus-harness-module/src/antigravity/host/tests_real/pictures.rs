@@ -364,6 +364,7 @@ async fn real_antigravity_shows_the_pictures_of_people_and_tools() {
 
 /// A tool's lossless WebP reaches the model as the tool gave it, though the agent keeps pictures
 /// in files of its own in between.
+#[cfg(feature = "test-support")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
 async fn real_antigravity_hands_on_the_webp_of_a_tool_as_it_is() {
