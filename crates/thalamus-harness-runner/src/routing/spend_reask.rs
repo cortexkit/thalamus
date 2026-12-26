@@ -202,7 +202,7 @@ impl Relay {
         Some(Reasked::Chosen(Box::new(ReaskedChoice {
             admitted: Admitted {
                 id: id.into(),
-                chosen_at: self.outbox.now_ms(),
+                chosen_at: crate::now().0,
                 used: continuation.is_some(),
                 model_retirement: Default::default(),
                 side: false,

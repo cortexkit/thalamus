@@ -98,6 +98,18 @@ async fn a_refused_request_ends_the_run_at_once_with_google_s_words() {
     }
 }
 
+/// The connection broke in the middle of a refusal. Google's reason is lost, so the request goes
+/// out again instead of ending the run for a reason that nobody read.
+#[tokio::test]
+async fn a_refusal_that_breaks_off_is_asked_again() {
+    for status in [StatusCode::FORBIDDEN, StatusCode::BAD_REQUEST] {
+        let fixture = Fixture::new(vec![Reply::Broken(status), success()], IdentityRender).await;
+        assert_eq!(fixture.generate(planner()).await.0, StatusCode::OK);
+        assert_eq!(fixture.upstream.seen.lock().unwrap().len(), 2);
+        assert_eq!(terminal(&fixture), None);
+    }
+}
+
 /// A title is made beside the chat. Its failure costs neither the chat's run nor its time.
 #[tokio::test]
 async fn a_title_google_refuses_ends_no_run_and_is_not_asked_for_again() {

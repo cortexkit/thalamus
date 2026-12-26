@@ -422,19 +422,28 @@ impl Runner {
     }
 
     /// The form in which the compaction provider `provider` gets entries, by what it declares
-    /// now: the new session has had no Setup yet that would say it.
-    pub(super) async fn compact_for(&self, provider: Option<&str>) -> Served {
+    /// now: the new session has had no Setup yet that would say it. The list is made once, so
+    /// it is refused for now while the modules' declarations can't be read.
+    pub(super) async fn compact_for(&self, provider: Option<&str>) -> Result<Served, Refusal> {
         let tools = self.plan_provider();
         let declares = async |capability: &str| match (&tools, provider) {
-            (Some(tools), Some(provider)) => tools
-                .modules_providing(capability)
-                .await
-                .is_ok_and(|modules| modules.iter().any(|module| module == provider)),
-            _ => false,
+            (Some(tools), Some(provider)) => match tools.modules_providing(capability).await {
+                Ok(modules) => Ok(modules.iter().any(|module| module == provider)),
+                Err(error) => {
+                    tracing::warn!(target: "runner", provider, capability, ?error,
+                        "a moved chat's list waits: the modules' declarations can't be read");
+                    Err(Refusal::transient(
+                        "what the chat's compaction module takes can't be read now",
+                    ))
+                }
+            },
+            _ => Ok(false),
         };
-        let speaks_for = declares(COMPACTION_ENTRY_SPEAKS_FOR_PROVIDES).await;
-        let host_parts = declares(COMPACTION_HOST_PARTS_PROVIDES).await;
-        Box::new(move |entry| crate::neutral::session::compact_entry(entry, speaks_for, host_parts))
+        let speaks_for = declares(COMPACTION_ENTRY_SPEAKS_FOR_PROVIDES).await?;
+        let host_parts = declares(COMPACTION_HOST_PARTS_PROVIDES).await?;
+        Ok(Box::new(move |entry| {
+            crate::neutral::session::compact_entry(entry, speaks_for, host_parts)
+        }))
     }
 
     /// `sealed_history.leave` for a chat that went to another module, whose start this runner

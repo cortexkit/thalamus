@@ -455,35 +455,50 @@ impl Secrets {
 
     /// Restore only an authenticated holder's still-running host. Return false if that
     /// launch has no usable saved capability, or None if there is no relay or live host.
+    /// An unanswered read proves neither: the attachment can ask again.
     pub(crate) async fn restore_relay(
         &self,
         record: &thalamus_holder::record::HolderRecord,
         holder_secret: &str,
-    ) -> Option<bool> {
-        let relay = self.1.relay.get()?;
+    ) -> Result<Option<bool>, String> {
+        let Some(relay) = self.1.relay.get() else {
+            return Ok(None);
+        };
         if record.stopped
             || !record
                 .host
                 .as_ref()
                 .is_some_and(|host| thalamus_holder::classify::running(&host.identity) == Ok(true))
         {
-            return None;
+            return Ok(None);
         }
         if self.relay_grant(&record.host_id).is_some() {
-            return Some(true);
+            return Ok(Some(true));
         }
         if !record.relay_provisioned {
-            return Some(false);
+            return Ok(Some(false));
         }
-        let saved = self.get(&relay_name(&record.host_id)).await.ok().flatten();
+        let name = relay_name(&record.host_id);
+        let saved = if crate::opencode2::held::is_server(&record.host_id) {
+            // The server watcher owns the re-ask. Even one read must end so it can
+            // report Unknown and check the holder again.
+            match tokio::time::timeout(thalamus_holder::HELLO_WAIT, self.0.get(&name)).await {
+                Ok(Ok(value)) => Some(value),
+                Ok(Err(error)) if absent(&error) => None,
+                Ok(Err(_)) => return Err("the vault refused or couldn't answer".into()),
+                Err(_) => return Err("the vault didn't answer in time".into()),
+            }
+        } else {
+            self.get(&name).await.map_err(|error| error.to_string())?
+        };
         let Some(saved) = matching_relay(record, saved.as_ref(), holder_secret.as_bytes()) else {
-            return Some(false);
+            return Ok(Some(false));
         };
         let mut active = self.1.active.lock().unwrap_or_else(|p| p.into_inner());
         active
             .entry(record.host_id.clone())
             .or_insert_with(|| relay.offer(saved.bearer, saved.plugins));
-        Some(true)
+        Ok(Some(true))
     }
 
     pub(crate) async fn delete_holder(&self, host_id: &str) -> Result<(), crate::Error> {
@@ -806,7 +821,7 @@ impl thalamus_holder::attached::AttachmentSecrets for Secrets {
         &self,
         record: &thalamus_holder::record::HolderRecord,
         secret: &str,
-    ) -> Option<bool> {
+    ) -> Result<Option<bool>, String> {
         self.restore_relay(record, secret).await
     }
 

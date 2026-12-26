@@ -92,12 +92,14 @@ fn a_supervisor_that_failed_to_start_is_transient_with_its_detail() {
 /// request's fault, `invalid_params`, and the same request meets the same answer.
 #[test]
 fn a_missing_folder_or_model_is_invalid_params() {
-    let folder = refused("project_root_missing");
-    assert_eq!(folder.code, errors::INVALID_PARAMS);
-    assert_eq!(
-        folder.detail,
-        Some(json!({"field": "scope", "problem": "workdir_missing"}))
-    );
+    for host_code in ["project_root_missing", "invalid_working_directory"] {
+        let folder = refused(host_code);
+        assert_eq!(folder.code, errors::INVALID_PARAMS, "{host_code}");
+        assert_eq!(
+            folder.detail,
+            Some(json!({"field": "scope", "problem": "workdir_missing"}))
+        );
+    }
     let model = refused("model_required");
     assert_eq!(model.code, errors::INVALID_PARAMS);
     assert_eq!(model.detail, Some(json!({"field": "model"})));
@@ -162,6 +164,7 @@ fn every_host_launch_code_is_answered_with_a_code_a_start_expects() {
         "model_required",
         "project_root_missing",
         // Pi
+        "invalid_working_directory",
         "resume_unsupported",
         // no host
         "a_code_no_runner_knows",
