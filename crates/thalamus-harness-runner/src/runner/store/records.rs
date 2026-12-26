@@ -1709,6 +1709,31 @@ impl Tx<'_> {
         self.tx.prepare_cached("SELECT run_id,delivered_as FROM harness_runner_mid_owner WHERE session_ref=?1 AND mid=?2")?.query_row(params![self.session_ref,mid],|row| Ok((row.get(0)?,row.get(1)?))).optional()
     }
 
+    /// Whether this session has a record of run `run`. A chat that came from another harness or
+    /// another computer has messages of runs without one: all of those runs are over.
+    pub(crate) fn has_run_record(&self, run: &str) -> rusqlite::Result<bool> {
+        self.tx
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM harness_runner_run WHERE session_ref=?1 AND run_id=?2)",
+            )?
+            .query_row(params![self.session_ref, run], |row| row.get(0))
+    }
+
+    /// The run of message `mid` when a change of harness brought the message here. That run ended
+    /// on the other harness, and only its id came along. Every other owner is bound while its
+    /// run has a record: the store refuses the row otherwise.
+    pub(crate) fn brought_run(&self, mid: &str) -> rusqlite::Result<Option<String>> {
+        self.tx
+            .prepare_cached(
+                "SELECT o.run_id FROM harness_runner_mid_owner o
+                 WHERE o.session_ref=?1 AND o.mid=?2 AND NOT EXISTS(
+                   SELECT 1 FROM harness_runner_run r
+                   WHERE r.session_ref=o.session_ref AND r.run_id=o.run_id)",
+            )?
+            .query_row(params![self.session_ref, mid], |row| row.get(0))
+            .optional()
+    }
+
     /// The promotion marker belonging to this run's own send, if still retained.
     pub(in crate::runner) fn pi_resume_of(
         &self,

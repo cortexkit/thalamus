@@ -319,9 +319,9 @@ impl Runner {
         };
         // The plan carries a removed entry's run, write time and delivery for the same
         // message stored again, including a new id mapped by earlier_ids. The surviving
-        // mid_owner table is consulted only for user ids and parent ids below: a reply
-        // with no parent needs the plan's run, or it would take the newest kept entry's
-        // run. Usage/step marks, recorded calls and part numbers survive the cut separately
+        // mid_owner table is consulted below only for user ids, parent ids and the messages a
+        // change of harness brought along: any other reply with no parent needs the plan's
+        // run, or it would take the newest kept entry's run. Usage/step marks, recorded calls and part numbers survive the cut separately
         // (store::truncate's module notes); they don't supply that reply's run.
         let replayed = match (moving.is_none(), observe) {
             (true, Some(Observe::Publish(PiHostFacts { replay, .. }))) => {
@@ -500,6 +500,10 @@ impl Runner {
             })) if opencode && moving.is_none() => Some(order),
             _ => None,
         };
+        // The runs of the messages that a change of harness brought into this session. They
+        // ended on the other harness, so a message has the one that it had there: none of
+        // them passes to the messages that follow it.
+        let mut brought: BTreeMap<String, String> = BTreeMap::new();
         let (mut current, fresh_users, mut active_run, limit_stop, promotion_owners) = self
             .store
             .snapshot(session_ref, |tx| {
@@ -507,6 +511,12 @@ impl Runner {
                     // The planned cut or copy has not been written yet.
                     Some((moving, _)) => moving.newest_kept_run(),
                     None => tx.newest_entry_run(&session.lineage)?.flatten(),
+                };
+                // A run without a record ended before the chat came here, so nothing new belongs
+                // to it. Only a history that is still being brought back can go on with one.
+                let current = match current {
+                    Some(run) if !history && !tx.has_run_record(&run)? => None,
+                    current => current,
                 };
                 let active_run = if session.head {
                     tx.live_runs::<super::RunRecord>()?
@@ -525,6 +535,9 @@ impl Runner {
                     } else {
                         entry.parent_mid
                     };
+                    let from_before = tx.brought_run(&message.mid)?;
+                    let parent =
+                        parent.filter(|mid| from_before.is_none() || *mid != message.mid.as_str());
                     if let Some(mid) = parent {
                         if let Some((owner, delivery)) = tx.mid_owner(mid)? {
                             messages.insert(mid.into(), owner);
@@ -532,6 +545,12 @@ impl Runner {
                                 deliveries.insert(mid.into(), delivery);
                             }
                         }
+                    }
+                    // A send delivered here can have been stored under the id that a brought
+                    // message has, where ids follow from the content. Its receipt says so.
+                    if let Some(run) = from_before.filter(|_| !messages.contains_key(&message.mid))
+                    {
+                        brought.insert(message.mid.clone(), run);
                     }
                     let unnumbered = match tx.message_assignment(&message.mid)? {
                         None => true,
@@ -647,6 +666,8 @@ impl Runner {
                 // the entries of the turn that the matched trigger started.
                 current = Some(owner.clone());
                 current.clone()
+            } else if let Some(owner) = brought.get(&m.mid) {
+                Some(owner.clone())
             } else if entry.role == Some("user") && entry.turn {
                 let earlier_run = restored(&m.mid).map(|removed| removed.run_id.clone());
                 let mut owner = match &earlier_run {
@@ -974,6 +995,10 @@ impl Runner {
                 let call_keys = super::call_identity::CallKeys::of(&session);
                 for ((message, fresh), owner) in batch.messages.iter().zip(&fresh).zip(&owners) {
                     if *fresh {
+                        // No reader waits for the calls of a run that ended elsewhere.
+                        let owner = owner
+                            .as_ref()
+                            .filter(|_| !brought.contains_key(&message.mid));
                         super::call_records::results_stored(tx, codec, &message.message, now)?;
                         super::call_records::bind_chained_result(
                             tx,
@@ -988,7 +1013,7 @@ impl Runner {
                             super::subscribe::record_stored_opencode2(
                                 tx,
                                 &message.message,
-                                owner.as_deref(),
+                                owner.map(String::as_str),
                                 stored_order,
                                 batch.historical,
                             )?;
@@ -998,7 +1023,7 @@ impl Runner {
                             // Pi's extension reports its own lifecycle as canonical frames.
                             let entry = super::subscribe::AnthropicEntry {
                                 mid: &message.mid,
-                                owner: owner.as_deref(),
+                                owner: owner.map(String::as_str),
                                 order: stored_order,
                                 facts: facts_of
                                     .get(message.mid.as_str())
@@ -1009,7 +1034,7 @@ impl Runner {
                             super::subscribe::record_stored_step(
                                 tx,
                                 &message.message,
-                                owner.as_deref(),
+                                owner.map(String::as_str),
                                 stored_order.expect("an Antigravity batch has an order"),
                             )?;
                         } else if session.harness == crate::runner::host::PI {

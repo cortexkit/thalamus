@@ -2137,7 +2137,7 @@ impl Runner {
 
     /// Put the source's display facts of what moves into the translation's spool. A move after a
     /// border has them from [`Self::told_sources`] and takes only the sends here, which the
-    /// runner reads itself.
+    /// runner reads itself. Without a border the runs of the messages go along too.
     fn collect_facts(&self, reference: &str, head: &Head, list: &MoveList) -> Result<(), Refusal> {
         let methods = super::reply_method::enabled(&head.session.harness);
         self.store
@@ -2145,7 +2145,11 @@ impl Runner {
                 Some(detail) => list
                     .messages
                     .collect_sends_of(tx.tx, reference, &detail.moved),
-                None => list.messages.collect_facts(tx.tx, reference, methods),
+                None => {
+                    list.messages.collect_facts(tx.tx, reference, methods)?;
+                    list.messages
+                        .collect_runs(tx.tx, reference, &head.session.lineage)
+                }
             })
             .map_err(Into::into)
     }
@@ -2469,6 +2473,11 @@ impl Runner {
             Some(_) => spool.beside().map_err(unavailable)?,
             None => Vec::new(),
         };
+        // After a border each message's run stands beside it already.
+        let runs = match &ready.after_border {
+            Some(_) => Vec::new(),
+            None => spool.runs().map_err(unavailable)?,
+        };
         let newest = &ready.tail;
         self.store
             .cuts
@@ -2495,6 +2504,7 @@ impl Runner {
                         numbers: ready.numbers,
                         border: ready.after_border.clone(),
                         messages: &messages,
+                        runs: &runs,
                     },
                 )
                 .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;

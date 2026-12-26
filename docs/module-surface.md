@@ -1245,6 +1245,13 @@ containing only results maps to that assistant via `merged_into`; a row that als
 contains a person's message maps to the separate OpenCode user entry. Repeated
 content ids keep their `.<n>` suffix.
 
+Each moved message keeps the run it belonged to, and `session.read` serves it with the same
+`run_id`, so an app still shows the agent's earlier answers. The records of those runs stay
+with the source: they are over, and the last message of each is its final one. Where several
+source messages became one entry, it has the run of the message it names. An `added` entry has
+the run of the entry before it. The moved replies aren't counted in the new session's usage. A
+chat that changed harness before the module did this has no runs on its moved messages.
+
 Only prefrontal prepares and commits the switch. Between those two steps, the
 operator translates the history, runs Magic Context's `ck-mc move-in` with the exact
 returned `move_list` bytes, and places the returned first view. A preview file is for

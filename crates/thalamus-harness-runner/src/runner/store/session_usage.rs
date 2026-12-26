@@ -6,7 +6,8 @@
 //! (after a cut) carry the same id and are never counted twice, and a revert never
 //! takes spend back. History the runner took in without a run, such as an adopted head's
 //! window, was never this runner's spend, so the totals start at the first counted run
-//! (`since`).
+//! (`since`). Nor were the replies that a change of harness brought along: they name the run
+//! that wrote them, and were counted where it ran.
 //!
 //! Its own namespace, so an older build that doesn't know these tables still opens the
 //! store.
@@ -50,7 +51,7 @@ impl Tx<'_> {
 
     /// [`Self::count_step_facts`] for a step whose reply a stop dropped, so that no entry of
     /// it is stored. Answers the facts to count in the run's totals, or `None` for a reply
-    /// the session counted before.
+    /// that was counted before.
     pub(super) fn count_dropped_step(
         &self,
         step: &RecordedStep<'_>,
@@ -65,6 +66,9 @@ impl Tx<'_> {
     ) -> rusqlite::Result<Option<crate::runner::usage::EntryFacts>> {
         if !step.facts.step {
             return Ok(Some(step.facts.clone()));
+        }
+        if self.brought_run(step.mid)?.as_deref() == Some(step.run_id) {
+            return Ok(None);
         }
         self.tx
             .prepare_cached(
