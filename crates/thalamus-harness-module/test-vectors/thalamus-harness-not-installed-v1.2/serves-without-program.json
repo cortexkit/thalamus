@@ -1,6 +1,13 @@
 {
-  "generation": "e15d143fbb945761bb20a83d26a81e1a8bb468fe2da47a9cabe748d93270fdb8",
+  "absent": {
+    "antigravity": "switched_off",
+    "claude-code": "not_installed",
+    "opencode2": "switched_off",
+    "pi": "switched_off"
+  },
+  "generation": "2a32fb04c11c7c210fd76800884cb1e1cedb3836e6efbd8efbeab5f85aa78a44",
   "harnesses": {
+    "antigravity": [],
     "claude-code": [],
     "opencode2": [],
     "pi": []
