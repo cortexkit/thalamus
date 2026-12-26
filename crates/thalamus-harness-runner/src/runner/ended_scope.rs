@@ -7,7 +7,7 @@ use crate::{
     management::SessionScope,
     scope_epochs::{LiveRun, Sessions},
 };
-use cortexkit_role_llm_runner::run::RunError;
+use cortexkit_role_llm_runner::{run::RunError, send::REASON_START_REFUSED};
 use serde_json::json;
 use subc_protocol::scope::ScopeStamp;
 
@@ -117,7 +117,7 @@ impl Runner {
             && !waits
             && !self.pending_run_handed_over(reference, &record)?
         {
-            self.end_run_before_delivery(reference, run_id, error())?;
+            self.end_run_before_delivery(reference, run_id, REASON_START_REFUSED, error())?;
             self.wake.notify_one();
             return Ok(true);
         }

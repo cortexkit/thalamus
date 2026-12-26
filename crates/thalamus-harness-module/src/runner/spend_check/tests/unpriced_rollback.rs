@@ -168,7 +168,7 @@ async fn allowed(rig: &Rig) {
     .unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn budget_check_unpriced_records_are_read_by_the_build_before_them() {
     let rig = unpriced_rig(stand_in::owner()).await;
 
@@ -220,7 +220,7 @@ async fn budget_check_unpriced_records_are_read_by_the_build_before_them() {
     assert_eq!(rig.calls("budget.verdict"), asked);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn budget_check_priced_records_keep_their_form_for_the_build_before_them() {
     let rig = Rig::start(stand_in::owner(), false, true).await;
     owner_reads_unpriced(&rig, true);

@@ -91,7 +91,7 @@ pub(super) fn early_batch_error(
     if !length(&codec.decode(&entry)) || !codec.length_calls(&entry).waiting.contains(&id) {
         return Ok(None);
     }
-    let (_, transport) = tx.transport()?;
+    let (_, transport) = tx.transport_shared()?;
     let previous = transport
         .get(STATE)
         .and_then(|value| serde_json::from_value::<LengthStep>(value.clone()).ok())
@@ -128,7 +128,7 @@ pub(super) fn record(
     if !facts.step && results.is_empty() {
         return Ok(());
     }
-    let (_, mut transport) = tx.transport()?;
+    let (_, transport) = tx.transport_shared()?;
     let mut step = LengthStep::from_transport(&transport)?.unwrap_or_default();
     if step.run != run || step.lineage != lineage {
         step = LengthStep::default();
@@ -148,12 +148,12 @@ pub(super) fn record(
         };
         incomplete = calls.incomplete;
     } else if facts.step {
-        if transport
-            .as_object_mut()
-            .expect("transport object")
-            .remove(STATE)
-            .is_some()
-        {
+        if transport.get(STATE).is_some() {
+            let mut transport = std::rc::Rc::unwrap_or_clone(transport);
+            transport
+                .as_object_mut()
+                .expect("transport object")
+                .remove(STATE);
             tx.put_transport(&transport)?;
         }
         return Ok(());
@@ -172,16 +172,42 @@ pub(super) fn record(
     for id in incomplete {
         tx.mark_cut_call(run, &step.mid, id, step.count() >= LIMIT)?;
     }
+    let mut transport = std::rc::Rc::unwrap_or_clone(transport);
     transport[STATE] = json!(step);
     tx.put_transport(&transport)?;
     Ok(())
+}
+
+/// The calls that a run made again and again, with the same results.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ToolCycle {
+    /// How many steps or single calls it takes, one after the other.
+    pub rounds: usize,
+    pub calls: usize,
+    pub repeats: usize,
+}
+
+impl ToolCycle {
+    fn message(self) -> String {
+        let (rounds, calls, repeats) = (self.rounds, self.calls, self.repeats);
+        if calls == 1 {
+            return format!("The same tool call returned the same result {repeats} times in a row; the next call was not run.");
+        }
+        // The calls of one step have no order.
+        let order = if rounds > 1 {
+            ", in the same order"
+        } else {
+            ""
+        };
+        format!("The same {calls} tool calls returned the same results {repeats} times in a row{order}; the next call was not run.")
+    }
 }
 
 fn end(
     tx: &mut store::Tx<'_>,
     run: &str,
     code: &'static str,
-    period: Option<usize>,
+    cycle: Option<ToolCycle>,
     now: u64,
 ) -> rusqlite::Result<bool> {
     let Some(mut record) = tx.run_state::<RunRecord>(run)? else {
@@ -191,14 +217,11 @@ fn end(
         return Ok(false);
     }
     let cycle_message;
-    let message = match (code, period) {
+    let message = match (code, cycle) {
         (provider_codes::OUTPUT_LIMIT, _) => OUTPUT_LIMIT_MESSAGE,
-        (provider_codes::TOOL_LOOP, Some(period @ 2..)) => {
-            cycle_message = format!("The same {period} tool calls returned the same results 19 times in a row, in the same order; the next call was not run.");
+        (provider_codes::TOOL_LOOP, Some(cycle)) => {
+            cycle_message = cycle.message();
             &cycle_message
-        }
-        (provider_codes::TOOL_LOOP, _) => {
-            "The same tool call returned the same result 19 times in a row; the next call was not run."
         }
         _ => return Err(rusqlite::Error::InvalidQuery),
     };
@@ -214,7 +237,7 @@ fn end(
 /// Whether the newest stored step calls for an output-limit stop or is a truncated
 /// final answer. This only reads runner records; it never asks the host.
 pub fn decision(tx: &store::Tx<'_>, lineage: &str, run: &str) -> rusqlite::Result<(bool, bool)> {
-    let (_, transport) = tx.transport()?;
+    let (_, transport) = tx.transport_shared()?;
     let Some(step) = LengthStep::from_transport(&transport)? else {
         return Ok((false, false));
     };
@@ -238,7 +261,7 @@ pub(super) fn refused_continuation_run(
     tx: &store::Tx<'_>,
     lineage: &str,
 ) -> rusqlite::Result<Option<String>> {
-    let (_, transport) = tx.transport()?;
+    let (_, transport) = tx.transport_shared()?;
     Ok(LengthStep::from_transport(&transport)?
         .filter(|step| step.lineage == lineage && step.continuation_refused)
         .map(|step| step.run))
@@ -310,11 +333,11 @@ impl Runner {
         &self,
         session_ref: &str,
         run: &str,
-        period: usize,
+        cycle: ToolCycle,
     ) -> Result<bool, Refusal> {
         let now = self.now();
         Ok(self.store.write(session_ref, |tx| {
-            end(tx, run, provider_codes::TOOL_LOOP, Some(period), now)
+            end(tx, run, provider_codes::TOOL_LOOP, Some(cycle), now)
         })?)
     }
 
@@ -361,11 +384,34 @@ impl Runner {
 
     pub fn cut_result_seen(&self, session_ref: &str, id: &str) -> Result<bool, Refusal> {
         Ok(self.store.read(session_ref, |tx| {
-            let (_, state) = tx.transport()?;
+            let (_, state) = tx.transport_shared()?;
             let Some(mid) = state[STATE]["mid"].as_str() else {
                 return Ok(false);
             };
             Ok(tx.cut_cause_of(mid, id)?.is_some())
         })?)
+    }
+}
+
+#[cfg(test)]
+mod cycle_message_tests {
+    use super::ToolCycle;
+
+    #[test]
+    fn the_message_names_an_order_only_between_steps() {
+        let said = |rounds, calls, repeats| {
+            let cycle = ToolCycle {
+                rounds,
+                calls,
+                repeats,
+            };
+            cycle.message()
+        };
+        assert!(said(1, 1, 19).starts_with("The same tool call returned the same result 19 times"));
+        assert!(said(2, 2, 19).contains(
+            "2 tool calls returned the same results 19 times in a row, in the same order;"
+        ));
+        assert!(said(1, 3, 20)
+            .contains("3 tool calls returned the same results 20 times in a row; the next"));
     }
 }

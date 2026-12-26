@@ -13,9 +13,7 @@ fn folder_of(module: &Module, owner: &Binding) -> PathBuf {
 /// The billing rows of every Antigravity session.
 fn billed(module: &Module) -> i64 {
     module
-        .runner
         .payer()
-        .unwrap()
         .store()
         .with_read(|db| {
             db.query_row(
@@ -176,6 +174,17 @@ async fn real_antigravity_expired_and_moved_chats_leave_no_files() {
         "project_root": "/p", "open_id": Uuid::new_v4()
     }))
     .unwrap();
+    let operator_copy = module
+        .host
+        .root
+        .join(format!("{}.set-aside-20260101T000000Z", launch.open_id));
+    let move_copy = module
+        .host
+        .root
+        .join(format!("{id}.set-aside-20260101T000000Z-move"));
+    for folder in [&operator_copy, &move_copy] {
+        std::fs::create_dir(folder).unwrap();
+    }
     assert!(
         module
             .host
@@ -183,5 +192,7 @@ async fn real_antigravity_expired_and_moved_chats_leave_no_files() {
             .await
     );
     assert!(!moved.exists(), "the moved chat is still on disk");
+    assert!(!operator_copy.exists());
+    assert!(!move_copy.exists());
     module.stop().await;
 }
