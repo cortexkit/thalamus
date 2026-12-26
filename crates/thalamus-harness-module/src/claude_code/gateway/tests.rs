@@ -595,7 +595,9 @@ impl GatewaySessions for Sessions {
 /// A vault holding one API key and two subscriptions. Each credential's reads return
 /// the tokens queued for it in turn, then the last one again.
 pub(crate) struct FakeVault {
-    rows: Vec<ListedCredential>,
+    rows: Mutex<Vec<ListedCredential>>,
+    /// How often the vault was asked for its listing.
+    listings: std::sync::atomic::AtomicUsize,
     tokens: Mutex<HashMap<String, VecDeque<(String, u64)>>>,
     reads: Mutex<Vec<String>>,
     failures: Mutex<Vec<(String, u64, u16)>>,
@@ -641,11 +643,12 @@ impl FakeVault {
         .map(|(id, token)| (id.to_owned(), VecDeque::from([(token.to_owned(), 1)])))
         .collect();
         Self {
-            rows: vec![
+            rows: Mutex::new(vec![
                 row(API_KEY, "acct-paid", false),
                 row(TWO, "acct-2", true),
                 row(ONE, "acct-1", true),
-            ],
+            ]),
+            listings: Default::default(),
             tokens: Mutex::new(tokens),
             reads: Mutex::default(),
             failures: Mutex::default(),
@@ -679,8 +682,8 @@ impl CredentialResolver for FakeVault {
     ) -> CredentialResolverFuture<'a, Result<ResolvedCredential, CredentialResolverError>> {
         Box::pin(async move {
             self.reads.lock().unwrap().push(credential_id.to_owned());
-            let row = self
-                .rows
+            let rows = self.rows.lock().unwrap().clone();
+            let row = rows
                 .iter()
                 .find(|row| row.id == credential_id)
                 .ok_or_else(|| {
@@ -730,8 +733,9 @@ impl CredentialResolver for FakeVault {
     ) -> CredentialResolverFuture<'_, Result<ScopedCredentialListing, CredentialResolverError>>
     {
         Box::pin(async move {
+            self.listings.fetch_add(1, Ordering::SeqCst);
             Ok(ScopedCredentialListing {
-                credentials: self.rows.clone(),
+                credentials: self.rows.lock().unwrap().clone(),
                 ..ScopedCredentialListing::default()
             })
         })
@@ -837,6 +841,8 @@ pub(crate) struct Provider {
     pub(crate) pace: Arc<Mutex<Option<std::time::Duration>>>,
     holds: Arc<Mutex<Vec<StreamHold>>>,
     pub(crate) headers_held: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
+    /// Read each request and close its connection without an answer.
+    pub(crate) closes: Arc<std::sync::atomic::AtomicBool>,
 }
 
 struct StreamHold {
@@ -886,6 +892,8 @@ pub(crate) async fn provider() -> Provider {
     let holds: Arc<Mutex<Vec<StreamHold>>> = Arc::default();
     let headers_held: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>> = Arc::default();
     let header_hold = headers_held.clone();
+    let closes: Arc<std::sync::atomic::AtomicBool> = Arc::default();
+    let closing = closes.clone();
     let (record, queue, paced, held) = (
         received.clone(),
         replies.clone(),
@@ -894,12 +902,12 @@ pub(crate) async fn provider() -> Provider {
     );
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
-            let header_hold = header_hold.clone();
+            let (header_hold, closes) = (header_hold.clone(), closing.clone());
             let (record, queue, paced, held) =
                 (record.clone(), queue.clone(), paced.clone(), held.clone());
             tokio::spawn(async move {
                 let service = hyper::service::service_fn(move |request: Request<Incoming>| {
-                    let header_hold = header_hold.clone();
+                    let (header_hold, closes) = (header_hold.clone(), closes.clone());
                     let (record, queue, paced, held) =
                         (record.clone(), queue.clone(), paced.clone(), held.clone());
                     async move {
@@ -911,6 +919,9 @@ pub(crate) async fn provider() -> Provider {
                             headers: parts.headers,
                             body,
                         });
+                        if closes.load(Ordering::SeqCst) {
+                            return Err("the provider closed the connection");
+                        }
                         let reply = queue
                             .lock()
                             .unwrap()
@@ -951,7 +962,7 @@ pub(crate) async fn provider() -> Provider {
                                 .headers_mut()
                                 .insert(name, HeaderValue::from_str(&value).unwrap());
                         }
-                        Ok::<_, Infallible>(response)
+                        Ok::<_, &'static str>(response)
                     }
                 });
                 let _ = hyper::server::conn::http1::Builder::new()
@@ -967,6 +978,7 @@ pub(crate) async fn provider() -> Provider {
         pace,
         holds,
         headers_held,
+        closes,
     }
 }
 
@@ -2767,7 +2779,7 @@ async fn a_claude_account_id_gaining_its_organization_names_the_same_login() {
         ("acct-1", Some("acct-10"), "acct-1", false),
     ] {
         let mut vault = FakeVault::new();
-        vault.rows = vec![row(TWO, "acct-2", true), row(ONE, listed, true)];
+        *vault.rows.get_mut().unwrap() = vec![row(TWO, "acct-2", true), row(ONE, listed, true)];
         *vault.read_account.lock().unwrap() = read.map(str::to_owned);
         let rig = rig_with_vault(vault).await;
         rig.sessions.answer([chosen(routed, ONE)]);
@@ -2779,6 +2791,66 @@ async fn a_claude_account_id_gaining_its_organization_names_the_same_login() {
         );
         assert_eq!(rig.received(), usize::from(served));
     }
+}
+
+/// A person whose account is empty signs in to another one and sends at once. Routing knows
+/// the new account before the kept listing does.
+#[tokio::test]
+async fn an_account_signed_in_to_after_the_listing_was_read_is_used_at_once() {
+    let mut vault = FakeVault::new();
+    vault.rows.get_mut().unwrap().retain(|row| row.id != TWO);
+    let rig = rig_with_vault(vault).await;
+    let send = async |routed| {
+        rig.sessions.answer([routed]);
+        rig.send_captured(&main_requests()[0], |_| {}).await.status
+    };
+    assert_eq!(send(chosen("acct-1", ONE)).await, StatusCode::OK);
+    assert_eq!(rig.vault.listings.load(Ordering::SeqCst), 1);
+
+    let added = row(TWO, "acct-2", true);
+    rig.vault.rows.lock().unwrap().push(added);
+    assert_eq!(send(chosen("acct-2", TWO)).await, StatusCode::OK);
+    assert_eq!(rig.vault.listings.load(Ordering::SeqCst), 2);
+
+    let unknown = send(chosen("acct-3", "oauth:anthropic:three")).await;
+    assert_eq!(unknown, StatusCode::BAD_REQUEST);
+    assert_eq!(rig.received(), 2);
+}
+
+/// The provider read the whole request and closed the connection. What it did with it isn't
+/// known, and the billing row says so instead of leaving the attempt out.
+#[tokio::test]
+async fn a_request_the_provider_never_answered_is_billed_with_unknown_counts() {
+    let rig = rig().await;
+    rig.provider.closes.store(true, Ordering::SeqCst);
+    let answer = rig.send_captured(&main_requests()[0], |_| {}).await;
+    assert_eq!(answer.status, StatusCode::BAD_GATEWAY);
+    assert_eq!(rig.received(), 1);
+    let billed = eventually(|| rig.sessions.billing_reports().pop()).await;
+    assert_eq!(billed["outcome"], "failed", "{billed}");
+    assert_eq!(billed["usage"], json!({}), "{billed}");
+    assert!(billed.get("status").is_none(), "{billed}");
+}
+
+/// A person stops the chat before the provider begins to answer, so Claude Code closes its
+/// connection. The provider has the request all the same.
+#[tokio::test]
+async fn a_request_given_up_before_its_answer_is_billed_with_unknown_counts() {
+    let rig = rig().await;
+    *rig.provider.headers_held.lock().unwrap() = Some(Arc::default());
+    let requests = main_requests();
+    {
+        let sending = rig.send_captured(&requests[0], |_| {});
+        let arrived = eventually(|| (rig.received() == 1).then_some(()));
+        tokio::select! {
+            _ = sending => panic!("the provider holds its answer back"),
+            () = arrived => {}
+        }
+    }
+    let billed = eventually(|| rig.sessions.billing_reports().pop()).await;
+    assert_eq!(billed["outcome"], "failed", "{billed}");
+    assert_eq!(billed["usage"], json!({}), "{billed}");
+    assert!(billed.get("status").is_none(), "{billed}");
 }
 
 /// Set `sessions` up to compact the captured request `captured`: rendered from the plan
@@ -3033,6 +3105,8 @@ async fn a_compacted_requests_step_knows_the_account_it_goes_out_on() {
     assert!(
         rig.vault
             .rows
+            .lock()
+            .unwrap()
             .iter()
             .any(|row| row.account_id.as_deref() == Some(account)),
         "{account} isn't one of the vault's accounts"
@@ -3454,7 +3528,7 @@ pub(crate) async fn compaction_step_body(
 
 async fn stored_charge_basis(plan_tier: Option<&str>) -> Option<String> {
     let mut vault = FakeVault::new();
-    for row in &mut vault.rows {
+    for row in vault.rows.get_mut().unwrap() {
         // The selected credential's plan, and another plan on every other record.
         row.plan_tier = if row.id == ONE {
             plan_tier.map(str::to_owned)

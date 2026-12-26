@@ -120,6 +120,19 @@ impl State {
         Some((version, record))
     }
 
+    /// Take out the record of `version`, and the selection or rollback that names it.
+    pub fn forget(&mut self, version: &str) -> Option<Record> {
+        let record = self.versions.remove(version)?;
+        if self.selected.as_deref() == Some(version) {
+            // A state without a selection can't name a rollback either.
+            self.selected = None;
+            self.rollback = None;
+        } else if self.rollback.as_deref() == Some(version) {
+            self.rollback = None;
+        }
+        Some(record)
+    }
+
     fn validate(&self, path: &Path) -> Result<()> {
         let invalid_slot = |slot: Option<&String>| {
             slot.is_some_and(|version| {
@@ -426,8 +439,16 @@ impl<'a> Layout<'a> {
     }
 
     fn holds(&self, path: &Path, record: &Record) -> Result<bool> {
-        let (files, _) = walk(path)?;
         let recorded = &record.inventory;
+        // Finder writes its own file into a folder that somebody looks at. No program reads it.
+        let listed = || -> Result<Files> {
+            let (mut files, _) = walk(path)?;
+            files.retain(|name, _| {
+                recorded.contains_key(name) || name.rsplit('/').next() != Some(".DS_Store")
+            });
+            Ok(files)
+        };
+        let files = listed()?;
         if !files
             .iter()
             .map(|(name, stamp)| (name, stamp.size))
@@ -448,11 +469,28 @@ impl<'a> Layout<'a> {
             return Ok(true);
         }
         // Scan again after hashing: a file rewritten meanwhile must not be remembered.
-        if hash(path, &files, false)? != *recorded || walk(path)?.0 != files {
+        if hash(path, &files, false)? != *recorded || listed()? != files {
             return Ok(false);
         }
         known().insert(path.to_owned(), (recorded.clone(), files));
         Ok(true)
+    }
+
+    /// The version's folder, when its files aren't the recorded ones any more. A folder with
+    /// another number than the recorded one is taken for ours, brought back from a backup, only
+    /// if one of its files still is.
+    pub fn damaged(&self, version: &str, record: &Record) -> Result<Option<DirectoryId>> {
+        match self.agree(version, record) {
+            Ok(_) => return Ok(None),
+            Err(error) if error.kind == ErrorCode::Conflict => (),
+            Err(error) => return Err(error),
+        }
+        let Some(current) = self.child_id(version)? else {
+            return Ok(None);
+        };
+        let ours = current == record.directory
+            || record.phase == Phase::Committed && holds_any(&self.child(version), record)?;
+        Ok(ours.then_some(current))
     }
 
     pub fn delete_version(&self, version: &str, record: &Record, active: &Activity) -> Result<()> {
@@ -521,6 +559,20 @@ impl<'a> Layout<'a> {
         files::sync_dir(&self.harness)
             .map_err(|error| InstallError::io(ErrorCode::InstallFailed, &self.harness, error))
     }
+}
+
+fn holds_any(path: &Path, record: &Record) -> Result<bool> {
+    let (files, _) = walk(path)?;
+    for (name, recorded) in &record.inventory {
+        let Some(stamp) = files.get(name).filter(|it| it.size == recorded.size) else {
+            continue;
+        };
+        let one = Files::from([(name.clone(), stamp.clone())]);
+        if hash(path, &one, false)?.get(name) == Some(recorded) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The unique end of a staging or work folder's name.

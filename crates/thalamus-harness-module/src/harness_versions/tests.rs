@@ -905,3 +905,32 @@ fn earlier_builds_accept_a_signed_list_that_names_pis_sign_ins() {
     assert_eq!(pi.versions[0].min_level, 1);
     assert!(pi.versions.iter().all(|entry| entry.sign_ins.is_none()));
 }
+
+/// Run before a new list is signed: this build must offer everything it names. The file is the
+/// document alone, as `harness-versions-publish.py publish --dry-run` prints it.
+#[test]
+#[ignore = "needs THALAMUS_TEST_HARNESS_LIST, the document of the list about to be published"]
+fn the_next_list_is_offered_whole() {
+    let file = std::env::var_os("THALAMUS_TEST_HARNESS_LIST").unwrap();
+    let now = jiff::Timestamp::now();
+    let list = Document::parse(&std::fs::read_to_string(file).unwrap(), now).unwrap();
+    let platforms = [
+        "darwin-arm64",
+        "linux-x64",
+        "linux-arm64",
+        "win32-x64",
+        "win32-arm64",
+    ];
+    for harness in [Harness::ClaudeCode, Harness::Antigravity, Harness::OpenCode] {
+        for platform in platforms {
+            let offered = list.eligible_default(harness, platform, now);
+            let offered = offered.unwrap_or_else(|why| panic!("{harness:?} {platform}: {why:?}"));
+            println!("{harness:?} {platform}: {}", offered.version);
+            if harness == Harness::OpenCode {
+                assert!(offered.sign_ins.is_some());
+                assert!(list.sign_ins_for(offered.version, now).is_ok());
+            }
+        }
+    }
+    assert_eq!(list.pi_sign_ins(now).unwrap().sets().len(), 1);
+}

@@ -36,7 +36,7 @@ impl Runner {
             return Ok(json!("not_pending"));
         };
         // Stopping the old run is the interrupting send's first act. It is already
-        // underway while a running tool finishes, even though the new run is pending.
+        // underway, even though the new run is pending.
         if send.interrupt_started || send.interrupt_target.is_some() {
             return Ok(json!("already_started"));
         }
@@ -168,15 +168,11 @@ impl Runner {
             .store
             .read(&session_ref, |tx| tx.run(&request.run_id))?;
         let run = run.filter(|r| r.lineage == session.lineage);
-        let handed = match &run {
-            Some(run) if run.state == "pending" => {
-                self.pending_run_handed_over(&session_ref, run)?
-            }
-            _ => false,
+        let run = match run {
+            Some(run) if self.cancellable(&session_ref, &run)? => Some(run),
+            _ => None,
         };
-        let Some(mut run) = run.filter(|r| {
-            r.state == "active" || r.is_spend_paused() || r.is_waiting_for_restart() || handed
-        }) else {
+        let Some(mut run) = run else {
             return Ok(json!("not_active"));
         };
         if run.is_spend_paused() {
@@ -188,7 +184,7 @@ impl Runner {
         if self.cancel_restart_wait(&session_ref, &mut run)? {
             if let Some(trigger) = run.restart.as_ref().and_then(|r| r.trigger()) {
                 drop(_guard.take());
-                self.take_back_trigger(&session, trigger).await;
+                self.stop_trigger(&session_ref, &session, trigger).await;
             }
             return Ok(json!("ack"));
         }
@@ -229,6 +225,35 @@ impl Runner {
         Ok(json!("ack"))
     }
 
+    /// Whether `run.cancel` stops `run`: it is active, it waits (for a spend limit or a
+    /// restart), or its prompt is already in its host's hands.
+    fn cancellable(&self, session_ref: &str, run: &RunRecord) -> Result<bool, Error> {
+        Ok(under_way(run)
+            || (run.state == "pending" && self.pending_run_handed_over(session_ref, run)?))
+    }
+
+    /// The session's current run for a stop that names none, chosen by what `run.cancel`
+    /// would stop. A run that is under way or waits comes before one whose prompt the host
+    /// holds but hasn't started. Of several held prompts the host takes the oldest first.
+    /// A send the host hasn't been given is no current run.
+    pub(in crate::runner) fn current_run_to_cancel(
+        &self,
+        session_ref: &str,
+    ) -> Result<Option<String>, Error> {
+        let runs = self
+            .store
+            .read(session_ref, |tx| tx.live_runs::<RunRecord>())?;
+        if let Some(run) = runs.iter().rev().find(|run| under_way(run)) {
+            return Ok(Some(run.run_id.clone()));
+        }
+        for run in runs {
+            if self.cancellable(session_ref, &run)? {
+                return Ok(Some(run.run_id));
+            }
+        }
+        Ok(None)
+    }
+
     /// Whether `run`, still `pending`, has its prompt in its host's hands: its send was
     /// handed to the host (`HandedToHost`), or handed with its outcome not yet known and
     /// not yet settled. `run.status` reads such a run as `active`, and `run.cancel` stops
@@ -255,4 +280,9 @@ impl Runner {
             _ => false,
         })
     }
+}
+
+/// Whether `run` started and hasn't ended, a run that waits included.
+fn under_way(run: &RunRecord) -> bool {
+    run.state == "active" || run.is_spend_paused() || run.is_waiting_for_restart()
 }

@@ -129,9 +129,10 @@ The module:
   way. Which version is installed, and from where, comes from a signed list that the module
   fetches about once an hour from `models.cortexkit.io` (`src/harness_versions/`). The build
   carries the one key that may sign it. Once the computer has accepted the fleet's own
-  signed list of keys, that key counts for nothing, for good. Programs come only from their
-  publishers' own places (Claude Code's, OpenCode's and CortexKit's npm packages, npm's
-  `jsonc-parser`, `xdg-basedir`, `xxhash-wasm` and `zod`, and Google's releases of its
+  signed list of keys, that list alone says who may sign, for good. Programs come only
+  from their publishers' own places (Claude Code's, OpenCode's and CortexKit's npm
+  packages, npm's `jsonc-parser`, `xdg-basedir`, `xxhash-wasm` and `zod`, and Google's
+  releases of its
   agent) and are checked against the size and SHA-256 in the list before anything is
   unpacked.
 
@@ -216,7 +217,8 @@ A Pi head runs the same runner with a different host:
 
 - **Versions.** Pi 1.6.0 and every later 1.x runs, named by `config.json` or found as the
   person's own (`src/harness_versions/pi.rs`, and the same rule in the extension). The
-  tested ones are listed in `src/pi_head/open.rs`; all write version 3 session journals.
+  tested ones are listed in `pi-extension/thalamus/test/pi-versions.ts`; all write version 3
+  session journals.
   Network session moves still require matching Pi releases with proven move support.
 - **Start.** `ck-thalamus-harness pi-head add` lists a head. The module starts each
   listed head headless, as `pi --mode rpc` on its session file with the Thalamus
@@ -556,8 +558,10 @@ the [data model](docs/data-model.md) and [deploy and roll back](docs/deploy-and-
   doesn't know the session yet starts the 120 s once it is read again.
 - **Retention.** An idle session expires at its last activity plus its retention or its
   retention policy, or when its owner releases it (`session.release`). The removal is
-  journaled before its rows are erased. `restore-install --from-backup` also marks for
-  removal, at the next start, every restored session whose policy says `backup: false`.
+  journaled before its rows are erased. A restore from the backup (`restore`, or
+  `restore-install --from-backup`) also marks for removal, at the next start, every
+  restored session whose policy says `backup: false`. That start also ends every message,
+  run and call the copy still had open (`runner::from_backup`).
   The harness's own copy of a finished session (its rows on the OpenCode 2 server, its
   Claude Code folder, or a send-started Pi session's folder) normally waits for Astrocyte
   to read it for billing. If the daemon's watched module catalog confirms Astrocyte is
@@ -578,8 +582,9 @@ the [data model](docs/data-model.md) and [deploy and roll back](docs/deploy-and-
   notice says why the module stops. On a `restart`, the user setting `carry_containment`
   allows the module to keep its held hosts for the next instance. The daemon must also
   be configured to keep the containment, and the next build must be able to adopt every
-  held host. When those conditions hold, each `claude` is stopped and its active runs
-  are sealed as cut; every other session's runs stay open, and the OpenCode 2 servers
+  held host. When those conditions hold, the active runs of Claude Code and Antigravity
+  are sealed as cut and their programs stopped, neither waiting for the other's; every
+  other session's runs stay open, and the OpenCode 2 servers
   and the hosted Pi heads are let go to their holders for the next instance to adopt
   with their turns in flight. A restart that cannot keep its hosts, or any other stop,
   ends the hosts: the Pi heads are closed to new runs and dispatch, every active run is

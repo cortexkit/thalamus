@@ -919,6 +919,26 @@ pub(crate) struct AttachmentWriter {
     next_id: u64,
 }
 
+/// Both halves of an attachment over `stream`, without a holder's greeting.
+#[cfg(test)]
+pub(crate) fn halves_for_test(
+    stream: tokio::net::TcpStream,
+) -> (AttachmentReader, AttachmentWriter) {
+    let (read, writer) = stream.into_split();
+    (
+        AttachmentReader {
+            reader: BufReader::new(read),
+            inbox: VecDeque::new(),
+            exit: None,
+        },
+        AttachmentWriter {
+            writer,
+            generation: 1,
+            next_id: 1,
+        },
+    )
+}
+
 impl AttachmentWriter {
     #[cfg(feature = "test-support")]
     pub(crate) async fn read_grant_for_test(&mut self) -> Result<u64, ClientError> {
