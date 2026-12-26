@@ -128,6 +128,7 @@ impl Runner {
             return Err(Refusal::new(
                 CHAT_DELETED,
                 "the chat was deleted, so its data aren't written back",
+                None,
             ));
         }
         Ok(activity)
