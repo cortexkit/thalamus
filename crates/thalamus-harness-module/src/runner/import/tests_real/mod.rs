@@ -73,7 +73,11 @@ async fn call(runner: &Runner, binding: &Binding, method: &str, params: Value) -
 }
 
 fn plan() -> Value {
-    let mut plan = crate::runner::tests_opencode2_real::plan(&[]);
+    plan_with(&[])
+}
+
+fn plan_with(tool_providers: &[&str]) -> Value {
+    let mut plan = crate::runner::tests_opencode2_real::plan(tool_providers);
     plan["compaction_item"] = json!({"provider":"magic-context","preset":"head"});
     plan
 }
@@ -259,6 +263,11 @@ impl<'a> Chat<'a> {
     }
 
     async fn start(&self, runner: &Runner, mc: &Mc, cut: usize, drop: Option<(&str, &str)>) {
+        let view = self.install_view(runner, cut, drop).await;
+        self.start_with(runner, mc, cut, view, plan()).await;
+    }
+
+    async fn install_view(&self, runner: &Runner, cut: usize, drop: Option<(&str, &str)>) -> Value {
         let mut edits = Vec::new();
         if cut > 0 {
             edits.push(Edit::new(
@@ -289,12 +298,25 @@ impl<'a> Chat<'a> {
         )
         .await;
         assert_eq!(reply, json!({"installed":true}));
+        view
+    }
+
+    fn start_request(plan: &Value) -> Value {
+        json!({"send_id":"import-start", "plan":plan,
+            "model":{"provider":"probe","model":"probe"}})
+    }
+
+    async fn start_with(&self, runner: &Runner, mc: &Mc, cut: usize, view: Value, plan: Value) {
         let setup_before = mc.calls_to("compaction.setup").len();
         {
             let _guard = crate::runner::store::harness_content::HistoryReadGuard::arm(self.native);
-            let started = call(runner, &self.binding, "harness.host_start", json!({
-                "send_id":"import-start", "plan":plan(), "model":{"provider":"probe","model":"probe"}
-            })).await;
+            let started = call(
+                runner,
+                &self.binding,
+                "harness.host_start",
+                Self::start_request(&plan),
+            )
+            .await;
             assert_eq!(started["started"], true, "{started}");
         }
         let record = runner.session(&self.reference).unwrap().unwrap();
@@ -317,9 +339,86 @@ impl<'a> Chat<'a> {
             runner,
             &self.binding,
             "session.adopt",
-            json!({"send_id":"import-adopt","plan":plan()}),
+            json!({"send_id":"import-adopt","plan":plan}),
         )
         .await;
+    }
+
+    /// Start the chat, which was installed in a folder that is gone, in `folder`. A first try is
+    /// cut off after the host has put the chat there and before the runner has recorded it.
+    async fn start_elsewhere(&mut self, runner: &Runner, mc: &Mc, cut: usize, folder: &Path) {
+        self.binding.set_folder(folder.to_str().unwrap());
+        let view = self.install_view(runner, cut, None).await;
+        let plan = plan_with(&["aft"]);
+        let sql = |sql: &str| {
+            let write = |tx: &mut crate::runner::store::Tx<'_>| tx.tx.execute_batch(sql);
+            runner.store.write(&self.reference, write).unwrap();
+        };
+        sql(
+            "CREATE TRIGGER cut_off BEFORE UPDATE OF folder ON thalamus_import_installed
+             BEGIN SELECT RAISE(ABORT, 'the module stopped here'); END;",
+        );
+        crate::pi_head::open::tests::call_as(
+            runner,
+            &self.binding,
+            "harness.host_start",
+            Self::start_request(&plan),
+        )
+        .await
+        .unwrap_err();
+        assert!(runner.session(&self.reference).unwrap().is_none());
+        sql("DROP TRIGGER cut_off;");
+        self.start_with(runner, mc, cut, view, plan.clone()).await;
+        call(
+            runner,
+            &self.binding,
+            "harness.host_start",
+            Self::start_request(&plan),
+        )
+        .await;
+        let record = runner.session(&self.reference).unwrap().unwrap();
+        assert_eq!(Path::new(&record.project_root), folder);
+    }
+
+    /// The first turn after [`Self::start_elsewhere`]: the model gets the history from the cut
+    /// on, in order and once, then `noted` numbered parts that the host wrote about the move,
+    /// then the prompt. The call it makes runs under the scope that names the new folder.
+    async fn assert_turn_elsewhere(
+        &self,
+        runner: &Runner,
+        model: &Model,
+        provider: &stand_in::FakeProvider,
+        cut: usize,
+        noted: u64,
+    ) {
+        const PROMPT: &str = "TOOL_TURN FIRST_AFTER_THE_MOVE";
+        const RAN: &str = "RAN_FOR_THE_MOVED_CHAT";
+        provider.tool_replies.lock().unwrap().insert(
+            ("aft".into(), "bash".into()),
+            json!({"content":[{"type":"text","text":RAN}]}),
+        );
+        let first = self.turn(runner, model, PROMPT).await;
+        self.assert_request(&first, cut, None, PROMPT, self.highest + noted + 1);
+        self.assert_tags(&first, cut, None, noted + 1);
+        let captures = model.captures();
+        let last = captures.last().unwrap()["body"]["messages"].to_string();
+        assert!(last.contains(RAN), "{last}");
+        let scope = runner
+            .session(&self.reference)
+            .unwrap()
+            .unwrap()
+            .launch
+            .scope
+            .clone();
+        let opened = provider.opened.lock().unwrap();
+        let routes: Vec<_> = opened
+            .iter()
+            .filter(|(module, session, _)| module == "aft" && session.is_some())
+            .collect();
+        assert!(!routes.is_empty(), "no route for the chat's tools");
+        for (_, _, used) in routes {
+            assert_eq!(Some(used), scope.as_ref());
+        }
     }
 
     async fn turn(&self, runner: &Runner, model: &Model, prompt: &str) -> String {
@@ -400,6 +499,12 @@ impl<'a> Chat<'a> {
         prompt: &str,
     ) {
         self.assert_request(messages, cut, dropped_text, prompt, self.highest + 1);
+        self.assert_tags(messages, cut, dropped_text, 1);
+    }
+
+    /// The numbered parts of a request are those of the imported rows from the cut on, each
+    /// once and in order, and then `new` more.
+    fn assert_tags(&self, messages: &str, cut: usize, dropped_text: Option<&str>, new: u64) {
         let mut number = FLOOR;
         let mut expected = Vec::new();
         for (index, row) in self.rows.iter().enumerate() {
@@ -410,7 +515,7 @@ impl<'a> Chat<'a> {
                 }
             }
         }
-        expected.push(self.highest + 1);
+        expected.extend(self.highest + 1..=self.highest + new);
         let actual: Vec<u64> = messages
             .split('\u{a7}')
             .skip(1)

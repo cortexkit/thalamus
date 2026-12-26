@@ -77,7 +77,7 @@ fn pi_config(root: &Path, port: u16, commit: &str) -> HostedHeadsConfig {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2, Pi 1.11.0 in PI_BIN, Node, python3 and the holder image; loopback models"]
+#[ignore = "needs OpenCode 2, Pi 1.12.0 in PI_BIN, Node, python3 and the holder image; loopback models"]
 async fn real_harness_move_after_a_border_to_pi() {
     let Source {
         mut rig,

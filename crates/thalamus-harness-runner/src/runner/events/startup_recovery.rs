@@ -227,6 +227,11 @@ impl Runner {
             }
             self.settle_restart_wait(session_ref, session.relaunch_failure.as_deref())?;
         }
+        // Without a host here, a message that waits is told so once its time is over. Otherwise
+        // it would wait for as long as the person leaves the harness switched off.
+        if let Some(cause) = self.no_host_cause(&session.harness) {
+            self.host_waiting(session_ref, Some(cause))?;
+        }
         if self.bind_standby_for_recovery(session_ref, &session)? {
             return Ok(());
         }

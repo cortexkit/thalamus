@@ -102,7 +102,7 @@ pub(super) struct ProviderWait {
 impl ProviderWait {
     pub(super) fn new(module_id: &str) -> Self {
         Self {
-            federated: module_id.starts_with("fed:"),
+            federated: super::tool_routes::on_another_computer(module_id),
             refused: None,
             unpromised: None,
             pause: Duration::from_secs(1),

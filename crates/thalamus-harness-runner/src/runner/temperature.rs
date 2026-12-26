@@ -84,6 +84,10 @@ pub(super) fn starting(send: &SendRecord) -> Option<Temperature> {
 pub(super) struct OwnTerms {
     pub temperature: Option<f64>,
     pub persistent: bool,
+    /// Fast on an Anthropic API key, which Pi's extension has to announce in a header.
+    pub fast_claude: bool,
+    /// The message may wait until the plan's limit is over ([`super::plan_wait`]).
+    pub waits_for_plan: bool,
 }
 
 impl OwnTerms {
@@ -93,6 +97,12 @@ impl OwnTerms {
         Self {
             temperature: of(run).filter(|_| !thinks(run)),
             persistent: run.persistent,
+            fast_claude: run.requested_tier == ServiceTier::Fast
+                && run.model.as_ref().is_some_and(|model| {
+                    super::provider_names::fleet_provider(&model.provider)
+                        == super::provider_names::ANTHROPIC_PLATFORM
+                }),
+            waits_for_plan: false,
         }
     }
 
@@ -100,6 +110,8 @@ impl OwnTerms {
         Ok(Self {
             temperature: super::run_params::parse(object)?.temperature,
             persistent: super::persistent::requested(object),
+            fast_claude: false,
+            waits_for_plan: super::plan_wait::requested(object)?,
         })
     }
 

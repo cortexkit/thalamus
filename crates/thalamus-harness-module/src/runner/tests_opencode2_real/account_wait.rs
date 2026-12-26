@@ -90,6 +90,80 @@ export default {
 /// The reset time the stand-in plugin's `exhausted` report names.
 const RESETS_AT: u64 = 4_102_444_800_000;
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_plan_pause_resumes_the_request_after_a_tool() {
+    let reset = (crate::now().0 + 300_000).to_string();
+    let (rig, _, _) = routed_rig_with(
+        "real-opencode2-plan-pause",
+        false,
+        false,
+        &[("THALAMUS_TEST_RESETS_AT", &reset)],
+    )
+    .await;
+    rig.runner.set_plan_pauses(true);
+    let mut binding = rig.binding("ses_planpause001");
+    binding.stamp.as_mut().unwrap().kind = subc_protocol::scope::ScopeKind::Head;
+    let run = rig
+        .start_run_within(&binding, send("PLAN_PAUSE_TURN", "plan-wait", true), 30)
+        .await;
+    let paused = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let status = rig
+                .call(&binding, "run.status", json!({"run_id":run}))
+                .await;
+            if status["state"] != "active" {
+                break status;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("OpenCode did not report the refusal");
+    assert_eq!(paused["state"], "paused", "{paused}");
+    assert_eq!(paused["reason"], "account_limit");
+    let request_messages = || {
+        rig.captures()
+            .into_iter()
+            .map(|mut capture| capture["body"]["messages"].take())
+            .filter(|messages| messages.to_string().contains("call_plan_pause"))
+            .collect::<Vec<_>>()
+    };
+    let before = request_messages();
+    assert_eq!(before.len(), 1, "{before:?}");
+    assert!(before[0].to_string().contains("PROBE_PLAN"));
+    rig.runner.advance_clock_for_test(301_000);
+    rig.runner.sweep().await;
+    let done = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let status = rig
+                .call(&binding, "run.status", json!({"run_id":run}))
+                .await;
+            if !matches!(status["state"].as_str(), Some("active" | "paused")) {
+                break status;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("OpenCode did not continue the waiting run");
+    assert_eq!(done["state"], "completed", "{done}");
+    let after = request_messages();
+    assert_eq!(after, [before[0].clone(), before[0].clone()]);
+    let page = rig
+        .call(&binding, "session.read", json!({}))
+        .await
+        .to_string();
+    assert!(!page.contains("PROBE_USAGE_LIMIT"), "{page}");
+    assert_eq!(
+        page.matches("The same answer continued on OpenCode.")
+            .count(),
+        1,
+        "{page}"
+    );
+    rig.running.shutdown().await;
+}
+
 /// A rig whose server loads [`AUTH_STAND_IN`], with a stand-in router answering
 /// `route.account_for`.
 async fn routed_rig(label: &str) -> (Rig, Arc<crate::routing::tests::Fake>, std::path::PathBuf) {
