@@ -26,7 +26,7 @@ async fn the_cache_of_a_chat_stopped_while_idle_is_still_kept_warm() {
     };
     let before = answers();
     assert!(
-        before.0 && before.1.is_some() && before.2.is_some(),
+        before.0 == Ok(true) && matches!(before.1, Ok(Some(_))) && before.2.is_some(),
         "{before:?}"
     );
     let watcher = rig.runner.spawn_watcher();

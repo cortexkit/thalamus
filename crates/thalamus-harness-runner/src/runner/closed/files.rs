@@ -18,6 +18,9 @@ pub trait ClosedKeys: Send + Sync {
     async fn load(&self, ring: &DeploymentKey, every: bool) -> Result<(), String>;
 }
 
+/// The folder beside the archive where parts from another computer wait until their move goes on.
+const ARRIVING: &str = "closed-history-arriving";
+
 /// How many readers are kept.
 const READERS: usize = 32;
 /// Of how many parts the format names are kept.
@@ -166,6 +169,40 @@ impl ClosedFiles {
         .await
     }
 
+    /// The folder of this module's parts, for a move that takes them to another computer or
+    /// brings them here.
+    pub(crate) fn archive(&self) -> Arc<Store> {
+        self.store.clone()
+    }
+
+    /// Where the parts wait that a move brings here. It lies on the archive's own disk, so that
+    /// a finished file only has to be renamed into its place.
+    pub(crate) fn arriving(&self) -> PathBuf {
+        self.data.join(ARRIVING)
+    }
+
+    /// A folder with the archive's layout at `root`, opened with the archive's keys.
+    pub(crate) fn beside(&self, root: &Path) -> Store {
+        Store::open(root, self.store.keys().duplicate_for_worker())
+    }
+
+    /// The first of the keys numbered `keys` that this computer can't get now.
+    pub(crate) async fn missing_key(&self, keys: &[u16]) -> Option<u16> {
+        let missing = |key: &&u16| !self.store.keys().has_key(**key);
+        keys.iter().find(missing)?;
+        if let Err(error) = self.every_key().await {
+            tracing::debug!(target: "closed", %error, "a key for an arriving part can't be loaded");
+        }
+        keys.iter().find(missing).copied()
+    }
+
+    /// The files of the part at `locator` changed under its readers.
+    pub(crate) fn changed(&self, locator: &str) {
+        self.kept().retain(|(_, kept), _| kept != locator);
+        let mut formats = self.formats.lock().unwrap_or_else(|p| p.into_inner());
+        formats.retain(|[_, kept, _], _| kept != locator);
+    }
+
     /// Delete part `name` with its files.
     pub(in crate::runner) async fn remove(&self, name: &str) -> Result<(), ArchiveError> {
         self.writing_key().await?;
@@ -218,7 +255,7 @@ impl ClosedFiles {
     }
 }
 
-pub(super) fn part_name(name: &str) -> PartName {
+pub(crate) fn part_name(name: &str) -> PartName {
     PartName {
         project_root: "closed-history".into(),
         harness: "thalamus-harness".into(),
@@ -227,7 +264,7 @@ pub(super) fn part_name(name: &str) -> PartName {
 }
 
 /// Run `work` where it may block: the archive's file access is synchronous.
-pub(super) async fn blocking<T, F, W>(work: W) -> Result<T, ArchiveError>
+pub(crate) async fn blocking<T, F, W>(work: W) -> Result<T, ArchiveError>
 where
     T: Send + 'static,
     F: Future<Output = Result<T, ArchiveError>>,

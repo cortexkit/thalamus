@@ -44,9 +44,10 @@ use serde_json::value::RawValue;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 
 /// How long a new connection has to name its token and plugin.
 const HELLO_WITHIN: Duration = Duration::from_secs(5);
@@ -73,6 +74,9 @@ pub const CLEAR_CONDITION_NOT_FOUND: &str =
 /// caller: an ordinary status, with no id or version (the fixture's unresolved case).
 pub const STATUS_NOT_FOUND: &str =
     r#"{"result":{"last_error_code":"not_found","lease_held":true,"ready":false}}"#;
+/// No credential operation was forwarded: the vault's login list couldn't establish the share.
+const SHARE_UNAVAILABLE: &str =
+    r#"{"result":{"error":{"class":"transient","code":"share_unavailable"}}}"#;
 
 /// What every connection shares: the vault, the listing that decides shares, and the
 /// two watches.
@@ -100,6 +104,9 @@ pub(crate) struct Listing {
     view: Option<String>,
     /// `None` when the vault refused the listing.
     pub(super) rows: Option<Vec<Row>>,
+    /// False for a refusal or a listing with rows that could not be decoded.
+    pub(super) complete: bool,
+    refusal: Option<Vec<u8>>,
 }
 
 impl Listing {
@@ -112,6 +119,25 @@ impl Listing {
 
     fn holds(&self, plugin: Plugin, credential_id: &str) -> bool {
         self.rows_of(plugin).any(|row| row.id == credential_id)
+    }
+
+    fn undecided(&self) -> Answer {
+        Answer::Reply(
+            self.refusal
+                .clone()
+                .unwrap_or_else(|| SHARE_UNAVAILABLE.as_bytes().to_vec()),
+        )
+    }
+
+    /// Whether one of `plugins` can use an active login for `provider`. A vault that names no
+    /// state of a login says nothing against it.
+    pub(super) fn has_login(&self, plugins: &[Plugin], provider: &str) -> bool {
+        plugins.iter().any(|plugin| {
+            self.rows_of(*plugin).any(|row| {
+                row.state.as_deref().is_none_or(|state| state == "active")
+                    && plugin.signs_in(row, provider)
+            })
+        })
     }
 
     /// The credential ids and account ids in `plugin`'s share.
@@ -191,7 +217,7 @@ impl Shared {
 
     pub(super) fn has_no_login(&self, plugin: Plugin, provider: &str) -> bool {
         self.cached().is_some_and(|listing| {
-            listing.rows.is_some()
+            listing.complete
                 && !listing
                     .rows_of(plugin)
                     .any(|row| plugin.signs_in(row, provider))
@@ -199,23 +225,44 @@ impl Shared {
         })
     }
 
+    /// Whether the kept listing is current and has a login for `provider`.
+    pub(super) fn has_current_login(&self, plugins: &[Plugin], provider: &str) -> bool {
+        self.cached()
+            .is_some_and(|listing| listing.has_login(plugins, provider) && self.fresh(&listing))
+    }
+
     /// Keep the listing in `body` (a `credential.list_scoped` reply) for share decisions.
     fn remember(&self, body: &[u8], generation: u64) -> Option<Arc<Listing>> {
         let value: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
-        let rows = value["result"]["credentials"].as_array().map(|rows| {
+        let result = &value["result"];
+        let refusal = result["error"].is_object().then(|| body.to_vec());
+        let raw_rows = result["credentials"]
+            .as_array()
+            .filter(|_| refusal.is_none());
+        let rows = raw_rows.map(|rows| {
             rows.iter()
                 .filter_map(|row| serde_json::from_value::<Row>(row.clone()).ok())
-                .collect()
+                .collect::<Vec<_>>()
         });
         let listing = Arc::new(Listing {
             at: Instant::now(),
             generation,
-            view: value["result"]["view"].as_str().map(str::to_owned),
+            view: result["view"].as_str().map(str::to_owned),
+            complete: rows
+                .as_ref()
+                .zip(raw_rows)
+                .is_some_and(|(rows, raw)| rows.len() == raw.len()),
             rows,
+            refusal,
         });
         let mut shares = self.shares();
         if generation != shares.generation {
             return None;
+        }
+        let known = shares.listing.as_ref().is_some_and(|last| !last.complete);
+        if listing.rows.is_some() && !listing.complete && !known {
+            tracing::warn!(target: "vault_relay",
+                "the vault lists a login that this version can't read; no program gets it");
         }
         shares.listing = Some(listing.clone());
         Some(listing)
@@ -243,22 +290,30 @@ impl Shared {
     /// A listing fresh enough to decide shares by.
     async fn current_listing(&self) -> Result<Arc<Listing>, Failure> {
         match self.cached() {
-            Some(listing) if self.fresh(&listing) => Ok(listing),
+            Some(listing) if listing.rows.is_some() && self.fresh(&listing) => Ok(listing),
             _ => self.read_listing().await,
         }
     }
 
     /// A positive share is usable only from the newest known listing. Read again on
     /// a miss so a credential shared since the last listing can also be found.
-    async fn holds(self: &Arc<Self>, plugin: Plugin, credential_id: &str) -> Result<bool, Failure> {
+    async fn holds(&self, plugin: Plugin, credential_id: &str) -> Result<bool, Answer> {
         if self
             .cached()
             .is_some_and(|listing| listing.holds(plugin, credential_id) && self.fresh(&listing))
         {
             return Ok(true);
         }
-        let listing = self.read_listing().await?;
-        Ok(listing.holds(plugin, credential_id) && self.fresh(&listing))
+        let listing = self.read_listing().await.map_err(from_failure)?;
+        if self.fresh(&listing) {
+            if listing.holds(plugin, credential_id) {
+                return Ok(true);
+            }
+            if listing.complete {
+                return Ok(false);
+            }
+        }
+        Err(listing.undecided())
     }
 }
 
@@ -436,7 +491,7 @@ async fn answer_scoped(
     match shared.holds(plugin, credential_id).await {
         Ok(true) => {}
         Ok(false) => return Answer::Reply(scoped.not_found().as_bytes().to_vec()),
-        Err(failure) => return from_failure(failure),
+        Err(answer) => return answer,
     }
     let id = json_string(credential_id);
     let (service, body) = match scoped {
@@ -571,13 +626,14 @@ async fn list(shared: &Arc<Shared>, plugin: Option<Plugin>) -> Answer {
         Ok(body) => body,
         Err(failure) => return from_failure(failure),
     };
-    let _ = shared.remember(&body, generation);
-    match share_of_listing(&body, plugin) {
-        Some(share) => Answer::Reply(share),
-        // A refusal lists nothing, and goes to the plugin as the vault wrote it.
+    match shared.remember(&body, generation) {
+        // One row that can't be read doesn't take the readable ones away.
+        Some(listing) if listing.rows.is_some() => {
+            share_of_listing(&body, plugin).map_or_else(|| listing.undecided(), Answer::Reply)
+        }
+        Some(listing) => listing.undecided(),
         None if super::fanout::refusal(&body) => Answer::Reply(body),
-        // A listing the relay can't read could hold other plugins' rows.
-        None => Answer::Error("invalid_response".into()),
+        None => Answer::Reply(SHARE_UNAVAILABLE.as_bytes().to_vec()),
     }
 }
 
@@ -613,6 +669,9 @@ async fn usage(shared: &Arc<Shared>, plugin: Option<Plugin>) -> Answer {
         Ok(listing) => listing,
         Err(failure) => return from_failure(failure),
     };
+    if listing.rows.is_none() || !shared.fresh(&listing) {
+        return listing.undecided();
+    }
     let body = match shared
         .vault
         .call(
@@ -814,7 +873,8 @@ async fn usage_notice_mine(shared: &Arc<Shared>, plugin: Plugin, body: &[u8]) ->
         Err(_) => shared.cached()?,
     };
     let (ids, accounts) = listing.share(plugin);
-    Some(names.shared_with(&ids, &accounts))
+    let mine = names.shared_with(&ids, &accounts);
+    (mine || listing.complete).then_some(mine)
 }
 
 /// Forward one plugin's watch to its connection until the watch ends.

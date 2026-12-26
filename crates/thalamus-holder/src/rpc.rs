@@ -14,8 +14,9 @@
 //! does every question still open when an instance detaches, so Pi never blocks on a module
 //! that is gone.
 
-use serde::Deserialize;
+use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 use std::collections::BTreeSet;
+use std::fmt;
 use std::io;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -39,12 +40,48 @@ pub(crate) enum Written {
 }
 
 /// The fields of one of Pi's records that say whether it is a question.
-#[derive(Deserialize)]
+#[derive(Default)]
 struct Head {
-    #[serde(rename = "type")]
     kind: Option<String>,
     method: Option<String>,
     id: Option<serde_json::Value>,
+}
+
+impl Head {
+    /// The fields of `line`, `None` when it isn't JSON. Of a line that was cut off they are
+    /// those before the cut: Pi writes them first.
+    fn read(line: &str) -> Option<Self> {
+        let mut head = Self::default();
+        let mut reader = serde_json::Deserializer::from_str(line);
+        match reader.deserialize_map(Fields(&mut head)) {
+            Err(error) if !error.is_eof() => None,
+            _ => Some(head),
+        }
+    }
+}
+
+struct Fields<'a>(&'a mut Head);
+
+impl<'de> Visitor<'de> for Fields<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a record from Pi")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while let Some(key) = map.next_key::<String>()? {
+            match &*key {
+                "type" => self.0.kind = map.next_value()?,
+                "method" => self.0.method = map.next_value()?,
+                "id" => self.0.id = map.next_value()?,
+                _ => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The id of the question `line` asks, when it is one Pi waits on an answer for.
@@ -52,7 +89,7 @@ fn question_id(line: &str) -> Option<serde_json::Value> {
     if !line.contains("extension_ui_request") {
         return None;
     }
-    let head: Head = serde_json::from_str(line).ok()?;
+    let head = Head::read(line)?;
     (head.kind.as_deref() == Some("extension_ui_request")
         && matches!(
             head.method.as_deref(),
@@ -67,7 +104,7 @@ fn answer_id(line: &str) -> Option<serde_json::Value> {
     if !line.contains("extension_ui_response") {
         return None;
     }
-    let head: Head = serde_json::from_str(line).ok()?;
+    let head = Head::read(line)?;
     (head.kind.as_deref() == Some("extension_ui_response"))
         .then_some(head.id)
         .flatten()
@@ -296,6 +333,17 @@ mod tests {
         );
         assert_eq!(
             question_id(r#"{"type":"message_end","text":"extension_ui_request"}"#),
+            None
+        );
+        // Longer than the holder keeps: its id and method come before the cut.
+        assert_eq!(
+            question_id(
+                r#"{"type":"extension_ui_request","id":"long","method":"editor","prefill":"abc"#
+            ),
+            Some(serde_json::json!("long"))
+        );
+        assert_eq!(
+            question_id(r#"{"type":"extension_ui_request","id":"q","method":"editor"]"#),
             None
         );
         assert_eq!(

@@ -19,7 +19,7 @@ pub use document::{
 pub(crate) use high_water::{read_file, replace_file};
 pub use list::{ListError, ListState};
 pub use pi::{pi_refusal, OLDEST_PI};
-pub use range::in_range;
+pub use range::{in_range, older_than};
 pub use sign_ins::{Package, PiSignIns, SignIn, SignIns};
 pub use trust::Trust;
 pub use version::{
@@ -43,6 +43,16 @@ impl Harness {
             Self::Antigravity => "antigravity",
             Self::OpenCode => "opencode",
             Self::Pi => "pi",
+        }
+    }
+
+    /// The name a person reads.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "Claude Code",
+            Self::Antigravity => "Antigravity",
+            Self::OpenCode => "OpenCode",
+            Self::Pi => "Pi",
         }
     }
 

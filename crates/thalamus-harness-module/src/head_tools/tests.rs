@@ -694,6 +694,36 @@ async fn wait_and_cancel_of_an_unrecorded_key_find_no_call() {
     }
 }
 
+/// A host that got no answer to a call ends its turn and cancels the call, while its plugin
+/// repeats it. The cancel can overtake the call.
+#[tokio::test]
+async fn a_call_that_comes_after_its_cancel_never_reaches_the_provider() {
+    let hosted = hosted().await;
+    hosted.bash_answers(json!({"content": [{"type": "text", "text": "RAN"}]}));
+    let cancelled = bash("call_late", json!({"command": "deploy"}));
+    hosted
+        .call_on(&hosted.tools, ToolOp::Cancel, &cancelled)
+        .await
+        .unwrap();
+    let answer = hosted
+        .call_on(&hosted.tools, ToolOp::Execute, &cancelled)
+        .await
+        .unwrap();
+    assert_eq!(answer["result"]["code"], "call_not_run", "{answer}");
+    assert_eq!(hosted.runs("bash"), 0);
+
+    let other = bash("call_other", json!({"command": "date"}));
+    hosted
+        .call_on(&hosted.tools, ToolOp::Execute, &other)
+        .await
+        .unwrap();
+    assert_eq!(
+        hosted.runs("bash"),
+        1,
+        "only the cancelled call is held off"
+    );
+}
+
 /// The module restarts while its provider holds a call: the new run waits for the
 /// call's late result on the provider's feed, under the scope the call was sent with,
 /// and the host's `execute` after the restart is answered that result. The provider ran
