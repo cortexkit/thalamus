@@ -194,6 +194,12 @@ fn check_namespace(
             family.name
         );
     }
+    let sidecar_path = sidecar::sidecar_path(config.store_path);
+    let found =
+        sidecar::read(&sidecar_path, config.module_id).map_err(|source| Error::SidecarRead {
+            path: sidecar_path.clone(),
+            source,
+        })?;
     let outcome = store.migrate(namespace, migrations)?;
     if outcome.store_ahead() {
         return Err(Error::SchemaAhead {
@@ -201,8 +207,6 @@ fn check_namespace(
             chain: outcome.chain_max,
         });
     }
-    let sidecar_path = sidecar::sidecar_path(config.store_path);
-    let found = sidecar::read(&sidecar_path, config.module_id);
     let (marker, clocks, fence_epoch) = store.with_read(|conn| {
         let marker = conn
             .query_row(

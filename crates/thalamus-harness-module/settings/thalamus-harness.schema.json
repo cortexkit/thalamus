@@ -191,7 +191,7 @@
           }
         },
         "worker_server": {
-          "default": true,
+          "default": false,
           "description": "Use a separate OpenCode 2 server for new worker sessions.",
           "title": "Separate server for workers",
           "type": "boolean",

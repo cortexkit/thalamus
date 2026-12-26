@@ -257,6 +257,63 @@ fn the_folders_canonical_form_is_its_own_folder_too() {
     }
 }
 
+/// A chat that was moved here, or that comes from another computer's backup, still holds the
+/// notes with the paths of that computer.
+#[test]
+fn a_note_of_the_computer_the_chat_came_from_is_taken_out_too() {
+    let id = "1da62e06-4e27-4c6c-a368-5ed251f114af";
+    let there = |data: &str, id: &str, by: &str| {
+        [
+            data,
+            "claude-code",
+            "sessions",
+            id,
+            "tmp",
+            "claude-1",
+            "-p",
+            id,
+            "images",
+            "1.png",
+        ]
+        .join(by)
+    };
+    for (path, taken) in [
+        (
+            there("/home/old/.local/share/cortexkit/thalamus-harness", id, "/"),
+            true,
+        ),
+        (
+            there("C:\\Users\\old\\cortexkit\\thalamus-harness", id, "\\"),
+            true,
+        ),
+        (
+            there("/home/old/thalamus-harness", "another-chat", "/"),
+            false,
+        ),
+        (there("home/old/thalamus-harness", id, "/"), false),
+        (
+            format!("/home/old/claude-code/sessions/{id}/../x/1.png"),
+            false,
+        ),
+        (format!("/home/old/claude-code/sessions/{id}"), false),
+        (format!("/home/old/sessions/{id}/tmp/1.png"), false),
+    ] {
+        assert_eq!(
+            notes().change(&plain(&path)),
+            taken.then_some(Change::Remove),
+            "{path}"
+        );
+        assert_eq!(
+            notes().change(&shrunk(&path)),
+            taken.then(|| Change::Text(KEPT.to_owned())),
+            "{path}"
+        );
+    }
+    // A folder that isn't where the host keeps them has no name that counts elsewhere.
+    let own = Notes::new(Path::new("/work/claude-code/x/one"));
+    assert_eq!(own.change(&plain("/b/claude-code/x/one/tmp/1.png")), None);
+}
+
 /// The rule applies from host-text rules version [`SINCE`] on, and only to a session file
 /// where Claude Code keeps one in a session's private folder; its folder is that
 /// session's.

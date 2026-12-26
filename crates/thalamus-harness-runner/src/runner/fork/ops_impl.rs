@@ -1,6 +1,7 @@
 //! The fork operations themselves, and what the plugin's calls for a fork's child session
 //! are answered with.
 use super::*;
+use crate::runner::program_refusal::Wanted;
 
 impl Runner {
     /// `session.fork_prepare {}`: name the fork's base, create the fork's child session
@@ -30,7 +31,10 @@ impl Runner {
         if !listed(&callers, &principal) {
             return refused(&principal);
         }
-        let host = self.fork_host(binding.harness()).ok_or_else(unsupported)?;
+        let host = self.fork_host(binding.harness()).ok_or_else(|| {
+            self.switched_off(binding.harness(), Wanted::Other)
+                .unwrap_or_else(unsupported)
+        })?;
         let forks = host.forks();
         self.recover_restored(&session_ref).await?;
         let session = self
@@ -248,6 +252,12 @@ impl Runner {
     /// a new attempt, whose base and account are checked when its model request is asked
     /// for.
     pub async fn fork_ask(&self, binding: &Binding, params: &Value) -> Result<Value, Refusal> {
+        if let Some(off) = self.switched_off(binding.harness(), Wanted::Other) {
+            // Only the fork's own caller is told. A repeated question is refused too, although
+            // its answer is stored: which tools it may name is known only with the harness on.
+            self.fork_of_caller(binding, params["fork_id"].as_str().unwrap_or_default())?;
+            return Err(off);
+        }
         let (request, policy) = tools::decode(
             params,
             self.fork_effort_declared(binding.harness()),
@@ -337,6 +347,7 @@ impl Runner {
             policy: policy.clone(),
             attempts: attempt,
             answer: None,
+            written: None,
             run_id: None,
             flight: Some(flight_record.clone()),
         };
@@ -473,6 +484,15 @@ impl Runner {
                 decided.reply.usage = record.usage();
             } else if let Some(row) = &decided.payer {
                 tx.payer_fork_answer(row)?;
+            }
+            // The head's requests show the model a number before each message, and a fork's
+            // request begins with the head's. The model copies such numbers into its answer.
+            if tx.cleans_replies()? {
+                let cleaned = cortexkit_compaction_view::clean::clean_reply(&decided.reply.answer);
+                if cleaned.text != decided.reply.answer {
+                    let answer = cleaned.text.to_string();
+                    ask.written = Some(std::mem::replace(&mut decided.reply.answer, answer));
+                }
             }
             ask.answer = Some(decided.reply.clone());
             ask.run_id = Some(run_id.to_owned());
@@ -665,8 +685,7 @@ impl Runner {
                 }
                 fork.finished_at_ms = Some(now);
                 if self
-                    .store
-                    .write(&fork.session_ref, |tx| {
+                    .write_fork(&fork.session_ref, |tx| {
                         tx.put_fork(&fork.fork_id, &fork.child, &fork)
                     })
                     .is_err()
@@ -681,8 +700,7 @@ impl Runner {
                 }
                 fork.child_deleted = true;
                 if self
-                    .store
-                    .write(&fork.session_ref, |tx| {
+                    .write_fork(&fork.session_ref, |tx| {
                         tx.put_fork(&fork.fork_id, &fork.child, &fork)
                     })
                     .is_err()
@@ -693,9 +711,7 @@ impl Runner {
             }
             let finished = fork.finished_at_ms.unwrap_or_default();
             if forks.now_ms().saturating_sub(finished) >= ANSWERS_KEPT_MS {
-                let _ = self
-                    .store
-                    .write(&fork.session_ref, |tx| tx.remove_fork(&fork.fork_id));
+                let _ = self.write_fork(&fork.session_ref, |tx| tx.remove_fork(&fork.fork_id));
             }
         }
     }
@@ -746,8 +762,7 @@ impl Runner {
         if finishing || removing_base {
             fork.child_deleted = true;
             if self
-                .store
-                .write(&fork.session_ref, |tx| {
+                .write_fork(&fork.session_ref, |tx| {
                     tx.put_fork(&fork.fork_id, &fork.child, &fork)
                 })
                 .is_err()
@@ -757,9 +772,7 @@ impl Runner {
         }
         let finished = fork.finished_at_ms.unwrap_or_default();
         if now.saturating_sub(finished) >= ANSWERS_KEPT_MS {
-            let _ = self
-                .store
-                .write(&fork.session_ref, |tx| tx.remove_fork(&fork.fork_id));
+            let _ = self.write_fork(&fork.session_ref, |tx| tx.remove_fork(&fork.fork_id));
         }
     }
 
@@ -856,7 +869,8 @@ impl Runner {
                 fork.account.clone(),
                 tools,
             )
-            .with_effort(record.effort_change.clone()),
+            .with_effort(record.effort_change.clone())
+            .with_model(&fork.model),
         )
     }
 
@@ -1055,12 +1069,11 @@ impl Runner {
 
     /// The fork attempt's own routing admission (llm-runner `fork_answer.routing_admission`
     /// and `fork_answer.account_pin`): routing must answer the head's frozen account,
-    /// credential and standard tier, or the attempt is refused before any model call. A
-    /// head whose account routing didn't choose has nothing to pin.
+    /// credential and standard tier, or the attempt is refused before any model call. When
+    /// the module doesn't know the head's account, because it has restarted since the head's
+    /// last request, there is nothing to pin, and routing's own choice is taken: a fork never
+    /// goes out on an account of the plugin's choice while there is a router.
     pub(super) async fn fork_admit(&self, flight: &Flight) -> Result<(), Refusal> {
-        let Some(account) = &flight.account else {
-            return Ok(());
-        };
         let relay = self
             .store
             .routing
@@ -1070,32 +1083,41 @@ impl Runner {
         let Some(relay) = relay else {
             return Ok(());
         };
-        let conversation_key = keys::conversation_key(&flight.fork_id, &account.head_key);
+        let Some((provider, model)) = flight.route() else {
+            return Err(held(None, None));
+        };
+        let account = flight.account.as_ref();
+        let head_key = account.map_or(&flight.session_ref, |account| &account.head_key);
+        let conversation_key = keys::conversation_key(&flight.fork_id, head_key);
         let admission_id = keys::admission_id(&flight.fork_id, &flight.ask_id, flight.attempt);
-        let requested = crate::routing::Choice {
+        let requested = account.map(|account| crate::routing::Choice {
             account_id: account.account_id.clone(),
             credential_id: account.credential_id.clone(),
             method: None,
             provider: None,
-        };
+        });
+        let account_id = account.map_or("unknown", |account| account.account_id.as_str());
         let answer = relay
             .fork_account_for(crate::routing::ForkAccountRequest {
                 fork_id: &flight.fork_id,
                 head_session: &flight.session_ref,
-                provider: &account.provider,
-                model: &account.model,
+                provider: &provider,
+                model: &model,
                 conversation_key: &conversation_key,
                 admission_id: &admission_id,
-                requested: &requested,
+                requested: requested.as_ref(),
             })
             .await;
         match answer {
             crate::routing::ForkAdmission::Admitted(admitted) => {
                 // OpenCode 2 heads take only the standard tier, which routing names by
                 // leaving its choice out.
-                let mismatch = if admitted.account.account_id != account.account_id {
+                let differs = |own: fn(&FrozenAccount) -> &str, given: &str| {
+                    account.is_some_and(|account| own(account) != given)
+                };
+                let mismatch = if differs(|own| &own.account_id, &admitted.account.account_id) {
                     Some("account")
-                } else if admitted.account.credential_id != account.credential_id {
+                } else if differs(|own| &own.credential_id, &admitted.account.credential_id) {
                     Some("credential")
                 } else if admitted
                     .service_tier
@@ -1145,12 +1167,12 @@ impl Runner {
             }
             crate::routing::ForkAdmission::Refused(code) if HELD_CODES.contains(&code.as_str()) => {
                 tracing::warn!(target: "runner", fork = %flight.fork_id, routing_code = %code,
-                    account = %account.account_id, "routing held the head's account from a fork");
+                    account = %account_id, "routing held the head's account from a fork");
                 Err(held(Some(&code), None))
             }
             crate::routing::ForkAdmission::Refused(code) => {
                 tracing::warn!(target: "runner", fork = %flight.fork_id, routing_code = %code,
-                    account = %account.account_id, "routing refused the head's account to a fork");
+                    account = %account_id, "routing refused the head's account to a fork");
                 Err(blocked(&code))
             }
             crate::routing::ForkAdmission::ParentRefused(error) => {

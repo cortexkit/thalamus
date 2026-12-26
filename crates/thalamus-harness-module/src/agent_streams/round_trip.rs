@@ -21,6 +21,9 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 
 const FILE_MOVE_CUT: &str = "3ca04221932c46e1bddce3c22c15ad97";
+/// The id of a chat's second move. The store keeps the first move's id as finished, and refuses
+/// another move that names the same id.
+const ONWARD_MOVE_CUT: &str = "3ca04221932c46e1bddce3c22c15ad98";
 
 pub(crate) const MOVE_RIDE: &str = "Clock note that moved with its tool result.";
 
@@ -145,6 +148,7 @@ pub(crate) struct StreamMove {
     reference: String,
     name: Option<String>,
     kind: &'static str,
+    move_cut: &'static str,
     format: String,
     takeover: Arc<Takeover>,
     producer: Option<super::producer::Producer>,
@@ -257,7 +261,7 @@ impl StreamMove {
         let mut params =
             serde_json::json!({"cutId":cut,"refs":[{"ref_kind":self.kind,"ref":self.wire_ref()}]});
         if !self.rebuild && method != "agent_data.diverged" {
-            params["sourceCutId"] = serde_json::json!(FILE_MOVE_CUT);
+            params["sourceCutId"] = serde_json::json!(self.move_cut);
         }
         cortexkit_role_agent_data::request::Request::decode(method, &params).unwrap()
     }
@@ -283,7 +287,7 @@ impl StreamMove {
     }
 
     pub(crate) fn request(&self, operation: &str) -> cortexkit_role_agent_data::request::Request {
-        self.request_at(operation, FILE_MOVE_CUT)
+        self.request_at(operation, self.move_cut)
     }
 
     pub(crate) fn request_at(
@@ -300,7 +304,7 @@ impl StreamMove {
         &self,
         archive: Option<&str>,
     ) -> cortexkit_role_agent_data::request::Request {
-        let mut params = serde_json::json!({"cutId":FILE_MOVE_CUT,
+        let mut params = serde_json::json!({"cutId":self.move_cut,
             "refs":[{"ref_kind":self.kind,"ref":self.wire_ref()}]});
         if let Some(archive) = archive {
             params["archive"] = serde_json::json!(archive);
@@ -591,14 +595,41 @@ impl StreamMove {
         hosts: Arc<dyn Hosts>,
         rebuild: bool,
     ) -> Self {
-        let takeover = Takeover::new();
+        let first = (Takeover::new(), FILE_MOVE_CUT);
+        Self::export_cut(source, reference, name, kind, hosts, rebuild, first).await
+    }
+
+    /// Move a chat on whose computer brought it back from the backup. Its stream in `door` goes
+    /// on where the lost computer left it.
+    pub(crate) async fn export_restored(
+        source: &Arc<Runner>,
+        reference: &str,
+        kind: &'static str,
+        door: Arc<StandInDoor>,
+    ) -> Self {
+        let hosts = Arc::new(FileHosts("unknown".into()));
+        let onward = (Takeover::over(door), ONWARD_MOVE_CUT);
+        Self::export_cut(source, reference, None, kind, hosts, true, onward).await
+    }
+
+    async fn export_cut(
+        source: &Arc<Runner>,
+        reference: &str,
+        name: Option<&str>,
+        kind: &'static str,
+        hosts: Arc<dyn Hosts>,
+        rebuild: bool,
+        (takeover, move_cut): (Arc<Takeover>, &'static str),
+    ) -> Self {
         let parts = Parts {
             store: source.move_store_for_test(),
             door: takeover.route(false),
             heads: Listed::new(source, &[reference]),
             hosts,
             pacing: Pacing::default(),
-            restored: false,
+            // The module tells its producer so after a restore, which then compares its
+            // cursors with the streams.
+            restored: move_cut == ONWARD_MOVE_CUT,
             naming: ContainerNaming::SessionRef,
             stops: Arc::new(|_| {}),
         };
@@ -617,6 +648,7 @@ impl StreamMove {
             reference: reference.to_owned(),
             name: name.map(str::to_owned),
             kind,
+            move_cut,
             format: String::new(),
             takeover,
             producer: Some(producer),
@@ -646,7 +678,7 @@ impl StreamMove {
         // the same end without writing.
         moved.end = prepare["items"][0]["endOffset"].as_u64().unwrap();
         moved.format = prepare["items"][0]["format"].as_str().unwrap().to_owned();
-        moved.takeover.seal(FILE_MOVE_CUT, reference, moved.end);
+        moved.takeover.seal(move_cut, reference, moved.end);
         let export = samples
             .call(source, moved.request("agent_data.export"), "export")
             .await
@@ -760,6 +792,22 @@ impl StreamMove {
             .unwrap()
             .expect("activated cut cursor");
         assert_eq!(seeded.end, self.end);
+    }
+
+    /// Stream what the chat holds at the receiver behind the cut that brought it, and answer
+    /// the door to the whole stream.
+    pub(crate) async fn go_on(
+        &self,
+        receiver: &Arc<Runner>,
+        hosts: Arc<dyn Hosts>,
+    ) -> Arc<StandInDoor> {
+        let mut driver = self.driver(receiver, hosts);
+        for _ in 0..3 {
+            super::note(&self.reference, super::Change::RunEnded);
+            driver.settle().await;
+        }
+        assert_eq!(driver.stopped(&self.reference), None);
+        self.takeover.door.clone()
     }
 
     pub(crate) async fn file_tail(&self, receiver: &Arc<Runner>) -> Vec<u8> {
@@ -1084,14 +1132,7 @@ impl Streaming {
 
     /// What `session_ref`'s stream replays to, read from the door's floor.
     pub(crate) fn replay(&self, session_ref: &str) -> Replay {
-        let (floor, bytes) = self.door.stream(session_ref);
-        let mut replay = Replay::default();
-        let mut decoder = Decoder::new(floor);
-        for frame in decoder.feed(&bytes).unwrap() {
-            replay.apply(frame).unwrap();
-        }
-        decoder.finish().unwrap();
-        replay
+        replay(&self.door, session_ref)
     }
 
     /// Rebuild `session_ref`'s missing harness data from its stream, as `restore-agents`
@@ -1115,6 +1156,7 @@ impl Streaming {
             heads: self.heads.clone(),
             opencode2,
             journals,
+            residence: Default::default(),
         }
         .with_move_cursors(self.store.clone())
         .unwrap();
@@ -1289,8 +1331,78 @@ pub(crate) async fn check_move_cut(
     }
 }
 
+/// What `session_ref`'s stream in `door` replays to, read from the oldest byte that the stream
+/// still holds.
+pub(crate) fn replay(door: &StandInDoor, session_ref: &str) -> Replay {
+    let (floor, bytes) = door.stream(session_ref);
+    let mut replay = Replay::default();
+    let mut decoder = Decoder::new(floor);
+    for frame in decoder.feed(&bytes).unwrap() {
+        replay.apply(frame).unwrap();
+    }
+    decoder.finish().unwrap();
+    replay
+}
+
 /// Agents and Projects, which knows none of the chats.
 struct NoAgents;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RestoreStory {
+    WasClosed,
+    WasOpen,
+}
+
+struct RestoreResidence(bool);
+
+#[async_trait::async_trait]
+impl super::bring_back::Residence for RestoreResidence {
+    async fn residence(&self, _: &str) -> Result<Value, super::door::DoorError> {
+        Ok(if self.0 {
+            json!({"state":"here"})
+        } else {
+            json!({"state":"elsewhere", "holder_name":"The other computer"})
+        })
+    }
+}
+
+pub(crate) async fn check_restored_chat(
+    runner: &Arc<Runner>,
+    binding: &crate::runner::Binding,
+    door: &Arc<StandInDoor>,
+    importer: Option<Arc<dyn ImportHost>>,
+    story: RestoreStory,
+) {
+    use super::bring_back::Service;
+    let reference = binding.session_ref().unwrap();
+    let here = story == RestoreStory::WasClosed;
+    if here {
+        door.set_status(&reference, json!({"place":"this_computer", "inUse":true}));
+    }
+    let store = runner.move_store_for_test();
+    let restorer = Restorer::new(store.clone(), door.clone(), runner, importer)
+        .unwrap()
+        .with_move_cursors(store.clone())
+        .unwrap();
+    let status = Service::check_one_for_test(
+        store,
+        door.clone(),
+        Arc::new(RestoreResidence(here)),
+        Arc::new(restorer),
+        runner,
+    )
+    .await;
+    assert!(status.failed.is_none(), "{status:?}");
+    assert_eq!(status.chats["checking"], 0);
+    if !here {
+        let body = json!({"method":"session.send", "params":{"prompt":"must not run", "send_id":"restored-held"}}).to_string();
+        let refusal = Box::pin(runner.dispatch(binding, body.as_bytes()))
+            .await
+            .unwrap_err();
+        assert_eq!(refusal.code, "session_held_elsewhere");
+        assert!(refusal.message.contains("The other computer"));
+    }
+}
 
 #[async_trait::async_trait]
 impl super::bring_back::Residence for NoAgents {
@@ -1344,4 +1456,174 @@ pub(crate) async fn comes_back_by_itself(
     {
         panic!("not back: {:?}", service.status.lock().unwrap());
     }
+}
+
+/// The daemon of a computer that a person has just set up: the chat's scope isn't live until
+/// somebody chooses its folder.
+struct ChosenFolder {
+    stamp: subc_protocol::scope::ScopeStamp,
+    chosen: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl crate::scope_epochs::Describe for ChosenFolder {
+    async fn describe(
+        &self,
+        _: &subc_protocol::Principal,
+        _: &str,
+    ) -> Result<crate::scope_epochs::Described, crate::scope_epochs::NoAnswer> {
+        let chosen = self.chosen.load(std::sync::atomic::Ordering::SeqCst);
+        Ok(crate::scope_epochs::Described {
+            live: chosen.then(|| self.stamp.clone()),
+            owner_synced: true,
+        })
+    }
+}
+
+/// Copy the runner's store in `from` to the new computer's folder `to`, as its backup.
+pub(crate) fn back_up_store(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    rusqlite::Connection::open(from.join("store.db"))
+        .unwrap()
+        .execute("VACUUM INTO ?1", [to.join("store.db").to_str().unwrap()])
+        .unwrap();
+}
+
+/// Everything `session.read` serves of the chat: each message with its number and its id.
+pub(crate) async fn whole_chat(
+    runner: &Arc<Runner>,
+    binding: &crate::runner::Binding,
+) -> Vec<Value> {
+    let read = json!({"method":"session.read", "params":{"from_ordinal":1, "limit":200}});
+    let read = read.to_string();
+    let page = Box::pin(runner.dispatch(binding, read.as_bytes()));
+    let page: Value = serde_json::from_str(&page.await.unwrap()).unwrap();
+    let kept = |entry: &Value| json!({"ordinal": entry["ordinal"], "mid": entry["mid"], "message": entry["message"]});
+    let messages = page["messages"].as_array().unwrap();
+    messages.iter().map(kept).collect()
+}
+
+/// What another computer than the chat's own brings the chat back with.
+#[derive(Clone, Default)]
+pub(crate) struct NewComputer {
+    pub opencode2: Option<Arc<dyn ImportHost>>,
+    pub journals: Option<Arc<dyn super::journal::ChatFolders>>,
+}
+
+/// `runner` is a new computer's, over the store in the backup of a computer whose user had
+/// another home folder. The chat waits for its folder, which was `old_folder`; then the folder
+/// of `binding` is chosen, and the chat comes back by itself. No run starts for it.
+pub(crate) async fn comes_back_on_another_computer(
+    runner: &Arc<Runner>,
+    binding: &crate::runner::Binding,
+    door: &Arc<StandInDoor>,
+    new: &NewComputer,
+    old_folder: &str,
+) {
+    let reference = binding.session_ref().unwrap();
+    let daemon = Arc::new(ChosenFolder {
+        stamp: binding.stamp.clone().unwrap(),
+        chosen: Default::default(),
+    });
+    let folder = daemon.stamp.workdir.clone().unwrap();
+    assert!(!std::path::Path::new(old_folder).exists());
+    runner.daemon_upgrade.scopes.ask_through(daemon.clone());
+    let store = runner.move_store_for_test();
+    let runs = || -> i64 {
+        let count = |conn: &rusqlite::Connection| {
+            conn.query_row("SELECT count(*) FROM harness_runner_run", [], |row| {
+                row.get(0)
+            })
+        };
+        store.with_read(count).unwrap()
+    };
+    let before = runs();
+    door.keep_only_in_cloud(&reference);
+    let reads = door.calls("session.read");
+    assert!(super::bring_back::prepare(&store, true).unwrap());
+    runner.close_returning_for_test();
+    // As the module's start does: what the restored store lost is repaired chat by chat, for a
+    // chat without its data once these are back.
+    crate::high_water::runner_state::settle_lost_sessions(
+        &store,
+        &crate::high_water::test_handle(&store),
+        &mut crate::high_water::Transition(runner),
+    )
+    .unwrap();
+    // The module's start recovers its sessions in the background while the chats are brought
+    // back. A chat that comes back after that is recovered once it is there.
+    tokio::spawn(runner.background_recovery());
+    let restorer = Restorer::new(store.clone(), door.clone(), runner, new.opencode2.clone())
+        .unwrap()
+        .with_journals(new.journals.clone())
+        .with_move_cursors(store.clone())
+        .unwrap();
+    let service = super::bring_back::Service::start(
+        store.clone(),
+        door.clone(),
+        Arc::new(NoAgents),
+        Arc::new(restorer),
+        runner,
+    );
+    let ask = || async {
+        let read = json!({"method":"session.read", "params":{}}).to_string();
+        Box::pin(runner.dispatch(binding, read.as_bytes())).await
+    };
+    let waits = async {
+        loop {
+            let refused = ask().await.expect_err("the chat has no folder yet");
+            assert_eq!(refused.code, "session_restoring");
+            let detail = refused.detail.unwrap();
+            if detail["reason"] == "needs_folder" {
+                assert_eq!(detail["folder"], old_folder);
+                return;
+            }
+            assert_eq!(detail["reason"], "restoring", "{detail}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), waits)
+        .await
+        .expect("the chat never waited for its folder");
+    assert_eq!(door.calls("session.read"), reads, "nothing is downloaded");
+
+    let chosen = &daemon.chosen;
+    chosen.store(true, std::sync::atomic::Ordering::SeqCst);
+    let back = async {
+        while ask().await.is_err() {
+            tokio::time::sleep(Duration::from_millis(50)).await
+        }
+    };
+    if tokio::time::timeout(Duration::from_secs(120), back)
+        .await
+        .is_err()
+    {
+        panic!("not back: {:?}", service.status.lock().unwrap());
+    }
+    let record = runner.session(&reference).unwrap().unwrap();
+    assert_eq!(record.project_root, folder);
+    assert_eq!(record.launch.project_root, folder);
+    assert_eq!(runs(), before, "no run starts for what came with the chat");
+    let repaired = |conn: &rusqlite::Connection| {
+        let left = "SELECT count(*) FROM high_water_affected WHERE subject=?1";
+        conn.query_row(left, [&reference], |row| row.get::<_, i64>(0))
+    };
+    assert_eq!(store.with_read(repaired).unwrap(), 0);
+    assert!(!std::path::Path::new(old_folder).exists());
+}
+
+/// The chat's entry in the list `manifest` of what is billed.
+pub(crate) fn billed(manifest: &std::path::Path, reference: &str) -> Option<Value> {
+    let document: Value = serde_json::from_slice(&std::fs::read(manifest).ok()?).unwrap();
+    let mut entries = document["roots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|root| {
+            let shared = root["sessions"].as_array().into_iter().flatten();
+            shared.chain([root])
+        });
+    entries
+        .find(|entry| entry["session_ref"] == reference)
+        .cloned()
 }

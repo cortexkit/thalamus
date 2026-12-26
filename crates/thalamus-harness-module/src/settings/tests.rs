@@ -88,11 +88,11 @@ fn generated_schema_matches_the_committed_schema_and_subc_accepts_it() {
     check_annotations(&generated, &vocabulary);
     let managed = subc_config::Schema::new(generated).unwrap();
     let defaults = managed.defaults();
-    assert_eq!(defaults["opencode2"]["worker_server"], true);
+    assert_eq!(defaults["opencode2"]["worker_server"], false);
     assert_eq!(from_effective(&defaults).unwrap(), Settings::default());
     assert_eq!(
         subc_config::raw_digest(file).as_str(),
-        "sha256:efcfcfa3fe3257a017869869ea21f448fad01ba6a4a740b418dff20b9e2e1d0a"
+        "sha256:e5821bdaee5ae699e1da6da5b35d870db3f3a0a625038635b072a7c220ca7095"
     );
     assert_eq!(
         managed.digest().unwrap().as_str(),

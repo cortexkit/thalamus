@@ -4,7 +4,10 @@ use super::{
 };
 use crate::runner::{
     reply_method::{self, Recorded, ReplyMethod},
-    store::records::{SendFacts, CHANGED_BY},
+    store::{
+        kept_calls::{self, KeptCall},
+        records::{SendFacts, CHANGED_BY},
+    },
 };
 use cortexkit_role_llm_runner::{message_marks::MessageMarks, rich_ui::RichUiStamp};
 
@@ -192,7 +195,8 @@ pub(super) fn collect(tx: &Transaction<'_>, snapshot: &mut Snapshot) -> Result<(
 }
 
 /// Visit one source display record at a time for cross-harness remapping. The first
-/// local value for a source key replaces its previously imported values.
+/// local value for a source key replaces its previously imported values. The calls that an
+/// earlier change brought aren't among them: a move takes each call as the source serves it.
 pub(crate) fn visit_translation(
     tx: &Connection,
     reference: &str,
@@ -202,10 +206,10 @@ pub(crate) fn visit_translation(
     let json = |error| rusqlite::Error::ToSqlConversionFailure(Box::new(error));
     let mut query = tx.prepare(
         "SELECT kind,id,CASE WHEN length(CAST(facts AS BLOB)) <= ?2 THEN facts END
-        FROM harness_runner_imported_display WHERE session_ref=?1 AND kind!='reply_method'
+        FROM harness_runner_imported_display WHERE session_ref=?1 AND kind NOT IN ('reply_method',?3)
         ORDER BY kind,id",
     )?;
-    let mut rows = query.query(params![reference, FACT_BYTES as i64])?;
+    let mut rows = query.query(params![reference, FACT_BYTES as i64, kept_calls::KIND])?;
     while let Some(row) = rows.next()? {
         let kind: String = row.get(0)?;
         let id: String = row.get(1)?;
@@ -412,6 +416,9 @@ pub(super) fn validate(snapshot: &Snapshot) -> Result<(), Error> {
                 }
                 "reply_method" => {
                     serde_json::from_str::<ReplyMethod>(facts)?;
+                }
+                kept_calls::KIND => {
+                    serde_json::from_str::<Vec<KeptCall>>(facts)?;
                 }
                 _ => return Err(invalid("unknown imported display fact kind")),
             }

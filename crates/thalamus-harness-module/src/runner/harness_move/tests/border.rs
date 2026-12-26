@@ -768,6 +768,7 @@ async fn destination_with(
                     numbers: settled.numbers,
                     border: Some(after.clone()),
                     messages: &moved.finished.list.messages.beside().unwrap(),
+                    runs: &[],
                 },
             )
             .unwrap();
@@ -1466,5 +1467,9 @@ async fn harness_move_costs_the_same_whatever_lies_below_the_border() {
 
 #[path = "list.rs"]
 mod list;
+#[path = "plain_calls.rs"]
+mod plain_calls;
+#[path = "runs.rs"]
+mod runs;
 #[path = "to_pi.rs"]
 mod to_pi;

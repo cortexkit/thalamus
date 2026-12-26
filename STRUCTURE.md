@@ -9,7 +9,7 @@ A map of the repository, where new code belongs, and the checks a change must pa
 |---|---|
 | `crates/` | The Rust workspace (below). |
 | `opencode2-plugin/thalamus/` | The plugin the module loads into each OpenCode 2 server. TypeScript that OpenCode 2 runs as it is, with no build step; `npm run typecheck` checks it against the published plugin types (`@opencode/plugin`, pinned in its lockfile). `vendor/compaction-view/` contains the compaction view library built to WebAssembly and its JavaScript loader. |
-| `pi-extension/thalamus/` | The extension Pi heads load. TypeScript that Pi loads as it is, with no build step; `npm run typecheck` checks it against Pi 1.11.0's own declarations. `head/` is the head path: attach, step rendering, tools, markers, live events. `shim/` holds the live-event batcher and the deadline helper. The npm and Bun lockfiles pin the same dependencies for tests that use Pi itself. |
+| `pi-extension/thalamus/` | The extension Pi heads load. TypeScript that Pi loads as it is, with no build step; `npm run typecheck` checks it against Pi 1.12.0's own declarations. `head/` is the head path: attach, step rendering, tools, markers, live events. `shim/` holds the live-event batcher and the deadline helper. `package-lock.json` pins the dependencies for tests that use Pi itself. |
 | `claude-code-plugin/thalamus/` | The plugin each Claude Code session loads: hooks that strip Claude Code's injected text, handle compaction markers, and apply the run's selected model and effort. |
 | `probes/` | Repository guards, operator checks and opt-in measurement rigs (below). |
 | `scripts/` | Serial and parallel landing checks (`gate.sh`, `gate-parallel.sh`, `gate_parallel.py`), `check-cortexkit-layout.sh`, placement and pinned-tree helpers (`stage-compatibility.sh`, `extract-pinned-tree.sh`), `test-only-markers.txt` (strings only test code leaves in the binary; staging, the landing gate and the release build refuse them), and `release/` (release build, Linux glibc floor check, Linux and Windows packaging, and release ZIP verification). CI checks the release assets and the glibc gate with `tests/release_assets.py` in this directory. |
@@ -29,7 +29,7 @@ A map of the repository, where new code belongs, and the checks a change must pa
 | `thalamus-harness-support` | Shared module support: management types, principal normalization, absence handling, private-file helpers, SQLite integer conversions, module identity, module ID, common error and clock. |
 | `thalamus-harness-opencode` | Prepares private OpenCode 2 servers for their holders and checks readiness (`host`); provides the OpenCode 2 API client (`v2`, over the loopback client in `http`). |
 | `thalamus-harness-pi` | Prepares Pi launches for holders and provides the read-only session journal reader (`content`). The module owns the hosted Pi RPC client. |
-| `thalamus-high-water` | `store.high-water`: detects an older store put back in place and keeps never-reused numbers unused; also the shared `restore-install` command. |
+| `thalamus-high-water` | `store.high-water`: detects an older store put back in place and keeps never-reused numbers unused; also the shared `restore` and `restore-install` commands. |
 | `thalamus-host-supervisor` | The supervisor the module re-executes itself as to launch and own a host process, and the executable pin that keeps host launches working after a deploy replaces the binary. |
 
 Inside `crates/thalamus-harness-runner/src/` (host-neutral code) and
@@ -47,13 +47,13 @@ shared area, under the same folder name):
 | `holder_launch.rs`, `holder_launch/` | The module's holder launch wiring, supported host and plugin combinations, and launch digests. |
 | `pi_program.rs`, `pi_program/` | The person's own Pi: from its `pi` to the npm package and the Node that runs it (`find.rs`), CortexKit's copy (`own_copy.rs`), the set-up on first need, and which files running Pis still use (`files.rs`). |
 | `pi_head.rs`, `pi_head/`, `pi_hosted.rs`, `pi_hosted/` | Pi's host and attach endpoint, journal intake (`pi_head/open/intake.rs`), and core's plan at listed-head attach. Pi uses the shared holder on Unix and Windows; on Windows the keeper runs the npm CLI via `node.exe` in a Job Object. `pi_hosted/on_demand.rs` supervises Pi processes started by a send; `pi_hosted/sessions.rs` chooses their journal paths and prepares the shared agent folder; `pi_hosted/billing.rs` maintains their folder declarations. |
-| `head_tools.rs`, `native_tools.rs`, `native_tools/` | Plan tool catalogs and on-demand calls through tool providers, with the late-results feed and handed-back call notices. Tool-route pushes are drained and dropped. Every provider's answer passes `native_tools/result_intake.rs`, which asks the plan's `post_tool` hooks and then cuts the result; `native_tools/unstored.rs` keeps late results whose hooks haven't seen them. |
+| `head_tools.rs`, `native_tools.rs`, `native_tools/` | Plan tool catalogs and on-demand calls through tool providers, with the late-results feed and handed-back call notices. Tool-route pushes are drained and dropped. Every provider's answer passes `native_tools/result_intake.rs`, which asks the plan's `post_tool` hooks and then cuts the result; `native_tools/saved_outputs.rs` keeps the whole text of a cut result in a file; `native_tools/unstored.rs` keeps late results whose hooks haven't seen them. |
 | `routing.rs`, `routing/` | The routing relay for account choices, its observation outbox and its record of open admissions. |
 | `session_events.rs`, `session_events/` | Session-event publication and `events_get`. |
 | `agent_streams.rs`, `agent_streams/` | Per-agent chat history streams to Engram's session-door: the frame format, the OpenCode 2 record and Pi/Claude Code file producers, the durable cursor, pacing, and the `agent_streams.restore` operation. |
 | `agent_data.rs`, `agent_data/`, `runner/agent_data.rs`, `wire/agent_data.rs` | The agent-data move participant (`agent-data/v1`, archives included), served to Entorhinal only. It freezes source writes, exports a runner snapshot with the native stream, and verifies and stages incoming cuts for OpenCode 2, hosted Pi and Claude Code. |
 | `runner_snapshot.rs`, `runner_snapshot/` | Portable snapshots of runner rows: history indexes, numbering and display state, and staging those rows for receiver admission. Separate from native conversation history. |
-| `high_water.rs`, `removals.rs`, `restore_install.rs`, `engram_catalog.rs` | Restore detection, the removals journal, `restore-install` and the backup catalog. |
+| `high_water.rs`, `removals.rs`, `restore_install.rs`, `engram_catalog.rs` | Restore detection, the removals journal, `restore`, `restore-install` and the backup catalog. |
 | `moved_view.rs`, `moved_rows.rs`, `session_rows.rs`, `move_sessions.rs` | Offline commands that help move a session onto the runner; `install-moved-rows` places a moved session's rows file, which the OpenCode 2 driver takes in instead of listing the session (`opencode2/driver/moved.rs`); `move-sessions` copies sessions another runner hosted into this module's store. |
 | `claude_code.rs`, `claude_code/` | The Claude Code host: one process per session, including native Windows launches; the session-file reader (`content.rs`), fork adapter (`fork.rs`), loopback gateway, Model Context Protocol server for plan tools, and billing roots. |
 | `antigravity/` | The Antigravity host: one agent process per session over the Agent Client Protocol, the loopback gateway that renders and forwards its model requests, plan tools over MCP, and the reader of its step journal, with the saved copy of steps the agent empties (`history/kept.rs`). |
@@ -153,17 +153,17 @@ stand-in model. Each needs its pinned version:
   npm install -g --prefix "$THALAMUS_TEST_OPENCODE_NPM_PREFIX" @opencode/cli@2.6.6
   ```
 
-- **Pi 1.11.0:** `npm ci` in `pi-extension/thalamus`, then
+- **Pi 1.12.0:** `npm ci` in `pi-extension/thalamus`, then
   `PI_BIN=$PWD/pi-extension/thalamus/node_modules/.bin/pi`. For the two-release
-  tests, set `PI_ROLLBACK_BIN` to a separate Pi 1.10.0 executable.
+  tests, set `PI_ROLLBACK_BIN` to a separate Pi 1.11.0 executable.
   The all-sign-in test (`real_hosted_pi_loads_sealed_sign_in_plugins_and_relays_credentials`)
   also needs the four published sign-in packages, staged outside the checkout:
 
   ```sh
   auth_dir=$(mktemp -d)
   npm install --ignore-scripts --no-audit --no-fund --prefix "$auth_dir" \
-    @earendil-works/pi-coding-agent@1.11.0 @cortexkit/pi-anthropic-auth@2.27.0 \
-    @cortexkit/pi-openai-auth@1.29.3 @cortexkit/pi-claustrum-auth@0.6.3 \
+    @earendil-works/pi-coding-agent@1.12.0 @cortexkit/pi-anthropic-auth@2.31.1 \
+    @cortexkit/pi-openai-auth@1.34.1 @cortexkit/pi-claustrum-auth@0.7.1 \
     @cortexkit/pi-antigravity-auth@3.2.14
   export THALAMUS_TEST_PI_AUTH_PACKAGES="$auth_dir/node_modules/@cortexkit"
   ```
@@ -231,7 +231,7 @@ Tests that inject holder failures also require `THALAMUS_TEST_HOLDER_IMAGE` to n
 | `scripts/check-cortexkit-layout.sh` | A tracked file under `.cortexkit/` other than `release-notes/`, `rules/`, `WORKER.md` and top-level project settings files (`.cortexkit/<module>.jsonc`); a failed ignore-rule control or `git ls-files`. |
 | `probes/pin_reachability.py` | A pinned git revision a fresh clone would not receive, a CI daemon checkout that disagrees with `[workspace.metadata.subc-test-daemon]`, or a test daemon older than a linked subc crate. |
 | `probes/no_external_path_deps.py` | A Cargo path dependency outside this repository. |
-| `probes/ignored_unit_tests.py` | An `#[ignore]`d unit test that is not in its register: neither `cargo test` nor the nextest slice would run it. |
+| `probes/ignored_unit_tests.py` | An `#[ignore]`d unit test that is not in its register, or a registered one that is gone, in the build with the module's test feature or without it: neither `cargo test` nor the nextest slice would run it. |
 | `probes/file_sizes.py` | A tracked Rust, TypeScript, MJS or Python source file at 5,000 lines or more, or a baselined oversized file that grows. Exemptions use specific test names and test, fixture, vendor or generated paths, or a recognized generated-file header. |
 | `probes/path_lengths.py` | A tracked path over 160 UTF-16 code units, reserving room for Windows checkouts. |
 | `probes/ckdev_test_names.py` | An integration test that launches a production-named binary instead of a `ckdev-` copy. |

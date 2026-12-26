@@ -412,6 +412,54 @@ mod tests {
             .unwrap()
     }
 
+    /// A backup can be taken while a note's words wait in an answer, and the chat be removed
+    /// afterwards: the restored copy then goes from that state straight to its removal.
+    #[tokio::test]
+    async fn a_removed_chat_keeps_none_of_the_words_of_a_send() {
+        const WORDS: &str = "words of a person";
+        const SCHEMA: &str = "what the answer is about";
+        const PARAMETER: &str = "a hook's parameter";
+        let (f, reference) = running().await;
+        note(&f, "note", WORDS).await;
+        assert!(answer(&f, &reference, CALL).await.text.contains(WORDS));
+        let mut structured = super::super::tests::send("answer as JSON", "structured");
+        structured["model"] = json!({"provider": "google", "model": "gemini"});
+        structured["structured_output"] = json!({"mode": "submit_tool", "schema":
+            {"type": "object", "description": SCHEMA}});
+        f.call(&as_module("prefrontal-core"), "session.send", structured)
+            .await
+            .unwrap();
+        let sends = || {
+            let sends = f.runner.store.read(&reference, |tx| tx.sends::<Value>());
+            serde_json::to_string(&sends.unwrap()).unwrap()
+        };
+        let stored = f.runner.store.read(&reference, |tx| tx.sends::<Value>());
+        let stored = stored.unwrap();
+        let waiting = stored
+            .iter()
+            .find(|send| !send["ordered"]["in_answer"].is_null());
+        let rendered = &waiting.unwrap()["ordered"]["in_answer"]["rendered"];
+        assert!(rendered.to_string().contains(WORDS), "{stored:?}");
+        assert!(sends().contains(SCHEMA), "{stored:?}");
+
+        let mut session = f.runner.session(&reference).unwrap().unwrap();
+        session.launch.submit = Some(json!({"schema": {"description": SCHEMA}}));
+        session.turn_end_word = Some(PARAMETER.into());
+        session.step_items = serde_json::from_value(json!([{"provider": "hooks",
+            "params": {"text": PARAMETER}, "subscriptions": []}]))
+        .unwrap();
+        let now = f.runner.now();
+        f.runner.retire(&reference, &mut session, now).unwrap();
+        let stored = f.runner.store.read(&reference, |tx| tx.session::<Value>());
+        let stored = stored.unwrap().unwrap().to_string();
+        for words in [WORDS, SCHEMA, PARAMETER] {
+            assert!(!stored.contains(words), "{words}: {stored}");
+        }
+        assert!(!sends().contains(WORDS), "{}", sends());
+        assert!(!sends().contains(SCHEMA), "{}", sends());
+        assert!(sends().contains("structured"), "its ids stay");
+    }
+
     #[tokio::test]
     async fn a_note_is_delivered_once_the_agent_stored_the_answer_that_carries_it() {
         let (f, reference) = running().await;
