@@ -938,17 +938,19 @@ async fn a_chat_without_a_backup_stays_missing_and_says_so_once() {
     let health = rig.health(&worker);
     assert_eq!(health.failed, None);
     assert_eq!(health.chats["not_backed_up"], json!([reference("late")]));
-    // It isn't tried again, also after a restart.
+    // The backup is asked again, once in each rest, and the chat says the same meanwhile.
     let calls = rig.door.all_calls();
     rig.f.clock.fetch_add(REST, SeqCst);
     assert!(rig.work(&worker).await.is_some());
+    let asked = rig.door.all_calls();
+    assert!(asked > calls, "the backup may hold the chat by now");
+    assert!(rig.work(&worker).await.is_some());
+    assert_eq!(rig.door.all_calls(), asked);
     assert!(rig.start(false));
     assert_eq!(
         rig.send("late").await.unwrap_err().code,
         "session_not_backed_up"
     );
-    assert!(rig.work(&rig.worker()).await.is_some());
-    assert_eq!(rig.door.all_calls(), calls);
 }
 
 /// An outage is waited out; a chat that can't be rebuilt is named and tried ever more rarely.

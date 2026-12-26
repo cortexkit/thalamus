@@ -462,10 +462,6 @@ impl World {
             Default::default(),
             crate::runner_assembly::adapters(),
             Box::new(self.moves.clone()),
-            crate::agent_data::receive::MoveFallbacks {
-                pi: "0",
-                claude_code: "0",
-            },
         )
         .unwrap();
         attach_to_runner(&runner, &self.store, &self.mc);

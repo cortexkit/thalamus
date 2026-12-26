@@ -971,25 +971,22 @@ impl Runner {
     }
 
     async fn file_move_version(&self, head: &Head) -> Result<Option<String>, ErrorBody> {
-        use data::receive::{self, Kind};
-        let (version, kind) = match head.harness.as_str() {
-            crate::runner::host::PI => (
-                self.pi_move_versions
-                    .lock()
-                    .unwrap()
-                    .get(&head.session_ref)
-                    .filter(|(native, _)| native == &head.native)
-                    .map(|(_, version)| version.clone()),
-                Kind::Pi,
-            ),
+        let version = match head.harness.as_str() {
+            crate::runner::host::PI => self
+                .pi_move_versions
+                .lock()
+                .unwrap()
+                .get(&head.session_ref)
+                .filter(|(native, _)| native == &head.native)
+                .map(|(_, version)| version.clone()),
             crate::runner::host::CLAUDE_CODE => {
                 let agent_streams::sources::Source::File { path } = &head.source else {
                     unreachable!("Claude Code produces session files")
                 };
                 let path = path.clone();
                 let native = head.native.clone();
-                let version = tokio::task::spawn_blocking(move || {
-                    receive::claude_move_version(&path, &native)
+                tokio::task::spawn_blocking(move || {
+                    data::receive::claude_move_version(&path, &native)
                 })
                 .await
                 .map_err(cuts::store_error)?
@@ -1007,14 +1004,13 @@ impl Runner {
                     } else {
                         export_refusal("source_host_version_unknown", why.to_string())
                     }
-                })?;
-                (version, Kind::ClaudeCode)
+                })?
             }
             crate::runner::host::ANTIGRAVITY => {
                 let agent_streams::sources::Source::Journal { program, .. } = &head.source else {
                     unreachable!("Antigravity keeps a chat in a database")
                 };
-                (Some(program.version.clone()), Kind::Antigravity)
+                Some(program.version.clone())
             }
             _ => return Ok(None),
         };
@@ -1027,9 +1023,6 @@ impl Runner {
                 ),
             )
         })?;
-        // Check that the source version supports moves. The receiver compares the
-        // cut's version to its own executable's version before importing it.
-        receive::check_version(kind, &version, &version, &self.move_fallbacks)?;
         Ok(Some(version))
     }
 }

@@ -261,7 +261,7 @@ fn put_back(dir: &Path, undo: &Path, plan: &Plan) -> std::io::Result<()> {
 }
 
 /// The undo folders of exchanges that stopped part-way, oldest first.
-fn interrupted(dir: &Path) -> Vec<PathBuf> {
+pub(super) fn interrupted(dir: &Path) -> Vec<PathBuf> {
     let mut found: Vec<PathBuf> = fs::read_dir(dir.join(UNDO_DIR))
         .into_iter()
         .flatten()

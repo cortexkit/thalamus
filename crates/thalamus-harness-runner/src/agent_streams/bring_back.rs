@@ -791,9 +791,6 @@ impl Worker {
                 Err(refused) => self.failed(runner, row.clone(), now, refused),
             };
         }
-        if row.state == NOT_BACKED_UP {
-            return self.put_off(runner, row, now + REST);
-        }
         let mut next = row.clone();
         let residence = Some(self.residence.as_ref());
         let answer = may_return(&self.door, residence, &self.restorer, session, &record).await;
@@ -912,9 +909,13 @@ impl Worker {
         Ok(())
     }
 
+    /// The backup may get them yet, so it is asked again at each rest: this computer wasn't
+    /// signed in to it, say, or the old one had not sent them.
     fn not_backed_up(&self, runner: &Runner, mut row: Row, now: u64) -> Result<(), crate::Error> {
-        tracing::warn!(target: "agent_streams", session = %row.session,
-            "a chat's data are missing, and the backup doesn't hold them");
+        if row.state != NOT_BACKED_UP {
+            tracing::warn!(target: "agent_streams", session = %row.session,
+                "a chat's data are missing, and the backup doesn't hold them");
+        }
         row.state = NOT_BACKED_UP.into();
         row.due = now + REST;
         (row.code, row.reason) = (None, None);

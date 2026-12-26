@@ -595,20 +595,3 @@ async fn file_move_checks_the_runtime_version_again_on_activate() {
         rig.call("abort").await.unwrap();
     }
 }
-
-/// A Pi release the host keeps only for rollback has never passed a real move test, so it
-/// declares no move format; the releases that passed do.
-#[test]
-fn pi_moves_are_declared_only_at_proven_releases() {
-    use crate::agent_data::receive::Kind;
-    assert!(crate::agent_data::receive::write_format(Kind::Pi, "1.7.0").is_some());
-    assert!(crate::agent_data::receive::write_format(Kind::Pi, "1.8.0").is_some());
-    assert_eq!(
-        crate::agent_data::receive::write_format(Kind::Pi, "1.6.1"),
-        None
-    );
-    assert_eq!(
-        crate::agent_data::receive::write_format(Kind::Pi, "1.6.0"),
-        None
-    );
-}

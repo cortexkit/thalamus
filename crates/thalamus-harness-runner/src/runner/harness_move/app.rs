@@ -126,6 +126,14 @@ pub async fn serve_route(runner: &Runner, route: Route, bytes: &[u8]) -> Result<
     if let Some(answer) = super::calls::with_move_id(runner, &binding, &method, &params).await {
         return answer;
     }
+    // Agent Coordination also carries routes for flows and for other Fonsos' runs, and those act
+    // on no chat but their own. The list is Magic Context's, on the route of the chat it reads.
+    if method != LIST_PAGE {
+        let session = runner.session(&reference)?;
+        if session.is_some_and(|session| !session.owner.admits(&binding)) {
+            return Err(super::calls::not_permitted());
+        }
+    }
     runner.check_left(&reference, &method)?;
     match method.as_str() {
         FREEZE | ABORT => {

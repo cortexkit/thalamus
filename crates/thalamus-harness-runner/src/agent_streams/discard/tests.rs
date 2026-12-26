@@ -870,6 +870,50 @@ async fn unknown_resolution_retries_to_a_durable_health_warning() {
         .contains(TRIES_GO_ON));
 }
 
+/// What the build before gave up after half an hour, as it left the rows: one whose agent wasn't
+/// confirmed as deleted yet, and one whose container it took for emptied. A row that was refused
+/// for good stays.
+#[tokio::test(start_paused = true)]
+async fn a_stream_that_an_older_build_gave_up_is_taken_up_again() {
+    let rows = |rig: &Rig| -> Vec<(Option<String>, Option<i64>, Option<String>)> {
+        let read = |conn: &Connection| {
+            conn.prepare(
+                "SELECT active_container, due_at_ms, warning FROM harness_runner_stream_discard",
+            )?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()
+        };
+        rig.runner.store.with_read(read).unwrap()
+    };
+    for (confirmed, taken_up) in [(false, true), (true, true), (true, false)] {
+        let rig = Rig::new(true, [], false).await;
+        rig.release().await;
+        let container = rows(&rig)[0].0.clone().unwrap();
+        let why = match taken_up {
+            true => "retry limit reached",
+            false => "refused",
+        };
+        let warning = format!("session.discard {why} for {}: unavailable", rig.session);
+        rig.runner
+            .store
+            .with_conn_fenced(|tx| {
+                tx.execute(
+                    "UPDATE harness_runner_stream_discard SET confirmed=?1, due_at_ms=NULL,
+                         warning=?2, active_container=CASE WHEN ?1 THEN NULL
+                                                           ELSE active_container END",
+                    params![confirmed, warning],
+                )
+            })
+            .unwrap();
+        take_up_stopped(&rig.runner.store).unwrap();
+        let expected = match taken_up {
+            true => (Some(container), Some(0), None),
+            false => (None, None, Some(warning)),
+        };
+        assert_eq!(rows(&rig), [expected], "confirmed: {confirmed}");
+    }
+}
+
 /// An agent that was deleted while neither its registry nor its backup could be reached for hours.
 /// Each question goes on once an hour, with a warning until it is answered.
 #[tokio::test(start_paused = true)]

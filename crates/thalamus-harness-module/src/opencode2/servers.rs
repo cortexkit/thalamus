@@ -108,20 +108,20 @@ impl Opencode2Host {
     }
 
     /// The server of this module that plays the part `server` played in the module that wrote
-    /// a chat's record: the one for agents' chats, or the one for all others.
+    /// a chat's record: the one for agents' chats, or the one for all others. Without a server
+    /// of their own here, the others go to the one for agents, as new ones do.
     pub(super) fn same_server_here(&self, server: &str) -> Result<String, (String, String)> {
-        if self.names_our_server(server) {
+        if self.names_our_server(server) && self.alternate_server(server).is_ok() {
             return Ok(server.to_owned());
         }
         let missing = |why: &str| ("agent_stream_host_unavailable".to_owned(), why.to_owned());
         let part = std::path::Path::new(server).file_name();
         let is = |role: ServerRole| part.is_some_and(|name| name == role.handle_id());
         if is(ServerRole::Workers) {
-            return self
-                .workers
-                .as_ref()
-                .map(|workers| workers.server.server_key())
-                .ok_or_else(|| missing("the OpenCode server for workers is switched off here"));
+            let workers = self.workers.as_ref();
+            return Ok(
+                workers.map_or_else(|| self.server_key(), |workers| workers.server.server_key())
+            );
         }
         if is(ServerRole::Heads) {
             return Ok(self.server_key());

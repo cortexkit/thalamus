@@ -121,15 +121,34 @@ pub(crate) fn owe(tx: &Connection, session: &str, ours: bool, now: u64) -> rusql
     Ok(())
 }
 
-/// Take up again what a build from before [`owe`] gave up. It asked Agents and Projects about
-/// the agent that such a row doesn't name, and stopped at the refusal.
+/// Take up again what an older build gave up: a row that names no agent, because that build asked
+/// Agents and Projects about it and stopped at the refusal, and one that failed for half an hour.
+/// The latter build took the container's name out of a confirmed row as if it were empty.
 pub(super) fn take_up_stopped(store: &SqliteStore) -> Result<(), crate::Error> {
     store.with_conn_fenced(|tx| {
         tx.execute(
             "UPDATE harness_runner_stream_discard SET due_at_ms=0, failures=0, warning=NULL
              WHERE agent_id='' AND confirmed=0 AND due_at_ms IS NULL",
             [],
-        )
+        )?;
+        let given_up: Vec<String> = tx
+            .prepare(
+                "SELECT session_ref FROM harness_runner_stream_discard
+                 WHERE due_at_ms IS NULL AND warning LIKE '%retry limit reached%'",
+            )?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for session in given_up {
+            tx.execute(
+                "UPDATE harness_runner_stream_discard SET due_at_ms=0, failures=0, warning=NULL,
+                     active_container=COALESCE(active_container,?2) WHERE session_ref=?1",
+                [
+                    &session,
+                    &crate::agent_data::STREAM_NAMING.container(&session),
+                ],
+            )?;
+        }
+        Ok(())
     })?;
     Ok(())
 }

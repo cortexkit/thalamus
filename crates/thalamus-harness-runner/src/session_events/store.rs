@@ -10,6 +10,10 @@ use subc_protocol::{scope::ScopeStamp, Principal};
 
 pub(super) const MAX_AGE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 pub(super) const MAX_BODIES: usize = 10_000;
+/// How long an event waits to be sent. It says what has just happened, and a flow that starts
+/// at the end of a turn must not start for the turns of last week, as it would after a time
+/// without a bus or when something that held the queue back is repaired.
+pub(super) const SEND_WITHIN_MS: u64 = 24 * 60 * 60 * 1000;
 pub struct Bodies(Arc<SqliteStore>);
 impl Bodies {
     pub fn open(store: Arc<SqliteStore>) -> Result<Arc<Self>, Error> {
@@ -17,12 +21,19 @@ impl Bodies {
         Ok(Arc::new(Self(store)))
     }
     pub(super) fn prune(&self, now: u64) -> Result<(), Error> {
-        self.0.with_conn_fenced(|conn| {
-            // Both bounds leave the publisher's only copy of unsent notices intact.
+        let unsent = self.0.with_conn_fenced(|conn| {
+            let unsent = conn.execute(
+                "DELETE FROM harness_event_body WHERE published_at IS NULL AND retained_at < ?1",
+                [sql_i64(now.saturating_sub(SEND_WITHIN_MS))?],
+            )?;
+            // The other bounds leave the publisher's only copy of an unsent notice intact.
             conn.execute("DELETE FROM harness_event_body WHERE published_at IS NOT NULL AND retained_at < ?1", [sql_i64(now.saturating_sub(MAX_AGE_MS))?])?;
             conn.execute("DELETE FROM harness_event_body WHERE published_at IS NOT NULL AND event_key IN (SELECT event_key FROM harness_event_body ORDER BY retained_at DESC,rowid DESC LIMIT -1 OFFSET ?1)", [sql_i64(MAX_BODIES)?])?;
-            Ok(())
+            Ok(unsent)
         })?;
+        if unsent > 0 {
+            tracing::warn!(target: "session_events", events = unsent, "events that waited longer than a day were dropped");
+        }
         Ok(())
     }
     /// Store `notice`'s body unless one with its key is stored already, and nothing else:

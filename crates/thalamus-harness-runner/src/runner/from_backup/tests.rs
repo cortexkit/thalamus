@@ -448,3 +448,25 @@ async fn only_open_work_is_looked_for() {
     assert_eq!(sends[1].state, SendState::Retracted);
     assert!(sends[1].delivered.is_none());
 }
+
+/// An event that waited for the bus when the copy was made has long been sent by the computer
+/// that the copy is from. Told again, it could start somebody's automation.
+#[tokio::test]
+async fn an_event_that_waited_in_the_copy_is_not_told_again() {
+    let f = one_running_and_one_waiting().await;
+    sql(
+        &f,
+        "INSERT INTO harness_event_body(event_key,event_name,body,digest,session_ref,retained_at)
+         VALUES ('waiting','idle','{}','digest','ref',1)",
+    );
+    let untold = "SELECT count(*) FROM harness_event_body WHERE event_key='waiting' AND published_at IS NULL";
+    let count = || -> i64 {
+        let read = f
+            .store
+            .with_read(|conn| conn.query_row(untold, [], |row| row.get(0)));
+        read.unwrap()
+    };
+    assert_eq!(count(), 1);
+    end_open_work(&f.store, 7).unwrap();
+    assert_eq!(count(), 0);
+}

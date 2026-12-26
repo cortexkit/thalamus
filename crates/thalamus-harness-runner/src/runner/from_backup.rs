@@ -23,6 +23,7 @@
 
 use super::send::delivered_for;
 use super::{restart, store, user_commands, Delivered, Error, RunRecord, SendRecord};
+use crate::sqlite_integer::sql_i64;
 use cortexkit_role_llm_runner::run::{interrupt_reasons::RUNNER_CRASH, states};
 use cortexkit_role_llm_runner::send::delivered_as;
 use cortexkit_store::SqliteStore;
@@ -63,6 +64,12 @@ const WITH_OPEN_WORK: &str = "
 /// the store's lease and serves nothing yet. A stop in between leaves the sessions that are
 /// done and those that aren't, so the next call goes on. Answers how many sessions had work.
 pub fn end_open_work(db: &SqliteStore, now: u64) -> Result<usize, Error> {
+    // The computer that the copy is from has long told these: another "the turn has ended" now
+    // would start somebody's automation again. The ends that follow here are told as new ones.
+    db.with_conn_fenced(|tx| {
+        let told = "UPDATE harness_event_body SET published_at=?1 WHERE published_at IS NULL";
+        tx.execute(told, [sql_i64(now)?])
+    })?;
     let sessions = db.with_read(with_open_work)?;
     for session in &sessions {
         // A session that a move froze when the copy was taken goes on if the move is given

@@ -66,13 +66,23 @@ fn discover(
     let mut skipped = 0;
     for folder in folders {
         let folder = folder?;
-        if !folder.file_type()?.is_dir() {
+        if !folder.file_type().is_ok_and(|kind| kind.is_dir()) {
             continue;
         }
-        for file in fs::read_dir(folder.path())? {
-            let file = file?;
+        // One that can't be read, or that has just gone, hides its own chats and no others.
+        let Ok(files) = fs::read_dir(folder.path()) else {
+            skipped += 1;
+            continue;
+        };
+        for file in files {
+            let Ok(file) = file else {
+                skipped += 1;
+                continue;
+            };
             let path = file.path();
-            if !path.extension().is_some_and(|ext| ext == "jsonl") || !file.file_type()?.is_file() {
+            if !path.extension().is_some_and(|ext| ext == "jsonl")
+                || !file.file_type().is_ok_and(|kind| kind.is_file())
+            {
                 continue;
             }
             let Some(mut candidate) = Candidate::read(hosts, path) else {

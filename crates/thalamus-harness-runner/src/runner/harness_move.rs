@@ -2230,7 +2230,7 @@ impl Runner {
             None => {
                 let provider = provider.map(|item| item.provider.as_str());
                 let sources = std::mem::take(&mut detail.told);
-                (sources, self.compact_for(provider).await)
+                (sources, self.compact_for(provider).await?)
             }
         };
         let rows = detail.finish(

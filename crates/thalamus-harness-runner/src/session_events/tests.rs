@@ -751,8 +751,14 @@ async fn flushing_leaves_age_pruning_to_maintenance_and_keeps_unpublished_bodies
     expired.event_key.push_str("-published");
     publisher.bodies.insert(&expired, 1).unwrap();
     publisher.bodies.published(&expired.event_key, 1).unwrap();
+    let now = crate::now().0;
     let unpublished = notice();
-    publisher.bodies.insert(&unpublished, 1).unwrap();
+    let waited = now - (store::SEND_WITHIN_MS - 60_000);
+    publisher.bodies.insert(&unpublished, waited).unwrap();
+    let mut late = notice();
+    late.event_key.push_str("-late");
+    let waited = now - (store::SEND_WITHIN_MS + 60_000);
+    publisher.bodies.insert(&late, waited).unwrap();
     publisher.enqueue(idle(7));
     publisher.flush_one(&FakeBus::default()).await;
 
@@ -777,6 +783,10 @@ async fn flushing_leaves_age_pruning_to_maintenance_and_keeps_unpublished_bodies
     assert!(
         keys().contains(&unpublished.event_key),
         "age pruning deleted a replay entry"
+    );
+    assert!(
+        !keys().contains(&late.event_key),
+        "an event of yesterday would still go out"
     );
 }
 

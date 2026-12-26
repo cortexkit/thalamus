@@ -370,12 +370,7 @@ impl Receiver {
                         if source.harness != kind.harness() {
                             return Err(held(raw));
                         }
-                        check_version(
-                            kind,
-                            &source.host_version,
-                            &version,
-                            &runner.move_fallbacks,
-                        )?;
+                        check_version(kind, &source.host_version, &version)?;
                         let folder = folder::find(self.registry.as_ref(), &source.agent_id).await?;
                         if folder.path != root {
                             return Err(held(raw));
@@ -415,7 +410,7 @@ impl Receiver {
                 .await?;
                 let digest = stage::download(&self.door, id, key, &path).await?;
                 let loaded = load(cuts, key, path, digest.clone(), kind).await?;
-                check_format(kind, &loaded.format, &version, &runner.move_fallbacks)?;
+                check_format(kind, &loaded.format, &version)?;
                 parts::receive::check_own(loaded.needs_part.as_deref(), &req.refs)?;
                 let folder = folder::find(self.registry.as_ref(), &loaded.source.agent_id).await?;
                 let pi_header = if kind == Kind::Pi {
@@ -536,8 +531,7 @@ impl Receiver {
                 let receiver_host = self.host(kind)?;
                 let host = receiver_host.connect().await?;
                 let version = host.version().await?;
-                if check_version(kind, &pending.version, &version, &runner.move_fallbacks).is_err()
-                {
+                if check_version(kind, &pending.version, &version).is_err() {
                     return Err(failed(
                         "receiver_host_version_changed",
                         format!(
@@ -1630,51 +1624,58 @@ async fn import_key(
     }
 }
 
-/// The Pi releases whose same-version moves passed the real move tests. Pi releases the
-/// host accepts only for rollback (1.6.x) are not among them, so a computer running one
-/// declares no Pi format and a move is refused before anything freezes.
-const PI_MOVE_VERSIONS: &[&str] = &[
-    "1.7.0", "1.8.0", "1.9.0", "1.9.1", "1.10.0", "1.11.0", "1.12.0",
-];
-
-/// Claude Code releases whose same-version moves passed the real move tests.
-const CLAUDE_MOVE_VERSIONS: &[&str] = &[
-    "2.1.332", "2.1.335", "2.1.336", "2.1.337", "2.1.341", "2.1.346", "2.1.347", "2.1.348",
-    "2.1.349", "2.1.350", "2.1.351", "2.1.352", "2.1.353", "2.1.354", "2.1.355", "2.1.356",
-    "2.1.357", "2.1.358",
-];
-
-/// The Antigravity releases this build knows the steps of, oldest first. A chat of an older
-/// release goes on under a newer one, as it does when the agent is updated, and brings the
-/// layout its steps are read with.
+/// The Antigravity releases this build knows the steps of, oldest first. A chat brings the
+/// layout its steps are read with, so one of an older release that isn't here can't go on.
 pub const ANTIGRAVITY_MOVE_VERSIONS: &[&str] = &["1.5.29", "1.5.32", "1.6.1"];
 
-/// The format this build writes for `kind` when its host runs `version`, or `None` when
-/// moves at that version haven't been proven on a real host.
-pub fn write_format(kind: Kind, version: &str) -> Option<String> {
-    let proven = match kind {
-        Kind::OpenCode => true,
-        Kind::Pi => PI_MOVE_VERSIONS.contains(&version),
-        Kind::ClaudeCode => CLAUDE_MOVE_VERSIONS.contains(&version),
-        Kind::Antigravity => true,
-    };
-    proven.then(|| super::format(kind.harness(), version, FRAME_VERSION))
+/// Releases of Pi and Claude Code that have been out before this build. Only [`read_formats`]
+/// needs their names, because it can't say "every older one".
+const PI_RELEASES: &[&str] = &[
+    "1.6.0", "1.6.1", "1.7.0", "1.8.0", "1.9.0", "1.9.1", "1.10.0", "1.11.0", "1.12.0",
+];
+const CLAUDE_RELEASES: &[&str] = &[
+    "2.1.330", "2.1.331", "2.1.332", "2.1.335", "2.1.336", "2.1.337", "2.1.341", "2.1.346",
+    "2.1.347", "2.1.348", "2.1.349", "2.1.350", "2.1.351", "2.1.352", "2.1.353", "2.1.354",
+    "2.1.355", "2.1.356", "2.1.357", "2.1.358",
+];
+
+/// The format this build writes for `kind` when its host runs `version`. Two computers with the
+/// same version can always move a chat: its files are the harness's own, and a release that is
+/// newer than this build runs here as well. The signed version list names one that doesn't work.
+pub fn write_format(kind: Kind, version: &str) -> String {
+    super::format(kind.harness(), version, FRAME_VERSION)
 }
 
-/// The formats a computer whose host runs `version` reads for `kind`: exactly the one it
-/// writes, because a move between different harness versions is refused until that pair has
-/// passed a real test. Antigravity's are also those of the older releases this build knows.
+/// The formats that a computer whose host runs `version` declares to read for `kind`: its own,
+/// and those of older releases ([`reads_older`]) as far as this build knows their names.
 pub fn read_formats(kind: Kind, version: &str) -> Vec<String> {
-    let mut reads: Vec<String> = write_format(kind, version).into_iter().collect();
-    if kind == Kind::Antigravity {
-        reads.extend(
-            ANTIGRAVITY_MOVE_VERSIONS
-                .iter()
-                .filter(|older| release(older) < release(version))
-                .map(|older| super::format(kind.harness(), older, FRAME_VERSION)),
-        );
-    }
-    reads
+    let known = match kind {
+        Kind::OpenCode => &[],
+        Kind::Pi => PI_RELEASES,
+        Kind::ClaudeCode => CLAUDE_RELEASES,
+        Kind::Antigravity => ANTIGRAVITY_MOVE_VERSIONS,
+    };
+    let older = known
+        .iter()
+        .filter(|older| reads_older(kind, older, version));
+    std::iter::once(write_format(kind, version))
+        .chain(older.map(|older| write_format(kind, older)))
+        .collect()
+}
+
+/// Whether a host that runs `version` goes on with a chat that the release `found` wrote last.
+/// Pi, Claude Code and Antigravity do that whenever the person updates them, and a chat that has
+/// been idle since names the older release also on a computer that has the newer one. A newer
+/// release's chat is refused, and so is any other release's of OpenCode, whose chats arrive
+/// through its own import and not as files.
+fn reads_older(kind: Kind, found: &str, version: &str) -> bool {
+    let older = release(found).is_some_and(|found| Some(found) < release(version));
+    older
+        && match kind {
+            Kind::OpenCode => false,
+            Kind::Pi | Kind::ClaudeCode => true,
+            Kind::Antigravity => ANTIGRAVITY_MOVE_VERSIONS.contains(&found),
+        }
 }
 
 /// The numbers of a release. One that isn't written as numbers comes before every other, so
@@ -1686,8 +1687,8 @@ fn release(version: &str) -> Option<Vec<u64>> {
 /// What `describe` declares: a write format for each harness whose host is enabled and
 /// installed on this computer, and no other. A ref kind is written in the format of the
 /// harness version this computer launches: OpenCode 2's running server or configured
-/// executable, or the configured Pi or Claude Code executable if that release supports
-/// moves, or the Antigravity a chat would be started with now. `reads` holds what each of
+/// executable, the Pi or Claude Code executable, or the Antigravity a chat would be started
+/// with now. `reads` holds what each of
 /// them reads ([`read_formats`]).
 ///
 /// A harness that names no version, because it isn't installed or can't start, is left out.
@@ -1737,85 +1738,73 @@ pub(crate) async fn formats(receiver: Option<&Receiver>) -> Formats {
         .collect();
     let writes: BTreeMap<String, String> = versions
         .into_iter()
-        .filter_map(|(kind, version)| {
-            Some((kind.ref_kind().to_owned(), write_format(kind, &version)?))
-        })
+        .map(|(kind, version)| (kind.ref_kind().to_owned(), write_format(kind, &version)))
         .collect();
     Formats::new(writes, reads)
 }
 
 /// Refuse a cut whose `format` this computer can't read with the host version it runs
 /// ([`read_formats`]).
-pub(crate) fn check_format(
-    kind: Kind,
-    found: &str,
-    running: &str,
-    fallbacks: &MoveFallbacks,
-) -> Result<(), ErrorBody> {
-    if read_formats(kind, running)
-        .iter()
-        .any(|reads| reads == found)
-    {
+pub(crate) fn check_format(kind: Kind, found: &str, running: &str) -> Result<(), ErrorBody> {
+    let required = write_format(kind, running);
+    let written_by = found
+        .strip_prefix(&format!("{}/", kind.harness()))
+        .and_then(|rest| rest.strip_suffix(&format!("/{FRAME_VERSION}")));
+    if found == required || written_by.is_some_and(|found| reads_older(kind, found, running)) {
         return Ok(());
     }
-    let required = write_format(kind, running).unwrap_or_else(|| {
-        // The runtime has no move format. Suggest a supported version, without
-        // advertising it as one this runtime can read.
-        let proven = match kind {
-            Kind::OpenCode | Kind::Antigravity => running,
-            Kind::Pi => fallbacks.pi,
-            Kind::ClaudeCode => fallbacks.claude_code,
-        };
-        super::format(kind.harness(), proven, FRAME_VERSION)
-    });
     Err(ErrorBody::with_typed_detail(
         Detail::IncompatibleVersion(IncompatibleVersionDetail::new(found, &required)),
         format!(
-            "the cut is in format {found}; this computer runs {} {running} and needs {required}. A move between other versions is refused until that pair passes a real test",
+            "the cut is in format {found}, and this computer runs {} {running}. A chat goes on under the release that wrote it, and in Pi, Claude Code and Antigravity also under a newer one",
             kind.name()
         ),
     ))
 }
 
 #[test]
-fn claude_default_and_rollback_journal_formats_require_exact_matches() {
-    let fallbacks = crate::test_assembly::TEST_MOVE_FALLBACKS;
-    for (running, other) in [("2.1.358", "2.1.357"), ("2.1.357", "2.1.358")] {
-        let local = format!("claude-code/{running}/1");
-        let foreign = format!("claude-code/{other}/1");
-        assert_eq!(
-            write_format(Kind::ClaudeCode, running).as_deref(),
-            Some(local.as_str()),
-            "Claude Code {running} must advertise its own journal format"
-        );
-        check_format(Kind::ClaudeCode, &local, running, &fallbacks).unwrap();
-        assert!(check_format(Kind::ClaudeCode, &foreign, running, &fallbacks).is_err());
+fn a_chat_moves_to_the_same_release_or_a_newer_one_also_beyond_this_build() {
+    let taken = |kind: Kind, found: &str, running: &str| {
+        let found = write_format(kind, found);
+        let taken = check_format(kind, &found, running).is_ok();
+        let declared = read_formats(kind, running).contains(&found);
+        (taken, declared)
+    };
+    for kind in [
+        Kind::ClaudeCode,
+        Kind::Pi,
+        Kind::OpenCode,
+        Kind::Antigravity,
+    ] {
+        assert_eq!(taken(kind, "99.1.0", "99.1.0"), (true, true));
+        assert_eq!(taken(kind, "nightly", "nightly"), (true, true));
+        // A newer release's chat, and one whose place in the order isn't known.
+        assert_eq!(taken(kind, "99.1.1", "99.1.0"), (false, false));
+        assert_eq!(taken(kind, "nightly", "99.1.0"), (false, false));
+        assert_eq!(taken(kind, "99.1.0", "nightly"), (false, false));
+        let files = matches!(kind, Kind::ClaudeCode | Kind::Pi);
+        assert_eq!(taken(kind, "99.0.9", "99.1.0"), (files, false));
     }
+    assert_eq!(taken(Kind::ClaudeCode, "2.1.357", "2.1.358"), (true, true));
+    assert_eq!(
+        taken(Kind::ClaudeCode, "2.1.358", "2.1.357"),
+        (false, false)
+    );
+    assert_eq!(taken(Kind::Pi, "1.9.1", "1.10.0"), (true, true));
+    assert_eq!(taken(Kind::Antigravity, "1.5.32", "1.6.1"), (true, true));
+    assert_eq!(taken(Kind::OpenCode, "2.6.6", "2.6.7"), (false, false));
+    let other_frame = format!("pi/1.9.1/{}", FRAME_VERSION + 1);
+    check_format(Kind::Pi, &other_frame, "1.10.0").unwrap_err();
 }
 
 /// [`check_format`] for a conversation recorded at harness version `found` in this
 /// build's frame layout.
-pub fn check_version(
-    kind: Kind,
-    found: &str,
-    running: &str,
-    fallbacks: &MoveFallbacks,
-) -> Result<(), ErrorBody> {
+pub fn check_version(kind: Kind, found: &str, running: &str) -> Result<(), ErrorBody> {
     check_format(
         kind,
         &super::format(kind.harness(), found, FRAME_VERSION),
         running,
-        fallbacks,
     )
-}
-
-/// The host versions a move refusal suggests when the version a computer runs has no
-/// proven move format: the version each file host launches by default. The module's
-/// assembly gives them to the runner (`Runner::build`).
-#[derive(Clone, Copy, Debug)]
-pub struct MoveFallbacks {
-    pub pi: &'static str,
-    pub claude_code: &'static str,
 }
 
 pub(crate) fn claude_move_version(path: &Path, native: &str) -> std::io::Result<Option<String>> {

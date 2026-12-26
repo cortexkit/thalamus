@@ -811,6 +811,13 @@ pub(crate) fn tree_size(path: &Path, leave: &[&str]) -> std::io::Result<u64> {
     Ok(bytes)
 }
 
+/// Whether the exchange of the store files in `dir` stopped part-way and only the restore
+/// command can settle it. The files may be missing then. A module that makes new ones instead
+/// loses sight of the chats, and the command refuses to go on over them.
+pub fn is_interrupted(dir: &Path) -> bool {
+    !placing::interrupted(dir).is_empty()
+}
+
 fn placed(dir: &Path, undo: PathBuf, plan: placing::Plan, unreadable: Option<String>) -> Placed {
     Placed {
         store: dir.join(STORE_FILE),
