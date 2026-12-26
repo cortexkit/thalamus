@@ -251,6 +251,10 @@ pub type ReceiptListener = Arc<dyn Fn(&ReceiptChange) + Send + Sync>;
 pub type ReceiptCommitHook =
     Arc<dyn Fn(&Transaction<'_>, &Receipt) -> rusqlite::Result<()> + Send + Sync>;
 
+/// A durable scheduler's permission to hand a delivery to its host.
+pub type HandoverGate =
+    Arc<dyn Fn(&Transaction<'_>, &Receipt) -> rusqlite::Result<bool> + Send + Sync>;
+
 /// A receipt transition awaiting its caller-owned transaction's commit. Dropping
 /// it publishes nothing, so a rolled-back transaction cannot wake a reader.
 #[must_use = "publish after commit, or drop on rollback"]
@@ -465,6 +469,7 @@ pub struct Ledger {
     default_hold_limit: HoldLimit,
     listener: Option<ReceiptListener>,
     receipt_commit_hook: Option<ReceiptCommitHook>,
+    handover_gate: Option<HandoverGate>,
     high_water: Option<Arc<thalamus_high_water::HighWater>>,
     /// A condition on a `harness_late_result` row under which it is kept past
     /// [`LATE_RESULT_KEPT_MS`] ([`Ledger::keep_late_results_while`]).
@@ -489,6 +494,7 @@ impl Ledger {
             default_hold_limit,
             listener: None,
             receipt_commit_hook: None,
+            handover_gate: None,
             high_water: None,
             late_kept_while: None,
             late_hooked: None,
@@ -560,6 +566,31 @@ impl Ledger {
     /// Without an observer, ledger behavior and storage are unchanged.
     pub fn before_receipt_commit(&mut self, hook: ReceiptCommitHook) {
         self.receipt_commit_hook = Some(hook);
+    }
+
+    pub fn set_handover_gate(&mut self, gate: HandoverGate) {
+        self.handover_gate = Some(gate);
+    }
+
+    /// Record the start before sending anything to the host. A scheduler may
+    /// defer the hand-over within the same transaction. An `Accepted` receipt
+    /// then leaves the delivery with the caller; it must not be sent yet.
+    pub fn hand_to_host(&mut self, id: &DeliveryId, now: Timestamp) -> Result<Receipt> {
+        let Some(gate) = &self.handover_gate else {
+            return self.transition(id, ReceiptState::HandedToHost, now);
+        };
+        let (receipt, change) = self.fenced(|tx| {
+            let receipt = load_receipt(tx, id)?.ok_or(LedgerRefusal::NotFound)?;
+            if receipt.state == ReceiptState::Accepted && !gate(tx, &receipt)? {
+                return Ok((receipt, None));
+            }
+            let change = self.transition_in(tx, id, ReceiptState::HandedToHost, now)?;
+            Ok((change.receipt.clone(), Some(change)))
+        })?;
+        if let Some(change) = change {
+            self.report(&[change]);
+        }
+        Ok(receipt)
     }
 
     fn transition_in(
@@ -1045,6 +1076,17 @@ impl Ledger {
             )?,
             listener: self.listener.clone(),
         })
+    }
+
+    /// [`Ledger::transition_in_transaction`] for a store that is still being opened, when no
+    /// ledger is: nobody listens yet, and whoever follows a receipt reads it when it starts.
+    pub fn transition_before_open(
+        tx: &Transaction<'_>,
+        id: &DeliveryId,
+        to: ReceiptState,
+        now: Timestamp,
+    ) -> Result<Receipt> {
+        Ok(transition_in(tx, id, to, now)?.receipt)
     }
 
     /// The receipt of delivery `id` as the caller's open transaction `tx` sees it, so a

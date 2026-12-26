@@ -154,8 +154,9 @@ impl Reader {
     /// Open the package's file, whose bytes must have the recorded digest, and check that it is
     /// the package of this move.
     fn open(package: &Package) -> Result<(Self, Header), Refusal> {
-        let file = super::files::verified(&package.file, &package.sha256)
-            .map_err(|_| invalid("digest_mismatch", None))?;
+        let file = super::files::verify(&package.file, &package.sha256, || {
+            invalid("digest_mismatch", None)
+        })?;
         let decoder = Decoder::new(BufReader::new(file)).map_err(broken)?;
         let header = decoder.header().clone();
         let parts = header.sealed.as_ref().map(|sealed| &sealed.parts);
@@ -715,7 +716,10 @@ impl FromPackage {
             written_at: self.written_at,
             results_at: None,
             told: (told.is_some() || !thoughts.is_empty()).then(|| {
-                let facts = told.cloned().unwrap_or_default();
+                let mut facts = told.cloned().unwrap_or_default();
+                if entry.role != Role::Assistant {
+                    facts.turn_end_word = None;
+                }
                 let slots = slots.iter().map(|slot| match slot {
                     OriginalSlot::Part(at) => Slot::Part(entry.parts[*at].id().to_owned()),
                     OriginalSlot::Result(call) => {

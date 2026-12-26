@@ -39,6 +39,7 @@ const MEMBERS: &[Member] = &[
     Member::new::<Option<u64>>(&["retention"], false),
     Member::new::<Option<FrozenPolicy>>(&["retention_policy"], false),
     Member::new::<Option<Released>>(&["released"], false),
+    Member::new::<Option<crate::runner::hold::State>>(&["hold"], false),
     Member::new::<Vec<ImportedCalls>>(&["imported_calls"], false),
     Member::new::<Option<u32>>(&["launch", "host_text_rules"], false),
     Member::new::<Vec<plan_notes::PlanNote>>(&["change", "notes"], false),

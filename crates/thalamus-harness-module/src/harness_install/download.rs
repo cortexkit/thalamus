@@ -13,9 +13,13 @@ use tokio::{
     time::{timeout_at, Instant},
 };
 
-use super::{DiscoverableHarness, ErrorCode, FailureCause, InstallError, Result};
+use super::{DiscoverableHarness, ErrorCode, FailureCause, Fault, InstallError, Result};
+use crate::upstream_tls::{connection_fault, fault_words};
 
-const HEADERS: Duration = Duration::from_secs(30);
+/// A company's gateway can read the whole file before it answers with its first byte. The
+/// job's row says meanwhile that the install runs. A proxy that doesn't answer is given up
+/// sooner, by the connector itself.
+const HEADERS: Duration = Duration::from_secs(5 * 60);
 const IDLE: Duration = Duration::from_secs(60);
 /// Long enough for some 200 MB over a slow line. A line that sends nothing ends sooner.
 const TOTAL: Duration = Duration::from_secs(2 * 60 * 60);
@@ -145,9 +149,9 @@ impl Source {
                 .map_err(|why| failed(why.to_string()))?;
             let reply = client.request(request).await;
             reply.map_err(|why| {
-                let proxy = crate::upstream_tls::proxy_words(&why);
-                let why = proxy.unwrap_or_else(|| why.to_string());
-                failed(format!("artifact request failed: {why}"))
+                let connection = connection_fault(&why);
+                let words = fault_words(&why).unwrap_or_else(|| why.to_string());
+                not_connected(&words, connection)
             })
         };
         let reply = get(self.uri.clone()).await?;
@@ -230,11 +234,9 @@ pub(super) async fn verified(
         }
     })
     .await
-    .map_err(|_| failed("artifact response headers did not arrive within 30 seconds"))??;
+    .map_err(|_| headers_deadline())??;
     if Instant::now() >= headers {
-        return Err(failed(
-            "artifact response headers did not arrive within 30 seconds",
-        ));
+        return Err(headers_deadline());
     }
     match response.status() {
         StatusCode::OK => (),
@@ -313,6 +315,18 @@ pub(super) async fn verified(
         return Err(total_deadline());
     }
     Ok(file.into_std().await)
+}
+
+/// The error of a request that got no reply, because of `connection` where that is known.
+pub(super) fn not_connected(words: &str, connection: Option<Fault>) -> InstallError {
+    InstallError {
+        connection,
+        ..failed(format!("artifact request failed: {words}"))
+    }
+}
+
+fn headers_deadline() -> InstallError {
+    failed("artifact response headers did not arrive within 5 minutes")
 }
 
 fn total_deadline() -> InstallError {

@@ -1,11 +1,12 @@
 use super::key_providers::KeyProviders;
+use super::program_refusal::NoProgram;
 use super::provider_names::Gateways;
 use cortexkit_claustrum_client::{
     CredentialResolver, CredentialResolverError, ListedCredential, ScopedCredentialListing,
 };
 use cortexkit_role_llm_runner::{
     capabilities::SERVES,
-    serves::{Serves, ServesEntry, ServesModels},
+    serves::{absent_reasons, Serves, ServesEntry, ServesModels},
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -19,7 +20,7 @@ use tokio::sync::watch;
 
 pub const MAX_PROVIDERS: usize = 1_024;
 pub const MAX_MODEL_IDS: usize = 4_096;
-const CATALOG_REFRESH: Duration = Duration::from_secs(15 * 60);
+const CATALOG_REFRESH: Duration = Duration::from_secs(5 * 60);
 // Retry transient read failures sooner so a new server isn't left unlisted for a full refresh period.
 const CATALOG_READ_RETRY: Duration = Duration::from_secs(30);
 // A settled plugin can still be registering its models. Don't let one provider
@@ -36,8 +37,55 @@ pub fn explicit_models(provider: String, models: BTreeSet<String>) -> ServesEntr
     ServesEntry::new(provider, ServesModels::List(models.into_iter().collect()))
 }
 
-pub fn generation(harnesses: &Harnesses) -> String {
-    let mut canonical = serde_json::to_value(harnesses).expect("harness lists are JSON encodable");
+/// Why no program can run for a harness, as `serves.absent` names it. Its list is empty then,
+/// and an empty list without a reason says that the program runs and no login fits it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Absent {
+    NotInstalled,
+    /// The settings switch the harness off, or the deployment file does.
+    SwitchedOff,
+    /// A program is there and can't be used on this computer. The contract's words are an open
+    /// set: a reader that doesn't know this one, or the next, takes it as no reason known.
+    Broken,
+    /// A company's settings on this computer keep CortexKit from running the program.
+    NotAllowed,
+}
+
+impl Absent {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::NotInstalled => absent_reasons::NOT_INSTALLED,
+            Self::SwitchedOff => absent_reasons::SWITCHED_OFF,
+            Self::Broken => "broken",
+            Self::NotAllowed => "not_allowed",
+        }
+    }
+}
+
+/// What stands in a harness's place while it has no list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoList {
+    /// Not known yet, or not this time. Routing keeps the last list that it had.
+    NotReady,
+    /// Known to be empty, though a program could run.
+    Empty,
+    Absent(Absent),
+}
+
+impl From<&NoProgram> for NoList {
+    fn from(why: &NoProgram) -> Self {
+        match why {
+            NoProgram::NotInstalled => Self::Absent(Absent::NotInstalled),
+            NoProgram::Broken(_) | NoProgram::Outdated(_) => Self::Absent(Absent::Broken),
+            NoProgram::NoAnswer(_) => Self::NotReady,
+        }
+    }
+}
+
+type Reasons = BTreeMap<String, String>;
+
+pub fn generation(harnesses: &Harnesses, absent: &Reasons) -> String {
+    let mut canonical = serde_json::json!({"harnesses": harnesses, "absent": absent});
     // A serializer's struct field order is not the canonical JSON key order.
     canonical.sort_all_objects();
     format!("{:x}", Sha256::digest(canonical.to_string()))
@@ -50,18 +98,23 @@ pub struct State(pub Mutex<Serves>, pub Gateways);
 impl State {
     pub fn new(configured: impl Fn(&str) -> bool) -> Self {
         let mut harnesses = BTreeMap::new();
+        let mut absent = Reasons::new();
         for harness in [
             crate::runner::host::OPENCODE2,
             crate::runner::host::CLAUDE_CODE,
             crate::runner::host::PI,
+            crate::runner::host::ANTIGRAVITY,
         ] {
             if !configured(harness) {
                 harnesses.insert(harness.to_owned(), vec![]);
+                absent.insert(harness.to_owned(), Absent::SwitchedOff.as_str().to_owned());
             }
         }
         // An omitted harness lets routing keep a previous process's list until this one
         // knows its own.
-        let serves = Serves::new(generation(&harnesses)).with_harnesses(harnesses);
+        let serves = Serves::new(generation(&harnesses, &absent))
+            .with_harnesses(harnesses)
+            .with_absent(absent);
         Self(Mutex::new(serves), Gateways::default())
     }
 
@@ -73,40 +126,75 @@ impl State {
         }
     }
 
+    /// Whether the list published for `harness` rules `model` out: it names `provider`, and
+    /// `model` isn't among that provider's models. No list, or one without the provider, says
+    /// nothing: a sign-in plugin can still be starting.
+    pub fn lacks(&self, harness: &str, provider: &str, model: &str) -> bool {
+        let provider = super::provider_names::fleet_provider(provider);
+        let snapshot = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let mut list = snapshot.list_for(Some(harness)).into_iter().flatten();
+        let Some(entry) = list.find(|entry| entry.provider == provider) else {
+            return false;
+        };
+        let named = |ids: &[String]| ids.iter().any(|id| id == model);
+        entry.except.as_deref().is_some_and(named)
+            || matches!(&entry.models, ServesModels::List(ids) if !named(ids))
+    }
+
     pub fn replace(&self, harness: &str, list: Option<Vec<ServesEntry>>) {
-        let mut snapshot = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        let harnesses = snapshot
+        self.publish(harness, list, None);
+    }
+
+    /// Say why `harness` has no list, in place of the one it had.
+    pub fn withdraw(&self, harness: &str, why: NoList) {
+        match why {
+            NoList::NotReady => self.publish(harness, None, None),
+            NoList::Empty => self.publish(harness, Some(vec![]), None),
+            NoList::Absent(why) => self.publish(harness, Some(vec![]), Some(why)),
+        }
+    }
+
+    fn publish(&self, harness: &str, list: Option<Vec<ServesEntry>>, why: Option<Absent>) {
+        let mut serves = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let serves = &mut *serves;
+        let harnesses = serves
             .harnesses
             .as_mut()
             .expect("runner has named harnesses");
+        // Named with every list, also when it is empty: then a reader knows that a program runs.
+        let absent = serves.absent.get_or_insert_default();
         let providers = list.as_ref().map(Vec::len);
         if let Some(list) = list {
             harnesses.insert(harness.to_owned(), list);
         } else {
             harnesses.remove(harness);
         }
-        let next = generation(harnesses);
+        match why {
+            Some(why) => absent.insert(harness.to_owned(), why.as_str().to_owned()),
+            None => absent.remove(harness),
+        };
+        let next = generation(harnesses, absent);
         // Operators and placement scripts wait on this line to know a harness is
         // listed after a restart; it is written only when the served lists change.
-        if next != snapshot.generation {
+        if next != serves.generation {
             tracing::info!(
                 harness,
                 listed = providers.is_some(),
                 providers = providers.unwrap_or(0),
+                absent = why.map(tracing::field::debug),
                 generation = %next,
                 "serves list changed"
             );
         }
-        snapshot.generation = next;
+        serves.generation = next;
     }
 
     /// Keep OpenCode 2's list up to date from the server attached now. While there is none,
-    /// `absent` tells whether none can start because the program isn't installed: the list is
-    /// empty then, and otherwise left out until a server answers.
+    /// `without` tells what to say in the list's place.
     pub fn watch_catalog_with<T, F>(
         self: &Arc<Self>,
         mut attachments: watch::Receiver<Option<Arc<T>>>,
-        absent: impl Fn() -> bool + Send + 'static,
+        without: impl Fn() -> NoList + Send + 'static,
         mut catalog: impl FnMut(Arc<T>) -> F + Send + 'static,
     ) -> RefreshTask
     where
@@ -118,8 +206,11 @@ impl State {
             let mut refresh = interval(CATALOG_REFRESH);
             loop {
                 let client = attachments.borrow_and_update().clone();
-                let none = (client.is_none() && absent()).then(Vec::new);
-                state.replace(crate::runner::host::OPENCODE2, none);
+                let none = match client {
+                    None => without(),
+                    Some(_) => NoList::NotReady,
+                };
+                state.withdraw(crate::runner::host::OPENCODE2, none);
                 refresh.reset_immediately();
                 if let Some(client) = client {
                     loop {
@@ -163,8 +254,8 @@ impl State {
     }
 
     /// Keep Claude Code's list up to date. `excluded` answers the models its program can't
-    /// serve, or `None` while no program can run; the list is empty then, so routing never
-    /// picks a harness that isn't installed. `program` wakes when that may have changed.
+    /// serve, or why no program can run, so that routing never picks a harness that isn't
+    /// installed. `program` wakes when that may have changed.
     ///
     /// `listed` gets the rows of every listing the vault answered, also while no program can
     /// run: only then does it matter whether a sign-in waits for one. A listing that failed
@@ -179,7 +270,7 @@ impl State {
     where
         T: Send + Sync + 'static,
         F: Fn() -> Fut + Send + 'static,
-        Fut: Future<Output = Option<Vec<String>>> + Send,
+        Fut: Future<Output = Result<Vec<String>, NoList>> + Send,
     {
         let state = self.clone();
         RefreshTask(tokio::spawn(async move {
@@ -192,18 +283,21 @@ impl State {
                     () = woken(&mut program) => {}
                 }
                 program.borrow_and_update();
-                let Some(excluded) = excluded().await else {
-                    state.replace(harness, Some(vec![]));
-                    absent = true;
-                    tokio::select! {
-                        answer = list(resolver.as_ref()) => {
-                            if let Ok(Ok(listing)) = answer {
-                                listed(&listing.credentials);
+                let excluded = match excluded().await {
+                    Ok(excluded) => excluded,
+                    Err(why) => {
+                        state.withdraw(harness, why);
+                        absent = true;
+                        tokio::select! {
+                            answer = list(resolver.as_ref()) => {
+                                if let Ok(Ok(listing)) = answer {
+                                    listed(&listing.credentials);
+                                }
                             }
+                            () = woken(&mut program) => refresh.reset_immediately(),
                         }
-                        () = woken(&mut program) => refresh.reset_immediately(),
+                        continue;
                     }
-                    continue;
                 };
                 // What Claude Code serves with no gateway account doesn't depend on the
                 // vault, which can take seconds to answer or not answer at all.
@@ -401,15 +495,25 @@ fn opencode_models(
     models
 }
 
+/// Whether `row` is an active company gateway that serves Anthropic's models.
+pub fn is_gateway(row: &ListedCredential) -> bool {
+    row.auth_method.as_deref() == Some(crate::routing::GATEWAY_METHOD)
+        && row.categories.iter().any(|c| c == "llm-gateway")
+        && row.state == "active"
+        && row.operations.iter().any(|op| op == "read")
+        && row.serves.iter().any(|id| id == ANTHROPIC)
+}
+
+/// Whether `provider` signs in with an account or a key of its own, so that no company gateway
+/// goes by its name.
+pub fn is_vendor(provider: &str) -> bool {
+    let provider = super::provider_names::fleet_provider(provider);
+    may_serve(&KeyProviders::built_in(), provider)
+}
+
 /// The active company gateways that serve Anthropic's models, by their own provider names.
 fn gateways(credentials: &[ListedCredential]) -> BTreeMap<String, String> {
-    let serving = credentials.iter().filter(|row| {
-        row.auth_method.as_deref() == Some(crate::routing::GATEWAY_METHOD)
-            && row.categories.iter().any(|c| c == "llm-gateway")
-            && row.state == "active"
-            && row.operations.iter().any(|op| op == "read")
-            && row.serves.iter().any(|id| id == ANTHROPIC)
-    });
+    let serving = credentials.iter().filter(|row| is_gateway(row));
     serving
         .flat_map(|row| &row.provider_ids)
         .filter(|id| !id.is_empty())

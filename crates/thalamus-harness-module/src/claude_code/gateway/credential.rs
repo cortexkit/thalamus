@@ -46,7 +46,7 @@ const MIN_TTL_MS: u64 = 10 * 60 * 1000;
 
 /// The longest the gateway holds a request while routing keeps the session on a blocked
 /// account. Claude Code gives up on a request that has no response headers after about
-/// six minutes; this hold plus the provider's own header timeout stays inside that.
+/// six minutes, and what this hold leaves of them has to be enough for the provider's answer.
 pub(super) const HOLD_WAIT_MAX: Duration = Duration::from_secs(200);
 
 /// The least time between two asks while routing holds the session, so a router that
@@ -195,6 +195,10 @@ impl Vault {
         *self.roster.lock().unwrap_or_else(|p| p.into_inner()) =
             Some((Instant::now(), accounts.clone()));
         Ok(accounts)
+    }
+
+    fn forget_roster(&self) {
+        *self.roster.lock().unwrap_or_else(|p| p.into_inner()) = None;
     }
 
     /// Verify the explicitly selected gateway in the module's scoped inventory.
@@ -348,10 +352,13 @@ impl Vault {
 /// Whether the gateway may send with a listed row: an active Anthropic OAuth subscription
 /// the module may read, naming its account. API keys never qualify.
 pub(crate) fn is_subscription(row: &ListedCredential) -> bool {
+    row.state == "active" && takes_subscription(row)
+}
+
+pub(crate) fn takes_subscription(row: &ListedCredential) -> bool {
     row.auth_method.as_deref() == Some("oauth")
         && row.categories.iter().any(|c| c == "anthropic-native")
         && row.refresh_adapter.as_deref() == Some("anthropic")
-        && row.state == "active"
         && row.operations.iter().any(|op| op == "read")
         && !row.id.is_empty()
         && row.account_id.as_deref().is_some_and(|id| !id.is_empty())
@@ -551,19 +558,23 @@ pub(super) async fn routed_account(vault: &Vault, choice: Choice) -> Result<Acco
     if choice.method.as_deref() == Some(crate::routing::GATEWAY_METHOD) {
         return vault.gateway_account(&choice).await;
     }
-    let roster = vault.roster().await?;
-    let mut account = roster
-        .iter()
-        .find(|account| {
+    let chosen = |roster: Vec<Account>| {
+        roster.into_iter().find(|account| {
             account.credential_id == choice.credential_id
                 && same_claude_account(&account.account_id, &choice.account_id)
         })
-        .ok_or_else(|| {
-            Refusal::credential(
-                "routing chose an account that isn't a Claude subscription the module can read",
-            )
-        })?
-        .clone();
+    };
+    let mut found = chosen(vault.roster().await?);
+    if found.is_none() {
+        // The person may have signed in to it after the kept listing was read.
+        vault.forget_roster();
+        found = chosen(vault.roster().await?);
+    }
+    let mut account = found.ok_or_else(|| {
+        Refusal::credential(
+            "routing chose an account that isn't a Claude subscription the module can read",
+        )
+    })?;
     // While one side still has the bare form, keep the id that names the organization, so
     // the token read is checked against it as well.
     if !account.account_id.contains(':') {

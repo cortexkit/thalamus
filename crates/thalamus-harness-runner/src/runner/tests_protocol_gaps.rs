@@ -20,6 +20,7 @@ const HARNESSES: [(char, &str); 4] = [
 const WITH_THE_HOST: &str =
     "declared for a session or by a setting, so the module's own answer doesn't have it";
 const NOBODY_ASKS: &str = "nothing sends or reads it yet";
+const NEXT_VERSION: &str = "built, and declared once its readers have passed the samples";
 
 /// Groups that the module's own `role.describe` lacks for these harnesses.
 const GROUPS_NOT_DECLARED: &[(&str, &str, &str)] = &[
@@ -46,6 +47,9 @@ const GROUPS_NOT_DECLARED: &[(&str, &str, &str)] = &[
         "Google serves each effort of a model as a model of its own, so a question at another \
          effort would miss the chat's cached prefix, which the group must keep",
     ),
+    ("on_spend_limit", "OPCA", NEXT_VERSION),
+    ("session_hold", "OPCA", NEXT_VERSION),
+    ("turn_end_stamp", "OPCA", NEXT_VERSION),
     ("call_outcomes", "OPCA", NOBODY_ASKS),
     ("dispatch_attribution", "OPCA", NOBODY_ASKS),
     ("head_fallback", "OPCA", NOBODY_ASKS),
@@ -116,11 +120,6 @@ const GROUPS_NOT_DECLARED: &[(&str, &str, &str)] = &[
         "refresh_relaunch",
         "CA",
         "a plan change reaches these agents without a new process, on Claude Code a run later",
-    ),
-    (
-        "saved_output",
-        "OPCA",
-        "the runner doesn't save the whole text of a cut result yet",
     ),
     (
         "service_tier",

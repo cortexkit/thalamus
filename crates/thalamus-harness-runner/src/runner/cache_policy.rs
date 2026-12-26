@@ -544,6 +544,21 @@ impl Runner {
         answer: &mut Value,
     ) -> Result<(), Error> {
         let listed = provider.is_some_and(|provider| self.lists_cache_provider(harness, provider));
+        if self.held(session_ref) {
+            // A null policy would let the plugin keep warming on its own settings.
+            answer[FIELD] = match listed
+                .then(|| self.request_cache(session_ref))
+                .transpose()?
+                .flatten()
+            {
+                Some(mut cache) => {
+                    cache.keep_warm = Some(KeepWarm::Off);
+                    serde_json::to_value(cache)?
+                }
+                None => json!({"keep_warm": "off"}),
+            };
+            return Ok(());
+        }
         answer[FIELD] = match listed
             .then(|| self.request_cache(session_ref))
             .transpose()?

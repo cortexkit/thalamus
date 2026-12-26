@@ -702,3 +702,35 @@ mod mark_retries {
         assert_eq!(again["run_id"], answer["run_id"]);
     }
 }
+
+/// A request that can't be stored for lack of room says so. Any other failure of the store stays
+/// one that may pass by itself.
+#[test]
+fn a_refusal_names_a_full_disk() {
+    use cortexkit_store::StoreError;
+    use std::io;
+    let sqlite = |code| {
+        rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), Some("no room".into()))
+    };
+    let full: [crate::Error; 5] = [
+        sqlite(rusqlite::ffi::SQLITE_FULL).into(),
+        rusqlite::Error::ToSqlConversionFailure(Box::new(sqlite(rusqlite::ffi::SQLITE_FULL)))
+            .into(),
+        StoreError::StorageFull("no room".into()).into(),
+        StoreError::Io(io::ErrorKind::StorageFull.into()).into(),
+        io::Error::from(io::ErrorKind::StorageFull).into(),
+    ];
+    for error in full {
+        let refusal = Refusal::from(error);
+        assert_eq!(refusal.code, "transient");
+        assert_eq!(refusal.detail, Some(json!({"cause": "disk_full"})));
+    }
+    let other: [crate::Error; 2] = [
+        sqlite(rusqlite::ffi::SQLITE_BUSY).into(),
+        StoreError::Io(io::ErrorKind::TimedOut.into()).into(),
+    ];
+    for error in other {
+        let refusal = Refusal::from(error);
+        assert_eq!((refusal.code.as_str(), refusal.detail), ("transient", None));
+    }
+}

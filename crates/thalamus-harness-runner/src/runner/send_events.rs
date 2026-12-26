@@ -17,7 +17,7 @@ fn encode(value: &impl serde::Serialize) -> rusqlite::Result<String> {
     serde_json::to_string(value).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
 }
 
-fn wire_id(send: &SendRecord) -> String {
+pub(super) fn wire_id(send: &SendRecord) -> String {
     serde_json::from_str::<[String; 2]>(&send.send_id)
         .ok()
         .filter(|[sender, _]| Some(sender.as_str()) == send.sender.as_deref())
@@ -39,6 +39,7 @@ struct Shared {
 struct NoticeSession {
     harness: String,
     baseline: Baseline,
+    hold: Option<super::hold::State>,
 }
 
 /// Record the notices of `ids`, sends of the transaction's session, in that order.
@@ -78,7 +79,7 @@ fn record(tx: &Tx<'_>, id: &str, shared: &mut Shared) -> rusqlite::Result<()> {
     }
     if shared.session.is_none() {
         shared.session =
-            Some(tx.session_projection::<NoticeSession>(&["$.harness", "$.baseline"])?);
+            Some(tx.session_projection::<NoticeSession>(&["$.harness", "$.baseline", "$.hold"])?);
     }
     let Some(Some(session)) = &shared.session else {
         return Ok(());
@@ -96,11 +97,22 @@ fn record(tx: &Tx<'_>, id: &str, shared: &mut Shared) -> rusqlite::Result<()> {
         )
     });
     // Retraction has no status reply: its notice lets other readers discover the refusal.
-    let reply = if send.state == SendState::Retracted {
+    let mut reply = if send.state == SendState::Retracted {
         json!({"state":"retracted"})
     } else {
         send::reply_for(&session.harness, &session.baseline, &send, run, handed)
     };
+    if let Some(hold) = session.hold.as_ref().filter(|hold| hold.on) {
+        if !handed
+            && reply["state"] == "pending"
+            && send
+                .send_awaits
+                .as_deref()
+                .is_some_and(super::plan_wait::is_account_wait)
+        {
+            reply["send_awaits"] = hold.awaits(send.accepted_at);
+        }
+    }
     // The ledger can change before the runner reconciles delivery into send status.
     // These are useful wakeups too, without changing when send_status exposes delivery.
     let receipt_state = receipt

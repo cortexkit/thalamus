@@ -14,7 +14,9 @@ mod tests;
 mod validate;
 
 use crate::move_sessions::{self, SnapshotTreatment, TABLES};
-use crate::runner::store::{client_messages, retention::past_run_fences};
+use crate::runner::store::{
+    client_messages, closed_parts::carried::SealedHistory, retention::past_run_fences,
+};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -24,6 +26,9 @@ const VERSION: u64 = 1;
 const TRANSLATED_SEED_VERSION: u64 = 2;
 // Old receivers refuse this runner-state version before importing the native data.
 const LANDED_RIDES_VERSION: u64 = 3;
+/// The chat has older messages in sealed parts. A receiver that doesn't know their list would
+/// take the chat in without those messages, so it has to refuse.
+const SEALED_HISTORY_VERSION: u64 = 4;
 /// Bound the receiver's buffer for one session while its pending import is one SQLite value.
 pub(crate) const MAX_MOVE_STATE: usize = 1024 * 1024 * 1024;
 
@@ -90,6 +95,8 @@ struct Snapshot {
     source: Option<Source>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     landed_rides: Vec<rides::Record>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sealed_history: Option<SealedHistory>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -117,6 +124,17 @@ pub fn snapshot_with_source(
     session_ref: &str,
     source: Option<Source>,
 ) -> Result<Vec<u8>, Error> {
+    snapshot_with_parts(tx, session_ref, source, None, false)
+}
+
+/// [`snapshot_with_source`] of a chat that takes its list of sealed parts along.
+pub(crate) fn snapshot_with_parts(
+    tx: &Transaction<'_>,
+    session_ref: &str,
+    source: Option<Source>,
+    sealed_history: Option<SealedHistory>,
+    turn_end_stamps: bool,
+) -> Result<Vec<u8>, Error> {
     let raw =
         session::read(tx, session_ref)?.ok_or_else(|| refuse("session_not_found", session_ref))?;
     let record = session::portable(&raw);
@@ -130,6 +148,7 @@ pub fn snapshot_with_source(
         tables: BTreeMap::new(),
         source,
         landed_rides: rides::collect(tx, session_ref, &raw)?,
+        sealed_history,
     };
     for table in move_sessions::tables_of(tx)? {
         match snapshot_treatment(&table) {
@@ -154,7 +173,8 @@ pub fn snapshot_with_source(
             _ => {}
         }
     }
-    display::collect(tx, &mut snapshot)?;
+    display::collect(tx, &mut snapshot, turn_end_stamps)?;
+    display::remove_beside_stamps(tx, &mut snapshot)?;
     media::collect(tx, &mut snapshot)?;
     snapshot.version = validate::expected_version(&snapshot)?;
     validate::document(tx, &snapshot)?;
@@ -169,7 +189,7 @@ fn decode(bytes: &[u8]) -> Result<Snapshot, Error> {
     let header: Header = serde_json::from_slice(bytes)?;
     if !matches!(
         header.version,
-        VERSION | TRANSLATED_SEED_VERSION | LANDED_RIDES_VERSION
+        VERSION | TRANSLATED_SEED_VERSION | LANDED_RIDES_VERSION | SEALED_HISTORY_VERSION
     ) {
         return Err(refuse(
             "unknown_runner_state_version",
@@ -177,6 +197,16 @@ fn decode(bytes: &[u8]) -> Result<Snapshot, Error> {
         ));
     }
     Ok(serde_json::from_slice(bytes)?)
+}
+
+/// The list of sealed parts that the chat in `bytes` brings along.
+pub(crate) fn sealed_history(bytes: &[u8]) -> Result<Option<SealedHistory>, Error> {
+    #[derive(Deserialize)]
+    struct Brings {
+        #[serde(default)]
+        sealed_history: Option<SealedHistory>,
+    }
+    Ok(serde_json::from_slice::<Brings>(bytes)?.sealed_history)
 }
 
 /// Verify that the portable runner records belong to the requested head, and find its
