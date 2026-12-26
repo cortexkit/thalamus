@@ -154,8 +154,9 @@ impl Reader {
     /// Open the package's file, whose bytes must have the recorded digest, and check that it is
     /// the package of this move.
     fn open(package: &Package) -> Result<(Self, Header), Refusal> {
-        let file = super::files::verified(&package.file, &package.sha256)
-            .map_err(|_| invalid("digest_mismatch", None))?;
+        let file = super::files::verify(&package.file, &package.sha256, || {
+            invalid("digest_mismatch", None)
+        })?;
         let decoder = Decoder::new(BufReader::new(file)).map_err(broken)?;
         let header = decoder.header().clone();
         let parts = header.sealed.as_ref().map(|sealed| &sealed.parts);

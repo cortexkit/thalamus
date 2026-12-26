@@ -5,7 +5,7 @@ use crate::runner::stand_in;
 use serde_json::json;
 use serde_json::Value;
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn spend_pause_reader_samples_match_all_four_projections() {
     macro_rules! sample {
         ($file:literal) => {
@@ -80,7 +80,7 @@ fn budget_check_verdict_uuid_has_length_prefixed_parts_and_ordinal() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn budget_check_samples_record_body_and_carrier_for_head_worker_and_scopeless_runs() {
     let vectors: Value = serde_json::from_str(include_str!(
         "../../../../../thalamus-harness-module/test-vectors/thalamus-budget-bodies-v1/requests.json"

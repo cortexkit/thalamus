@@ -316,7 +316,7 @@ impl Runner {
         };
         let reference =
             cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
-                runner: crate::runner_module(&session.harness),
+                runner: crate::MODULE_ID,
                 harness: &session.harness,
                 session: &session.session,
             });
@@ -1114,7 +1114,12 @@ impl Runner {
         }
         let rows = match host.transcript_after(&session.key, &handle.id, after).await {
             Ok(rows) => Ok(rows),
-            Err(thalamus_harness::read_surface::ReadError::Unsupported) => {
+            // A host that answers only for the chats in its memory has nothing of an idle one. Its
+            // finished messages are all written, and the harness's store has them.
+            Err(
+                thalamus_harness::read_surface::ReadError::Unsupported
+                | thalamus_harness::read_surface::ReadError::SessionGone,
+            ) => {
                 let reader = self
                     .store
                     .read(session_ref, |tx| tx.content_reader())
@@ -1255,6 +1260,12 @@ impl Runner {
             let entries = self.map_rows(session_ref, session, rows, base).await?;
             return Ok((entries, None));
         };
+        // Antigravity's window is mapped whole at each read until its mapping lists its
+        // inputs for the kept-entries cache.
+        if session.harness == crate::runner::host::ANTIGRAVITY {
+            let entries = self.map_rows(session_ref, session, rows, base).await?;
+            return Ok((entries, None));
+        }
         let known = {
             let _span = span("known");
             self.compaction_known(session_ref, session, rows).await?
@@ -1320,12 +1331,6 @@ impl Runner {
                         crate::neutral::claude_code::entry(index, row, ordinal, &known, &results)
                     },
                 )
-            }
-            // Antigravity's window is mapped whole at each read until its mapping lists
-            // its inputs for the kept-entries cache.
-            crate::runner::host::ANTIGRAVITY => {
-                let entries = self.map_rows(session_ref, session, rows, base).await?;
-                return Ok((entries, None));
             }
             other => {
                 return Err(unavailable(format!(
@@ -3224,7 +3229,7 @@ impl Runner {
         };
         if !compaction
             .sessions
-            .media_ride_ready(session_ref, &facts)
+            .may_ride_for_media(session_ref, &facts)
             .map_err(unavailable)?
         {
             return Ok(None);
@@ -3852,6 +3857,8 @@ pub(super) mod before;
 mod before_tests;
 #[cfg(test)]
 mod cost_tests;
+#[cfg(test)]
+mod first_view_tests;
 mod gone;
 #[cfg(test)]
 mod gone_tests;

@@ -308,3 +308,30 @@ async fn a_host_asking_again_for_an_inherited_dispatch_without_a_feed_has_it_wit
     assert_eq!(saved.state, CallState::Done);
     assert_eq!(saved.outcome.as_ref(), Some(&answer["result"]));
 }
+
+/// The provider is still starting when the kept host asks for its call again. A withdrawal
+/// would end a call that is still running there.
+#[tokio::test(start_paused = true)]
+async fn an_inherited_call_waits_for_a_provider_that_cannot_be_asked_yet() {
+    let hosted = hosted().await;
+    let call = bash("call_asked_again", json!({"command":"touch notes"}));
+    let record = seed(&hosted, &call, &scope(&hosted));
+    let provider = &hosted.provider;
+    provider.late_results.lock().unwrap().insert("aft".into());
+    provider
+        .full_catalog_down
+        .lock()
+        .unwrap()
+        .insert("aft".into());
+    let tools = hosted.restarted();
+    let first = hosted.call_on(&tools, ToolOp::Wait, &call).await.unwrap();
+    assert_eq!(first["pending"], true, "{first}");
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert!(withdraws(&hosted).is_empty());
+
+    provider.full_catalog_down.lock().unwrap().clear();
+    hosted.late_result(&record.call_key, "LATE RESULT");
+    let answer = wait_within(&hosted, &tools, &call, Duration::from_secs(60)).await;
+    assert!(answer.to_string().contains("LATE RESULT"), "{answer}");
+    assert!(withdraws(&hosted).is_empty());
+}

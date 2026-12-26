@@ -1,0 +1,4 @@
+{
+  "code": "list_damaged",
+  "message": "harness version list high-water is damaged: a previous read found an invalid record"
+}

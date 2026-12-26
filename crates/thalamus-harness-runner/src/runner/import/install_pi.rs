@@ -60,15 +60,15 @@ pub(super) fn snapshot(
         io::ErrorKind::NotFound => not_found(),
         _ => host_unavailable(error),
     })?;
-    let path = pi::install_candidate(hosts, folders, native)
+    let path = pi::install_candidate(folders, native, |path| hosts.pi_header(path))
         .map_err(host_unavailable)?
         .ok_or_else(not_found)?
         .map_err(unsupported)?;
     let mut source = File::open(&path).map_err(|error| match error.kind() {
         io::ErrorKind::NotFound => source_changed(),
-        _ => unreadable(None),
+        _ => host_unavailable(error),
     })?;
-    let stamp = Stamp::read(&source).map_err(|_| unreadable(None))?;
+    let stamp = Stamp::read(&source).map_err(host_unavailable)?;
     let mut output = File::options()
         .create_new(true)
         .read(true)
@@ -79,11 +79,13 @@ pub(super) fn snapshot(
     output.sync_all().map_err(internal)?;
     let Some(header) = hosts
         .pi_header(image)
+        .map_err(host_unavailable)?
         .filter(|header| header["id"] == native)
     else {
         return Err(source_changed());
     };
-    let verdict = list::classify_pi(image, native, header["version"].as_u64(), stamp.size);
+    let verdict = list::classify_pi(image, native, header["version"].as_u64(), stamp.size)
+        .map_err(host_unavailable)?;
     if let Some(reason) = verdict.unsupported {
         return Err(unsupported(reason));
     }
@@ -96,14 +98,18 @@ pub(super) fn snapshot(
     let folder = header["cwd"].as_str().unwrap_or_default().into();
     let rows = hosts
         .import_pi_rows(image, native)
-        .map_err(|error| unreadable(Some(error)))?;
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::InvalidData => unreadable(Some(error.to_string())),
+            _ => host_unavailable(error),
+        })?;
     let check = move || -> Result<_, Refusal> {
-        if File::open(&path)
+        let current = File::open(&path)
             .and_then(|current| Stamp::read(&current))
-            .ok()
-            .as_ref()
-            != Some(&stamp)
-        {
+            .map_err(|error| match error.kind() {
+                io::ErrorKind::NotFound => source_changed(),
+                _ => host_unavailable(error),
+            })?;
+        if current != stamp {
             return Err(source_changed());
         }
         serde_json::to_value(stamp).map_err(internal)
@@ -223,7 +229,7 @@ fn copy_snapshot(source: &mut File, output: &mut File, mut remaining: u64) -> Re
             .read_exact(&mut buffer[..len])
             .map_err(|error| match error.kind() {
                 io::ErrorKind::UnexpectedEof => source_changed(),
-                _ => unreadable(None),
+                _ => host_unavailable(error),
             })?;
         output.write_all(&buffer[..len]).map_err(internal)?;
         remaining -= len as u64;

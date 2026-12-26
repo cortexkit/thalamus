@@ -280,7 +280,7 @@ impl Source {
             .await
             .map_err(|why| match why {
                 NotStarted::Missing(missing) => missing.launch_reply(HARNESS),
-                NotStarted::Unanswered(why) => unavailable(why),
+                NotStarted::Unanswered(why) => unavailable(why.reason),
             })?;
         let (installed, pin) = if program.own.is_some() {
             if !self.programs.own_opencode().needed() {

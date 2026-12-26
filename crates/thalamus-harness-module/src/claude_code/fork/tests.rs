@@ -15,6 +15,7 @@ fn sent(finish: ReplyFinish, usage: ReplyUsage) -> ForkSent {
     ForkSent {
         effort_applied: None,
         status: Some(200),
+        reached: true,
         text: "Plainly.".into(),
         finish,
         blocks: Vec::new(),

@@ -1,0 +1,44 @@
+name: Planted faults
+
+# Not for main.
+on:
+  push:
+    branches: ['faults-*']
+
+permissions:
+  contents: read
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+
+jobs:
+  fault:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix: { name: ["old-copy-kept-in-memory", "side-question-without-its-model", "gateway-asked-by-the-served-name", "refused-start-reads-as-finished", "words-only-warn"] }
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: Tests
+        shell: bash {0}
+        run: |
+          python3 - "${{ matrix.name }}" > filter <<'P'
+          import json,sys
+          f=next(f for f in json.load(open('docs/faults.json')) if f['name']==sys.argv[1])
+          s=open(f['file']).read(); assert s.count(f['from'])==1; open(f['file'],'w').write(s.replace(f['from'],f['to']))
+          open('pkgs','w').write(' '.join(f['pkgs'])); print(f['tests'])
+          P
+          git diff --stat; F=$(cat filter); bad=0
+          for p in $(cat pkgs); do
+            X=; [ $p = thalamus-harness-module ] && X="--features thalamus-harness-module/test-support"
+            cargo test --locked -p $p $X --lib --no-run || { echo "DOESN'T COMPILE"; exit 1; }
+            cargo test --locked -p $p $X --lib --no-fail-fast -- $F > out 2>&1 || bad=1
+            grep -aE "FAILED|^test result" out | sort -u | head -30
+          done
+          [ $bad -ne 0 ] && echo "NOTICED" || { echo "NOT NOTICED"; exit 1; }

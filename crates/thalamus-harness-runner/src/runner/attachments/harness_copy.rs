@@ -16,6 +16,9 @@ use std::collections::BTreeSet;
 const BATCH: usize = 16;
 /// How long a session waits after a copy that couldn't be read or wasn't the upload.
 const RETRY_MS: u64 = 60 * 60 * 1000;
+/// How long a session waits after a look that found none. A busy session is visited every
+/// second, and an old one has hundreds of uploads to compare.
+const LOOK_MS: u64 = 60 * 1000;
 
 /// What the watcher knows of the sessions' uploads that the harness may keep alone.
 #[derive(Default)]
@@ -44,22 +47,31 @@ impl Runner {
         self.upload_copies.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Whether a visit looks for uploads that the harness may keep alone.
+    /// Whether a visit looks for uploads that the harness may keep alone. The next look comes
+    /// after [`LOOK_MS`], or at once when this one finds any.
     pub(in crate::runner) fn looks_for_upload_copies(
         &self,
         session_ref: &str,
         harness: &str,
     ) -> bool {
-        harness != crate::runner::host::ANTIGRAVITY
-            && self
-                .upload_copies()
-                .retry_at
-                .get(session_ref)
-                .is_none_or(|at| *at <= self.now())
+        if harness == crate::runner::host::ANTIGRAVITY {
+            return false;
+        }
+        let now = self.now();
+        let mut copies = self.upload_copies();
+        if copies.retry_at.get(session_ref).is_some_and(|at| *at > now) {
+            return false;
+        }
+        copies
+            .retry_at
+            .insert(session_ref.to_owned(), now.saturating_add(LOOK_MS));
+        true
     }
 
     pub(in crate::runner) fn found_upload_copies(&self, session_ref: &str) {
-        self.upload_copies().found.insert(session_ref.to_owned());
+        let mut copies = self.upload_copies();
+        copies.found.insert(session_ref.to_owned());
+        copies.retry_at.remove(session_ref);
     }
 
     pub(in crate::runner) fn forget_upload_copies(&self, known: &BTreeSet<&String>) {
@@ -239,6 +251,18 @@ impl Runner {
                 .unwrap_or_else(|p| p.into_inner())
                 .active
                 .insert(session_ref.to_owned());
+            {
+                // A visit during the turn found nothing, and the next look isn't due yet.
+                let due = self.now().saturating_add(LOOK_MS);
+                let mut copies = self.upload_copies();
+                if copies
+                    .retry_at
+                    .get(session_ref)
+                    .is_some_and(|at| *at <= due)
+                {
+                    copies.retry_at.remove(session_ref);
+                }
+            }
             Box::pin(self.sweep()).await;
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
