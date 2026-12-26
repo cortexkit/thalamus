@@ -1,0 +1,31 @@
+name: Lint alone
+
+# Not for main.
+on:
+  push:
+    branches: ['lint-*']
+
+permissions:
+  contents: read
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+
+concurrency:
+  group: next-changes-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with: { components: "clippy, rustfmt" }
+      - run: cargo fmt --all --check
+      - if: ${{ !cancelled() }}
+        run: cargo clippy --locked --workspace --all-targets --features thalamus-harness-module/test-support --keep-going -- -D warnings

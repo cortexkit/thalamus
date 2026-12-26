@@ -15,6 +15,16 @@ fn send(id: &str, tier: Option<Value>) -> Value {
     value
 }
 
+/// Which speeds the two harnesses take, by the account's provider.
+fn offered() -> Value {
+    let levels = |levels: &[&str]| json!({"levels": levels, "served": "unknown"});
+    json!({
+        "openai": {"openai.chatgpt_responses": levels(&["fast", "ultrafast"])},
+        "openai-platform": {"openai.responses": levels(&["fast", "ultrafast"])},
+        "anthropic-platform": {"anthropic.messages": levels(&["fast"])},
+    })
+}
+
 fn run(f: &Fixture, reply: &Value) -> RunRecord {
     f.runner
         .store
@@ -259,7 +269,7 @@ async fn service_tier_head_default_is_durable_and_an_explicit_send_wins() {
 }
 
 #[tokio::test]
-async fn service_tier_is_declared_only_for_the_chatgpt_wire_on_supported_hosts() {
+async fn service_tiers_are_declared_only_on_the_hosts_that_can_send_them() {
     for harness in [
         host::OPENCODE2,
         host::PI,
@@ -284,8 +294,10 @@ async fn service_tier_is_declared_only_for_the_chatgpt_wire_on_supported_hosts()
                 on["service_tiers"],
                 json!({"openai.chatgpt_responses":{"levels":["fast","ultrafast"],"served":"unknown"}})
             );
+            assert_eq!(on["service_tiers_by_provider"], offered());
         } else {
             assert!(on.get("service_tiers").is_none());
+            assert!(on.get("service_tiers_by_provider").is_none());
         }
     }
 }
@@ -313,6 +325,7 @@ async fn service_tier_harness_less_describe_names_pi_tiers_without_opencode2() {
                 .unwrap()
                 .push(json!("service_tier"));
             expected["service_tiers"] = json!({"openai.chatgpt_responses":{"levels":["fast","ultrafast"],"served":"unknown"}});
+            expected["service_tiers_by_provider"] = offered();
         }
         assert_eq!(on, expected, "{harness}");
     }
@@ -493,5 +506,103 @@ async fn service_tier_run_reads_report_applied_not_requested() {
             "{method}"
         );
         capture(method, &answer);
+    }
+}
+
+/// An API key has the speeds that its provider sells, and a Claude subscription has none.
+#[tokio::test]
+async fn an_api_key_takes_the_speeds_of_its_provider() {
+    for (provider, tier, taken) in [
+        ("openai-platform", "fast", true),
+        ("openai-platform", "ultrafast", true),
+        ("anthropic-platform", "fast", true),
+        ("anthropic-platform", "ultrafast", false),
+        ("anthropic", "fast", false),
+        ("google", "fast", false),
+    ] {
+        let f = fixture();
+        f.runner.set_service_tier_for_test(true);
+        let mut request = send("first", Some(json!(tier)));
+        request["model"]["provider"] = json!(provider);
+        match f.call(&owner(), "session.send", request).await {
+            Ok(reply) => {
+                assert!(taken, "{provider} {tier}");
+                assert_eq!(json!(run(&f, &reply).requested_tier), tier);
+            }
+            Err(refusal) => {
+                assert!(!taken, "{provider} {tier}: {}", refusal.code);
+                let reason = &refusal.detail.unwrap()["reason"];
+                assert_eq!(reason, "unsupported_tier", "{provider} {tier}");
+            }
+        }
+    }
+    use ServiceTier::{Fast, Standard, Ultrafast};
+    assert_eq!(provider_value(Fast, "anthropic-platform"), Some("fast"));
+    assert_eq!(provider_value(Fast, "openai-platform"), Some("priority"));
+    assert_eq!(provider_value(Ultrafast, "openai"), Some("ultrafast"));
+    assert_eq!(provider_value(Standard, "anthropic-platform"), None);
+}
+
+/// Pi's extension announces Claude's fast mode in a header, so its requests are told of it.
+#[tokio::test]
+async fn a_fast_run_on_an_anthropic_key_says_so_with_its_limits() {
+    for (provider, told) in [("anthropic-platform", true), ("openai-platform", false)] {
+        let f = fixture_for(host::PI);
+        f.runner.set_service_tier_for_test(true);
+        let mut binding = owner();
+        binding.identity = subc_protocol::BindIdentity::new(host::PI, "s1");
+        let mut request = send("first", Some(json!("fast")));
+        request["model"]["provider"] = json!(provider);
+        f.call(&binding, "session.send", request).await.unwrap();
+        let reference = binding.session_ref().unwrap();
+        f.handover_finished(&reference).await;
+        f.observe(&reference).await;
+        let limits = f.runner.step_limits(&reference).unwrap();
+        let expected = if told { json!("fast") } else { Value::Null };
+        assert_eq!(limits["service_tier"], expected, "{provider}: {limits}");
+    }
+}
+
+#[test]
+fn a_refused_speed_is_told_apart_from_a_full_or_a_refused_account() {
+    use ServiceTier::{Fast, Standard, Ultrafast};
+    for (tier, status, message, refused) in [
+        (Fast, 400, "Invalid value for service_tier.", true),
+        (
+            Fast,
+            403,
+            "Fast mode is not enabled for your organization.",
+            true,
+        ),
+        (Fast, 429, "Usage credits are required for fast mode.", true),
+        (Fast, 429, "Fast mode rate limit reached, try again.", false),
+        (Fast, 529, "Fast mode is overloaded.", false),
+        (Fast, 401, "Fast mode: invalid x-api-key", false),
+        (Fast, 400, "prompt is too long", false),
+        (Ultrafast, 400, "Ultrafast mode isn't available here.", true),
+        (
+            Fast,
+            400,
+            "Ultrafast processing isn't available here.",
+            false,
+        ),
+        (Standard, 400, "Invalid value for service_tier.", false),
+    ] {
+        let mut run: RunRecord = serde_json::from_value(json!({
+            "run_id": "r", "send_id": "s", "state": "error", "lineage": "l",
+            "error": {"class": "auth_required", "provider_code": "provider_error",
+                "status": status, "message": message},
+        }))
+        .unwrap();
+        run.applied_tier = Some(tier);
+        assert_eq!(name_refusal(&mut run), refused, "{status} {message}");
+        let error = run.error.unwrap();
+        assert_eq!(error["message"], message);
+        if refused {
+            assert_eq!(error["class"], "permanent");
+            assert_eq!(error["provider_code"], "service_tier_unavailable");
+        } else {
+            assert_eq!(error["provider_code"], "provider_error");
+        }
     }
 }

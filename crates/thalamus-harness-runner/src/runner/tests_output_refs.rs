@@ -543,9 +543,9 @@ async fn cited_on(
     rig
 }
 
-/// Add a reply saying `text` to the chat and resolve its references as after an intake. Answers
-/// its id and its records.
-async fn say(rig: &crate::runner::compaction::rig::Rig, text: &str) -> (String, Vec<wire::Record>) {
+/// Add a reply saying `text` to the chat, and note as a stored reply does that its references are
+/// still to be resolved. Answers its id.
+fn store_reply(rig: &crate::runner::compaction::rig::Rig, text: &str) -> String {
     use crate::runner::compaction::rig::{mid, pi_row, Shape};
     let (n, at) = (rig.next(), rig.at_ms + 5);
     let row = match rig.shape {
@@ -574,14 +574,162 @@ async fn say(rig: &crate::runner::compaction::rig::Rig, text: &str) -> (String, 
             crate::runner::output_refs::record(tx, &session, &mid(n), &body)
         })
         .unwrap();
+    mid(n)
+}
+
+/// [`store_reply`], and resolve its references. Answers its id and its records.
+async fn say(rig: &crate::runner::compaction::rig::Rig, text: &str) -> (String, Vec<wire::Record>) {
+    let mid = store_reply(rig, text);
+    let (runner, key) = (&rig.runner, rig.key.as_str());
     runner.record_output_refs(key, &[]).await;
     let records = runner.store.snapshot(key, |tx| {
         assert!(!tx.owes_output_refs()?);
-        let sets = tx.output_ref_descriptors(&mid(n))?;
+        let sets = tx.output_ref_descriptors(&mid)?;
         let set = sets.first().map(|set| tx.output_ref_records(&set.set_id));
         Ok(set.transpose()?.flatten().unwrap_or_default())
     });
-    (mid(n), records.unwrap())
+    (mid, records.unwrap())
+}
+
+/// A reply that names several parts of one message has the host read that message once, with
+/// the messages that hold its results.
+#[tokio::test]
+async fn naming_more_parts_of_a_message_reads_it_no_more_often() {
+    use crate::runner::compaction::rig::{mid, Shape};
+    for shape in [Shape::Opencode2, Shape::Pi, Shape::ClaudeCode] {
+        let rig = cited_on(shape).await;
+        let own: std::collections::BTreeSet<i64> = rig
+            .numbers()
+            .into_iter()
+            .filter(|(_, _, held, _)| *held == mid(1))
+            .map(|(number, ..)| number)
+            .collect();
+        assert!(own.len() > 1, "{shape:?}: {own:?}");
+        let mut reads = Vec::new();
+        for count in [1, own.len()] {
+            let text: Vec<String> = own
+                .iter()
+                .take(count)
+                .map(|number| format!("$$tc({number})"))
+                .collect();
+            let before = rig.host.reads();
+            let (_, records) = say(&rig, &text.join(" ")).await;
+            assert_eq!(records.len(), count, "{shape:?}");
+            assert!(
+                records
+                    .iter()
+                    .all(|record| record.reason.as_deref() != Some("unknown_tag")),
+                "{shape:?}: {records:?}"
+            );
+            let after = rig.host.reads();
+            reads.push((after.1 - before.1, after.2 - before.2));
+        }
+        assert_eq!(reads[0], reads[1], "{shape:?}");
+    }
+}
+
+/// Replies stored while a session's references are being resolved don't start more tries beside
+/// that one, which would read everything owed again. They are resolved after it.
+#[tokio::test]
+async fn a_sessions_references_are_resolved_by_one_task_at_a_time() {
+    use crate::runner::compaction::rig::{mid, Shape};
+    use std::sync::atomic::Ordering;
+    let rig = cited_on(Shape::Pi).await;
+    let numbers = rig.numbers();
+    let mut own = numbers.iter().filter(|(_, _, held, _)| *held == mid(1));
+    let text = format!(
+        "$$tc({})",
+        own.find(|(_, _, _, part)| part == "call_1").unwrap().0
+    );
+    let session = rig.runner.session(&rig.key).unwrap().unwrap();
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *rig.host.message_gate.lock().unwrap() = Some(gate.clone());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let pause = || {
+        assert!(std::time::Instant::now() < deadline, "nothing happened");
+        tokio::time::sleep(std::time::Duration::from_millis(20))
+    };
+
+    let first = store_reply(&rig, &text);
+    rig.runner.settle_output_refs(&session, &rig.key);
+    while rig.host.messages_in_flight.load(Ordering::SeqCst) == 0 {
+        pause().await;
+    }
+    let later: Vec<String> = (0..10)
+        .map(|_| {
+            let mid = store_reply(&rig, &text);
+            rig.runner.settle_output_refs(&session, &rig.key);
+            mid
+        })
+        .collect();
+    for _ in 0..5 {
+        pause().await;
+    }
+    assert_eq!(rig.host.most_messages_in_flight.load(Ordering::SeqCst), 1);
+
+    *rig.host.message_gate.lock().unwrap() = None;
+    gate.add_permits(1);
+    let owes = || {
+        rig.runner
+            .store
+            .snapshot(&rig.key, |tx| tx.owes_output_refs())
+    };
+    while owes().unwrap() {
+        pause().await;
+    }
+    for mid in later.iter().chain([&first]) {
+        let sets = rig
+            .runner
+            .store
+            .snapshot(&rig.key, |tx| tx.output_ref_descriptors(mid));
+        assert_eq!(sets.unwrap().len(), 1, "{mid}");
+    }
+}
+
+/// An app reads the chat as soon as a reply has ended, while its references are still being
+/// looked up. The page waits for them, but never for a harness that doesn't answer.
+#[tokio::test]
+async fn a_page_read_right_after_a_reply_carries_its_references() {
+    use crate::runner::compaction::rig::{mid, Shape};
+    use std::sync::atomic::Ordering;
+    let rig = cited_on(Shape::Pi).await;
+    let numbers = rig.numbers();
+    let mut own = numbers.iter().filter(|(_, _, held, _)| *held == mid(1));
+    let number = own.find(|(_, _, _, part)| part == "call_1").unwrap().0;
+    let text = format!("$$tc({number})");
+    let session = rig.runner.session(&rig.key).unwrap().unwrap();
+    let mut app = rig.provider.clone();
+    app.role_versions = None;
+    app.principal = Some(subc_protocol::Principal::Reserved {
+        module_id: "prefrontal".into(),
+    });
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    // The look-up asks the harness by message, and the page reads its rows together.
+    *rig.host.message_gate.lock().unwrap() = Some(gate.clone());
+    let newest = async || -> Value {
+        let ask = json!({"limit": 1, "form": "display"});
+        let page = rig.runner.history(&app, &ask).await.unwrap();
+        serde_json::from_str::<Value>(&page).unwrap()["messages"][0].clone()
+    };
+
+    store_reply(&rig, &text);
+    rig.runner.settle_output_refs(&session, &rig.key);
+    let (row, ()) = tokio::join!(newest(), async {
+        while rig.host.messages_in_flight.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        gate.add_permits(1_000);
+    });
+    assert_eq!(row["output_refs"]["count"], 1, "{row}");
+
+    // Now the harness doesn't answer.
+    gate.forget_permits(1_000);
+    store_reply(&rig, &text);
+    rig.runner.settle_output_refs(&session, &rig.key);
+    let row = tokio::time::timeout(std::time::Duration::from_secs(10), newest()).await;
+    let row = row.expect("the page waited for the harness");
+    assert!(row["output_refs"].is_null(), "{row}");
 }
 
 /// Pi and Claude Code keep a result in a later message than its call. A reply names the result by

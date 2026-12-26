@@ -285,7 +285,7 @@ async fn auth_plugin_trial_applies_the_config_only_after_it_passes() {
         after.contains("auth-new") && !after.contains("auth-old"),
         "{after}"
     );
-    let facts = read(rig.root.path(), &rig.original).unwrap();
+    let facts = read(rig.root.path(), &rig.original).unwrap().unwrap();
     assert_eq!(facts.state, State::Applied);
     assert!(!facts.needs_update(&launch_facts(&rig.host.config, false).unwrap()));
     rig.shutdown().await;
@@ -298,12 +298,12 @@ async fn auth_plugin_trial_with_newer_model_facts_records_the_held_launch() {
     let holders = thalamus_holder::holders_dir(root);
     let old_paths = crate::model_facts::held::read(&holders, &rig.original).unwrap();
     assert_ne!(rig.host.compat().model_paths(), Some(old_paths.clone()));
-    let before = read(root, &rig.original).unwrap();
+    let before = read(root, &rig.original).unwrap().unwrap();
 
     rig.adopt().await;
     rig.host.wait_for_auth_plugin_trials().await;
     let config = fs::read_to_string(rig.config_path()).unwrap();
-    let after = read(root, &rig.original).unwrap();
+    let after = read(root, &rig.original).unwrap().unwrap();
     let paths = crate::model_facts::held::read(&holders, &rig.original);
     rig.shutdown().await;
 

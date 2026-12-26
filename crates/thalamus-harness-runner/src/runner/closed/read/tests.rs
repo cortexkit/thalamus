@@ -11,6 +11,7 @@ const FACTS: Members = Members {
     display_facts: true,
     rich_ui: true,
     reply_method: true,
+    turn_end_word: false,
     media: MediaMode::Inline,
     tool_media: false,
 };
@@ -270,6 +271,32 @@ fn numbers(page: &Value) -> Vec<u64> {
     rows.map(|row| row["ordinal"].as_u64().unwrap()).collect()
 }
 
+/// What stands around the rows can be longer than it was measured without them: the number of
+/// the next message has one digit more, say.
+#[tokio::test]
+async fn a_page_keeps_to_the_bytes_asked_for_whatever_is_around_its_rows() {
+    let (chat, border) = sealed().await;
+    let (runner, key) = (&chat.rig.runner, chat.rig.key.as_str());
+    let session = runner.session(key).unwrap().unwrap();
+    let read = async |bytes: usize| {
+        let around = |page: &ClosedRows, answer: &mut Value| {
+            answer["next"] = json!(if page.rows.is_empty() { "9" } else { "10" });
+            Ok(())
+        };
+        let form = Form::Rows(Members::default());
+        let span = Span::From(2);
+        let page = runner
+            .closed_page_of(key, &session, &border, span, (2, bytes), form, around)
+            .await
+            .unwrap();
+        (numbers(&serde_json::from_str(&page).unwrap()), page.len())
+    };
+    let (both, bytes) = read(usize::MAX).await;
+    assert_eq!(both, [2, 3]);
+    assert_eq!(read(bytes).await, (both, bytes));
+    assert_eq!(read(bytes - 1).await.0, [2]);
+}
+
 #[tokio::test]
 async fn a_moved_chats_pages_run_across_the_border() {
     let (mut chat, border) = sealed().await;
@@ -302,6 +329,36 @@ async fn a_moved_chats_pages_run_across_the_border() {
             .unwrap();
         assert_eq!(own.get("row_shape"), None);
         assert_eq!(numbers(&own)[0], border.ordinal + 1);
+    }
+
+    // The bytes asked for hold the whole answer. Two rows that fit only without what is around
+    // them don't come together.
+    for display in [false, true] {
+        for start in [json!({"from_ordinal": 2}), json!({"before_ordinal": 4})] {
+            let size = async |more: Value| {
+                let mut request = start.clone();
+                request["include_sealed"] = json!(true);
+                if display {
+                    request["form"] = json!("display");
+                }
+                for (name, value) in more.as_object().unwrap() {
+                    request[name] = value.clone();
+                }
+                let page = ask(&chat, true, request).await.unwrap();
+                (numbers(&page), page.to_string().len())
+            };
+            let (both, bytes) = size(json!({"limit": 2})).await;
+            assert_eq!(both, [2, 3]);
+            // Its cursors are measured with the border's number, which is a digit longer.
+            assert_eq!(size(json!({"max_bytes": bytes + 8})).await.0, both);
+            let (one, _) = size(json!({"max_bytes": bytes - 1})).await;
+            let nearest = if start.get("from_ordinal").is_some() {
+                2
+            } else {
+                3
+            };
+            assert_eq!(one, [nearest]);
+        }
     }
 
     // Forwards, by number and by cursor; then backwards from the newest message.

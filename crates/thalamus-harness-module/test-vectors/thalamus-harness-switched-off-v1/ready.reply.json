@@ -1,0 +1,40 @@
+{
+  "result": {
+    "harnesses": [
+      {
+        "can_install": true,
+        "harness": "claude-code",
+        "label": "verified",
+        "path": "/fixture/bin/claude.exe",
+        "sign_ins": [
+          "oauth:anthropic"
+        ],
+        "source": "person",
+        "state": "ready",
+        "switched_off": true,
+        "update_available": false,
+        "version": "2.1.10"
+      },
+      {
+        "can_install": true,
+        "harness": "antigravity",
+        "sign_ins": [
+          "antigravity:google"
+        ],
+        "state": "not_installed"
+      },
+      {
+        "can_install": false,
+        "harness": "opencode",
+        "sign_ins": [],
+        "state": "not_installed"
+      },
+      {
+        "can_install": false,
+        "harness": "pi",
+        "sign_ins": [],
+        "state": "not_installed"
+      }
+    ]
+  }
+}

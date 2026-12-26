@@ -454,3 +454,59 @@ async fn unasked_steps_use_new_digests_after_a_plan_change_applies() {
         );
     }
 }
+
+/// One write can store several steps and change the session between them: each step's notice
+/// names the surface the session had when that step was stored.
+#[tokio::test]
+async fn a_session_changed_between_two_steps_of_one_write_changes_the_second_steps_digests() {
+    let (f, publisher, key, run) = started().await;
+    let tools = |name: &str| json!([{"name": name, "description": "A tool", "input_schema": {}}]);
+    let changed = surface(&f, &key, "opencode2", "Newer system", tools("new"));
+    let session = surface(&f, &key, "opencode2", "Older system", tools("old"));
+    let rows = ["before", "unchanged", "after"].map(|mid| {
+        json!({"id": mid, "type": "assistant", "time": {"created": 10, "completed": 20},
+            "finish": "stop", "model": {"providerID": "anthropic", "id": "claude-opus-4-5"},
+            "tokens": {"input": 11, "output": 7}, "content": [{"type": "text", "text": "step"}]})
+    });
+    let codec = crate::runner::store::entry_codec::for_harness("opencode2").unwrap();
+    f.runner
+        .store
+        .write(&key, |tx| {
+            for (ordinal, row) in (100..).zip(&rows) {
+                let mid = row["id"].as_str().unwrap();
+                if mid == "after" {
+                    tx.put_session(&changed, 1)?;
+                }
+                tx.count_step_facts(&RecordedStep {
+                    lineage: &session.lineage,
+                    ordinal,
+                    mid,
+                    run_id: &run,
+                    row,
+                    facts: &codec.decode(row).run_facts,
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let digests = |system: &str, tool: &str| {
+        let (tools, system) = crate::runner::step_events::causes::digests(system, &tools(tool));
+        (Some(tools), Some(system))
+    };
+    let named: Vec<_> = publisher
+        .pending_for_test(0)
+        .await
+        .iter()
+        .filter(|notice| notice.event_name == crate::session_events::STEP_FINISHED)
+        .map(|notice| {
+            let subject = notice.subject_for("acme", crate::MODULE_ID).unwrap();
+            let hint = decode_step_finished(&subject, notice.body.as_bytes()).unwrap();
+            (hint.tools_digest, hint.system_digest)
+        })
+        .collect();
+    let older = digests("Older system", "old");
+    assert_eq!(
+        named,
+        [older.clone(), older, digests("Newer system", "new")]
+    );
+}

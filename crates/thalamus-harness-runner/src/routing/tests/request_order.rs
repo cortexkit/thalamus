@@ -61,6 +61,7 @@ async fn follow(
             None,
             None,
             Continuation { after, exhausted },
+            false,
             tokio::time::Instant::now() + TIMEOUT,
             || 500,
         )
@@ -219,7 +220,7 @@ async fn legacy_success_must_follow_a_fresh_choice_after_the_limit() {
     relay.report("s", 2, &success(None, None));
     assert!(evidence(&relay, "r"));
     // Choose with the same clock that stamped the limit, after its millisecond.
-    ask(&relay, "r", "opus", None, relay.outbox.now_ms() + 1).await;
+    ask(&relay, "r", "opus", None, crate::now().0 + 1).await;
     relay.report("s", 3, &success(None, None));
     assert!(!evidence(&relay, "r"));
     let wire = fake.observations(5).await;

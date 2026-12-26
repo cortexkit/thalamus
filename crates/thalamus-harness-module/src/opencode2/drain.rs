@@ -23,10 +23,13 @@ impl Opencode2Host {
         config
     }
 
-    pub(super) fn begin_drain(&self, record: &HolderRecord) {
-        if let Verdict::Drain(reason) = self.compat().verdict(record) {
-            self.begin_drain_with_reason(reason);
+    pub(super) async fn begin_drain(&self, record: &HolderRecord) -> Result<(), String> {
+        if let Verdict::Drain(reason) = self.compat().compare(record, None)? {
+            if !self.only_updated_quietly(record).await {
+                self.begin_drain_with_reason(reason);
+            }
         }
+        Ok(())
     }
 
     pub(super) fn begin_drain_with_reason(&self, reason: String) {
@@ -54,16 +57,17 @@ impl Opencode2Host {
 
     /// Drain the attached server when the model catalog it was launched with is no longer
     /// trusted, or a newer version was installed. Both can change at any time, so the watcher
-    /// asks on every pass.
-    fn drain_if_outdated(&self) {
-        let why = self.program.lock().unwrap().as_ref().and_then(|record| {
-            self.compat()
-                .untrusted(record)
-                .or_else(|| self.superseded())
-        });
-        if let Some(why) = why {
-            self.begin_drain_with_reason(why);
-        }
+    /// asks on every pass. Answers why it is to be replaced once no turn runs on it, for a
+    /// version that nobody asked for.
+    fn drain_if_outdated(&self) -> Option<String> {
+        let program = self.program.lock().unwrap().clone()?;
+        let why = match (self.compat().untrusted(&program), self.superseded()) {
+            (Some(why), _) => why,
+            (None, Some(change)) if change.quietly => return Some(change.why),
+            (None, change) => change?.why,
+        };
+        self.begin_drain_with_reason(why);
+        None
     }
 
     pub(super) async fn maybe_replace_drained(&self) -> bool {
@@ -75,13 +79,15 @@ impl Opencode2Host {
         };
         let holder_id = self.role.holder_id();
         let proxy = self.proxy_change();
+        let mut quietly = proxy.is_some().then(|| proxy_change::REASON.to_owned());
         if runner.host_drain_deadline(holder_id).is_none() {
-            self.drain_if_outdated();
+            let updated = self.drain_if_outdated();
+            quietly = quietly.or(updated);
             if proxy == Some(Change::Now) {
                 self.begin_drain_with_reason(proxy_change::REASON.into());
             }
         }
-        if proxy.is_none() && runner.host_drain_deadline(holder_id).is_none() {
+        if quietly.is_none() && runner.host_drain_deadline(holder_id).is_none() {
             return false;
         }
         let (holder, attachment) = {
@@ -98,15 +104,18 @@ impl Opencode2Host {
                 current.held.attachment(),
             )
         };
-        // With no drain yet, only the proxy settings changed. The server still serves its chats,
-        // so the drain that holds them back begins only when none has a turn running.
+        // With no drain yet, only the proxy settings changed, or a newer version came by itself.
+        // The server still serves its chats, so the drain that holds them back begins only when
+        // none has a turn running.
         let begun = runner.host_drain_deadline(holder_id).is_some()
-            || runner.begin_host_drain_if_idle(
-                holder_id,
-                self.held_host(),
-                proxy_change::REASON.into(),
-                crate::config::host_drain_max(self.config.drain_max_minutes),
-            );
+            || quietly.is_some_and(|why| {
+                runner.begin_host_drain_if_idle(
+                    holder_id,
+                    self.held_host(),
+                    why,
+                    crate::config::host_drain_max(self.config.drain_max_minutes),
+                )
+            });
         let Some(deadline) = runner.host_drain_deadline(holder_id).filter(|_| begun) else {
             return false;
         };

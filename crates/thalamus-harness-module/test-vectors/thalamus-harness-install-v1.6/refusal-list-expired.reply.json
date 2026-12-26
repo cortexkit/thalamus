@@ -1,0 +1,4 @@
+{
+  "code": "list_expired",
+  "message": "CortexKit's list of tested versions ran out on 2 January 2040, and no newer one could be fetched. If your internet connection works, it isn't your computer's fault: try again later."
+}
