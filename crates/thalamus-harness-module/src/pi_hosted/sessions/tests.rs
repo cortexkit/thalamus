@@ -118,7 +118,7 @@ fn pi_on_demand_a_session_folder_is_found_after_the_data_folder_moved() {
     let new = old.with_file_name("new");
     fs::rename(&old, &new).unwrap();
 
-    let found = stored_paths(&new, &stored).unwrap();
+    let found = checked_stored_paths(&new, &stored).unwrap();
     assert_eq!(fs::read_to_string(&found.session_file).unwrap(), "journal");
     assert_eq!(found.host_id, paths.host_id);
     let expected = plan_paths(&new, "runner:one:1").unwrap();

@@ -104,15 +104,6 @@ pub(super) fn launch_dir(data: &Path, session_dir: &Path) -> Option<PathBuf> {
     })
 }
 
-/// Reuse the stored directory's name, its hash, rather than regenerating either the
-/// journal path or the launch path from the key.
-pub(crate) fn stored_paths(
-    data: &Path,
-    stored: &crate::runner::host::PrivateHostPaths,
-) -> Option<SessionPaths> {
-    read_stored_paths(data, stored).ok().flatten()
-}
-
 /// [`checked_stored_paths`], with `None` when the look says that the session has no folder here.
 pub(crate) fn read_stored_paths(
     data: &Path,
@@ -135,6 +126,8 @@ pub(crate) fn no_folder(error: &io::Error) -> bool {
 }
 
 /// The session's paths in today's data folder, checked on the disk.
+///
+/// They come from the stored directory's name, its hash, rather than from the key again.
 pub(crate) fn checked_stored_paths(
     data: &Path,
     stored: &crate::runner::host::PrivateHostPaths,
