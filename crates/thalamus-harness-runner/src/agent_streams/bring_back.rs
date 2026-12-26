@@ -542,8 +542,8 @@ pub(super) async fn check_may_return(
 }
 
 /// The same question to an Engram without `session.status` ([`Door::probe`]). An agent's chat
-/// follows its agent when Engram can't tell; any other waits for a newer Engram, so that it
-/// never goes on in two places.
+/// follows its agent when Engram can't tell; any other waits for an Engram that has
+/// `session.status`, so that it never goes on in two places.
 async fn probe(door: &Door<dyn Transport>, streams: Vec<Cursor>, follows_agent: bool) -> Answer {
     for stream in &streams {
         match door.probe(&stream.container).await {
@@ -648,7 +648,7 @@ impl Worker {
         restorer: Arc<Restorer>,
         runner: &Arc<Runner>,
     ) -> Self {
-        // The operator's restore of a waiting chat asks the same.
+        // The operator's restore of a waiting chat asks it too whether the chat may come back.
         let _ = restorer.residence.set(residence.clone());
         Self {
             store,

@@ -526,7 +526,8 @@ async fn a_chat_that_is_used_elsewhere_is_not_brought_back() {
     assert!(rig.whole("a"));
 }
 
-/// The backup can be read all the same, so the operator's restore must ask the same question.
+/// The backup of such a chat can still be read, so the operator's restore must ask whether the
+/// chat may come back.
 #[tokio::test]
 async fn the_operators_restore_leaves_a_chat_that_is_used_elsewhere_closed() {
     for agents in [false, true] {
