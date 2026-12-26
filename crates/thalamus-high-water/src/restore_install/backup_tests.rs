@@ -408,10 +408,12 @@ fn a_crash_after_any_rename_is_settled_by_the_next_run() {
         }
         take_over(&new, &restored, Fault::None).0.unwrap();
         assert_eq!(whose(&new), owned(&["a"], "old"), "{renames}");
+        // The last run found the backup's own store when the crashed one counted as done. It
+        // then left the payer store in place, so its undo folder has none.
         let undone = std::fs::read_dir(new.join("restore-undo"))
             .unwrap()
             .map(|entry| entry.unwrap().path())
-            .filter(|undo| undo.join("store.db").exists())
+            .filter(|undo| undo.join("store.db").exists() && undo.join("payer/payer.db").exists())
             .any(|undo| whose(&undo) == owned(&["x"], "new"));
         assert!(undone, "{renames}");
     }
