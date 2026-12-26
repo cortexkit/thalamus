@@ -129,6 +129,18 @@ pub fn record_host_parity_sample(name: &str, body: &Value) {
     std::fs::write(directory.join(name), encoded).unwrap();
 }
 
+/// `text` with the same word for every chat's incarnation, which is random.
+fn without_incarnations(text: &str) -> String {
+    let mut parts = text.split("inc_");
+    let mut said = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        let random = part.len() >= 32 && part.bytes().take(32).all(|b| b.is_ascii_hexdigit());
+        said += "inc_";
+        said += if random { &part[32..] } else { part };
+    }
+    said
+}
+
 /// Compare `samples` with the published set in the folder `published`, its README and its sums
 /// included, or write them into the folder that the environment variable `record` names.
 pub fn check_samples(published: &str, record: &str, mut samples: BTreeMap<String, String>) {
@@ -150,12 +162,13 @@ pub fn check_samples(published: &str, record: &str, mut samples: BTreeMap<String
     samples.insert("README.md".into(), read("README.md"));
     let mut sums = String::new();
     for (name, text) in &samples {
+        let kept = read(name);
         assert_eq!(
-            &read(name),
-            text,
+            without_incarnations(&kept),
+            without_incarnations(text),
             "{name}: publish a new version of the set"
         );
-        sums += &format!("{:x}  {name}\n", Sha256::digest(text));
+        sums += &format!("{:x}  {name}\n", Sha256::digest(kept));
     }
     assert_eq!(read("SHA256SUMS"), sums);
 }
