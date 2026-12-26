@@ -25,6 +25,18 @@ const DIGEST: &str = "session.digest";
 const DISCARD: &str = "session.discard";
 const STREAM_METHODS: &[&str] = &[ADMIT, COVER, READ, OFFSETS, OFFSETS_WATCH];
 
+pub(super) const RESTORE_RECOVERY_PENDING: &str = "restore_recovery_pending";
+/// Engram may need an operator to finish its restore before it can read or update backups.
+pub(super) const RESTORE_RETRY_MS: u64 = 300_000;
+
+/// A stop that says that another computer has the stream. For a chat that goes on here it can end
+/// by itself: a lease runs out, and an interrupted takeover is undone.
+pub(super) fn held_elsewhere(code: &str) -> bool {
+    matches!(code, "lease_held_elsewhere" | "container_handed_off")
+}
+/// How long a stream stays stopped by [`held_elsewhere`] before Engram is asked again.
+pub(super) const HELD_ELSEWHERE_RETRY: std::time::Duration = std::time::Duration::from_secs(300);
+
 /// One row of Engram's table: a code, the methods that can return it, and what to do.
 pub struct Row {
     pub code: &'static str,
@@ -65,9 +77,9 @@ pub const STREAM_REFUSALS: &[Row] = &[
         next: Next::Retry,
     },
     Row {
-        code: "restore_recovery_pending",
+        code: RESTORE_RECOVERY_PENDING,
         methods: STREAM_METHODS,
-        next: Next::Stop,
+        next: Next::Retry,
     },
     Row {
         code: "record_too_large",
@@ -185,9 +197,9 @@ pub const RETENTION_REFUSALS: &[Row] = &[
         next: Next::Retry,
     },
     Row {
-        code: "restore_recovery_pending",
+        code: RESTORE_RECOVERY_PENDING,
         methods: &[CHECKPOINT, TRIM, RELEASE, DIGEST, DISCARD],
-        next: Next::Stop,
+        next: Next::Retry,
     },
     Row {
         code: "cloud_backup_off",
@@ -306,7 +318,7 @@ mod tests {
                 "stream_label_too_long Stop session.admit,session.cover,session.read,session.offsets,session.offsets_watch",
                 "unavailable Retry session.admit,session.cover,session.read,session.offsets,session.offsets_watch",
                 "busy Retry session.admit,session.cover,session.read,session.offsets,session.offsets_watch",
-                "restore_recovery_pending Stop session.admit,session.cover,session.read,session.offsets,session.offsets_watch",
+                "restore_recovery_pending Retry session.admit,session.cover,session.read,session.offsets,session.offsets_watch",
                 "record_too_large Stop session.admit,session.read",
                 "response_too_large Stop session.admit,session.cover,session.read,session.offsets,session.offsets_watch",
                 "offset_mismatch Stop session.admit",
@@ -334,7 +346,7 @@ mod tests {
                 "stream_label_too_long Stop session.checkpoint,session.trim,session.digest,session.discard",
                 "unavailable Retry session.checkpoint,session.trim,cut.release,session.digest,session.discard",
                 "busy Retry session.checkpoint,session.trim,cut.release,session.digest,session.discard",
-                "restore_recovery_pending Stop session.checkpoint,session.trim,cut.release,session.digest,session.discard",
+                "restore_recovery_pending Retry session.checkpoint,session.trim,cut.release,session.digest,session.discard",
                 "cloud_backup_off NoOp session.checkpoint,session.trim",
                 "offset_out_of_range Stop session.digest",
                 "below_floor Stop session.digest",

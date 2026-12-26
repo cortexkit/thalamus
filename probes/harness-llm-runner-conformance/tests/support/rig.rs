@@ -1182,8 +1182,6 @@ impl Subject {
             let sessions = self.model.shared.0.lock().unwrap().sessions.len();
             super::pi::stage(root, &self.repo, &self.model.address, sessions)?;
             harness_env["HOME"] = json!(root.join("home"));
-            // The test-support build waits for Pi and its tool report on a loaded builder.
-            harness_env["THALAMUS_TEST_PI_ATTACH_SECS"] = json!("60");
         }
         harness_env[thalamus_harness_module::runner::test_queue::HOLD_DIRECTORY_ENV] =
             json!(root.join("idle-queue-holds"));
@@ -3307,6 +3305,26 @@ impl LlmRunnerSubject for Subject {
     ) -> Result<Option<cortexkit_role_llm_runner_conformance::StoredToolResult>, HarnessError> {
         self.step_hooks
             .stored_result(session, self.host, tool_call_id)
+    }
+    async fn offer_output_read(&self, session: &str) -> Result<bool, HarnessError> {
+        self.step_hooks.offer_output_read(session);
+        Ok(true)
+    }
+    async fn saved_output_place(
+        &self,
+        handle: &Instance,
+        session: &str,
+    ) -> Result<Option<cortexkit_role_llm_runner_conformance::SavedOutputPlace>, HarnessError> {
+        // The kit asks for the place before the call, whose result it compares afterwards.
+        self.step_hooks.watch_results(handle.root.clone());
+        Ok(Some(
+            cortexkit_role_llm_runner_conformance::SavedOutputPlace::new(
+                handle.root.join("data/cortexkit"),
+                "thalamus-harness",
+                self.host.harness(),
+                native::bound_name(session),
+            ),
+        ))
     }
     async fn await_tool_call(&self, arguments: &Value) -> Result<(), HarnessError> {
         tokio::time::timeout(Duration::from_secs(60), async {

@@ -262,7 +262,7 @@ export type SurfaceAnswer = {
   media_limits?: import("./head/media.ts").MediaLimits;
 };
 // A run's limits as the module answers them.
-export type RunLimits = { max_output_tokens?: number | null; final_step?: boolean; temperature?: number };
+export type RunLimits = { max_output_tokens?: number | null; final_step?: boolean; temperature?: number; service_tier?: string };
 export type ConfirmBody = { generation: number; verified: boolean; reason?: string; tool_names?: string[] };
 // The surface in effect after the confirmation. `abort` names why the run must stop
 // before any model request, such as `host_relaunch_failed`.

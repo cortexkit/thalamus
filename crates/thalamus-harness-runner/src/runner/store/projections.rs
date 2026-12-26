@@ -354,25 +354,24 @@ impl Tx<'_> {
 
     pub fn run_facts(&self, lineage: &str, run_id: &str) -> rusqlite::Result<Option<RunFacts>> {
         self.tx
-            .query_row(
+            .prepare_cached(
                 "SELECT start_ordinal, last_entry_ordinal, final_assistant_ordinal, final_finish,
                     completed_steps, usage, projection_through
                  FROM harness_runner_run_summary WHERE session_ref=?1 AND lineage=?2 AND run_id=?3",
-                params![self.session_ref, lineage, run_id],
-                |r| {
-                    super::records::decoded(super::records::Kind::Run);
-                    let usage: String = r.get(5)?;
-                    Ok(RunFacts {
-                        start: read_optional_u64(r, 0)?,
-                        last_entry: read_optional_u64(r, 1)?,
-                        final_assistant: read_optional_u64(r, 2)?,
-                        final_finish: r.get(3)?,
-                        completed_steps: read_u64(r, 4)?,
-                        usage: super::decode(&usage)?,
-                        through: read_optional_u64(r, 6)?,
-                    })
-                },
-            )
+            )?
+            .query_row(params![self.session_ref, lineage, run_id], |r| {
+                super::records::decoded(super::records::Kind::Run);
+                let usage: String = r.get(5)?;
+                Ok(RunFacts {
+                    start: read_optional_u64(r, 0)?,
+                    last_entry: read_optional_u64(r, 1)?,
+                    final_assistant: read_optional_u64(r, 2)?,
+                    final_finish: r.get(3)?,
+                    completed_steps: read_u64(r, 4)?,
+                    usage: super::decode(&usage)?,
+                    through: read_optional_u64(r, 6)?,
+                })
+            })
             .optional()
     }
 
@@ -416,16 +415,15 @@ impl Tx<'_> {
         visit(|v| v.projection_writes += 1);
         // `state` is a column of the original schema that nothing reads: a run's state
         // lives in its run record.
-        self.tx.execute(
-            "INSERT INTO harness_runner_run_summary(session_ref,lineage,run_id,state,start_ordinal,
+        self.tx.prepare_cached("INSERT INTO harness_runner_run_summary(session_ref,lineage,run_id,state,start_ordinal,
                 last_entry_ordinal,final_assistant_ordinal,final_finish,completed_steps,usage,projection_through)
              VALUES (?1,?2,?3,'',?4,?5,?6,?7,?8,?9,?10)
              ON CONFLICT(session_ref,lineage,run_id) DO UPDATE SET start_ordinal=excluded.start_ordinal,
                 last_entry_ordinal=excluded.last_entry_ordinal,
                 final_assistant_ordinal=excluded.final_assistant_ordinal,
                 final_finish=excluded.final_finish, completed_steps=excluded.completed_steps,
-                usage=excluded.usage, projection_through=excluded.projection_through",
-            params![
+                usage=excluded.usage, projection_through=excluded.projection_through")?
+                    .execute(params![
                 self.session_ref,
                 lineage,
                 run_id,
@@ -599,12 +597,11 @@ impl Tx<'_> {
         lineage: &str,
     ) -> rusqlite::Result<Option<Option<String>>> {
         self.tx
-            .query_row(
+            .prepare_cached(
                 "SELECT run_id FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2
                  ORDER BY ordinal DESC LIMIT 1",
-                params![self.session_ref, lineage],
-                |r| r.get(0),
-            )
+            )?
+            .query_row(params![self.session_ref, lineage], |r| r.get(0))
             .optional()
     }
 
