@@ -1,21 +1,91 @@
 //! `session.stop_all` (llm-runner `stop_all`): stop a run and request provider cleanup.
 //! Ordinary Stop (`run.cancel`) ends only the turn; work a tool provider runs for the
 //! session (a handed-back call, a background command, a consult) may go on. The runner
-//! cancels the named or active run as an immediate Stop does, then asks the eligible
+//! cancels the named or current run as an immediate Stop does, then asks the eligible
 //! tool providers to stop their work for the session (`tool.stop_session`, tool-provider
 //! `stop-session/v1`). Each provider gets an outcome in the reply, even if it wasn't
 //! contacted. The spawned cancellation, end polling and provider calls share a
 //! 15-second deadline.
+//!
+//! A provider stops whatever runs for the session at that moment. So no prompt goes out
+//! until every provider has answered: a message that waited would otherwise start its turn
+//! in between, and lose that turn's commands.
 use super::*;
+use crate::native_tools::tool_routes;
 use cortexkit_role_llm_runner::stop_all::{
     self as contract, outcomes, ProviderStop, RunnerStop, StopAllReply,
 };
-use cortexkit_role_tool_provider::{ops::TOOL_STOP_SESSION, STOP_SESSION_V1};
+use cortexkit_role_tool_provider::{
+    ops::TOOL_STOP_SESSION, PROVIDES as TOOL_PROVIDER, STOP_SESSION_V1,
+};
 
 /// How often the runner looks whether the cancelled turn's end is stored yet.
 const TURN_END_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 
+/// The `session.stop_all` requests in progress: the session, the request's id, and the lock that
+/// repeats of the same request take one after the other.
+pub(super) type InProgress = BTreeMap<(String, String), Arc<tokio::sync::Mutex<()>>>;
+
+/// A `session.stop_all` in progress. While one is there, no prompt of its session goes out.
+struct Stopping<'a> {
+    runner: &'a Runner,
+    request: (String, String),
+    turn: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Drop for Stopping<'_> {
+    fn drop(&mut self) {
+        let mut stopping = self.runner.stopping_everything.lock().unwrap();
+        self.turn = None;
+        // A repeat that waits for its turn keeps the entry.
+        if stopping
+            .get(&self.request)
+            .is_none_or(|lock| Arc::strong_count(lock) > 1)
+        {
+            return;
+        }
+        stopping.remove(&self.request);
+        // A message that waited for this starts its turn now, not with the next event.
+        if let (Some(runner), Ok(tokio)) = (
+            self.runner.self_ref.upgrade(),
+            tokio::runtime::Handle::try_current(),
+        ) {
+            let session_ref = self.request.0.clone();
+            tokio.spawn(async move { runner.observe(&session_ref).await });
+        }
+    }
+}
+
 impl Runner {
+    /// Whether a `session.stop_all` still waits for the turn's end or for a provider.
+    pub(super) fn stops_everything(&self, session_ref: &str) -> bool {
+        self.stopping_everything
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|(session, _)| session == session_ref)
+    }
+
+    /// Wait for the same request, if it is still in progress: its reply is this one's too. It
+    /// ends soon after its budget.
+    async fn stop_everything_turn(&self, session_ref: &str, request_id: &str) -> Stopping<'_> {
+        let request = (session_ref.to_owned(), request_id.to_owned());
+        let lock = self
+            .stopping_everything
+            .lock()
+            .unwrap()
+            .entry(request.clone())
+            .or_default()
+            .clone();
+        let mut stopping = Stopping {
+            runner: self,
+            request,
+            turn: None,
+        };
+        stopping.turn = Some(lock.lock_owned().await);
+        stopping
+    }
+
     pub(super) async fn stop_all(
         &self,
         binding: &Binding,
@@ -71,6 +141,9 @@ impl Runner {
         ) {
             return Err(Refusal::not_owner(Some(&session.owner)));
         }
+        let _stopping = self
+            .stop_everything_turn(&session_ref, &request.request_id)
+            .await;
         if let Some(first) = self
             .store
             .read(&session_ref, |tx| tx.stop_all_reply(&request.request_id))?
@@ -85,13 +158,27 @@ impl Runner {
             ),
             None => None,
         };
-        // The addressed run, or without one the session's active run, ends as `run.cancel`
-        // with `at: "now"` ends it; a run that already ended needs nothing.
-        let ending = match &addressed {
-            Some(run) => (!run.terminal()).then(|| run.run_id.clone()),
-            None => self.active_run_id(&session_ref),
+        // The addressed run, or without one the session's current run, ends as `run.cancel`
+        // with `at: "now"` ends it; a run that already ended needs nothing. The current run
+        // can still be stored as `pending`: the host has its prompt but hasn't reported it.
+        //
+        // A request that was refused because the run didn't end in time, or that a restart cut
+        // off, is for the same run when it is repeated, not for the one the session has by then.
+        let unfinished = self
+            .store
+            .read(&session_ref, |tx| tx.stopping_run(&request.request_id))?;
+        let ending = match (&addressed, &unfinished) {
+            (Some(run), _) => (!run.terminal()).then(|| run.run_id.clone()),
+            (None, Some(run_id)) => Some(run_id.clone()),
+            (None, None) => self.current_run_to_cancel(&session_ref)?,
         };
         ended_run.clone_from(&ending);
+        if let Some(run_id) = ending.as_ref().filter(|_| unfinished.is_none()) {
+            let now = crate::now().0;
+            self.store.write(&session_ref, |tx| {
+                tx.note_stopping_run(&request.request_id, run_id, now)
+            })?;
+        }
         if let Some(run_id) = &ending {
             let params = json!({"run_id": run_id, "at": "now"});
             match self.self_ref.upgrade() {
@@ -125,35 +212,49 @@ impl Runner {
             Some(run_id) => self.turn_end_stored(&session_ref, run_id, deadline).await,
             None => true,
         };
-        let providers = stop_providers(&session, addressed.as_ref());
-        let replies = if ended {
+        if !ended {
+            // Nothing is stored, so the same request asks the providers when it is repeated.
+            tracing::warn!(target: "runner", session = %session_ref,
+                "stop_all: the cancelled turn's end was not stored within the budget");
+            return Err(Refusal::new(
+                errors::STOP_ALL_TURN_NOT_ENDED,
+                "the turn hasn't ended yet",
+                None,
+            ));
+        }
+        let providers = self.stop_targets(&session_ref, &session, addressed.as_ref())?;
+        // The next message may have had its turn already: the stop was refused, and nothing held
+        // it back since. The providers stop everything of the session, that turn's work too, also
+        // what goes on after the turn.
+        let handed_on = match &unfinished {
+            Some(run_id) => {
+                self.current_run_to_cancel(&session_ref)?.is_some()
+                    || self.store.read(&session_ref, |tx| tx.turn_since(run_id))?
+            }
+            None => false,
+        };
+        let replies = if handed_on {
+            let unasked = |target: &StopTarget| target.reply(outcomes::NO_ANSWER);
+            providers.iter().map(unasked).collect()
+        } else {
             let _move_activity =
                 self.move_activity(&session_ref, crate::agent_data::freeze::Work::Write)?;
             self.ask_providers_to_stop(&session, &providers, &request.request_id, deadline)
                 .await
-        } else {
-            // Polling didn't find a terminal or absent run within the budget, so no
-            // provider was asked.
-            tracing::warn!(target: "runner", session = %session_ref,
-                "stop_all: the cancelled turn's end was not stored within the budget");
-            providers
-                .iter()
-                .map(|provider| ProviderStop::new(provider, outcomes::NO_ANSWER))
-                .collect()
         };
         // Work of the runner's own for the session (none it can stop yet) would be listed
         // in `runner.items`.
         let reply = serde_json::to_value(StopAllReply::new(replies, RunnerStop::new(Vec::new())))
             .expect("a stop reply is JSON");
-        // The first complete reply is stored before anyone is answered; a request that
-        // raced this one with the same id is answered with whichever was stored first.
+        // The first complete reply is stored before anyone is answered.
         Ok(self.store.write(&session_ref, |tx| {
             tx.keep_stop_all_reply(&request.request_id, &reply, crate::now().0)
         })?)
     }
 
-    /// Poll for a terminal `run_id` within `deadline`, catching up and observing the host
-    /// between reads. An absent run or a failed store read also ends polling successfully.
+    /// Poll until the store says that `run_id` has ended, within `deadline`, catching up and
+    /// observing the host between reads. A run that isn't there has ended, too. A read that fails
+    /// says nothing, so the next one decides.
     async fn turn_end_stored(
         &self,
         session_ref: &str,
@@ -161,12 +262,9 @@ impl Runner {
         deadline: tokio::time::Instant,
     ) -> bool {
         let ended = || {
-            let run: Option<RunRecord> = self
-                .store
-                .read(session_ref, |tx| tx.run(run_id))
-                .ok()
-                .flatten();
-            run.is_none_or(|run| run.terminal())
+            self.store
+                .read(session_ref, |tx| tx.run_state::<RunRecord>(run_id))
+                .is_ok_and(|run| run.is_none_or(|run| run.terminal()))
         };
         loop {
             if ended() {
@@ -193,11 +291,11 @@ impl Runner {
     async fn ask_providers_to_stop(
         &self,
         session: &SessionRecord,
-        providers: &[String],
+        providers: &[StopTarget],
         request_id: &str,
         deadline: tokio::time::Instant,
     ) -> Vec<ProviderStop> {
-        let unreachable = |provider: &String| ProviderStop::new(provider, outcomes::UNREACHABLE);
+        let unreachable = |target: &StopTarget| target.reply(outcomes::UNREACHABLE);
         let (Some(tools), Some(host), Some(scope)) = (
             self.plan_provider(),
             session.host.as_ref(),
@@ -214,20 +312,36 @@ impl Runner {
                 Err(_) => {
                     return providers
                         .iter()
-                        .map(|provider| ProviderStop::new(provider, outcomes::NO_ANSWER))
+                        .map(|target| target.reply(outcomes::NO_ANSWER))
                         .collect()
                 }
             };
+        // The daemon lists another computer's tools only while that computer is connected.
+        let connected = if providers.iter().any(|target| target.peer.is_some()) {
+            tokio::time::timeout_at(deadline, tools.modules_providing(TOOL_PROVIDER))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         // The route binds as the session's tool routes do, so the provider finds the
         // session's work by the bind's attested key, never by anything in the request.
         let bind = crate::native_tools::tool_bind(&host.native_id.0, Some(&session.session_bind()));
-        let asks = providers.iter().map(|provider| {
+        let asks = providers.iter().map(|target| {
             let tools = tools.clone();
             let bind = bind.clone();
+            let provider = &target.module;
             let declared = declared.contains(provider);
+            let away = target.peer.is_some() && !connected.contains(provider);
             async move {
                 if !declared {
-                    return ProviderStop::new(provider, outcomes::NOT_DECLARED);
+                    return target.reply(if away {
+                        outcomes::UNREACHABLE
+                    } else {
+                        outcomes::NOT_DECLARED
+                    });
                 }
                 let asked = tokio::time::timeout_at(deadline, async {
                     let opened = tools.open(provider, Some(&bind), Some(scope)).await?;
@@ -249,31 +363,125 @@ impl Runner {
                 })
                 .await;
                 match asked {
-                    Ok(Ok(reply)) => provider_reply(provider, reply),
+                    Ok(Ok(reply)) => provider_reply(target, reply),
                     Ok(Err(crate::native_tools::Outcome::DeadlineExceeded)) | Err(_) => {
-                        ProviderStop::new(provider, outcomes::NO_ANSWER)
+                        target.reply(outcomes::NO_ANSWER)
                     }
                     Ok(Err(outcome)) => {
                         tracing::warn!(target: "runner", provider, ?outcome,
                             "stop_all: a provider could not be asked to stop");
-                        ProviderStop::new(provider, outcomes::UNREACHABLE)
+                        target.reply(outcomes::UNREACHABLE)
                     }
                 }
             }
         });
         futures_util::future::join_all(asks).await
     }
+
+    /// The providers to ask, each once: those of the session's recorded selections and
+    /// registrations, those that a call of the named `run` went to, and those on the other
+    /// computers that the plan in force or such a call names. A computer is named as the plan
+    /// names it now, or as the call's own route did. The runner's own tools have no provider.
+    fn stop_targets(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        run: Option<&RunRecord>,
+    ) -> Result<Vec<StopTarget>, Refusal> {
+        let selected = session.launch.selections.iter().map(|s| &s.module_id);
+        let registered = session.registrations.iter().map(|r| &r.module_id);
+        let mut modules: BTreeMap<String, Option<String>> = selected
+            .chain(registered)
+            .map(|module| (module.clone(), None))
+            .collect();
+        let routes = tool_routes::frozen(&session.frozen).map_err(|error| {
+            Refusal::transient(&format!("the plan's computers can't be read: {error}"))
+        })?;
+        for offered in routes.values() {
+            for route in &offered.routes.values {
+                if tool_routes::on_another_computer(&route.provider) {
+                    modules.insert(route.provider.clone(), Some(route.value.clone()));
+                }
+            }
+        }
+        if let Some(run) = run {
+            let called = run
+                .calls
+                .iter()
+                .filter_map(|call| call.dispatched_to.clone());
+            for module in called.filter(|module| !tool_routes::on_another_computer(module)) {
+                modules.entry(module).or_insert(None);
+            }
+            let from = run.started_at.unwrap_or_default();
+            let to = run.ended_at.unwrap_or(u64::MAX);
+            let routed = self
+                .store
+                .read(session_ref, |tx| tx.routed_calls_between(from, to))?;
+            for (module, computer) in routed {
+                modules.entry(module).or_insert(Some(computer));
+            }
+        }
+        modules.remove(crate::native_tools::RUNNER_TOOL_MODULE);
+        let mut targets: Vec<_> = modules
+            .into_iter()
+            .map(|(module, computer)| StopTarget::new(module, computer))
+            .collect();
+        targets.sort_unstable();
+        Ok(targets)
+    }
+}
+
+/// A provider that a stop asks.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct StopTarget {
+    /// Its module id on the computer where it runs.
+    provider: String,
+    /// The computer, when it isn't this one.
+    peer: Option<String>,
+    /// The module id that this computer's daemon has it under.
+    module: String,
+}
+
+impl StopTarget {
+    /// `module` on this computer, or `fed:<peer>:<module>` on another one that is called
+    /// `computer`. Without a recorded name, the peer's own id stands for it.
+    fn new(module: String, computer: Option<String>) -> Self {
+        let mut parts = module
+            .strip_prefix("fed:")
+            .unwrap_or_default()
+            .splitn(2, ':');
+        let (provider, peer) = match (parts.next(), parts.next()) {
+            (Some(peer), Some(provider)) => {
+                let peer = computer.unwrap_or_else(|| peer.to_owned());
+                (provider.to_owned(), Some(peer))
+            }
+            _ => (module.clone(), None),
+        };
+        Self {
+            provider,
+            peer,
+            module,
+        }
+    }
+
+    fn reply(&self, outcome: &str) -> ProviderStop {
+        let stop = ProviderStop::new(&self.provider, outcome);
+        match &self.peer {
+            Some(peer) => stop.with_peer(peer),
+            None => stop,
+        }
+    }
 }
 
 /// Copy a provider's `items` array verbatim and its `more` count when present and valid.
 /// Unknown fields inside an item are retained, but other top-level fields are not copied.
-fn provider_reply(provider: &str, reply: Value) -> ProviderStop {
+fn provider_reply(target: &StopTarget, reply: Value) -> ProviderStop {
     // The answer is the reply's body; a relay may wrap it in `result`.
     let body = match reply.get("items") {
         Some(_) => reply,
         None => reply.get("result").cloned().unwrap_or(reply),
     };
-    let mut stop = ProviderStop::new(provider, outcomes::ANSWERED);
+    let mut stop = target.reply(outcomes::ANSWERED);
     if let Some(items) = body.get("items").and_then(Value::as_array) {
         stop = stop.with_items(items.clone());
     }
@@ -283,28 +491,41 @@ fn provider_reply(provider: &str, reply: Value) -> ProviderStop {
     stop
 }
 
-/// Candidate providers, deduplicated and sorted by name: the session's recorded
-/// selections and registrations plus dispatch targets from an explicitly named run.
-/// The runner's own tools do not have a provider to contact.
-fn stop_providers(session: &SessionRecord, run: Option<&RunRecord>) -> Vec<String> {
-    let mut providers: std::collections::BTreeSet<String> = session
-        .launch
-        .selections
-        .iter()
-        .map(|selection| selection.module_id.clone())
-        .collect();
-    providers.extend(
-        session
-            .registrations
-            .iter()
-            .map(|registration| registration.module_id.clone()),
-    );
-    providers.extend(
-        run.into_iter()
-            .flat_map(|run| &run.calls)
-            .filter_map(|call| call.dispatched_to.clone()),
-    );
-    // The runner's own tools (`submit_result`) run in no provider.
-    providers.remove(crate::native_tools::RUNNER_TOOL_MODULE);
-    providers.into_iter().collect()
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The providers are asked once the turn has ended. A record that can't be read doesn't say
+    /// that it has.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_that_cannot_be_read_has_not_ended() {
+        let f = crate::runner::stand_in::fixture();
+        let binding = crate::runner::stand_in::owner();
+        let session = binding.session_ref().unwrap();
+        let send = json!({"send_id": "a", "prompt": "answer"});
+        let sent = f.call(&binding, "session.send", send).await.unwrap();
+        f.handover_finished(&session).await;
+        let run = sent["run_id"].as_str().unwrap();
+        let ended = || {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(1);
+            f.runner.turn_end_stored(&session, run, deadline)
+        };
+        assert!(!ended().await);
+        let write = |record: &str| {
+            let sql = "UPDATE harness_runner_run SET record=?1 WHERE run_id=?2";
+            let changed = f.store.with_conn(|conn| conn.execute(sql, [record, run]));
+            assert_eq!(changed.unwrap(), 1);
+        };
+        let read = "SELECT record FROM harness_runner_run WHERE run_id=?1";
+        let record: String = f
+            .store
+            .with_conn(|conn| conn.query_row(read, [run], |row| row.get(0)))
+            .unwrap();
+        write("{}");
+        assert!(!ended().await);
+        write(&record);
+        f.host.answer(&f.host.only(), "answer");
+        f.observe(&session).await;
+        assert!(ended().await);
+    }
 }

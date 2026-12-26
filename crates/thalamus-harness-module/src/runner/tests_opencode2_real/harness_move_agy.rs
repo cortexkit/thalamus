@@ -223,7 +223,7 @@ pub(super) async fn move_and_continue(
     uuid::Uuid::parse_str(&native).expect("an Antigravity conversation is named by a UUID");
     assert_eq!(
         list["session"],
-        json!({"runner": crate::runner_module("antigravity"), "harness": "antigravity", "session": native})
+        json!({"runner": crate::MODULE_ID, "harness": "antigravity", "session": native})
     );
     let messages = list["messages"].as_array().unwrap();
     let numbered: Vec<_> = messages

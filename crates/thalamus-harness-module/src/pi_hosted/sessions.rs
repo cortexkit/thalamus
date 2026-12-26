@@ -110,19 +110,35 @@ pub(crate) fn stored_paths(
     data: &Path,
     stored: &crate::runner::host::PrivateHostPaths,
 ) -> Option<SessionPaths> {
-    let root = fs::canonicalize(data).ok()?;
+    read_stored_paths(data, stored).ok().flatten()
+}
+
+pub(crate) fn read_stored_paths(
+    data: &Path,
+    stored: &crate::runner::host::PrivateHostPaths,
+) -> io::Result<Option<SessionPaths>> {
+    let root = fs::canonicalize(data)?;
     let session_dir = current_dir(data, &stored.session_dir);
     if !is_session_holder(&stored.holder_id)
-        || session_dir.parent()? != super::session_tree(&root)
-        || fs::canonicalize(&session_dir).ok()? != session_dir
+        || session_dir.parent() != Some(super::session_tree(&root).as_path())
     {
-        return None;
+        return Ok(None);
     }
-    Some(SessionPaths {
+    match fs::canonicalize(&session_dir) {
+        Ok(path) if path == session_dir => {}
+        Ok(_) => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    Ok(Some(SessionPaths {
         host_id: stored.holder_id.clone(),
         session_file: session_dir.join("session.jsonl"),
-        launch_dir: root.join(LAUNCH_TREE).join(session_dir.file_name()?),
-    })
+        launch_dir: root.join(LAUNCH_TREE).join(
+            session_dir
+                .file_name()
+                .expect("session directory has a parent"),
+        ),
+    }))
 }
 
 /// This tree holds only launcher logs. A journal directory's final component
@@ -254,7 +270,8 @@ fn ensure_agent(data: &Path, before_publish: impl FnOnce()) -> Result<PathBuf, S
     before_publish();
     // Ordinary rename can replace an empty directory that appeared after the first check.
     // The filesystem must arbitrate this race so even an invalid winner stays untouched.
-    match crate::publish_new::publish_new(stage.path(), &path) {
+    let publish = || crate::publish_new::publish_new(stage.path(), &path);
+    match thalamus_harness::files::retry_held(publish) {
         Ok(()) => {
             let _ = stage.keep();
         }

@@ -63,14 +63,6 @@ pub(crate) use thalamus_harness_support::{
     absent, management, module_identity, now, private_fs, sqlite_integer, Error, MODULE_ID,
 };
 
-/// The module id of the runner that hosts sessions of `harness`: this module hosts every
-/// harness's sessions (OpenCode 2, Pi and Claude Code). A session's llm-runner reference
-/// is computed over it (as every reader computes it), so everything this binary publishes
-/// about a session (its turn events, step hints) names it the same way.
-pub fn runner_module(_harness: &str) -> &'static str {
-    MODULE_ID
-}
-
 #[cfg(any(test, feature = "test-seams"))]
 pub mod step_cost;
 #[cfg(any(test, feature = "test-seams"))]

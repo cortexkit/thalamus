@@ -1,0 +1,4 @@
+{
+  "code": "harness_not_installed",
+  "message": "Pi isn't installed on this computer. CortexKit uses the one you install: npm install -g @earendil-works/pi-coding-agent"
+}

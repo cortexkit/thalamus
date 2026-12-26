@@ -30,12 +30,21 @@ pub(crate) async fn stop(
     let dir = thalamus_holder::holders_dir(root);
     let mut disabled = Vec::new();
     if !config.hosts_opencode2() {
-        let id = crate::opencode2::held::HOST_ID;
-        disabled.push((
-            id.to_owned(),
-            record::record_path(&dir, id),
-            Some(HeldHost::Opencode2),
-        ));
+        // Each server's runs end with its own holder: one that can't be stopped yet still works
+        // on its runs, and the helpers' server can be the only one that runs.
+        for id in [
+            crate::opencode2::held::HOST_ID,
+            crate::opencode2::held::WORKERS_HOST_ID,
+        ] {
+            disabled.push((
+                id.to_owned(),
+                record::record_path(&dir, id),
+                Some(HeldHost::Opencode2Server {
+                    holder_id: id,
+                    root: root.to_owned(),
+                }),
+            ));
+        }
     }
     let pi_disabled = config
         .pi

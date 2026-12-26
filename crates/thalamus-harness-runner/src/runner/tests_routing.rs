@@ -381,15 +381,41 @@ async fn routing_reply_names_the_admission_only_on_a_choice() {
     assert!(reply.get("ask").is_none(), "{reply}");
 }
 
+fn asked_provider(router: &Scripted) -> String {
+    let asked = router.asked.lock().unwrap();
+    asked[0]["provider"].as_str().unwrap().to_owned()
+}
+
 #[tokio::test]
 async fn service_tier_routing_sends_the_request_only_when_declared_and_applies_the_choice() {
     use cortexkit_role_llm_runner::service_tier::ServiceTier;
 
-    for (declares, requested, chosen, expected) in [
-        (true, "ultrafast", Some("fast"), Some(ServiceTier::Fast)),
-        (true, "fast", None, Some(ServiceTier::Standard)),
-        (false, "fast", Some("fast"), Some(ServiceTier::Standard)),
-        (true, "standard", Some("fast"), None),
+    let (chatgpt, openai, claude) = ("openai", "openai-platform", "anthropic-platform");
+    for (provider, declares, requested, chosen, expected) in [
+        (
+            chatgpt,
+            true,
+            "ultrafast",
+            Some("fast"),
+            Some(ServiceTier::Fast),
+        ),
+        (chatgpt, true, "fast", None, Some(ServiceTier::Standard)),
+        (
+            chatgpt,
+            false,
+            "fast",
+            Some("fast"),
+            Some(ServiceTier::Standard),
+        ),
+        (chatgpt, true, "standard", Some("fast"), None),
+        (
+            openai,
+            true,
+            "ultrafast",
+            Some("ultrafast"),
+            Some(ServiceTier::Ultrafast),
+        ),
+        (claude, true, "fast", Some("fast"), Some(ServiceTier::Fast)),
     ] {
         let f = super::super::stand_in::fixture();
         f.runner.set_service_tier_for_test(true);
@@ -401,17 +427,18 @@ async fn service_tier_routing_sends_the_request_only_when_declared_and_applies_t
         } else {
             Default::default()
         });
-        let mut answer = json!({"account":{"account_id":"selected","credential_id":"key","method":"chatgpt","provider":"openai"}});
+        let mut answer = json!({"account":{"account_id":"selected","credential_id":"key","method":"chatgpt","provider":provider}});
         if let Some(chosen) = chosen {
             answer["service_tier_chosen"] = json!(chosen);
         }
         router.answers.lock().unwrap().push_back(Ok(answer));
         f.runner.set_routing(Relay::new(router.clone()));
-        let sent = f.call(&binding, "session.send", json!({"send_id":"tier","prompt":"answer", "model":{"provider":"openai","model":"gpt-5.5"}, "service_tier":requested})).await.unwrap();
+        let sent = f.call(&binding, "session.send", json!({"send_id":"tier","prompt":"answer", "model":{"provider":provider,"model":"a-model"}, "service_tier":requested})).await.unwrap();
         f.handover_finished(&session).await;
         f.observe(&session).await;
-        let reply = f.runner.route_account_reply(&session, &json!({"op":"account_for","provider":"openai","model":"gpt-5.5","request_id":"ask","refusals":true})).await;
+        let reply = f.runner.route_account_reply(&session, &json!({"op":"account_for","provider":provider,"model":"a-model","request_id":"ask","refusals":true})).await;
         assert_eq!(reply["choice"]["account_id"], "selected", "{reply}");
+        assert_eq!(asked_provider(&router), provider);
         assert_eq!(
             reply.get("service_tier_chosen").and_then(Value::as_str),
             expected
@@ -993,6 +1020,15 @@ async fn an_api_key_the_provider_refused_is_reported_as_credential_refused_once(
     let error = ended.error.as_ref().unwrap();
     assert_eq!(error["class"], "auth_required", "{error}");
     assert_eq!(error["status"], 401, "{error}");
+    assert_eq!(
+        error["cause"], "key_refused",
+        "there is no sign-in to renew"
+    );
+    let wait = ended.ending_awaits(crate::now().0).unwrap();
+    assert_eq!(
+        serde_json::to_value(wait).unwrap()["person"],
+        json!({"action": "sign_in", "cause": "key_refused"})
+    );
     let o = observed(&fake, 3).await;
     assert_eq!(
         kinds(&o),
@@ -1019,7 +1055,8 @@ async fn an_api_key_the_provider_refused_is_reported_as_credential_refused_once(
 async fn a_refused_sign_in_or_unknown_method_sends_no_credential_refused() {
     for method in ["oauth", "chatgpt", "antigravity"] {
         let (f, _binding, session, fake) = started_as(method).await;
-        fail(&f, &session, refused_401()).await;
+        let ended = fail(&f, &session, refused_401()).await;
+        assert!(ended.error.unwrap()["cause"].is_null(), "{method}");
         let o = observed(&fake, 2).await;
         assert_eq!(
             kinds(&o),
@@ -1028,7 +1065,8 @@ async fn a_refused_sign_in_or_unknown_method_sends_no_credential_refused() {
         );
     }
     let (f, _binding, session, fake) = started(true).await;
-    fail(&f, &session, refused_401()).await;
+    let ended = fail(&f, &session, refused_401()).await;
+    assert!(ended.error.unwrap()["cause"].is_null(), "no method");
     let o = observed(&fake, 2).await;
     assert_eq!(
         kinds(&o),
@@ -3092,6 +3130,53 @@ async fn warm_hint_retries_keep_the_first_hint_even_across_a_relay_restart() {
     assert_eq!(asked[0], asked[1]);
     assert_eq!(asked[1], asked[2]);
     assert_eq!(asked[0]["warm_credential"], "oauth:anthropic:first-made-up");
+}
+
+/// Routing refuses another question under the same admission id. The router can be found to take
+/// more members after the first question went out, or fewer after a restart.
+#[tokio::test]
+async fn a_repeated_account_question_has_the_members_of_the_first_one() {
+    let all = || Some(["account_head_turn".into(), "service_tier".into()].into());
+    for (first, later, marked) in [(None, all(), false), (all(), None, true)] {
+        let answers = vec![chosen("a"), chosen("a"), chosen("a"), chosen("a")];
+        let (f, session, routing) = scripted(answers).await;
+        let mut binding = super::super::tests::owner();
+        binding.stamp.as_mut().unwrap().kind = subc_protocol::scope::ScopeKind::Head;
+        send(&f, &binding, &session, "marked").await;
+        let mut run = f.runner.admitted_run(&session).unwrap().unwrap();
+        run.requested_tier = crate::runner::service_tier::ServiceTier::Fast;
+        run.model = Some(thalamus_harness::ledger::RunModel {
+            provider: "openai-platform".into(),
+            model: "a-model".into(),
+            variant: None,
+        });
+        f.runner
+            .store
+            .write(&session, |tx| tx.put_run_state(&run.run_id, &run))
+            .unwrap();
+        let question = |id: &str| {
+            let mut ask = continuing(account_for(id));
+            ask["provider"] = json!("openai-platform");
+            ask["model"] = json!("a-model");
+            ask
+        };
+        let ask = question("lost-answer");
+        *routing.capabilities.lock().unwrap() = first;
+        f.runner.route_account(&session, &ask).await;
+        *routing.capabilities.lock().unwrap() = later.clone();
+        f.runner.route_account(&session, &ask).await;
+        f.runner.set_routing(Relay::new(routing.clone()));
+        f.runner.route_account(&session, &ask).await;
+        let next = question("next");
+        f.runner.route_account(&session, &next).await;
+        let asked = routing.asked.lock().unwrap();
+        assert_eq!(asked[0].get("head_turn").is_some(), marked);
+        assert_eq!(asked[0].get("service_tier").is_some(), marked);
+        assert_eq!(asked[0], asked[1]);
+        assert_eq!(asked[1], asked[2]);
+        // Another request asks a question of its own, by what the router takes now.
+        assert_eq!(asked[3].get("head_turn").is_some(), later.is_some());
+    }
 }
 
 #[tokio::test(start_paused = true)]

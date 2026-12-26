@@ -153,9 +153,19 @@ test("a later Pi uses a private saved base and won't replace a lost base after a
   assert.equal(restored.calls.length, 1);
   assert.deepEqual(restored.calls[0]!.context.messages.slice(0, -1), first.calls[0]!.context.messages.slice(0, -1));
   await rm(baseFile);
-  const lost = await forked({ sessionFile, systemText: "unrelated system", take });
-  assert.equal(lost.calls.length, 0);
-  assert.equal((lost.answers[0] as { refused: { code: string } }).refused.code, "fork_base_unavailable");
+  const refusal = async () => {
+    const { answers, calls } = await forked({ sessionFile, systemText: "unrelated system", take });
+    assert.equal(calls.length, 0);
+    return (answers[0] as { refused: { code: string; message: string } }).refused;
+  };
+  const lost = await refusal();
+  assert.equal(lost.code, "fork_base_unavailable");
+  assert.match(lost.message, /isn't kept/);
+  // One that is there and can't be opened isn't a lost one.
+  await symlink(baseFile, baseFile);
+  const unread = await refusal();
+  assert.equal(unread.code, "fork_base_unavailable");
+  assert.match(unread.message, /can't be read or written now/);
 });
 
 test("a restored Pi fork refuses a retired endpoint even when the ids are unchanged", async (t) => {
