@@ -151,45 +151,10 @@ fn a_harness_backup_is_placed_and_its_next_start_detects_the_restore() {
         .unwrap();
     assert_eq!(
         chains,
-        BTreeMap::from([
-            ("thalamus".into(), 1),
-            ("thalamus_high_water".into(), 1),
-            ("thalamus_import".into(), 1),
-            ("thalamus_ledger".into(), 1),
-            ("thalamus_routing_admissions".into(), 1),
-            ("thalamus_agent_data".into(), 1),
-            ("thalamus_stream_discard".into(), 1),
-            ("thalamus_media_boundary".into(), 1),
-            ("thalamus_legacy_discard".into(), 1),
-            ("thalamus_tool_call_prune".into(), 1),
-            ("thalamus_retirement_erase".into(), 1),
-            ("thalamus_delivery_session_index".into(), 1),
-            ("thalamus_budget_release".into(), 1),
-            ("thalamus_held_steps".into(), 1),
-            ("thalamus_payer_pending_run".into(), 1),
-            ("thalamus_block_order".into(), 1),
-            ("thalamus_stopped_steps".into(), 1),
-            ("thalamus_submit_call_index".into(), 1),
-            ("thalamus_import_prepare".into(), 1),
-            ("thalamus_import_deletion".into(), 1),
-            ("thalamus_restored_sessions".into(), 1),
-            ("thalamus_budget_release_run".into(), 1),
-            ("thalamus_tool_result".into(), 1),
-            ("thalamus_call_recovery".into(), 1),
-            ("thalamus_idle_checks".into(), 1),
-            ("thalamus_closed_parts".into(), 1),
-            ("thalamus_client_messages".into(), 1),
-            ("thalamus_pre_tool".into(), 1),
-            ("thalamus_post_tool".into(), 1),
-            ("thalamus_step_pictures".into(), 1),
-            ("thalamus_journal_position".into(), 1),
-            ("thalamus_bring_back".into(), 1),
-            ("thalamus_bring_back_chosen_folder".into(), 1),
-            ("thalamus_bring_back_held_files".into(), 1),
-            ("thalamus_open_turn_notes".into(), 1),
-            ("thalamus_ride_refs".into(), 1),
-            ("thalamus_routing_paid_credits".into(), 1),
-        ])
+        crate::store_schema::CHAINS
+            .iter()
+            .map(|(name, chain)| ((*name).to_owned(), chain.last().unwrap().version))
+            .collect::<BTreeMap<String, u32>>()
     );
     let report = handle.report();
     assert!(report.scrubbed, "{report:?}");
