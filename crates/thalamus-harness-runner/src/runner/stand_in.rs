@@ -188,6 +188,8 @@ pub struct StandInHost {
     /// (`Host::ends_with_module`). Off by default.
     pub ends_with_module: AtomicBool,
     pub held_classification: Mutex<host::HeldClassification>,
+    /// What [`host::Host::plugin_since_ms`] answers.
+    pub plugin_since_ms: Mutex<Option<u64>>,
     pub keyed_interrupts: Mutex<BTreeSet<String>>,
     pub pause_next_interrupt: Mutex<
         Option<(
@@ -390,6 +392,7 @@ impl StandInHost {
             held: std::sync::atomic::AtomicBool::new(false),
             ends_with_module: AtomicBool::new(false),
             held_classification: Mutex::default(),
+            plugin_since_ms: Mutex::default(),
             keyed_interrupts: Mutex::new(BTreeSet::new()),
             history_unreadable: Mutex::default(),
             forbid_history_reads: AtomicBool::new(false),
@@ -668,6 +671,9 @@ impl host::Host for StandInHost {
     }
     fn held_classification(&self, _key: &str) -> host::HeldClassification {
         *self.held_classification.lock().unwrap()
+    }
+    fn plugin_since_ms(&self, _key: &str) -> Option<u64> {
+        *self.plugin_since_ms.lock().unwrap()
     }
 
     fn held_identity(

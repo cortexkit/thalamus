@@ -936,6 +936,10 @@ pub struct Opencode2Host {
     /// the same attachment, release and bounded-refusal points as the transport.
     /// Admission never tries that async lock: a busy attached server stays attached.
     adoption: Mutex<Adoption>,
+    /// When this instance began to launch the server that runs now, in milliseconds since
+    /// the Unix epoch: every earlier server's end was proven by then. `None` for a server an
+    /// earlier instance left, whose plugin may still have reports to hand over.
+    launched_at_ms: Mutex<Option<u64>>,
     /// The holder this instance saw lost: its link closed and its pid and start time
     /// proven gone. Once that holder's record is Gone with no reason recorded, the server's
     /// runs end `holder_lost`.
@@ -1550,6 +1554,7 @@ impl Opencode2Host {
                 )
             },
             adoption: Mutex::new(Adoption::NotClassified),
+            launched_at_ms: Mutex::new(None),
             lost_holder: Mutex::new(None),
             runs_ended_for: Mutex::new(None),
             ending: Mutex::new(None),
@@ -2685,6 +2690,7 @@ impl Opencode2Host {
         self.begin_drain(&attached.record)
             .await
             .map_err(|why| self.mark_unknown(why))?;
+        *self.launched_at_ms.lock().unwrap() = None;
         tracing::info!(target: "opencode2", holder,
             "adopted the OpenCode 2 server an earlier module instance left under its holder");
         let client = self.attached(server, attached);
@@ -2810,6 +2816,7 @@ impl Opencode2Host {
         self.check_machine_config()?;
         self.loader.reset();
         let started = std::time::Instant::now();
+        let launched_at_ms = crate::now().0;
         #[cfg(test)]
         if let Some(seam) = self.seams.launch.get() {
             return seam();
@@ -3090,6 +3097,7 @@ impl Opencode2Host {
             return Err(failed(error));
         }
         attached.note_version(&prepared.version);
+        *self.launched_at_ms.lock().unwrap() = Some(launched_at_ms);
         if let Err(error) = self.record_config_launch_facts(&record, &config) {
             tracing::warn!(target: "opencode2", %error, "could not record the OpenCode 2 launch facts");
         }
@@ -3797,6 +3805,14 @@ impl Host for Opencode2Host {
             // running, and its next message starts the server.
             Adoption::Dormant if self.idle.is_some() => HeldClassification::Attached,
             Adoption::Dormant | Adoption::NotClassified => HeldClassification::NotClassified,
+        }
+    }
+
+    fn plugin_since_ms(&self, _key: &str) -> Option<u64> {
+        match &*self.adoption.lock().unwrap() {
+            Adoption::Attached => *self.launched_at_ms.lock().unwrap(),
+            Adoption::Dormant => Some(crate::now().0),
+            Adoption::Unknown(_) | Adoption::NotClassified => None,
         }
     }
 

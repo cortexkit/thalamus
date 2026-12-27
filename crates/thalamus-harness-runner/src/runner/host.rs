@@ -1523,6 +1523,12 @@ pub trait Host: std::any::Any + Send + Sync {
     fn held_classification(&self, _key: &str) -> HeldClassification {
         HeldClassification::Attached
     }
+    /// The time, in milliseconds since the Unix epoch, before which no process that still
+    /// runs can have written a plugin report for this host. `None` while a process that an
+    /// earlier module instance started may still run. Read from memory, without I/O.
+    fn plugin_since_ms(&self, _key: &str) -> Option<u64> {
+        None
+    }
     /// Whether this host path can promise restart survival. Test or legacy RPC
     /// registrations may share the held-host API without an OS holder attachment.
     fn restart_survives(

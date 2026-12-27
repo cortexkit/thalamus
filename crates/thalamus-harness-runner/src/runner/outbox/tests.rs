@@ -86,6 +86,60 @@ async fn a_declared_plugins_session_is_recovered_only_after_its_queue_drains() {
     assert_eq!(applied.load(Ordering::SeqCst), 2, "a report applied twice");
 }
 
+/// The process that kept the queue ended with the last module instance and this one started a
+/// new host. Nobody can hand the queue over before the session goes on, so its recovery
+/// doesn't wait. The new process's plugin then finds the old queue: a refusal in it belongs
+/// to a turn that is gone and doesn't end the run that went on, while one made since does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_hosts_session_is_recovered_without_the_old_ones_queue() {
+    let f = fixture();
+    f.call(&owner(), "session.send", send("hello", "first"))
+        .await
+        .unwrap();
+    let reference = owner().session_ref().unwrap();
+    f.handover_finished(&reference).await;
+    f.runner.declare_outbox(&reference, true);
+    *f.host.plugin_since_ms.lock().unwrap() = Some(1_000);
+    tokio::time::timeout(Duration::from_secs(10), f.runner.recover())
+        .await
+        .expect("recovery waited for a queue whose keeper is gone")
+        .unwrap();
+    assert!(
+        f.runner.awaits_outbox(&reference),
+        "the new plugin still hands the queue over before anything else"
+    );
+    let run = f
+        .runner
+        .store
+        .read(&reference, |tx| tx.live_runs::<crate::runner::RunRecord>())
+        .unwrap()
+        .pop()
+        .expect("the run is still open")
+        .run_id;
+    let token = f.runner.store_epoch_token();
+    let made = |step: u64, at: u64| {
+        let mut entry = refusal(step, &token);
+        entry["key"]["run_id"] = json!(run);
+        entry["made_at_ms"] = json!(at);
+        entry
+    };
+    let recorded = || {
+        f.runner
+            .store
+            .read(&reference, |tx| tx.step_refusal())
+            .unwrap()
+            .map(|refusal| refusal.run_id)
+    };
+    let applied = AtomicU32::new(0);
+    let acks = drain(&f.runner, &reference, &[made(1, 999)], &applied).await;
+    assert_eq!(acks, json!({"acks": [{"discarded": true}]}));
+    assert_eq!(recorded(), None, "a gone turn's refusal reached the run");
+    assert!(!f.runner.awaits_outbox(&reference));
+    let acks = drain(&f.runner, &reference, &[made(2, 1_000)], &applied).await;
+    assert_eq!(acks, json!({"acks": [{"acked": true}]}));
+    assert_eq!(recorded(), Some(run.clone()));
+}
+
 /// A plugin that never said it keeps a report queue (an older plugin, or a rolled-back
 /// one) is served as before: its session's recovery doesn't wait for a queue.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

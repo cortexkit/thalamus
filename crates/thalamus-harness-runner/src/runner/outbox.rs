@@ -7,7 +7,8 @@
 //! A plugin says whether it keeps a queue: Pi's extension in its open, OpenCode 2's plugin
 //! in every request. Recovery waits for a declared queue on an attached host with a live
 //! run. It can proceed without a drain after the wait expires, or immediately if the
-//! OpenCode 2 queue is already empty. Older plugins that do not declare a queue do not
+//! OpenCode 2 queue is already empty or this instance started the host's process itself:
+//! the process that kept the queue is gone then, and its refusals no longer end a run. Older plugins that do not declare a queue do not
 //! trigger the wait.
 use super::*;
 use std::collections::{BTreeSet, HashMap};
@@ -195,6 +196,10 @@ impl Runner {
             .is_some_and(|session| {
                 self.host_for(&session).is_ok_and(|host| {
                     host.held_classification(&session.key) != host::HeldClassification::Attached
+                        // The process that kept the queue is gone. A new one hands the queue
+                        // over before the session's next request, which this recovery has to
+                        // bring about, so waiting for the queue would only run out the bound.
+                        || host.plugin_since_ms(&session.key).is_some()
                 })
             })
         {
@@ -304,6 +309,15 @@ impl Runner {
     {
         let token = self.store_epoch_token();
         let epoch = self.store.epoch();
+        let plugin_since = self
+            .session(session_ref)
+            .ok()
+            .flatten()
+            .and_then(|session| {
+                self.host_for(&session)
+                    .ok()
+                    .and_then(|host| host.plugin_since_ms(&session.key))
+            });
         let mut acks = Vec::with_capacity(entries.len());
         for entry in entries {
             let Some(key) = key(entry) else {
@@ -330,6 +344,21 @@ impl Runner {
             // Refusals transfer responsibility to the store in the same write as their
             // acknowledgement; no in-memory callback can make that transfer durable.
             let refused = entry["kind"] == "refused";
+            // The turn whose step a process refused ended with that process. If its run is
+            // still open, it has gone on since, and the old refusal must not end it.
+            if refused
+                && plugin_since.is_some_and(|since| {
+                    entry["made_at_ms"]
+                        .as_u64()
+                        .is_some_and(|made| made < since)
+                })
+            {
+                tracing::info!(target: "runner", session = %session_ref, %key,
+                    reason = entry["reason"].as_str().unwrap_or_default(),
+                    "a step refusal queued by a host process that is gone is discarded");
+                acks.push(json!({"discarded": true}));
+                continue;
+            }
             let applied = if refused {
                 validate_refusal(entry)
             } else {
