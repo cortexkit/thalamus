@@ -8,7 +8,7 @@ use serde_json::Value;
 const GRAMMAR: NameGrammar = NameGrammar::LetterFirst;
 
 /// Whether `name` has the form of an alias: it ends with `_` and six letters or digits. Few
-/// other names do, so a stored call's record is looked up only for these.
+/// other names do, so a call's plan or record is looked up only for these.
 fn can_be_alias(name: &str) -> bool {
     let suffix = name.len().checked_sub(7).map(|at| &name.as_bytes()[at..]);
     suffix.is_some_and(|suffix| {
@@ -121,6 +121,10 @@ impl Runner {
         name: &str,
         key: Option<&str>,
     ) -> Result<String, crate::Error> {
+        // Nearly every call has its plan's own name, and then nothing needs to be read.
+        if !can_be_alias(name) {
+            return Ok(name.to_owned());
+        }
         self.store.snapshot(reference, |tx| {
             let Some(basis) = tx.session_projection::<InboundNames>(&[
                 "$.baseline.tool_names",
