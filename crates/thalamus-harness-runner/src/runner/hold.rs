@@ -211,6 +211,16 @@ impl Runner {
             }
             let (state, woke) = match session.hold {
                 Some(held) if held.rev >= request.rev => (held, false),
+                // Revision 0 reads: it never sets a hold, also not on a session without one.
+                None if request.rev == 0 => (
+                    State {
+                        on: false,
+                        rev: 0,
+                        reason: None,
+                        since_ms: now,
+                    },
+                    false,
+                ),
                 before => {
                     let active = before.filter(|hold| hold.on);
                     let woke = !request.on && active.is_some();

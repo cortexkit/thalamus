@@ -92,7 +92,7 @@ fn stored_id(id: &str) -> String {
 async fn hold_admission_is_owner_only_and_discovery_is_unchanged() {
     let chat = Chat::new(host::PI).await;
     let before = chat.call("role.describe", json!({})).await;
-    let request = json!({"on":true,"rev":0});
+    let request = json!({"on":true,"rev":1});
     let refused = chat
         .f
         .call(&chat.owner, OP, request.clone())
@@ -141,8 +141,23 @@ async fn hold_admission_is_owner_only_and_discovery_is_unchanged() {
     );
     assert_eq!(
         chat.call(OP, request).await,
-        json!({"on":true,"rev":0,"waiting":0})
+        json!({"on":true,"rev":1,"waiting":0})
     );
+}
+
+/// An owner reads a session's hold with revision 0. Whatever its `on` says, nothing changes.
+#[tokio::test]
+async fn revision_zero_reads_the_hold_and_never_sets_one() {
+    let chat = Chat::new(host::PI).await;
+    chat.f.runner.set_session_holds(true);
+    for on in [true, false] {
+        let read = chat.hold(on, 0).await;
+        assert_eq!(read, json!({"on": false, "rev": 0, "waiting": 0}));
+    }
+    assert!(!chat.f.runner.held(&chat.key));
+    let held = chat.hold(true, 4).await;
+    assert_eq!(chat.hold(false, 0).await, held);
+    assert!(chat.f.runner.held(&chat.key));
 }
 
 #[tokio::test]
