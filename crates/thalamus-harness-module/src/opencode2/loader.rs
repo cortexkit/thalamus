@@ -47,6 +47,13 @@ impl Opencode2Host {
         })
     }
 
+    /// The loader the running server was started with. A release brings its plugin files in a
+    /// folder of its own, and an update keeps a server whose loader has the same content. So
+    /// an adopted server can list its loader under the folder of an earlier release.
+    fn launched_loader(&self) -> Option<PathBuf> {
+        self.program.lock().unwrap().as_ref()?.plugin.path.clone()
+    }
+
     pub(crate) async fn loader_ready(&self, client: &Client, session: &str) -> Result<(), String> {
         let Some(loader) = &self.config.loader else {
             return Ok(());
@@ -73,7 +80,9 @@ impl Opencode2Host {
         if self
             .loader
             .readiness(&directory)
-            .unwrap_or_else(|| crate::plugin_swap::active(&listing, &folder))
+            .or_else(|| crate::plugin_swap::listed(&listing, &folder))
+            .or_else(|| crate::plugin_swap::listed(&listing, &self.launched_loader()?))
+            .unwrap_or(false)
         {
             Ok(())
         } else {
@@ -173,6 +182,35 @@ mod tests {
             .await
             .is_err());
         assert!(started.elapsed() >= std::time::Duration::from_millis(600));
+    }
+
+    #[tokio::test]
+    async fn a_kept_server_is_ready_with_the_loader_of_the_release_that_started_it() {
+        let root = tempfile::tempdir().unwrap();
+        let [new, old, other] = ["new", "old", "other"].map(|release| {
+            let folder = root.path().join(release).join("loader");
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("index.ts"), "export default {};").unwrap();
+            folder
+        });
+        let mut host = host(&new, true);
+        host.config.loader = Some(new.clone());
+        let mut record = crate::holder_launch::compat::tests::record();
+        record.plugin.path = Some(old.clone());
+        *host.program.lock().unwrap() = Some(record);
+        let entry = |folder: &std::path::Path, status: &str| json!({"source": {"path": folder}, "state": {"status": status}});
+        for (listing, ready) in [
+            (vec![entry(&old, "active")], true),
+            (vec![entry(&old, "failed")], false),
+            (vec![entry(&other, "active")], false),
+            // Once the server lists the new release's loader, that one counts.
+            (vec![entry(&old, "active"), entry(&new, "loading")], false),
+            (vec![entry(&new, "active")], true),
+        ] {
+            let server = server(vec![(200, json!({"data": listing}))]).await;
+            let found = host.loader_ready(&server.client, "ses_prompt").await;
+            assert_eq!(found.is_ok(), ready, "{listing:?}: {found:?}");
+        }
     }
 
     #[tokio::test]

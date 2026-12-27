@@ -16,7 +16,18 @@ enum Way {
     WithTheService,
 }
 
+/// The plugin of `tree`, loaded as an installed release loads it: through the loader in the
+/// release's own folder.
+fn name_plugins(configuration: &mut Value, tree: &Path) {
+    let plugin = tree.join("opencode2-plugin/thalamus");
+    configuration["opencode2"]["loader"] = json!(plugin.join("loader"));
+    configuration["opencode2"]["plugin"] = json!(plugin);
+    configuration["pi"]["hosted_heads"]["loader"] =
+        json!(tree.join("pi-extension/thalamus/loader"));
+}
+
 const PROGRAM: &str = "the public release's ck-thalamus-harness";
+const IDLE: &str = "public-update-idle";
 const TREE: &str = "a checkout of the public release's tag";
 
 fn extension_of(rig: &Rig, data: &Path, program: &Path, tree: &Path) {
@@ -90,8 +101,8 @@ async fn update(way: Way) {
     };
     copy(&public, &old);
     let mut configuration = config(&mock);
-    configuration["opencode2"]["plugin"] = json!(tree.join("opencode2-plugin/thalamus"));
     configuration["pi"] = pi_config()["pi"].clone();
+    name_plugins(&mut configuration, &tree);
     let env = json!({});
     let mut rig = Rig::start_binary_at(scratch.path(), configuration, env, Some(old.clone())).await;
     let data = rig.module_data().await;
@@ -106,6 +117,7 @@ async fn update(way: Way) {
         turn(&rig, &mock, harness, session, "answered-before").await;
         before.push(told(&rig, harness, session).await);
     }
+    turn(&rig, &mock, "opencode2", IDLE, "answered-before").await;
     // One turn is at work at each program, and a message waits behind it.
     let mut open = Vec::new();
     for (harness, session) in chats {
@@ -125,7 +137,7 @@ async fn update(way: Way) {
         // The release's own configuration names the plugin that comes with it.
         let file = rig.root.join("harness.json");
         let mut harness: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-        harness["opencode2"]["plugin"] = json!(repo().join("opencode2-plugin/thalamus"));
+        name_plugins(&mut harness, &repo());
         std::fs::write(&file, harness.to_string()).unwrap();
     };
     match way {
@@ -152,6 +164,10 @@ async fn update(way: Way) {
             rig.restart_daemon().await;
         }
     }
+
+    // Asked before any turn at work goes on: the folder's plugin hasn't spoken to the new
+    // program yet, and no hook call of another chat makes it.
+    turn(&rig, &mock, "opencode2", IDLE, "idle-until-the-update").await;
 
     for ((harness, session), (run, before)) in chats.iter().zip(open.iter().zip(&before)) {
         let status = finished(&rig, &mock, harness, session, run).await;

@@ -177,9 +177,12 @@ impl Reports {
 /// A listing can contain an active plugin and a failed duplicate without an id.
 /// Absence is not readiness either: configured plugins disappear during a rebuild.
 pub(crate) fn active(listing: &Value, folder: &Path) -> bool {
-    let Some(entries) = listing["data"].as_array() else {
-        return false;
-    };
+    listed(listing, folder).unwrap_or(false)
+}
+
+/// Whether the plugin in `folder` is active, if the listing has it at all.
+pub(crate) fn listed(listing: &Value, folder: &Path) -> Option<bool> {
+    let entries = listing["data"].as_array()?;
     let matches = |entry: &&Value| {
         entry["source"]["path"].as_str().is_some_and(|path| {
             let path = Path::new(path);
@@ -189,7 +192,8 @@ pub(crate) fn active(listing: &Value, folder: &Path) -> bool {
         })
     };
     let mut ours = entries.iter().filter(matches).peekable();
-    ours.peek().is_some() && ours.all(|entry| entry["state"]["status"] == "active")
+    ours.peek()?;
+    Some(ours.all(|entry| entry["state"]["status"] == "active"))
 }
 
 pub(crate) use crate::runner::loader_registrations::registration;
