@@ -227,8 +227,12 @@ impl Runner {
             }
             self.settle_restart_wait(session_ref, session.relaunch_failure.as_deref())?;
         }
-        // Without a host here, a message that waits is told so once its time is over. Otherwise
-        // it would wait for as long as the person leaves the harness switched off.
+        // Nothing is left to recover before the person switches the harness on again, which
+        // starts the module anew. The chat can be read and followed meanwhile.
+        if self.end_switched_off(session_ref, &session.harness)? {
+            return Ok(());
+        }
+        // Without a host here, a message that waits is told so once its time is over.
         if let Some(cause) = self.no_host_cause(&session.harness) {
             self.host_waiting(session_ref, Some(cause))?;
         }

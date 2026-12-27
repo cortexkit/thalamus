@@ -505,7 +505,8 @@ the [data model](docs/data-model.md) and [deploy and roll back](docs/deploy-and-
   change to a settings file; the vault is asked all the time. An error after the hosts
   have started still ends the process, with the reason in the module's log.
 - **Hosts.** A host disabled since the last start is stopped through its holder if
-  it was carried across the restart; its runs end `interrupted`/`runner_shutdown`.
+  it was carried across the restart. What waited in the chats of a harness that the person
+  switched off ends and names the switch.
    When changed launch settings require a replacement, the carried host drains its current
    turns first. Other launch changes can wait until the next launch. If the vault relay
    starts, a host whose per-launch grant cannot be restored also drains and is replaced,

@@ -80,6 +80,10 @@ fn runner_causes_use_structured_reasons_not_provider_words() {
         assert_eq!(entry.code, expected, "{code}");
         list.allows(&entry).unwrap();
     }
+    let waited = json!({"class":"host_unavailable", "provider_code":"provider_error",
+        "cause":"switched_off"});
+    let entry = run_cause(&waited, None, Some("fixture-program")).unwrap();
+    assert_eq!(entry.cause().code, "program_off");
     for (status, code) in [
         (429, "provider_busy"),
         (529, "provider_busy"),

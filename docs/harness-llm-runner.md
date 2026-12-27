@@ -1272,6 +1272,8 @@ there is one, and otherwise places the note according to the provider's message-
   | The same, on a run that held no account yet, while the module held the request to ask again (see "When routing doesn't answer" below) | `account_selection_refused` | `transient` | `account_selection_unavailable` | absent |
   | Routing answered `auth_required` (the only usable account needs a new sign-in) and the module sent nothing | `auth_required` | `auth_required` | `auth_required` | absent |
   | The same, with `keys_withheld` as the refusal's `detail.cause`: routing has no permission to list some types of saved keys, so it can't tell whether one fits. The error has that word as its `cause`, and its message asks for the permission, not for a sign-in | `auth_required` | `auth_required` | `auth_required` | absent |
+  | On Claude Code and Antigravity: the vault gives out the login that routing chose no more, because it was removed or this module may not read it | `account_selection_refused` | `transient` | absent | absent |
+  | The same, because it has to be signed in to again | `auth_required` | `auth_required` | absent | absent |
   | The account the run was admitted on reached its usage limit: an accepted auth-plugin `exhausted` report for that admission, or a Claude Code gateway 429 with evidence of a usage limit, after which routing named no account to go on with | `account_limit_exhausted` | `transient` | absent | the provider's reset the report or the gateway carried, as `resets_at_ms` |
 
   An ordinary Claude Code gateway 429 is not reported as account exhaustion. If the run
@@ -2397,9 +2399,16 @@ with the same code and no model step, in one write. If only the session's progra
 replaced, the send waits for the replacement, as during a host update.
 
 A send also ends `not_delivered`, with reason `host_unavailable`, when no host took it within
-five minutes of its turn being due. `error.cause` on its run says why: `switched_off` when the
-person switched the harness off while the message waited, with the sentence and the `detail`
-that a new send would be refused with. Such a send doesn't go out later by itself.
+five minutes of its turn being due. `error.cause` on its run says why. Such a send doesn't go
+out later by itself.
+
+When the person switches a harness off, the module starts anew without it, and what waits in
+its chats ends at once, not after five minutes. An answer that the restart cut, or that waited
+for the plan's limit or for an approval, ends `error` with class `host_unavailable`, cause
+`switched_off` and a sentence that names the switch. Every message that no host had taken ends
+`not_delivered` as above, and its run has the same cause, the `detail` that a new send would be
+refused with, and its sentence. The chat can be read and subscribed to while its harness is
+off. A chat on hold keeps what waits in it until it is woken.
 
 Reason `start_refused` says that the send's own run was refused before its first step, and the
 run's error says why: no turn can run on its model any more, the session's scope ended, the

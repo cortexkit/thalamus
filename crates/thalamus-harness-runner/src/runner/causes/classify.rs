@@ -6,6 +6,7 @@ use cortexkit_causes::Started;
 use cortexkit_role_llm_runner::causes::{
     CauseFolder, ContentPolicy as Content, FileKind, PlanWindow as Window,
 };
+use cortexkit_role_llm_runner::errors::{run_error_classes, CAUSE_SWITCHED_OFF};
 use serde_json::Value;
 
 fn name(value: &Value) -> Option<String> {
@@ -156,7 +157,13 @@ pub(in crate::runner) fn run_cause(
     let program = || thing(&detail["subject"]["harness"]).or_else(|| Thing::new(harness?).ok());
     let status = error["status"].as_u64();
     let why = error["cause"].as_str().or_else(|| detail["cause"].as_str());
-    let code = error["provider_code"].as_str()?;
+    let code = match error["class"].as_str() {
+        // The runner's own word for a run that no program took. Its code says nothing.
+        Some(run_error_classes::HOST_UNAVAILABLE) if why == Some(CAUSE_SWITCHED_OFF) => {
+            CAUSE_SWITCHED_OFF
+        }
+        _ => error["provider_code"].as_str()?,
+    };
     let cause = match code {
         "account_limit_exhausted" => C::PlanUsedUp {
             provider,
@@ -366,12 +373,14 @@ pub(in crate::runner) fn send_outcome(
             reply["causes"] = causes;
             return reply;
         }
-        Some((
-            C::MessageNotDelivered {
-                program: Thing::new(program).ok(),
-            },
-            Started::NO,
-        ))
+        let off = run
+            .and_then(|run| run.error.as_ref())
+            .filter(|error| error["cause"] == CAUSE_SWITCHED_OFF)
+            .and_then(|error| run_cause(error, None, Some(program)));
+        let not_delivered = || C::MessageNotDelivered {
+            program: Thing::new(program).ok(),
+        };
+        Some((off.unwrap_or_else(not_delivered), Started::NO))
     } else if send.state == super::super::SendState::Expired {
         Some((C::MessageExpired, Started::NO))
     } else if send

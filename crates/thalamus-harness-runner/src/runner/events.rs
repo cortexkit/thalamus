@@ -4224,6 +4224,14 @@ impl Runner {
             stats.reason("now/recovery");
             return (Next::Now, false);
         }
+        match self.end_switched_off(session_ref, &session.harness) {
+            Ok(false) => {}
+            Ok(true) => return (display, false),
+            Err(error) => {
+                tracing::warn!(target: "runner", session_ref, %error, "ending the work of a switched-off harness will retry");
+                return (Next::At(Some(self.now().saturating_add(UNTIMED_MS))), false);
+            }
+        }
         let held = self.held(session_ref);
         let held_deadline = if held {
             match self.expire_held_sends(session_ref) {

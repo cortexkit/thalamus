@@ -172,6 +172,12 @@ impl Runner {
         self.retire_due(reference, None, Some(lineage), Some(refusal), false)
     }
 
+    /// End every message that waits in a chat whose harness is switched off, whatever it waits
+    /// for, with the same proof that its words reached no model. Whether one ended.
+    pub(super) fn end_undeliverable(&self, reference: &str) -> Result<bool, Error> {
+        self.retire_due(reference, Some(CAUSE_SWITCHED_OFF), None, None, true)
+    }
+
     /// A caller that has already read the current lineage under the session lock
     /// can use it directly instead of extracting it again from the session record.
     pub(super) fn host_waiting_on(
@@ -264,7 +270,8 @@ impl Runner {
     }
 
     /// Note since when the session's due sends wait for a host that is away for `cause`,
-    /// and end those that waited too long if `overdue_ends`, or every due one when `refused`.
+    /// and end those that waited too long if `overdue_ends`, or every due one when `refused`. A
+    /// harness that is switched off as the `cause` ends all of them.
     /// Answers whether one ended.
     fn retire_due(
         &self,
@@ -287,8 +294,9 @@ impl Runner {
         let Some((due_after, ceiling_wait, paused)) = boundary else {
             return Ok(false);
         };
+        let off = cause == Some(CAUSE_SWITCHED_OFF);
         // An unreachable host does not prove that a context ceiling cleared.
-        if ceiling_wait {
+        if ceiling_wait && !off {
             return Ok(false);
         }
         let mut any_ended = false;
@@ -299,7 +307,7 @@ impl Runner {
             };
             if session.expired_at.is_some()
                 || session.ended_reason.is_some()
-                || session.relaunch_failure.is_some()
+                || (session.relaunch_failure.is_some() && !off)
             {
                 return Ok(Vec::new());
             }
@@ -338,8 +346,10 @@ impl Runner {
                     continue;
                 }
                 // A missing host doesn't start a deadline for a message held back for its
-                // account. A permanent catalog refusal still applies to that message.
+                // account. A permanent catalog refusal still applies to that message, and so
+                // does the switch.
                 if refused.is_none()
+                    && !off
                     && send
                         .send_awaits
                         .as_deref()
@@ -394,7 +404,11 @@ impl Runner {
                 {
                     continue;
                 }
-                if !held_due && !joining && (busy || !first || (!own_pending && !ordered_due)) {
+                if !off
+                    && !held_due
+                    && !joining
+                    && (busy || !first || (!own_pending && !ordered_due))
+                {
                     continue;
                 }
                 // The turn a send joins is stopped by its own next model request.
@@ -416,12 +430,15 @@ impl Runner {
                         tx.put_send(&send.send_id, send)?;
                     }
                     let wait = send.host_wait.as_ref().expect("the host wait was recorded");
-                    if !overdue_ends || now < wait.ends_at() {
+                    if !off && (!overdue_ends || now < wait.ends_at()) {
                         continue;
                     }
                     // The harness can have been switched off after the wait began.
-                    let off = cause.filter(|cause| *cause == CAUSE_SWITCHED_OFF);
-                    Some(off.map_or_else(|| wait.cause.clone(), str::to_owned))
+                    Some(if off {
+                        CAUSE_SWITCHED_OFF.to_owned()
+                    } else {
+                        wait.cause.clone()
+                    })
                 };
                 for earlier in attempts
                     .iter()
@@ -450,9 +467,11 @@ impl Runner {
                     store::Retired::Now(notice) => notices.push(notice),
                     store::Retired::Nothing => {}
                 }
-                if refused.is_some() && !own_pending {
+                let ordered = send.delivery.is_empty();
+                if !own_pending && (refused.is_some() || off && ordered) {
                     // An ordered send gets its run when it starts one. This was the start,
-                    // so the run is there to say why it didn't happen.
+                    // so the run is there to say why it didn't happen. A message that was to
+                    // join another turn has none of its own.
                     send.delivery = "queue".into();
                     runs.push(super::events::pending_ordered_run(&session, send, None));
                 }

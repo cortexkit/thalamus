@@ -1,6 +1,5 @@
 //! What a chat's requests get while the person has its harness switched off.
 use super::*;
-use std::sync::atomic::Ordering;
 
 const HARNESS: &str = host::OPENCODE2;
 
@@ -88,9 +87,24 @@ async fn second_message(rig: &stand_in::Fixture) -> Value {
     ask(rig, "session.send_status", second).await.unwrap()
 }
 
+const ANSWER: &str = ", then send a message to go on";
+
+fn assert_off(error: &Value, then: &str) {
+    assert_eq!(error["class"], "host_unavailable", "{error}");
+    assert_eq!(error["cause"], "switched_off", "{error}");
+    assert_eq!(
+        error["message"],
+        format!("The Harness is switched off. Switch it on in Alfonso's settings, under Third-Party Harnesses{then}.")
+    );
+    assert_eq!(
+        error["detail"],
+        json!({"subject": {"harness": HARNESS}, "cause": "switched_off"})
+    );
+}
+
 /// The person switched the harness off while a message waited. Nothing can hand it over, so it
-/// ends after the time that a message waits for its host, and its run names the switch. It
-/// doesn't go out by itself once the harness is on again: the person was told that it didn't.
+/// ends as the module starts without the harness, and its run names the switch. It doesn't go
+/// out by itself once the harness is on again: the person was told that it didn't.
 #[tokio::test]
 async fn a_message_that_waits_for_a_switched_off_harness_ends_and_names_the_switch() {
     let mut rig = stand_in::fixture();
@@ -102,16 +116,9 @@ async fn a_message_that_waits_for_a_switched_off_harness_ends_and_names_the_swit
         .await
         .unwrap();
     assert_eq!(sent["state"], "pending", "{sent}");
-    let started = rig.runner.now();
 
     restart_without_it(&mut rig);
-    // The first look finds no harness, and the wait begins.
-    assert!(rig.runner.recover_session(&reference).await.is_err());
-    rig.clock.store(started + 290_000, Ordering::SeqCst);
-    assert!(rig.runner.recover_session(&reference).await.is_err());
-    assert_eq!(second_message(&rig).await["state"], "pending");
-    rig.clock.store(started + 310_000, Ordering::SeqCst);
-    assert!(rig.runner.recover_session(&reference).await.is_err());
+    rig.runner.recover_session(&reference).await.unwrap();
     let ended = second_message(&rig).await;
     assert_eq!(ended["state"], "not_delivered", "{ended}");
     assert_eq!(ended["reason"], "host_unavailable");
@@ -128,17 +135,7 @@ async fn a_message_that_waits_for_a_switched_off_harness_ends_and_names_the_swit
         tests::record_runner_entry_sample(file, answer);
     }
     assert_eq!(run["state"], "error", "{run}");
-    let error = &run["error"];
-    assert_eq!(error["class"], "host_unavailable");
-    assert_eq!(error["cause"], "switched_off");
-    assert_eq!(
-        error["message"],
-        "The Harness is switched off. Switch it on in Alfonso's settings, under Third-Party Harnesses, then send your message again."
-    );
-    assert_eq!(
-        error["detail"],
-        json!({"subject": {"harness": HARNESS}, "cause": "switched_off"})
-    );
+    assert_off(&run["error"], SEND);
 
     rig.restart_with(BTreeMap::from([(
         HARNESS.to_owned(),
@@ -147,6 +144,151 @@ async fn a_message_that_waits_for_a_switched_off_harness_ends_and_names_the_swit
     rig.runner.recover_session(&reference).await.unwrap();
     rig.observe(&reference).await;
     assert_eq!(second_message(&rig).await["state"], "not_delivered");
+}
+
+/// A chat whose answer the module's restart cut, with messages of each kind behind it.
+async fn cut_with_a_queue() -> (stand_in::Fixture, Value) {
+    let rig = stand_in::fixture();
+    rig.runner.set_resume_after_restart(true);
+    rig.runner.set_session_holds(true);
+    answered(&rig).await;
+    let reference = stand_in::owner().session_ref().unwrap();
+    let running = ask(&rig, "session.send", tests::send("second", "second"))
+        .await
+        .unwrap();
+    rig.handover_finished(&reference).await;
+    rig.observe(&reference).await;
+    for (id, delivery) in [
+        ("queued", json!("queue")),
+        ("chosen", json!(["idle_start"])),
+    ] {
+        let mut send = tests::send(id, id);
+        send["delivery"] = delivery;
+        ask(&rig, "session.send", send).await.unwrap();
+    }
+    rig.host.stop_turn(&rig.host.only());
+    let cut = rig.runner.seal_session_restart(&reference, "host_exited");
+    cut.await.unwrap();
+    (rig, running["run_id"].clone())
+}
+
+async fn assert_all_ended(rig: &stand_in::Fixture, run: &Value) {
+    let status = ask(rig, "run.status", json!({"run_id": run}))
+        .await
+        .unwrap();
+    assert_eq!(status["state"], "error", "{status}");
+    assert_off(&status["error"], ANSWER);
+    for id in ["queued", "chosen"] {
+        let send = ask(rig, "session.send_status", json!({"send_id": id}));
+        let send = send.await.unwrap();
+        assert_eq!(send["state"], "not_delivered", "{send}");
+        let its = ask(rig, "run.status", json!({"run_id": send["run_id"]}));
+        assert_off(&its.await.unwrap()["error"], SEND);
+    }
+}
+
+/// Without this, the chat says that it works for as long as the harness is off, its live
+/// connection is refused, and nobody can reach the messages behind the answer.
+#[tokio::test]
+async fn an_answer_whose_harness_is_switched_off_ends_with_what_waits_behind_it() {
+    let (mut rig, run) = cut_with_a_queue().await;
+    let reference = stand_in::owner().session_ref().unwrap();
+    restart_without_it(&mut rig);
+    rig.runner.set_resume_after_restart(true);
+    rig.runner.recover_session(&reference).await.unwrap();
+    assert_all_ended(&rig, &run).await;
+
+    let prompts = rig.host.session(|session| session.rows.len());
+    rig.restart_with(BTreeMap::from([(
+        HARNESS.to_owned(),
+        rig.host.clone() as Arc<dyn host::Host>,
+    )]));
+    rig.runner.set_resume_after_restart(true);
+    rig.runner.recover_session(&reference).await.unwrap();
+    rig.observe(&reference).await;
+    assert_eq!(rig.host.session(|session| session.rows.len()), prompts);
+}
+
+/// Agent Coordination waits with a change of the plan or of the program by this cause.
+#[tokio::test]
+async fn a_plan_change_and_an_adoption_name_the_switch_at_once() {
+    let rig = switched_off().await;
+    let reference = stand_in::owner().session_ref().unwrap();
+    rig.runner.recover_session(&reference).await.unwrap();
+    let plan = tests::worker_plan();
+    refused(
+        ask(
+            &rig,
+            "session.refresh",
+            json!({"plan": plan, "generation": 2}),
+        )
+        .await,
+        OTHER,
+    );
+    refused(
+        ask(
+            &rig,
+            "session.adopt",
+            json!({"plan": plan, "send_id": "adopted"}),
+        )
+        .await,
+        OTHER,
+    );
+}
+
+/// A harness that a holder kept over the restart is stopped only after the chat was looked at.
+#[tokio::test]
+async fn an_answer_that_is_cut_after_the_start_ends_at_the_next_look() {
+    let (mut rig, run) = cut_with_a_queue().await;
+    let reference = stand_in::owner().session_ref().unwrap();
+    // As the held program's answer stands until it is stopped.
+    let restarts = |rig: &stand_in::Fixture, cut: bool| {
+        let id = run.as_str().unwrap();
+        rig.runner
+            .store
+            .write(&reference, |tx| {
+                let mut run: RunRecord = tx.run(id)?.unwrap();
+                run.restart = cut.then(|| restart::Restart::cut(None, None, 1));
+                tx.put_run(id, &run)
+            })
+            .unwrap();
+    };
+    restarts(&rig, false);
+    restart_without_it(&mut rig);
+    rig.runner.set_resume_after_restart(true);
+    rig.runner.recover().await.unwrap();
+    let status = ask(&rig, "run.status", json!({"run_id": run}))
+        .await
+        .unwrap();
+    assert_eq!(status["state"], "active", "{status}");
+    restarts(&rig, true);
+    rig.runner.sweep().await;
+    assert_all_ended(&rig, &run).await;
+}
+
+/// A chat on hold says nothing before it is woken, also not that its harness is off.
+#[tokio::test]
+async fn a_chat_on_hold_keeps_its_answer_and_messages_until_it_is_woken() {
+    let (mut rig, run) = cut_with_a_queue().await;
+    let reference = stand_in::owner().session_ref().unwrap();
+    let hold = |on: bool, rev: u64| json!({"on": on, "rev": rev, "reason": "agent_asleep"});
+    ask(&rig, "session.hold", hold(true, 1)).await.unwrap();
+    restart_without_it(&mut rig);
+    rig.runner.set_resume_after_restart(true);
+    rig.runner.set_session_holds(true);
+    rig.runner.recover().await.unwrap();
+    rig.runner.sweep().await;
+    let status = ask(&rig, "run.status", json!({"run_id": run}))
+        .await
+        .unwrap();
+    assert!(status["error"].is_null(), "{status}");
+    let queued = ask(&rig, "session.send_status", json!({"send_id": "queued"}));
+    assert_eq!(queued.await.unwrap()["state"], "pending");
+
+    ask(&rig, "session.hold", hold(false, 2)).await.unwrap();
+    rig.runner.sweep().await;
+    assert_all_ended(&rig, &run).await;
+    assert!(rig.runner.recovery_ready(&reference).is_ok());
 }
 
 #[tokio::test]

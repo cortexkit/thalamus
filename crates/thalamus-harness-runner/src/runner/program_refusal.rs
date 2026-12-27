@@ -3,9 +3,11 @@
 //! be made again once the program is installed.
 use super::{host, session_lock::SessionGuard, Refusal, Runner, SessionRecord};
 use cortexkit_role_llm_runner::errors::{
-    CAUSE_SWITCHED_OFF, HARNESS_BROKEN, HARNESS_NOT_INSTALLED, TRANSIENT,
+    provider_codes, run_error_classes, CAUSE_SWITCHED_OFF, HARNESS_BROKEN, HARNESS_NOT_INSTALLED,
+    TRANSIENT,
 };
 use cortexkit_role_llm_runner::ops;
+use cortexkit_role_llm_runner::run::RunError;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -95,6 +97,8 @@ pub(super) enum Wanted {
     Send,
     Read,
     Import,
+    /// An answer that was under way.
+    Answer,
     Other,
 }
 
@@ -122,6 +126,7 @@ fn switched_off(harness: &str, name: &str, wanted: Wanted) -> Refusal {
         Wanted::Send => ", then send your message again",
         Wanted::Read => ", to read this chat",
         Wanted::Import => ", then import the chat again",
+        Wanted::Answer => ", then send a message to go on",
         Wanted::Other => ", then try again",
     };
     Refusal::new(
@@ -159,18 +164,48 @@ impl Runner {
         Some(switched_off(harness, name, wanted))
     }
 
+    /// Whether the person has switched any harness off.
+    pub(super) fn any_switched_off(&self) -> bool {
+        self.switched_off.get().is_some_and(|off| !off.is_empty())
+    }
+
+    /// The error of a run that ends because its `harness` is switched off, or `None` when it isn't.
+    /// `wanted` is what the person did: sent a message, or waited for an answer.
+    pub(super) fn switched_off_run_error(&self, harness: &str, wanted: Wanted) -> Option<Value> {
+        let off = self.switched_off(harness, wanted)?;
+        let mut error = RunError::new(
+            run_error_classes::HOST_UNAVAILABLE,
+            off.message,
+            provider_codes::PROVIDER_ERROR,
+        )
+        .with_cause(CAUSE_SWITCHED_OFF);
+        error.detail = off.detail;
+        Some(json!(error))
+    }
+
+    /// End what waits in the chat, when its harness is switched off: an answer that the module's
+    /// restart cut, and the messages behind it. The person switched it off, and it doesn't come
+    /// back by itself. Whether it is switched off. A chat on hold stays as it is: nothing of it
+    /// speaks up before it is woken. The caller holds the session's lock.
+    pub(super) fn end_switched_off(
+        &self,
+        session_ref: &str,
+        harness: &str,
+    ) -> Result<bool, super::Error> {
+        if self.switched_off(harness, Wanted::Other).is_none() {
+            return Ok(false);
+        }
+        if !self.held(session_ref) {
+            self.settle_restart_wait(session_ref, None)?;
+            self.end_undeliverable(session_ref)?;
+        }
+        Ok(true)
+    }
+
     /// Why this module has no host for `harness`, as a run's error names the cause. `None` for a
     /// harness that has one.
     pub(super) fn no_host_cause(&self, harness: &str) -> Option<&'static str> {
-        if self.hosts.contains_key(harness) {
-            return None;
-        }
-        let off = self.switched_off(harness, Wanted::Other).is_some();
-        Some(if off {
-            CAUSE_SWITCHED_OFF
-        } else {
-            "host_unreachable"
-        })
+        (!self.hosts.contains_key(harness)).then_some("host_unreachable")
     }
 
     /// [`Self::switched_off`] for `method` on the session `binding` names. A stored session
@@ -181,7 +216,7 @@ impl Runner {
         method: &str,
     ) -> Result<Option<Refusal>, Refusal> {
         // Asked for every message and read, so the record is only read when it can matter.
-        if self.switched_off.get().is_none_or(BTreeMap::is_empty) {
+        if !self.any_switched_off() {
             return Ok(None);
         }
         let session = self.session(&binding.session_ref()?)?;

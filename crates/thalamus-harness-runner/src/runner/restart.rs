@@ -1,4 +1,5 @@
 use super::plan_pause::PlanPause;
+use super::program_refusal::Wanted;
 use super::spend_check::{RoutingPause, SpendPause, SpendPauseRef, VerdictPause};
 use super::spend_resume::{ReaskSchedule, ResumeGrant};
 use super::{store, Error, RunRecord, Runner, SendRecord, SessionRecord};
@@ -590,11 +591,32 @@ impl Runner {
         self.store.write(session_ref, |tx| {
             let mut waiting = false;
             let held = super::hold::in_store(tx)?;
+            let harness = match self.any_switched_off() {
+                true => tx
+                    .session::<SessionRecord>()?
+                    .map(|session| session.harness),
+                false => None,
+            };
+            let off = harness.and_then(|name| self.switched_off_run_error(&name, Wanted::Answer));
             for mut run in tx.live_runs::<RunRecord>()? {
-                let Some(restart) = run.restart.as_ref().filter(|r| r.awaits_restart()) else {
+                let Some(restart) = run.restart.as_ref().filter(|r| r.since_ms.is_some()) else {
                     continue;
                 };
-                if held || run.is_plan_paused() {
+                if held {
+                    waiting |= restart.awaits_restart();
+                    continue;
+                }
+                // Whatever the answer waits for, it can't go on without its harness.
+                if let Some(error) = &off {
+                    run = tx.run(&run.run_id)?.ok_or(rusqlite::Error::InvalidQuery)?;
+                    run.error = Some(error.clone());
+                    end(tx, &mut run, now, "error", None)?;
+                    continue;
+                }
+                if !restart.awaits_restart() {
+                    continue;
+                }
+                if run.is_plan_paused() {
                     waiting = true;
                     continue;
                 }
