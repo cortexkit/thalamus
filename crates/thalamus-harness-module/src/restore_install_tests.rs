@@ -188,6 +188,7 @@ fn a_harness_backup_is_placed_and_its_next_start_detects_the_restore() {
             ("thalamus_bring_back_held_files".into(), 1),
             ("thalamus_open_turn_notes".into(), 1),
             ("thalamus_ride_refs".into(), 1),
+            ("thalamus_routing_paid_credits".into(), 1),
         ])
     );
     let report = handle.report();

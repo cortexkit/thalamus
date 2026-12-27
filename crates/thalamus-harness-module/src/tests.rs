@@ -92,10 +92,6 @@ async fn a_full_start_records_exactly_the_reported_chains() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// `store.db`'s number in the first public release, 0.1.0. Raise it by one if a new chain changes
-/// what an older program reads or writes, so that the older one can't go on with the store.
-const FIRST_RELEASED_STORE: u32 = 31;
-
 /// The release manifest names each database with a number. When a person takes an update back,
 /// the installer compares it with the older release's. If they are equal, the older program goes
 /// on with the database as it is. If not, the installer puts the copy from before the update
@@ -109,14 +105,10 @@ const FIRST_RELEASED_STORE: u32 = 31;
 fn the_release_names_a_new_store_number_only_when_an_older_program_cannot_open_it() {
     let named: serde_json::Value =
         serde_json::from_str(include_str!("../../../scripts/release/stores.json")).unwrap();
-    let later_versions: u32 = crate::cli::chain_versions()
-        .iter()
-        .map(|(_, n)| n - 1)
-        .sum();
     assert_eq!(
         named,
         serde_json::json!({
-            "store.db": FIRST_RELEASED_STORE + later_versions,
+            "store.db": crate::cli::store_number(),
             "payer/payer.db": crate::payer::store::schema_number(),
         }),
         "correct the numbers in scripts/release/stores.json"

@@ -768,6 +768,20 @@ pub fn migration_chains() -> String {
     serde_json::Value::Object(chains).to_string()
 }
 
+/// `store.db`'s number in the first public release, 0.1.0. Raise it by one if a new chain changes
+/// what an older program reads or writes, so that the older one can't go on with the store.
+const FIRST_RELEASED_STORE: u32 = 31;
+
+/// The number that the release names for `store.db`. It rises only with a store that an older
+/// program can't open, so with a later version of a chain, not with a new chain.
+pub(crate) fn store_number() -> u32 {
+    let later_versions: u32 = chain_versions()
+        .iter()
+        .map(|(_, version)| version - 1)
+        .sum();
+    FIRST_RELEASED_STORE + later_versions
+}
+
 /// Each migration chain a start applies to `store.db`, with its highest version.
 pub fn chain_versions() -> Vec<(&'static str, u32)> {
     crate::store_schema::CHAINS
@@ -1040,6 +1054,7 @@ mod tests {
                     ("thalamus_bring_back_held_files", 1_u32),
                     ("thalamus_open_turn_notes", 1_u32),
                     ("thalamus_ride_refs", 1_u32),
+                    ("thalamus_routing_paid_credits", 1_u32),
                     ("thalamus_import", 1_u32),
                     ("thalamus_import_prepare", 1_u32),
                     ("thalamus_import_deletion", 1_u32),

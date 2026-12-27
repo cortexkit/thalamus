@@ -131,12 +131,7 @@ const ENTRIES: command::Entries<'static> = command::Entries {
 /// manifest: the highest format numbers it can read.
 fn readable_format(name: &str) -> Option<u64> {
     if name == "store.db" {
-        return Some(
-            crate::cli::chain_versions()
-                .iter()
-                .map(|(_, v)| u64::from(*v))
-                .sum(),
-        );
+        return Some(u64::from(crate::cli::store_number()));
     }
     if name == "payer/payer.db" {
         return Some(u64::from(crate::payer::store::schema_number()));

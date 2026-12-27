@@ -294,14 +294,20 @@ fn restore_answers_in_json_and_goes_back() {
 
     let store = folder.join("thalamus-harness_store/store.db");
     write_baseline_store(&store);
-    let none = serde_json::json!([{"what": "chats", "count": 0}]);
+    let (none, nothing_here) = (
+        serde_json::json!([{"what": "chats", "count": 0}]),
+        serde_json::json!([]),
+    );
     let (code, _, answer) = run(&[folder.as_ref(), "--check".as_ref()]);
     let answer = answer.unwrap();
     assert_eq!(
         (code, answer["result"].clone(), answer["code"].clone()),
         (0, "would_place".into(), "would_place".into())
     );
-    assert_eq!((&answer["comes_back"], &answer["here_now"]), (&none, &none));
+    assert_eq!(
+        (&answer["comes_back"], &answer["here_now"]),
+        (&none, &nothing_here)
+    );
     let size = std::fs::metadata(&store).unwrap().len();
     assert_eq!(answer["needs_bytes"], size);
     assert!(answer.get("undo").is_none());
