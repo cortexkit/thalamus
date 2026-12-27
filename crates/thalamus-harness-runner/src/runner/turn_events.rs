@@ -87,7 +87,11 @@ fn notices_with_references(
                 if let (true, contract::SessionEvent::TurnEnded(ended)) = (references, &mut event) {
                     ended.session = Some(session.session.clone());
                     if let Some(run) = run_record(run_id) {
-                        causes = super::causes::run_event_causes(&run).cloned();
+                        // The event is kept by every module that follows it, so it never names
+                        // a folder. Who may read the run gets the cause from its answers.
+                        causes = super::causes::run_event_causes(&run)
+                            .filter(|list| !names_a_folder(list))
+                            .cloned();
                         ended.start_message = run.start_message;
                         ended.first_reply = run.first_reply.filter(|mid| {
                             cortexkit_role_llm_runner::step_events::valid_message_id(mid)
@@ -104,6 +108,11 @@ fn notices_with_references(
             })
         })
         .collect()
+}
+
+fn names_a_folder(causes: &Value) -> bool {
+    let mut entries = causes.as_array().into_iter().flatten();
+    entries.any(|entry| !entry["values"]["folder"].is_null())
 }
 
 /// Build just the lifecycle bodies for the legacy payer sample, without run records.

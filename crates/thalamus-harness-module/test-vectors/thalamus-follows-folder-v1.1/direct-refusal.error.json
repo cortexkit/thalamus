@@ -6,7 +6,7 @@
         "code": "folder_missing",
         "group": "not_found",
         "module": "llm-runner",
-        "started": "unknown",
+        "started": "no",
         "values": {
           "folder": "/example/follows-folder/project"
         }

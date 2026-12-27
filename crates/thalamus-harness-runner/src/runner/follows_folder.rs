@@ -132,7 +132,7 @@ impl Runner {
                 )
             })?;
         }
-        Ok(refusal)
+        Ok(super::causes::unrecorded_send(refusal))
     }
 
     pub(super) fn replay_folder_refusal(
@@ -156,7 +156,9 @@ impl Runner {
                 Some(serde_json::json!({"field": field})),
             )));
         }
-        Ok(answer["detail"]["path"].as_str().map(missing))
+        Ok(answer["detail"]["path"]
+            .as_str()
+            .map(|path| super::causes::unrecorded_send(missing(path))))
     }
 
     /// Ask without a session lock. Only an owner-opened route can replace the daemon question.

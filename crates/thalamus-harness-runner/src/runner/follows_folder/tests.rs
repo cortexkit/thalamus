@@ -274,6 +274,7 @@ async fn follows_folder_same_send_id_replays_a_direct_refusal_after_the_folder_a
     );
     let told = json!(refused);
     assert_eq!(told["detail"]["causes"][0]["code"], "folder_missing");
+    assert_eq!(told["detail"]["causes"][0]["started"], "no");
     record_vector("direct-refusal.error.json", &told, dir.path());
     assert!(f
         .runner
@@ -282,7 +283,7 @@ async fn follows_folder_same_send_id_replays_a_direct_refusal_after_the_folder_a
         .is_none());
     std::fs::create_dir(&path).unwrap();
     let replayed = f.call(&binding, "session.send", params).await.unwrap_err();
-    assert_eq!(replayed.detail, refused.detail);
+    assert_eq!(json!(replayed), told);
     f.call(
         &binding,
         "session.send",
@@ -364,6 +365,32 @@ async fn follows_folder_checks_queued_send_at_its_own_run_boundary_not_during_th
         if method == "run.result" {
             record_vector("queued.run-result.reply.json", &run, dir.path());
         }
+    }
+    // Only answers that somebody asks for name the folder, never what is sent around.
+    let run_id = status["run_id"].as_str().unwrap();
+    let session = f.runner.session(&reference).unwrap().unwrap();
+    let run: Option<RunRecord> = f
+        .runner
+        .store
+        .snapshot(&reference, |tx| tx.run_state(run_id))
+        .unwrap();
+    let ended = json!({"event": "run_ended", "run_id": run_id, "state": "error"});
+    let events = crate::runner::turn_events::notices(&session, &[ended], 1, 9001, |_| run.clone());
+    let mut sent: Vec<String> = events.into_iter().map(|event| event.body).collect();
+    assert_eq!(sent.len(), 1);
+    sent.extend(
+        f.runner
+            .store
+            .snapshot(&reference, |tx| {
+                let mut query = tx.tx.prepare("SELECT body FROM harness_fact_outbox")?;
+                let rows = query.query_map([], |row| row.get::<_, String>(0))?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .unwrap(),
+    );
+    for body in sent {
+        assert!(!body.contains(absent.to_str().unwrap()), "{body}");
+        assert!(!body.contains("folder_missing"), "{body}");
     }
     let head = f.call(&route, "session.head", json!({})).await.unwrap();
     assert_eq!(head["last_run_error"]["provider_code"], INVALID_PARAMS);
