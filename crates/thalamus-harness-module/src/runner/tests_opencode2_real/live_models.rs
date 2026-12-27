@@ -5,6 +5,8 @@ use crate::management::OpenModel;
 use crate::model_facts::publish_trusted_models;
 use std::time::Duration;
 
+use super::claude_limit_evidence as claude_limit;
+
 /// OpenCode asks for its model list every five minutes.
 const ASKED_WITHIN: Duration = Duration::from_secs(360);
 
@@ -116,4 +118,212 @@ async fn real_opencode2_takes_a_new_model_while_it_runs() {
     assert_eq!(long["state"], "completed", "{long}");
     assert_eq!(rig.running.server_pid().await, Some(server));
     rig.running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.6.7 in THALAMUS_OPENCODE2_BIN, THALAMUS_TEST_HOLDER_IMAGE and anthropic-auth 2.32.0 in THALAMUS_TEST_OPENCODE_AUTH_PACKAGES"]
+async fn real_opencode2_applies_a_changed_claude_limit_without_restarting() {
+    use super::catalog_withdrawn_sends::{loopback_plugins, server_logs, Upstream};
+    use crate::vault_relay::stand_in::ACCOUNT;
+    use claude_limit::{Evidence, CONTEXT, FULL_ID, MODEL, OUTPUT_A, OUTPUT_B};
+    use thalamus_harness_opencode::host::Login;
+
+    let packages = std::env::var_os("THALAMUS_TEST_OPENCODE_AUTH_PACKAGES")
+        .expect("THALAMUS_TEST_OPENCODE_AUTH_PACKAGES must hold the Anthropic sign-in install");
+    let plugin = std::path::PathBuf::from(packages)
+        .join("anthropic-auth/node_modules/@cortexkit/opencode-anthropic-auth")
+        .canonicalize()
+        .unwrap();
+    let fixture = tempfile::tempdir().unwrap();
+    let upstream = Upstream::start(fixture.path());
+    let [first, last] = loopback_plugins(fixture.path());
+    let hosts = crate::opencode2::Hosts {
+        plugins: vec![first, plugin, last],
+        logins: vec![Login {
+            provider: "anthropic".into(),
+            method: "native-claude-vault".into(),
+            plugin: Some("anthropic-auth".into()),
+        }],
+        env: [
+            (
+                "PI_TEST_UPSTREAM".into(),
+                format!("http://127.0.0.1:{}", upstream.1),
+            ),
+            (
+                "PI_TEST_FETCH_LOG".into(),
+                fixture.path().join("fetch.log").display().to_string(),
+            ),
+        ]
+        .into(),
+        ..Default::default()
+    };
+    let rig = Rig::start_configured_host(
+        "occlaudelimit",
+        None,
+        hosts,
+        false,
+        Some(true),
+        (None, None),
+        |root, config| {
+            publish_claude_facts(root, 42, OUTPUT_A);
+            config.providers["enabled_providers"] = json!(["probe", "anthropic"]);
+        },
+    )
+    .await;
+    let vault = &rig.vault.as_ref().unwrap().vault;
+    let token = "anthropic-loopback-token";
+    vault.serve_account("oauth:anthropic", token);
+    vault.refresh_usage();
+    let routing = crate::routing::tests::Fake::new();
+    *routing.answer.lock().unwrap() = Ok(json!({"account": {
+        "account_id": ACCOUNT, "credential_id": "oauth:anthropic"
+    }}));
+    rig.runner.set_routing(crate::routing::Relay::new(routing));
+
+    let config = Arc::new(crate::config::LaunchConfig {
+        model_facts_enabled: true,
+        opencode2: Some(rig.config.clone()),
+        ..Default::default()
+    });
+    let compat = Arc::new(crate::wire::start_compat(&rig.root, config.clone()));
+    let host = rig.running.host();
+    host.set_compat(compat.clone());
+    let own = host.own_paths(&compat.model_paths().unwrap());
+    let assert_plugin_supplies_model = || {
+        let native_list: Value =
+            serde_json::from_slice(&std::fs::read(own.models.as_ref().unwrap()).unwrap()).unwrap();
+        assert!(native_list["anthropic"]["models"][MODEL].is_null());
+    };
+    let chat = rig.binding("ses_claude_limit");
+    let folder = rig.root.join("project-ses_claude_limit");
+    let model = OpenModel {
+        provider: "anthropic".into(),
+        id: MODEL.into(),
+    };
+    let limits = async || host.listed_limits(&model, folder.to_str().unwrap()).await;
+    let turn = async |phase: &str| {
+        let before = upstream.captures().len();
+        let status = rig
+            .turn(
+                &chat,
+                json!({"prompt": "Say hello.", "send_id": phase,
+            "plan": plan(&["prefrontal-core"]),
+            "model": {"provider": "anthropic", "model": MODEL}}),
+            )
+            .await;
+        assert_eq!(status["state"], "completed", "{status}");
+        let captures = upstream.captures();
+        let request = captures[before..]
+            .iter()
+            .find(|request| {
+                request["path"] == "/v1/messages"
+                    && request["model"] == MODEL
+                    && request["authorization"] == format!("Bearer {token}")
+            })
+            .expect("the Claude request did not reach the loopback with the stand-in vault token");
+        request["max_tokens"].as_u64()
+    };
+
+    let pid = rig.running.server_pid().await.unwrap();
+    let mut evidence = Evidence::new("opencode2", FULL_ID);
+    assert_plugin_supplies_model();
+    assert_eq!(
+        evidence.facts("before", &own.facts)["models"][FULL_ID]["limit"]["output"],
+        OUTPUT_A
+    );
+    let before = limits().await.unwrap_or_else(|error| {
+        panic!(
+            "the initial OpenCode model list was unavailable: {error:?}; {}",
+            server_logs(&rig.root)
+        )
+    });
+    evidence.observed("before", Some(pid), before);
+    if before != Some((CONTEXT, OUTPUT_A)) {
+        // The runner filters models against the active plugin's compatibility list.
+        // Show whether the raw server or that filter left the model out.
+        let rows = server_api(&rig, "GET", "/api/model", None);
+        let claude: Vec<_> = rows["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|row| row["providerID"] == "anthropic")
+            .map(|row| json!({"id": row["id"], "modelID": row["modelID"], "limit": row["limit"]}))
+            .collect();
+        eprintln!("OpenCode's raw Anthropic rows: {claude:?}");
+    }
+    assert_eq!(
+        before,
+        Some((CONTEXT, OUTPUT_A)),
+        "OpenCode did not list the initial plugin limit: {}",
+        server_logs(&rig.root)
+    );
+    evidence.request("before", turn("before").await);
+
+    let paths = publish_claude_facts(&rig.root, 43, OUTPUT_B);
+    compat.update_model_paths(&rig.root, config, paths);
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let facts: Value = serde_json::from_slice(&std::fs::read(&own.facts).unwrap()).unwrap();
+            if facts["catalog_version"] == 43 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .expect("the module never updated the running OpenCode server's facts file");
+    assert_plugin_supplies_model();
+    assert_eq!(
+        evidence.facts("after", &own.facts)["models"][FULL_ID]["limit"]["output"],
+        OUTPUT_B
+    );
+
+    // Both OpenCode's fetch and the module's read of OpenCode's model list run every five
+    // minutes. The second can miss the first and see the new rows only on its next read.
+    let mut seen = before;
+    let refreshed = tokio::time::timeout(Duration::from_secs(660), async {
+        loop {
+            seen = limits().await.ok().flatten();
+            if seen == Some((CONTEXT, OUTPUT_B)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    })
+    .await;
+    let after_pid = rig.running.server_pid().await;
+    evidence.observed("after", after_pid, seen);
+    assert_eq!(after_pid, Some(pid), "the OpenCode server restarted");
+    assert!(refreshed.is_ok(), "OpenCode PID {pid} kept listing {seen:?} for {FULL_ID} after its facts file changed to output {OUTPUT_B}");
+    evidence.request("after", turn("after").await);
+    assert_eq!(rig.running.server_pid().await, Some(pid));
+    rig.running.shutdown().await;
+}
+
+fn publish_claude_facts(
+    root: &std::path::Path,
+    version: i64,
+    output: u64,
+) -> crate::model_facts::Paths {
+    // Keep an Anthropic provider in models.dev for the plugin to extend. Publish the
+    // Opus row only in the companion facts file so the native list can't supply its limit.
+    let sonnet = "claude-sonnet-5-5";
+    let native = json!({"anthropic": {
+        "id": "anthropic", "name": "Anthropic", "env": [], "npm": "@ai-sdk/anthropic",
+        "models": {sonnet: {
+            "id": sonnet, "name": "Claude Sonnet 5.5", "release_date": "2026-07-09",
+            "attachment": false, "reasoning": false, "tool_call": true, "temperature": false,
+            "limit": {"context": 200_000, "output": 32_000},
+            "modalities": {"input": ["text"], "output": ["text"]}
+        }}
+    }});
+    let scratch = tempfile::tempdir().unwrap();
+    let rendered = claude_limit::publish(scratch.path(), version, output);
+    let paths = publish_trusted_models(root, version, Some(&native), None);
+    let facts = paths
+        .facts
+        .with_file_name(rendered.facts.file_name().unwrap());
+    std::fs::copy(rendered.facts, &facts).unwrap();
+    std::fs::remove_file(&paths.facts).unwrap();
+    crate::model_facts::Paths { facts, ..paths }
 }

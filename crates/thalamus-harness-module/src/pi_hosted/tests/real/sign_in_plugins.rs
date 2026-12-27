@@ -7,6 +7,8 @@ use crate::vault_relay::{
 
 mod saved_reset;
 
+use crate::runner::tests_opencode2_real::claude_limit_evidence as claude_limit;
+
 const ANTHROPIC: &str = "oauth:anthropic";
 const OPENAI: &str = "chatgpt:openai";
 const DEEPSEEK: &str = "apikey:deepseek";
@@ -110,6 +112,138 @@ fn write_loopback_fetch(settings: &mut Settings, folder: &Path, port: u16) -> Pa
         ),
     ]);
     trace
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs real Pi 1.12.0 (PI_BIN), THALAMUS_TEST_HOLDER_IMAGE and pi-anthropic-auth 2.32.0 in THALAMUS_TEST_PI_AUTH_PACKAGES"]
+async fn real_hosted_pi_applies_a_changed_claude_limit_without_restarting() {
+    use claude_limit::{publish, Evidence, CONTEXT, FULL_ID, MODEL, OUTPUT_A, OUTPUT_B};
+
+    let packages = std::env::var_os("THALAMUS_TEST_PI_AUTH_PACKAGES")
+        .expect("THALAMUS_TEST_PI_AUTH_PACKAGES must name node_modules/@cortexkit");
+    let plugin = PathBuf::from(packages)
+        .join("pi-anthropic-auth")
+        .canonicalize()
+        .unwrap();
+    let fixture = tempfile::tempdir().unwrap();
+    let upstream = fixture.path().join("upstream.py");
+    std::fs::write(
+        &upstream,
+        include_str!("sign_in_plugins/streaming_upstream.py"),
+    )
+    .unwrap();
+    let mock = Mock::start_script(&upstream);
+    let rig = rig_with_commit("012345678".into()).await;
+    let initial = publish(&rig.data, 42, OUTPUT_A);
+    let token = "anthropic-loopback-token";
+    let vault = StandIn::new();
+    vault.serve_account(ANTHROPIC, token);
+    vault.refresh_usage();
+    let relay = Relay::start(&rig.data, vault).unwrap();
+    let mut settings = rig.settings(open_tests::host(&rig.f));
+    settings.hosted.plugins = Some(vec![plugin]);
+    settings.vault_relay = Some(HostVault::Relay(relay.hosted()));
+    loopback_fetch(&rig, &mut settings, fixture.path(), mock.1);
+    let settings = super::host_update_drain::with_model_facts(&rig, settings);
+    let compat = settings.compat.clone();
+    let config = compat.source.as_ref().unwrap().config.clone();
+    let runner = open_tests::runner(&rig.f);
+    let routing = crate::routing::tests::Fake::new();
+    *routing.answer.lock().unwrap() = Ok(json!({"account": {
+        "account_id": ACCOUNT, "credential_id": ANTHROPIC
+    }}));
+    runner.set_routing(crate::routing::Relay::new(routing));
+
+    let hosted = start_with(settings);
+    until("the hosted head to attach", 60, &rig.stderr, || {
+        open_tests::attached(&rig.f, &rig.session)
+    })
+    .await;
+    rig.adopt(&runner, false).await;
+    let rpc = rig.pipe(&runner);
+    let pi = head_holder(&rig.data).host.unwrap().identity;
+    let core = rig.core();
+    let limits = async || {
+        // Ask Pi itself each time: the module's inventory cache could otherwise hide
+        // whether Pi calls the sign-in plugin's dynamic getModels hook again.
+        let answer = rpc
+            .call(
+                json!({"type": "get_available_models"}),
+                Duration::from_secs(5),
+            )
+            .await?;
+        let model = answer["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["provider"] == "anthropic" && row["id"] == MODEL);
+        Ok::<_, crate::pi_hosted::rpc::RpcError>(
+            model
+                .and_then(|row| Some((row["contextWindow"].as_u64()?, row["maxTokens"].as_u64()?))),
+        )
+    };
+    let turn = async |phase: &str| {
+        let before = open_tests::captures(mock.1).len();
+        let sent = open_tests::went_out(
+            &runner,
+            &core,
+            &json!({"send_id": phase,
+            "prompt": "Say hello.", "model": {"provider": "anthropic", "model": MODEL}}),
+        )
+        .await;
+        let status = ended(&runner, &core, &sent["run_id"], 30).await;
+        assert_eq!(status["state"], "completed", "{status}");
+        let captures = open_tests::captures(mock.1);
+        let request = captures[before..]
+            .iter()
+            .find(|request| {
+                request["path"] == "/v1/messages"
+                    && request["model"] == MODEL
+                    && request["authorization"] == format!("Bearer {token}")
+            })
+            .expect("the Claude request did not reach the loopback with the stand-in vault token");
+        request["max_tokens"].as_u64()
+    };
+
+    let mut evidence = Evidence::new("pi", FULL_ID);
+    let facts_file = initial.facts.with_file_name("pi-facts.json");
+    #[cfg(target_os = "linux")]
+    crate::model_facts::assert_process_paths(
+        pi.pid,
+        &crate::model_facts::server::pi_paths(&initial),
+    );
+    assert_eq!(
+        evidence.facts("before", &facts_file)["models"][FULL_ID]["limit"]["output"],
+        OUTPUT_A
+    );
+    let before = limits().await.unwrap();
+    evidence.observed("before", Some(pi.pid), before);
+    assert_eq!(before, Some((CONTEXT, OUTPUT_A)));
+    let sent = turn("before").await;
+    evidence.request("before", sent);
+    assert_eq!(sent, Some(OUTPUT_A), "before: Claude request max_tokens");
+
+    claude_limit::refresh(&rig.data, config, &compat).await;
+    assert_eq!(
+        evidence.facts("after", &facts_file)["models"][FULL_ID]["limit"]["output"],
+        OUTPUT_B
+    );
+    // Asking for the models makes the plugin look at its file again, but Pi 1.12.0 answers
+    // from the list it made at its start or at its own last refresh. So the new limit
+    // counts for requests at once, and shows in Pi's list only after that refresh.
+    let seen = limits().await.unwrap();
+    assert!([OUTPUT_A, OUTPUT_B]
+        .map(|output| Some((CONTEXT, output)))
+        .contains(&seen));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let after = head_holder(&rig.data).host.unwrap().identity;
+    evidence.observed("after", Some(after.pid), seen);
+    assert_eq!(after, pi, "the hosted Pi restarted");
+    let sent = turn("after").await;
+    evidence.request("after", sent);
+    assert_eq!(head_holder(&rig.data).host.unwrap().identity, pi);
+    hosted.shutdown().await;
+    assert_eq!(sent, Some(OUTPUT_B), "after: Claude request max_tokens");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

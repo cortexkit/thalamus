@@ -18,6 +18,7 @@ mod attest;
 mod auth_plugins;
 mod binary_versions;
 mod catalog_withdrawn_sends;
+pub(crate) mod claude_limit_evidence;
 mod dispatched_at_restart;
 mod first_send_hooks;
 mod fork_effort;

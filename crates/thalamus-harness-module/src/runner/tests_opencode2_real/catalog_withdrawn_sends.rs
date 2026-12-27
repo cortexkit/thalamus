@@ -64,7 +64,7 @@ impl Upstream {
 /// plugins use, and refuses every address but the providers' own. OpenCode sends model
 /// requests itself, past that `fetch`, so the last one moves each to `upstream` after the
 /// sign-in plugins have checked where it goes.
-fn loopback_plugins(folder: &std::path::Path) -> [std::path::PathBuf; 2] {
+pub(super) fn loopback_plugins(folder: &std::path::Path) -> [std::path::PathBuf; 2] {
     let fetch = concat!(
         include_str!("../../pi_hosted/tests/real/sign_in_plugins/loopback-fetch.mjs"),
         "\nexport default {id: 'loopback-fetch', async setup() {}};\n"

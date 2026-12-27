@@ -168,6 +168,15 @@ stand-in model. Each needs its pinned version:
   export THALAMUS_TEST_PI_AUTH_PACKAGES="$auth_dir/node_modules/@cortexkit"
   ```
 
+- **An existing Claude model's output limit changes** (`cargo nextest` filter
+  `test(/applies_a_changed_claude_limit/)`): use OpenCode 2.6.7 and Pi 1.12.0 with
+  `THALAMUS_TEST_HOLDER_IMAGE`. Stage the sign-in packages as above, but use
+  `@cortexkit/opencode-anthropic-auth@2.32.0` and
+  `@cortexkit/pi-anthropic-auth@2.32.0`. These two tests only need the Anthropic
+  packages. With `THALAMUS_MODEL_FACTS_EVIDENCE_DIR` set, each test records both
+  facts snapshots, the reported limits, the PID and observation times in a JSON
+  file. A relative directory is resolved from the checkout root.
+
 - **A person's own Pi** (`cargo nextest` filter `test(persons_pi::)`, Linux x86-64): npm's
   global install of Pi, and a set of its sign-in plugins as the signed version list names
   them. It also needs Node, `python3` and `THALAMUS_TEST_HOLDER_IMAGE`:
