@@ -763,6 +763,7 @@ fn a_previous_store_upgrades_to_an_indexed_delivery_retirement_lookup() {
     previous.remove("thalamus_import_deletion");
     previous.remove("thalamus_restored_sessions");
     previous.remove("thalamus_budget_release_run");
+    previous.remove("thalamus_budget_release_owner");
     previous.remove("thalamus_routing_paid_credits");
     previous.remove("thalamus_tool_result");
     previous.remove("thalamus_call_recovery");
