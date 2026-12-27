@@ -124,7 +124,7 @@ pub(in super::super) async fn control(
                 id,
                 json!({
                     "id": "msg_native_empty_control",
-                    "prompt": {"text": "run the scripted call once"},
+                    "text": "run the scripted call once",
                     "delivery": "steer",
                 }),
             )
@@ -139,6 +139,10 @@ pub(in super::super) async fn control(
     };
     let result = tokio::time::timeout(Duration::from_secs(30), trial).await;
     child.kill().await.map_err(error)?;
+    if !matches!(result, Ok(Ok(_))) {
+        let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+        eprintln!("the control OpenCode said:\n{log}");
+    }
     let text =
         result.map_err(|_| error("timed out waiting for the control OpenCode model request"))??;
     if std::fs::read_to_string(calls).is_ok_and(|log| log == "called\n") {

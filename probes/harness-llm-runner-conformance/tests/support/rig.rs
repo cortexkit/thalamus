@@ -3234,15 +3234,14 @@ impl LlmRunnerSubject for Subject {
         tool: &str,
         content: &Value,
     ) -> Result<Option<String>, HarnessError> {
-        match self.host {
-            Host::OpenCode2 => native_empty::opencode::control(self, tool, content)
-                .await
-                .map(Some),
-            Host::ClaudeCode => native_empty::control(self, tool, content).await.map(Some),
-            Host::Pi => native_empty::pi_control(self, tool, content)
-                .await
-                .map(Some),
-        }
+        let text = match self.host {
+            Host::OpenCode2 => native_empty::opencode::control(self, tool, content).await,
+            Host::ClaudeCode => native_empty::control(self, tool, content).await,
+            Host::Pi => native_empty::pi_control(self, tool, content).await,
+        };
+        // The kit reports only that there was no control.
+        text.inspect_err(|error| eprintln!("the native control for {tool} failed: {error:?}"))
+            .map(Some)
     }
     async fn native_tool_result_content(
         &self,
