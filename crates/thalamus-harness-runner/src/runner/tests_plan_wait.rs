@@ -925,10 +925,15 @@ async fn the_switches_control_discovery_for_every_host() {
             continue; // The same description as without a holder.
         }
         // The published descriptions predate causes; keep testing those exact bytes.
-        let published =
+        let mut published =
             super::causes::without_causes_for_test(rig.call("role.describe", json!({}))).await;
-        let recorded = serde_json::to_string_pretty(&published).unwrap() + "\n";
         let file = folder.join(format!("{harness}.json"));
+        // The version is that of the build that was recorded.
+        if let Ok(old) = std::fs::read_to_string(&file) {
+            let old: Value = serde_json::from_str(&old).unwrap();
+            published["implementation_version"] = old["implementation_version"].clone();
+        }
+        let recorded = serde_json::to_string_pretty(&published).unwrap() + "\n";
         if std::env::var_os("THALAMUS_RECORD_NEW_RULES").is_some() {
             std::fs::create_dir_all(&folder).unwrap();
             std::fs::write(file, recorded).unwrap();
