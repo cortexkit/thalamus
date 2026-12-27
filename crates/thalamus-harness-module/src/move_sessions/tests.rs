@@ -304,7 +304,7 @@ async fn moved_send_notice_sequences_continue_without_reusing_message_ids() {
         "SELECT p.seq,o.event_id,o.body FROM harness_send_notice_sequence p CROSS JOIN harness_fact_outbox o WHERE p.session_ref=?1 AND o.event_name='send_state.aft'",
         [&stores.to_ref], |r|Ok((read_u64(r, 0)?,r.get(1)?,r.get(2)?)))).unwrap();
     assert_eq!(seq, 8);
-    assert_eq!(id, format!("{}:move-send:8", stores.to_ref));
+    assert_eq!(id, format!("aft:{}:move-send:8", stores.to_ref));
     let body: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(body["seq"], 8);
     assert_eq!(body["send_id"], "move-send");
