@@ -18,6 +18,11 @@ pub(super) const SUPPORTED: &str = "capability.temperature";
 /// `limit.temperature_min` and `limit.temperature_max`.
 pub(super) const BOUNDS: &str = "limit.temperature_";
 
+/// The provider of the models that a ChatGPT sign-in serves. ChatGPT refuses every request that
+/// names a temperature, also for a model that takes one with an API key, which is what the
+/// catalog's fact is about.
+const CHATGPT: &str = "openai";
+
 /// What the catalog says of a model. A member it leaves out isn't known.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Range {
@@ -58,12 +63,15 @@ pub struct Temperature {
 impl Temperature {
     /// What a request to a model of `provider` carries.
     fn sent(self, provider: Option<&str>) -> Option<f64> {
+        if provider == Some(CHATGPT) {
+            return None;
+        }
         let range = self.range.unwrap_or_default();
         let takes = match range.supported {
             Some(takes) => takes,
             // Nearly every OpenAI model reasons, and one that does fails a request that
             // names a temperature. Without the catalog's word none is sent there.
-            None => !matches!(provider, Some("openai" | OPENAI_PLATFORM)),
+            None => provider != Some(OPENAI_PLATFORM),
         };
         let (min, max) = match (range.min, range.max) {
             (Some(min), Some(max)) if min <= max => (min, max),
@@ -239,10 +247,12 @@ mod tests {
             (json!({}), "openai-platform", 0.2, None),
             (
                 json!({"capability.temperature": true}),
-                "openai",
+                "openai-platform",
                 0.2,
                 Some(0.2),
             ),
+            // ChatGPT takes none, whatever the catalog says of the model.
+            (json!({"capability.temperature": true}), "openai", 0.2, None),
             // Bounds that can't be right count as unknown.
             (
                 json!({"limit.temperature_min": 2, "limit.temperature_max": 1}),

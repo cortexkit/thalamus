@@ -890,8 +890,9 @@ there is one, and otherwise places the note according to the provider's message-
   its model (`capability.temperature`, `limit.temperature_min`, `limit.temperature_max`), and
   each model request of the run carries the nearest value the model takes: 0 to 1 when the
   catalog names no range. The send isn't refused when the model takes no temperature; the
-  request then has none. That is so for a model the catalog says it of, for an OpenAI model
-  the catalog doesn't know, and for a Claude model that thinks before it answers. Claude Code
+  request then has none. That is so for a model the catalog says it of, for every model on a
+  ChatGPT sign-in, for an OpenAI model on an API key that the catalog doesn't know, and for a
+  Claude model that thinks before it answers. Claude Code
   lets its current models think in every request, so there a temperature reaches only a model
   that can't think. A question about the chat (`session.fork_ask`) and the requests a harness
   makes for itself, for a title or a summary, carry none.
