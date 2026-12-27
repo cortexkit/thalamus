@@ -103,6 +103,11 @@ async fn real_pi_hands_on_the_webp_of_a_tool_as_it_is() {
     let rig = rig_with_commit("012345678".into()).await;
     let plan = tool_media_refs::webp_plan(&open_tests::provider(&rig.f));
     open_tests::set_attach_plan(&rig.f, plan.clone());
+    std::fs::write(
+        agent_folder(&rig.data, "demo").join("models.json"),
+        super::media_only::seeing_models(rig.mock.1).to_string(),
+    )
+    .unwrap();
     let hosted = rig.start().await;
     let runner = open_tests::runner(&rig.f);
     let core = rig.core();

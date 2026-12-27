@@ -198,8 +198,13 @@ async fn real_antigravity_a_stop_ends_the_wait_for_an_account_at_once() {
         let reply = module
             .call(&binding, "run.cancel", json!({"run_id": run}))
             .await;
-        assert_eq!(reply, "ack");
         let status = settle(&module.runner, &binding, &run, 45).await;
+        assert_eq!(
+            reply,
+            "ack",
+            "middle: {middle}, {status}, asked: {:?}",
+            routes.account_requests()
+        );
         assert_eq!(status["state"], "cancelled", "{status}");
         assert!(
             stopped.elapsed() < Duration::from_secs(3),

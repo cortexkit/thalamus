@@ -3333,10 +3333,11 @@ impl Opencode2Host {
         }
     }
 
-    /// Leave the server stopped with its bindings intact until the next real caller.
+    /// Leave the server stopped with its bindings intact, for the next real caller to start.
     #[cfg(test)]
     pub(crate) async fn stop_until_requested_for_test(&self) {
         self.shutdown_server().await;
+        *self.adoption.lock().unwrap() = Adoption::Attached;
         self.shut_down
             .store(false, std::sync::atomic::Ordering::SeqCst);
     }

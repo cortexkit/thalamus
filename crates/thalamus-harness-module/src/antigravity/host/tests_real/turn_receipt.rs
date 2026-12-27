@@ -48,8 +48,9 @@ async fn real_antigravity_hold_wins_a_delayed_handover_then_wakes_one_turn() {
     );
     pause.go.notify_one();
     module.runner.handover_finished_for_test(&reference).await;
+    // The agent also names a new chat, by a request without tools that holds the message too.
     let count = || {
-        rig.requests()
+        planners_from(&rig, 0)
             .iter()
             .filter(|request| request.to_string().contains(marker))
             .count()
