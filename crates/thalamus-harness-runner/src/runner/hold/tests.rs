@@ -54,13 +54,13 @@ impl Chat {
             .await
     }
 
-    /// How the head tells the waiting run `run`, which `run.status` and the session's newest
-    /// logged status must tell alike.
-    async fn waits_as(&self, run: &Value) -> Value {
+    /// How the head tells the waiting run `run`, which `run.status` must tell alike, and the
+    /// session's newest logged status, too, once a change of the hold has `logged` one.
+    async fn waits_as(&self, run: &Value, logged: bool) -> Value {
         let status = self.call("run.status", json!({"run_id": run})).await;
         let head = self.call("session.head", json!({})).await["last_run_state"].clone();
         assert_eq!(head["run_id"], *run);
-        let logged: Option<Value> = self
+        let told: Option<Value> = self
             .f
             .store
             .with_conn(|conn| {
@@ -75,10 +75,11 @@ impl Chat {
             })
             .unwrap()
             .map(|event| serde_json::from_str(&event).unwrap());
+        assert_eq!(told.is_some(), logged, "{told:?}");
         for member in ["state", "reason", "awaits"] {
             assert_eq!(status.get(member), head.get(member), "{status}\n{head}");
-            if let Some(logged) = &logged {
-                assert_eq!(logged.get(member), head.get(member), "{logged}\n{head}");
+            if let Some(told) = &told {
+                assert_eq!(told.get(member), head.get(member), "{told}\n{head}");
             }
         }
         status
@@ -427,12 +428,12 @@ async fn hold_time_does_not_expire_a_cut_run_but_a_senders_deadline_still_passes
         .seal_session_restart(&chat.key, "host_exited")
         .await
         .unwrap();
-    let cut = chat.waits_as(&run).await;
+    let cut = chat.waits_as(&run, false).await;
     assert_eq!(cut["awaits"]["reason"], "restart", "{cut}");
     chat.hold(true, 1).await;
     // The three answers about one run tell the same wait, and none keeps the restart's
     // `deadline_ms`.
-    let held = chat.waits_as(&run).await;
+    let held = chat.waits_as(&run, true).await;
     assert_eq!(held["awaits"]["reason"], "agent_asleep", "{held}");
     assert_eq!(held["awaits"]["party"], "person", "{held}");
     assert_eq!(held["reason"], cut["reason"]);
@@ -455,6 +456,8 @@ async fn hold_time_does_not_expire_a_cut_run_but_a_senders_deadline_still_passes
     );
     assert_eq!(chat.f.host.restart_offers.load(SeqCst), 0);
     assert_eq!(chat.hold(false, 2).await["waiting"], 2);
+    let freed = chat.waits_as(&run, true).await;
+    assert_eq!(freed["awaits"]["reason"], "restart", "{freed}");
     chat.f.runner.sweep().await;
     assert_eq!(chat.f.host.restart_offers.load(SeqCst), 1);
     assert_eq!(chat.prompts(), ["first", "second"]);
