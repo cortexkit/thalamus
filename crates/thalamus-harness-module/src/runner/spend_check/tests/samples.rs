@@ -142,3 +142,57 @@ async fn budget_check_samples_record_body_and_carrier_for_head_worker_and_scopel
         }
     }
 }
+
+/// `test-vectors/thalamus-budget-bodies-v3`, as Astrocyte reads it.
+#[tokio::test(start_paused = true)]
+async fn budget_check_samples_of_an_owner_whose_approvals_cover_a_turn() {
+    let approves_runs = |rig: &Rig| {
+        let mut lists = rig.fake.budget_lists.lock().unwrap();
+        lists.insert(cortexkit_role_budget::BUDGET_RUN_APPROVAL_CAPABILITY.into());
+    };
+    let rig = Rig::start(stand_in::owner(), false, true).await;
+    approves_runs(&rig);
+    rig.pause().await;
+    let step = rig.calls("budget.verdict").pop().unwrap();
+    assert_eq!(step["run_id"], json!(rig.run));
+    rig.f
+        .call(&rig.owner, "run.cancel", json!({"run_id": rig.run}))
+        .await
+        .unwrap();
+    let owed = rig.f.runner.store.next_budget_release().unwrap().unwrap();
+    let relay = rig.f.runner.store.routing.read().unwrap().clone().unwrap();
+    let ended = owed.ended_run_id.as_deref();
+    assert_eq!(ended, Some(rig.run.as_str()));
+    assert!(
+        relay
+            .release_budget_hold(
+                rig.stored().scope.as_ref(),
+                &owed.hold_id,
+                ended,
+                VERDICT_WAIT
+            )
+            .await
+    );
+    let release = rig.calls("budget.release").pop().unwrap();
+
+    let chat = super::claude_gate::claude_rig(true).await;
+    approves_runs(&chat);
+    *chat.fake.verdict_reply.lock().unwrap() = Ok(json!({"decision":"allow"}));
+    super::warming::ask(&chat, "apikey", Some(40_000)).await;
+    let warm = chat.calls("budget.verdict").pop().unwrap();
+
+    let turn = json!("run_000000000000000000000001");
+    let mut bodies = json!({"step": step, "release-of-an-ended-turn": release, "warm": warm});
+    bodies["step"]["run_id"] = turn.clone();
+    bodies["step"]["request_id"] = json!("00000000-0000-4000-8000-000000000001");
+    bodies["release-of-an-ended-turn"]["ended_run_id"] = turn;
+    bodies["warm"]["request_id"] = json!("warm-00000000-0000-4000-8000-000000000002");
+    let recorded = serde_json::to_string_pretty(&bodies).unwrap() + "\n";
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("test-vectors/thalamus-budget-bodies-v3/requests.json");
+    if std::env::var_os("THALAMUS_BUDGET_BODIES_WRITE").is_some() {
+        std::fs::write(file, recorded).unwrap();
+        return;
+    }
+    assert_eq!(recorded, std::fs::read_to_string(file).unwrap());
+}

@@ -5,7 +5,7 @@ use crate::routing::Choice;
 use crate::runner::spend_check::WarmSpend;
 use cortexkit_role_budget::{BUDGET_RUN_APPROVAL_CAPABILITY, BUDGET_UNPRICED_CAPABILITY};
 
-async fn ask(rig: &Rig, method: &str, cached_tokens: Option<u64>) -> WarmSpend {
+pub(super) async fn ask(rig: &Rig, method: &str, cached_tokens: Option<u64>) -> WarmSpend {
     ask_on(rig, method, false, cached_tokens).await
 }
 

@@ -1,0 +1,21 @@
+{
+  "release-of-an-ended-turn": {
+    "ended_run_id": "run_000000000000000000000001",
+    "hold_id": "hold-a"
+  },
+  "step": {
+    "credential_id": "key-a",
+    "est_cost_nanos": 86000,
+    "hold_id": "hold-a",
+    "kind": "model",
+    "request_id": "00000000-0000-4000-8000-000000000001",
+    "run_id": "run_000000000000000000000001"
+  },
+  "warm": {
+    "card": "never",
+    "credential_id": "key-a",
+    "est_cost_nanos": 40000000,
+    "kind": "model",
+    "request_id": "warm-00000000-0000-4000-8000-000000000002"
+  }
+}
