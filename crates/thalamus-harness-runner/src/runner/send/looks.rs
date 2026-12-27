@@ -15,6 +15,7 @@ pub(super) struct Looks {
     gone_folder: Option<String>,
     /// The model that the message would run on, when no turn can run on it.
     model: Option<(OpenModel, ModelUnavailable)>,
+    pub(super) workdir_checked: bool,
 }
 
 impl Looks {
@@ -54,12 +55,21 @@ impl Runner {
         let reference = binding.session_ref()?;
         let session = self.session(&reference)?;
         let (gone_folder, model) = tokio::join!(
-            self.gone_folder(session.as_ref()),
+            async {
+                if self.follows_folder()
+                    && session.as_ref().is_some_and(|s| s.launch.scope.is_some())
+                {
+                    None
+                } else {
+                    self.gone_folder(session.as_ref()).await
+                }
+            },
             self.look_for_model(binding, &reference, session.as_ref(), params),
         );
         Ok(Looks {
             gone_folder,
             model: model?,
+            workdir_checked: false,
         })
     }
 

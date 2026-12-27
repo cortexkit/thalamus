@@ -264,6 +264,44 @@ impl Billing {
         Ok(())
     }
 
+    pub(super) fn workdir_cut(
+        &self,
+        journal: &Path,
+        key: &str,
+        native: &str,
+    ) -> Result<Option<u64>, String> {
+        let mut slot = self.source.lock();
+        let current = self.loaded(&mut slot)?;
+        Ok(current
+            .roots
+            .iter()
+            .find(|root| root.names_journal(journal, key, native))
+            .and_then(|root| root.imported_through_bytes))
+    }
+
+    /// Set an absolute offset so recovering a journal on either side of a rename is idempotent.
+    pub(super) fn set_workdir_cut(
+        &self,
+        journal: &Path,
+        key: &str,
+        native: &str,
+        bytes: u64,
+    ) -> Result<(), String> {
+        let mut slot = self.source.lock();
+        let current = self.loaded(&mut slot)?;
+        let at = current
+            .roots
+            .iter()
+            .position(|root| root.names_journal(journal, key, native))
+            .ok_or("no matching active Pi billing declaration for the journal")?;
+        if current.roots[at].imported_through_bytes != Some(bytes) {
+            let mut next = current.clone();
+            next.roots[at].imported_through_bytes = Some(bytes);
+            self.replace(current, next)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn bind(&self, launch: &Launch, id: &str, rebind: bool) -> Result<(), String> {
         let mut slot = self.source.lock();
         let current = self.loaded(&mut slot)?;
@@ -676,6 +714,15 @@ impl Billing {
             .path = to.to_owned();
         fs::rename(from, to).unwrap();
         self.replace(current, next).unwrap();
+    }
+}
+
+impl Root {
+    fn names_journal(&self, journal: &Path, key: &str, native: &str) -> bool {
+        self.session_ref == key
+            && self.session.as_deref() == Some(native)
+            && self.path.join(JOURNAL) == journal
+            && self.state == State::Active
     }
 }
 

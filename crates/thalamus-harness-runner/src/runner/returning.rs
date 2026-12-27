@@ -352,6 +352,7 @@ impl Runner {
                         reference,
                         &folder,
                         place.private_host_paths.as_ref(),
+                        None,
                     )?;
                     Ok(true)
                 })

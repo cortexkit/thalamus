@@ -441,6 +441,44 @@ mod tests {
         assert_eq!(content, std::fs::read(&path).unwrap());
     }
 
+    #[test]
+    fn follows_folder_pi_backs_up_the_whole_file_after_a_padded_header_change() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let old = b"{\"type\":\"session\",\"cwd\":\"/old\"}\n";
+        let new = b"{\"type\":\"session\",\"cwd\":\"/n\"  }\n";
+        assert_eq!(old.len(), new.len());
+        let length = 200_000_000;
+        let row = format!("{{\"text\":\"{}\"}}\n", "a".repeat(1_000_000 - 12));
+        let write = |path: &Path, header: &[u8]| {
+            let mut file = std::fs::File::create(path).unwrap();
+            file.write_all(header).unwrap();
+            let rows = (length - header.len()) / row.len();
+            for _ in 0..rows {
+                file.write_all(row.as_bytes()).unwrap();
+            }
+            let last = length - header.len() - rows * row.len();
+            file.write_all(format!("{{\"text\":\"{}\"}}\n", "a".repeat(last - 12)).as_bytes())
+                .unwrap();
+        };
+        write(&path, old);
+        let first = pass(&path, &Position::file(), length as u64);
+        let at = first.frames[0].after.clone();
+        drop(first);
+        let replacement = path.with_extension("replacement");
+        write(&replacement, new);
+        std::fs::rename(replacement, &path).unwrap();
+        assert!(pass(&path, &at, length as u64).frames.is_empty());
+        let now = std::time::Instant::now();
+        let rewritten = pass_checking(&path, &at, length as u64, true, u64::MAX);
+        let elapsed = now.elapsed();
+        assert_eq!(rewritten.frames[0].kind, Kind::FileSnapshot);
+        assert_eq!(rewritten.frames[0].payload.len(), length);
+        assert!(rewritten.frames[0].payload.starts_with(new));
+        eprintln!("Pi backup after folder change: snapshot payload={length} bytes, preparation={elapsed:?}");
+    }
+
     /// A pass reads no more than its budget, cut at the last newline in it, and the next
     /// pass goes on from there.
     #[test]

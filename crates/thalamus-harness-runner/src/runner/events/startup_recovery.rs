@@ -268,6 +268,40 @@ impl Runner {
         {
             return Ok(());
         }
+        let _folder_gate = if self.follows_folder() {
+            // A run that already reached its host stays on its launch directory. An
+            // idle program that starts again has the same folder rule as a new run.
+            use super::super::follows_folder::FolderStart;
+            let gate = self
+                .send_mutex(session_ref)
+                .try_lock_owned()
+                .map_err(|_| super::recovery::Failure::transient("send_gate_busy"))?;
+            if session.launch.scope.is_some()
+                && self
+                    .can_change_folder(session_ref, &session)
+                    .map_err(|refusal| super::recovery::Failure::transient(&refusal.code))?
+            {
+                let folder =
+                    Box::pin(self.prepare_workdir(session_ref, &mut _guard, None, &session, false))
+                        .await
+                        .map_err(|refusal| super::recovery::Failure::transient(&refusal.code))?;
+                match folder {
+                    FolderStart::Ready(Some(placed)) => session = *placed,
+                    FolderStart::Ended => {
+                        return Err(super::recovery::Failure::transient("scope_ended").into())
+                    }
+                    FolderStart::Unknown => {
+                        return Err(
+                            super::recovery::Failure::transient("scope_folder_unknown").into()
+                        )
+                    }
+                    FolderStart::Ready(None) | FolderStart::NoRule | FolderStart::Waiting => {}
+                }
+            }
+            Some(gate)
+        } else {
+            None
+        };
         if self
             .host_for(&session)?
             .holder_managed(session.content.as_ref())

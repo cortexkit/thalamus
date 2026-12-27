@@ -6,7 +6,9 @@
 //! daemon refuses for its epoch brings the later one, too ([`crate::scope_epochs`]), so that a
 //! chat doesn't wait for its owner's next call.
 
-use super::{record_patch::RecordPatch, Binding, Refusal, RunRecord, Runner};
+use super::{
+    follows_folder::EpochFolder, record_patch::RecordPatch, Binding, Refusal, RunRecord, Runner,
+};
 use crate::management::SessionScope;
 use std::{
     collections::BTreeMap,
@@ -16,7 +18,13 @@ use std::{
 /// By session, the later epoch of its scope that it hasn't recorded yet. One stays here while
 /// the session is being moved, because nothing is written of it then.
 #[derive(Default)]
-pub(super) struct LaterScopes(Mutex<BTreeMap<String, SessionScope>>);
+pub(super) struct LaterScopes(Mutex<BTreeMap<String, Noted>>);
+
+#[derive(Clone, PartialEq)]
+struct Noted {
+    scope: Option<SessionScope>,
+    folder: Option<EpochFolder>,
+}
 
 impl Runner {
     /// Remember the scope of the owner's route `binding` if it is a later epoch of `recorded`,
@@ -27,25 +35,67 @@ impl Runner {
         recorded: Option<&SessionScope>,
         binding: &Binding,
     ) {
-        if let Some(scope) = super::newer_scope(recorded, binding.stamp.as_ref()) {
-            self.later_scopes().insert(reference.to_owned(), scope);
+        let scope = super::newer_scope(recorded, binding.stamp.as_ref());
+        let folder = self
+            .follows_folder()
+            .then(|| EpochFolder::from_owner_route(recorded?, binding))
+            .flatten();
+        if scope.is_some() || folder.is_some() {
+            let mut notes = self.later_scopes();
+            let noted = notes.entry(reference.to_owned()).or_insert(Noted {
+                scope: None,
+                folder: None,
+            });
+            if scope.is_some() {
+                noted.scope = scope;
+            }
+            if let Some(folder) = folder {
+                folder.remember(&mut noted.folder);
+            }
         }
     }
 
     /// Take `later`, which the daemon says is live now, for the session.
-    pub(super) async fn follow_live_epoch(&self, reference: &str, later: &SessionScope) {
-        self.later_scopes()
-            .entry(reference.to_owned())
-            .and_modify(|noted| {
-                if noted.epoch < later.epoch {
-                    *noted = later.clone();
-                }
-            })
-            .or_insert_with(|| later.clone());
+    pub(super) async fn follow_live_epoch(
+        &self,
+        reference: &str,
+        later: &SessionScope,
+        stamp: &subc_protocol::scope::ScopeStamp,
+    ) {
+        let folder = self
+            .follows_folder()
+            .then(|| EpochFolder::from_stamp(later, stamp))
+            .flatten();
+        self.note_live_epoch(reference, Some(later), folder);
         if let Err(refusal) = self.follow_later_scope(reference).await {
             tracing::warn!(target: "runner", session = reference, epoch = later.epoch,
                 code = %refusal.code, reason = %refusal.message,
                 "the session could not record its scope's later epoch");
+        }
+    }
+
+    pub(super) fn note_live_epoch(
+        &self,
+        reference: &str,
+        later: Option<&SessionScope>,
+        folder: Option<EpochFolder>,
+    ) {
+        let mut notes = self.later_scopes();
+        let noted = notes.entry(reference.to_owned()).or_insert(Noted {
+            scope: None,
+            folder: None,
+        });
+        if let Some(later) = later {
+            if noted
+                .scope
+                .as_ref()
+                .is_none_or(|old| old.epoch < later.epoch)
+            {
+                noted.scope = Some(later.clone());
+            }
+        }
+        if let Some(folder) = folder {
+            folder.remember(&mut noted.folder);
         }
     }
 
@@ -56,24 +106,31 @@ impl Runner {
             return Ok(());
         }
         let _guard = self.lock(reference).await;
-        let Some(later) = self.later_scopes().get(reference).cloned() else {
+        let Some(noted) = self.later_scopes().get(reference).cloned() else {
             return Ok(());
         };
         if self.store.cuts.gate.check(reference).is_err() {
             return Ok(());
         }
         let is_later = |recorded: Option<&SessionScope>| {
-            recorded.is_some_and(|recorded| {
-                crate::module_identity::same_principal(&recorded.owner, &later.owner)
-                    && recorded.scope_ref == later.scope_ref
-                    && recorded.epoch <= later.epoch
-                    && *recorded != later
-            })
+            recorded
+                .zip(noted.scope.as_ref())
+                .is_some_and(|(recorded, later)| {
+                    crate::module_identity::same_principal(&recorded.owner, &later.owner)
+                        && recorded.scope_ref == later.scope_ref
+                        && recorded.epoch <= later.epoch
+                        && recorded != later
+                })
         };
         if let Some(read) = self.session(reference)?.map(Box::new) {
             let mut session = read.clone();
             if is_later(session.launch.scope.as_ref()) {
-                session.launch.scope = Some(later.clone());
+                session.launch.scope.clone_from(&noted.scope);
+            }
+            if self.follows_folder() {
+                if let Some(folder) = noted.folder.clone() {
+                    folder.remember(&mut session.live_folder);
+                }
             }
             let runs = self
                 .write_patch(
@@ -86,7 +143,7 @@ impl Runner {
                                 continue;
                             };
                             if is_later(run.scope.as_ref()) {
-                                run.scope = Some(later.clone());
+                                run.scope.clone_from(&noted.scope);
                                 tx.put_run(&run.run_id, &run)?;
                                 moved += 1;
                             }
@@ -95,18 +152,20 @@ impl Runner {
                     },
                 )?
                 .map_or(0, |(_, runs)| runs);
-            tracing::info!(target: "runner", session = reference, epoch = later.epoch, runs,
-                "the session follows its scope's later epoch");
-            self.rescope_lane(reference);
+            if let Some(later) = &noted.scope {
+                tracing::info!(target: "runner", session = reference, epoch = later.epoch, runs,
+                    "the session follows its scope's later epoch");
+                self.rescope_lane(reference);
+            }
         }
-        let mut noted = self.later_scopes();
-        if noted.get(reference) == Some(&later) {
-            noted.remove(reference);
+        let mut notes = self.later_scopes();
+        if notes.get(reference) == Some(&noted) {
+            notes.remove(reference);
         }
         Ok(())
     }
 
-    fn later_scopes(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, SessionScope>> {
+    fn later_scopes(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Noted>> {
         let scopes = &self.later_scopes.0;
         scopes.lock().unwrap_or_else(PoisonError::into_inner)
     }

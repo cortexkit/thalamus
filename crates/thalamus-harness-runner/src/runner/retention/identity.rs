@@ -57,6 +57,7 @@ pub(super) fn forget_session_content(session: &mut SessionRecord) {
         render_tags: _,
         awaiting_adopt: _,
         history_intake_open,
+        live_folder,
         incarnation: _,
         ended_reason: _,
         tool_result_step: _,
@@ -70,6 +71,7 @@ pub(super) fn forget_session_content(session: &mut SessionRecord) {
         hold: _,
     } = session;
     *history_intake_open = false;
+    *live_folder = None;
     forget_launch_content(launch);
     // The plan and what its providers answered: system text, tools and their parameters, which
     // can all quote the chat.

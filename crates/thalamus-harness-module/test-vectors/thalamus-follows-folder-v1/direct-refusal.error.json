@@ -1,0 +1,9 @@
+{
+  "code": "invalid_params",
+  "detail": {
+    "field": "scope",
+    "path": "/example/follows-folder/project",
+    "problem": "workdir_missing"
+  },
+  "message": "This chat's working folder cannot be opened on this computer."
+}

@@ -236,22 +236,28 @@ async fn real_pi_fork_keeps_its_base_bytes_after_idle_stop() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs Pi in PI_BIN, Node and python3; loopback stand-in model"]
 async fn real_pi_moves_between_folders_and_renders_the_same_next_request() {
-    pi_move_and_return(false, false).await;
+    pi_move_and_return(false, false, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs Pi in PI_BIN, Node and python3; loopback stand-in model"]
 async fn real_pi_move_with_registered_name_preserves_next_request() {
-    pi_move_and_return(false, true).await;
+    pi_move_and_return(false, true, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs Pi in PI_BIN, Node and python3; loopback stand-in model"]
 async fn real_pi_rebuilds_after_return_and_renders_the_same_next_request() {
-    pi_move_and_return(true, false).await;
+    pi_move_and_return(true, false, false).await;
 }
 
-async fn pi_move_and_return(rebuild: bool, named: bool) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs real Pi via PI_BIN; loopback stand-in model"]
+async fn real_pi_follows_folder_then_moves_to_another_computer() {
+    pi_move_and_return(false, false, true).await;
+}
+
+async fn pi_move_and_return(rebuild: bool, named: bool, follows_folder: bool) {
     use crate::agent_data::receive::FileHost;
     use crate::agent_streams::round_trip::{
         check_move_ride, check_running_move, for_agent_move, queue_move_ride, StreamMove, MOVE_RIDE,
@@ -261,18 +267,19 @@ async fn pi_move_and_return(rebuild: bool, named: bool) {
     let b = rig_with_capture("012345678".into(), None, true).await;
     let (a_hosted, from) = start_sessions(&a);
     let (b_hosted, to) = start_sessions(&b);
-    let (from, to) = (for_agent_move(from), for_agent_move(to));
+    let (mut from, to) = (for_agent_move(from), for_agent_move(to));
     let (source, receiver) = (open_tests::runner(&a.f), open_tests::runner(&b.f));
     let reference = from.session_ref().unwrap();
-    let name = named.then_some(from.identity.session.as_str());
+    let name = named.then(|| from.identity.session.clone());
+    let name = name.as_deref();
     assert_eq!(to.session_ref().unwrap(), reference);
-    let old_folder = from.project_root().unwrap();
+    let initial_folder = from.project_root().unwrap().to_owned();
     let distinct = b.data.join("longer-move-target-project");
     std::fs::create_dir(&distinct).unwrap();
     let mut to = to;
     to.set_folder(&distinct);
     let new_folder = to.project_root().unwrap();
-    assert_ne!(old_folder, new_folder);
+    assert_ne!(initial_folder, new_folder);
     let with_ride = !rebuild && !named;
     let mut plan = open_tests::head_plan(false, false, false);
     if with_ride {
@@ -317,6 +324,51 @@ async fn pi_move_and_return(rebuild: bool, named: bool) {
     if with_ride {
         check_move_ride(&source, &from, "move-ride").await;
     }
+    if follows_folder {
+        let earlier = "A last question before the folder rename.";
+        let sent = open_tests::went_out(&source, &from, &turn("before-rename", earlier)).await;
+        assert_eq!(
+            ended(&source, &from, &sent["run_id"], 30).await["state"],
+            "completed"
+        );
+        let requested = |prompt: &str| {
+            open_tests::captures(a.mock.1)
+                .into_iter()
+                .rev()
+                .find_map(|capture| {
+                    capture["raw_body"]
+                        .as_str()
+                        .filter(|body| body.contains(prompt))
+                        .map(str::to_owned)
+                })
+                .unwrap()
+        };
+        let prior = requested(earlier);
+        let before = source.session(&reference).unwrap().unwrap();
+        let path = journal(&before);
+        let original = std::fs::read(&path).unwrap();
+        let renamed = initial_folder.with_file_name("renamed-project-at-source");
+        std::fs::rename(&initial_folder, &renamed).unwrap();
+        from.set_folder(&renamed);
+        from.stamp.as_mut().unwrap().scope_epoch += 1;
+        source.set_follows_folder(true);
+        let prompt = "The project moved on this computer.";
+        let sent = open_tests::went_out(&source, &from, &turn("renamed", prompt)).await;
+        let end = ended(&source, &from, &sent["run_id"], 30).await;
+        assert_eq!(end["state"], "completed", "{end}");
+        let after = source.session(&reference).unwrap().unwrap();
+        assert_eq!(before.lineage, after.lineage);
+        assert_eq!(path, journal(&after));
+        assert_eq!(
+            thalamus_harness_pi::session_file::read_header(&path).unwrap()["cwd"],
+            renamed.to_str().unwrap()
+        );
+        let written = std::fs::read(path).unwrap();
+        let first = |bytes: &[u8]| bytes.iter().position(|byte| *byte == b'\n').unwrap() + 1;
+        assert!(written[first(&written)..].starts_with(&original[first(&original)..]));
+        crate::runner::assert_request_message_prefix(&prior, &requested(prompt));
+    }
+    let old_folder = from.project_root().unwrap();
     let before = source.session(&reference).unwrap().unwrap();
     assert!(crate::agent_streams::is_agent_head(&before));
     let target = crate::pi_hosted::sessions::plan_paths(&b.data, &reference)

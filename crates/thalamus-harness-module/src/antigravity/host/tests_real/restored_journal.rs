@@ -433,12 +433,44 @@ async fn real_antigravity_a_restored_chat_sends_the_request_it_would_have_sent()
 /// the first would have sent, but for the folder the agent works in, and its old messages
 /// are read there with the layout the stream brought, although the program that wrote them
 /// was never on that computer.
-async fn moves(mut from: Rig, to: Rig) {
-    let source = for_agent_move(from.binding());
+async fn moves(mut from: Rig, to: Rig, follows_folder: bool) {
+    let mut source = for_agent_move(from.binding());
     let target = for_agent_move(to.binding());
     let reference = source.session_ref().unwrap();
     let module = from.start().await;
     let (folder, native) = chat(&from, &module, &source).await;
+    if follows_folder {
+        let before = messages(&module, &source).await;
+        let prior = planners(&from, 0)
+            .pop()
+            .expect("there was a request before the rename");
+        let moved = source
+            .project_root()
+            .unwrap()
+            .with_file_name("renamed-project");
+        std::fs::rename(source.project_root().unwrap(), &moved).unwrap();
+        source.set_folder(&moved);
+        source.stamp.as_mut().unwrap().scope_epoch += 1;
+        module.runner.set_follows_folder(true);
+        let at = logged(&from);
+        turn(
+            &module,
+            &source,
+            "renamed",
+            "The project moved on this computer.",
+        )
+        .await;
+        let record = module.runner.session(&reference).unwrap().unwrap();
+        assert_eq!(record.project_root, moved.to_str().unwrap());
+        let after = messages(&module, &source).await;
+        assert!(after.starts_with(&before));
+        let next = planners(&from, at).into_iter().next().unwrap();
+        let prefix = prior.contents.strip_suffix(']').unwrap();
+        assert!(
+            next.contents.starts_with(prefix),
+            "earlier request contents changed"
+        );
+    }
     let read = messages(&module, &source).await;
     let Some(ContentLocator::Antigravity {
         version, sha256, ..
@@ -605,7 +637,13 @@ async fn moves(mut from: Rig, to: Rig) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, the module image and python3"]
 async fn real_antigravity_a_moved_chat_goes_on_with_the_same_request() {
-    moves(Rig::new(), Rig::new()).await;
+    moves(Rig::new(), Rig::new(), false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, the module image and python3"]
+async fn real_antigravity_follows_folder_then_moves_to_another_computer() {
+    moves(Rig::new(), Rig::new(), true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -628,7 +666,7 @@ async fn real_antigravity_a_chat_of_an_older_release_moves_to_a_newer_one() {
         newer.config = other;
     }
     assert!(older.config.version < newer.config.version);
-    moves(older, newer).await;
+    moves(older, newer, false).await;
 }
 
 /// The computer of a chat is lost, and its store comes back on a computer whose user has

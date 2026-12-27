@@ -625,7 +625,7 @@ async fn real_claude_code_quick_session_comes_back_by_itself() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_session_comes_back_on_another_computer() {
-    comes_back_elsewhere(false).await;
+    comes_back_elsewhere(false, false).await;
 }
 
 /// The same for an agent's chat that had come to the lost computer by a move. What was counted
@@ -633,7 +633,13 @@ async fn real_claude_code_session_comes_back_on_another_computer() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_moved_session_comes_back_on_another_computer() {
-    comes_back_elsewhere(true).await;
+    comes_back_elsewhere(true, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_follows_folder_then_moves_to_another_computer() {
+    comes_back_elsewhere(true, true).await;
 }
 
 /// Start and adopt the chat that a move brought to `rig`.
@@ -645,7 +651,7 @@ async fn adopt_moved(rig: &Rig, binding: &super::super::Binding) {
     rig.call(binding, "session.adopt", adopt).await;
 }
 
-async fn comes_back_elsewhere(moved: bool) {
+async fn comes_back_elsewhere(moved: bool, follows_folder: bool) {
     use crate::agent_data::receive::FileHost;
     use crate::agent_streams::round_trip::{
         back_up_store, backed_up, billed, comes_back_on_another_computer, whole_chat, NewComputer,
@@ -659,7 +665,7 @@ async fn comes_back_elsewhere(moved: bool) {
         chat if moved => for_agent_move(chat),
         chat => chat,
     };
-    let there = bound(&old);
+    let mut there = bound(&old);
     let reference = there.session_ref().unwrap();
     // Where a move puts the chat of the native session `id` at `rig`.
     let target = |rig: &Rig, folder: &std::path::Path, id: &str| {
@@ -719,6 +725,48 @@ async fn comes_back_elsewhere(moved: bool) {
             .turn(&there, json!({"prompt": prompt, "send_id": send}))
             .await;
         assert_eq!(done["state"], "completed", "{done}");
+    }
+    if follows_folder {
+        let history = json!({"from_ordinal": 1, "limit": 4});
+        let before = old.call(&there, "session.read", history.clone()).await;
+        let before = before["messages"].as_array().unwrap();
+        assert_eq!(before.len(), 4);
+        let prior = sent_with(&old, "call echo please");
+        let record = old.runner.session(&reference).unwrap().unwrap();
+        let Some(ContentLocator::ClaudeCode { file, .. }) = record.content else {
+            panic!("a running Claude Code chat has a journal");
+        };
+        let original = std::fs::read(&file).unwrap();
+        let folder = there
+            .project_root()
+            .unwrap()
+            .with_file_name("renamed-project");
+        std::fs::rename(there.project_root().unwrap(), &folder).unwrap();
+        there.set_folder(&folder);
+        there.stamp.as_mut().unwrap().scope_epoch += 1;
+        old.runner.set_follows_folder(true);
+        let done = old
+            .turn(
+                &there,
+                json!({"prompt": "After the folder rename.", "send_id": "renamed"}),
+            )
+            .await;
+        assert_eq!(done["state"], "completed", "{done}");
+        let moved = old.runner.session(&reference).unwrap().unwrap();
+        let Some(ContentLocator::ClaudeCode { file: current, .. }) = moved.content else {
+            panic!("the relocated chat has a journal");
+        };
+        assert_ne!(file, current);
+        assert!(
+            !file.exists(),
+            "remove the old name after storing the new locator"
+        );
+        assert!(std::fs::read(&current).unwrap().starts_with(&original));
+        assert_eq!(moved.project_root, folder.to_str().unwrap());
+        let after = old.call(&there, "session.read", history).await;
+        assert_eq!(after["messages"].as_array().unwrap(), before);
+        let next = sent_with(&old, "After the folder rename.");
+        super::super::assert_request_message_prefix(&prior, &next);
     }
     let held = json!({"prompt": "[[script:cc-hold]] start long", "send_id": "t4"});
     let run = old.start_run(&there, held).await;

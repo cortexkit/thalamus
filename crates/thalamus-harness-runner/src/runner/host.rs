@@ -111,6 +111,15 @@ pub struct ChatPlace {
     pub private_host_paths: Option<PrivateHostPaths>,
 }
 
+/// A change to the host's data that is safe to record now.
+pub struct FolderPlacement {
+    pub place: Option<ChatPlace>,
+    /// The new length when a journal's first line names the working directory.
+    pub journal_header_bytes: Option<u64>,
+    /// Old names remain readable until the runner has committed the new locator.
+    pub after_commit: Option<Box<dyn FnOnce() + Send>>,
+}
+
 /// Everything one host launch needs. It is stored with the session so a module restart
 /// can relaunch the same native session with the same frozen settings.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -573,6 +582,22 @@ pub trait Host: std::any::Any + Send + Sync {
                 )
             })?,
             private_host_paths: session.launch.private_host_paths.clone(),
+        })
+    }
+
+    /// Prepare an idle chat's local data for a new working directory. Repeating the
+    /// operation after a stop must leave the data in the same place. The default
+    /// leaves the host's files and their locator alone.
+    async fn move_workdir(
+        &self,
+        _reference: &str,
+        _session: &super::SessionRecord,
+        _folder: &std::path::Path,
+    ) -> Result<FolderPlacement, crate::Error> {
+        Ok(FolderPlacement {
+            place: None,
+            journal_header_bytes: None,
+            after_commit: None,
         })
     }
 

@@ -3836,6 +3836,15 @@ impl Host for Opencode2Host {
         })
     }
 
+    async fn move_workdir(
+        &self,
+        _reference: &str,
+        session: &crate::runner::SessionRecord,
+        folder: &std::path::Path,
+    ) -> Result<crate::runner::host::FolderPlacement, crate::Error> {
+        self.move_recorded_session(session, folder).await
+    }
+
     async fn take_in_stored(
         &self,
         _runner: &crate::runner::Runner,

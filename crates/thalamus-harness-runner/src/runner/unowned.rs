@@ -23,6 +23,10 @@ const MESSAGE: &str = "This chat can be read, but it can't go on yet, because Ag
     on this computer doesn't know it. After a restore from a backup, Agent Coordination's data \
     must be restored on this computer, too.";
 
+pub(super) fn not_registered() -> Refusal {
+    Refusal::new(RESTORING, MESSAGE, Some(json!({"reason": REASON})))
+}
+
 /// The chats that had a live scope since this process started.
 #[derive(Default)]
 pub(super) struct Owned(Mutex<HashSet<String>>);
@@ -69,8 +73,7 @@ impl Runner {
                 Some(false) => {
                     tracing::info!(target: "runner", session = %reference, scope_ref = %scope.scope_ref,
                         "a message is refused: nobody has registered the chat's scope on this computer");
-                    let detail = json!({"reason": REASON});
-                    return Err(Refusal::new(RESTORING, MESSAGE, Some(detail)));
+                    return Err(not_registered());
                 }
             }
         }

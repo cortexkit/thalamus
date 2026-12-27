@@ -240,6 +240,13 @@ pub struct StandInHost {
             tokio::sync::oneshot::Receiver<()>,
         )>,
     >,
+    /// Pause a folder placement before the runner can store its new locator.
+    pub pause_next_folder_placement: Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
     /// How many message ids the host listed from sessions' histories, newest first.
     pub history_ids_listed: std::sync::atomic::AtomicUsize,
     /// While set, the host installs the plan's tools itself (`Host::reinstalls_in_place`),
@@ -403,6 +410,7 @@ impl StandInHost {
             reported_model: Mutex::default(),
             pause_next_delete: Mutex::default(),
             pause_next_stop: Mutex::default(),
+            pause_next_folder_placement: Mutex::default(),
             history_ids_listed: std::sync::atomic::AtomicUsize::new(0),
             in_place: std::sync::atomic::AtomicBool::new(false),
             serves_admitted: std::sync::atomic::AtomicBool::new(false),
@@ -1532,6 +1540,24 @@ impl host::Host for StandInHost {
 
     fn resumes_with_a_process(&self) -> bool {
         self.resumes_with_a_process.load(Ordering::SeqCst)
+    }
+
+    async fn move_workdir(
+        &self,
+        _reference: &str,
+        _session: &SessionRecord,
+        _folder: &std::path::Path,
+    ) -> Result<host::FolderPlacement, crate::Error> {
+        let pause = self.pause_next_folder_placement.lock().unwrap().take();
+        if let Some((reached, resume)) = pause {
+            let _ = reached.send(());
+            let _ = resume.await;
+        }
+        Ok(host::FolderPlacement {
+            place: None,
+            journal_header_bytes: None,
+            after_commit: None,
+        })
     }
 
     async fn stop(&self, key: &str, session: &SessionId) -> Result<(), crate::Error> {

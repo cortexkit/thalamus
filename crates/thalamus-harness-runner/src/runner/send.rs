@@ -984,7 +984,7 @@ impl Runner {
             }
         }
         // A provider's notice belongs to a turn that has run, and waits for the chat's next one.
-        let looks = if provider_notice || super::recovery_reads::local_only() {
+        let mut looks = if provider_notice || super::recovery_reads::local_only() {
             Looks::default()
         } else {
             self.look_boxed(binding, &params).await?
@@ -1130,6 +1130,11 @@ impl Runner {
             }
             self.observe_locked(&session_ref, &mut _guard).await;
             return self.recorded_reply(&session_ref, &existing.send_id);
+        }
+        if self.follows_folder() {
+            if let Some(refusal) = self.replay_folder_refusal(&session_ref, &send_id, &fields)? {
+                return Err(refusal);
+            }
         }
         if let Some(session) = &record {
             if let Some(reply) = self.repeated_message(
@@ -1321,6 +1326,25 @@ impl Runner {
             super::send_clock::mark("catch_up");
         }
         let parked = record.as_ref().is_some_and(SessionRecord::waits_for_wake);
+        if self.follows_folder() && parked && preflight.2.is_none() {
+            let session = record.as_ref().expect("only a recorded chat can be parked");
+            let folder =
+                Box::pin(self.direct_workdir(&session_ref, &mut _guard, Some(binding), session))
+                    .await;
+            match folder {
+                Ok(Some(placed)) => record = Some(*placed),
+                Ok(None) => {}
+                Err(refusal) => {
+                    return Err(self.keep_folder_refusal(
+                        &session_ref,
+                        &send_id,
+                        &fields,
+                        refusal,
+                    )?)
+                }
+            }
+            looks.workdir_checked = true;
+        }
         if catch_up || parked {
             let woken = self.awaken_guarded(&session_ref, &mut _guard).await?;
             super::send_clock::mark("awaken");
@@ -1873,7 +1897,7 @@ impl Runner {
                 ));
             }
         }
-        let scope = binding.stamp.as_ref().map(|stamp| SessionScope {
+        let mut scope = binding.stamp.as_ref().map(|stamp| SessionScope {
             owner: stamp.owner.clone(),
             scope_ref: stamp.scope_ref.clone(),
             epoch: stamp.scope_epoch,
@@ -1884,7 +1908,7 @@ impl Runner {
         // A new session runs in the folder its scope names; nothing else on the route
         // says which project it belongs to. A plan send without a scope is refused for
         // its plan first, below.
-        let folder = binding
+        let mut folder = binding
             .project_root()
             .map(|root| root.to_string_lossy().into_owned());
         let moving = self.store.read(session_ref, |tx| {
@@ -2038,6 +2062,49 @@ impl Runner {
         };
         let open_id = launch_id(session_ref, lineage_no, 0);
         clock.step("records");
+        let live_folder = if self.follows_folder() {
+            use super::follows_folder::FolderRule;
+            let (rule, seen) = self
+                .session_io(
+                    session_ref,
+                    guard,
+                    self.folder_at_start(scope.as_ref(), None, Some(binding)),
+                )
+                .await?;
+            match rule {
+                FolderRule::Missing(path) => {
+                    return Err(self.keep_folder_refusal(
+                        session_ref,
+                        &send_id,
+                        &fields,
+                        super::follows_folder::missing(&path),
+                    )?);
+                }
+                FolderRule::Ended => return Err(super::unowned::not_registered()),
+                FolderRule::Unknown => {
+                    return Err(Refusal::transient(
+                        "the scope's working folder isn't known yet",
+                    ));
+                }
+                FolderRule::Here(path) => {
+                    if folder.as_deref() != Some(&path)
+                        && (moving.is_some() || translated.is_some() || imported.is_some())
+                    {
+                        return Err(Refusal::transient(
+                            "a session being brought here cannot change its working folder",
+                        ));
+                    }
+                    folder = Some(path);
+                }
+                FolderRule::NoRule => {}
+            }
+            if let Some(seen) = &seen {
+                scope = Some(seen.scope.clone());
+            }
+            seen
+        } else {
+            None
+        };
         // A host can check a new session's project folder before admission asks that
         // folder for its model catalog.
         if let Some(check) = folder.as_deref().and_then(|project_root| {
@@ -2505,6 +2572,7 @@ impl Runner {
         let session = SessionRecord {
             harness: binding.harness().to_owned(),
             project_root,
+            live_folder,
             session: binding.identity.session.clone(),
             lineage: lineage.clone(),
             lineage_no,
@@ -3280,7 +3348,7 @@ impl Runner {
         // `base` is then the record as stored, which this send's own changes are written
         // onto: anything another operation committed while the send waited on the host
         // (a plan change's model selection, say) stays.
-        let base = match read {
+        let mut base = match read {
             None => None,
             Some(read) => {
                 // What the send changed on its copy so far (see `follow`): the agent and
@@ -3339,7 +3407,7 @@ impl Runner {
                     "private host changed during send preparation",
                 ));
             }
-            if let Some((binding, policy)) = policy {
+            if let Some((binding, policy)) = &policy {
                 policy.check_current(binding, &current)?;
             }
         }
@@ -3364,7 +3432,8 @@ impl Runner {
             && (held_for_update
                 || (delivery == "queue"
                     && queue_waits
-                    && self.host_for(&session)?.runner_holds_queued_sends()))
+                    && (self.follows_folder()
+                        || self.host_for(&session)?.runner_holds_queued_sends())))
         {
             Some(delivery::idle_start(sender.clone().ok_or_else(|| {
                 Refusal::transient("accepted send has no sender identity")
@@ -3463,6 +3532,36 @@ impl Runner {
                 return Err((Box::new(super::io_phase::Stale) as crate::Error).into());
             }
             self.upload_facts(session_ref, &uploads)?;
+        }
+        let direct_folder_check = first
+            || looks.workdir_checked
+            || (self.follows_folder()
+                && idle
+                && ordered.is_none()
+                && drain.is_none()
+                && !session.history_intake_open
+                && !self.intake_scheduled(session_ref));
+        if direct_folder_check && !first && !looks.workdir_checked {
+            let route = policy.as_ref().map(|(binding, _)| *binding);
+            let folder = Box::pin(self.direct_workdir(session_ref, guard, route, &session)).await;
+            match folder {
+                Ok(Some(placed)) => {
+                    let original = base.as_deref().expect("existing session has a base record");
+                    let changes = RecordPatch::between(original, &session);
+                    session = (*placed).clone();
+                    changes.apply(&mut session);
+                    base = Some(placed);
+                }
+                Ok(None) => {}
+                Err(refusal) => {
+                    return Err(self.keep_folder_refusal(
+                        session_ref,
+                        &send_id,
+                        &fields,
+                        refusal,
+                    )?)
+                }
+            }
         }
         if first {
             self.store.write(session_ref, |tx| {
@@ -3848,7 +3947,14 @@ impl Runner {
         // its prompt reaches the host.
         let decision_ready = !starts_now
             || joins
-            || Box::pin(self.run_start_preflight(session_ref, guard, &session, &send)).await?;
+            || Box::pin(self.run_start_preflight(
+                session_ref,
+                guard,
+                &session,
+                &send,
+                direct_folder_check,
+            ))
+            .await?;
         super::send_clock::mark("routing");
         // Ordered sends on an idle session have no run until observation chooses
         // their mode. Their durable receipt can be answered before that pass too.
@@ -3870,7 +3976,10 @@ impl Runner {
                 let Some(runner) = runner.upgrade() else {
                     return;
                 };
-                if let Err(error) = runner.hand_over_accepted(&session_ref, &send_id).await {
+                if let Err(error) = runner
+                    .hand_over_accepted(&session_ref, &send_id, direct_folder_check)
+                    .await
+                {
                     tracing::warn!(target: "runner", session = %session_ref, send = %send_id,
                         ?error, "accepted send hand-over task failed; observation will reconcile it");
                 }
@@ -3948,7 +4057,12 @@ impl Runner {
         Ok(reply)
     }
 
-    async fn hand_over_accepted(&self, session_ref: &str, send_id: &str) -> Result<(), Refusal> {
+    async fn hand_over_accepted(
+        &self,
+        session_ref: &str,
+        send_id: &str,
+        folder_checked: bool,
+    ) -> Result<(), Refusal> {
         let mut guard = Some(self.lock(session_ref).await);
         if self.waits_for_restart(session_ref)? {
             return Ok(());
@@ -4030,7 +4144,14 @@ impl Runner {
             .filter(|_| starter_turn && !older_waits && self.host_drain_phase(&session).is_none())
             .and_then(|prompt| self.delivery_request(&session, &send, prompt))
         {
-            if !Box::pin(self.run_start_preflight(session_ref, &mut guard, &session, &send)).await?
+            if !Box::pin(self.run_start_preflight(
+                session_ref,
+                &mut guard,
+                &session,
+                &send,
+                folder_checked,
+            ))
+            .await?
             {
                 return Ok(());
             }
@@ -4306,6 +4427,7 @@ impl Runner {
         guard: &mut Option<super::session_lock::SessionGuard>,
         session: &SessionRecord,
         send: &SendRecord,
+        folder_checked: bool,
     ) -> Result<bool, Refusal> {
         if !self.starter_has_turn(session_ref, session, send)?
             || self.waits_for_account(session_ref, send)?
@@ -4313,6 +4435,11 @@ impl Runner {
             return Ok(false);
         }
         if self.expire_account_send(session_ref, send)? {
+            return Ok(false);
+        }
+        if !folder_checked
+            && !Box::pin(self.queued_workdir_ready(session_ref, guard, session, send)).await?
+        {
             return Ok(false);
         }
         if !self

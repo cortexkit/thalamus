@@ -16,6 +16,45 @@ fn recorded_file(session: &SessionRecord) -> Result<(&PathBuf, &str), (String, S
 }
 
 impl ClaudeCodeHost {
+    pub(super) async fn link_journal_for_move(
+        &self,
+        session: &SessionRecord,
+        folder: &Path,
+    ) -> Result<crate::runner::host::FolderPlacement, crate::Error> {
+        use crate::runner::host::FolderPlacement;
+        let (old, native) = recorded_file(session).map_err(|(_, message)| message)?;
+        let old = old.clone();
+        let native = native.to_owned();
+        let id = native.parse::<uuid::Uuid>()?;
+        let root = self.folder.join("sessions").join(id.to_string());
+        let folder = folder.to_owned();
+        let paths = session.launch.private_host_paths.clone();
+        tokio::task::spawn_blocking(move || {
+            let project = folder.canonicalize()?;
+            let file = process::session_file(&root, &project, id);
+            let after_commit = link_for_move(&old, &file)?.then(|| {
+                let new = file.clone();
+                Box::new(move || {
+                    // A retry can find the link already there. Don't remove a different
+                    // file if anything has replaced the old name in the meantime.
+                    if same_journal(&old, &new) {
+                        if let Err(why) = std::fs::remove_file(old) {
+                            tracing::warn!(target: "claude_code", %why, "could not remove the chat's old journal name");
+                        }
+                    }
+                }) as Box<dyn FnOnce() + Send>
+            });
+            Ok(FolderPlacement {
+                place: Some(ChatPlace {
+                    content: ContentLocator::ClaudeCode { file, session: native },
+                    private_host_paths: paths,
+                }),
+                journal_header_bytes: None,
+                after_commit,
+            })
+        }).await?
+    }
+
     /// The session `launch` starts, with nothing of it running: Claude Code's session `id`,
     /// which works in the first of `places`, and has its folder and file at the others.
     pub(super) fn session_of(
@@ -168,5 +207,73 @@ impl ClaudeCodeHost {
         }
         let owner = crate::claude_code::billing::owner_principal(&session.owner.principal)?;
         Ok(self.declare_billing(id, reference, &owner, &session.session)?)
+    }
+}
+
+fn link_for_move(old: &Path, new: &Path) -> std::io::Result<bool> {
+    use std::{fs, io};
+    if old == new
+        || old
+            .canonicalize()
+            .is_ok_and(|old| new.canonicalize().is_ok_and(|new| old == new))
+    {
+        return Ok(false);
+    }
+    if !fs::symlink_metadata(old)?.is_file() {
+        return Err(io::Error::other(
+            "the Claude Code journal isn't a regular file",
+        ));
+    }
+    let parent = new.parent().expect("a journal has a project directory");
+    fs::create_dir_all(parent)?;
+    match fs::hard_link(old, new) {
+        Ok(()) => {}
+        Err(why) if why.kind() == io::ErrorKind::AlreadyExists && same_journal(old, new) => {}
+        Err(why) => return Err(why),
+    }
+    #[cfg(unix)]
+    {
+        fs::File::open(parent)?.sync_all()?;
+        fs::File::open(parent.parent().expect("a project has a projects directory"))?.sync_all()?;
+    }
+    Ok(true)
+}
+
+fn same_journal(a: &Path, b: &Path) -> bool {
+    let identity = |path| {
+        crate::private_fs::open_regular(path)
+            .and_then(|file| thalamus_harness::files::volume_identity(&file))
+            .ok()
+    };
+    identity(a).zip(identity(b)).is_some_and(|(a, b)| a == b)
+}
+
+#[cfg(test)]
+mod workdir_tests {
+    use super::*;
+
+    #[test]
+    fn follows_folder_claude_link_can_be_retried_without_replacing_another_journal() {
+        use std::fs;
+        let root = tempfile::tempdir().unwrap();
+        let old = root.path().join("old/session.jsonl");
+        let new = root.path().join("new/session.jsonl");
+        fs::create_dir(old.parent().unwrap()).unwrap();
+        fs::create_dir(new.parent().unwrap()).unwrap();
+        fs::write(&old, b"existing history").unwrap();
+        fs::write(&new, b"existing history").unwrap();
+        assert!(
+            link_for_move(&old, &new).is_err(),
+            "equal bytes do not make a different file ours"
+        );
+        fs::remove_file(&new).unwrap();
+        assert!(link_for_move(&old, &new).unwrap());
+        assert!(same_journal(&old, &new));
+        assert!(
+            link_for_move(&old, &new).unwrap(),
+            "a stop after creating the new name is safe"
+        );
+        fs::remove_file(&old).unwrap();
+        assert_eq!(fs::read(&new).unwrap(), b"existing history");
     }
 }

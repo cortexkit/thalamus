@@ -48,6 +48,33 @@ async fn is_gone(folder: &str, look: FolderLook) -> bool {
 }
 
 impl Runner {
+    pub(super) async fn direct_workdir(
+        &self,
+        reference: &str,
+        guard: &mut Option<super::super::session_lock::SessionGuard>,
+        binding: Option<&Binding>,
+        session: &SessionRecord,
+    ) -> Result<Option<Box<SessionRecord>>, Refusal> {
+        use super::super::follows_folder::FolderStart;
+        match Box::pin(self.prepare_workdir(reference, guard, binding, session, true)).await? {
+            FolderStart::Ready(placed) => Ok(placed),
+            FolderStart::NoRule => {
+                let gone = self
+                    .session_io_host(reference, guard, self.gone_folder(Some(session)))
+                    .await?;
+                check(reference, session, gone.as_deref())?;
+                Ok(None)
+            }
+            FolderStart::Ended => Err(super::super::unowned::not_registered()),
+            FolderStart::Unknown => Err(Refusal::transient(
+                "the scope's working folder isn't known yet",
+            )),
+            FolderStart::Waiting => Err(Refusal::transient(
+                "the session isn't ready to start work in its folder",
+            )),
+        }
+    }
+
     #[cfg(any(test, feature = "test-seams", feature = "test-support"))]
     pub fn look_for_folders(&self, look: fn(&str) -> bool) {
         *self.folder_look.write().unwrap() = look;

@@ -383,6 +383,7 @@ impl Runner {
                     content: pi_journal(request),
                     harness: "pi".into(),
                     project_root: request.cwd.clone(),
+                    live_folder: None,
                     session: request.session_id.clone(),
                     lineage,
                     lineage_no,

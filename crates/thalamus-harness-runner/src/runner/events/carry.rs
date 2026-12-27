@@ -31,6 +31,7 @@ pub(crate) fn carry_concurrent_writes(
         user_grants: _,
         changed_messages: _,
         launch: _,
+        project_root: _,
         frozen: _,
         registrations: _,
         registrations_generation: _,
@@ -43,6 +44,7 @@ pub(crate) fn carry_concurrent_writes(
         turn_notes: _,
         head_selection: _,
         head_scope: _,
+        live_folder: _,
         retention: _,
         retention_policy: _,
         released: _,
@@ -72,7 +74,6 @@ pub(crate) fn carry_concurrent_writes(
         last_activity: _,
         // Set when the record is made, and never changed after.
         harness: _,
-        project_root: _,
         session: _,
         admission_send_id: _,
         incarnation: _,
@@ -114,6 +115,7 @@ pub(crate) fn carry_concurrent_writes(
     carry!(user_grants);
     carry!(changed_messages);
     carry!(launch);
+    carry!(project_root);
     carry!(frozen);
     carry!(registrations);
     carry!(registrations_generation);
@@ -126,6 +128,7 @@ pub(crate) fn carry_concurrent_writes(
     carry!(turn_notes);
     carry!(head_selection);
     carry!(head_scope);
+    carry!(live_folder);
     carry!(hold);
     carry!(retention);
     carry!(retention_policy);

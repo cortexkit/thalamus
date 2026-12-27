@@ -3341,6 +3341,35 @@ impl Host for PiHeadHost {
         })
     }
 
+    /// Keep the native journal path and rewrite its working directory before Pi opens it again.
+    #[cfg(any(unix, windows))]
+    async fn move_workdir(
+        &self,
+        reference: &str,
+        session: &SessionRecord,
+        folder: &Path,
+    ) -> Result<crate::runner::host::FolderPlacement, crate::Error> {
+        let Some(ContentLocator::Pi {
+            file,
+            session: native,
+        }) = session.content.clone()
+        else {
+            return Err("the record names no Pi session file".into());
+        };
+        let supervisor = self
+            .session_supervisor()
+            .ok_or("Pi's session supervisor isn't running")?;
+        let folder = folder
+            .to_str()
+            .ok_or("the working folder isn't UTF-8")?
+            .to_owned();
+        let reference = reference.to_owned();
+        tokio::task::spawn_blocking(move || {
+            supervisor.rewrite_journal_workdir(&file, &reference, &native, &folder)
+        })
+        .await?
+    }
+
     /// Pi works in the folder that the first line of its session file names.
     fn fit_to_folder(&self, data: &mut Vec<u8>, folder: &str) {
         let Some(end) = data.iter().position(|byte| *byte == b'\n') else {

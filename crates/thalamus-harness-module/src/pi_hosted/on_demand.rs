@@ -21,6 +21,8 @@ mod restart;
 #[cfg(all(test, unix))]
 #[path = "on_demand/tests.rs"]
 mod tests;
+#[path = "on_demand/workdir.rs"]
+mod workdir;
 
 /// How long the holder, Node, Pi, the extension and the sign-in plugins have to load and
 /// report the session's tools. A fast computer needs less than a second, an old or busy one
@@ -729,6 +731,16 @@ impl Supervisor {
         paths: &crate::runner::host::PrivateHostPaths,
         launch: &crate::runner::host::Launch,
     ) -> Result<(), crate::pi_hosted::billing::DeclareError> {
+        if let Some(native) = &launch.native_id {
+            workdir::reconcile_for_launch(
+                &self.billing,
+                &paths.session_dir.join("session.jsonl"),
+                &launch.session_ref,
+                &native.0,
+                &launch.project_root,
+            )
+            .map_err(|why| crate::pi_hosted::billing::DeclareError::Unavailable(why.to_string()))?;
+        }
         if let Some(runner) = self.runner() {
             let (pending, imported_through_bytes) =
                 runner.pi_move_billing_at(launch, paths).map_err(|why| {

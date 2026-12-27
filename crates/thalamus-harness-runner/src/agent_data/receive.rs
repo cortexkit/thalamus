@@ -1648,6 +1648,7 @@ pub(crate) fn replace_folder(
     key: &str,
     folder: &str,
     paths: Option<&crate::runner::host::PrivateHostPaths>,
+    journal_header_bytes: Option<u64>,
 ) -> rusqlite::Result<()> {
     let Some(receipt) = receipt(conn, key)? else {
         return Ok(());
@@ -1659,7 +1660,14 @@ pub(crate) fn replace_folder(
     // name, and everything behind it moves by as much.
     if metadata["pi_header"].is_object() {
         let bytes = |folder: &str| value(folder).to_string().len() as i64;
-        let moved = bytes(folder) - bytes(metadata["folder"]["path"].as_str().unwrap_or(folder));
+        // A local rewrite can pad its new line. Use its actual length, not the
+        // difference between the two folder strings.
+        let moved = journal_header_bytes
+            .zip(metadata["pi_header"]["receiver_bytes"].as_u64())
+            .map_or_else(
+                || bytes(folder) - bytes(metadata["folder"]["path"].as_str().unwrap_or(folder)),
+                |(after, before)| after as i64 - before as i64,
+            );
         for at in ["/pi_header/receiver_bytes", "/billing_cut/bytes"] {
             if let Some(length) = metadata.pointer_mut(at) {
                 if let Some(old) = length.as_u64() {

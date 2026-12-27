@@ -1,0 +1,24 @@
+{
+  "awaits": {
+    "party": "nobody",
+    "since_ms": 1000000
+  },
+  "error": {
+    "class": "permanent",
+    "detail": {
+      "field": "scope",
+      "path": "/example/follows-folder/not-a-directory",
+      "problem": "workdir_missing"
+    },
+    "message": "This chat's working folder cannot be opened on this computer.",
+    "provider_code": "invalid_params",
+    "reason": "folder_missing"
+  },
+  "run_id": "run_ee5d4a85f6b79fd2c5adbd95",
+  "state": "error",
+  "usage": {
+    "by_model": [],
+    "steps": 0,
+    "unreported_steps": 0
+  }
+}

@@ -1,0 +1,68 @@
+{
+  "head": {
+    "session": "00e01c18b76c0892",
+    "sub_index": 2,
+    "wal_seq": 3
+  },
+  "history_version": 0,
+  "incarnation": "inc_00000000000000000000000000000001",
+  "messages": [
+    {
+      "delivered_as": {
+        "mode": "idle_start"
+      },
+      "message": {
+        "id": "m0003",
+        "text": "first input",
+        "time": {
+          "created": 3
+        },
+        "type": "user"
+      },
+      "mid": "m0003",
+      "ordinal": 1,
+      "role": "user",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_3e23cafd5945de8e60b80dbb"
+      },
+      "time": {
+        "created": 3
+      },
+      "tool_calls": [],
+      "written_at": 3
+    },
+    {
+      "message": {
+        "content": [
+          {
+            "text": "first answer",
+            "type": "text"
+          }
+        ],
+        "finish": "stop",
+        "id": "m0004",
+        "time": {
+          "completed": 4,
+          "created": 4
+        },
+        "type": "assistant"
+      },
+      "mid": "m0004",
+      "ordinal": 2,
+      "role": "assistant",
+      "run": {
+        "episode": "1",
+        "final": true,
+        "run_id": "run_3e23cafd5945de8e60b80dbb"
+      },
+      "time": {
+        "completed": 4,
+        "created": 4
+      },
+      "tool_calls": [],
+      "written_at": 4
+    }
+  ]
+}

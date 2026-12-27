@@ -49,6 +49,24 @@ impl Supervisor {
                 return false;
             }
         };
+        for launch in launches.values() {
+            let (Some(paths), Some(native)) = (&launch.private_host_paths, &launch.native_id)
+            else {
+                continue;
+            };
+            let journal = crate::pi_hosted::sessions::current_dir(self.data(), &paths.session_dir)
+                .join("session.jsonl");
+            if let Err(why) = super::workdir::reconcile_for_launch(
+                &self.billing,
+                &journal,
+                &launch.session_ref,
+                &native.0,
+                &launch.project_root,
+            ) {
+                tracing::warn!(target: "pi_hosted", session = %launch.session_ref, %why,
+                    "could not recover the billing cut before publishing Pi declarations");
+            }
+        }
         let dir = thalamus_holder::holders_dir(self.data());
         let (held, unreadable) = supervise::session_records(&dir);
         let (heads, unreadable_heads) = supervise::held_pi_records(&dir);

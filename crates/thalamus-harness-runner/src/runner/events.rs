@@ -357,7 +357,12 @@ impl Runner {
     }
     pub async fn observe(&self, session_ref: &str) {
         let mut guard = Some(self.lock(session_ref).await);
-        self.observe_locked(session_ref, &mut guard).await;
+        if self.follows_folder() {
+            self.observe_locked_inner(session_ref, &mut guard, false)
+                .await;
+        } else {
+            self.observe_locked(session_ref, &mut guard).await;
+        }
     }
 
     /// A host with no event stream of its own, such as a person-started Pi, reports
@@ -395,7 +400,14 @@ impl Runner {
         guard: &'a mut Option<super::session_lock::SessionGuard>,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
-            self.observe_locked_inner(session_ref, guard, false).await;
+            let observation = self.observe_locked_inner(session_ref, guard, false);
+            if self.follows_folder() {
+                super::follows_folder::NO_FOLDER_STARTS
+                    .scope((), observation)
+                    .await;
+            } else {
+                observation.await;
+            }
         })
     }
 
@@ -847,7 +859,7 @@ impl Runner {
             self.stalled_starters.lock().unwrap().remove(session_ref);
             return Ok(host::HostState::Unknown);
         };
-        if waiting? {
+        if waiting? || self.replacing_workdir(session_ref) {
             return Ok(host::HostState::Busy);
         }
         // Before the host is asked anything: one that may not be launched can't answer.
@@ -1056,7 +1068,9 @@ impl Runner {
             && sends
                 .iter()
                 .any(|send| send.state == SendState::Accepted && send.delivered.is_none());
-        let needs_gate = sends.iter().any(|send| send.interrupt_target.is_some()) || tool_boundary;
+        let needs_gate = sends.iter().any(|send| send.interrupt_target.is_some())
+            || tool_boundary
+            || (self.follows_folder() && !sends.is_empty());
         let _send_gate = if needs_gate && !holds_send_gate {
             match self.send_mutex(session_ref).try_lock_owned() {
                 Ok(gate) => Some(gate),
@@ -1816,9 +1830,15 @@ impl Runner {
                         .filter(|_| session.ended_reason.is_none())
                         .and_then(|p| self.delivery_request(&session, send, p))
                     {
-                        if !Box::pin(self.run_start_preflight(session_ref, guard, &session, send))
-                            .await
-                            .map_err(|refusal| refusal.message)?
+                        if !Box::pin(self.run_start_preflight(
+                            session_ref,
+                            guard,
+                            &session,
+                            send,
+                            false,
+                        ))
+                        .await
+                        .map_err(|refusal| refusal.message)?
                         {
                             continue;
                         }
@@ -1963,7 +1983,7 @@ impl Runner {
                 {
                     continue;
                 }
-                if !Box::pin(self.run_start_preflight(session_ref, guard, &session, send))
+                if !Box::pin(self.run_start_preflight(session_ref, guard, &session, send, false))
                     .await
                     .map_err(|refusal| refusal.message)?
                 {
@@ -4339,7 +4359,8 @@ impl Runner {
             stats.observed_parked += usize::from(session.parked());
             stats.observed_outstanding += usize::from(outstanding);
             stats.observed_unquiet += usize::from(unquiet);
-            self.observe_locked(session_ref, &mut _guard).await;
+            self.observe_locked_inner(session_ref, &mut _guard, false)
+                .await;
             // Observation releases the lock for host I/O and may change lifecycle facts.
             // Pass that fresh, narrow view to the idle check instead of rereading the full session record.
             session = match self.sweep_session(session_ref) {

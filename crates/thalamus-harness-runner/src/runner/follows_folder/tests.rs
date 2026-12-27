@@ -1,0 +1,568 @@
+use super::*;
+use crate::{
+    runner::stand_in::Fixture,
+    runner::tests::{fixture, owner, send},
+    scope_epochs::{Describe, Described, NoAnswer},
+};
+use serde_json::json;
+use std::sync::{atomic::AtomicUsize, Arc, Mutex};
+use subc_protocol::Principal;
+
+fn record_vector(name: &str, body: &serde_json::Value, root: &std::path::Path) {
+    let Some(directory) = std::env::var_os("THALAMUS_FOLLOWS_FOLDER_SAMPLES") else {
+        return;
+    };
+    let directory = std::path::PathBuf::from(directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    let body = serde_json::to_string_pretty(body).unwrap();
+    let mut body = body.replace(root.to_str().unwrap(), "/example/follows-folder");
+    if let Some(incarnation) =
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["incarnation"].as_str()
+    {
+        body = body.replace(incarnation, "inc_00000000000000000000000000000001");
+    }
+    std::fs::write(directory.join(name), body + "\n").unwrap();
+}
+
+fn stored_send(f: &Fixture, reference: &str, id: &str) -> SendRecord {
+    f.runner
+        .store
+        .snapshot(reference, |tx| {
+            tx.send(&json!(["prefrontal-core", id]).to_string())
+        })
+        .unwrap()
+        .unwrap()
+}
+
+async fn start_with_an_old_handoff(follows_folder: bool, changed: bool, queued: bool) {
+    let f = fixture();
+    f.runner.set_follows_folder(follows_folder);
+    let old = tempfile::tempdir().unwrap();
+    let new = tempfile::tempdir().unwrap();
+    let mut route = owner();
+    route.set_folder(old.path());
+    let reference = route.session_ref().unwrap();
+    let daemon = Arc::new(Daemon {
+        answer: Mutex::new(Ok(Described {
+            live: route.stamp.clone(),
+            owner_synced: true,
+        })),
+        questions: AtomicUsize::new(0),
+    });
+    f.runner.daemon_upgrade.scopes.ask_through(daemon.clone());
+
+    let first = f
+        .call(&route, "session.send", send("start a turn", "first"))
+        .await
+        .unwrap();
+    f.handover_finished(&reference).await;
+    f.observe(&reference).await;
+    let mut steer = send("join the old turn", "old-steer");
+    steer["delivery"] = json!("steer");
+    *f.host.hold_next_handoff.lock().unwrap() = true;
+    f.call(&route, "session.send", steer).await.unwrap();
+    f.handover_finished(&reference).await;
+    let receipt = DeliveryId(stored_send(&f, &reference, "old-steer").delivery_id);
+    let assert_old_handoff = || {
+        assert_eq!(
+            f.runner.receipts.record(&receipt).unwrap().unwrap().state,
+            ReceiptState::HandedToHost
+        );
+    };
+    assert_old_handoff();
+
+    let mut next = send("start the next turn", "next");
+    if queued {
+        next["delivery"] = json!(["idle_start"]);
+        f.call(&route, "session.send", next.clone()).await.unwrap();
+        assert!(!f.runner.handed(&stored_send(&f, &reference, "next")));
+    }
+    if changed {
+        route.set_folder(new.path());
+    }
+    route.stamp.as_mut().unwrap().scope_epoch += 1;
+    *daemon.answer.lock().unwrap() = Ok(Described {
+        live: route.stamp.clone(),
+        owner_synced: true,
+    });
+
+    f.host.answer(&f.host.only(), "old turn finished");
+    f.observe(&reference).await;
+    let ended = f
+        .call(&route, "run.result", json!({"run_id": first["run_id"]}))
+        .await
+        .unwrap();
+    assert_eq!(ended["state"], "completed", "{ended}");
+    assert_old_handoff();
+
+    if !queued {
+        let sent = f.call(&route, "session.send", next).await;
+        if changed {
+            let refusal = sent.unwrap_err();
+            assert_eq!(refusal.code, cortexkit_role_llm_runner::errors::TRANSIENT);
+            assert_eq!(
+                refusal.message,
+                "the session isn't ready to start work in its folder"
+            );
+        } else {
+            sent.unwrap();
+        }
+    }
+    for _ in 0..3 {
+        f.handover_finished(&reference).await;
+        f.observe(&reference).await;
+    }
+    if queued || !changed {
+        assert_eq!(
+            f.runner.handed(&stored_send(&f, &reference, "next")),
+            !changed
+        );
+    }
+    assert_old_handoff();
+    let session = f.runner.session(&reference).unwrap().unwrap();
+    assert_eq!(session.launch.project_root, old.path().to_str().unwrap());
+    assert_eq!(f.host.launches.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn follows_folder_direct_send_with_an_unchanged_folder_ignores_an_old_handoff() {
+    for enabled in [false, true] {
+        start_with_an_old_handoff(enabled, false, false).await;
+    }
+}
+
+#[tokio::test]
+async fn follows_folder_queued_start_with_an_unchanged_folder_ignores_an_old_handoff() {
+    for enabled in [false, true] {
+        start_with_an_old_handoff(enabled, false, true).await;
+    }
+}
+
+#[tokio::test]
+async fn follows_folder_direct_send_with_a_new_folder_waits_for_an_old_handoff() {
+    start_with_an_old_handoff(true, true, false).await;
+}
+
+#[tokio::test]
+async fn follows_folder_queued_start_with_a_new_folder_waits_for_an_old_handoff() {
+    start_with_an_old_handoff(true, true, true).await;
+}
+
+struct Daemon {
+    answer: Mutex<Result<Described, NoAnswer>>,
+    questions: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl Describe for Daemon {
+    async fn describe(&self, _: &Principal, _: &str) -> Result<Described, NoAnswer> {
+        self.questions.fetch_add(1, Ordering::Relaxed);
+        self.answer.lock().unwrap().clone()
+    }
+}
+
+fn scope_of(stamp: &ScopeStamp) -> SessionScope {
+    SessionScope {
+        owner: stamp.owner.clone(),
+        scope_ref: stamp.scope_ref.clone(),
+        epoch: stamp.scope_epoch,
+        project_id: stamp.project_id.clone(),
+    }
+}
+
+#[tokio::test]
+async fn follows_folder_keeps_the_newest_epoch_and_uses_it_while_the_owner_is_silent() {
+    let f = fixture();
+    f.runner.set_follows_folder(true);
+    let old = tempfile::tempdir().unwrap();
+    let new = tempfile::tempdir().unwrap();
+    let mut route = owner();
+    route.set_folder(old.path());
+    let older = route.stamp.clone().unwrap();
+    let scope = scope_of(&older);
+    let live = |stamp| {
+        Ok(Described {
+            live: Some(stamp),
+            owner_synced: true,
+        })
+    };
+    let daemon = Arc::new(Daemon {
+        answer: Mutex::new(live(older.clone())),
+        questions: AtomicUsize::new(0),
+    });
+    f.runner.daemon_upgrade.scopes.ask_through(daemon.clone());
+    route.set_folder(new.path());
+    route.stamp.as_mut().unwrap().scope_epoch += 1;
+
+    let (here, mut seen) = f
+        .runner
+        .folder_at_start(Some(&scope), None, Some(&route))
+        .await;
+    assert_eq!(here, FolderRule::Here(new.path().to_str().unwrap().into()));
+    assert_eq!(daemon.questions.load(Ordering::Relaxed), 0);
+    let (here, stale) = f
+        .runner
+        .folder_at_start(Some(&scope), seen.as_ref(), None)
+        .await;
+    assert_eq!(here, FolderRule::Here(new.path().to_str().unwrap().into()));
+    stale.unwrap().remember(&mut seen);
+    assert_eq!(seen.as_ref().unwrap().scope.epoch, older.scope_epoch + 1);
+    *daemon.answer.lock().unwrap() = Err(NoAnswer::Failed);
+    assert_eq!(
+        f.runner
+            .folder_at_start(Some(&scope), seen.as_ref(), None)
+            .await
+            .0,
+        here
+    );
+    assert_eq!(
+        f.runner.folder_at_start(Some(&scope), None, None).await.0,
+        FolderRule::Unknown
+    );
+
+    let mut unstamped = route.stamp.clone().unwrap();
+    unstamped.scope_epoch += 1;
+    unstamped.workdir = None;
+    *daemon.answer.lock().unwrap() = live(unstamped);
+    assert_eq!(
+        f.runner
+            .folder_at_start(Some(&scope), seen.as_ref(), None)
+            .await
+            .0,
+        FolderRule::NoRule
+    );
+    *daemon.answer.lock().unwrap() = Ok(Described {
+        live: None,
+        owner_synced: true,
+    });
+    assert_eq!(
+        f.runner
+            .folder_at_start(Some(&scope), seen.as_ref(), None)
+            .await
+            .0,
+        FolderRule::Ended
+    );
+    let asked = daemon.questions.load(Ordering::Relaxed);
+    f.runner.set_follows_folder(false);
+    assert_eq!(
+        f.runner
+            .folder_at_start(Some(&scope), seen.as_ref(), None)
+            .await
+            .0,
+        FolderRule::NoRule
+    );
+    assert_eq!(daemon.questions.load(Ordering::Relaxed), asked);
+}
+
+#[tokio::test]
+async fn follows_folder_same_send_id_replays_a_direct_refusal_after_the_folder_appears() {
+    let f = fixture();
+    f.runner.set_follows_folder(true);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("project");
+    let mut binding = owner();
+    binding.set_folder(&path);
+    let params = send("used only with a new send id", "refused");
+    let refused = f
+        .call(&binding, "session.send", params.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, INVALID_PARAMS);
+    assert_eq!(
+        refused.detail,
+        Some(json!(WorkdirMissingDetail::new(path.to_str().unwrap())))
+    );
+    record_vector(
+        "direct-refusal.error.json",
+        &json!({"code": refused.code,
+        "message": refused.message, "detail": refused.detail}),
+        dir.path(),
+    );
+    assert!(f
+        .runner
+        .session(&binding.session_ref().unwrap())
+        .unwrap()
+        .is_none());
+    std::fs::create_dir(&path).unwrap();
+    let replayed = f.call(&binding, "session.send", params).await.unwrap_err();
+    assert_eq!(replayed.detail, refused.detail);
+    f.call(
+        &binding,
+        "session.send",
+        send("used only with a new send id", "fresh"),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn follows_folder_checks_queued_send_at_its_own_run_boundary_not_during_the_turn() {
+    let f = fixture();
+    f.runner.set_follows_folder(true);
+    let dir = tempfile::tempdir().unwrap();
+    let absent = dir.path().join("not-a-directory");
+    std::fs::write(&absent, b"this is a file").unwrap();
+    let mut route = owner();
+    route.set_folder(dir.path());
+    let reference = route.session_ref().unwrap();
+    let daemon = Arc::new(Daemon {
+        answer: Mutex::new(Ok(Described {
+            live: route.stamp.clone(),
+            owner_synced: true,
+        })),
+        questions: AtomicUsize::new(0),
+    });
+    f.runner.daemon_upgrade.scopes.ask_through(daemon.clone());
+    f.call(
+        &route,
+        "session.send",
+        send("starts the first run", "first"),
+    )
+    .await
+    .unwrap();
+    f.handover_finished(&reference).await;
+    let session = f.runner.session(&reference).unwrap().unwrap();
+    let host = session.host.unwrap();
+    f.call(&route, "session.send", send("waits its turn", "queued"))
+        .await
+        .unwrap();
+    route.set_folder(&absent);
+    route.stamp.as_mut().unwrap().scope_epoch += 1;
+    *daemon.answer.lock().unwrap() = Ok(Described {
+        live: route.stamp.clone(),
+        owner_synced: true,
+    });
+
+    f.observe(&reference).await;
+    assert_eq!(f.host.launches.lock().unwrap().len(), 1);
+    assert_eq!(daemon.questions.load(Ordering::Relaxed), 0);
+    f.host.answer(&host.id.0, "first answer");
+    for _ in 0..3 {
+        f.observe(&reference).await;
+    }
+    let status = f
+        .call(&route, "session.send_status", json!({"send_id": "queued"}))
+        .await
+        .unwrap();
+    assert_eq!(status["state"], "not_delivered");
+    assert_eq!(status["reason"], REASON_START_REFUSED);
+    assert!(!status.to_string().contains(absent.to_str().unwrap()));
+    for method in ["run.result", "run.status"] {
+        let run = f
+            .call(&route, method, json!({"run_id": status["run_id"]}))
+            .await
+            .unwrap();
+        assert_eq!(run["error"]["class"], "permanent");
+        assert_eq!(run["error"]["provider_code"], INVALID_PARAMS);
+        assert_eq!(
+            run["error"]["detail"],
+            json!(WorkdirMissingDetail::new(absent.to_str().unwrap()))
+        );
+        if method == "run.result" {
+            record_vector("queued.run-result.reply.json", &run, dir.path());
+        }
+    }
+    let head = f.call(&route, "session.head", json!({})).await.unwrap();
+    assert_eq!(head["last_run_error"]["provider_code"], INVALID_PARAMS);
+    assert!(head["last_run_error"].get("detail").is_none());
+    record_vector("queued.send-status.reply.json", &status, dir.path());
+    record_vector("queued.session-head.reply.json", &head, dir.path());
+    let mut subscription = f
+        .runner
+        .subscribe(
+            &route,
+            &json!({"from":
+        cortexkit_role_llm_runner::subscribe::SubscribeFrom::Start}),
+        )
+        .await
+        .unwrap();
+    let frames = f.runner.poll_later(&mut subscription).await.unwrap();
+    let ended = frames
+        .iter()
+        .find(|frame| {
+            frame["event"]["type"] == "run_finished" && frame["event"]["run_id"] == status["run_id"]
+        })
+        .expect("the queued run ended in the session stream");
+    assert!(!ended.to_string().contains(absent.to_str().unwrap()));
+    record_vector("queued.run-finished.frame.json", ended, dir.path());
+}
+
+#[tokio::test]
+async fn follows_folder_starts_in_the_new_folder_even_while_the_old_one_exists() {
+    let f = fixture();
+    f.runner.set_follows_folder(true);
+    let root = tempfile::tempdir().unwrap();
+    let old = root.path().join("old");
+    let new = root.path().join("new");
+    std::fs::create_dir(&old).unwrap();
+    std::fs::create_dir(&new).unwrap();
+    let mut route = owner();
+    route.set_folder(&old);
+    let reference = route.session_ref().unwrap();
+    let first_send = f
+        .call(&route, "session.send", send("first input", "first"))
+        .await
+        .unwrap();
+    f.handover_finished(&reference).await;
+    let first = f.runner.session(&reference).unwrap().unwrap();
+    f.host
+        .answer(&first.host.as_ref().unwrap().id.0, "first answer");
+    f.observe(&reference).await;
+    let ended = f
+        .call(
+            &route,
+            "run.result",
+            json!({"run_id": first_send["run_id"]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ended["state"], "completed", "{ended}");
+    let params = json!({"from_ordinal": 1, "limit": 2});
+    let before = f.call(&route, "session.head", json!({})).await.unwrap();
+    let page_before = f
+        .call(&route, "session.read", params.clone())
+        .await
+        .unwrap();
+
+    route.set_folder(&new);
+    route.stamp.as_mut().unwrap().scope_epoch += 1;
+    f.call(&route, "session.head", json!({})).await.unwrap();
+    assert_eq!(
+        f.host.launches.lock().unwrap().len(),
+        1,
+        "a read does not change folders"
+    );
+    {
+        let (placing, started) = tokio::sync::oneshot::channel();
+        let (placed, resume) = tokio::sync::oneshot::channel();
+        *f.host.pause_next_folder_placement.lock().unwrap() = Some((placing, resume));
+        let sent = f.call(&route, "session.send", send("next input", "next"));
+        tokio::pin!(sent);
+        tokio::select! {
+            sent = &mut sent => panic!("the send answered before the host was moved: {sent:?}"),
+            reached = tokio::time::timeout(std::time::Duration::from_secs(2), started) => {
+                reached.expect("the idle send reached the host placement").unwrap();
+                let _lock = f.runner.try_lock(&reference).expect("placing files holds no chat lock");
+                let record = f.runner.session(&reference).unwrap().unwrap();
+                assert_eq!(record.project_root, old.to_str().unwrap(), "the record changes only after the file is in place");
+                placed.send(()).unwrap();
+            }
+        }
+        sent.await.unwrap();
+    }
+    f.handover_finished(&reference).await;
+    let moved = f.runner.session(&reference).unwrap().unwrap();
+    assert_eq!(moved.project_root, new.to_str().unwrap());
+    assert_eq!(moved.lineage, first.lineage);
+    assert_eq!(moved.incarnation, first.incarnation);
+    assert_eq!(
+        f.host.launches.lock().unwrap().last().unwrap().project_root,
+        new.to_str().unwrap()
+    );
+    f.host.answer(&moved.host.unwrap().id.0, "next answer");
+    f.observe(&reference).await;
+    let after = f.call(&route, "session.head", json!({})).await.unwrap();
+    let page_after = f.call(&route, "session.read", params).await.unwrap();
+    assert_eq!(before["history_version"], after["history_version"]);
+    assert!(after["last_ordinal"].as_u64().unwrap() > before["last_ordinal"].as_u64().unwrap());
+    assert_eq!(page_before["messages"], page_after["messages"]);
+    record_vector("moved.before.session-head.reply.json", &before, root.path());
+    record_vector(
+        "moved.before.session-read.reply.json",
+        &page_before,
+        root.path(),
+    );
+    record_vector("moved.after.session-head.reply.json", &after, root.path());
+    record_vector(
+        "moved.after.session-read.reply.json",
+        &page_after,
+        root.path(),
+    );
+
+    route.set_folder(&old);
+    route.stamp.as_mut().unwrap().scope_epoch += 1;
+    f.call(
+        &route,
+        "session.send",
+        send("back to the first folder", "back"),
+    )
+    .await
+    .unwrap();
+    f.handover_finished(&reference).await;
+    assert_eq!(
+        f.runner.session(&reference).unwrap().unwrap().project_root,
+        old.to_str().unwrap()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn follows_folder_requires_a_directory_the_process_can_open() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let f = fixture();
+    f.runner.set_follows_folder(true);
+    let root = tempfile::tempdir().unwrap();
+    let inaccessible = root.path().join("inaccessible");
+    fs::create_dir(&inaccessible).unwrap();
+    fs::set_permissions(&inaccessible, fs::Permissions::from_mode(0o000)).unwrap();
+    let expected = if fs::read_dir(&inaccessible).is_err() {
+        FolderRule::Missing(inaccessible.to_str().unwrap().into())
+    } else {
+        // A privileged process can open this directory despite its mode bits.
+        FolderRule::Here(inaccessible.to_str().unwrap().into())
+    };
+    let mut route = owner();
+    route.set_folder(&inaccessible);
+    let scope = scope_of(route.stamp.as_ref().unwrap());
+    let (answer, _) = f
+        .runner
+        .folder_at_start(Some(&scope), None, Some(&route))
+        .await;
+    fs::set_permissions(&inaccessible, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(answer, expected);
+}
+
+#[tokio::test]
+async fn follows_folder_does_not_replace_the_host_while_its_turn_is_running() {
+    let f = fixture();
+    f.runner.set_follows_folder(true);
+    let old = tempfile::tempdir().unwrap();
+    let new = tempfile::tempdir().unwrap();
+    let mut route = owner();
+    route.set_folder(old.path());
+    let reference = route.session_ref().unwrap();
+    let sent = f
+        .call(
+            &route,
+            "session.send",
+            send("leave this turn active", "first"),
+        )
+        .await
+        .unwrap();
+    f.handover_finished(&reference).await;
+    f.observe(&reference).await;
+    let _gate = f.runner.send_gate(&reference).await;
+    let mut guard = Some(f.runner.lock(&reference).await);
+    let session = f.runner.session(&reference).unwrap().unwrap();
+    let run = f
+        .runner
+        .store
+        .snapshot(&reference, |tx| {
+            tx.run_state::<RunRecord>(sent["run_id"].as_str().unwrap())
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(run.state, "active");
+    route.set_folder(new.path());
+    route.stamp.as_mut().unwrap().scope_epoch += 1;
+    let checked = f
+        .runner
+        .prepare_workdir(&reference, &mut guard, Some(&route), &session, true)
+        .await
+        .unwrap();
+    assert!(matches!(checked, FolderStart::Waiting));
+    assert_eq!(
+        f.runner.session(&reference).unwrap().unwrap().project_root,
+        old.path().to_str().unwrap()
+    );
+}

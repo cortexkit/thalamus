@@ -291,10 +291,19 @@ impl Runner {
                 Some(lineage) if !retired => tx.entry_catalog(lineage)?.end,
                 _ => 0,
             };
-            let session = json!({"lineage":row.lineage,"lineage_no":row.lineage_no,
+            let mut session = json!({"lineage":row.lineage,"lineage_no":row.lineage_no,
                 "host":row.host,"parked":row.parked,"expired_at":row.expired_at,
                 "ended_reason":row.ended_reason,
                 "render_tags":row.render_tags});
+            if self.follows_folder() {
+                session["project_root"] = tx
+                    .session_projection::<(Value, Value)>(&[
+                        "$.project_root",
+                        "$.launch.project_root",
+                    ])?
+                    .map_or(Value::Null, |(recorded, launch)| json!([recorded, launch]));
+                session["replacing_workdir"] = json!(self.replacing_workdir(reference));
+            }
             Ok((session, tx.transport_seq()?.unwrap_or(0), entries, retired))
         })?;
         Ok(Version {

@@ -94,6 +94,24 @@ pub(crate) mod tests_saved_output_real;
 #[cfg(test)]
 mod tests_server_fallback;
 
+/// Compare each earlier message as sent, without normalizing its JSON or comparing
+/// request-level framing that follows the messages.
+#[cfg(test)]
+pub(crate) fn assert_request_message_prefix(before: &str, after: &str) {
+    #[derive(Deserialize)]
+    struct Request<'a> {
+        #[serde(borrow)]
+        messages: Vec<&'a serde_json::value::RawValue>,
+    }
+    let before: Request<'_> = serde_json::from_str(before).unwrap();
+    let after: Request<'_> = serde_json::from_str(after).unwrap();
+    assert!(!before.messages.is_empty());
+    assert!(after.messages.len() > before.messages.len());
+    for (old, new) in before.messages.iter().zip(after.messages) {
+        assert_eq!(old.get(), new.get());
+    }
+}
+
 pub mod export {
     pub use thalamus_harness_runner::runner::export::*;
     #[cfg(test)]

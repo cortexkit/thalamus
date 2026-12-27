@@ -202,6 +202,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module antigravity::host::tests_real::real_antigravity_ends_a_quota_limited_run",
     "thalamus-harness-module antigravity::host::tests_real::real_antigravity_keeps_the_landing_before_a_quota_refusal",
     "thalamus-harness-module antigravity::host::tests_real::real_antigravity_seals_workspace_and_indexes_hook_and_tool_results",
+    "thalamus-harness-module antigravity::host::tests_real::restored_journal::real_antigravity_follows_folder_then_moves_to_another_computer",
     "thalamus-harness-module antigravity::host::tests_real::real_antigravity_tool_result_sends_only_model_facing_content",
     "thalamus-harness-module antigravity::host::tests_real::real_antigravity_program_only_data_never_reaches_the_model",
     "thalamus-harness-module antigravity::host::tests_real::real_antigravity_saves_the_cut_result_it_sends_and_keeps_it_after_a_restart",
@@ -707,6 +708,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_head::open::tests::agent_streams::real_pi_agent_data_freeze_blocks_send_until_abort",
     "thalamus-harness-module runner::tests_claude_code_real::agent_streams::real_claude_code_agent_data_freeze_blocks_send_until_abort",
     "thalamus-harness-module pi_hosted::tests::real::on_demand::real_pi_moves_between_folders_and_renders_the_same_next_request",
+    "thalamus-harness-module pi_hosted::tests::real::on_demand::real_pi_follows_folder_then_moves_to_another_computer",
     "thalamus-harness-module pi_hosted::tests::real::on_demand::real_pi_move_with_registered_name_preserves_next_request",
     "thalamus-harness-module pi_hosted::tests::real::on_demand::real_pi_rebuilds_after_return_and_renders_the_same_next_request",
     "thalamus-harness-module runner::tests_claude_code_real::agent_streams::real_claude_code_move_preserves_next_request_except_device_id",
@@ -742,6 +744,7 @@ LOCAL_HOST_BINARY = {
     # The same after the computer was lost and its user has another home folder on the new one.
     "thalamus-harness-module runner::tests_claude_code_real::agent_streams::real_claude_code_session_comes_back_on_another_computer",
     "thalamus-harness-module runner::tests_claude_code_real::agent_streams::real_claude_code_moved_session_comes_back_on_another_computer",
+    "thalamus-harness-module runner::tests_claude_code_real::agent_streams::real_claude_code_follows_folder_then_moves_to_another_computer",
     "thalamus-harness-module runner::tests_opencode2_real::agent_streams::real_opencode2_session_comes_back_on_another_computer",
     "thalamus-harness-module runner::tests_opencode2_real::agent_streams::real_restore_keeps_both_local_opencode_and_claude_chats",
     "thalamus-harness-module runner::tests_opencode2_real::agent_streams::real_opencode2_moved_session_comes_back_on_another_computer",
@@ -814,6 +817,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::plan_mid_run::real_opencode2_mid_run_plan_waits_when_the_first_change_is_in_the_lookback",
     "thalamus-harness-module runner::tests_opencode2_real::plan_mid_run::real_opencode2_mid_run_plan_applies_at_the_next_view_even_when_it_keeps_history",
     "thalamus-harness-module runner::tests_opencode2_real::plan_note_undo::real_opencode2_plan_note_undo_preserves_the_request_prefix",
+    "thalamus-harness-module runner::tests_opencode2_real::agent_streams::real_opencode2_follows_folder_then_moves_to_another_computer",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_route_without_a_note_form_holds_system_and_tool_changes",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_model_change_applies_a_waiting_plan_change",
     # A waiting change that adds a tool installs at a run's first request: admission registers it.

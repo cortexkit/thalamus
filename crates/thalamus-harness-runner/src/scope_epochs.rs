@@ -91,7 +91,7 @@ pub(crate) trait Sessions: Send + Sync {
     /// same work. `None` leaves the sessions as they are.
     fn later(&self, refused: &SessionScope, stamp: &ScopeStamp) -> Option<SessionScope>;
     /// Record `later` for the sessions of the scope and for their live runs.
-    async fn follow(&self, later: &SessionScope);
+    async fn follow(&self, later: &SessionScope, stamp: &ScopeStamp);
     /// The live runs that `refused`, or an earlier epoch of it, is recorded for.
     fn live_runs(&self, refused: &SessionScope) -> Vec<LiveRun>;
     /// End `run`, whose scope has ended.
@@ -189,7 +189,11 @@ impl ScopeEpochs {
         (live || described.owner_synced).then_some(live)
     }
 
-    async fn described(&self, owner: &Principal, scope_ref: &str) -> Result<Described, NoAnswer> {
+    pub(crate) async fn described(
+        &self,
+        owner: &Principal,
+        scope_ref: &str,
+    ) -> Result<Described, NoAnswer> {
         let describe = self
             .describe
             .read()
@@ -325,6 +329,12 @@ impl ScopeEpochs {
         Noted::Asked(state.answered.subscribe())
     }
 
+    /// An accepted prompt cannot start while its scope has no live epoch. Use the
+    /// same wait and ending as a route refused because its scope ended.
+    pub(crate) fn start_waits_for_live(self: &Arc<Self>, scope: &SessionScope) {
+        self.note_refusal(scope);
+    }
+
     /// Ask about one scope for as long as something wants a route under it.
     async fn watch(self: Arc<Self>, key: Key) {
         while let Some((next, wake)) = self.next_look(&key) {
@@ -421,8 +431,8 @@ impl ScopeEpochs {
             live_epoch = live.map(|stamp| stamp.scope_epoch), answered = answer.is_ok(),
             owner_synced, followed = later.is_some(),
             "asked the daemon which epoch of a scope is live");
-        if let (Some(later), Some(sessions)) = (&later, &sessions) {
-            let mut follow = std::pin::pin!(sessions.follow(later));
+        if let (Some(later), Some(sessions), Some(stamp)) = (&later, &sessions, live) {
+            let mut follow = std::pin::pin!(sessions.follow(later, stamp));
             let recorded = timeout(RECORD_WAIT, &mut follow).await.is_ok();
             self.answered(key, Some(later.clone()), true);
             if !recorded {
@@ -512,7 +522,7 @@ impl Sessions for FollowedEpochs {
         crate::runner::newer_scope(Some(refused), Some(stamp))
             .filter(|later| later.epoch > refused.epoch)
     }
-    async fn follow(&self, later: &SessionScope) {
+    async fn follow(&self, later: &SessionScope, _stamp: &ScopeStamp) {
         self.0.lock().unwrap().push(later.epoch);
     }
     fn live_runs(&self, _: &SessionScope) -> Vec<LiveRun> {

@@ -44,9 +44,10 @@ impl Sessions for Runner {
             .then_some(later)
     }
 
-    async fn follow(&self, later: &SessionScope) {
+    async fn follow(&self, later: &SessionScope, stamp: &ScopeStamp) {
         for session in self.store.scope_sessions(later).unwrap_or_default() {
-            self.follow_live_epoch(&session.session_ref, later).await;
+            self.follow_live_epoch(&session.session_ref, later, stamp)
+                .await;
         }
     }
 

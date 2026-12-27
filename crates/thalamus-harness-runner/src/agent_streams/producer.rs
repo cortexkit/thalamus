@@ -69,6 +69,10 @@ pub struct Head {
 #[async_trait::async_trait]
 pub trait Heads: Send + Sync {
     async fn heads(&self) -> Result<Vec<Head>, crate::Error>;
+
+    fn follows_folder(&self) -> bool {
+        false
+    }
 }
 
 /// What the producer asks the hosts: OpenCode 2's public session info and the version of
@@ -1065,6 +1069,16 @@ impl Task {
             }
             match self.streams.get_mut(&head.session_ref) {
                 Some(stream) => {
+                    if self.heads.follows_folder()
+                        && head.harness == crate::runner::host::PI
+                        && stream.head.project_root != head.project_root
+                    {
+                        // Pi may change only the first line at the same file path and
+                        // byte length. Compare the prefix even when its tail still fits.
+                        stream.dirty = true;
+                        stream.full_scan = true;
+                        stream.head.project_root.clone_from(&head.project_root);
+                    }
                     if matches!((&stream.head.source, &head.source),
                         (Source::File { path: old }, Source::File { path: new })
                         | (Source::Journal { file: old, .. }, Source::Journal { file: new, .. })
@@ -2045,6 +2059,12 @@ impl RunnerHeads {
 
 #[async_trait::async_trait]
 impl Heads for RunnerHeads {
+    fn follows_folder(&self) -> bool {
+        self.runner
+            .upgrade()
+            .is_some_and(|runner| runner.follows_folder())
+    }
+
     async fn heads(&self) -> Result<Vec<Head>, crate::Error> {
         let Some(runner) = self.runner.upgrade() else {
             return Ok(Vec::new());

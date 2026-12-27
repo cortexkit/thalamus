@@ -4,7 +4,31 @@ use super::*;
 use crate::runner::host::same_folder;
 
 impl Opencode2Host {
-    /// Move the session `native`, which has never run here, to `folder` on the server. The move
+    pub(super) async fn move_recorded_session(
+        &self,
+        session: &crate::runner::SessionRecord,
+        folder: &std::path::Path,
+    ) -> Result<crate::runner::host::FolderPlacement, crate::Error> {
+        use crate::runner::{host::FolderPlacement, store::harness_content::ContentLocator};
+        let Some(ContentLocator::Opencode2 {
+            session: native, ..
+        }) = &session.content
+        else {
+            return Err("the record names no OpenCode session".into());
+        };
+        let folder = folder.to_str().ok_or("the working folder isn't UTF-8")?;
+        self.server_for_content(session.content.as_ref())?
+            .put_in_folder(native, folder)
+            .await
+            .map_err(|why| why.to_string())?;
+        Ok(FolderPlacement {
+            place: None,
+            journal_header_bytes: None,
+            after_commit: None,
+        })
+    }
+
+    /// Move the idle session `native` to `folder` on the server. The move
     /// stores a message that the model sees, so a session that is there already isn't moved.
     pub(super) async fn put_in_folder(&self, native: &str, folder: &str) -> Result<(), Value> {
         let _activity = self.activity();

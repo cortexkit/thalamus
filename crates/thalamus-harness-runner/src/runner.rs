@@ -71,6 +71,7 @@ pub mod from_backup;
 pub(crate) use send::newer_scope;
 pub(crate) mod hold;
 pub use hold::OP as SESSION_HOLD;
+mod follows_folder;
 pub mod host_journal;
 pub mod host_parts;
 pub mod host_retry;
@@ -2211,6 +2212,8 @@ impl Cursor {
 pub struct SessionRecord {
     pub harness: String,
     pub project_root: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    live_folder: Option<follows_folder::EpochFolder>,
     pub session: String,
     pub lineage: String,
     pub lineage_no: u64,
@@ -2889,6 +2892,7 @@ pub struct Runner {
     /// that takes a member which it doesn't declare misleads its callers.
     plan_waits: std::sync::atomic::AtomicBool,
     spend_check_waits: std::sync::atomic::AtomicBool,
+    follows_folder: std::sync::atomic::AtomicBool,
     turn_end_stamps: std::sync::atomic::AtomicBool,
     session_holds: std::sync::atomic::AtomicBool,
     spend_limit_refusals: std::sync::atomic::AtomicBool,
@@ -3356,6 +3360,7 @@ impl Runner {
             plan_looks: Default::default(),
             plan_waits: Default::default(),
             spend_check_waits: Default::default(),
+            follows_folder: Default::default(),
             turn_end_stamps: Default::default(),
             session_holds: Default::default(),
             spend_limit_refusals: Default::default(),
@@ -4101,7 +4106,9 @@ impl Runner {
         if method == ops::SESSION_SEND {
             // Boxed: held in place, both would add to the stack of every request.
             Box::pin(self.check_reasoning_mode(binding.harness(), &params)).await?;
-            Box::pin(self.check_owned(binding)).await?;
+            if !self.follows_folder() {
+                Box::pin(self.check_owned(binding)).await?;
+            }
         }
         if matches!(
             method,

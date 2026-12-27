@@ -150,7 +150,7 @@ impl Server for WatchedReturnServer {
 }
 
 async fn opencode_move_and_return(rebuild_reader: Option<RebuildReader>, named: bool) {
-    opencode_move_with_backup(rebuild_reader, named, None).await;
+    opencode_move_with_backup(rebuild_reader, named, None, false).await;
 }
 
 use crate::agent_streams::round_trip::RestoreStory;
@@ -162,6 +162,7 @@ async fn real_opencode2_restored_open_copy_allows_the_move_back() {
         Some(RebuildReader::Absent),
         false,
         Some(RestoreStory::WasOpen),
+        false,
     )
     .await;
 }
@@ -173,14 +174,22 @@ async fn real_opencode2_restored_closed_copy_opens_with_its_new_history() {
         Some(RebuildReader::Absent),
         false,
         Some(RestoreStory::WasClosed),
+        false,
     )
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_follows_folder_then_moves_to_another_computer() {
+    opencode_move_with_backup(None, false, None, true).await;
 }
 
 async fn opencode_move_with_backup(
     rebuild_reader: Option<RebuildReader>,
     named: bool,
     story: Option<RestoreStory>,
+    follows_folder: bool,
 ) {
     use crate::agent_data::receive::{test_root, Receiver, TestInventory};
     use crate::agent_streams::{
@@ -220,10 +229,11 @@ async fn opencode_move_with_backup(
         stamp.project_id = Some("the-project".into());
         binding
     };
-    let from = binding(&source);
+    let mut from = binding(&source);
     let to = binding(&receiver);
     let reference = from.session_ref().unwrap();
-    let name = named.then_some(from.identity.session.as_str());
+    let name = named.then(|| from.identity.session.clone());
+    let name = name.as_deref();
     assert_eq!(to.session_ref().unwrap(), reference);
     let folder = to.project_root().unwrap();
     assert_ne!(from.project_root().unwrap(), folder);
@@ -301,7 +311,38 @@ async fn opencode_move_with_backup(
             .await;
         assert_eq!(reply["state"], "completed", "{reply}");
         check_move_ride(&source.runner, &from, "in-window").await;
-        cut_before_last_ride(&source, &reference);
+        if !follows_folder {
+            cut_before_last_ride(&source, &reference);
+        }
+    }
+    if follows_folder {
+        let history = json!({"from_ordinal": 1, "limit": 4});
+        let before = source.call(&from, "session.read", history.clone()).await;
+        let prior = sent_with(&source, "Check again.");
+        let folder = from
+            .project_root()
+            .unwrap()
+            .with_file_name("renamed-project");
+        std::fs::rename(from.project_root().unwrap(), &folder).unwrap();
+        from.set_folder(&folder);
+        from.stamp.as_mut().unwrap().scope_epoch += 1;
+        source.runner.set_follows_folder(true);
+        let prompt = "The project moved on this computer.";
+        let done = source
+            .turn(&from, json!({"prompt": prompt, "send_id": "renamed"}))
+            .await;
+        assert_eq!(done["state"], "completed", "{done}");
+        let current = native(&source, &reference);
+        let client = source_host.running_client().await.unwrap();
+        let info = client.session(&current).await.unwrap().unwrap();
+        assert_eq!(info["location"]["directory"], folder.to_str().unwrap());
+        let after = source.call(&from, "session.read", history).await;
+        assert_eq!(after["messages"], before["messages"]);
+        let next = sent_with(&source, prompt);
+        super::super::assert_request_message_prefix(&prior, &next);
+        if with_rides {
+            cut_before_last_ride(&source, &reference);
+        }
     }
     assert!(crate::agent_streams::is_agent_head(
         &source.runner.session(&reference).unwrap().unwrap()

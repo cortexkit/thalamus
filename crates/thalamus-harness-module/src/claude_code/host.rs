@@ -36,7 +36,7 @@ use async_trait::async_trait;
 use serde_json::{json, value::RawValue, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
@@ -3242,6 +3242,15 @@ impl Host for ClaudeCodeHost {
         project: &std::path::Path,
     ) -> Result<ChatPlace, (String, String)> {
         self.returned_place(reference, session, project)
+    }
+
+    async fn move_workdir(
+        &self,
+        _reference: &str,
+        session: &SessionRecord,
+        folder: &Path,
+    ) -> Result<crate::runner::host::FolderPlacement, crate::Error> {
+        self.link_journal_for_move(session, folder).await
     }
 
     fn before_restored_file_replacement(
