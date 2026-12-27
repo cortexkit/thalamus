@@ -3,7 +3,7 @@ use super::{runs_sample::rows, *};
 fn bill(id: &str, choice_marked: bool, plugin_repeats: bool, kind: &str, outcome: &str) -> Report {
     let mut wire = json!({
         "kind":"billing", "attempt_id":id, "request_kind":kind,
-        "credential_id":"example-login", "account_id":"example-plan",
+        "credential_id":"chatgpt:openai:example", "account_id":"example-plan",
         "provider":"openai", "model":"example-model", "outcome":outcome,
         "attempt":1, "charge_basis":"subscription_included",
         "usage":{"input":13,"output":2},
@@ -100,7 +100,10 @@ fn payer_paid_credits_records_attempts() {
         } else {
             Row::row_less(&report, "opencode", "synthetic-head", "failed_before_row")
         };
-        row.admission_id = Some("synthetic-admission".into());
+        // On OpenCode only the stored reply's own row names the admission.
+        if outcome == "completed" {
+            row.admission_id = Some("synthetic-admission".into());
+        }
         assert_eq!(payer.insert(&[row]).unwrap(), 1);
     }
 
@@ -128,11 +131,51 @@ fn payer_paid_credits_records_attempts() {
         .unwrap();
     assert_eq!(store.payer_drain(&payer).unwrap(), 1);
 
+    let on_the_key = |mut report: Report| {
+        report.credential_id = "apikey:openai:example".into();
+        report.provider = "openai-platform".into();
+        report.account_id = None;
+        report.charge_basis = Some("metered_api".into());
+        report
+    };
     let mut question = bill("07-side-question", true, true, "primary", "completed");
     question.admission_id = Some("synthetic-fork-admission".into());
     let mut row = Row::row_less(&question, "opencode", "synthetic-child", "fork_answer");
     row.admission_id.clone_from(&question.admission_id);
     assert_eq!(payer.insert(&[row]).unwrap(), 1);
+
+    // The marked login was refused, and the same step went out again on a key. The same
+    // happened to a side question. Each attempt names what it was sent on.
+    for (id, session, admission) in [
+        ("08-login-refused", "synthetic-head", "synthetic-admission"),
+        (
+            "10-side-question-login-refused",
+            "synthetic-child",
+            "synthetic-second-fork-admission",
+        ),
+    ] {
+        let report = bill(id, true, true, "primary", "failed");
+        let mut row = Row::row_less(&report, "opencode", session, "failed_before_row");
+        if session == "synthetic-child" {
+            row.admission_id = Some(admission.into());
+        }
+        assert_eq!(payer.insert(&[row]).unwrap(), 1);
+        let mut row = if session == "synthetic-head" {
+            let report = on_the_key(bill("09-on-a-key", false, true, "primary", "completed"));
+            Row::main(
+                &report,
+                "opencode",
+                session,
+                Some("entry-09-on-a-key".into()),
+            )
+        } else {
+            let id = "11-side-question-on-a-key";
+            let report = on_the_key(bill(id, false, true, "primary", "completed"));
+            Row::row_less(&report, "opencode", session, "fork_answer")
+        };
+        row.admission_id = Some(admission.into());
+        assert_eq!(payer.insert(&[row]).unwrap(), 1);
+    }
 
     let records = record_rows(payer.store());
     assert_eq!(
@@ -140,7 +183,19 @@ fn payer_paid_credits_records_attempts() {
             .iter()
             .map(|record| record["paid_credits"].as_i64())
             .collect::<Vec<_>>(),
-        [Some(1), Some(1), None, Some(1), None, Some(1), Some(1)]
+        [
+            Some(1),
+            Some(1),
+            None,
+            Some(1),
+            None,
+            Some(1),
+            Some(1),
+            Some(1),
+            None,
+            Some(1),
+            None
+        ]
     );
     assert!(records
         .iter()
@@ -176,10 +231,21 @@ fn payer_paid_credits_records_attempts() {
         let folder = if output == "1" {
             folder
         } else {
-            std::path::PathBuf::from(output)
+            std::path::PathBuf::from(&output)
         };
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("payer-records.json"), recorded).unwrap();
+        // The store itself, for a reader that opens one. It isn't kept in the repository.
+        if output != "1" {
+            let copy = folder.join("payer.db");
+            payer
+                .store()
+                .with_conn(|conn| {
+                    conn.execute("VACUUM INTO ?1", [copy.to_str().unwrap()])
+                        .map(drop)
+                })
+                .unwrap();
+        }
     } else {
         assert_eq!(
             recorded,

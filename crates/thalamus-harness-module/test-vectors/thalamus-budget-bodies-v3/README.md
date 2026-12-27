@@ -6,9 +6,10 @@ two members that name the turn.
 
 `requests.json` holds the bodies by name:
 
-- `step`: the question before a main step of a turn. `run_id` is the turn, the same value that
-  `turn_ended` and the payer rows have as `turn_id`. It is the same when the paused turn asks
-  again, after a pause and after a restart.
+- `step`: the question before a main step of a turn. `run_id` is the run's own id: the same
+  text as `payer_record.run_id` and as the `run_id` header of `turn_started` and `turn_ended`. It is
+  not `turn_id`, which is made from the session and the run. It stays the same when the paused turn
+  asks again, after a pause and after a restart.
 - `release-of-an-ended-turn`: the hold goes back because the turn is over. `ended_run_id` names it.
   A hold that goes back while its turn goes on is released without this member, as in v1.
 - `warm`: the question before a request that only keeps the prompt cache warm. It belongs to no
