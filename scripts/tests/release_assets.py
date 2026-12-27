@@ -21,7 +21,7 @@ from scripts.release import assets, check_windows_pe
 BINARY = "ck-thalamus-harness"
 VERSION = "0.1.0"
 MACOS = "darwin-arm64"
-APP = "Code Tools.app"
+APP = "Agent Foundational Toolkit.app"
 APP_BINARY = f"{APP}/Contents/MacOS/{BINARY}"
 APP_NOTICES = f"{APP}/Contents/Resources/THIRD-PARTY-NOTICES.md"
 UNIX_TARGETS = [MACOS, "linux-x64", "linux-arm64"]
@@ -277,9 +277,9 @@ print({version!r})
 
     def test_macos_verification_and_assembly_refuse_wrong_app_layout(self):
         for defect, message in (
-            ("bare program", r"only Code Tools\.app; found .*ck-thalamus-harness"),
-            ("file beside app", r"only Code Tools\.app; found .*extra\.txt"),
-            ("wrong app", r"only Code Tools\.app; found .*Wrong\.app"),
+            ("bare program", r"only Agent Foundational Toolkit\.app; found .*ck-thalamus-harness"),
+            ("file beside app", r"only Agent Foundational Toolkit\.app; found .*extra\.txt"),
+            ("wrong app", r"only Agent Foundational Toolkit\.app; found .*Wrong\.app"),
             ("missing notices", r"missing .*Resources/THIRD-PARTY-NOTICES\.md"),
             ("empty notices", r"Resources/THIRD-PARTY-NOTICES\.md must be nonempty"),
             ("linked notices", r"Resources/THIRD-PARTY-NOTICES\.md must be a regular file"),

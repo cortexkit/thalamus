@@ -387,7 +387,7 @@ pub(super) fn write_samples(dir: &Path, readme: &str, samples: &[(&str, &Value, 
     std::fs::write(dir.join("SHA256SUMS"), sums).unwrap();
 }
 
-/// An automatic message, sent as Code Tools sends a finished command, starts a turn on an
+/// An automatic message, sent as Agent Foundational Toolkit sends a finished command, starts a turn on an
 /// idle session. The readers see that it is one, and not the person's words, while the
 /// agent got only its text.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

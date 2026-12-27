@@ -201,7 +201,7 @@ jobs:
       - name: Build, sign and notarize the macOS app
         if: runner.os == 'macOS'
         id: macos-app
-        uses: &macos-module-app cortexkit/commons/.github/actions/macos-module-app@43dd56f680310f2eef22b11b272d2497ef17caf0
+        uses: &macos-module-app cortexkit/commons/.github/actions/macos-module-app@2a49da2d650073a1203fb91aca8564516220c415
         with:
           mode: build
           module-id: thalamus-harness

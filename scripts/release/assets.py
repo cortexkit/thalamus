@@ -40,7 +40,7 @@ TRIPLES = {
 # The license texts of everything in the archive, written by the shared
 # `third-party-notices` action before packaging and checked by it afterwards.
 NOTICES = "THIRD-PARTY-NOTICES.md"
-MACOS_APP = "Code Tools.app"
+MACOS_APP = "Agent Foundational Toolkit.app"
 MACOS_BINARY = f"{MACOS_APP}/Contents/MacOS/{BINARY}"
 MACOS_NOTICES = f"{MACOS_APP}/Contents/Resources/{NOTICES}"
 # The macos-module-app action checks the signature, notarization ticket and bundle metadata on macOS.

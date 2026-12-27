@@ -16,7 +16,7 @@ A map of the repository, where new code belongs, and the checks a change must pa
 | `tests/support/` | Test helpers shared across crates. |
 | `docs/` | Public contracts and operator guides, one topic per file. |
 | `.github/workflows/ci.yml` | The CI job. |
-| `.github/workflows/release.yml` | The GitHub release workflow (builds, uses the shared `macos-module-app` action to package and check the signed and notarized `Code Tools.app`, and publishes release assets; see [deploy and roll back](docs/deploy-and-rollback.md#github-releases)). |
+| `.github/workflows/release.yml` | The GitHub release workflow (builds, uses the shared `macos-module-app` action to package and check the signed and notarized `Agent Foundational Toolkit.app`, and publishes release assets; see [deploy and roll back](docs/deploy-and-rollback.md#github-releases)). |
 
 ## Crates
 

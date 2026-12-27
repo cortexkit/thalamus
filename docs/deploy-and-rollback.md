@@ -19,7 +19,7 @@ tests in a job beside its build, and the version's files count only when both ar
 green. On Linux, x86-64 and arm64 each build on their own
 architecture with pinned cargo-zigbuild and Zig, targeting glibc 2.28. Before
 packaging, the workflow rejects binaries that require a newer glibc. On macOS,
-the shared `macos-module-app` action signs `Code Tools.app` (`io.cortexkit.code-tools`)
+the shared `macos-module-app` action signs `Agent Foundational Toolkit.app` (`io.cortexkit.code-tools`)
 with a Developer ID Application certificate, the hardened runtime and no
 entitlements. It notarizes the app, staples the ticket and checks the finished ZIP.
 The workflow checks third-party notices and runs the extracted executable on every
@@ -52,9 +52,9 @@ if configuring a loader, copy it from the plugin's nested `loader/` folder
 (`opencode2-plugin/thalamus/loader/` or `pi-extension/thalamus/loader/`) to the
 configured loader path. No `node_modules` or test data ships in the ZIP.
 
-`ck-thalamus-harness-darwin-arm64.zip` contains only `Code Tools.app`. Its executable
-is at `Code Tools.app/Contents/MacOS/ck-thalamus-harness` and its notices at
-`Code Tools.app/Contents/Resources/THIRD-PARTY-NOTICES.md`. The executable carries
+`ck-thalamus-harness-darwin-arm64.zip` contains only `Agent Foundational Toolkit.app`. Its executable
+is at `Agent Foundational Toolkit.app/Contents/MacOS/ck-thalamus-harness` and its notices at
+`Agent Foundational Toolkit.app/Contents/Resources/THIRD-PARTY-NOTICES.md`. The executable carries
 the three host trees and writes them out for automatically managed hosts when needed.
 For a manually configured host, stage its tree from the release commit (§3.1).
 Use the intact app to stage, install or roll back the macOS release: copying out,
