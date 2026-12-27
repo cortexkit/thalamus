@@ -608,6 +608,60 @@ async fn app_harness_move_broca_resolves_a_left_behind_message_from_a_parked_exp
     assert_eq!(f.host.point_reads.load(Ordering::SeqCst), after_live);
 }
 
+/// A summary of the source can end at a message that a restart left behind: the reply that it
+/// cut off, or the module's prompt after it. The new harness gets neither, but the list has to
+/// name both, or the provider finds no message at the summary's end.
+#[tokio::test]
+async fn app_harness_move_forward_names_what_a_restart_left_behind() {
+    let (f, owner, mut request) = app_source(false).await;
+    let reference = &request.session_ref;
+    let before = request.through_mid.clone().unwrap();
+    let [cut, resumed] = ["1-cut", "2-resumed"].map(|end| format!("{before}-{end}"));
+    f.runner.set_resume_after_restart(true);
+    for left in [&cut, &resumed] {
+        f.runner
+            .exclude_host_message(reference, left)
+            .await
+            .unwrap();
+    }
+    f.host
+        .push(json!({"id":cut,"type":"assistant","time":{"created":5},
+        "content":[{"type":"text","text":"HALF-AN-ANSWER"}]}));
+    f.host
+        .push(json!({"id":resumed,"type":"user","time":{"created":6},"text":"RESUME-PROMPT"}));
+    f.host.answer(&f.host.only(), "Newest answer");
+    f.observe(reference).await;
+    let newest = f.runner.newest_stored_mid(reference).unwrap().unwrap();
+    request.through_mid = Some(newest.clone());
+
+    freeze(&f, &owner, false, "").await;
+    call(&f, &owner, TRANSLATE, params(&request), "")
+        .await
+        .unwrap();
+    let artifacts = f.runner.test_move_artifacts(reference);
+    let read = |name: &str| std::fs::read_to_string(artifacts[name].as_str().unwrap()).unwrap();
+    let list: Value = serde_json::from_str(&read("move_list")).unwrap();
+    let rows: Vec<_> = list["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| json!([row["source_entry"], row["source_mid"], row["entry"]]))
+        .collect();
+    assert_eq!(rows.len(), 5, "{list}");
+    assert_eq!(
+        rows[1..],
+        [
+            json!([2, before, 2]),
+            json!([3, cut, null]),
+            json!([4, resumed, null]),
+            json!([5, newest, 3]),
+        ]
+    );
+    let journal = read("file");
+    assert!(!journal.contains("HALF-AN-ANSWER") && !journal.contains("RESUME-PROMPT"));
+    call(&f, &owner, ABORT, json!({}), "").await.unwrap();
+}
+
 async fn translate_forward_runner_send(merge: bool) -> (Value, String, String) {
     let (f, owner, request) = app_opencode_with_runner_send(merge).await;
     freeze(&f, &owner, false, "").await;

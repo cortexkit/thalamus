@@ -1303,7 +1303,14 @@ async fn a_send_whose_history_cannot_be_read_waits_for_its_host_and_goes_out_lat
     rig.host.cannot_start.store(false, Ordering::SeqCst);
     let delivered = || rig.send_of(&reference, &sent["run_id"]).delivered.is_some();
     while !delivered() {
-        assert!(tokio::time::Instant::now() < deadline, "never went out");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "never went out: {:?}, intake {}, reads {}, of the history {}",
+            rig.send_of(&reference, &sent["run_id"]),
+            rig.intake_running(),
+            rig.host.intake_reads.load(Ordering::SeqCst),
+            rig.held().len()
+        );
         rig.runner.observe_for_test(&reference).await;
         tokio::time::sleep(Duration::from_millis(10)).await;
     }

@@ -372,6 +372,17 @@ impl<'a, W: Write> Destination<'a, W> {
         Ok(())
     }
 
+    /// Name a message that a restart left behind, which the destination doesn't get. The
+    /// source's provider may end a summary at it, so it must find its number in the list.
+    fn push_left_behind(&mut self, ordinal: u64, row: &Value) -> Result<(), Refusal> {
+        let source = mapping::Source {
+            mid: row["id"].as_str().unwrap_or_default().to_owned(),
+            ordinal: Some(ordinal),
+        };
+        // A row without a type holds no part of the conversation for any destination.
+        self.push(source, Some(row), BTreeMap::new(), Default::default())
+    }
+
     /// Take one row of the pivot that every source is turned into. A source that makes its rows
     /// itself pushes nothing else ([`source`]).
     fn row(&mut self, row: mapping::Row) -> Result<(), Refusal> {
@@ -2008,7 +2019,12 @@ impl Runner {
         };
         let mut left = match border {
             Some(border) => self.left_behind(reference, head, &line, border).await?,
-            None => Vec::new(),
+            // The older list names a message that isn't moved by its id and number alone.
+            None => line
+                .left_after(0)
+                .into_iter()
+                .map(|(before, ordinal, mid)| (before, ordinal, json!({"id": mid})))
+                .collect(),
         }
         .into_iter()
         .peekable();
@@ -2096,12 +2112,15 @@ impl Runner {
                     mid: entry.mid.clone(),
                     ordinal: line.mapped(entry.ordinal),
                 };
-                if let Some(detail) = destination.detail() {
-                    while let Some((_, ordinal, row)) =
-                        left.next_if(|(before, ..)| *before <= entry.ordinal)
-                    {
-                        detail.source(ordinal, Arc::new(row))?;
+                while let Some((_, ordinal, row)) =
+                    left.next_if(|(before, ..)| *before <= entry.ordinal)
+                {
+                    match destination.detail() {
+                        Some(detail) => detail.source(ordinal, Arc::new(row))?,
+                        None => destination.push_left_behind(ordinal, &row)?,
                     }
+                }
+                if let Some(detail) = destination.detail() {
                     if let (Some(ordinal), Some(body)) = (source.ordinal, &body) {
                         detail.source(ordinal, body.clone())?;
                     }

@@ -368,7 +368,7 @@ async fn restored_move_undo_leaves_a_switch_begun_after_new_messages() {
         call(&rig.runner, &owner, ABORT, late).await.unwrap(),
         json!({})
     );
-    assert!(rig.runner.is_held(&rig.key));
+    assert!(rig.runner.check_move_intake(&rig.key).is_err());
 }
 
 /// The chat went on in its new harness, and something is at work there. The undo of the
