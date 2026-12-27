@@ -10894,8 +10894,9 @@ async fn real_opencode2_adoption_starts_a_dormant_server_and_reads_imported_hist
     tokio::time::timeout(std::time::Duration::from_secs(90), async {
         loop {
             let head = rig.call(&binding, "session.head", json!({})).await;
+            // OpenCode closes the imported turn with a row of its own from 2.6 on.
             if head.get("history_intake").is_none()
-                && rig.runner.stored_mids(&reference).unwrap().len() == SIZE
+                && rig.runner.stored_mids(&reference).unwrap().len() >= SIZE
             {
                 break;
             }
@@ -10904,7 +10905,9 @@ async fn real_opencode2_adoption_starts_a_dormant_server_and_reads_imported_hist
     })
     .await
     .expect("adopt did not start the server and finish storing the imported history");
-    assert_eq!(rig.runner.stored_mids(&reference).unwrap(), expected);
+    let stored = rig.runner.stored_mids(&reference).unwrap();
+    assert_eq!(stored[..SIZE], expected);
+    assert_eq!(stored, server_message_ids(&rig, id));
 
     let setups_before = mc.calls_to("compaction.setup").len();
     tokio::time::timeout(std::time::Duration::from_secs(2), async {

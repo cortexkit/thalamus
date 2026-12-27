@@ -624,9 +624,10 @@ async fn app_harness_move_forward_names_what_a_restart_left_behind() {
             .await
             .unwrap();
     }
-    f.host
-        .push(json!({"id":cut,"type":"assistant","time":{"created":5},
-        "content":[{"type":"text","text":"HALF-AN-ANSWER"}]}));
+    f.host.push(
+        json!({"id":cut,"type":"assistant","time":{"created":5,"completed":5},
+        "content":[{"type":"text","text":"HALF-AN-ANSWER"}]}),
+    );
     f.host
         .push(json!({"id":resumed,"type":"user","time":{"created":6},"text":"RESUME-PROMPT"}));
     f.host.answer(&f.host.only(), "Newest answer");
