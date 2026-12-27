@@ -1,6 +1,6 @@
-use super::spend_check::{BudgetDenial, Question, SpendPause, SpendPauseRef, Stop};
+use super::spend_check::{BudgetDenial, Question, SpendPause, SpendPauseRef, Stop, VerdictPause};
 use super::*;
-use crate::routing::{Choice, PlacedHold, Reasked, ReaskedChoice, Relay, VERDICT_WAIT};
+use crate::routing::{Choice, PlacedHold, Placement, Reasked, ReaskedChoice, Relay, VERDICT_WAIT};
 use cortexkit_role_budget::{SpendLimitReached, Verdict};
 use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
@@ -527,6 +527,58 @@ enum Answer {
     Routing(Box<ReaskedChoice>),
 }
 
+/// Repeat the step's question, on the hold that the budget owner has for the run now.
+async fn ask_owner(relay: &Relay, run: &RunRecord, pause: &VerdictPause) -> Answer {
+    let scope = run.scope.as_ref();
+    let soon = || tokio::time::Instant::now() + VERDICT_WAIT;
+    let mut question = pause.question.clone();
+    let mut other = None;
+    if let Some(hold) = &run.budget_hold {
+        match relay.placed_hold(scope, &hold.admission_id, soon()).await {
+            Placement::Kept(kept) if kept.hold_id != hold.hold_id => {
+                question = question.on_hold(&kept.hold_id);
+                other = Some(kept);
+            }
+            Placement::Kept(_) | Placement::NotKept => {}
+            Placement::NoAnswer => return Answer::None,
+        }
+    }
+    let answer = relay
+        .budget_verdict(scope, &run.run_id, &question, run.refuses_limit, soon())
+        .await;
+    let denied = |spend_limit, budget_verdict| {
+        Answer::Denied(SpendPause::Verdict(VerdictPause {
+            spend_limit,
+            budget_verdict,
+            ..pause.clone()
+        }))
+    };
+    match answer {
+        Some(Verdict::Allow {
+            hold_id,
+            hold_expires_at_ms,
+        }) => {
+            let placed = hold_id
+                .zip(hold_expires_at_ms)
+                .filter(|_| run.budget_hold.is_none())
+                .map(|(hold_id, expires_at_ms)| PlacedHold {
+                    hold_id,
+                    expires_at_ms,
+                    admission_id: question.request_id().to_owned(),
+                });
+            Answer::Verdict(question, pause.ordinal, placed.or(other))
+        }
+        Some(Verdict::Refuse { limit, .. }) => {
+            denied(SpendLimitReached::new(limit), BudgetDenial::Refuse)
+        }
+        Some(Verdict::Pending { limit, card_id, .. }) => denied(
+            SpendLimitReached::new(limit).with_card_id(card_id),
+            BudgetDenial::Pending,
+        ),
+        _ => Answer::None,
+    }
+}
+
 async fn ask(
     relay: &Arc<Relay>,
     session: &str,
@@ -536,46 +588,7 @@ async fn ask(
     clock: &Clock,
 ) -> Answer {
     match pause {
-        SpendPause::Verdict(pause) => match relay
-            .budget_verdict(
-                run.scope.as_ref(),
-                &run.run_id,
-                &pause.question,
-                run.refuses_limit,
-                tokio::time::Instant::now() + VERDICT_WAIT,
-            )
-            .await
-        {
-            Some(Verdict::Allow {
-                hold_id,
-                hold_expires_at_ms,
-            }) => {
-                let placed = hold_id
-                    .zip(hold_expires_at_ms)
-                    .filter(|_| run.budget_hold.is_none())
-                    .map(|(hold_id, expires_at_ms)| PlacedHold {
-                        hold_id,
-                        expires_at_ms,
-                        admission_id: pause.question.request_id().to_owned(),
-                    });
-                Answer::Verdict(pause.question.clone(), pause.ordinal, placed)
-            }
-            Some(Verdict::Refuse { limit, .. }) => {
-                Answer::Denied(SpendPause::Verdict(super::spend_check::VerdictPause {
-                    spend_limit: SpendLimitReached::new(limit),
-                    budget_verdict: BudgetDenial::Refuse,
-                    ..pause.clone()
-                }))
-            }
-            Some(Verdict::Pending { limit, card_id, .. }) => {
-                Answer::Denied(SpendPause::Verdict(super::spend_check::VerdictPause {
-                    spend_limit: SpendLimitReached::new(limit).with_card_id(card_id),
-                    budget_verdict: BudgetDenial::Pending,
-                    ..pause.clone()
-                }))
-            }
-            _ => Answer::None,
-        },
+        SpendPause::Verdict(pause) => ask_owner(relay, run, pause).await,
         SpendPause::Routing(pause) => {
             let mut question = pause.denial.question.clone();
             if let Some(selection_id) = selection_id {

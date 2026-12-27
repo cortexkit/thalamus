@@ -134,12 +134,20 @@ async fn budget_check_names_the_turn_to_an_owner_whose_approvals_cover_one() {
             let checks = json!(rig.stored().spend_checks).to_string();
             assert!(!checks.contains("run_id"), "{checks}");
 
-            // The paused step asks again under the same turn.
+            // The paused step asks again under the same turn. Before that, such an owner is asked
+            // for the hold it keeps, a question that names the placement alone.
             *rig.fake.verdict_reply.lock().unwrap() = Ok(json!({"decision":"allow"}));
             granted_with_the_present_answer(&rig).await;
-            for asked in rig.calls("budget.verdict") {
+            let (steps, lookups): (Vec<_>, Vec<_>) = rig
+                .calls("budget.verdict")
+                .into_iter()
+                .partition(|asked| asked.get("credential_id").is_some());
+            assert_eq!(steps.len(), 2, "{model}");
+            for asked in steps {
                 assert_eq!(asked.get("run_id"), run_id.as_ref(), "{model}");
             }
+            assert_eq!(lookups.len(), usize::from(approves_runs), "{model}");
+            assert!(lookups.iter().all(|asked| asked.get("run_id").is_none()));
         }
     }
 }

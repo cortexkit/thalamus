@@ -21,6 +21,7 @@ use std::{
 pub(crate) mod account_release;
 mod admissions;
 mod budget;
+pub(crate) use budget::Placement;
 pub use budget::VERDICT_WAIT;
 mod continuation;
 pub(crate) use continuation::Continuation;

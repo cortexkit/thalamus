@@ -1,15 +1,22 @@
 use super::*;
 use crate::runner::run_params::ModelLimits;
 use crate::runner::spend_check::Question;
-#[cfg(test)]
-use cortexkit_role_budget::VerdictRequest;
 use cortexkit_role_budget::{
-    self as wire, ReleaseReply, ReleaseRequest, ReplyDecodeError, Verdict,
+    self as wire, Kind, ReleaseReply, ReleaseRequest, ReplyDecodeError, Verdict, VerdictRequest,
     BUDGET_RUN_APPROVAL_CAPABILITY, BUDGET_UNPRICED_CAPABILITY, BUDGET_UNPRICED_EXTEND_CAPABILITY,
 };
 use tokio::time::Instant;
 
 pub const VERDICT_WAIT: Duration = Duration::from_millis(300);
+
+/// What the budget owner says about a hold that it placed earlier.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Placement {
+    Kept(PlacedHold),
+    /// It has none, or keeps none for a paused run.
+    NotKept,
+    NoAnswer,
+}
 
 fn decode_budget_reply<T: serde::de::DeserializeOwned>(
     reply: Result<Value, CallFailure>,
@@ -137,6 +144,46 @@ impl Relay {
             matches!(answer, Some(Ok(_) | Err(ReplyDecodeError::Refused { .. }))),
         );
         answer.and_then(Result::ok)
+    }
+
+    /// The hold of a paused run as the budget owner has it now, found by the id it was placed
+    /// under. While a card of the run is open, the owner keeps the hold that the card names,
+    /// even past its time. A step that asks without looking first gets a new hold instead, and
+    /// the card is left without its target.
+    ///
+    /// The question names nothing but the placement: with a login, zero would propose a new hold.
+    /// An owner whose approvals cover one request keeps no such hold and isn't asked.
+    pub(crate) async fn placed_hold(
+        &self,
+        scope: Option<&SessionScope>,
+        admission_id: &str,
+        deadline: Instant,
+    ) -> Placement {
+        let keeps = tokio::time::timeout_at(deadline, async {
+            match self.provider.discover_budget().await {
+                Ok(module) => self.approves_runs(&module).await,
+                Err(_) => false,
+            }
+        });
+        if !keeps.await.unwrap_or(false) {
+            return Placement::NotKept;
+        }
+        let question = VerdictRequest::new(admission_id, Kind::Model, 0);
+        let answer = self
+            .ask_budget_owner(scope, None, &Question::Priced(question), true, deadline)
+            .await;
+        match answer {
+            Some(Verdict::Allow {
+                hold_id: Some(hold_id),
+                hold_expires_at_ms: Some(expires_at_ms),
+            }) => Placement::Kept(PlacedHold {
+                hold_id,
+                expires_at_ms,
+                admission_id: admission_id.to_owned(),
+            }),
+            Some(_) => Placement::NotKept,
+            None => Placement::NoAnswer,
+        }
     }
 
     /// Whether the budget owner's approvals can cover a whole run. Not knowing it costs the

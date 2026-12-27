@@ -150,6 +150,70 @@ async fn spend_reask_verdict_is_single_flight_and_grant_keeps_the_ordinal() {
     assert!(rig.f.runner.store.next_budget_release().unwrap().is_none());
 }
 
+/// The owner keeps the hold that an open card names, also past its time. Another hold would
+/// leave the card without its target, so the paused step looks first and asks on what it finds.
+#[tokio::test(start_paused = true)]
+async fn spend_reask_looks_the_placement_up_before_it_asks_for_the_step() {
+    for (kept, step_hold) in [("hold-a", "hold-a"), ("hold-b", "hold-b")] {
+        let rig = Rig::start(stand_in::owner(), false, true).await;
+        rig.f.host.restart_waits_for_step.store(true, SeqCst);
+        rig.pause().await;
+        let run = rig.stored();
+        let placement = run.budget_hold.unwrap();
+        assert_eq!(placement.hold_id, "hold-a");
+        rig.fake
+            .budget_lists
+            .lock()
+            .unwrap()
+            .insert(cortexkit_role_budget::BUDGET_RUN_APPROVAL_CAPABILITY.into());
+        let asked = rig.calls("budget.verdict").pop().unwrap();
+        *rig.fake.verdict_reply.lock().unwrap() =
+            Ok(json!({"decision": "allow", "hold_id": kept, "hold_expires_at_ms": u64::MAX >> 12}));
+        rig.f.clock.fetch_add(30_000, SeqCst);
+        wake(&rig);
+        settle(&rig, || !rig.stored().is_spend_paused()).await;
+
+        let questions = rig.calls("budget.verdict");
+        let [_, lookup, step] = questions.as_slice() else {
+            panic!("{questions:#?}");
+        };
+        let only_the_placement = json!({"kind": "model", "request_id": placement.admission_id,
+            "est_cost_nanos": 0, "card": "never"});
+        assert_eq!(*lookup, only_the_placement);
+        assert_eq!(step["request_id"], asked["request_id"]);
+        assert_eq!(step["credential_id"], asked["credential_id"]);
+        assert_eq!(step["hold_id"], step_hold);
+        assert_eq!(step["run_id"], json!(rig.run));
+        let held = rig.stored().budget_hold.unwrap();
+        assert_eq!(held.hold_id, step_hold);
+        assert_eq!(held.admission_id, placement.admission_id);
+    }
+}
+
+/// Without an answer to the lookup nobody knows which hold counts, so the step waits on.
+#[tokio::test(start_paused = true)]
+async fn spend_reask_waits_when_the_lookup_gets_no_answer() {
+    let rig = Rig::start(stand_in::owner(), false, true).await;
+    rig.pause().await;
+    let paused = rig.stored();
+    rig.fake
+        .budget_lists
+        .lock()
+        .unwrap()
+        .insert(cortexkit_role_budget::BUDGET_RUN_APPROVAL_CAPABILITY.into());
+    let before = rig.calls("budget.verdict").len();
+    *rig.fake.verdict_reply.lock().unwrap() = Ok(json!({"decision": "no such word"}));
+    rig.f.clock.fetch_add(30_000, SeqCst);
+    wake(&rig);
+    settle(&rig, || rig.calls("budget.verdict").len() > before).await;
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(rig.calls("budget.verdict").len(), before + 1);
+    assert!(rig.stored().is_spend_paused());
+    assert_eq!(rig.stored().budget_hold, paused.budget_hold);
+}
+
 #[tokio::test(start_paused = true)]
 async fn spend_reask_changed_denial_fires_each_past_reset_once() {
     let rig = Rig::start(stand_in::owner(), false, true).await;

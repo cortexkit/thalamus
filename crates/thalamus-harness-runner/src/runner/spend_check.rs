@@ -127,6 +127,16 @@ impl Question {
     pub fn is_unpriced(&self) -> bool {
         matches!(self, Self::Unpriced(_))
     }
+
+    /// The same question on another hold.
+    pub(super) fn on_hold(mut self, hold_id: &str) -> Self {
+        let named = match &mut self {
+            Self::Priced(question) => &mut question.hold_id,
+            Self::Unpriced(question) => &mut question.hold_id,
+        };
+        *named = Some(hold_id.to_owned());
+        self
+    }
 }
 
 impl<'de> Deserialize<'de> for Question {
