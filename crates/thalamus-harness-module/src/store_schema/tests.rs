@@ -45,7 +45,7 @@ fn old_rows(conn: &Connection) -> Vec<(String, u32, i64)> {
                                   'thalamus_bring_back_held_files', 'thalamus_open_turn_notes',
                                   'thalamus_ride_refs', 'thalamus_import_deletion',
                                   'thalamus_restored_sessions', 'thalamus_budget_release_run',
-                                  'thalamus_routing_paid_credits')
+                                  'thalamus_routing_paid_credits', 'thalamus_limits_word')
          ORDER BY namespace, version",
     )
     .unwrap()
@@ -125,6 +125,7 @@ fn new_chains() -> BTreeMap<String, u32> {
         ("thalamus_restored_sessions".into(), 1),
         ("thalamus_budget_release_run".into(), 1),
         ("thalamus_routing_paid_credits".into(), 1),
+        ("thalamus_limits_word".into(), 1),
         ("thalamus_tool_result".into(), 1),
         ("thalamus_call_recovery".into(), 1),
         ("thalamus_idle_checks".into(), 1),
@@ -872,6 +873,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
                         | "harness_runner_imported_display"
                         | "harness_runner_imported_media"
                         | "harness_runner_journal_position"
+                        | "harness_runner_limits_word"
                         | "harness_runner_media_boundary"
                         | "harness_runner_move_stream"
                         | "harness_runner_move_stream_id"
@@ -950,6 +952,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
             "harness_runner_imported_media",
             "harness_runner_journal_position",
             "harness_runner_legacy_discard",
+            "harness_runner_limits_word",
             "harness_runner_live_name",
             "harness_runner_media_boundary",
             "harness_runner_move_stream",

@@ -185,6 +185,13 @@ pub const TABLES: &[(&str, Treatment, CarryTreatment, SnapshotTreatment)] = {
             Leave("the restored spending tracker does not own those holds"),
             Local,
         ),
+        // Asked anew where the chat goes on, and no fact of any chat.
+        (
+            "harness_runner_limits_word",
+            NotMoved("what the source module last heard about spending limits"),
+            Leave("the spending tracker there says it again"),
+            Local,
+        ),
         (
             "harness_runner_held_step",
             NotMoved("step facts under the source module's budget holds"),
