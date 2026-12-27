@@ -213,7 +213,7 @@ async fn until_given(f: &Fixture, count: usize) {
 /// Wait until the task giving Pi the newest delivery let go of the session.
 async fn until_handed(f: &Fixture) {
     let handing = f.host.attached.lock().unwrap()[KEY].handing.clone();
-    let _ = handing.lock().await;
+    let _ = handing.turn(None, "").await;
 }
 
 thread_local! {
@@ -268,6 +268,34 @@ async fn the_ledger_records_a_delivery_before_its_prompt_is_written_to_pi() {
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     assert!(given(&f).is_empty(), "{:?}", given(&f));
     gate.close();
+    until_given(&f, 1).await;
+    assert_eq!(given(&f), [("prompt".to_owned(), queued.text.clone())]);
+}
+
+/// A message that comes while the module looks at what Pi still holds isn't given to Pi, and
+/// the session is told when the look ends, so that the message goes out without the runner's
+/// next pass.
+#[tokio::test]
+async fn a_message_that_met_a_look_at_pi_goes_out_when_the_look_ends() {
+    let f = fixture().await;
+    let told = Arc::new(tokio::sync::Notify::new());
+    let tell = told.clone();
+    f.host
+        .set_state_listener(Arc::new(move |_: &str| tell.notify_one()));
+    let handing = f.host.attached.lock().unwrap()[KEY].handing.clone();
+    let look = handing.try_turn(f.host.state_listener(), KEY).unwrap();
+    let queued = DeliveryRequest {
+        class: DeliveryClass::Queue,
+        ..request(&f.session, "one")
+    };
+    let met = f.host.deliver(KEY, queued.clone()).await.unwrap();
+    assert_eq!(met.state, ReceiptState::Accepted);
+    drop(look);
+    tokio::time::timeout(std::time::Duration::from_secs(5), told.notified())
+        .await
+        .expect("nobody was told that the look ended");
+    let handed = f.host.deliver(KEY, queued.clone()).await.unwrap();
+    assert_eq!(handed.state, ReceiptState::HandedToHost);
     until_given(&f, 1).await;
     assert_eq!(given(&f), [("prompt".to_owned(), queued.text.clone())]);
 }

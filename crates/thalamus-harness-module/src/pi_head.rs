@@ -306,6 +306,7 @@ pub(crate) mod attachments;
 pub mod core_plan;
 mod export;
 mod fork;
+mod handing;
 mod moved;
 #[cfg(any(unix, windows))]
 pub(crate) use moved::ModelNames;
@@ -384,7 +385,7 @@ struct Attached {
     next_order: u64,
     /// Held while a delivery is handed to Pi, so deliveries reach Pi one at a time, in the
     /// order they are handed, and each is stored in that order.
-    handing: Arc<tokio::sync::Mutex<()>>,
+    handing: Arc<handing::Handing>,
     /// Taken by whatever clears the bound Pi's queue after an aborted turn (a stop the
     /// module made, or [`PiHeadHost::after_abort`]), holding how many of that Pi's aborted
     /// turns ([`PiRpc::aborts`]) were dealt with, so each is dealt with once.
@@ -751,6 +752,10 @@ impl PiHeadHost {
     }
 
     /// Who hears that a session's Pi changed state: given the runner session reference.
+    fn state_listener(&self) -> Option<StateListener> {
+        self.listener.read().unwrap().clone()
+    }
+
     pub fn set_state_listener(&self, listener: StateListener) {
         *self.listener.write().unwrap() = Some(listener);
     }
@@ -1477,7 +1482,7 @@ impl PiHeadHost {
                 current.handing.clone(),
             )
         };
-        let Ok(handing) = handing.try_lock_owned() else {
+        let Some(handing) = handing.for_a_message(self.state_listener(), reference) else {
             return Ok(receipt);
         };
         let steer = request.class == DeliveryClass::Steer;
@@ -1819,14 +1824,21 @@ impl PiHeadHost {
         shared: impl Fn(&[String]) -> Result<Option<String>, String>,
         unchanged: impl FnOnce() -> Result<(), String>,
     ) -> Result<(), String> {
-        let Some((rpc, handing)) = self.attached.lock().unwrap().get(key).and_then(|current| {
+        let taken = self.attached.lock().unwrap().get(key).and_then(|current| {
             (current.session == *session && current.handed.values().any(|h| h.at.is_none()))
-                .then(|| Some((current.rpc()?, current.handing.clone())))
+                .then(|| {
+                    Some((
+                        current.reference.clone(),
+                        current.rpc()?,
+                        current.handing.clone(),
+                    ))
+                })
                 .flatten()
-        }) else {
+        });
+        let Some((reference, rpc, handing)) = taken else {
             return Ok(());
         };
-        let _handing = handing.lock().await;
+        let _handing = handing.turn(self.state_listener(), &reference).await;
         let pending = self
             .attached
             .lock()
@@ -2272,19 +2284,21 @@ impl PiHeadHost {
     /// those), is left alone, as is everything when Pi stored a message or began a turn
     /// while it was asked.
     async fn settle_unstored_steers(&self, key: &str) {
-        let Some((rpc, handing)) = self
-            .attached
-            .lock()
-            .unwrap()
-            .get(key)
-            .and_then(|current| Some((current.rpc()?, current.handing.clone())))
+        let Some((reference, rpc, handing)) =
+            self.attached.lock().unwrap().get(key).and_then(|current| {
+                Some((
+                    current.reference.clone(),
+                    current.rpc()?,
+                    current.handing.clone(),
+                ))
+            })
         else {
             return;
         };
         // Pi may still be preparing a prompt's input hooks and authentication while
         // a following steer is already queued. Until Pi answers that prompt, the
         // queue belongs to its starting turn, not a settled one.
-        let Ok(_handing) = handing.try_lock_owned() else {
+        let Some(_handing) = handing.try_turn(self.state_listener(), &reference) else {
             return;
         };
         let Some(stops) = self.stops_of(key, &rpc) else {

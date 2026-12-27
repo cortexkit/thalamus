@@ -109,7 +109,7 @@ impl PiHeadHost {
         else {
             return;
         };
-        let Ok(handing) = handing.try_lock_owned() else {
+        let Some(handing) = handing.try_turn(self.state_listener(), &reference) else {
             return;
         };
         if rpc.busy() != Some(false) {

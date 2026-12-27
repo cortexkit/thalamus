@@ -43,7 +43,7 @@ async fn handed_after_history(f: &Fixture, text: &str) -> Handed {
     let handed = f.endpoint.host.attached.lock().unwrap()[&key]
         .handing
         .clone();
-    let _answered = handed.lock().await;
+    let _answered = handed.turn(None, "").await;
     let sent = went_out(&f.endpoint.runner, &first.core, &send).await;
     Handed {
         token: first.token,
@@ -452,7 +452,7 @@ async fn a_surviving_first_prompt_without_a_cursor_lands_through_intake() {
     let handing = f.endpoint.host.attached.lock().unwrap()[&key]
         .handing
         .clone();
-    let answered = handing.lock().await;
+    let answered = handing.turn(None, "").await;
     drop(answered);
     let entry = append(&f, "first-user", "", "hello");
     let mut entry = entry;
@@ -495,7 +495,7 @@ async fn a_surviving_first_prompt_waits_for_a_cursor_before_idle_empty_settlemen
     let handing = f.endpoint.host.attached.lock().unwrap()[&key]
         .handing
         .clone();
-    let answered = handing.lock().await;
+    let answered = handing.turn(None, "").await;
     drop(answered);
     let (status, opened) = adopt(&mut f, &handed.key).await;
     assert_eq!(status, StatusCode::OK, "{opened}");
