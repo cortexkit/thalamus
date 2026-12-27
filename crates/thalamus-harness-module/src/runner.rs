@@ -95,7 +95,8 @@ pub(crate) mod tests_saved_output_real;
 mod tests_server_fallback;
 
 /// Compare each earlier message as sent, without normalizing its JSON or comparing
-/// request-level framing that follows the messages.
+/// request-level framing that follows the messages. Cache markers are left out: every
+/// request puts them on its own newest messages, and the provider's cache ignores them.
 #[cfg(test)]
 pub(crate) fn assert_request_message_prefix(before: &str, after: &str) {
     #[derive(Deserialize)]
@@ -107,8 +108,19 @@ pub(crate) fn assert_request_message_prefix(before: &str, after: &str) {
     let after: Request<'_> = serde_json::from_str(after).unwrap();
     assert!(!before.messages.is_empty());
     assert!(after.messages.len() > before.messages.len());
+    let unmarked = |message: &str| {
+        let mut left = message.to_owned();
+        while let Some(start) = left.find(r#","cache_control":{"#) {
+            let end = start
+                + left[start..]
+                    .find('}')
+                    .expect("a marker has no nested object");
+            left.replace_range(start..=end, "");
+        }
+        left
+    };
     for (old, new) in before.messages.iter().zip(after.messages) {
-        assert_eq!(old.get(), new.get());
+        assert_eq!(unmarked(old.get()), unmarked(new.get()));
     }
 }
 
