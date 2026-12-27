@@ -2881,7 +2881,12 @@ export default function anthropicAuthStandIn(pi) {
         json!({"class": "transient",
             "message": "the account's usage limit is reached; continue the work once it resets",
             "provider_code": "account_limit_exhausted",
-            "routing_code": "account_pool_exhausted", "retry_after_secs": 90.0}),
+            "routing_code": "account_pool_exhausted", "retry_after_secs": 90.0,
+            // The refusal came through the auth plugin, which doesn't say whether a request
+            // of its own went out before.
+            "detail": {"causes": [{"code": "plan_used_up", "group": "limit",
+                "module": "llm-runner", "started": "unknown",
+                "values": {"provider": {"id": "probe"}}}]}}),
         "{status}"
     );
     let head = open_tests::call_as(&runner, &core, "session.head", json!({}))
