@@ -328,6 +328,10 @@ impl Runner {
             Answer::Verdict(question, ordinal, placed) => self.store.write(session, |tx| {
                 if let Some(mut run) = current(tx)? {
                     if let Some(hold) = &placed {
+                        let old = run.budget_hold.as_ref().map(|old| old.hold_id.clone());
+                        if let Some((checks, old)) = run.spend_checks.as_mut().zip(old) {
+                            checks.replace_hold(&old, &hold.hold_id);
+                        }
                         super::spend_holds::install_selection_hold(
                             tx,
                             &mut run,
@@ -521,8 +525,8 @@ enum Answer {
     None,
     Denied(SpendPause),
     Ended(Box<cortexkit_role_llm_runner::run::RunError>),
-    /// The allowed question, its step, and the hold that the owner placed for it, when the run
-    /// had none.
+    /// The allowed question, its step, and the hold that the owner has for the run now, when it
+    /// isn't the one that the run names.
     Verdict(Question, u64, Option<PlacedHold>),
     Routing(Box<ReaskedChoice>),
 }

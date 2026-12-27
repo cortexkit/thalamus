@@ -66,6 +66,32 @@ impl Checks {
             ordinal,
         });
     }
+
+    /// The budget owner put another hold in the place of `old`, for the same placement. Its
+    /// first step stays the first, and the present step's saved questions name the new one.
+    pub(super) fn replace_hold(&mut self, old: &str, new: &str) {
+        if let Some(start) = &mut self.hold_start {
+            if start.hold_id == old {
+                start.hold_id = new.to_owned();
+            }
+        }
+        let present = self.ordinal;
+        for step in self.steps.values_mut() {
+            if step.ordinal != present {
+                continue;
+            }
+            for question in step.questions.values_mut() {
+                if question.hold_id.as_deref() == Some(old) {
+                    question.hold_id = Some(new.to_owned());
+                }
+            }
+            for question in step.unpriced_questions.values_mut() {
+                if question.hold_id() == Some(old) {
+                    *question = question.clone().on_hold(new);
+                }
+            }
+        }
+    }
 }
 
 /// What the budget owner is asked about one step. It is saved before it is sent, and a
@@ -126,6 +152,13 @@ impl Question {
 
     pub fn is_unpriced(&self) -> bool {
         matches!(self, Self::Unpriced(_))
+    }
+
+    fn hold_id(&self) -> Option<&str> {
+        match self {
+            Self::Priced(question) => question.hold_id.as_deref(),
+            Self::Unpriced(question) => question.hold_id.as_deref(),
+        }
     }
 
     /// The same question on another hold.

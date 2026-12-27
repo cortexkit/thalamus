@@ -187,6 +187,24 @@ async fn spend_reask_looks_the_placement_up_before_it_asks_for_the_step() {
         let held = rig.stored().budget_hold.unwrap();
         assert_eq!(held.hold_id, step_hold);
         assert_eq!(held.admission_id, placement.admission_id);
+
+        // The step goes out on that answer, and the next one is asked about on the same hold.
+        trigger(&rig).await;
+        let offered = trigger_id(&rig);
+        rig.f
+            .runner
+            .confirm_restart_step(&rig.session, &[&offered])
+            .await
+            .unwrap();
+        assert_eq!(rig.main("replay").await["choice"]["credential_id"], "key-a");
+        assert_eq!(rig.calls("budget.verdict"), questions);
+        rig.counted_on("step-two", "opus");
+        rig.main("three").await;
+        let next = rig.calls("budget.verdict").pop().unwrap();
+        assert_ne!(next["request_id"], step["request_id"]);
+        assert_eq!(next["hold_id"], step_hold);
+        let checks = json!(rig.stored().spend_checks).to_string();
+        assert_eq!(checks.contains("hold-a"), kept == "hold-a", "{checks}");
     }
 }
 
