@@ -74,7 +74,17 @@ async fn real_opencode2_model_facts_path_change_waits_for_the_next_launch() {
     let result = settle(&rig.runner, &running, &long, 90).await;
     assert_eq!(result["state"], "completed", "{result}");
     // This server was started without a list of models of its own, so new models can't reach
-    // it: once no turn runs on it, the next message gets a server that has the new files.
+    // it. Once no turn runs on it, a server that has the new files takes its place.
+    let replaced = tokio::time::timeout(std::time::Duration::from_secs(90), async {
+        loop {
+            match rig.running.server_pid().await {
+                Some(pid) if pid != old.pid => break pid,
+                _ => tokio::time::sleep(std::time::Duration::from_millis(250)).await,
+            }
+        }
+    })
+    .await
+    .expect("the server kept its old models");
     let next = rig
         .turn(
             &running,
@@ -82,9 +92,7 @@ async fn real_opencode2_model_facts_path_change_waits_for_the_next_launch() {
         )
         .await;
     assert_eq!(next["state"], "completed", "{next}");
-    let replaced = held_record(&rig).host.unwrap().identity;
-    assert_ne!(replaced.pid, old.pid, "the server kept its old models");
-    assert_eq!(rig.running.server_pid().await, Some(replaced.pid));
+    assert_eq!(rig.running.server_pid().await, Some(replaced));
     rig.running.shutdown().await;
 }
 
