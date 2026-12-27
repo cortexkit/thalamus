@@ -1002,7 +1002,10 @@ async fn reads_and_sends_answer_while_the_history_is_still_being_taken_in() {
         frames.extend(page);
     }
     let ends: Vec<_> = (0..frames.len())
-        .filter(|at| frames[*at]["runner_event"] == "history_intake_ended")
+        .filter(|at| {
+            frames[*at]["runner_event"]
+                == cortexkit_role_llm_runner::subscribe::HISTORY_INTAKE_ENDED
+        })
         .collect();
     let last = moved_ids(HISTORY - 1..HISTORY).remove(0);
     let stored = frames

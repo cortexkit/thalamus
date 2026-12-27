@@ -386,7 +386,7 @@ impl store::Tx<'_> {
             rusqlite::params![self.session_ref, lineage],
         )?;
         if closed > 0 {
-            self.event(serde_json::json!({"event": "history_intake_ended"}));
+            self.event(serde_json::json!({"event": cortexkit_role_llm_runner::subscribe::HISTORY_INTAKE_ENDED}));
         }
         Ok(())
     }

@@ -21,6 +21,7 @@ const WITH_THE_HOST: &str =
     "declared for a session or by a setting, so the module's own answer doesn't have it";
 const NOBODY_ASKS: &str = "nothing sends or reads it yet";
 const NEXT_VERSION: &str = "built, and declared once its readers have passed the samples";
+const BEING_BUILT: &str = "being built for all four harnesses";
 
 /// Groups that the module's own `role.describe` lacks for these harnesses.
 const GROUPS_NOT_DECLARED: &[(&str, &str, &str)] = &[
@@ -52,6 +53,8 @@ const GROUPS_NOT_DECLARED: &[(&str, &str, &str)] = &[
     ("turn_end_stamp", "OPCA", NEXT_VERSION),
     ("wait_for_account", "OPCA", NEXT_VERSION),
     ("causes", "OPCA", NEXT_VERSION),
+    ("follows_folder", "OPCA", BEING_BUILT),
+    ("spend_check_wait", "OPCA", BEING_BUILT),
     (
         "adopt_import",
         "OPCA",
