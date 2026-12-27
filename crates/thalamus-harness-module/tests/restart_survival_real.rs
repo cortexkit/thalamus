@@ -87,6 +87,10 @@ mod routing_rig;
 #[path = "restart_survival_real/real_approval.rs"]
 mod real_approval;
 
+#[cfg(all(target_os = "linux", feature = "real-routing"))]
+#[path = "restart_survival_real/real_outage.rs"]
+mod real_outage;
+
 #[cfg(target_os = "macos")]
 #[path = "restart_survival_real/fleet.rs"]
 mod staging_fleet;

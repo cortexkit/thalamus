@@ -228,9 +228,7 @@ async fn park_prompt(
         .insert(binding.session_ref().unwrap(), pause.clone());
     // The driver would tell the runner at once that OpenCode knows no such agent, and the
     // run would end before the hand-over reaches the pause.
-    let driver_pass = crate::opencode2::driver::own_passes_for_test(&native)
-        .lock_owned()
-        .await;
+    let driver_pass = rig.running.driver().hold_pass_for_test(&native).await;
     let parked = rig
         .call(
             binding,

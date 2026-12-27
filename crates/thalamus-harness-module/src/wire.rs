@@ -811,6 +811,12 @@ pub(crate) fn open_runner(
     )?;
     routing.attach_events(&route_events);
     runner.set_routing(routing.clone());
+    #[cfg(feature = "test-support")]
+    if std::env::var_os("THALAMUS_TEST_SPEND_CHECK_WAITS")
+        .is_some_and(|path| std::path::PathBuf::from(path).is_file())
+    {
+        runner.set_spend_check_waits(true);
+    }
     runner.start_budget_release_worker(routing.clone());
     let routes = crate::compaction::client::SubcRoutes::new(
         connection_file_path.to_path_buf(),

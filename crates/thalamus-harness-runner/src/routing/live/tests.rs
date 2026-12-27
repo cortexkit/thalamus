@@ -1210,10 +1210,15 @@ async fn whole_call_timeout_evicts_the_consumer_during_discovery_or_the_rpc() {
 #[derive(Default)]
 struct Listed {
     capabilities: Mutex<BTreeMap<&'static str, Result<&'static str, CallError>>>,
+    budget: Option<BudgetCatalog>,
 }
 
 #[async_trait]
 impl Connection for Listed {
+    async fn budget_catalog(&self) -> BudgetCatalog {
+        self.budget.unwrap_or(BudgetCatalog::Unknown)
+    }
+
     async fn resolve_provider(&self, capability: &str) -> Result<String, Failure> {
         match self.capabilities.lock().unwrap().remove(capability) {
             Some(Ok(module)) => Ok(module.into()),
@@ -1231,6 +1236,51 @@ impl Connection for Listed {
         _: CallOptions,
     ) -> Result<Vec<u8>, Failure> {
         panic!("a capability is read from the daemon's catalog, not from the module")
+    }
+}
+
+#[tokio::test]
+async fn unheld_paid_step_waits_only_when_the_route_can_name_the_wait() {
+    use crate::runner::spend_check::Question;
+    use cortexkit_role_budget::{Kind, VerdictRequest};
+
+    for (spend_wait, final_refusal, waits) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (true, true, true),
+    ] {
+        let catalog = Arc::new(Listed {
+            budget: Some(BudgetCatalog::Away),
+            ..Listed::default()
+        });
+        let (mut live, _) = live(vec![Ok(catalog)]);
+        Arc::get_mut(&mut live).unwrap().names_final_refusals = final_refusal;
+        let relay = Relay::new(live);
+        relay.set_spend_check_waits(spend_wait);
+        relay
+            .limits_word
+            .heard(relay.limits_word.ask(), Some("set"));
+        let question = Question::Priced(
+            VerdictRequest::new("admission", Kind::Model, 0).with_credential_id("key"),
+        );
+        let answer = relay
+            .budget_verdict(
+                None,
+                "new-run",
+                &question,
+                None,
+                false,
+                tokio::time::Instant::now() + Duration::from_secs(1),
+            )
+            .await;
+        assert!(
+            matches!(
+                (waits, answer),
+                (true, BudgetAnswer::Wait) | (false, BudgetAnswer::GoOn)
+            ),
+            "wrong unheld verdict with wait={spend_wait} and final refusal={final_refusal}"
+        );
     }
 }
 

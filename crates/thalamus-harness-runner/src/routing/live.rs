@@ -226,7 +226,15 @@ impl Connection for DaemonConnection {
             .await;
         #[cfg(feature = "test-support")]
         if safe_to_trace {
-            trace_account_question(&body, &result);
+            trace_account_question(&body, &options.consumer_capabilities(), &result);
+        }
+        #[cfg(feature = "test-support")]
+        if let Some((path, seq)) = budget_trace {
+            append_test_trace(
+                &path,
+                json!({"pid":std::process::id(), "seq":seq,
+                "reply":test_trace_reply(&result)}),
+            );
         }
         #[cfg(feature = "test-support")]
         if let Some((path, seq)) = budget_trace {
@@ -248,7 +256,11 @@ trait Connect: Send + Sync {
 /// Keep the routing answer before the relay reduces it to a choice or refusal, so a
 /// private integration test can distinguish an unanswered question from a new wire shape.
 #[cfg(feature = "test-support")]
-fn trace_account_question(body: &[u8], result: &Result<Vec<u8>, CallError>) {
+fn trace_account_question(
+    body: &[u8],
+    consumer_capabilities: &[String],
+    result: &Result<Vec<u8>, CallError>,
+) {
     let Some(path) = std::env::var_os("THALAMUS_TEST_ROUTING_TRACE") else {
         return;
     };
@@ -262,7 +274,8 @@ fn trace_account_question(body: &[u8], result: &Result<Vec<u8>, CallError>) {
     }
     append_test_trace(
         path.as_ref(),
-        json!({"request":String::from_utf8_lossy(body), "reply":reply}),
+        json!({"request":String::from_utf8_lossy(body), "consumer_capabilities":consumer_capabilities,
+            "reply":reply}),
     );
 }
 
@@ -408,6 +421,16 @@ impl Live {
         }
     }
 
+    fn names_final_refusals(&self) -> bool {
+        self.names_final_refusals || test_names_final_refusals()
+    }
+
+    fn names_wait_with(&self, final_refusals: bool) -> bool {
+        // The account's paid credential can change during the wait. Only readers
+        // of final refusals can act on Routing's answer when that happens.
+        final_refusals && self.spend_check_waits.load(Ordering::Relaxed)
+    }
+
     async fn connection(&self) -> Result<Arc<dyn Connection>, Failure> {
         if let Some(connection) = self
             .cached
@@ -550,6 +573,10 @@ impl Provider for Live {
 
     fn set_spend_check_waits(&self, enabled: bool) {
         self.spend_check_waits.store(enabled, Ordering::Relaxed);
+    }
+
+    fn names_spend_check_waits(&self) -> bool {
+        self.names_wait_with(self.names_final_refusals())
     }
 
     fn set_spending_unsettled(&self, enabled: bool) {
@@ -727,32 +754,26 @@ impl Live {
                 .with_consumer_capability("causes/v1")
                 .expect("a static capability");
         }
-        let final_refusals = self.names_final_refusals || test_names_final_refusals();
-        if self.spend_check_waits.load(Ordering::Relaxed) {
-            let capability = match method {
-                cortexkit_role_budget::VERDICT => {
-                    Some(cortexkit_role_budget::LIMITS_KNOWN_CONSUMER)
-                }
-                // While the check of the limits is away, a key can change. Routing can say so
-                // only to a reader of its final refusals, so it hears of the wait only then.
-                "route.account_for" if final_refusals => {
-                    Some(crate::runner::spend_wait::ROUTING_CAPABILITY)
-                }
-                _ => None,
-            };
-            if let Some(capability) = capability {
+        let final_refusals = self.names_final_refusals();
+        let capability = match method {
+            cortexkit_role_budget::VERDICT if self.spend_check_waits.load(Ordering::Relaxed) => {
+                Some(cortexkit_role_budget::LIMITS_KNOWN_CONSUMER)
+            }
+            "route.account_for" if self.names_wait_with(final_refusals) => {
+                Some(crate::runner::spend_wait::ROUTING_CAPABILITY)
+            }
+            _ => None,
+        };
+        if let Some(capability) = capability {
+            options = options
+                .with_consumer_capability(capability)
+                .expect("a static capability");
+            if self.spending_unsettled.load(Ordering::Relaxed)
+                && (method == cortexkit_role_budget::VERDICT || can_wait)
+            {
                 options = options
-                    .with_consumer_capability(capability)
+                    .with_consumer_capability(cortexkit_role_budget::SPENDING_UNSETTLED_CONSUMER)
                     .expect("a static capability");
-                if self.spending_unsettled.load(Ordering::Relaxed)
-                    && (method == cortexkit_role_budget::VERDICT || can_wait)
-                {
-                    options = options
-                        .with_consumer_capability(
-                            cortexkit_role_budget::SPENDING_UNSETTLED_CONSUMER,
-                        )
-                        .expect("a static capability");
-                }
             }
         }
         if final_refusals {

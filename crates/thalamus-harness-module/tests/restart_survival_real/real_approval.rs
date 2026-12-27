@@ -6,8 +6,8 @@ use rusqlite::{params, types::ValueRef, Connection, OpenFlags, OptionalExtension
 const LIMIT: i64 = 1_000_000_000;
 const PLACEMENT: i64 = 160_000_000;
 
-struct Trial {
-    rig: Rig,
+pub(super) struct Trial {
+    pub(super) rig: Rig,
     _model: Mock,
     runner_store: PathBuf,
     cards_sql: String,
@@ -15,9 +15,14 @@ struct Trial {
 }
 
 #[derive(Debug)]
-struct Rows {
-    cards: Vec<Value>,
-    holds: Vec<Value>,
+pub(super) struct Rows {
+    pub(super) cards: Vec<Value>,
+    pub(super) holds: Vec<Value>,
+}
+
+enum Mode {
+    Approval { priced_steps: bool },
+    Outage { final_refusals: bool },
 }
 
 impl Trial {
@@ -30,6 +35,14 @@ impl Trial {
     }
 
     async fn start_configured(label: &str, keys: Value, priced_steps: bool) -> Self {
+        Self::start_trial(label, keys, Mode::Approval { priced_steps }).await
+    }
+
+    pub(super) async fn start_outage(label: &str, final_refusals: bool) -> Self {
+        Self::start_trial(label, json!(["initial"]), Mode::Outage { final_refusals }).await
+    }
+
+    async fn start_trial(label: &str, keys: Value, mode: Mode) -> Self {
         let tracker = staged("THALAMUS_TRACKER_BIN", "the private ckdev-approval build");
         let approvals = ckdev_binary(staged(
             "THALAMUS_APPROVALS_BIN",
@@ -94,22 +107,44 @@ impl Trial {
         .unwrap();
         write_json(&root, "keys.json", &keys);
         write_json(&root, "price.json", &json!(5));
-        let prior_nanos = if priced_steps {
-            std::fs::write(root.join("stated-rates"), "").unwrap();
+        let prior_nanos = match mode {
             // Routing reserves enough for its 32K output bound. Leave room for that
             // placement, but not for the priced extension after the warm-up.
-            LIMIT - PLACEMENT
-        } else {
-            LIMIT
+            Mode::Approval { priced_steps: true } => LIMIT - PLACEMENT,
+            Mode::Approval {
+                priced_steps: false,
+            } => LIMIT,
+            Mode::Outage { .. } => 1,
         };
-        std::fs::write(root.join("tool-steps"), "2").unwrap();
+        let price_steps = !matches!(
+            mode,
+            Mode::Approval {
+                priced_steps: false
+            }
+        );
+        if price_steps {
+            std::fs::write(root.join("stated-rates"), "").unwrap();
+        }
+        let tool_steps = match mode {
+            Mode::Approval { .. } => "2",
+            Mode::Outage { .. } => "1",
+        };
+        std::fs::write(root.join("tool-steps"), tool_steps).unwrap();
         std::fs::write(root.join("isolated-test"), "").unwrap();
         let store = root.join("data/cortexkit/config-store");
         let (rig, model) = routing_rig::start(&root, Some(&store), |modules, fixture| {
             modules[MODULE_ID]["env"]["THALAMUS_TEST_BUDGET_TRACE"] = json!(root.join("budget.jsonl"));
             modules["astrocyte"] = json!({"program":tracker,"reserved":true,"registration_channel":true,"env":private_env});
-            if priced_steps {
+            if price_steps {
                 modules["aft"]["env"]["FIXTURE_APPROVAL_TOOL_GATE"] = json!(root);
+            }
+            if let Mode::Outage { final_refusals, .. } = mode {
+                let marker = root.join("spend-check-waits");
+                std::fs::write(&marker, "").unwrap();
+                modules[MODULE_ID]["env"]["THALAMUS_TEST_SPEND_CHECK_WAITS"] = json!(marker);
+                if !final_refusals {
+                    std::fs::remove_file(root.join("name-final-refusals")).unwrap();
+                }
             }
             let mut env = private_env;
             env["FIXTURE_APPROVAL_TRIAL"] = json!(root);
@@ -156,8 +191,10 @@ impl Trial {
             std::fs::read_to_string(root.join("cingulate-ready")).unwrap(),
             version(&trial.rig.module_exe, &root.join("version-home"))
         );
-        // The Tracker refreshes its view of Approvals every two seconds.
-        sleep(Duration::from_secs(2)).await;
+        if matches!(mode, Mode::Approval { .. }) {
+            // The Tracker refreshes its view of Approvals every two seconds.
+            sleep(Duration::from_secs(2)).await;
+        }
         let prior = lines(&root, "prior.jsonl").pop().unwrap();
         let hold_id = &prior["response"]["result"]["hold_id"];
         trial
@@ -173,7 +210,7 @@ impl Trial {
         trial
     }
 
-    async fn call(&self, method: &str, params: Value) -> Value {
+    pub(super) async fn call(&self, method: &str, params: Value) -> Value {
         self.rig
             .session_call_for(HOST, SESSION, method, params)
             .await
@@ -195,7 +232,7 @@ impl Trial {
         sent["run_id"].clone()
     }
 
-    async fn wait_status(
+    pub(super) async fn wait_status(
         &self,
         run: &Value,
         state: &str,
@@ -220,7 +257,7 @@ impl Trial {
         }
     }
 
-    fn rows(&self) -> Rows {
+    pub(super) fn rows(&self) -> Rows {
         let path = self.rig.root.join("data/cortexkit/astrocyte/store.db");
         let mut connection =
             Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
@@ -231,7 +268,11 @@ impl Trial {
         }
     }
 
-    async fn wait_rows(&self, expected: &str, predicate: impl Fn(&Rows) -> bool) -> Rows {
+    pub(super) async fn wait_rows(
+        &self,
+        expected: &str,
+        predicate: impl Fn(&Rows) -> bool,
+    ) -> Rows {
         let deadline = Instant::now() + Duration::from_secs(12);
         loop {
             let rows = self.rows();
@@ -246,7 +287,29 @@ impl Trial {
         }
     }
 
-    fn requests(&self) -> Vec<Value> {
+    pub(super) async fn release_retry_due(&self, hold: &Value) -> u64 {
+        let connection =
+            Connection::open_with_flags(&self.runner_store, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            let due = connection.query_row(
+                "SELECT due_ms FROM harness_runner_budget_release WHERE hold_id=?1 AND due_ms>0",
+                params![hold.as_str().unwrap()],
+                |row| row.get::<_, i64>(0),
+            ).optional().unwrap();
+            if let Some(due) = due {
+                return u64::try_from(due).expect("release retry due time is positive");
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no scheduled release retry for hold {hold}"
+            );
+            sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    pub(super) fn requests(&self) -> Vec<Value> {
         lines(&self.rig.root, "requests.jsonl")
     }
 
@@ -254,7 +317,10 @@ impl Trial {
         lines(&self.rig.root, "approvals.jsonl")
     }
 
-    async fn budget_exchange(&self, predicate: impl Fn(&Value, &Value) -> bool) -> (Value, Value) {
+    pub(super) async fn budget_exchange(
+        &self,
+        predicate: impl Fn(&Value, &Value) -> bool,
+    ) -> (Value, Value) {
         let deadline = Instant::now() + Duration::from_secs(12);
         loop {
             let trace = lines(&self.rig.root, "budget.jsonl");
@@ -285,7 +351,7 @@ impl Trial {
         }
     }
 
-    fn snapshot(&self, stage: &str) {
+    pub(super) fn snapshot(&self, stage: &str) {
         let rows = self.rows();
         let requests = self.requests();
         eprintln!(
@@ -411,7 +477,19 @@ impl Trial {
         (run, card, pending)
     }
 
-    async fn release_tool(&self, run: &Value, next: bool, ordinal: u32) {
+    pub(super) async fn release_tool(&self, run: &Value, next: bool, ordinal: u32) {
+        let turn = if next { "next" } else { "case" };
+        self.wait_step_usage(run, ordinal).await;
+        std::fs::write(
+            self.rig
+                .root
+                .join(format!("synthetic-{turn}-{}.txt", ordinal - 1)),
+            "",
+        )
+        .unwrap();
+    }
+
+    pub(super) async fn wait_step_usage(&self, run: &Value, ordinal: u32) {
         // A fast tool can finish before the runner records the preceding step's usage.
         // Wait for that real usage so the following check can read its price.
         let deadline = Instant::now() + Duration::from_secs(85);
@@ -434,14 +512,6 @@ impl Trial {
                     "{usage}"
                 );
                 eprintln!("Held usage before step {}: {usage}", ordinal + 1);
-                let turn = if next { "next" } else { "case" };
-                std::fs::write(
-                    self.rig
-                        .root
-                        .join(format!("synthetic-{turn}-{}.txt", ordinal - 1)),
-                    "",
-                )
-                .unwrap();
                 return;
             }
             assert!(
@@ -619,7 +689,7 @@ fn read_rows(connection: &Connection, sql: &str) -> Vec<Value> {
         .unwrap()
 }
 
-fn released(row: &Value) -> bool {
+pub(super) fn released(row: &Value) -> bool {
     row["released_at_ms"].as_i64().is_some_and(|ms| ms > 0)
 }
 

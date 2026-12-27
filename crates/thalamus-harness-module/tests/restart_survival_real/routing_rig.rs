@@ -53,7 +53,7 @@ pub(super) async fn start(
     );
     let routing = ckdev_binary(staged(
         "THALAMUS_ROUTING_BIN",
-        "Striatum v0.1.1 staged by probes/routing-linux/fetch.sh",
+        "Striatum staged for the trial",
     ));
     let cap = root.join("name-final-refusals");
     std::fs::write(&cap, "").unwrap();

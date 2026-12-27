@@ -238,6 +238,11 @@ pub trait Provider: Send + Sync {
     }
     async fn watch_budget_catalog(&self, _updates: &tokio::sync::mpsc::Sender<()>) {}
     fn set_spend_check_waits(&self, _enabled: bool) {}
+    /// Whether this transport can name the wait to Routing. A provider without
+    /// wire negotiation leaves the choice to the relay's switch.
+    fn names_spend_check_waits(&self) -> bool {
+        true
+    }
     fn set_spending_unsettled(&self, _enabled: bool) {}
     /// Ask about an account on a route that may tell the caller not to spend yet.
     async fn call_account(

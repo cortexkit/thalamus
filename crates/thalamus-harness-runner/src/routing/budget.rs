@@ -169,10 +169,13 @@ impl Relay {
         refuses_limit: bool,
         deadline: Instant,
     ) -> BudgetAnswer {
-        let enabled = self.spend_check_waits.load(Ordering::Relaxed);
         let owner = binding
             .owner()
             .or_else(|| question.hold_id().map(|_| LEGACY_BUDGET_OWNER));
+        // A legacy Routing allow can arrive without a hold while the owner is away.
+        // The direct unheld check must not turn it into a wait unless Routing could too.
+        let enabled = self.takes_spend_check_waits()
+            && (owner.is_some() || self.provider.names_spend_check_waits());
         let away = |placement_supported| async move {
             if enabled {
                 let answer = self.away().await;

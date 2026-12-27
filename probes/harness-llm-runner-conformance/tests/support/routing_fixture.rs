@@ -35,6 +35,12 @@ pub(super) fn answer(state: &State, body: &Value) -> Result<Value, Value> {
             None => Ok(json!({"blocked":false})),
         },
         Some("route.account_for") => {
+            // A send that doesn't wait starts its run, and the run meets the same limit.
+            if let Some(reset) = state.routing.account_limits.get(model) {
+                return Err(json!({"code":"account_pool_exhausted",
+                    "message":"every scripted account is used up",
+                    "detail":{"retry_after_s":1,"reset_at_ms":reset}}));
+            }
             let budget = state.routing.budgets.get(model);
             if let Some(budget) =
                 budget.filter(|budget| budget.point == SpendLimitPoint::BeforeFirstStep)
@@ -44,8 +50,16 @@ pub(super) fn answer(state: &State, body: &Value) -> Result<Value, Value> {
                     "detail":{"limit":budget.limit}}),
                 );
             }
+            // Claude Code's gateway signs with the one account of the module's test build
+            // (`claude_code::gateway::stand_in`) and can't use another.
+            let (account, credential, method) =
+                if std::env::var(super::host::HOST_ENV).as_deref() == Ok("claude-code") {
+                    ("acct-stand-in", "oauth:anthropic:stand-in", "oauth")
+                } else {
+                    ("kit-account", "kit-credential", "chatgpt")
+                };
             let mut answer = json!({
-                "account":{"account_id":"kit-account","credential_id":"kit-credential","method":"chatgpt","provider":params["provider"]},
+                "account":{"account_id":account,"credential_id":credential,"method":method,"provider":params["provider"]},
                 "admission":{"state":"committed","id":params["admission_id"]},
             });
             if let Some(tier) = params.get("service_tier") {
