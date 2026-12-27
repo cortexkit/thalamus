@@ -1202,7 +1202,7 @@ async fn record_opencode1_samples(set: u8) {
     let Some((root, conn)) = opencode1_recorder(set) else {
         return;
     };
-    let path = root.join("opencode/opencode.db");
+    let path = root.join("opencode").join("opencode.db");
     const NEWEST: &str = "ses_0a11b22c3ffeExample000001";
     const SECOND: &str = "ses_0a11b22c3ffeExample000002";
     const OLD: &str = "ses_0a11b22c3ffeExample000003";

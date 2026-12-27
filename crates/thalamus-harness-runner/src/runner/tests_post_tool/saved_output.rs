@@ -394,7 +394,12 @@ async fn a_repeated_call_replaces_its_file_until_its_result_is_stored() {
     assert_eq!(data.files(), [(path.clone(), whole)]);
 
     let answer = rig.settled().await;
-    assert!(answer.to_string().contains(path.to_str().unwrap()), "{got}");
+    // As JSON writes it: a path of Windows has backslashes.
+    let named = json!(path.to_str().unwrap()).to_string();
+    assert!(
+        answer.to_string().contains(named.trim_matches('"')),
+        "{got}"
+    );
     std::fs::write(&path, "changed").unwrap();
     assert_eq!(rig.settled().await, answer);
     assert_eq!(data.files(), [(path.clone(), "changed".into())]);

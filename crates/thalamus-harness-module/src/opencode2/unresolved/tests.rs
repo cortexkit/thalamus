@@ -670,6 +670,16 @@ async fn a_resume_prompt_that_lands_after_the_stop_starts_no_turn() {
         std::fs::write(rig.markers.join(marker), "").unwrap();
     }
     assert!(!rig.host.resume_cut_turn(&session, "msg_resume").await);
+    // The lost answer started a pass of its own. Beside the passes below it would end the turn
+    // a second time on a slow computer.
+    while rig
+        .host
+        .unresolved
+        .settling
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     // The stand-in of the runner knows no run that waits for this prompt.
     rig.host.attached.lock().unwrap().insert(
         "head".into(),
