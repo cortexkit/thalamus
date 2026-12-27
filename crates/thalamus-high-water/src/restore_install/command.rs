@@ -418,7 +418,12 @@ fn answered_nothing(seen: &Seen, as_json: bool, here: bool) {
 }
 
 /// Always the last line, on one line.
-fn print_json(mut answer: serde_json::Value, seen: &Seen) {
+fn print_json(answer: serde_json::Value, seen: &Seen) {
+    println!("{}", with_what_was_seen(answer, seen));
+    let _ = io::stdout().flush();
+}
+
+fn with_what_was_seen(mut answer: serde_json::Value, seen: &Seen) -> serde_json::Value {
     // A count that couldn't be read leaves its row out of the list.
     let counted = |count: Option<u64>| match count {
         Some(count) => json!([{"what": "chats", "count": count}]),
@@ -433,8 +438,7 @@ fn print_json(mut answer: serde_json::Value, seen: &Seen) {
     if let Some(bytes) = seen.needs_bytes {
         answer["needs_bytes"] = json!(bytes);
     }
-    println!("{answer}");
-    let _ = io::stdout().flush();
+    answer
 }
 
 fn chats(count: u64) -> String {
@@ -1074,6 +1078,24 @@ mod tests {
                 "{member}"
             );
         }
+    }
+
+    /// The service asks the person about what stands here, so an unreadable store may not look
+    /// like a computer without chats.
+    #[test]
+    fn an_answer_names_a_store_that_cannot_be_read() {
+        let here = |seen: &Seen| with_what_was_seen(json!({}), seen)["here_now"].clone();
+        let unreadable = Seen {
+            unreadable: true,
+            ..Seen::default()
+        };
+        assert_eq!(here(&unreadable), json!([{"what": "unreadable"}]));
+        let one = Seen {
+            here_now: Some(1),
+            ..Seen::default()
+        };
+        assert_eq!(here(&one), json!([{"what": "chats", "count": 1}]));
+        assert_eq!(here(&Seen::default()), json!([]));
     }
 
     #[test]
