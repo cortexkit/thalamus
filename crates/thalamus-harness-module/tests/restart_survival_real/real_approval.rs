@@ -469,7 +469,7 @@ impl Trial {
             })
             .await;
         assert_eq!(
-            release["request"]["params"]["ended_run_id"], run,
+            release["request"]["params"]["ended_run_id"], *run,
             "{release}"
         );
         let rows = self
