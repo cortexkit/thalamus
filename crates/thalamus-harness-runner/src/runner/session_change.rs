@@ -2284,9 +2284,16 @@ impl Runner {
         let reply_method_enabled = super::reply_method::enabled(&session.harness);
         let word = super::turn_end_stamp::from_applied_word(pending.turn_end_word.as_ref());
         let word_changed = self.serves_turn_end_stamps() && previous_word != word;
+        // A run is stamped as it starts, but a host that takes its plan with a run's first
+        // request applies the change only then: every reply from here on is written under
+        // the new plan, inside a run and at its start alike.
+        let stamped = match &mid_run {
+            Some((applied, _)) => Some(applied.run_id.clone()),
+            None => run_id.clone(),
+        };
         // Reserve the display position without holding the display lock across the
         // store write. The next step cannot start until this apply returns.
-        let order = mid_run
+        let order = stamped
             .as_ref()
             .filter(|_| rich_ui_enabled || reply_method_enabled || word_changed)
             .map(|_| self.next_display_order(session_ref));
@@ -2296,11 +2303,22 @@ impl Runner {
             };
 
             let mut stamp_control = None;
-            if let Some((applied, ordinal)) = &mid_run {
-                let mut run = tx
-                    .run_state::<super::RunRecord>(&applied.run_id)?
-                    .filter(|run| run.state == "active")
-                    .ok_or(rusqlite::Error::InvalidQuery)?;
+            let running = match &stamped {
+                Some(id) => tx
+                    .run_state::<super::RunRecord>(id)?
+                    .filter(|run| run.state == "active"),
+                None => None,
+            };
+            if mid_run.is_some() && running.is_none() {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            if let Some(mut run) = running {
+                let after_ordinal = match &mid_run {
+                    Some((_, ordinal)) => *ordinal,
+                    None => tx
+                        .entry_bounds(&session.lineage)?
+                        .map_or(0, |(_, newest)| newest),
+                };
                 let before = super::rich_ui::latest(run.rich_ui.as_ref(), &run.rich_ui_steps);
                 let rich_ui_changed = before != pending.rich_ui.as_ref();
                 let method_changed =
@@ -2308,13 +2326,13 @@ impl Runner {
                         != pending.reply_method;
                 if rich_ui_changed {
                     run.rich_ui_steps.push(super::rich_ui::StepStamp {
-                        after_ordinal: *ordinal,
+                        after_ordinal,
                         rich_ui: pending.rich_ui.clone(),
                     });
                 }
                 if method_changed {
                     run.reply_method_steps.push(super::reply_method::StepStamp {
-                        after_ordinal: *ordinal,
+                        after_ordinal,
                         reply_method: pending.reply_method,
                     });
                 }
@@ -2326,10 +2344,10 @@ impl Runner {
                 if stamp_changed {
                     run.turn_end_stamp
                         .get_or_insert_with(Default::default)
-                        .change(*ordinal, word.clone());
+                        .change(after_ordinal, word.clone());
                 }
                 if rich_ui_changed || method_changed || stamp_changed {
-                    tx.put_run_state(&applied.run_id, &run)?;
+                    tx.put_run_state(&run.run_id, &run)?;
                 }
                 if let Some(order) = order {
                     let rich = (rich_ui_enabled && rich_ui_changed).then(|| {

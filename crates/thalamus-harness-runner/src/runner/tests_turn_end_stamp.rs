@@ -85,10 +85,11 @@ async fn turn_end_stamp_write_off_and_serve_after_restart() {
 
         f.restart();
         f.runner.set_turn_end_stamps(true);
-        assert_eq!(
-            wire(&f, &binding, "role.describe", json!({})).await,
-            describe
-        );
+        // The description names the group once it is served, and says nothing else anew.
+        let mut on = served(&f, "role.describe", json!({})).await;
+        let groups = on["capabilities"].as_array_mut().unwrap();
+        assert_eq!(groups.pop(), Some(json!("turn_end_stamp")));
+        assert_eq!(on, serde_json::from_str::<Value>(&describe).unwrap());
         assert_eq!(wire(&f, &binding, "session.read", json!({})).await, plain);
         let opt_in = json!({"include_turn_end_word":true});
         let page = served(&f, "session.read", opt_in.clone()).await;
@@ -154,4 +155,94 @@ async fn turn_end_stamp_older_replies_never_borrow_todays_plan() {
         assert!(page["messages"][1].is_object(), "{page}");
         assert!(page["messages"][1].get("turn_end_word").is_none(), "{page}");
     }
+}
+
+/// A host that takes its plan with a run's first request applies a waiting change after
+/// the run was stamped at its start. The run's replies are written under the new plan.
+#[tokio::test]
+async fn a_change_taken_with_a_runs_first_request_stamps_that_runs_replies() {
+    let mut f = fixture();
+    f.runner.set_turn_end_stamps(true);
+    f.host
+        .in_place
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let binding = owner();
+    let reference = binding.session_ref().unwrap();
+    let mut first = send("Please send it.", "start");
+    first["plan"] = worker_plan();
+    first["plan"]["reply_method"] = json!("say");
+    first["plan"]["turn_end_word"] = json!("sent");
+    f.call(&binding, "session.send", first).await.unwrap();
+    f.handover_finished(&reference).await;
+    f.observe(&reference).await;
+    f.host.answer(&f.host.only(), "It's ready.\nsent");
+    f.observe(&reference).await;
+
+    // The new plan's text differs too, so the change needs the host.
+    f.provider.texts.lock().unwrap().insert(
+        "prefrontal-core".into(),
+        "End each answer with another word.".into(),
+    );
+    let mut next = worker_plan();
+    next["reply_method"] = json!("text");
+    next["turn_end_word"] = json!("finished");
+    f.call(
+        &binding,
+        "session.refresh",
+        json!({"plan": next, "refetch": ["prefrontal-core"], "generation": 1,
+            "policy": cortexkit_role_llm_runner::rungs::IMMEDIATELY}),
+    )
+    .await
+    .unwrap();
+    f.call(&binding, "session.send", send("And this one.", "second"))
+        .await
+        .unwrap();
+    f.handover_finished(&reference).await;
+    f.observe(&reference).await;
+    let offered = f.runner.run_start_surface(&reference).await.unwrap();
+    assert_eq!(offered["generation"], 1, "{offered}");
+    f.runner
+        .confirm_surface(&reference, 1, true, "")
+        .await
+        .unwrap();
+    let head = served(&f, "session.head", json!({})).await;
+    assert_eq!(
+        head["plan_reply"],
+        json!({"reply_method":"text","turn_end_word":"finished"})
+    );
+    assert_eq!(head["last_run_reply_method"], "text", "{head}");
+    f.restart();
+    f.runner.set_turn_end_stamps(true);
+    f.host.answer(&f.host.only(), "That too.\nfinished");
+    f.observe(&reference).await;
+
+    let page = served(
+        &f,
+        "session.read",
+        json!({"include_turn_end_word":true, "include_reply_method":true}),
+    )
+    .await;
+    let stamps: Vec<_> = page["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["role"] == "assistant")
+        .map(|row| (row["reply_method"].clone(), row["turn_end_word"].clone()))
+        .collect();
+    assert_eq!(
+        stamps,
+        [
+            (json!("say"), json!("sent")),
+            (json!("text"), json!("finished"))
+        ],
+        "{page}"
+    );
+    let changed: Vec<_> = replay(&f)
+        .await
+        .into_iter()
+        .map(|frame| frame["event"].clone())
+        .filter(|event| event["type"] == "turn_end_word_changed")
+        .collect();
+    assert_eq!(changed.len(), 1);
+    assert_eq!(changed[0]["turn_end_word"], "finished");
 }
