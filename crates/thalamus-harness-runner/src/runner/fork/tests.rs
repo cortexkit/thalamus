@@ -1086,6 +1086,71 @@ async fn fork_restart_does_not_queue_an_already_settled_release_again() {
     assert!(f.runner.store.next_budget_release().unwrap().is_none());
 }
 
+/// The stored ask's flight, as the runner has it once routing gave it an account.
+fn asking(runner: &Runner, fork: &ForkRecord, ask: &AskRecord) -> Arc<Flight> {
+    runner
+        .store
+        .write(&fork.session_ref, |tx| {
+            tx.put_fork(&fork.fork_id, &fork.child, fork)?;
+            tx.put_fork_ask(&fork.fork_id, "side", ask)
+        })
+        .unwrap();
+    let record = ask.flight.as_ref().unwrap();
+    let flight = Arc::new(Flight::of(fork, "side", record, json!({}), json!({})));
+    flight.admit(crate::routing::ForkAdmitted {
+        module: "router".into(),
+        admission_id: "fork-admission".into(),
+        service_tier: None,
+        account: crate::routing::Choice {
+            account_id: "a".into(),
+            credential_id: "fork-credential".into(),
+            paid_credits: record.paid_credits,
+            method: Some("oauth".into()),
+            provider: None,
+        },
+        budget_hold: record.budget_hold.clone(),
+    });
+    flight
+}
+
+/// The question ends while the budget owner is asked for its first hold. The hold that the
+/// owner places then belongs to nobody, and is given back.
+#[tokio::test]
+async fn a_hold_that_comes_for_an_ended_question_is_given_back() {
+    let (f, _, reference) = forkable(json!([])).await;
+    let fake = crate::routing::tests::Fake::new();
+    fake.budget_lists
+        .lock()
+        .unwrap()
+        .insert(cortexkit_role_budget::BUDGET_UNPRICED_EXTEND_CAPABILITY.into());
+    *fake.verdict_reply.lock().unwrap() =
+        Ok(json!({"decision":"allow","hold_id":"late-hold","hold_expires_at_ms":2_000_000}));
+    let (entered, waiting) = tokio::sync::oneshot::channel();
+    let (answer, unblock) = tokio::sync::oneshot::channel();
+    *fake.verdict_gate.lock().unwrap() = Some((entered, unblock));
+    f.runner
+        .set_routing(crate::routing::Relay::new(fake.clone()));
+    let fork = retired(&reference);
+    let mut ask = held_fork_ask(1, &[1]);
+    let record = ask.flight.as_mut().unwrap();
+    record.admission = Some(("fork-admission".into(), "router".into()));
+    record.budget_hold = None;
+    record.paid_credits = true;
+    let flight = asking(&f.runner, &fork, &ask);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    let (runner, asks) = (f.runner.clone(), flight.clone());
+    let check = tokio::spawn(async move { runner.check_fork_spend(&asks, deadline).await });
+    waiting.await.unwrap();
+    f.runner
+        .fork_refused_attempt(&fork, "side", "side-run", false)
+        .unwrap();
+    assert!(f.runner.store.next_budget_release().unwrap().is_none());
+    answer.send(()).unwrap();
+    assert_eq!(check.await.unwrap().unwrap_err().code, NOT_ASKING);
+    let release = f.runner.store.next_budget_release().unwrap().unwrap();
+    assert_eq!(release.hold_id, "late-hold");
+}
+
 async fn later_fork_step(verdict: Value, unheld_paid_credits: Option<bool>) -> (Value, u64) {
     let f = crate::runner::stand_in::fixture();
     let host = Arc::new(super::stand_in::StandInForks::default());
@@ -1107,28 +1172,7 @@ async fn later_fork_step(verdict: Value, unheld_paid_credits: Option<bool>) -> (
         record.budget_hold = None;
         record.paid_credits = mark;
     }
-    f.runner
-        .store
-        .write(&reference, |tx| {
-            tx.put_fork(&fork.fork_id, &fork.child, &fork)?;
-            tx.put_fork_ask(&fork.fork_id, "side", &ask)
-        })
-        .unwrap();
-    let record = ask.flight.as_ref().unwrap();
-    let flight = Arc::new(Flight::of(&fork, "side", record, json!({}), json!({})));
-    flight.admit(crate::routing::ForkAdmitted {
-        module: "router".into(),
-        admission_id: "fork-admission".into(),
-        service_tier: None,
-        account: crate::routing::Choice {
-            account_id: "a".into(),
-            credential_id: "fork-credential".into(),
-            paid_credits: record.paid_credits,
-            method: Some("oauth".into()),
-            provider: None,
-        },
-        budget_hold: record.budget_hold.clone(),
-    });
+    let flight = asking(&f.runner, &fork, &ask);
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     assert!(flight
         .tool_run

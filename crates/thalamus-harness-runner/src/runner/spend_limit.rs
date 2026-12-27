@@ -125,3 +125,46 @@ impl Runner {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runner::stand_in::{fixture, owner};
+    use crate::runner::tests::send;
+
+    /// The host can take the prompt while routing asks the Spending Tracker. A refusal that
+    /// comes after that doesn't say whether the prompt arrived, so it ends nothing.
+    #[tokio::test]
+    async fn a_refusal_ends_no_run_whose_prompt_the_host_has() {
+        let f = fixture();
+        let owner = owner();
+        let reference = owner.session_ref().unwrap();
+        *f.host.hold_next_handoff.lock().unwrap() = true;
+        let reply = f
+            .call(&owner, "session.send", send("hello", "first"))
+            .await
+            .unwrap();
+        f.handover_finished(&reference).await;
+        let stored = || {
+            f.runner
+                .store
+                .read(&reference, |tx| {
+                    let run = tx
+                        .run_state::<RunRecord>(reply["run_id"].as_str().unwrap())?
+                        .unwrap();
+                    let send = tx.send::<SendRecord>(&run.send_id)?.unwrap();
+                    Ok((run, send))
+                })
+                .unwrap()
+        };
+        let (run, sent) = stored();
+        assert_eq!(run.state, "pending");
+        assert!(sent.state == SendState::Accepted && sent.delivered.is_none());
+
+        let session = f.runner.session(&reference).unwrap().unwrap();
+        f.runner
+            .refuse_spend_before_handover(&reference, &session, &run, None)
+            .unwrap();
+        assert_eq!(json!(stored()), json!((run, sent)));
+    }
+}

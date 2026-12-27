@@ -235,6 +235,28 @@ mod tests {
         );
     }
 
+    /// The tool left the plan, and the plan change that removed it is long done. A retry of
+    /// the call still has the old name, and only the call's own record knows the tool.
+    #[tokio::test]
+    async fn model_names_ingress_resolves_a_retry_of_a_tool_that_left_the_plan() {
+        let (fixture, _, reference, _) = aliased_session().await;
+        let mut session = fixture.runner.session(&reference).unwrap().unwrap();
+        session.baseline.tool_names = vec!["other".into()];
+        let mut call = crate::runner::tests_result_cut::record("call-key", "call");
+        call.tool = NAME.into();
+        fixture
+            .runner
+            .store
+            .write(&reference, |tx| {
+                tx.put_session(&session, 1_000_000)?;
+                tx.record_tool_call(&call, 1)
+            })
+            .unwrap();
+        let named = |key| fixture.runner.plan_call_name(&reference, ALIAS, key);
+        assert_eq!(named(Some("call-key")).unwrap(), NAME);
+        assert_eq!(named(None).unwrap(), ALIAS);
+    }
+
     #[tokio::test]
     async fn model_names_readers_name_the_plan_tool_without_changing_the_message() {
         let (fixture, owner, _, run) = aliased_session().await;

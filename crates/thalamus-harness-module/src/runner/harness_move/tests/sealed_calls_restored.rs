@@ -46,6 +46,37 @@ fn request(move_id: &str, key: &str) -> Value {
     json!({"move_id": move_id, "request_key": key})
 }
 
+/// Whether a turn is at work in the chat `reference`.
+fn set_running(world: &World, reference: &str, running: bool) {
+    let sql = if running {
+        "INSERT INTO harness_runner_run(session_ref,run_id,seq,record,summary)
+         VALUES (?1,'running',1000,'{}','{\"state\":\"active\"}')"
+    } else {
+        "DELETE FROM harness_runner_run WHERE session_ref=?1 AND run_id='running'"
+    };
+    let changed = world
+        .store
+        .with_conn_fenced(|tx| tx.execute(sql, [reference]));
+    assert_eq!(changed.unwrap(), 1);
+}
+
+/// A finished turn. The test harness indexes scripted turns without admitting a send, so the
+/// recorded activity is advanced separately, as send admission does for a new message.
+async fn write_message(world: &World, rig: &mut Rig) {
+    take_turns(rig, 1).await;
+    world
+        .store
+        .with_conn_fenced(|tx| {
+            tx.execute(
+                "UPDATE harness_runner_session SET record=json_set(record,'$.last_activity',
+         json_extract(record,'$.last_activity')+1) WHERE session_ref=?1",
+                [&rig.key],
+            )
+        })
+        .unwrap();
+    end_turn(&rig.runner, &rig.key);
+}
+
 async fn exported(rig: &Rig, move_id: &str) -> Value {
     let owner = owner_of(rig);
     let frozen = freeze(&rig.runner, &owner, move_id, FOREIGN).await.unwrap();
@@ -226,16 +257,7 @@ async fn restored_move_leave_requires_owner_idle_unchanged_source_and_no_other_h
         errors::HARNESS_MOVE_NOT_PERMITTED
     );
 
-    world
-        .store
-        .with_conn_fenced(|tx| {
-            tx.execute(
-                "INSERT INTO harness_runner_run(session_ref,run_id,seq,record,summary)
-         VALUES (?1,'running',1000,'{}','{\"state\":\"active\"}')",
-                [&rig.key],
-            )
-        })
-        .unwrap();
+    set_running(&world, &rig.key, true);
     assert_eq!(
         call(&rig.runner, &owner, LEAVE, leave.clone())
             .await
@@ -244,30 +266,9 @@ async fn restored_move_leave_requires_owner_idle_unchanged_source_and_no_other_h
         "session_not_frozen"
     );
     assert!(!rig.runner.is_held(&rig.key));
-    world
-        .store
-        .with_conn_fenced(|tx| {
-            tx.execute(
-                "DELETE FROM harness_runner_run WHERE session_ref=?1 AND run_id='running'",
-                [&rig.key],
-            )
-        })
-        .unwrap();
+    set_running(&world, &rig.key, false);
 
-    // The test harness indexes scripted turns without admitting a send. Advance the
-    // recorded activity separately, as send admission does for a new message.
-    take_turns(&mut rig, 1).await;
-    world
-        .store
-        .with_conn_fenced(|tx| {
-            tx.execute(
-                "UPDATE harness_runner_session SET record=json_set(record,'$.last_activity',
-         json_extract(record,'$.last_activity')+1) WHERE session_ref=?1",
-                [&rig.key],
-            )
-        })
-        .unwrap();
-    end_turn(&rig.runner, &rig.key);
+    write_message(&world, &mut rig).await;
     assert_ne!(
         rig.runner.session(&rig.key).unwrap().unwrap().last_activity,
         restored[0].1 as u64
@@ -348,6 +349,50 @@ async fn restored_move_frozen_source_and_restore_prefix_misses() {
     );
     assert!(rows(&world).is_empty());
     rig.runner.check_move_intake(&rig.key).unwrap();
+}
+
+/// Somebody used the chat after the restore and then began another switch. An undo of the
+/// restored one that comes only now leaves the new switch alone.
+#[tokio::test]
+async fn restored_move_undo_leaves_a_switch_begun_after_new_messages() {
+    let (world, mut rig) = usual(Shape::Opencode2).await;
+    end_turn(&rig.runner, &rig.key);
+    let owner = owner_of(&rig);
+    rig.runner = restore(&world);
+    write_message(&world, &mut rig).await;
+    freeze(&rig.runner, &owner, "newer", CLAUDE_CODE)
+        .await
+        .unwrap();
+    let late = request(RESTORE_MOVE, "late");
+    assert_eq!(
+        call(&rig.runner, &owner, ABORT, late).await.unwrap(),
+        json!({})
+    );
+    assert!(rig.runner.is_held(&rig.key));
+}
+
+/// The chat went on in its new harness, and something is at work there. The undo of the
+/// restored switch would close that chat, so it does nothing until the work is over.
+#[tokio::test]
+async fn restored_move_undo_waits_for_the_work_of_the_chat_that_went_on() {
+    let (mut world, mut first) = usual(Shape::Opencode2).await;
+    let moved = move_chat(&mut world, &mut first, OLD_MOVE, CLAUDE_CODE).await;
+    let second = chat_at(
+        &world,
+        &first,
+        Shape::ClaudeCode,
+        &moved.intent,
+        &moved.view,
+    );
+    first.runner = restore(&world);
+    let owner = owner_of(&first);
+    set_running(&world, &second.key, true);
+    let undo = |key| call(&first.runner, &owner, ABORT, request(RESTORE_MOVE, key));
+    assert_eq!(undo("busy").await.unwrap(), json!({}));
+    assert!(first.runner.has_left(&first.key) && !first.runner.has_left(&second.key));
+    set_running(&world, &second.key, false);
+    assert_eq!(undo("quiet").await.unwrap(), json!({"lifted": "left"}));
+    assert!(first.runner.has_left(&second.key));
 }
 
 #[tokio::test]
