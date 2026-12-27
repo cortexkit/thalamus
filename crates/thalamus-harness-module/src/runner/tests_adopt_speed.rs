@@ -1301,13 +1301,14 @@ async fn a_send_whose_history_cannot_be_read_waits_for_its_host_and_goes_out_lat
     assert_eq!(rig.host_holds(), HISTORY, "nothing went out");
 
     rig.host.cannot_start.store(false, Ordering::SeqCst);
-    while rig.host_holds() == HISTORY {
+    let delivered = || rig.send_of(&reference, &sent["run_id"]).delivered.is_some();
+    while !delivered() {
         assert!(tokio::time::Instant::now() < deadline, "never went out");
         rig.runner.observe_for_test(&reference).await;
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    assert!(rig.host_holds() > HISTORY);
     assert_eq!(rig.held()[..HISTORY], moved_ids(0..HISTORY));
-    assert!(rig.send_of(&reference, &sent["run_id"]).delivered.is_some());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
