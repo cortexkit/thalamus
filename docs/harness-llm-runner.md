@@ -1497,6 +1497,10 @@ the preceding held step's recorded usage.
 A question is saved before it is sent. A retry, a re-ask and a restarted module repeat
 it unchanged, so a question never gains or loses its estimate.
 
+A budget owner that lists `budget-run-approval/v1` can let one approval cover a whole run.
+It gets the run in `run_id` with every question, and a side question names its own. The
+saved question doesn't have it.
+
 `allow` lets the step proceed. `refuse` and `pending` pause the run. A `pending` answer
 can put an approval card in the paused run's `spend_limit.card_id`. Without a usable
 answer from the budget owner, a step that is still current goes out unchecked. A stopped
@@ -1533,6 +1537,9 @@ run.
 When a run ends, Thalamus queues a release for its budget hold. The release worker calls
 `budget.release` so the owner can release the unused reservation. It retries until the
 owner answers or the hold expires. The release record survives a module restart.
+The same owner is told in `ended_run_id` that the run is over, so an approval for it ends.
+A hold that is only replaced by another says nothing of the kind, and neither does a
+paused run or a restart.
 
 The hosts stop the request in different places:
 
@@ -2658,7 +2665,9 @@ request prefix so a provider can serve that prefix from its prompt cache.
   A pay-per-use side question can have a spending hold of its own. Later requests that
   use that hold are checked before they go out. A limit reached there ends the question
   rather than pausing it: the answer is `finish: "model_error"` with the usage of the
-  requests that went out, and the log names the limit. An ended question releases its hold
+  requests that went out and `error: {code: "spend_limit_reached", detail}`, whose detail
+  names the limit. Any other refusal after the first request ends it in the same way, with
+  its own code. A question that a timeout or its caller stopped has no `error`. An ended question releases its hold
   unless a granted request may have begun a reply that was cut or whose usage was not recorded.
 - **OpenCode 2 billing and cleanup.** A fork's child session is declared to Astrocyte
   in the billing roots file's shared entry before it is created, as its own item:

@@ -41,7 +41,13 @@ impl Runner {
         question.agent_id = run.scope.as_ref().and(run.agent_id.clone());
         let question = Question::Priced(question);
         let answer = relay
-            .budget_verdict(run.scope.as_ref(), &question, run.refuses_limit, deadline)
+            .budget_verdict(
+                run.scope.as_ref(),
+                run_id,
+                &question,
+                run.refuses_limit,
+                deadline,
+            )
             .await;
         let (budget_verdict, spend_limit) = match answer {
             Some(Verdict::Allow {

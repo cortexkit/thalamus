@@ -183,7 +183,12 @@ async fn release_once(
     let remaining = Duration::from_millis(work.expires_at_ms.saturating_sub(now));
     let answered = !remaining.is_zero()
         && relay
-            .release_budget_hold(work.scope.as_ref(), &work.hold_id, remaining)
+            .release_budget_hold(
+                work.scope.as_ref(),
+                &work.hold_id,
+                work.ended_run_id.as_deref(),
+                remaining,
+            )
             .await;
     let store = store.clone();
     let now = clock();

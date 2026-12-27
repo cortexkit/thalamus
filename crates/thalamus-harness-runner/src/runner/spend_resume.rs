@@ -536,6 +536,7 @@ async fn ask(
         SpendPause::Verdict(pause) => match relay
             .budget_verdict(
                 run.scope.as_ref(),
+                &run.run_id,
                 &pause.question,
                 run.refuses_limit,
                 tokio::time::Instant::now() + VERDICT_WAIT,

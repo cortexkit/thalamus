@@ -162,6 +162,7 @@ async fn budget_hold_continues_keeps_replaces_and_clears_the_durable_hold() {
                 let owed = queue().unwrap();
                 assert_eq!(owed.hold_id, "hold-a");
                 assert_eq!(owed.expires_at_ms, EXPIRES);
+                assert_eq!(owed.ended_run_id, None, "the run goes on");
                 f.runner
                     .store
                     .settle_budget_release(&owed, true, f.runner.now())
@@ -320,6 +321,39 @@ async fn budget_hold_terminal_release_commits_rolls_back_and_retries_after_resta
     assert!(f.runner.store.next_budget_release().unwrap().is_none());
     end(&f.runner, &session, &run.run_id, "cancelled", None);
     assert!(f.runner.store.next_budget_release().unwrap().is_none());
+}
+
+/// An approval can cover a whole run, so an owner that offers this is told when the run is over.
+#[tokio::test]
+async fn budget_hold_release_names_the_ended_run_to_an_owner_that_approves_runs() {
+    for approves_runs in [true, false] {
+        let f = stand_in::fixture();
+        let fake = Fake::new();
+        let relay = Relay::new(fake.clone());
+        f.runner.set_routing(relay.clone());
+        let session = start(&f, &stand_in::owner()).await;
+        admit_with(&fake, "hold-a");
+        ask(&f.runner, &session, "admit", None).await;
+        let id = run(&f.runner, &session).run_id;
+        end(&f.runner, &session, &id, "completed", None);
+        let mut expected = json!({"hold_id":"hold-a"});
+        if approves_runs {
+            fake.budget_lists
+                .lock()
+                .unwrap()
+                .insert(cortexkit_role_budget::BUDGET_RUN_APPROVAL_CAPABILITY.into());
+            expected["ended_run_id"] = json!(id);
+        }
+        release_once(&f.runner.store, &relay, &f.runner.clock)
+            .await
+            .unwrap();
+        let calls = fake.scoped_calls.lock().unwrap();
+        let (_, _, released) = calls
+            .iter()
+            .find(|(_, op, _)| op == "budget.release")
+            .unwrap();
+        assert_eq!(*released, expected);
+    }
 }
 
 /// The next try is due by the wall clock, which goes on while the computer sleeps.

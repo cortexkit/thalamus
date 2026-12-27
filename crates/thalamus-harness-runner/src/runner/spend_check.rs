@@ -730,7 +730,13 @@ impl Runner {
         let answer = match relay {
             Some(relay) => {
                 relay
-                    .budget_verdict(run.scope.as_ref(), &question, run.refuses_limit, deadline)
+                    .budget_verdict(
+                        run.scope.as_ref(),
+                        &run.run_id,
+                        &question,
+                        run.refuses_limit,
+                        deadline,
+                    )
                     .await
             }
             None => None,

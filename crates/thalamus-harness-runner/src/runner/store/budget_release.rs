@@ -4,6 +4,8 @@ use crate::{management::SessionScope, routing::PlacedHold};
 pub struct Release {
     pub hold_id: String,
     pub scope: Option<SessionScope>,
+    /// The run that this was the last hold of, once that run is over for good.
+    pub ended_run_id: Option<String>,
     pub expires_at_ms: u64,
     pub due_ms: u64,
     backoff_ms: u64,
@@ -35,9 +37,27 @@ impl Tx<'_> {
         let hold: PlacedHold = serde_json::from_value(hold.clone()).map_err(parse_error)?;
         let scope: Option<SessionScope> =
             serde_json::from_value(run["scope"].clone()).map_err(parse_error)?;
-        self.owe_budget_release(&hold, scope.as_ref())
+        self.owe_ended_budget_release(&hold, scope.as_ref(), run_id)
     }
 
+    /// Give back the last hold of a run that is over for good, and say so: an approval that
+    /// covers the run ends with it. A run that gives none back, because its last step could
+    /// still be billed, says nothing; the budget owner reads its end in the turn events.
+    pub(in crate::runner) fn owe_ended_budget_release(
+        &self,
+        hold: &PlacedHold,
+        scope: Option<&SessionScope>,
+        run_id: &str,
+    ) -> rusqlite::Result<()> {
+        self.owe_budget_release(hold, scope)?;
+        self.tx.execute(
+            "UPDATE harness_runner_budget_release SET ended_run_id=?2 WHERE hold_id=?1",
+            params![hold.hold_id, run_id],
+        )?;
+        Ok(())
+    }
+
+    /// Give a hold back while its run goes on, or when it was never the run's own.
     pub(in crate::runner) fn owe_budget_release(
         &self,
         hold: &PlacedHold,
@@ -60,7 +80,7 @@ impl Store {
     pub fn next_budget_release(&self) -> Result<Option<Release>, Error> {
         Ok(self.db.with_read(|conn| {
             conn.query_row(
-                "SELECT hold_id, scope, expires_at_ms, due_ms, backoff_ms
+                "SELECT hold_id, scope, expires_at_ms, due_ms, backoff_ms, ended_run_id
                  FROM harness_runner_budget_release ORDER BY due_ms, hold_id LIMIT 1",
                 [],
                 |row| {
@@ -71,6 +91,7 @@ impl Store {
                         expires_at_ms: read_u64(row, 2)?,
                         due_ms: read_u64(row, 3)?,
                         backoff_ms: read_u64(row, 4)?,
+                        ended_run_id: row.get(5)?,
                     })
                 },
             )

@@ -1060,6 +1060,7 @@ async fn fork_restart_does_not_queue_an_already_settled_release_again() {
     f.runner.fork_recover(&host, &fork).await.unwrap();
     let release = f.runner.store.next_budget_release().unwrap().unwrap();
     assert_eq!(release.hold_id, "fork-hold");
+    assert_eq!(release.ended_run_id.as_deref(), Some("side-run"));
     f.runner
         .store
         .settle_budget_release(&release, true, 1_000)
@@ -1186,6 +1187,14 @@ async fn a_denied_fork_step_ends_the_question_with_what_it_spent() {
         assert_eq!(reply["finish"], "model_error", "{reply}");
         assert_eq!(reply["answer"], "");
         assert_eq!(reply["usage"]["input_tokens"], 8, "{reply}");
+        let mut why = json!({"limit":limit});
+        if index == 1 {
+            why["card_id"] = json!("card-a");
+        }
+        assert_eq!(
+            reply["error"],
+            json!({"code":"spend_limit_reached", "detail":why})
+        );
         let again = f
             .call(&owner, ops::SESSION_FORK_ASK, question)
             .await

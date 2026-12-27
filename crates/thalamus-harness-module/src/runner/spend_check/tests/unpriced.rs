@@ -3,7 +3,10 @@ use super::claude_gate::{claude_rig, digest};
 use super::*;
 use crate::runner::spend_check::{Answer, Question};
 use crate::runner::stand_in;
-use cortexkit_role_budget::{decode_verdict_ask, VerdictAsk, BUDGET_UNPRICED_EXTEND_CAPABILITY};
+use cortexkit_role_budget::{
+    decode_verdict_ask, VerdictAsk, BUDGET_RUN_APPROVAL_CAPABILITY,
+    BUDGET_UNPRICED_EXTEND_CAPABILITY,
+};
 use cortexkit_role_routing::capabilities::ACCOUNT_CONTINUE;
 
 const MODEL_WITHOUT_RATES: &str = "unpriced";
@@ -100,6 +103,43 @@ async fn budget_check_unpriced_plugin_step_gets_the_same_verdicts_as_a_priced_on
                     "refused": reply["refused"]}));
             }
             assert_eq!(replies[0], replies[1], "{harness} {verdict}");
+        }
+    }
+}
+
+/// One approval can cover a whole turn, so an owner that offers this is told which turn takes
+/// the step. The saved question doesn't have it: an older build refuses to read one that does.
+#[tokio::test(start_paused = true)]
+async fn budget_check_names_the_turn_to_an_owner_whose_approvals_cover_one() {
+    for model in ["opus", MODEL_WITHOUT_RATES] {
+        for approves_runs in [true, false] {
+            let rig = Rig::start(plugin_owner(host::OPENCODE2), false, true).await;
+            owner_reads_unpriced(&rig, true);
+            if approves_runs {
+                let mut lists = rig.fake.budget_lists.lock().unwrap();
+                lists.insert(BUDGET_RUN_APPROVAL_CAPABILITY.into());
+            }
+            rig.main("one").await;
+            rig.counted_on("step-one", model);
+            *rig.fake.verdict_reply.lock().unwrap() = Ok(pending());
+            rig.main("two").await;
+            assert!(rig.stored().is_spend_paused());
+
+            let run_id = approves_runs.then(|| json!(rig.run));
+            let asked = rig.calls("budget.verdict");
+            assert_eq!(asked[0].get("run_id"), run_id.as_ref(), "{model}");
+            assert!(decode_verdict_ask(&asked[0]).is_ok());
+            let saved = serde_json::to_string(&rig.stored()).unwrap();
+            assert!(saved.contains(asked[0]["request_id"].as_str().unwrap()));
+            let checks = json!(rig.stored().spend_checks).to_string();
+            assert!(!checks.contains("run_id"), "{checks}");
+
+            // The paused step asks again under the same turn.
+            *rig.fake.verdict_reply.lock().unwrap() = Ok(json!({"decision":"allow"}));
+            granted_with_the_present_answer(&rig).await;
+            for asked in rig.calls("budget.verdict") {
+                assert_eq!(asked.get("run_id"), run_id.as_ref(), "{model}");
+            }
         }
     }
 }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::management::SessionScope;
 use crate::routing::VERDICT_WAIT;
 use crate::runner::{spend_check, store::HeldStepUsage};
 use cortexkit_role_budget::{SpendLimitReached, Verdict, SPEND_LIMIT_REACHED};
@@ -28,7 +29,8 @@ impl crate::runner::store::Tx<'_> {
     ) -> rusqlite::Result<()> {
         if let Some(hold) = &record.budget_hold {
             if answered || !record.has_unsettled_budget_step() {
-                self.owe_unused_fork_hold(hold)?;
+                let scope = self.fork_scope()?;
+                self.owe_ended_budget_release(hold, scope.as_ref(), &record.run_id)?;
             }
         }
         Ok(())
@@ -38,8 +40,13 @@ impl crate::runner::store::Tx<'_> {
         &self,
         hold: &crate::routing::PlacedHold,
     ) -> rusqlite::Result<()> {
+        self.owe_budget_release(hold, self.fork_scope()?.as_ref())
+    }
+
+    /// The scope that a side question's hold was placed under: its chat's own.
+    fn fork_scope(&self) -> rusqlite::Result<Option<SessionScope>> {
         let session = self.session::<SessionRecord>()?;
-        self.owe_budget_release(hold, session.as_ref().and_then(|s| s.launch.scope.as_ref()))
+        Ok(session.and_then(|session| session.launch.scope))
     }
 }
 
@@ -232,7 +239,10 @@ impl Runner {
         let scope = session
             .as_ref()
             .and_then(|session| session.launch.scope.as_ref());
-        let limit = match relay.budget_verdict(scope, &question, true, deadline).await {
+        let limit = match relay
+            .budget_verdict(scope, &flight.run_id, &question, true, deadline)
+            .await
+        {
             Some(Verdict::Refuse { limit, .. }) => SpendLimitReached::new(limit),
             Some(Verdict::Pending { limit, card_id, .. }) => {
                 SpendLimitReached::new(limit).with_card_id(card_id)

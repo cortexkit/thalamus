@@ -5,7 +5,7 @@ use crate::runner::spend_check::Question;
 use cortexkit_role_budget::VerdictRequest;
 use cortexkit_role_budget::{
     self as wire, ReleaseReply, ReleaseRequest, ReplyDecodeError, Verdict,
-    BUDGET_UNPRICED_EXTEND_CAPABILITY,
+    BUDGET_RUN_APPROVAL_CAPABILITY, BUDGET_UNPRICED_EXTEND_CAPABILITY,
 };
 use tokio::time::Instant;
 
@@ -61,9 +61,14 @@ impl Relay {
 
     /// `None` when there is no usable answer, which includes a question without an
     /// estimate that this budget owner doesn't read and so isn't sent.
+    ///
+    /// `run_id` is the run that takes the step. An owner whose approvals cover a run is told it,
+    /// so that the person is asked once per run and not at each step. It is added here and never
+    /// saved with the question: a build before it refuses a saved question that has it.
     pub(crate) async fn budget_verdict(
         &self,
         scope: Option<&SessionScope>,
+        run_id: &str,
         question: &Question,
         refuses_limit: bool,
         deadline: Instant,
@@ -86,6 +91,10 @@ impl Relay {
                 serde_json::to_value(question).expect("a verdict question serializes");
             if refuses_limit {
                 crate::runner::spend_limit::no_card(&mut question);
+            }
+            // The contract takes a run only beside the login that pays.
+            if question.get("credential_id").is_some() && self.approves_runs(&module).await {
+                question["run_id"] = run_id.into();
             }
             call(
                 self.provider.as_ref(),
@@ -113,21 +122,38 @@ impl Relay {
         answer.and_then(Result::ok)
     }
 
+    /// Whether the budget owner's approvals can cover a whole run. Not knowing it costs the
+    /// person at most one more question, so it counts as no.
+    async fn approves_runs(&self, module: &str) -> bool {
+        self.provider
+            .lists_capability(module, BUDGET_RUN_APPROVAL_CAPABILITY)
+            .await
+            .unwrap_or(false)
+    }
+
+    /// `ended_run_id` names the run that this was the last hold of and that is over for good.
+    /// An approval of that run ends with it.
     pub async fn release_budget_hold(
         &self,
         scope: Option<&SessionScope>,
         hold_id: &str,
+        ended_run_id: Option<&str>,
         remaining: Duration,
     ) -> bool {
         let reply = tokio::time::timeout(remaining.min(VERDICT_WAIT), async {
             let module = self.provider.discover_budget().await?;
+            let mut release = ReleaseRequest::new(hold_id);
+            if let Some(run_id) = ended_run_id {
+                if self.approves_runs(&module).await {
+                    release = release.with_ended_run_id(run_id);
+                }
+            }
             call(
                 self.provider.as_ref(),
                 scope,
                 &module,
                 wire::RELEASE,
-                serde_json::to_value(ReleaseRequest::new(hold_id))
-                    .expect("release request serializes"),
+                serde_json::to_value(release).expect("release request serializes"),
             )
             .await
         })
@@ -229,7 +255,7 @@ mod tests {
             let start = tokio::time::Instant::now();
             assert!(
                 !relay
-                    .release_budget_hold(None, "held", Duration::from_millis(remaining_ms))
+                    .release_budget_hold(None, "held", None, Duration::from_millis(remaining_ms))
                     .await
             );
             assert_eq!(start.elapsed(), Duration::from_millis(bound_ms));

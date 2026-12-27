@@ -382,6 +382,8 @@ impl Runner {
             let _ = flight.tool_run.set(Arc::new(run));
         }
         claim.fly(flight.clone());
+        // The refusal that ended the ask after requests of it had been paid for.
+        let mut ended_by = None;
         let outcome = if let Some(run) = flight.tool_run.get() {
             // Revocation may have won before the claim started flying. An ordinary end
             // instead leaves this admitted ask in flight.
@@ -407,23 +409,30 @@ impl Runner {
             let closed = run.close(tools::RunClose::Finished);
             run.seal_reports();
             // A spending limit met by a later request comes after requests that were paid for.
-            // The ask then answers a failed reply with their usage, never a refusal, which
-            // would say that nothing was spent.
+            // The ask then answers a failed reply with their usage and the reason, never a
+            // refusal, which would say that nothing was spent.
             let over_limit = flight.refusal().filter(spending::is_budget_refusal);
             if let Some(refusal) = &over_limit {
                 tracing::warn!(target: "budget", fork = %fork.fork_id, ask = %request.ask_id,
                     steps = flight.steps(), limit = ?refusal.detail,
                     "a side question ended at the spending limit");
             }
-            if over_limit.is_some()
-                || closed == tools::RunClose::Stopped
-                // A refusal for the model catalog names no step that went out: a flight
-                // takes none after its first.
-                || (outcome
+            // A refusal for the model catalog names no step that went out: a flight takes none
+            // after its first.
+            let refused_late = || {
+                outcome
                     .as_ref()
-                    .is_err_and(|refusal| refusal.code != errors::CATALOG_WITHDRAWN)
-                    && flight.steps() != 0)
-            {
+                    .err()
+                    .filter(|refusal| {
+                        refusal.code != errors::CATALOG_WITHDRAWN && flight.steps() != 0
+                    })
+                    .cloned()
+            };
+            ended_by = over_limit.or_else(refused_late);
+            if closed == tools::RunClose::Stopped {
+                ended_by = None;
+                Ok(ForkReply::failed(RunUsage::new()))
+            } else if ended_by.is_some() {
                 Ok(ForkReply::failed(RunUsage::new()))
             } else {
                 outcome.map(|reply| run.finish_reply(&flight, reply))
@@ -454,6 +463,8 @@ impl Runner {
             }
             Ok(reply) => decide_reply(&question_mid, reply),
         };
+        decided.reply.error =
+            ended_by.map(|why| fork_answer::ForkAskError::new(why.code, why.detail));
         let revoked = self.fork_answered(host, &fork, &request.ask_id, &run_id, &mut decided)?;
         drop(claim);
         // The fork was revoked (its caller dropped from the head's plan) while its question

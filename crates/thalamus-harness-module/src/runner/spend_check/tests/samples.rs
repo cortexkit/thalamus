@@ -124,7 +124,7 @@ async fn budget_check_samples_record_body_and_carrier_for_head_worker_and_scopel
         let relay = rig.f.runner.store.routing.read().unwrap().clone().unwrap();
         assert!(
             relay
-                .release_budget_hold(run.scope.as_ref(), "hold-a", VERDICT_WAIT)
+                .release_budget_hold(run.scope.as_ref(), "hold-a", None, VERDICT_WAIT)
                 .await
         );
         assert_eq!(

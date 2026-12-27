@@ -127,6 +127,10 @@ const RESTORED_SESSION_MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     statements: include_str!("runner/store/restored_sessions.sql"),
 }];
+const BUDGET_RELEASE_RUN_MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    statements: include_str!("runner/store/budget_release_run.sql"),
+}];
 /// Agent moves: cut, reply and freeze state, the receiver's staging journal and pending
 /// runner records, and the session-ref stream cursors.
 /// They first ship in the same build, so they share one chain.
@@ -145,7 +149,7 @@ const AGENT_DATA_MIGRATIONS: &[Migration] = &[Migration {
 
 pub const LEGACY_LEDGER: &str = "harness_ledger";
 
-pub const CHAINS: [(&str, &[Migration]); 35] = [
+pub const CHAINS: [(&str, &[Migration]); 36] = [
     (
         thalamus_high_water::NAMESPACE,
         thalamus_high_water::MIGRATIONS,
@@ -202,6 +206,7 @@ pub const CHAINS: [(&str, &[Migration]); 35] = [
         crate::runner::import::DELETION_MIGRATIONS,
     ),
     ("thalamus_restored_sessions", RESTORED_SESSION_MIGRATIONS),
+    ("thalamus_budget_release_run", BUDGET_RELEASE_RUN_MIGRATIONS),
 ];
 
 pub fn migrate(store: &SqliteStore) -> Result<(), VerifyError> {

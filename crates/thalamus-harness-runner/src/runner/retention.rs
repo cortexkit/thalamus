@@ -1247,7 +1247,7 @@ pub(crate) fn retire_lifetime(
             continue;
         };
         if !tx.last_step_stopped_after_reply(&session.lineage, &run.run_id)? {
-            tx.owe_budget_release(hold, run.scope.as_ref())?;
+            tx.owe_ended_budget_release(hold, run.scope.as_ref(), &run.run_id)?;
         }
     }
     let releases = crate::routing::account_release::retire_questions(
