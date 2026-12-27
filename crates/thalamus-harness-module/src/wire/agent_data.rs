@@ -33,7 +33,7 @@ pub(super) fn refusal(frame: &Frame, refusal: ErrorBody) -> Result<Frame, Error>
 pub(super) async fn answer(
     serving: tokio::sync::watch::Receiver<Serving>,
     frame: &Frame,
-    request: impl Into<data::Incoming>,
+    request: cortexkit_role_agent_data::request::Request,
 ) -> Result<Frame, Error> {
     let answer = match served_once_started(serving).await {
         Ok((runner, ..)) => runner.agent_data(request).await,

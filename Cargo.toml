@@ -80,7 +80,7 @@ subc-jsonc = "=0.1.8"
 subc-os = "=0.1.95"
 cortexkit-role-tool-provider = "=0.15.45"
 cortexkit-role-step-transform-provider = "=0.6.4"
-cortexkit-role-agent-data = "0.4.2"
+cortexkit-role-agent-data = "=0.5.4"
 # The Claude Code gateway uses this protocol to serve history reads with message tags
 # it assigns.
 # `saved-output-files`: the writer of the files that keep a cut tool result whole.
@@ -92,15 +92,15 @@ cortexkit-paths = "=0.1.3"
 # The host step keys Astrocyte records (`pi_step_ref`, `claude_code_step_ref`). Step
 # hints carry these as `harness_step_ref`, so live and recorded rows join; both sides
 # must derive the keys with the same release.
-cortexkit-usage-steps = "=0.2.11"
+cortexkit-usage-steps = "=0.2.13"
 
 cortexkit-anthropic-policy = "=0.1.5"
 cortexkit-length-refusal = "=0.1.0"
-cortexkit-claustrum-client = "=0.25.0"
+cortexkit-claustrum-client = "=0.26.0"
 
 # The compaction wire contract and the library that renders replacement history views.
 cortexkit-role-compaction = "=0.5.7"
-cortexkit-tokens = "=0.2.1"
+cortexkit-tokens = "=0.2.2"
 cortexkit-compaction-view = "=0.7.1"
 
 # Managed storage crates share a crates.io source so the daemon's HELLO_ACK
@@ -125,7 +125,7 @@ cortexkit-compaction-view = "=0.7.1"
 # From 0.5.0 the bundled SQLite includes the WAL-reset fix.
 # From 0.5.7 damage and full storage are distinct errors, even during migrations.
 # From 0.5.10 secure_delete=FAST clears deleted content on pages SQLite writes anyway.
-cortexkit-store = "=0.5.11"
+cortexkit-store = "=0.5.14"
 cortexkit-store-types = "0.2.4"
 cortexkit-doctor = "=0.7.7"
 cortexkit-doctor-conformance = "=0.7.7"
@@ -134,7 +134,7 @@ cortexkit-doctor-conformance = "=0.7.7"
 # cortexkit-store-types dependency and its data-directory helper; the module
 # already resolves its own data directory from the daemon's descriptor.
 # 0.3.5 makes log directories and files owner-only on Windows as well as Unix.
-cortexkit-log = { version = "0.3.8", default-features = false }
+cortexkit-log = { version = "0.3.11", default-features = false }
 # The emission API. cortexkit-log installs the subscriber; call sites use `tracing`
 # directly, so it is a direct dependency here rather than a re-export.
 tracing = "0.1"

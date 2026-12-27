@@ -574,11 +574,11 @@ impl Secrets {
     async fn read_snapshot(
         &self,
         names: &[String],
-    ) -> Result<Snapshot, (String, ModuleSecretError)> {
+    ) -> Result<Snapshot, (String, Box<ModuleSecretError>)> {
         self.0
             .list()
             .await
-            .map_err(|error| ("its list of keys".into(), error))?;
+            .map_err(|error| ("its list of keys".into(), Box::new(error)))?;
         let mut snapshot = Snapshot::new();
         for name in names {
             match self.0.get(name).await {
@@ -586,7 +586,7 @@ impl Secrets {
                     snapshot.insert(name.clone(), secret);
                 }
                 Err(error) if absent(&error) => {}
-                Err(error) => return Err((format!("the key {name}"), error)),
+                Err(error) => return Err((format!("the key {name}"), Box::new(error))),
             }
         }
         Ok(snapshot)

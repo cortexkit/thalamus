@@ -381,8 +381,13 @@ impl Runner {
             .map_err(|why| why.code())
     }
 
-    pub async fn agent_data(&self, request: impl Into<data::Incoming>) -> Result<Value, ErrorBody> {
-        let data::Incoming { request, others } = request.into();
+    pub async fn agent_data(&self, mut request: Request) -> Result<Value, ErrorBody> {
+        // Kept beside the saved request, not in it: 0.1.1 reads that with a contract library that
+        // doesn't know the member, and has to find a move that this version began.
+        let others = match &mut request {
+            Request::Prepare(cut) => cut.others.take(),
+            _ => None,
+        };
         let others = others.as_ref();
         let cuts = &self.store.cuts;
         match &request {

@@ -83,7 +83,7 @@ async fn agent_data_decodes_published_requests_and_returns_contract_frames() {
             }
             seen.insert(method);
             let request = request.unwrap_or_else(|err| panic!("{}: {err:?}", case["name"]));
-            let op = request.request.op();
+            let op = request.op();
             let frame = Frame::build(
                 FrameType::Request,
                 Flags::new(false, Priority::Passive, false),
@@ -169,19 +169,19 @@ fn prepare_requests_of_agents_and_projects_decode() {
         );
         let decoded = data::decode(body.as_bytes())
             .unwrap_or_else(|error| panic!("{}: {error:?}", case.case));
-        let role::request::Request::Prepare(request) = &decoded.request else {
+        let role::request::Request::Prepare(request) = &decoded else {
             panic!("{}: not a prepare", case.case)
         };
         let sent: Value = serde_json::from_str(case.request.get()).unwrap();
         assert_eq!(request.cut_id.as_str(), sent["cutId"], "{}", case.case);
         assert_eq!(json!(request.refs), sent["refs"], "{}", case.case);
         assert_eq!(
-            decoded.others.is_some(),
+            request.others.is_some(),
             case.features.is_some(),
             "{}: others goes to those that ask for it",
             case.case
         );
-        others.insert(case.case, decoded.others.as_ref().map(named));
+        others.insert(case.case, request.others.as_ref().map(named));
     }
     assert_eq!(
         others,
@@ -228,4 +228,20 @@ fn prepare_requests_of_agents_and_projects_decode() {
         "params": {"cutId": "1".repeat(32), "refs": [], "others": []}});
     let refused = data::decode(elsewhere.to_string().as_bytes()).unwrap_err();
     assert_eq!(refused.code, RefusalCode::InvalidRequest);
+}
+
+/// This module lists no `carried_import`. A caller that sends such a request all the same must
+/// not have it taken for an ordinary import.
+#[test]
+fn carried_streams_are_refused_and_never_read_as_a_move() {
+    for op in ["diverged", "import", "activate"] {
+        let mut body = json!({"method": format!("agent_data.{op}"),
+            "params": {"cutId": "1".repeat(32), "refs": []}});
+        let plain = data::decode(body.to_string().as_bytes());
+        assert!(plain.is_ok(), "{op}: {plain:?}");
+        body["params"]["carried"] = json!({"kind": "late", "agent_id": "agent-1", "streams": []});
+        let refused = data::decode(body.to_string().as_bytes()).unwrap_err();
+        assert_eq!(refused.code, RefusalCode::InvalidRequest, "{op}");
+        assert!(refused.message.contains("carried"), "{op}: {refused:?}");
+    }
 }

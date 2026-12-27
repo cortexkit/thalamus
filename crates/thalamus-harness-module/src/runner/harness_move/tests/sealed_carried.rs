@@ -4,9 +4,9 @@
 //! The chat has changed its harness before, so its oldest messages are only in sealed files. It
 //! runs on Pi here, whose journal the live session's stream carries.
 use super::*;
+use crate::agent_data::decode;
 use crate::agent_data::parts::{container, REF_KIND};
 use crate::agent_data::receive::{test_root, FileHost, JournalHost, Receiver, TestInventory};
-use crate::agent_data::{decode, Incoming};
 use crate::agent_streams::producer::{self, Producer};
 use crate::agent_streams::{
     door::{Door, Transport},
@@ -155,7 +155,7 @@ impl Computer {
 
     async fn call(&self, op: &str, params: Value) -> Result<Value, ErrorBody> {
         let body = json!({"method": format!("agent_data.{op}"), "params": params}).to_string();
-        let request: Incoming = decode(body.as_bytes())?;
+        let request = decode(body.as_bytes())?;
         self.rig.runner.agent_data(request).await
     }
 
@@ -605,6 +605,22 @@ async fn a_cut_without_every_part_is_refused_and_freezes_nothing() {
     // A part of the same module in another request of the cut counts.
     let params = json!({"refs": refs_of(&chat, &[]), "cutId": cut(1), "others": part});
     here.prepare(params.clone()).await.unwrap();
+    // 0.1.1 reads the saved request strictly, by a contract that hasn't got the member.
+    let saved: String = here
+        .world
+        .store
+        .with_read(|conn| {
+            conn.query_row(
+                "SELECT request FROM runner_move_reply WHERE cut_id=?1 AND op='agent_data.prepare'",
+                [cut(1)],
+                |row| row.get(0),
+            )
+        })
+        .unwrap();
+    assert!(
+        saved.contains(&cut(1)) && !saved.contains("others"),
+        "{saved}"
+    );
     // The rest of the cut is part of the request that is answered again.
     let mut changed = params;
     changed["others"] = json!([]);

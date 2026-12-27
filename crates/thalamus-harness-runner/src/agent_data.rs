@@ -3,13 +3,12 @@
 use crate::agent_streams::ContainerNaming;
 use cortexkit_role_agent_data::{
     self as role,
-    describe::{sync_class, DescribeReply, Formats, Store},
+    describe::{sync_class, DescribeReply, Formats, Store, PREPARE_OTHERS},
     errors::{ErrorBody, RefusalCode},
-    refs::Refs,
     request::Request,
     Op,
 };
-use serde_json::{json, Value};
+use serde_json::Value;
 use subc_protocol::Principal;
 
 pub mod bounded;
@@ -30,8 +29,6 @@ pub const REF_KINDS: [(&str, &str); 4] = [
     (crate::runner::host::CLAUDE_CODE, "claude-code-session"),
     (crate::runner::host::ANTIGRAVITY, "antigravity-session"),
 ];
-/// The feature of a participant whose `prepare` takes `others`.
-const PREPARE_OTHERS: &str = "prepare_others";
 
 /// The ref kind a harness's sessions move under.
 pub(crate) fn ref_kind(harness: &str) -> Option<&'static str> {
@@ -70,12 +67,11 @@ pub fn format(harness: &str, version: &str, frame: impl std::fmt::Display) -> St
 /// a chat with sealed parts can only be moved by a caller that does.
 pub(crate) fn describe(formats: Formats) -> Value {
     let parts = formats.writes.contains_key(parts::REF_KIND);
-    let mut described = value(reply(formats));
-    if parts {
-        // The contract library knows the member from its version 0.5.0 on.
-        described["features"] = json!([PREPARE_OTHERS]);
-    }
-    described
+    let features = parts
+        .then(|| PREPARE_OTHERS.to_owned())
+        .into_iter()
+        .collect();
+    value(reply(formats).with_features(features).expect("one feature"))
 }
 
 fn reply(formats: Formats) -> DescribeReply {
@@ -116,25 +112,7 @@ pub fn admit(principal: Option<&Principal>) -> Result<(), ErrorBody> {
     ))
 }
 
-/// One request, with the member of `prepare` that the contract library doesn't know yet.
-#[derive(Debug)]
-pub struct Incoming {
-    pub request: Request,
-    /// Every reference of the same cut that `prepare` doesn't have itself. Without it the rest of
-    /// the cut is unknown.
-    pub others: Option<Refs>,
-}
-
-impl From<Request> for Incoming {
-    fn from(request: Request) -> Self {
-        Self {
-            request,
-            others: None,
-        }
-    }
-}
-
-pub fn decode(body: &[u8]) -> Result<Incoming, ErrorBody> {
+pub fn decode(body: &[u8]) -> Result<Request, ErrorBody> {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Envelope {
@@ -143,27 +121,22 @@ pub fn decode(body: &[u8]) -> Result<Incoming, ErrorBody> {
     }
 
     let invalid = |error: String| ErrorBody::new(RefusalCode::InvalidRequest, error);
-    let mut envelope: Envelope =
+    let envelope: Envelope =
         serde_json::from_slice(body).map_err(|error| invalid(error.to_string()))?;
-    let others = take_others(&envelope.method, &mut envelope.params).map_err(invalid)?;
     let request = Request::decode(&envelope.method, &envelope.params)?;
-    let own = request.refs().map_or(&[][..], Refs::as_slice);
-    if others.iter().flat_map(Refs::iter).any(|r| own.contains(r)) {
-        return Err(invalid("others names a ref that refs holds".into()));
-    }
-    Ok(Incoming { request, others })
-}
-
-/// Take `others` out of a `prepare` before the library reads the rest strictly, by the rules of
-/// `CutRequest::others` in agent-data 0.5.3. The only place that knows the member's form: once
-/// this module builds against that version, this goes.
-fn take_others(method: &str, params: &mut Value) -> Result<Option<Refs>, String> {
-    let member = match params.as_object_mut() {
-        Some(params) if method == Op::Prepare.method() => params.remove("others"),
-        _ => None,
+    let carried = match &request {
+        Request::Diverged(cut) | Request::Import(cut) | Request::Activate(cut) => {
+            cut.carried.is_some()
+        }
+        _ => false,
     };
-    let others = member.map(serde_json::from_value).transpose();
-    others.map_err(|error| format!("others: {error}"))
+    // Taken for an ordinary step of a move, it would replace a chat with unchecked bytes.
+    if carried {
+        return Err(invalid(
+            "this module takes no carried streams (it lists no carried_import)".into(),
+        ));
+    }
+    Ok(request)
 }
 
 pub fn unavailable(message: impl Into<String>) -> ErrorBody {
