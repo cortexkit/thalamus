@@ -117,6 +117,7 @@ async fn update(way: Way) {
         turn(&rig, &mock, harness, session, "answered-before").await;
         before.push(told(&rig, harness, session).await);
     }
+    std::fs::create_dir_all(rig.root.join("projects").join(IDLE)).unwrap();
     turn(&rig, &mock, "opencode2", IDLE, "answered-before").await;
     // One turn is at work at each program, and a message waits behind it.
     let mut open = Vec::new();
@@ -165,8 +166,8 @@ async fn update(way: Way) {
         }
     }
 
-    // Asked before any turn at work goes on: the folder's plugin hasn't spoken to the new
-    // program yet, and no hook call of another chat makes it.
+    // This chat is alone in its folder: no hook call of a turn at work has told the new program
+    // that the plugin is loaded there, so it has to find that out from the kept server.
     turn(&rig, &mock, "opencode2", IDLE, "idle-until-the-update").await;
 
     for ((harness, session), (run, before)) in chats.iter().zip(open.iter().zip(&before)) {

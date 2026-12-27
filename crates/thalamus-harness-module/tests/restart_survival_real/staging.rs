@@ -79,13 +79,16 @@ impl Rig {
             sleep(Duration::from_millis(50)).await;
         }
         let owner: Value = serde_json::from_slice(&std::fs::read(evidence).unwrap()).unwrap();
+        // A chat works in the rig's own folder, unless its test made it one of its own.
+        let own = self.root.join("projects").join(session);
+        let folder = if own.is_dir() { &own } else { &self.root };
         let mut stream = self.control().await;
         let opened = request(
             &mut stream,
             1,
             json!({"op": "route.open",
             "target": {"kind": "management_surface", "module_id": MODULE_ID},
-            "identity": {"project_root": self.root, "harness": harness, "session": session},
+            "identity": {"project_root": folder, "harness": harness, "session": session},
             "consumer_identity": owner["consumer_identity"],
             "scope": {"owner":{"kind":"reserved","module_id":"prefrontal-core"},"ref":"not-carrier","scope_epoch":1}}),
         )
