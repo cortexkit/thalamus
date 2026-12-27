@@ -80,11 +80,15 @@ impl ForkHost for StandInForks {
         flight: &Arc<Flight>,
         _question: &str,
     ) -> Result<ForkReply, Refusal> {
-        assert!(self.two_steps.load(std::sync::atomic::Ordering::Relaxed));
         let session = runner.session(&fork.session_ref)?.expect("the head exists");
         let harness = &session.harness;
         let grant = || runner.fork_step_for(harness, &fork.fork_id, &flight.run_id);
-        assert_eq!(grant().await["step"], 1);
+        let first = grant().await;
+        if first["refused"] == crate::runner::spend_wait::UNAVAILABLE {
+            return Ok(ForkReply::failed(RunUsage::new()));
+        }
+        assert!(self.two_steps.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(first["step"], 1);
         let mut usage = cortexkit_role_llm_runner::run::StepUsage::unreported();
         usage.input_tokens = Some(8);
         assert!(runner.fork_step_report(

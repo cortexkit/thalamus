@@ -72,11 +72,13 @@ impl Runner {
 
     pub fn set_routing(&self, relay: Arc<crate::routing::Relay>) {
         relay.attach_runner(self.self_ref.clone());
-        *self
+        let mut routing = self
             .store
             .routing
             .write()
-            .unwrap_or_else(|p| p.into_inner()) = Some(relay);
+            .unwrap_or_else(|p| p.into_inner());
+        relay.set_spend_check_waits(self.takes_spend_check_waits());
+        *routing = Some(relay);
     }
 
     #[cfg(any(test, feature = "test-seams"))]
@@ -935,6 +937,11 @@ impl Runner {
         if selection.refused.as_deref() == Some(cortexkit_role_budget::SPEND_LIMIT_REACHED) {
             return self.apply_routing_spend_denial(session, run, spend_ask, request_id, selection);
         }
+        if let Some(question) = selection.spend_unchecked.take() {
+            return self.apply_routing_spend_wait(
+                session, run, spend_ask, request_id, question, selection,
+            );
+        }
         if spend_ask != SpendAsk::Legacy {
             let revision = selection
                 .spend_revision
@@ -1096,6 +1103,48 @@ impl Runner {
             Stop::RunEnded
         });
         stopped(stop)
+    }
+
+    fn apply_routing_spend_wait(
+        &self,
+        session: &str,
+        run: &RunRecord,
+        spend_ask: SpendAsk<'_>,
+        request_id: Option<&str>,
+        question: Value,
+        selection: crate::routing::Selection,
+    ) -> crate::routing::Selection {
+        use super::spend_check::{SpendPause, Stop};
+        use super::spend_wait::{UncheckedAsk, UncheckedPause};
+        if spend_ask == SpendAsk::Legacy {
+            return selection;
+        }
+        let pause = SpendPause::Unchecked(UncheckedPause {
+            ask: UncheckedAsk::Routing { question },
+            plugin_request_id: request_id.map(str::to_owned),
+            deadline_ms: None,
+        });
+        let revision = run.spend_revision();
+        let outcome = if matches!(spend_ask, SpendAsk::Main | SpendAsk::Claude { .. }) {
+            self.store.write(session, |tx| {
+                let mut current = match self.spend_current(tx, &run.run_id, revision)? {
+                    Ok(run) => run,
+                    Err(stop) => return Ok(stop),
+                };
+                self.record_spend_denial_in(tx, &mut current, pause)
+            })
+        } else {
+            self.store.snapshot(session, |tx| {
+                Ok(match self.spend_current(tx, &run.run_id, revision)? {
+                    Ok(_) => Stop::Paused(pause.as_ref().refusal()),
+                    Err(stop) => stop,
+                })
+            })
+        };
+        stopped(outcome.unwrap_or_else(|error| {
+            tracing::warn!(target: "routing", session_ref = session, %error, "could not record the run's unchecked spending limits");
+            Stop::RunEnded
+        }))
     }
 
     /// Routing's answer for plugin request `request_id`, asked under the admission id

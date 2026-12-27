@@ -167,7 +167,7 @@ async fn budget_check_unpriced_plugin_pause_repeats_its_question_and_resumes_on_
         *rig.fake.verdict_reply.lock().unwrap() = Ok(refused());
         reasked(&rig, || {
             let restart = rig.stored().restart.unwrap();
-            let limit = restart.spend_pause().unwrap().limit().clone();
+            let limit = restart.spend_pause().unwrap().limit().unwrap();
             limit.card_id.is_none()
         })
         .await;

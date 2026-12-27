@@ -15,7 +15,7 @@ fn durable_relay(rig: &Rig, reuse: bool) -> Arc<Relay> {
     relay
 }
 
-async fn settle(rig: &Rig, mut until: impl FnMut() -> bool) {
+pub(super) async fn settle(rig: &Rig, mut until: impl FnMut() -> bool) {
     tokio::time::timeout(Duration::from_secs(2), async {
         while !until() {
             tokio::task::yield_now().await;
@@ -36,7 +36,7 @@ fn past_reset() -> Value {
     denial
 }
 
-async fn trigger(rig: &Rig) {
+pub(super) async fn trigger(rig: &Rig) {
     let runner = &rig.f.runner;
     let mut guard = Some(runner.lock(&rig.session).await);
     runner
@@ -45,7 +45,7 @@ async fn trigger(rig: &Rig) {
         .unwrap();
 }
 
-fn trigger_id(rig: &Rig) -> String {
+pub(super) fn trigger_id(rig: &Rig) -> String {
     serde_json::to_value(rig.stored().restart.unwrap()).unwrap()["trigger"]
         .as_str()
         .unwrap()
@@ -300,6 +300,7 @@ async fn spend_reask_changed_denial_fires_each_past_reset_once() {
             .spend_pause()
             .unwrap()
             .limit()
+            .expect("a readable pending verdict has a limit")
             .card_id
             .as_deref()
             == Some("replacement-card")

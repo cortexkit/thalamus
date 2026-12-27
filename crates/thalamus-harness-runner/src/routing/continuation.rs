@@ -188,10 +188,18 @@ impl Relay {
                     _ => Selection::of(Admission::Unavailable("malformed")),
                 }
             }
-            Ok(Err(CallFailure::Refused(body))) if body["code"].is_string() => denied(
-                body["code"].as_str().unwrap_or_default().into(),
-                &body["detail"],
-            ),
+            Ok(Err(CallFailure::Refused(body))) if body["code"].is_string() => {
+                let mut selection = denied(
+                    body["code"].as_str().unwrap_or_default().into(),
+                    &body["detail"],
+                );
+                if self.spend_check_waits.load(Ordering::Relaxed)
+                    && body["code"] == crate::runner::spend_wait::UNAVAILABLE
+                {
+                    selection.spend_unchecked = Some(params.clone());
+                }
+                selection
+            }
             Ok(Err(_)) => Selection::of(Admission::Unavailable("unreachable")),
             Err(_) => Selection::of(Admission::Unavailable("timeout")),
         };

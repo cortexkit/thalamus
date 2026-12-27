@@ -49,7 +49,7 @@ impl RunMeta {
     }
 
     pub(super) fn spend_limit(&self) -> Option<&cortexkit_role_budget::SpendLimitReached> {
-        Some(self.spend_pause()?.limit())
+        self.spend_pause()?.limit()
     }
 
     pub(super) fn spend_pause(&self) -> Option<super::spend_check::SpendPauseRef<'_>> {
@@ -157,6 +157,12 @@ impl Runner {
             waits.get(&run.run_id),
             self.held_calls_in(tx, session_ref, &run.run_id)?,
         );
+        if let Some(wait) = run
+            .live_restart()
+            .and_then(|restart| restart.preflight_spend.as_ref())
+        {
+            live.awaits = Some(wait.awaits());
+        }
         // While the chat is on hold, that is what the run waits for. Its own reason stays:
         // it says why the run paused, and it counts again after the hold.
         if let Some(wait) = super::hold::run_wait(tx, run)? {

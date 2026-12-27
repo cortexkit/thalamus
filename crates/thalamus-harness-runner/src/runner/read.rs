@@ -1298,6 +1298,12 @@ impl RunMeta {
         }
         // Anchor relative delays to the stored end, so polling and replay agree.
         let error = self.run_error()?;
+        if error.provider_code == super::spend_wait::UNAVAILABLE {
+            return Some(cortexkit_role_llm_runner::awaits::RunAwaits::new(
+                cortexkit_role_llm_runner::awaits::AwaitParty::Caller,
+                self.ended_at?,
+            ));
+        }
         let mut wait = errors::ending_awaits(&error, self.ended_at?);
         wait.next_ms = wait.next_ms.filter(|&next| next > now);
         if error.cause.as_deref() == Some(crate::routing::KEY_REFUSED) {
@@ -3751,8 +3757,9 @@ impl Runner {
         if let Some(head) = self.store.last_cursor(session_ref)? {
             meta = meta.with_head(head.to_head());
         }
-        // The most recent run is the newest one that has started. A run whose own send
-        // the host already has (handed over, landed or in doubt) has started even while
+        // The most recent run has started or is waiting for its first spending check.
+        // A run whose own send the host already has (handed over, landed or in doubt)
+        // has started even while
         // its record still says `pending`, as its send's reply and `run.status` answer:
         // `active`. Only a run still waiting in the ledger behind another is skipped.
         // Without this, a run whose landing observation has not caught up (a window
@@ -3766,10 +3773,16 @@ impl Runner {
         })? {
             before = Some(seq);
             let state = if run.state == "pending" {
-                let send: Option<SendRecord> =
-                    self.store.read(session_ref, |tx| tx.send(&run.send_id))?;
-                if !send.is_some_and(|send| self.handed(&send)) {
-                    continue;
+                if !run
+                    .restart
+                    .as_ref()
+                    .is_some_and(|restart| restart.preflight_spend.is_some())
+                {
+                    let send: Option<SendRecord> =
+                        self.store.read(session_ref, |tx| tx.send(&run.send_id))?;
+                    if !send.is_some_and(|send| self.handed(&send)) {
+                        continue;
+                    }
                 }
                 cortexkit_role_llm_runner::run::states::ACTIVE.to_owned()
             } else {

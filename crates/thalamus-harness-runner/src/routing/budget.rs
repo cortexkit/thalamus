@@ -9,6 +9,14 @@ use tokio::time::Instant;
 
 pub const VERDICT_WAIT: Duration = Duration::from_millis(300);
 
+// Keep the readable reply inline so a successful check needs no new allocation.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum BudgetAnswer {
+    Verdict(Verdict),
+    GoOn,
+    Wait,
+}
+
 /// What the budget owner says about a hold that it placed earlier.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Placement {
@@ -66,8 +74,8 @@ impl Relay {
         }
     }
 
-    /// `None` when there is no usable answer, which includes a question without an
-    /// estimate that this budget owner doesn't read and so isn't sent.
+    /// Ask whether the exact step can proceed. A question unsupported by this
+    /// owner is not an outage.
     ///
     /// `run_id` is the run that takes the step. An owner whose approvals cover a run is told it,
     /// so that the person is asked once per run and not at each step. It is added here and never
@@ -79,7 +87,7 @@ impl Relay {
         question: &Question,
         refuses_limit: bool,
         deadline: Instant,
-    ) -> Option<Verdict> {
+    ) -> BudgetAnswer {
         let deadline = deadline.min(Instant::now() + VERDICT_WAIT);
         self.ask_budget_owner(scope, Some(run_id), question, refuses_limit, deadline)
             .await
@@ -94,9 +102,20 @@ impl Relay {
         question: &Question,
         refuses_limit: bool,
         deadline: Instant,
-    ) -> Option<Verdict> {
+    ) -> BudgetAnswer {
+        let enabled = self.spend_check_waits.load(Ordering::Relaxed);
+        let deadline = if enabled {
+            deadline.min(Instant::now() + VERDICT_WAIT)
+        } else {
+            deadline
+        };
+        let number = enabled.then(|| self.limits_word.ask());
         if deadline <= Instant::now() {
-            return None;
+            return if enabled {
+                self.away().await
+            } else {
+                BudgetAnswer::GoOn
+            };
         }
         let reply = tokio::time::timeout_at(deadline, async {
             let module = self.provider.discover_budget().await?;
@@ -131,19 +150,40 @@ impl Relay {
             .map(Some)
         })
         .await;
-        let answer = match reply {
+        let (answer, word) = match reply {
             // Nothing was asked, so this says nothing about whether the owner answers.
-            Ok(Ok(None)) => return None,
-            Ok(Ok(Some(body))) => Some(Ok(body)),
-            Ok(Err(failure)) => Some(Err(failure)),
-            Err(_) => None,
+            Ok(Ok(None)) => return BudgetAnswer::GoOn,
+            Ok(Ok(Some(mut body))) => {
+                // Our budget decoder predates the optional limits word.
+                let word = body
+                    .as_object_mut()
+                    .filter(|_| enabled)
+                    .and_then(|object| object.remove(super::limits_word::FIELD));
+                (Some(Ok(body)), word)
+            }
+            Ok(Err(failure)) => (Some(Err(failure)), None),
+            Err(_) => (None, None),
+        };
+        let answer = answer.map(|reply| decode_budget_reply(reply, wire::decode_verdict_reply));
+        if !enabled {
+            self.budget_outage.observe(
+                "budget owner",
+                matches!(answer, Some(Ok(_) | Err(ReplyDecodeError::Refused { .. }))),
+            );
         }
-        .map(|reply| decode_budget_reply(reply, wire::decode_verdict_reply));
-        self.budget_outage.observe(
-            "budget owner",
-            matches!(answer, Some(Ok(_) | Err(ReplyDecodeError::Refused { .. }))),
-        );
-        answer.and_then(Result::ok)
+        if let Some(Ok(verdict)) = answer {
+            if let Some(number) = number {
+                let word = matches!(verdict, Verdict::Allow { .. })
+                    .then(|| word.as_ref().and_then(Value::as_str))
+                    .flatten();
+                self.limits_word.heard(number, word);
+            }
+            BudgetAnswer::Verdict(verdict)
+        } else if enabled {
+            self.away().await
+        } else {
+            BudgetAnswer::GoOn
+        }
     }
 
     /// The hold of a paused run as the budget owner has it now, found by the id it was placed
@@ -159,21 +199,30 @@ impl Relay {
         admission_id: &str,
         deadline: Instant,
     ) -> Placement {
+        let enabled = self.spend_check_waits.load(Ordering::Relaxed);
         let keeps = tokio::time::timeout_at(deadline, async {
             match self.provider.discover_budget().await {
-                Ok(module) => self.approves_runs(&module).await,
-                Err(_) => false,
+                Ok(module) => self
+                    .provider
+                    .lists_capability(&module, BUDGET_RUN_APPROVAL_CAPABILITY)
+                    .await
+                    .ok(),
+                Err(_) => None,
             }
         });
-        if !keeps.await.unwrap_or(false) {
-            return Placement::NotKept;
+        match keeps.await.ok().flatten() {
+            Some(true) => {}
+            None if enabled && matches!(self.away().await, BudgetAnswer::Wait) => {
+                return Placement::NoAnswer
+            }
+            _ => return Placement::NotKept,
         }
         let question = VerdictRequest::new(admission_id, Kind::Model, 0);
         let answer = self
             .ask_budget_owner(scope, None, &Question::Priced(question), true, deadline)
             .await;
         match answer {
-            Some(Verdict::Allow {
+            BudgetAnswer::Verdict(Verdict::Allow {
                 hold_id: Some(hold_id),
                 hold_expires_at_ms: Some(expires_at_ms),
             }) => Placement::Kept(PlacedHold {
@@ -181,8 +230,9 @@ impl Relay {
                 expires_at_ms,
                 admission_id: admission_id.to_owned(),
             }),
-            Some(_) => Placement::NotKept,
-            None => Placement::NoAnswer,
+            BudgetAnswer::Verdict(_) => Placement::NotKept,
+            BudgetAnswer::GoOn if enabled => Placement::NotKept,
+            BudgetAnswer::GoOn | BudgetAnswer::Wait => Placement::NoAnswer,
         }
     }
 

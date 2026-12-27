@@ -108,6 +108,37 @@ async fn a_used_up_limit_refuses_a_warm_and_silence_is_told_apart() {
     assert_eq!(ask(&rig, "apikey", Some(40_000)).await, WarmSpend::Unknown);
 }
 
+#[tokio::test(start_paused = true)]
+async fn spend_check_warming_skips_an_outage_instead_of_stopping_at_a_limit() {
+    let rig = claude_rig(false).await;
+    rig.f.runner.set_spend_check_waits(true);
+    *rig.fake.budget_catalog.lock().unwrap() = crate::routing::BudgetCatalog::Away;
+    rig.fake.budget_missing.store(true, SeqCst);
+    assert_eq!(ask(&rig, "apikey", Some(40_000)).await, WarmSpend::Unknown);
+    assert!(!rig.f.runner.stopped_at_spending_limit(&rig.session));
+}
+
+#[tokio::test(start_paused = true)]
+async fn spend_check_warming_skips_an_unanswered_check_even_when_a_step_can_go_on() {
+    let rig = claude_rig(false).await;
+    rig.f.runner.set_spend_check_waits(true);
+    *rig.fake.budget_catalog.lock().unwrap() = crate::routing::BudgetCatalog::NotOffered;
+    rig.fake.budget_missing.store(true, SeqCst);
+    assert_eq!(ask(&rig, "apikey", Some(40_000)).await, WarmSpend::Unknown);
+    assert!(!rig.f.runner.stopped_at_spending_limit(&rig.session));
+}
+
+#[tokio::test(start_paused = true)]
+async fn spend_check_warming_uses_readable_verdicts_with_waits_enabled() {
+    let rig = claude_rig(false).await;
+    rig.f.runner.set_spend_check_waits(true);
+    *rig.fake.verdict_reply.lock().unwrap() = Ok(refused());
+    assert_eq!(ask(&rig, "apikey", Some(40_000)).await, WarmSpend::Refused);
+    rig.fake.budget_missing.store(false, SeqCst);
+    *rig.fake.verdict_reply.lock().unwrap() = Ok(json!({"decision":"allow","limits":"set"}));
+    assert_eq!(ask(&rig, "apikey", Some(40_000)).await, WarmSpend::Go(None));
+}
+
 /// A warming that an older build saved doesn't say how much its warms read.
 #[tokio::test(start_paused = true)]
 async fn a_warm_of_unknown_size_asks_without_an_amount_if_the_owner_reads_that() {

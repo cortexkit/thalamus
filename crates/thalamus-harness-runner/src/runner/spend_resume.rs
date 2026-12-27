@@ -1,6 +1,12 @@
-use super::spend_check::{BudgetDenial, Question, SpendPause, SpendPauseRef, Stop, VerdictPause};
+use super::spend_check::{
+    BudgetDenial, Question, RoutingPause, SpendPause, SpendPauseRef, Stop, VerdictPause,
+};
+use super::spend_wait::{self, UncheckedAsk};
 use super::*;
-use crate::routing::{Choice, PlacedHold, Placement, Reasked, ReaskedChoice, Relay, VERDICT_WAIT};
+use crate::routing::{
+    BudgetAnswer, Choice, PlacedHold, Placement, Reasked, ReaskedChoice, Relay, RoutingSpendDenial,
+    VERDICT_WAIT,
+};
 use cortexkit_role_budget::{SpendLimitReached, Verdict};
 use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
@@ -12,8 +18,9 @@ const FIRST_MS: u64 = 30_000;
 const MAX_MS: u64 = 300_000;
 
 pub(super) struct Reasks {
-    process: String,
+    pub(super) process: String,
     in_flight: Arc<Mutex<BTreeSet<String>>>,
+    watching_catalog: Arc<Mutex<BTreeSet<String>>>,
 }
 
 impl Default for Reasks {
@@ -21,6 +28,7 @@ impl Default for Reasks {
         Self {
             process: uuid::Uuid::new_v4().to_string(),
             in_flight: Default::default(),
+            watching_catalog: Default::default(),
         }
     }
 }
@@ -29,7 +37,7 @@ impl Default for Reasks {
 /// On process restart the call is gone and the new process may ask immediately.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(super) struct ReaskSchedule {
-    id: String,
+    pub(super) id: String,
     process: String,
     tick_ms: u64,
     delay_ms: u64,
@@ -50,11 +58,19 @@ impl ReaskSchedule {
         }
     }
 
+    pub(super) fn unchecked(runner: &Runner, now: u64, session: &str) -> Self {
+        Self {
+            tick_ms: now.saturating_add(spend_wait::FIRST_MS + spend_wait::jitter(session)),
+            delay_ms: spend_wait::FIRST_MS,
+            ..Self::new(runner, now)
+        }
+    }
+
     fn unfired_reset(&self, reset: Option<u64>) -> Option<u64> {
         reset.filter(|at| !self.resets_seen.contains(at))
     }
 
-    fn due(&self, process: &str, now: u64, reset: Option<u64>) -> u64 {
+    pub(super) fn due(&self, process: &str, now: u64, reset: Option<u64>) -> u64 {
         if self.process != process {
             // The previous writer no longer owns the store, but its request can
             // still be queued remotely. Startup retries the claim with its existing
@@ -74,6 +90,13 @@ impl ReaskSchedule {
             self.delay_ms = self.delay_ms.saturating_mul(2).min(MAX_MS);
             self.tick_ms = now.saturating_add(self.delay_ms);
         }
+    }
+
+    pub(super) fn claim_unchecked(&mut self, process: &str, now: u64, session: &str) {
+        self.process = process.to_owned();
+        self.delay_ms = self.delay_ms.saturating_mul(2).min(spend_wait::MAX_MS);
+        self.tick_ms = now
+            .saturating_add((self.delay_ms + spend_wait::jitter(session)).min(spend_wait::MAX_MS));
     }
 }
 
@@ -172,22 +195,42 @@ impl Runner {
         };
         let now = self.now();
         let process = &self.spend_reasks.process;
-        let reset = Some(pause.limit().limit.resets_at_ms);
+        let reset = pause.limit().map(|limit| limit.limit.resets_at_ms);
+        let deadline = restart.unchecked_spend().and_then(|wait| wait.deadline_ms);
+        if deadline.is_some_and(|deadline| deadline <= now) {
+            self.expire_spend_check(session, &run.run_id, now)?;
+            return Ok(None);
+        }
         let due = restart
             .reask
             .as_ref()
             .map_or(now, |schedule| schedule.due(process, now, reset));
-        if due > now {
-            return Ok(Some(due));
-        }
         let relay = self
             .store
             .routing
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
+        if due > now {
+            let due = due.min(deadline.unwrap_or(u64::MAX));
+            if let (SpendPause::Unchecked(_), Some(relay), Some(schedule)) =
+                (pause, &relay, &restart.reask)
+            {
+                self.wake_spend_reask_on_catalog(
+                    relay,
+                    session,
+                    &run.run_id,
+                    &schedule.id,
+                    due - now,
+                );
+            }
+            return Ok(Some(due));
+        }
         let Some(relay) = relay else {
-            return Ok(Some(now.saturating_add(FIRST_MS)));
+            return Ok(Some(
+                now.saturating_add(FIRST_MS)
+                    .min(deadline.unwrap_or(u64::MAX)),
+            ));
         };
         let Some(runner) = self.self_ref.upgrade() else {
             return Ok(None);
@@ -205,7 +248,7 @@ impl Runner {
             let Some(pause) = restart.spend_pause() else {
                 return Ok(None);
             };
-            let reset = Some(pause.limit().limit.resets_at_ms);
+            let reset = pause.limit().map(|limit| limit.limit.resets_at_ms);
             let pause = pause.owned();
             let schedule = restart.reask.get_or_insert_with(|| {
                 let mut schedule = ReaskSchedule::new(self, now);
@@ -224,7 +267,11 @@ impl Runner {
                 return Ok(None);
             }
             let flight = Flight(flights.clone(), schedule.id.clone());
-            schedule.claim(process, now, reset);
+            if matches!(pause, SpendPause::Unchecked(_)) {
+                schedule.claim_unchecked(process, now, session);
+            } else {
+                schedule.claim(process, now, reset);
+            }
             let selection_id = match &pause {
                 SpendPause::Routing(pause) if pause.denial.question["mode"] == "continue" => Some(
                     schedule
@@ -265,7 +312,77 @@ impl Runner {
         }
         // The outstanding call will wake the watcher. Keep a backstop in case it is
         // finishing while the watcher is updating its due set.
-        Ok(Some(now.saturating_add(FIRST_MS)))
+        Ok(Some(
+            now.saturating_add(FIRST_MS)
+                .min(deadline.unwrap_or(u64::MAX)),
+        ))
+    }
+
+    pub(super) fn wake_spend_reask_on_catalog(
+        &self,
+        relay: &Relay,
+        session: &str,
+        run_id: &str,
+        pause_id: &str,
+        delay: u64,
+    ) {
+        let watching = &self.spend_reasks.watching_catalog;
+        if !watching
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(pause_id.to_owned())
+        {
+            return;
+        }
+        let flight = Flight(watching.clone(), pause_id.to_owned());
+        let mut ready = relay.watch_budget_ready();
+        let (session, run_id) = (session.to_owned(), run_id.to_owned());
+        let weak = self.self_ref.clone();
+        tokio::spawn(async move {
+            let ready = tokio::time::timeout(std::time::Duration::from_millis(delay), async {
+                ready.changed().await.ok()?;
+                tokio::time::sleep(std::time::Duration::from_millis(spend_wait::jitter(
+                    &session,
+                )))
+                .await;
+                Some(())
+            })
+            .await;
+            if let (Ok(Some(())), Some(runner)) = (ready, weak.upgrade()) {
+                let result = runner.store.write(&session, |tx| {
+                    let Some(mut run) = tx
+                        .run_state::<RunRecord>(&run_id)?
+                        .filter(|run| !run.terminal())
+                    else {
+                        return Ok(());
+                    };
+                    if let Some(schedule) = run
+                        .restart
+                        .as_mut()
+                        .and_then(|restart| {
+                            if restart.unchecked_spend().is_some() {
+                                restart.reask.as_deref_mut()
+                            } else {
+                                restart
+                                    .preflight_spend
+                                    .as_mut()
+                                    .map(|wait| &mut wait.schedule)
+                            }
+                        })
+                        .filter(|schedule| schedule.id == flight.1)
+                    {
+                        schedule.tick_ms = runner.now();
+                        tx.put_run_state(&run_id, &run)?;
+                    }
+                    Ok(())
+                });
+                if let Err(error) = result {
+                    tracing::warn!(target: "budget", %error, "could not wake a spend check after a catalog change");
+                }
+                drop(flight);
+                runner.wake.notify_one();
+            }
+        });
     }
 
     fn apply_spend_reask(
@@ -276,6 +393,16 @@ impl Runner {
         pause_id: &str,
         answer: Answer,
     ) -> Result<(), Error> {
+        let now = self.now();
+        if asked
+            .restart
+            .as_ref()
+            .and_then(|restart| restart.unchecked_spend())
+            .and_then(|wait| wait.deadline_ms)
+            .is_some_and(|at| at <= now)
+        {
+            self.expire_spend_check(session, &asked.run_id, now)?;
+        }
         let current = |tx: &store::Tx<'_>| -> rusqlite::Result<Option<RunRecord>> {
             Ok(self.admitted_run_in(tx)?.filter(|run| {
                 run.run_id == asked.run_id
@@ -290,8 +417,8 @@ impl Runner {
                         })
             }))
         };
-        let now = self.now();
         match answer {
+            Answer::Wait => {}
             Answer::None => self.store.write(session, |tx| {
                 if let Some(mut run) = current(tx)? {
                     if settle_selection_claim(&mut run) {
@@ -302,11 +429,23 @@ impl Runner {
             })?,
             Answer::Denied(pause) => self.store.write(session, |tx| {
                 if let Some(mut run) = current(tx)? {
+                    if run.refuses_limit {
+                        let pause = pause.as_ref();
+                        return self.end_at_spend_limit_in(
+                            tx,
+                            &mut run,
+                            pause.limit(),
+                            pause.origin_causes(),
+                        );
+                    }
                     let selection_settled = settle_selection_claim(&mut run);
                     let restart = run.restart.as_mut().expect("current pause");
                     let previous = restart.spend_pause().expect("current pause");
                     if previous.refusal() != pause.as_ref().refusal() {
-                        let detail = pause.as_ref().limit().clone();
+                        let detail = pause.as_ref().limit().cloned();
+                        if previous.limit().is_none() {
+                            restart.reask = Some(Box::new(ReaskSchedule::new(self, now)));
+                        }
                         restart.update_spend_pause(pause);
                         self.publish_spend_pause_in(tx, &run, detail)?;
                     } else if pause.as_ref().origin_causes() != previous.origin_causes() {
@@ -523,6 +662,7 @@ fn allow(run: &mut RunRecord, now: u64, kind: Grant) -> rusqlite::Result<()> {
 
 enum Answer {
     None,
+    Wait,
     Denied(SpendPause),
     Ended(Box<cortexkit_role_llm_runner::run::RunError>),
     /// The allowed question, its step, and the hold that the owner has for the run now, when it
@@ -532,10 +672,17 @@ enum Answer {
 }
 
 /// Repeat the step's question, on the hold that the budget owner has for the run now.
-async fn ask_owner(relay: &Relay, run: &RunRecord, pause: &VerdictPause) -> Answer {
+async fn ask_owner(
+    relay: &Relay,
+    run: &RunRecord,
+    original: &Question,
+    ordinal: u64,
+    plugin_request_id: &Option<String>,
+    unchecked: bool,
+) -> Answer {
     let scope = run.scope.as_ref();
     let soon = || tokio::time::Instant::now() + VERDICT_WAIT;
-    let mut question = pause.question.clone();
+    let mut question = original.clone();
     let mut other = None;
     if let Some(hold) = &run.budget_hold {
         match relay.placed_hold(scope, &hold.admission_id, soon()).await {
@@ -544,7 +691,7 @@ async fn ask_owner(relay: &Relay, run: &RunRecord, pause: &VerdictPause) -> Answ
                 other = Some(kept);
             }
             Placement::Kept(_) | Placement::NotKept => {}
-            Placement::NoAnswer => return Answer::None,
+            Placement::NoAnswer => return Answer::Wait,
         }
     }
     let answer = relay
@@ -554,11 +701,13 @@ async fn ask_owner(relay: &Relay, run: &RunRecord, pause: &VerdictPause) -> Answ
         Answer::Denied(SpendPause::Verdict(VerdictPause {
             spend_limit,
             budget_verdict,
-            ..pause.clone()
+            ordinal,
+            question: original.clone(),
+            plugin_request_id: plugin_request_id.clone(),
         }))
     };
     match answer {
-        Some(Verdict::Allow {
+        BudgetAnswer::Verdict(Verdict::Allow {
             hold_id,
             hold_expires_at_ms,
         }) => {
@@ -570,16 +719,18 @@ async fn ask_owner(relay: &Relay, run: &RunRecord, pause: &VerdictPause) -> Answ
                     expires_at_ms,
                     admission_id: question.request_id().to_owned(),
                 });
-            Answer::Verdict(question, pause.ordinal, placed.or(other))
+            Answer::Verdict(question, ordinal, placed.or(other))
         }
-        Some(Verdict::Refuse { limit, .. }) => {
+        BudgetAnswer::Verdict(Verdict::Refuse { limit, .. }) => {
             denied(SpendLimitReached::new(limit), BudgetDenial::Refuse)
         }
-        Some(Verdict::Pending { limit, card_id, .. }) => denied(
+        BudgetAnswer::Verdict(Verdict::Pending { limit, card_id, .. }) => denied(
             SpendLimitReached::new(limit).with_card_id(card_id),
             BudgetDenial::Pending,
         ),
-        _ => Answer::None,
+        BudgetAnswer::GoOn if unchecked => Answer::Verdict(question, ordinal, other),
+        BudgetAnswer::Wait => Answer::Wait,
+        BudgetAnswer::GoOn | BudgetAnswer::Verdict(_) => Answer::None,
     }
 }
 
@@ -591,45 +742,81 @@ async fn ask(
     selection_id: Option<&str>,
     clock: &Clock,
 ) -> Answer {
-    match pause {
-        SpendPause::Verdict(pause) => ask_owner(relay, run, pause).await,
-        SpendPause::Routing(pause) => {
-            let mut question = pause.denial.question.clone();
-            if let Some(selection_id) = selection_id {
-                question["selection_id"] = json!(selection_id);
-            }
-            let route = run.model.as_ref();
-            let provider = pause.denial.question["provider"]
-                .as_str()
-                .or_else(|| route.map(|route| route.provider.as_str()))
-                .unwrap_or_default();
-            let model = pause.denial.question["model"]
-                .as_str()
-                .or_else(|| route.map(|route| route.model.as_str()))
-                .unwrap_or_default();
-            match relay
-                .reask_spend_routing(
-                    session,
-                    &run.run_id,
-                    run.scope.as_ref(),
-                    (provider, model),
+    let (original, mut detail, plugin_request_id) = match pause {
+        SpendPause::Verdict(pause) => {
+            return ask_owner(
+                relay,
+                run,
+                &pause.question,
+                pause.ordinal,
+                &pause.plugin_request_id,
+                false,
+            )
+            .await
+        }
+        SpendPause::Unchecked(pause) => match &pause.ask {
+            UncheckedAsk::Verdict { ordinal, question } => {
+                return ask_owner(
+                    relay,
+                    run,
                     question,
-                    || clock(),
+                    *ordinal,
+                    &pause.plugin_request_id,
+                    true,
                 )
                 .await
-            {
-                Some(Reasked::Chosen(choice)) => Answer::Routing(choice),
-                Some(Reasked::Ended(error)) => Answer::Ended(error),
-                Some(Reasked::Denied(spend_limit, causes)) => {
-                    let mut pause = pause.clone();
-                    if !causes.is_empty() || pause.denial.spend_limit != *spend_limit {
-                        pause.denial.causes = causes;
-                    }
-                    pause.denial.spend_limit = *spend_limit;
-                    Answer::Denied(SpendPause::Routing(pause))
-                }
-                None => Answer::None,
             }
+            UncheckedAsk::Routing { question } => (question, None, &pause.plugin_request_id),
+        },
+        SpendPause::Routing(pause) => (
+            &pause.denial.question,
+            Some(pause.denial.clone()),
+            &pause.plugin_request_id,
+        ),
+    };
+    let mut question = original.clone();
+    if let Some(selection_id) = selection_id {
+        question["selection_id"] = json!(selection_id);
+    }
+    let route = run.model.as_ref();
+    let provider = original["provider"]
+        .as_str()
+        .or_else(|| route.map(|route| route.provider.as_str()))
+        .unwrap_or_default();
+    let model = original["model"]
+        .as_str()
+        .or_else(|| route.map(|route| route.model.as_str()))
+        .unwrap_or_default();
+    match relay
+        .reask_spend_routing(
+            session,
+            &run.run_id,
+            run.scope.as_ref(),
+            (provider, model),
+            question,
+            || clock(),
+        )
+        .await
+    {
+        Some(Reasked::Chosen(choice)) => Answer::Routing(choice),
+        Some(Reasked::Ended(error)) => Answer::Ended(error),
+        Some(Reasked::Denied(spend_limit, causes)) => {
+            let mut denial = detail.take().unwrap_or_else(|| RoutingSpendDenial {
+                question: original.clone(),
+                account_id: None,
+                spend_limit: (*spend_limit).clone(),
+                causes: Vec::new(),
+            });
+            if !causes.is_empty() || denial.spend_limit != *spend_limit {
+                denial.causes = causes;
+            }
+            denial.spend_limit = *spend_limit;
+            Answer::Denied(SpendPause::Routing(RoutingPause {
+                denial,
+                plugin_request_id: plugin_request_id.clone(),
+            }))
         }
+        Some(Reasked::Wait) => Answer::Wait,
+        None => Answer::None,
     }
 }

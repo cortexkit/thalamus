@@ -163,6 +163,7 @@ fn live(connections: Vec<Result<Arc<dyn Connection>, Failure>>) -> (Arc<Live>, A
             module_id: crate::MODULE_ID,
             attested: true,
             names_final_refusals: false,
+            spend_check_waits: Default::default(),
             connector: Box::new(Connector {
                 calls: calls.clone(),
                 connections: Mutex::new(connections.into()),

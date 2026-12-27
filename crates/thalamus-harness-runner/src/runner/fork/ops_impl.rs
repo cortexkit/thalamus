@@ -253,6 +253,20 @@ impl Runner {
     /// a new attempt, whose base and account are checked when its model request is asked
     /// for.
     pub async fn fork_ask(&self, binding: &Binding, params: &Value) -> Result<Value, Refusal> {
+        self.fork_ask_until(
+            binding,
+            params,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(60),
+        )
+        .await
+    }
+
+    pub(super) async fn fork_ask_until(
+        &self,
+        binding: &Binding,
+        params: &Value,
+        deadline: tokio::time::Instant,
+    ) -> Result<Value, Refusal> {
         if let Some(off) = self.switched_off(binding.harness(), Wanted::Other) {
             // Only the fork's own caller is told. A repeated question is refused too, although
             // its answer is stored: which tools it may name is known only with the harness on.
@@ -373,6 +387,11 @@ impl Runner {
             &request.question,
             &flight_record,
         );
+        if self.takes_spend_check_waits() {
+            let _ = flight
+                .spend_deadline
+                .set(deadline.min(tokio::time::Instant::now() + forks.ask_limit()));
+        }
         if policy.enabled() {
             let run = tools::ToolRun::new(
                 &flight,
@@ -452,6 +471,19 @@ impl Runner {
         if let Some(admitted) = flight.take_admission() {
             self.fork_release(&admitted.module, &admitted.admission_id, &run_id);
         }
+        let unchecked = flight
+            .refusal()
+            .filter(|refusal| refusal.code == crate::runner::spend_wait::UNAVAILABLE);
+        let outcome = match unchecked {
+            // A host may only report a failed turn. If nothing was sent, answer
+            // with the refusal so the caller can retry the same question.
+            Some(refusal) if flight.steps() == 0 => Err(refusal),
+            Some(refusal) => {
+                ended_by = Some(refusal);
+                Ok(ForkReply::failed(RunUsage::new()))
+            }
+            None => outcome,
+        };
         let mut decided = match outcome {
             // A refusal is never stored; only the attempt it took is counted.
             Err(refusal) => {
@@ -931,7 +963,10 @@ impl Runner {
         if !run.is_live(fork_id, run_id) {
             return not_asking();
         }
-        if let Some(refusal) = flight.refusal().filter(spending::is_budget_refusal) {
+        if let Some(refusal) = flight.refusal().filter(|refusal| {
+            spending::is_budget_refusal(refusal)
+                || refusal.code == crate::runner::spend_wait::UNAVAILABLE
+        }) {
             return json!({"managed": true, "refused": refusal.code, "detail": refusal.detail});
         }
         let limit = if run.policy.allowed_tools.is_some() {
@@ -1146,16 +1181,19 @@ impl Runner {
         });
         let account_id = account.map_or("unknown", |account| account.account_id.as_str());
         let answer = relay
-            .fork_account_for(crate::routing::ForkAccountRequest {
-                fork_id: &flight.fork_id,
-                run_id: &flight.run_id,
-                head_session: &flight.session_ref,
-                provider: &provider,
-                model: &model,
-                conversation_key: &conversation_key,
-                admission_id: &admission_id,
-                requested: requested.as_ref(),
-            })
+            .fork_account_for_until(
+                crate::routing::ForkAccountRequest {
+                    fork_id: &flight.fork_id,
+                    run_id: &flight.run_id,
+                    head_session: &flight.session_ref,
+                    provider: &provider,
+                    model: &model,
+                    conversation_key: &conversation_key,
+                    admission_id: &admission_id,
+                    requested: requested.as_ref(),
+                },
+                flight.spend_deadline.get().copied(),
+            )
             .await;
         match answer {
             crate::routing::ForkAdmission::Admitted(admitted) => {
@@ -1234,6 +1272,10 @@ impl Runner {
             }
             crate::routing::ForkAdmission::Refused(error) => {
                 let code = error["code"].as_str().unwrap_or_default();
+                if self.takes_spend_check_waits() && code == crate::runner::spend_wait::UNAVAILABLE
+                {
+                    return Err(crate::runner::spend_wait::refusal());
+                }
                 tracing::warn!(target: "runner", fork = %flight.fork_id, routing_code = %code,
                     account = %account_id, "routing refused the head's account to a fork");
                 if !HELD_CODES.contains(&code) {

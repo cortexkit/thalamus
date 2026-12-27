@@ -8,6 +8,7 @@ pub(crate) enum Reasked {
     /// Asking again would bring the same answer, so the paused run ends with this error.
     Ended(Box<cortexkit_role_llm_runner::run::RunError>),
     Chosen(Box<ReaskedChoice>),
+    Wait,
 }
 
 pub(crate) struct ReaskedChoice {
@@ -108,6 +109,60 @@ impl ReaskedChoice {
 }
 
 impl Relay {
+    pub(crate) fn warn_legacy_spend_denial(&self, session: &str) {
+        if self
+            .legacy_spend_warned
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(session.to_owned())
+        {
+            tracing::warn!(target: "routing", session_ref = session,
+                "the plugin does not accept refusals; its request proceeds on its own login despite a spend denial");
+        }
+    }
+
+    /// Keep a fork's routing terms fixed across retries, even if its parent
+    /// session switches accounts or the router's capabilities change.
+    pub(super) async fn ask_fork_route(
+        &self,
+        session: &str,
+        module: &str,
+        params: Value,
+        deadline: tokio::time::Instant,
+        until: Option<tokio::time::Instant>,
+    ) -> Result<Result<Value, CallFailure>, tokio::time::error::Elapsed> {
+        let ask = |at| {
+            tokio::time::timeout_at(
+                at,
+                self.provider
+                    .call(module, "route.account_for", params.clone()),
+            )
+        };
+        let first = ask(deadline).await?;
+        let unchecked = |answer: &Result<Value, CallFailure>| {
+            matches!(answer,
+            Err(CallFailure::Refused(body)) if body["code"] == crate::runner::spend_wait::UNAVAILABLE)
+        };
+        if unchecked(&first) {
+            if let (Some(until), Some(runner)) =
+                (until, self.runner.get().and_then(std::sync::Weak::upgrade))
+            {
+                if let Some(answer) = runner
+                    .retry_spend_check(session, until, |at| async move {
+                        let answer = ask(at).await.ok()?;
+                        (matches!(&answer, Ok(_) | Err(CallFailure::Refused(_)))
+                            && !unchecked(&answer))
+                        .then_some(answer)
+                    })
+                    .await
+                {
+                    return Ok(answer);
+                }
+            }
+        }
+        Ok(first)
+    }
+
     pub(crate) async fn reask_spend_routing(
         self: &Arc<Self>,
         session: &str,
@@ -183,6 +238,14 @@ impl Relay {
         let answer = match answer {
             Ok(answer) => answer,
             Err(CallFailure::Refused(body)) => {
+                if self.spend_check_waits.load(Ordering::Relaxed)
+                    && body["code"] == crate::runner::spend_wait::UNAVAILABLE
+                {
+                    if let Some(pending) = pending.take() {
+                        pending.finish(true, false).await;
+                    }
+                    return Some(Reasked::Wait);
+                }
                 if let Some(pending) = pending.take() {
                     let unanswered = !body["code"].is_string();
                     let has_card = body["code"] == cortexkit_role_budget::SPEND_LIMIT_REACHED

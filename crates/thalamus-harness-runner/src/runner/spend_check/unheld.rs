@@ -49,8 +49,8 @@ impl Runner {
                 deadline,
             )
             .await;
-        let (budget_verdict, spend_limit) = match answer {
-            Some(Verdict::Allow {
+        let denial = match answer {
+            BudgetAnswer::Verdict(Verdict::Allow {
                 hold_id: Some(hold_id),
                 hold_expires_at_ms: Some(expires_at_ms),
             }) => {
@@ -63,15 +63,15 @@ impl Runner {
                     .take_hold(session, &run, revision, &hold, credential_id)
                     .map(Some);
             }
-            Some(Verdict::Refuse { limit, .. }) => {
-                (BudgetDenial::Refuse, SpendLimitReached::new(limit))
+            BudgetAnswer::Verdict(Verdict::Refuse { limit, .. }) => {
+                Some((BudgetDenial::Refuse, SpendLimitReached::new(limit)))
             }
-            Some(Verdict::Pending { limit, card_id, .. }) => (
+            BudgetAnswer::Verdict(Verdict::Pending { limit, card_id, .. }) => Some((
                 BudgetDenial::Pending,
                 SpendLimitReached::new(limit).with_card_id(card_id),
-            ),
-            // Nothing applies, or the owner didn't answer: the next step asks again.
-            _ => {
+            )),
+            BudgetAnswer::Wait => None,
+            BudgetAnswer::Verdict(_) | BudgetAnswer::GoOn => {
                 return self
                     .store
                     .snapshot(session, |tx| {
@@ -104,18 +104,25 @@ impl Runner {
                 };
                 paused.save(question.clone());
                 checks.steps.insert(step.to_owned(), paused);
-                let pause = VerdictPause {
-                    ordinal,
-                    plugin_request_id: plugin_request_id.map(str::to_owned),
-                    question,
-                    spend_limit,
-                    budget_verdict,
+                let plugin_request_id = plugin_request_id.map(str::to_owned);
+                let pause = match denial {
+                    Some((budget_verdict, spend_limit)) => SpendPause::Verdict(VerdictPause {
+                        ordinal,
+                        plugin_request_id,
+                        question,
+                        spend_limit,
+                        budget_verdict,
+                    }),
+                    None => SpendPause::Unchecked(UncheckedPause {
+                        ask: UncheckedAsk::Verdict {
+                            ordinal,
+                            question: Box::new(question),
+                        },
+                        plugin_request_id,
+                        deadline_ms: None,
+                    }),
                 };
-                Ok(Err(self.record_spend_denial_in(
-                    tx,
-                    &mut run,
-                    SpendPause::Verdict(pause),
-                )?))
+                Ok(Err(self.record_spend_denial_in(tx, &mut run, pause)?))
             })
             .map_err(check_store_error)?
     }

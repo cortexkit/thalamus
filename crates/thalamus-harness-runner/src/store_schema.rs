@@ -153,7 +153,7 @@ const AGENT_DATA_MIGRATIONS: &[Migration] = &[Migration {
 
 pub const LEGACY_LEDGER: &str = "harness_ledger";
 
-pub const CHAINS: [(&str, &[Migration]); 37] = [
+pub const CHAINS: [(&str, &[Migration]); 38] = [
     (
         thalamus_high_water::NAMESPACE,
         thalamus_high_water::MIGRATIONS,
@@ -214,6 +214,10 @@ pub const CHAINS: [(&str, &[Migration]); 37] = [
     (
         "thalamus_routing_paid_credits",
         ROUTING_PAID_CREDITS_MIGRATIONS,
+    ),
+    (
+        "thalamus_limits_word",
+        crate::routing::limits_word::MIGRATIONS,
     ),
 ];
 

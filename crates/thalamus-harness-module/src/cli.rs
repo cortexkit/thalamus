@@ -1056,6 +1056,7 @@ mod tests {
                     ("thalamus_open_turn_notes", 1_u32),
                     ("thalamus_ride_refs", 1_u32),
                     ("thalamus_routing_paid_credits", 1_u32),
+                    ("thalamus_limits_word", 1_u32),
                     ("thalamus_import", 1_u32),
                     ("thalamus_import_prepare", 1_u32),
                     ("thalamus_import_deletion", 1_u32),

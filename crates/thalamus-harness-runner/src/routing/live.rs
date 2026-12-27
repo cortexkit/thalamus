@@ -2,7 +2,8 @@ use super::*;
 use crate::runner::daemon_upgrade::{Budget, Upgrade};
 use std::path::PathBuf;
 use subc_client_rs::{
-    CallError, CallOptions, CatalogEntry, CatalogState, ConsumerOptions, SubcConsumer,
+    CallError, CallOptions, CapabilityProvider, CatalogEntry, CatalogState, ConsumerOptions,
+    SubcConsumer,
 };
 use subc_protocol::{BindIdentity, RouteTarget};
 
@@ -101,6 +102,10 @@ fn offering(modules: &[CatalogEntry], complete: bool, role: &str) -> Result<Stri
 #[async_trait]
 trait Connection: Send + Sync {
     async fn resolve_provider(&self, role: &str) -> Result<String, Failure>;
+    async fn budget_catalog(&self) -> BudgetCatalog {
+        BudgetCatalog::Unknown
+    }
+    async fn watch_budget_catalog(&self, _updates: &tokio::sync::mpsc::Sender<()>) {}
     async fn call(
         &self,
         target: RouteTarget,
@@ -112,6 +117,34 @@ trait Connection: Send + Sync {
 
 #[async_trait]
 impl Connection for DaemonConnection {
+    async fn budget_catalog(&self) -> BudgetCatalog {
+        match self.consumer.find_provider(limits_word::KNOWN).await {
+            Ok(CapabilityProvider::Running(_)) => BudgetCatalog::Running,
+            Ok(CapabilityProvider::Away(_)) => BudgetCatalog::Away,
+            Ok(CapabilityProvider::NotOffered) => BudgetCatalog::NotOffered,
+            Ok(CapabilityProvider::Unknown)
+                if self
+                    .consumer
+                    .catalog_snapshot(None)
+                    .await
+                    .is_ok_and(|list| list.catalog_complete.is_none()) =>
+            {
+                BudgetCatalog::NotOffered
+            }
+            _ => BudgetCatalog::Unknown,
+        }
+    }
+
+    async fn watch_budget_catalog(&self, updates: &tokio::sync::mpsc::Sender<()>) {
+        if let Ok(mut subscription) = self.consumer.catalog_watch().await {
+            while let Ok(Some(_)) = subscription.next().await {
+                if updates.send(()).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+
     async fn resolve_provider(&self, role: &str) -> Result<String, Failure> {
         let known = {
             let offered = self.offered.lock().unwrap_or_else(|p| p.into_inner());
@@ -310,6 +343,7 @@ pub(super) struct Live {
     attested: bool,
     /// Whether routes name [`ENDS_ON_FINAL_REFUSAL`].
     names_final_refusals: bool,
+    spend_check_waits: AtomicBool,
     connector: Box<dyn Connect>,
     cached: Arc<Mutex<Cached>>,
     connecting: tokio::sync::Mutex<()>,
@@ -344,6 +378,7 @@ impl Live {
             module_id,
             attested: nonce.is_some() || subc_os::registration_channel::supervised(),
             names_final_refusals: NAMES_FINAL_REFUSALS,
+            spend_check_waits: Default::default(),
             scopes: upgrade.scopes.clone(),
             connector: Box::new(DaemonConnector(connection, upgrade)),
             cached: Arc::new(Mutex::new(Cached::default())),
@@ -478,6 +513,25 @@ impl Provider for Live {
             .map_err(|_| CallFailure::Unreachable)
     }
 
+    async fn budget_catalog(&self) -> BudgetCatalog {
+        match self.connection().await {
+            Ok(connection) if self.attested => connection.budget_catalog().await,
+            _ => BudgetCatalog::Unknown,
+        }
+    }
+
+    async fn watch_budget_catalog(&self, updates: &tokio::sync::mpsc::Sender<()>) {
+        if self.attested {
+            if let Ok(connection) = self.connection().await {
+                connection.watch_budget_catalog(updates).await;
+            }
+        }
+    }
+
+    fn set_spend_check_waits(&self, enabled: bool) {
+        self.spend_check_waits.store(enabled, Ordering::Relaxed);
+    }
+
     async fn lists_capability(&self, module: &str, capability: &str) -> Result<bool, CallFailure> {
         if capability == super::account_release::KIND {
             return self
@@ -598,6 +652,18 @@ impl Live {
             options = options
                 .with_consumer_capability("causes/v1")
                 .expect("a static capability");
+        }
+        if self.spend_check_waits.load(Ordering::Relaxed) {
+            let capability = match method {
+                cortexkit_role_budget::VERDICT => Some(limits_word::CONSUMER),
+                "route.account_for" => Some(crate::runner::spend_wait::ROUTING_CAPABILITY),
+                _ => None,
+            };
+            if let Some(capability) = capability {
+                options = options
+                    .with_consumer_capability(capability)
+                    .expect("a static capability");
+            }
         }
         if self.names_final_refusals || test_names_final_refusals() {
             options = options

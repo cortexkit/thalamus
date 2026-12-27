@@ -106,6 +106,9 @@ pub struct Fake {
     pub budget_discovery_stalled: std::sync::atomic::AtomicBool,
     pub budget_route_stalled: std::sync::atomic::AtomicBool,
     pub budget_missing: std::sync::atomic::AtomicBool,
+    pub budget_catalog: Mutex<BudgetCatalog>,
+    pub budget_catalog_reads: AtomicU64,
+    pub budget_generation: tokio::sync::watch::Sender<u64>,
     /// What the budget owner lists beside `budget/v1`; an owner from before the optional
     /// capabilities lists nothing.
     pub budget_lists: Mutex<BTreeSet<String>>,
@@ -143,6 +146,9 @@ impl Fake {
             budget_discovery_stalled: Default::default(),
             budget_route_stalled: Default::default(),
             budget_missing: Default::default(),
+            budget_catalog: Mutex::new(BudgetCatalog::Unknown),
+            budget_catalog_reads: Default::default(),
+            budget_generation: tokio::sync::watch::channel(0).0,
             budget_lists: Default::default(),
             verdict_reply: Mutex::new(Ok(json!({"decision": "allow"}))),
             verdict_gate: Mutex::new(None),
@@ -251,6 +257,16 @@ impl Provider for Fake {
             return Err(CallFailure::Unreachable);
         }
         Ok("spending-tracker".into())
+    }
+
+    async fn budget_catalog(&self) -> BudgetCatalog {
+        self.budget_catalog_reads.fetch_add(1, Ordering::SeqCst);
+        *self.budget_catalog.lock().unwrap()
+    }
+
+    async fn watch_budget_catalog(&self, updates: &tokio::sync::mpsc::Sender<()>) {
+        let mut changes = self.budget_generation.subscribe();
+        while updates.send(()).await.is_ok() && changes.changed().await.is_ok() {}
     }
     async fn lists_capability(&self, module: &str, capability: &str) -> Result<bool, CallFailure> {
         Ok(module == "spending-tracker" && self.budget_lists.lock().unwrap().contains(capability))

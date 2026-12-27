@@ -1,4 +1,6 @@
+use super::spend_wait::{self, UncheckedAsk, UncheckedPause};
 use super::*;
+use crate::routing::BudgetAnswer;
 use crate::routing::{Relay, RoutingSpendDenial, VERDICT_WAIT};
 use cortexkit_role_budget::{
     decode_verdict_ask, Kind, SpendLimitReached, UnpricedVerdictRequest, Verdict, VerdictAsk,
@@ -286,34 +288,38 @@ pub struct RoutingPause {
     pub denial: RoutingSpendDenial,
 }
 
-pub enum SpendPause<V = VerdictPause, R = RoutingPause> {
+pub enum SpendPause<V = VerdictPause, R = RoutingPause, U = UncheckedPause> {
     Verdict(V),
     Routing(R),
+    Unchecked(U),
 }
 
-pub(super) type SpendPauseRef<'a> = SpendPause<&'a VerdictPause, &'a RoutingPause>;
+pub(super) type SpendPauseRef<'a> =
+    SpendPause<&'a VerdictPause, &'a RoutingPause, &'a UncheckedPause>;
 
 impl SpendPause {
     pub(super) fn as_ref(&self) -> SpendPauseRef<'_> {
         match self {
             Self::Verdict(pause) => SpendPause::Verdict(pause),
             Self::Routing(pause) => SpendPause::Routing(pause),
+            Self::Unchecked(pause) => SpendPause::Unchecked(pause),
         }
     }
 }
 
 impl<'a> SpendPauseRef<'a> {
-    pub fn limit(&self) -> &'a SpendLimitReached {
+    pub fn limit(&self) -> Option<&'a SpendLimitReached> {
         match self {
-            Self::Routing(pause) => &pause.denial.spend_limit,
-            Self::Verdict(pause) => &pause.spend_limit,
+            Self::Routing(pause) => Some(&pause.denial.spend_limit),
+            Self::Verdict(pause) => Some(&pause.spend_limit),
+            Self::Unchecked(_) => None,
         }
     }
 
     pub(super) fn origin_causes(&self) -> &'a [Value] {
         match self {
             Self::Routing(pause) => &pause.denial.causes,
-            Self::Verdict(_) => &[],
+            Self::Verdict(_) | Self::Unchecked(_) => &[],
         }
     }
 
@@ -321,6 +327,9 @@ impl<'a> SpendPauseRef<'a> {
         match self {
             Self::Routing(pause) => pause.denial.refusal(),
             Self::Verdict(pause) => pause.refusal(),
+            Self::Unchecked(_) => {
+                json!({"code": PLUGIN_STOP_CODE, "routing_code": spend_wait::UNAVAILABLE})
+            }
         }
     }
 
@@ -328,6 +337,7 @@ impl<'a> SpendPauseRef<'a> {
         match self {
             Self::Routing(pause) => pause.plugin_request_id.as_deref(),
             Self::Verdict(pause) => pause.plugin_request_id.as_deref(),
+            Self::Unchecked(pause) => pause.plugin_request_id.as_deref(),
         }
     }
 
@@ -335,6 +345,7 @@ impl<'a> SpendPauseRef<'a> {
         match self {
             Self::Routing(pause) => SpendPause::Routing((*pause).clone()),
             Self::Verdict(pause) => SpendPause::Verdict((*pause).clone()),
+            Self::Unchecked(pause) => SpendPause::Unchecked((*pause).clone()),
         }
     }
 }
@@ -397,25 +408,47 @@ impl Runner {
     pub fn stopped_at_spending_limit(&self, session: &str) -> bool {
         self.store
             .read(session, |tx| tx.live_runs::<RunRecord>())
-            .map_or(true, |runs| runs.iter().any(RunRecord::is_spend_paused))
+            .map_or(true, |runs| {
+                runs.iter().any(|run| {
+                    run.is_spend_paused()
+                        && run
+                            .restart
+                            .as_ref()
+                            .and_then(|restart| restart.unchecked_spend())
+                            .is_none()
+                })
+            })
     }
 
     pub(super) fn record_spend_denial_in(
         &self,
         tx: &mut store::Tx<'_>,
         run: &mut RunRecord,
-        pause: SpendPause,
+        mut pause: SpendPause,
     ) -> rusqlite::Result<Stop> {
-        if run.refuses_limit {
+        let now = self.now();
+        if let SpendPause::Unchecked(wait) = &mut pause {
+            if run.refuses_limit
+                || !tx
+                    .run_facts(&run.lineage, &run.run_id)?
+                    .is_some_and(|facts| facts.completed_steps != 0)
+            {
+                wait.deadline_ms = Some(now.saturating_add(spend_wait::BOUND_MS));
+            }
+        } else if run.refuses_limit {
             let pause = pause.as_ref();
-            self.end_at_spend_limit_in(tx, run, Some(pause.limit()), pause.origin_causes())?;
+            self.end_at_spend_limit_in(tx, run, pause.limit(), pause.origin_causes())?;
             return Ok(Stop::RunEnded);
         }
-        let detail = pause.as_ref().limit().clone();
+        let detail = pause.as_ref().limit().cloned();
         let stop = Stop::Paused(pause.as_ref().refusal());
-        let now = self.now();
+        let schedule = if detail.is_none() {
+            super::spend_resume::ReaskSchedule::unchecked(self, now, tx.session_ref)
+        } else {
+            super::spend_resume::ReaskSchedule::new(self, now)
+        };
         let mut restart = super::restart::Restart::for_spend(tx, run, now, pause)?;
-        restart.reask = Some(Box::new(super::spend_resume::ReaskSchedule::new(self, now)));
+        restart.reask = Some(Box::new(schedule));
         run.restart = Some(restart);
         self.publish_spend_pause_in(tx, run, detail)?;
         Ok(stop)
@@ -425,12 +458,21 @@ impl Runner {
         &self,
         tx: &mut store::Tx<'_>,
         run: &RunRecord,
-        detail: SpendLimitReached,
+        detail: Option<SpendLimitReached>,
     ) -> rusqlite::Result<()> {
         use cortexkit_role_llm_runner::live::{self, LiveEvent, RunEnded};
 
-        let mut event =
-            RunEnded::new(&run.run_id, live::run_reasons::SPEND_LIMIT).with_spend_limit(detail);
+        let mut event = RunEnded::new(
+            &run.run_id,
+            if detail.is_some() {
+                live::run_reasons::SPEND_LIMIT
+            } else {
+                spend_wait::REASON
+            },
+        );
+        if let Some(detail) = detail {
+            event = event.with_spend_limit(detail);
+        }
         if let Some(wait) = run.restart.as_ref().and_then(|restart| restart.awaits()) {
             event = event.with_awaits(wait);
         }
@@ -793,17 +835,37 @@ impl Runner {
                     )
                     .await
             }
-            None => None,
+            None => BudgetAnswer::GoOn,
         };
-        let (budget_verdict, spend_limit) = match answer {
-            Some(Verdict::Refuse { limit, .. }) => {
-                (BudgetDenial::Refuse, SpendLimitReached::new(limit))
+        let plugin_request_id = plugin_request_id.map(str::to_owned);
+        let pause = match answer {
+            BudgetAnswer::Verdict(Verdict::Refuse { limit, .. }) => {
+                SpendPause::Verdict(VerdictPause {
+                    ordinal,
+                    plugin_request_id,
+                    question,
+                    spend_limit: SpendLimitReached::new(limit),
+                    budget_verdict: BudgetDenial::Refuse,
+                })
             }
-            Some(Verdict::Pending { limit, card_id, .. }) => (
-                BudgetDenial::Pending,
-                SpendLimitReached::new(limit).with_card_id(card_id),
-            ),
-            _ => return checked(),
+            BudgetAnswer::Verdict(Verdict::Pending { limit, card_id, .. }) => {
+                SpendPause::Verdict(VerdictPause {
+                    ordinal,
+                    plugin_request_id,
+                    question,
+                    spend_limit: SpendLimitReached::new(limit).with_card_id(card_id),
+                    budget_verdict: BudgetDenial::Pending,
+                })
+            }
+            BudgetAnswer::Wait => SpendPause::Unchecked(UncheckedPause {
+                ask: UncheckedAsk::Verdict {
+                    ordinal,
+                    question: Box::new(question),
+                },
+                plugin_request_id,
+                deadline_ms: None,
+            }),
+            BudgetAnswer::Verdict(_) | BudgetAnswer::GoOn => return checked(),
         };
         self.store
             .write(session, |tx| {
@@ -811,18 +873,7 @@ impl Runner {
                     Ok(run) => run,
                     Err(stop) => return Ok(Err(stop)),
                 };
-                let pause = VerdictPause {
-                    ordinal,
-                    plugin_request_id: plugin_request_id.map(str::to_owned),
-                    question,
-                    spend_limit,
-                    budget_verdict,
-                };
-                Ok(Err(self.record_spend_denial_in(
-                    tx,
-                    &mut run,
-                    SpendPause::Verdict(pause),
-                )?))
+                Ok(Err(self.record_spend_denial_in(tx, &mut run, pause)?))
             })
             .map_err(check_store_error)?
     }

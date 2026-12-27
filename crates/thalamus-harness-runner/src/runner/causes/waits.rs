@@ -78,7 +78,7 @@ pub(in crate::runner) fn of_wait(
     match wait["reason"].as_str() {
         _ if live.chat_held => facts.origin = &[],
         Some("spend_limit") => {
-            facts.spending = spend.as_ref().map(|pause| pause.limit());
+            facts.spending = spend.as_ref().and_then(|pause| pause.limit());
             facts.origin = spend.as_ref().map_or(&[], |pause| pause.origin_causes());
         }
         Some("account_limit") => {

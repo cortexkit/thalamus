@@ -28,6 +28,8 @@ mod resume;
 mod routing_pause;
 #[path = "tests/samples.rs"]
 mod samples;
+#[path = "tests/unchecked.rs"]
+mod unchecked;
 #[path = "tests/unheld.rs"]
 mod unheld;
 #[path = "tests/unpriced.rs"]

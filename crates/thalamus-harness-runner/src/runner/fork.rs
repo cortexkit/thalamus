@@ -743,10 +743,11 @@ impl Runner {
         binding: &Binding,
         method: &str,
         params: &Value,
+        deadline: tokio::time::Instant,
     ) -> Result<Value, Refusal> {
         match method {
             ops::SESSION_FORK_PREPARE => self.fork_prepare(binding, params).await,
-            ops::SESSION_FORK_ASK => self.fork_ask(binding, params).await,
+            ops::SESSION_FORK_ASK => self.fork_ask_until(binding, params, deadline).await,
             ops::SESSION_FORK_END => self.fork_end(binding, params).await,
             _ => Err(Refusal::invalid("method")),
         }
@@ -762,7 +763,13 @@ impl Runner {
         method: &str,
         params: Value,
     ) -> Result<Value, Refusal> {
-        self.fork_dispatch(binding, method, &params).await
+        self.fork_dispatch(
+            binding,
+            method,
+            &params,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(60),
+        )
+        .await
     }
 }
 

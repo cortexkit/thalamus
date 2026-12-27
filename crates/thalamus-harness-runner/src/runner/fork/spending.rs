@@ -1,7 +1,7 @@
 use super::*;
 use crate::management::SessionScope;
-use crate::routing::{PlacedHold, VERDICT_WAIT};
-use crate::runner::{spend_check, store::HeldStepUsage};
+use crate::routing::{BudgetAnswer, PlacedHold, VERDICT_WAIT};
+use crate::runner::{spend_check, spend_wait, store::HeldStepUsage};
 use cortexkit_role_budget::{
     Kind, SpendLimitReached, Verdict, VerdictRequest, SPEND_LIMIT_REACHED,
 };
@@ -207,6 +207,9 @@ impl Runner {
             )))
         })?;
         let (session, hold, saved, previous) = plan.ok_or_else(stopped)?;
+        let deadline = deadline.min(flight.spend_deadline.get().copied().unwrap_or(deadline));
+        let until =
+            deadline.min(Instant::now() + std::time::Duration::from_millis(spend_wait::BOUND_MS));
         let deadline = deadline.min(Instant::now() + VERDICT_WAIT);
         let scope = session
             .as_ref()
@@ -217,16 +220,11 @@ impl Runner {
             let mut request = VerdictRequest::new(&admitted.admission_id, Kind::Model, 0)
                 .with_credential_id(&admitted.account.credential_id);
             request.agent_id = scope.and_then(|_| session.as_ref()?.launch.agent.clone());
-            let answer = relay
-                .budget_verdict(
-                    scope,
-                    &flight.run_id,
-                    &spend_check::Question::Priced(request),
-                    true,
-                    deadline,
-                )
-                .await;
-            if let Some(Verdict::Allow {
+            let question = spend_check::Question::Priced(request);
+            let answer = self
+                .fork_spend_verdict(&relay, scope, flight, &question, deadline, until)
+                .await?;
+            if let BudgetAnswer::Verdict(Verdict::Allow {
                 hold_id: Some(hold_id),
                 hold_expires_at_ms: Some(expires_at_ms),
             }) = answer
@@ -299,23 +297,46 @@ impl Runner {
                 question
             }
         };
-        let answer = relay
-            .budget_verdict(scope, &flight.run_id, &question, true, deadline)
-            .await;
+        let answer = self
+            .fork_spend_verdict(&relay, scope, flight, &question, deadline, until)
+            .await?;
         fork_verdict(answer, Some(hold))
+    }
+
+    async fn fork_spend_verdict(
+        &self,
+        relay: &crate::routing::Relay,
+        scope: Option<&SessionScope>,
+        flight: &Flight,
+        question: &spend_check::Question,
+        first: Instant,
+        until: Instant,
+    ) -> Result<BudgetAnswer, Refusal> {
+        let ask = |deadline| relay.budget_verdict(scope, &flight.run_id, question, true, deadline);
+        let answer = ask(first).await;
+        if !matches!(answer, BudgetAnswer::Wait) {
+            return Ok(answer);
+        }
+        self.retry_spend_check(&flight.session_ref, until, |deadline| async move {
+            let answer = ask(deadline).await;
+            (!matches!(answer, BudgetAnswer::Wait)).then_some(answer)
+        })
+        .await
+        .ok_or_else(spend_wait::refusal)
     }
 }
 
 fn fork_verdict(
-    answer: Option<Verdict>,
+    answer: BudgetAnswer,
     hold: Option<PlacedHold>,
 ) -> Result<Option<PlacedHold>, Refusal> {
     let limit = match answer {
-        Some(Verdict::Refuse { limit, .. }) => SpendLimitReached::new(limit),
-        Some(Verdict::Pending { limit, card_id, .. }) => {
+        BudgetAnswer::Verdict(Verdict::Refuse { limit, .. }) => SpendLimitReached::new(limit),
+        BudgetAnswer::Verdict(Verdict::Pending { limit, card_id, .. }) => {
             SpendLimitReached::new(limit).with_card_id(card_id)
         }
-        _ => return Ok(hold),
+        BudgetAnswer::Wait => return Err(spend_wait::refusal()),
+        BudgetAnswer::Verdict(_) | BudgetAnswer::GoOn => return Ok(hold),
     };
     Err(Refusal::new(
         SPEND_LIMIT_REACHED,

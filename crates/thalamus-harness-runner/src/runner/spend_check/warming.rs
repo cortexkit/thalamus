@@ -29,6 +29,8 @@ pub enum WarmSpend {
 impl Runner {
     /// Ask whether a request that reads `cached_tokens` from the prompt cache of `model`, on
     /// the sign-in that routing chose for the request it repeats, can go out.
+    /// Nobody waits for a warm, so an unanswered check can skip it rather than
+    /// sending it unasked or stopping future warms.
     pub async fn ask_warm_spend(
         &self,
         session_ref: &str,
@@ -89,7 +91,7 @@ impl Runner {
             .ask_budget_owner(scope.as_ref(), None, &question, true, deadline)
             .await
         {
-            Some(Verdict::Allow {
+            BudgetAnswer::Verdict(Verdict::Allow {
                 hold_id,
                 hold_expires_at_ms,
             }) => {
@@ -100,8 +102,12 @@ impl Runner {
                     admission_id: request_id,
                 }))
             }
-            Some(Verdict::Refuse { .. } | Verdict::Pending { .. }) => WarmSpend::Refused,
-            _ => WarmSpend::Unknown,
+            BudgetAnswer::Verdict(Verdict::Refuse { .. } | Verdict::Pending { .. }) => {
+                WarmSpend::Refused
+            }
+            BudgetAnswer::Wait | BudgetAnswer::GoOn | BudgetAnswer::Verdict(_) => {
+                WarmSpend::Unknown
+            }
         }
     }
 

@@ -69,6 +69,7 @@ pub struct Flight {
     pub tool_run: std::sync::OnceLock<Arc<super::tools::ToolRun>>,
     /// Remembers a stop even before a host begins waiting for it.
     pub stop: tokio::sync::watch::Sender<bool>,
+    pub(super) spend_deadline: std::sync::OnceLock<tokio::time::Instant>,
 }
 
 impl Flight {
@@ -145,6 +146,7 @@ impl Flight {
             gate: tokio::sync::OnceCell::new(),
             tool_run: std::sync::OnceLock::new(),
             stop: tokio::sync::watch::Sender::new(false),
+            spend_deadline: Default::default(),
         }
     }
 
@@ -209,8 +211,8 @@ impl Flight {
         self.steps.load(Ordering::SeqCst)
     }
 
-    /// Preserve the first refusal of the initial request. A spending denial of a later
-    /// request is kept, too: it ends the question, whatever the host makes of it.
+    /// Preserve the first refusal of the initial request. A later spending limit
+    /// or a spend that could not be checked also ends the question.
     pub fn refuse(&self, refusal: crate::runner::Refusal) {
         if refusal.code == cortexkit_role_budget::SPEND_LIMIT_REACHED {
             // A host can echo the code, but only the budget check knows the limit.
@@ -226,7 +228,7 @@ impl Flight {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .used;
-        if self.steps() <= 1 && !sent {
+        if (self.steps() <= 1 && !sent) || refusal.code == crate::runner::spend_wait::UNAVAILABLE {
             self.refusal
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())

@@ -21,11 +21,13 @@ use std::{
 pub(crate) mod account_release;
 mod admissions;
 mod budget;
-pub(crate) use budget::Placement;
 pub use budget::VERDICT_WAIT;
+pub(crate) use budget::{BudgetAnswer, Placement};
 mod continuation;
 pub(crate) use continuation::Continuation;
+pub(crate) mod limits_word;
 mod live;
+pub use limits_word::BudgetCatalog;
 mod model_retirement;
 pub(crate) use model_retirement::OPENCODE_GO;
 pub(crate) mod outbox;
@@ -227,6 +229,11 @@ pub trait Provider: Send + Sync {
     async fn discover_budget(&self) -> Result<String, CallFailure> {
         Err(CallFailure::Unreachable)
     }
+    async fn budget_catalog(&self) -> BudgetCatalog {
+        BudgetCatalog::Unknown
+    }
+    async fn watch_budget_catalog(&self, _updates: &tokio::sync::mpsc::Sender<()>) {}
+    fn set_spend_check_waits(&self, _enabled: bool) {}
     /// Whether the running module `module` lists `capability` now. The budget owner lists
     /// its optional capabilities beside `budget/v1` in the daemon's catalog, so they are
     /// looked up there, as the owner is, before every question that needs one.
@@ -813,6 +820,7 @@ pub struct Selection {
     pub spend_revision: Option<u64>,
     pub spend_stop: Option<Value>,
     pub spend_denial: Option<RoutingSpendDenial>,
+    pub(crate) spend_unchecked: Option<Value>,
     pub side_admission: bool,
     pub refused: Option<String>,
     refusal_reason: Option<String>,
@@ -1073,6 +1081,7 @@ impl Selection {
             spend_revision: None,
             spend_stop: None,
             spend_denial: None,
+            spend_unchecked: None,
             side_admission: false,
             refused: None,
             refusal_reason: None,
@@ -1487,6 +1496,8 @@ pub struct Relay {
     plan_blocks: plan_block::Cache,
     routing_outage: crate::remote_outage::Outage,
     budget_outage: crate::remote_outage::Outage,
+    limits_word: Arc<limits_word::LimitsWord>,
+    spend_check_waits: AtomicBool,
     #[cfg(any(test, feature = "test-seams"))]
     pub(crate) stop_after_hold_commit: AtomicBool,
     runner: std::sync::OnceLock<std::sync::Weak<crate::runner::Runner>>,
@@ -1615,6 +1626,7 @@ impl Relay {
     ) -> Result<Arc<Self>, crate::Error> {
         let outbox = Arc::new(outbox);
         let open = admissions::OpenAdmissions::load(&store)?;
+        let limits_word = Arc::new(limits_word::LimitsWord::load(store.clone())?);
         let (stopping, deadline) = tokio::sync::watch::channel(None);
         let counters = Arc::new(Counters::default());
         let worker = tokio::spawn(send_observations(
@@ -1640,6 +1652,8 @@ impl Relay {
             plan_blocks: Default::default(),
             routing_outage: Default::default(),
             budget_outage: Default::default(),
+            limits_word,
+            spend_check_waits: Default::default(),
             #[cfg(any(test, feature = "test-seams"))]
             stop_after_hold_commit: AtomicBool::new(false),
             runner: Default::default(),
@@ -2557,6 +2571,51 @@ impl Relay {
         deadline: tokio::time::Instant,
         now: impl Fn() -> u64,
     ) -> Selection {
+        Box::pin(self.select_recorded_until(
+            session,
+            run,
+            provider,
+            model,
+            hold_wait_max_s,
+            warm_credential,
+            candidates,
+            decision_id,
+            admission_id,
+            head_scope,
+            scope,
+            fence,
+            requested_tier,
+            refuses_limit,
+            extras,
+            None,
+            deadline,
+            now,
+        ))
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn select_recorded_until(
+        self: &Arc<Self>,
+        session: &str,
+        run: &str,
+        provider: &str,
+        model: &str,
+        hold_wait_max_s: Option<u64>,
+        warm_credential: Option<&str>,
+        candidates: Option<&Value>,
+        decision_id: Option<&str>,
+        admission_id: Option<String>,
+        head_scope: bool,
+        scope: Option<&SessionScope>,
+        fence: Option<SelectionFence>,
+        requested_tier: cortexkit_role_llm_runner::service_tier::ServiceTier,
+        refuses_limit: bool,
+        extras: Option<Extras>,
+        recorded: Option<&Value>,
+        deadline: tokio::time::Instant,
+        now: impl Fn() -> u64,
+    ) -> Selection {
         let counters = &self.counters.account_for;
         let run_key = (session.to_owned(), run.to_owned());
         let no_choice_logged = self
@@ -2576,10 +2635,14 @@ impl Relay {
             "anthropic" => Some("upstream".to_owned()),
             _ => None,
         };
-        let id = admission_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let id = recorded
+            .and_then(|question| question["admission_id"].as_str().map(str::to_owned))
+            .or(admission_id)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         self.wait_for_prior_observations(session, run, deadline)
             .await;
         let mut spend_denial = None;
+        let mut spend_unchecked = None;
         let mut spend_card = false;
         let mut tier_sent = false;
         let mut question = None;
@@ -2638,6 +2701,10 @@ impl Relay {
             if let Some(decision) = decision_id {
                 params["decision_id"] = json!(decision);
             }
+            if let Some(recorded) = recorded {
+                params = recorded.clone();
+                tier_sent = params.get("service_tier").is_some();
+            }
             let head_turn = params["head_turn"] == true;
             if may_release {
                 question = account_release::Question::sent(
@@ -2665,6 +2732,11 @@ impl Relay {
             }
             if let Err(AccountForError::Refused(body)) = &answer {
                 refusal_causes = crate::runner::causes::origin_causes(&body["detail"], &module);
+                if self.spend_check_waits.load(Ordering::Relaxed)
+                    && body["code"] == crate::runner::spend_wait::UNAVAILABLE
+                {
+                    spend_unchecked = Some(params.clone());
+                }
                 if body["code"] == cortexkit_role_budget::SPEND_LIMIT_REACHED {
                     spend_card = body["detail"]["card_id"].is_string();
                     let account_id = self
@@ -2998,6 +3070,7 @@ impl Relay {
                     .finish(
                         unanswered
                             || spend_card
+                            || spend_unchecked.is_some()
                             || capacity.is_some()
                             || at_limit
                             || outcome == "malformed",
@@ -3033,6 +3106,7 @@ impl Relay {
             spend_revision: committed_revision,
             spend_stop: None,
             spend_denial,
+            spend_unchecked,
             side_admission,
             refused,
             refusal_reason,
@@ -4126,18 +4200,6 @@ impl Relay {
                 .remove(session);
         }
     }
-
-    pub(crate) fn warn_legacy_spend_denial(&self, session: &str) {
-        if self
-            .legacy_spend_warned
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(session.to_owned())
-        {
-            tracing::warn!(target: "routing", session_ref = session,
-                "the plugin does not accept refusals; its request proceeds on its own login despite a spend denial");
-        }
-    }
 }
 
 impl Drop for Relay {
@@ -4627,14 +4689,24 @@ impl Relay {
     /// account, and no decision or parent conversation is named. A fork's admission is
     /// released with [`Relay::fork_release`], never by a head's run. A refused attempt
     /// does not wait for selection; it takes back its own unresolved question.
+    #[cfg(test)]
     pub(crate) async fn fork_account_for(
         self: &Arc<Self>,
         request: ForkAccountRequest<'_>,
     ) -> ForkAdmission {
+        self.fork_account_for_until(request, None).await
+    }
+
+    pub(crate) async fn fork_account_for_until(
+        self: &Arc<Self>,
+        request: ForkAccountRequest<'_>,
+        until: Option<tokio::time::Instant>,
+    ) -> ForkAdmission {
         let mut fork_of = false;
         let mut question = None;
-        let deadline = tokio::time::Instant::now() + TIMEOUT;
-        let result = tokio::time::timeout_at(deadline, async {
+        let started = tokio::time::Instant::now();
+        let deadline = until.map_or(started + TIMEOUT, |at| at.min(started + VERDICT_WAIT));
+        let target = tokio::time::timeout_at(deadline, async {
             let (module, mut capabilities) =
                 self.provider.target().await.map_err(|why| match why {
                     Undiscovered::NoRouter => AccountForError::NoRouter,
@@ -4692,14 +4764,29 @@ impl Relay {
                     true,
                 );
             }
-            let answer = self
-                .provider
-                .call(&module, "route.account_for", params)
-                .await
-                .map_err(CallFailure::into_account_error)?;
-            Ok::<_, AccountForError>((module, answer))
+            Ok::<_, AccountForError>((module, params))
         })
         .await;
+        let result = match target {
+            Ok(Ok((module, params))) => self
+                .ask_fork_route(
+                    request.head_session,
+                    &module,
+                    params,
+                    deadline,
+                    until.map(|at| {
+                        at.min(started + Duration::from_millis(crate::runner::spend_wait::BOUND_MS))
+                    }),
+                )
+                .await
+                .map(|answer| {
+                    answer
+                        .map(|answer| (module, answer))
+                        .map_err(CallFailure::into_account_error)
+                }),
+            Ok(Err(error)) => Ok(Err(error)),
+            Err(error) => Err(error),
+        };
         let unanswered = account_release::unanswered(&result);
         let answer = match result {
             Ok(Ok((_, answer))) if !matches_account_answer(&answer, request.admission_id, None) => {
@@ -4756,7 +4843,10 @@ impl Relay {
             } else {
                 let refused_with_card = matches!(&answer, ForkAdmission::Refused(body)
                     if body["code"] == cortexkit_role_budget::SPEND_LIMIT_REACHED
-                        && body["detail"]["card_id"].is_string());
+                       && body["detail"]["card_id"].is_string())
+                    || (until.is_some()
+                        && matches!(&answer, ForkAdmission::Refused(body)
+                        if body["code"] == crate::runner::spend_wait::UNAVAILABLE));
                 question
                     .finish(
                         unanswered

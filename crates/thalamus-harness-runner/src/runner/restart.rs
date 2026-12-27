@@ -2,6 +2,7 @@ use super::plan_pause::PlanPause;
 use super::program_refusal::Wanted;
 use super::spend_check::{RoutingPause, SpendPause, SpendPauseRef, VerdictPause};
 use super::spend_resume::{ReaskSchedule, ResumeGrant};
+use super::spend_wait::{self, UncheckedPause};
 use super::{store, Error, RunRecord, Runner, SendRecord, SessionRecord};
 use cortexkit_role_llm_runner::awaits::{AwaitParty, RunAwaits};
 use serde::{Deserialize, Serialize};
@@ -54,6 +55,10 @@ pub struct Restart {
     // builds keep such a run paused, and resume a granted one like any restarted run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     unpriced_spend: Option<Box<VerdictPause>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unchecked_spend: Option<Box<UncheckedPause>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) preflight_spend: Option<Box<spend_wait::Preflight>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     unpriced_spend_grant: Option<Box<ResumeGrant>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -114,6 +119,8 @@ impl Restart {
             spend: None,
             routing_spend: None,
             unpriced_spend: None,
+            unchecked_spend: None,
+            preflight_spend: None,
             unpriced_spend_grant: previous
                 .and_then(|previous| unclaimed(&previous.unpriced_spend_grant)),
             reask: None,
@@ -146,6 +153,8 @@ impl Restart {
             spend: None,
             routing_spend: None,
             unpriced_spend: None,
+            unchecked_spend: None,
+            preflight_spend: None,
             unpriced_spend_grant: None,
             reask: None,
             spend_grant: None,
@@ -210,15 +219,29 @@ impl Restart {
             .or(self.unpriced_spend.as_deref())
             .map(SpendPause::Verdict)
             .or_else(|| self.routing_spend.as_deref().map(SpendPause::Routing))
+            .or_else(|| self.unchecked_spend.as_deref().map(SpendPause::Unchecked))
+    }
+
+    pub(super) fn unchecked_spend(&self) -> Option<&UncheckedPause> {
+        self.unchecked_spend.as_deref()
+    }
+
+    pub(super) fn before_delivery(wait: spend_wait::Preflight) -> Self {
+        let mut restart = Self::cut(None, None, wait.since_ms);
+        restart.since_ms = None;
+        restart.preflight_spend = Some(Box::new(wait));
+        restart
     }
 
     pub(super) fn update_spend_pause(&mut self, pause: SpendPause) {
+        self.unchecked_spend = None;
         match pause {
             SpendPause::Verdict(pause) if pause.question.is_unpriced() => {
                 self.unpriced_spend = Some(Box::new(pause));
             }
             SpendPause::Verdict(pause) => self.spend = Some(Box::new(pause)),
             SpendPause::Routing(pause) => self.routing_spend = Some(Box::new(pause)),
+            SpendPause::Unchecked(pause) => self.unchecked_spend = Some(Box::new(pause)),
         }
     }
 
@@ -230,6 +253,7 @@ impl Restart {
         self.spend = None;
         self.routing_spend = None;
         self.unpriced_spend = None;
+        self.unchecked_spend = None;
         self.reask = None;
         let grant = Some(Box::new(grant));
         (self.spend_grant, self.unpriced_spend_grant) =
@@ -311,6 +335,11 @@ impl Restart {
             return Some(pause.awaits());
         }
         let mut wait = RunAwaits::new(AwaitParty::Runner, self.since_ms?);
+        if let Some(unchecked) = self.unchecked_spend() {
+            wait.reason = Some(spend_wait::REASON.to_owned().into());
+            wait.deadline_ms = unchecked.deadline_ms;
+            return Some(wait);
+        }
         wait.reason = Some(
             if self.is_spend() {
                 cortexkit_role_llm_runner::live::run_reasons::SPEND_LIMIT

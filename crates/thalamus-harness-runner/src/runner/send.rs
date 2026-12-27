@@ -4433,13 +4433,17 @@ impl Runner {
         if decision.is_none() {
             super::provider_names::normalize_provider(&mut provider);
         }
+        let waiting = run.preflight_spend();
+        if waiting.is_some() && !self.claim_spend_preflight(&relay, session_ref, run, self.now())? {
+            return Ok(true);
+        }
         // The session lock is released while routing answers (module calls never run
         // under it).
-        let selection = self
+        let mut selection = self
             .session_io(
                 session_ref,
                 guard,
-                relay.select_with_fence_until(
+                relay.select_recorded_until(
                     session_ref,
                     &run.run_id,
                     &provider,
@@ -4457,11 +4461,42 @@ impl Runner {
                     run.requested_tier,
                     run.refuses_limit,
                     None,
-                    tokio::time::Instant::now() + crate::routing::TIMEOUT,
+                    waiting.map(|wait| &wait.question),
+                    tokio::time::Instant::now()
+                        + waiting.map_or(crate::routing::TIMEOUT, |wait| {
+                            std::time::Duration::from_millis(
+                                wait.deadline().saturating_sub(self.now()),
+                            )
+                            .min(crate::routing::VERDICT_WAIT)
+                        }),
                     || self.now(),
                 ),
             )
             .await?;
+        if waiting.is_some_and(|wait| self.now() >= wait.deadline()) {
+            self.end_run_before_delivery(
+                session_ref,
+                &run.run_id,
+                super::spend_wait::UNAVAILABLE,
+                super::spend_wait::error(),
+            )?;
+            if let Some(id) = selection.admission_id.as_deref() {
+                relay.unused(session_ref, id);
+            }
+            return Ok(true);
+        }
+        if let Some(question) = selection.spend_unchecked.take() {
+            if waiting.is_none() {
+                self.pause_spend_preflight(session_ref, run, question)?;
+            }
+            return Ok(true);
+        }
+        if waiting.is_some() {
+            if selection.unanswered_by_routing() {
+                return Ok(true);
+            }
+            self.clear_spend_preflight(session_ref, &run.run_id)?;
+        }
         if run.refuses_limit && selection.refused.as_deref() == Some(super::spend_limit::REASON) {
             self.refuse_spend_before_handover(
                 session_ref,
@@ -4523,6 +4558,10 @@ impl Runner {
             run.state = "error".into();
             run.error = Some(error.clone());
             run.ended_at = Some(now);
+            if reason == super::spend_wait::UNAVAILABLE {
+                run.restart = None;
+                tx.set_send_awaits(&run.send_id, None)?;
+            }
             tx.put_run(run_id, &run)?;
             let mut notice = None;
             if let Some(mut send) = tx.send::<SendRecord>(&run.send_id)? {
@@ -4649,8 +4688,9 @@ pub(super) fn reply_for(
         if run.is_some() {
             reply = reply.with_run_id(&send.run_id);
         }
-        // The contract's answer for this reason names the submission too.
-        if not_delivered.reason == cortexkit_role_llm_runner::send::REASON_CATALOG_WITHDRAWN
+        // The sender can match a never-delivered refusal to the pending submission.
+        if (not_delivered.reason == cortexkit_role_llm_runner::send::REASON_CATALOG_WITHDRAWN
+            || not_delivered.reason == super::spend_wait::UNAVAILABLE)
             && names_submission(harness)
         {
             reply = reply.with_submission_id(Runner::submission_id(send));

@@ -134,6 +134,7 @@ pub mod spend_check;
 mod spend_holds;
 pub(crate) mod spend_limit;
 pub mod spend_resume;
+pub(crate) mod spend_wait;
 #[cfg(all(any(test, feature = "test-seams"), unix))]
 pub use send::SEND_RECORDED_BARRIER;
 pub(crate) mod send_events;
@@ -2886,6 +2887,7 @@ pub struct Runner {
     /// Whether a send may ask for that wait. Off until the contract names the member: a runner
     /// that takes a member which it doesn't declare misleads its callers.
     plan_waits: std::sync::atomic::AtomicBool,
+    spend_check_waits: std::sync::atomic::AtomicBool,
     turn_end_stamps: std::sync::atomic::AtomicBool,
     session_holds: std::sync::atomic::AtomicBool,
     spend_limit_refusals: std::sync::atomic::AtomicBool,
@@ -3351,6 +3353,7 @@ impl Runner {
             route_preflights: Mutex::new(std::collections::BTreeSet::new()),
             plan_looks: Default::default(),
             plan_waits: Default::default(),
+            spend_check_waits: Default::default(),
             turn_end_stamps: Default::default(),
             session_holds: Default::default(),
             spend_limit_refusals: Default::default(),
@@ -4300,9 +4303,12 @@ impl Runner {
             );
         }
         if fork::OPS.contains(&method) && declares_group(binding.harness(), groups::FORK_ANSWER) {
-            return Box::pin(
-                async move { text(self.fork_dispatch(binding, method, &params).await?) },
-            );
+            return Box::pin(async move {
+                text(
+                    self.fork_dispatch(binding, method, &params, deadline)
+                        .await?,
+                )
+            });
         }
         match method {
             ops::ROLE_DESCRIBE => Box::pin(async move {
