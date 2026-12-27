@@ -717,10 +717,9 @@ async fn real_opencode2_a_moved_rows_intake_stopped_midway_goes_on_after_a_resta
     let stopped_at = file.runner.newest_stored_mid(&reference).unwrap();
     assert!(stopped_at.is_some(), "the first batch is stored");
     assert!(file.root.join(format!("moved-rows/{ID}.jsonl")).is_file());
-    restart_after_early_sweep(&mut file, &reference).await;
+    // The restarted module goes on with the history by itself, so its requests count from there.
     let recorder = recorded::session(ID);
-    // As after any restart, the session's next operation (or server event) starts its
-    // next pass.
+    restart_after_early_sweep(&mut file, &reference).await;
     file.call(&b, "session.head", json!({})).await;
     taken_in(&file, &b, ID).await;
     let (lists, by_id) = listed_no_further_than_the_newest_page(&recorder, &saved);
