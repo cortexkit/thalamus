@@ -79,6 +79,8 @@ pub(super) fn wait_cause(wait: &Value, facts: &super::waits::Facts<'_>) -> Optio
         },
         Some("provider_retry") => run_cause(facts.attempt_error?, None, None)?,
         Some("restart" | "runner_restart") => C::Restarting,
+        Some("spend_check") => C::SpendingCheckAway,
+        Some("spending_unsettled") => C::SpendingUnsettled,
         Some("spend_limit") => {
             let limit = facts.spending?;
             if limit.card_id.is_some() {
@@ -196,6 +198,9 @@ pub(in crate::runner) fn run_cause(
             C::SpendingPlacementChanged
         }
         "account_selection_final" | "routing_decision_refused" => C::NoAccountFits { provider },
+        // No word for a wait that ended because the check stayed away: `SpendingCheckAway`
+        // says that it's tried again by itself.
+        "spending_unsettled" => C::SpendingUnsettled,
         "spend_limit_reached" if detail["card_id"].is_string() => C::SpendingApprovalPending,
         "spend_limit_reached" => spending_limit(
             detail["limit"]["reason"].as_str(),

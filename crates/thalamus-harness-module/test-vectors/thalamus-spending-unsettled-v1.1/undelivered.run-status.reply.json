@@ -5,11 +5,21 @@
   },
   "error": {
     "class": "transient",
+    "detail": {
+      "causes": [
+        {
+          "code": "spending_unsettled",
+          "group": "wait",
+          "module": "llm-runner",
+          "started": "no"
+        }
+      ]
+    },
     "message": "earlier spending could not be checked in time",
     "provider_code": "spending_unsettled"
   },
-  "run_id": "run_3e23cafd5945de8e60b80dbb",
   "state": "error",
+  "undelivered_steers": [],
   "usage": {
     "by_model": [],
     "steps": 0,

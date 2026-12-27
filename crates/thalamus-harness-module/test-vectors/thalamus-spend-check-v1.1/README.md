@@ -14,5 +14,9 @@ stand-in host, route, and clock, not a person's session.
 - `side-question.refusal.json` shows a side question whose caller's deadline
   was shorter than the runner's 60-second bound.
 
+A wait names its cause, `spending_check_away` ("it's tried again by itself"). An
+ending has none for that reason, because nothing is tried again; a send that never
+went out says `message_not_delivered`.
+
 `spend_check_published_wire_samples` records and compares these bodies. Set
 `THALAMUS_SPEND_CHECK_SAMPLES` to an output directory to record a new set.

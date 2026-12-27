@@ -23,6 +23,14 @@
   },
   "run_id": "run_3e23cafd5945de8e60b80dbb",
   "send_awaits": {
+    "causes": [
+      {
+        "code": "spending_check_away",
+        "group": "wait",
+        "module": "llm-runner",
+        "started": "no"
+      }
+    ],
     "deadline_ms": 1060000,
     "party": "runner",
     "reason": "spend_check",

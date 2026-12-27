@@ -6,6 +6,17 @@
   "error": {
     "class": "permanent",
     "detail": {
+      "causes": [
+        {
+          "code": "folder_missing",
+          "group": "not_found",
+          "module": "llm-runner",
+          "started": "no",
+          "values": {
+            "folder": "/example/follows-folder/not-a-directory"
+          }
+        }
+      ],
       "field": "scope",
       "path": "/example/follows-folder/not-a-directory",
       "problem": "workdir_missing"

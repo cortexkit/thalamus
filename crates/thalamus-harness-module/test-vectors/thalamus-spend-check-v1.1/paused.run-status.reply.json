@@ -1,12 +1,18 @@
 {
   "awaits": {
-    "deadline_ms": 1030000,
     "party": "runner",
-    "reason": "spending_unsettled",
+    "reason": "spend_check",
     "since_ms": 1000000
   },
-  "deadline_ms": 1030000,
-  "reason": "spending_unsettled",
+  "causes": [
+    {
+      "code": "spending_check_away",
+      "group": "wait",
+      "module": "llm-runner",
+      "started": "yes"
+    }
+  ],
+  "reason": "spend_check",
   "state": "paused",
   "usage": {
     "by_model": [

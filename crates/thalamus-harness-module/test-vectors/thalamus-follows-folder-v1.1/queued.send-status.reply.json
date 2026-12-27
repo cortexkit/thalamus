@@ -1,0 +1,16 @@
+{
+  "causes": [
+    {
+      "code": "folder_missing",
+      "group": "not_found",
+      "module": "llm-runner",
+      "started": "no",
+      "values": {
+        "folder": "/example/follows-folder/not-a-directory"
+      }
+    }
+  ],
+  "reason": "start_refused",
+  "run_id": "run_ee5d4a85f6b79fd2c5adbd95",
+  "state": "not_delivered"
+}

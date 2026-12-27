@@ -21,6 +21,9 @@ describe the test clock, not live permissions.
 - `side-question.refusal.json` shows the same retryable refusal when a caller's
   own deadline ends first.
 
+The waits, the endings, the undelivered send and the side question name the cause
+`spending_unsettled`.
+
 The routing refusal's opaque `choice` binds a retry to the same account, model,
 and price. It is present on the repeated routing question, not in any of these
 reader bodies. The test verifies the bodies and their hashes. To record them to

@@ -346,7 +346,10 @@ async fn follows_folder_checks_queued_send_at_its_own_run_boundary_not_during_th
         .unwrap();
     assert_eq!(status["state"], "not_delivered");
     assert_eq!(status["reason"], REASON_START_REFUSED);
-    assert!(!status.to_string().contains(absent.to_str().unwrap()));
+    assert_eq!(status["causes"][0]["code"], "folder_missing", "{status}");
+    let mut plain = status.clone();
+    plain.as_object_mut().unwrap().remove("causes");
+    assert!(!plain.to_string().contains(absent.to_str().unwrap()));
     for method in ["run.result", "run.status"] {
         let run = f
             .call(&route, method, json!({"run_id": status["run_id"]}))
@@ -354,8 +357,11 @@ async fn follows_folder_checks_queued_send_at_its_own_run_boundary_not_during_th
             .unwrap();
         assert_eq!(run["error"]["class"], "permanent");
         assert_eq!(run["error"]["provider_code"], INVALID_PARAMS);
+        let mut detail = run["error"]["detail"].clone();
+        let causes = detail.as_object_mut().unwrap().remove("causes").unwrap();
+        assert_eq!(causes, status["causes"]);
         assert_eq!(
-            run["error"]["detail"],
+            detail,
             json!(WorkdirMissingDetail::new(absent.to_str().unwrap()))
         );
         if method == "run.result" {

@@ -6,11 +6,11 @@ use std::{collections::BTreeMap, sync::Arc};
 
 const VECTORS: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../thalamus-harness-module/test-vectors/thalamus-spend-check-v1"
+    "/../thalamus-harness-module/test-vectors/thalamus-spend-check-v1.1"
 );
 const UNSETTLED_VECTORS: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../thalamus-harness-module/test-vectors/thalamus-spending-unsettled-v1"
+    "/../thalamus-harness-module/test-vectors/thalamus-spending-unsettled-v1.1"
 );
 const CHOICE_MARKER: &str = "opaque-route-marker-not-for-a-reader";
 
@@ -177,14 +177,14 @@ async fn spending_unsettled_restart_and_silence_keep_the_first_deadline_and_choi
     f.observe(&session).await;
     assert_eq!(
         status(&f, &owner, run).await["awaits"],
-        queued["send_awaits"]
+        without_causes(&queued["send_awaits"], UNSETTLED)
     );
     fake.unreachable.store(true, Ordering::SeqCst);
     tick(&f, 8_999);
     f.observe(&session).await;
     assert_eq!(
         status(&f, &owner, run).await["awaits"],
-        queued["send_awaits"]
+        without_causes(&queued["send_awaits"], UNSETTLED)
     );
     tick(&f, 1);
     f.observe(&session).await;
@@ -359,6 +359,14 @@ async fn spending_unsettled_published_wire_samples_keep_choice_private() {
     assert!(!text.contains(CHOICE_MARKER));
 }
 
+/// A waiting send says its cause in the wait; its run says the cause beside the wait.
+fn without_causes(awaits: &Value, cause: &str) -> Value {
+    let mut awaits = awaits.clone();
+    let causes = awaits.as_object_mut().unwrap().remove("causes").unwrap();
+    assert_eq!(causes[0]["code"], cause);
+    awaits
+}
+
 async fn published_samples(new: bool) {
     let owner = stand_in::owner();
     let session = owner.session_ref().unwrap();
@@ -508,8 +516,15 @@ async fn published_samples(new: bool) {
     let active = status(&f, &owner, queued_run).await;
     let head = f.call(&owner, "session.head", json!({})).await.unwrap();
     assert_eq!(active["state"], "active");
-    assert_eq!(active["awaits"], sent["send_awaits"]);
-    assert_eq!(head["last_run_state"]["awaits"], sent["send_awaits"]);
+    let cause = if new {
+        UNSETTLED
+    } else {
+        "spending_check_away"
+    };
+    let awaits = without_causes(&sent["send_awaits"], cause);
+    assert_eq!(active["causes"], sent["send_awaits"]["causes"]);
+    assert_eq!(active["awaits"], awaits);
+    assert_eq!(head["last_run_state"]["awaits"], awaits);
     let queued_run = queued_run.to_owned();
     add("queued.session-send.reply", reply);
     add("queued.session-send-status.reply", sent);
