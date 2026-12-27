@@ -33,9 +33,12 @@ struct Waiting {
     call_key: String,
     route: Arc<dyn Route>,
     /// Set when a yield is sent for the call, for either reason. No later message asks
-    /// again, whichever reason it has, and only a call that was asked may end on a held
-    /// reply marked `yielded`.
+    /// again, whichever reason it has, unless the call was `refused`, and only a call that
+    /// was asked may end on a held reply marked `yielded`.
     asked: AtomicBool,
+    /// The provider answered `not_yieldable`: it can't hand the call back right now. The next
+    /// message may ask again, and so may [`ask_again`].
+    refused: AtomicBool,
     /// What became of the yield sent for the call, for a stop that reaches the call
     /// while the provider may still hand it back ([`final_frame`]).
     ask: tokio::sync::watch::Sender<Ask>,
@@ -201,6 +204,7 @@ pub(super) fn list(
         call_key: call_key.to_owned(),
         route,
         asked: AtomicBool::new(false),
+        refused: AtomicBool::new(false),
         ask: tokio::sync::watch::Sender::new(Ask::Unasked),
     });
     let asks = {
@@ -260,12 +264,13 @@ pub(super) fn interim(mut result: Value, bare: bool) -> Value {
 }
 
 /// Ask the provider of every call of session `session` still waiting, and not asked
-/// before, to hand it back now (`tool.yield`) for `reason`: `person_message` because the
+/// before or refused then, to hand it back now (`tool.yield`) for `reason`: `person_message` because the
 /// person wrote, `urgent_notice` because a marked sender sent an urgent message. The asks
 /// go out in parallel on a task of their own, so nothing waits on them: each provider has
 /// five seconds to answer. A call whose provider accepts ends
 /// on its own request once the provider answers it; one refused, unknown or unanswered
-/// keeps waiting under its ordinary limits, and is never cancelled or sent again here.
+/// keeps waiting under its ordinary limits, and is never cancelled or sent again here. A
+/// refused one is asked again ([`ask_again`]).
 /// `provider` is the runner's tool provider, which the session's calls were sent through.
 /// The returned task ends once every ask was answered or gave up.
 pub fn hand_back(
@@ -393,11 +398,12 @@ fn claim<'a>(calls: impl Iterator<Item = &'a Arc<Waiting>>) -> Vec<Arc<Waiting>>
     calls
         .filter(|call| {
             let first = !call.asked.swap(true, Ordering::AcqRel);
-            if first {
+            let again = call.refused.swap(false, Ordering::AcqRel);
+            if first || again {
                 call.ask
                     .send_replace(Ask::Sent(tokio::time::Instant::now()));
             }
-            first
+            first || again
         })
         .cloned()
         .collect()
@@ -443,17 +449,64 @@ async fn ask_waiting(
                     } else {
                         ask(&call, reason, deadline).await
                     };
-                    call.ask.send_modify(|ask| {
-                        *ask = match (*ask, &answer) {
-                            (Ask::Sent(at), Some(YieldAnswer::Accepted)) => Ask::Accepted(at),
-                            _ => Ask::Declined,
-                        }
-                    });
+                    note_answer(&call, &answer);
                     tracing::info!(target: "native_tools", session, module_id = %call.module_id,
                         call_key = %call.call_key, reason, ?answer, "a waiting call was asked to hand back");
+                    if let (Some(YieldAnswer::NotYieldable { .. }), Some(session), None) =
+                        (&answer, session, deadline)
+                    {
+                        let key = (provider_key(provider), session.to_owned());
+                        tokio::spawn(ask_again(key, call, reason));
+                    }
                 }
             });
     futures_util::future::join_all(asks).await;
+}
+
+fn note_answer(call: &Waiting, answer: &Option<YieldAnswer>) {
+    call.ask.send_modify(|ask| {
+        *ask = match (*ask, answer) {
+            (Ask::Sent(at), Some(YieldAnswer::Accepted)) => Ask::Accepted(at),
+            _ => Ask::Declined,
+        }
+    });
+    let refused = matches!(answer, Some(YieldAnswer::NotYieldable { .. }));
+    call.refused.store(refused, Ordering::Release);
+}
+
+/// Ask for a refused call again while the message still waits: a tool can refuse for a
+/// moment only, and the message would otherwise wait until the call ends. The contract
+/// allows one ask every two seconds; a tool that goes on refusing is asked ever more rarely.
+async fn ask_again(key: SessionKey, call: Arc<Waiting>, reason: &'static str) {
+    let mut pause = Duration::from_secs(2);
+    loop {
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(Duration::from_secs(30));
+        {
+            // A message can't have reached the turn while one of its calls still waits, but
+            // the person can have taken theirs back.
+            let registry = registry();
+            let waits = registry
+                .calls
+                .get(&key)
+                .and_then(|calls| calls.get(&call.call_key))
+                .is_some_and(|listed| Arc::ptr_eq(listed, &call));
+            if !waits || (reason == PERSON_MESSAGE && !registry.person_waits(&key)) {
+                return;
+            }
+            // Another message asks for the call since.
+            if claim(std::iter::once(&call)).is_empty() {
+                return;
+            }
+        }
+        let answer = ask(&call, reason, None).await;
+        note_answer(&call, &answer);
+        if !matches!(answer, Some(YieldAnswer::NotYieldable { .. })) {
+            tracing::info!(target: "native_tools", session = %key.1, module_id = %call.module_id,
+                call_key = %call.call_key, reason, ?answer, "a call that couldn't be handed back was asked again");
+            return;
+        }
+    }
 }
 
 /// The request is already handed to the route, but the yield can reach the provider

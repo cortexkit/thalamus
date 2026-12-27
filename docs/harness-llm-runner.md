@@ -1143,7 +1143,9 @@ there is one, and otherwise places the note according to the provider's message-
   `urgent_notice`. Unlike the person's steer, it does not watch for calls that start later;
   it may also carry `notice: true` or `speaks_for`. From any other sender, or with any other
   delivery, `yield: true` is refused `invalid_params` naming `yield` before anything is
-  written. A call already asked to hand back, for either reason, is never asked again.
+  written. A call that a provider agreed to hand back is never asked again. One that it
+  refused for now (`not_yieldable`) is asked again by the next message, and while the
+  message waits: after two seconds, then ever more rarely, at least every 30 seconds.
   With no call waiting, the send is an ordinary steer. A handed-back call's late result
   reaches the model as the same notice for either reason, which says the call was handed
   back so a new message could go in.

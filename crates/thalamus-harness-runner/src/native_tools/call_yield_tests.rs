@@ -12,6 +12,8 @@ enum Answer {
     Accepted,
     /// `unknown_call` once, then `accepted` on the next ask.
     UnknownThenAccepted,
+    /// `not_yieldable` twice, then `accepted`.
+    RefusedThenAccepted,
     /// `not_yieldable`: the call keeps waiting until the test releases it.
     NotYieldable,
 }
@@ -137,7 +139,10 @@ impl Route for YieldingRoute {
                 Answer::UnknownThenAccepted if provider.named("tool.yield").len() == 1 => {
                     json!({"answer": "unknown_call"})
                 }
-                Answer::Accepted | Answer::UnknownThenAccepted => {
+                Answer::RefusedThenAccepted if provider.named("tool.yield").len() < 3 => {
+                    json!({"answer": "not_yieldable"})
+                }
+                Answer::Accepted | Answer::UnknownThenAccepted | Answer::RefusedThenAccepted => {
                     provider.end.send_replace(Some(true));
                     json!({"answer": "accepted"})
                 }
@@ -667,11 +672,16 @@ async fn an_urgent_message_asks_with_its_own_reason_and_no_call_is_asked_twice()
     let call = rig.start("msg_1/call_1").await;
     rig.hand_back_for(PERSON_MESSAGE).await;
     rig.hand_back_for(URGENT_NOTICE).await;
+    let reasons: Vec<_> = rig
+        .yielding
+        .named("tool.yield")
+        .iter()
+        .map(|ask| ask["arguments"]["reason"].clone())
+        .collect();
     assert_eq!(
-        rig.yielding.named("tool.yield"),
-        vec![json!({"name": "tool.yield",
-            "arguments": {"call_key": "msg_1/call_1", "reason": "person_message"}})],
-        "a call asked for the person's steer was asked again for an urgent message"
+        reasons,
+        ["person_message", "urgent_notice"],
+        "a refused call is asked again by the next message"
     );
     rig.yielding.end.send_replace(Some(false));
     tokio::time::timeout(Duration::from_secs(5), call)
@@ -681,15 +691,15 @@ async fn an_urgent_message_asks_with_its_own_reason_and_no_call_is_asked_twice()
 }
 
 /// A provider that won't hand the call back leaves it waiting under its ordinary limits:
-/// it ends with its real result, nothing is recorded as handed back, and a later steer
-/// doesn't ask again.
+/// it ends with its real result, and nothing is recorded as handed back. Each new message
+/// asks once more.
 #[tokio::test]
-async fn a_call_its_provider_wont_hand_back_keeps_waiting_and_is_asked_once() {
+async fn a_call_its_provider_wont_hand_back_keeps_waiting() {
     let rig = rig(Yielding::new(Answer::NotYieldable)).await;
     let call = rig.start("msg_1/call_1").await;
     rig.hand_back().await;
     rig.hand_back().await;
-    assert_eq!(rig.yielding.named("tool.yield").len(), 1);
+    assert_eq!(rig.yielding.named("tool.yield").len(), 2);
     assert!(!call.is_finished(), "the call stopped waiting");
     rig.yielding.end.send_replace(Some(false));
     let outcome = tokio::time::timeout(Duration::from_secs(5), call)
@@ -768,6 +778,47 @@ async fn a_persons_pending_steer_retries_a_late_yield_that_overtook_the_call() {
         "arguments": {"call_key": "msg_1/call_1", "reason": "person_message"}});
     assert_eq!(rig.yielding.named("tool.yield"), vec![expected; 2]);
     settle_person_steer(&rig.provider, &rig.session.id.0, "steer");
+}
+
+/// A tool can refuse only for a moment. The message still waits then, so the call is asked
+/// again, two seconds later and then ever more rarely.
+#[tokio::test(start_paused = true)]
+async fn a_call_refused_for_a_moment_is_asked_again_while_the_message_waits() {
+    for reason in [PERSON_MESSAGE, URGENT_NOTICE] {
+        let rig = rig(Yielding::new(Answer::RefusedThenAccepted)).await;
+        let call = rig.start("msg_1/call_1").await;
+        let began = tokio::time::Instant::now();
+        match reason {
+            PERSON_MESSAGE => rig.pending_person_steer().await,
+            _ => rig.hand_back_for(reason).await,
+        }
+        let outcome = tokio::time::timeout(Duration::from_secs(20), call)
+            .await
+            .expect("the refused call was not asked again")
+            .unwrap();
+        assert_eq!(
+            outcome,
+            Outcome::Completed {
+                result: json!({"content": [{"type": "text", "text": "Still waiting on the worker."}]}),
+            }
+        );
+        assert_eq!(rig.yielding.named("tool.yield").len(), 3, "{reason}");
+        assert_eq!(began.elapsed().as_secs(), 6, "{reason}: 2 s, then 4 s");
+        settle_person_steer(&rig.provider, &rig.session.id.0, "steer");
+    }
+}
+
+/// The person took the message back, so nothing waits for the call any more.
+#[tokio::test(start_paused = true)]
+async fn a_refused_call_is_left_alone_once_no_message_waits() {
+    let rig = rig(Yielding::new(Answer::NotYieldable)).await;
+    let call = rig.start("msg_1/call_1").await;
+    rig.pending_person_steer().await;
+    settle_person_steer(&rig.provider, &rig.session.id.0, "steer");
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    assert_eq!(rig.yielding.named("tool.yield").len(), 1);
+    rig.yielding.end.send_replace(Some(false));
+    call.await.unwrap();
 }
 
 /// A stop (the turn ended) that reaches a call a message has asked to hand back, before

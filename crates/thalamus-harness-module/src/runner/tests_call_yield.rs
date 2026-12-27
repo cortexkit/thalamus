@@ -112,8 +112,8 @@ fn only_the_persons_own_steer_hands_back() {
     ));
 }
 
-/// A route that records the hand-backs a provider is asked for and refuses each, so the
-/// call it stands for keeps waiting.
+/// A route that records the hand-backs a provider is asked for and agrees to each. The call
+/// it stands for stays listed, because no request of it ever ends.
 #[derive(Default)]
 struct Yields(std::sync::Mutex<Vec<Value>>);
 
@@ -125,7 +125,7 @@ impl crate::native_tools::Route for Yields {
         _: Duration,
     ) -> Result<Value, crate::native_tools::Outcome> {
         self.0.lock().unwrap().push(body);
-        Ok(json!({"answer": "not_yieldable"}))
+        Ok(json!({"answer": "accepted"}))
     }
     async fn close(&self) {}
 }
