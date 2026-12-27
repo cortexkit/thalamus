@@ -3186,9 +3186,8 @@ impl Runner {
                         .and_then(|block| block["name"].as_str())
                     {
                         let bare = super::output_refs::claude_code_tool_name(name);
-                        let plan = names.of_call(bare, || {
-                            self.store
-                                .snapshot(session_ref, |tx| tx.recorded_tool(&own))
+                        let plan = self.store.snapshot(session_ref, |tx| {
+                            names.of_keyed_call(tx, bare, Some(&own))
                         })?;
                         if plan != name {
                             time = time.with_name(plan);

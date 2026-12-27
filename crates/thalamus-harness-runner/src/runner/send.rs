@@ -524,12 +524,10 @@ pub(super) fn launch_refusal(reply: Value, offered: &[(String, Vec<String>)]) ->
             "a plan provider's catalog was unavailable at launch",
             Some(json!({"provider": reply["module_id"], "reason": "timeout"})),
         ),
-        "native_preset_invalid" => Refusal::new(
-            errors::FETCH_UNAVAILABLE,
-            "a plan provider refused its preset",
-            Some(
-                json!({"provider": reply["module_id"], "reason": "refused", "provider_code": "invalid_request"}),
-            ),
+        "native_preset_invalid" => plan::fetch_unavailable(
+            reply["module_id"].as_str().unwrap_or_default(),
+            plan::REFUSED,
+            Some("invalid_request"),
         ),
         "native_tool_name_collision" => {
             let name = reply["name"].as_str().unwrap_or_default();

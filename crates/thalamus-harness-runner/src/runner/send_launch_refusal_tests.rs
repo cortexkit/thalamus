@@ -121,6 +121,13 @@ fn a_plan_item_the_host_could_not_fetch_or_combine_keeps_its_admission_code() {
         &offered,
     );
     assert_eq!(preset.code, errors::FETCH_UNAVAILABLE);
+    assert_eq!(
+        preset.detail,
+        Some(
+            json!({"provider": "aft", "reason": "refused", "provider_code": "invalid_request",
+            "op": "tool.catalog", "retryable": false})
+        )
+    );
     let collision = launch_refusal(
         json!({"error": "native_tool_name_collision", "name": "read"}),
         &offered,
@@ -174,6 +181,36 @@ fn every_host_launch_code_is_answered_with_a_code_a_start_expects() {
             EXPECTED.contains(&refusal.code.as_str()),
             "{host_code} answered {}",
             refusal.code
+        );
+    }
+}
+
+/// A refused fetch says whether the same plan can go through later. A caller that goes by the
+/// code alone would send a plan again that its provider never takes.
+#[test]
+fn a_refused_fetch_says_whether_asking_again_helps() {
+    for (code, retryable) in [
+        ("invalid_request", false),
+        ("system_text_missing", false),
+        ("scope_not_carrier", false),
+        ("a_code_of_the_provider", false),
+        ("transient", true),
+        ("module_reloading", true),
+    ] {
+        let refusal = plan::fetch_unavailable("aft", plan::REFUSED, Some(code));
+        assert_eq!(
+            refusal.detail,
+            Some(
+                json!({"provider": "aft", "reason": "refused", "provider_code": code,
+                "op": "tool.catalog", "retryable": retryable})
+            )
+        );
+    }
+    for reason in ["timeout", "unknown_module"] {
+        let refusal = plan::fetch_unavailable("aft", reason, None);
+        assert_eq!(
+            refusal.detail,
+            Some(json!({"provider": "aft", "reason": reason}))
         );
     }
 }

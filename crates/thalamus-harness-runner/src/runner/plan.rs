@@ -526,10 +526,19 @@ impl PlanSpec {
     }
 }
 
-fn fetch_unavailable(provider: &str, reason: &str, code: Option<&str>) -> Refusal {
+pub(super) fn fetch_unavailable(provider: &str, reason: &str, code: Option<&str>) -> Refusal {
     let mut detail = json!({"provider": provider, "reason": reason});
     if let Some(code) = code {
         detail["provider_code"] = json!(code);
+    }
+    if reason == REFUSED {
+        // `fetch_unavailable` alone says that asking again helps. A refusal decides that by its
+        // own code, the provider's or the daemon's for a route that didn't open.
+        let passes = |code: &str| {
+            errors::is_retryable(code) || subc_protocol::error_codes::is_retryable_route_open(code)
+        };
+        detail["op"] = json!(cortexkit_role_tool_provider::ops::TOOL_CATALOG);
+        detail["retryable"] = json!(code.is_some_and(passes));
     }
     Refusal::new(
         errors::FETCH_UNAVAILABLE,
@@ -538,12 +547,15 @@ fn fetch_unavailable(provider: &str, reason: &str, code: Option<&str>) -> Refusa
     )
 }
 
+/// The reason of a fetch that its provider answered with a refusal.
+pub(super) const REFUSED: &str = "refused";
+
 /// Why one fetch failed, as `(reason, provider_code)` in the fetch-plan vocabulary.
 fn failure(error: &OpenSessionError) -> (&'static str, Option<String>) {
     match error {
-        OpenSessionError::NativePresetInvalid { .. } => ("refused", Some("invalid_request".into())),
-        OpenSessionError::ScopeNotCarrier => ("refused", Some("scope_not_carrier".into())),
-        OpenSessionError::NativeCatalogRefused { code, .. } => ("refused", Some(code.clone())),
+        OpenSessionError::NativePresetInvalid { .. } => (REFUSED, Some("invalid_request".into())),
+        OpenSessionError::ScopeNotCarrier => (REFUSED, Some("scope_not_carrier".into())),
+        OpenSessionError::NativeCatalogRefused { code, .. } => (REFUSED, Some(code.clone())),
         // The scoped fetch reports every other failure as unavailable without saying
         // whether the provider refused or never answered, so it is reported as the
         // retryable case.
@@ -840,7 +852,7 @@ pub(super) async fn fetch_with_refetch(
         let Some(text) = &system_text else {
             return Err(fetch_unavailable(
                 &item.provider,
-                "refused",
+                REFUSED,
                 Some("system_text_missing"),
             ));
         };

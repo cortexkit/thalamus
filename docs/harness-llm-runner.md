@@ -3097,7 +3097,7 @@ The codes are the contract's. The ones this runner gives most often:
 | `invalid_params` | A malformed or unknown member, a member the runner does not honour, or a value that differs from the one frozen at admission. `detail.field` names it. |
 | `scope_owner_mismatch` | An owner-only op from anyone but an owner, or an admission from a caller whose identity the daemon did not attest on the route. |
 | `send_id_reuse`, `send_retracted` | A `send_id` reused with another payload, or a re-send of a retracted send. |
-| `fetch_unavailable` | A plan item could not be fetched at admission. Its provider may be unknown or have refused; the route may not have opened; or the runner may not have received a usable answer. A catalog fetch failure that does not preserve a specific refusal uses `detail.reason: "timeout"`. |
+| `fetch_unavailable` | A plan item could not be fetched at admission. Its provider may be unknown or have refused; the route may not have opened; or the runner may not have received a usable answer. A catalog fetch failure that does not preserve a specific refusal uses `detail.reason: "timeout"`. With `reason: "refused"` the detail also has `op`, `provider_code` and `retryable`: with `false`, sending the same plan again can't help. |
 | `plan_stale`, `tool_name_collision` | The fetched tools or digests disagree with the plan, or two providers offer the same tool name. |
 | `plan_drift`, `generation_stale` | A later plan differs from the frozen one, or a plan change names an old generation. |
 | `pre_user_unavailable` | A `pre_user` hook could not answer and its item refuses on that. |
