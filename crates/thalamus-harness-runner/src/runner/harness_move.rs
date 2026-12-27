@@ -18,6 +18,7 @@ mod package;
 pub mod package_route;
 pub mod pi;
 mod reset;
+mod restored;
 pub mod result_cuts;
 pub mod reverse;
 pub mod sealed_list;
@@ -1082,7 +1083,7 @@ impl Runner {
         {
             if app && refusal.code == "harness_move_destination_not_fresh" {
                 let at = chat.recorded_with(intent);
-                self.remove_translation(at, &files, intent, Some(&ready), true)
+                self.remove_translation(at, &files, intent, Some(&ready), true, None)
                     .await?;
             }
             return Err(refusal);
@@ -1664,7 +1665,7 @@ impl Runner {
             Ok(ready) => Ok(ready),
             Err(mut refusal) => {
                 if self
-                    .remove_translation(at, files, intent, None, true)
+                    .remove_translation(at, files, intent, None, true, None)
                     .await
                     .is_ok()
                 {
@@ -2556,6 +2557,16 @@ impl Runner {
         let reference = &request.session_ref;
         source_ref(reference)?;
         let _source = self.send_gate(reference).await;
+        self.abort_translation_held(reference, keep_hold, None)
+            .await
+    }
+
+    async fn abort_translation_held(
+        &self,
+        reference: &str,
+        keep_hold: bool,
+        finish: Option<&restored::Finish<'_>>,
+    ) -> Result<Value, Refusal> {
         if let Some(record) = self
             .store
             .read(reference, |tx| broca::at_source(tx.tx, reference))?
@@ -2581,15 +2592,16 @@ impl Runner {
         })?;
         let Some((intent, phase, ready)) = recorded else {
             if let Some(cut) = hold.filter(|_| !keep_hold) {
-                self.store
+                let returning = self
+                    .store
                     .cuts
                     .db
                     .with_conn_fenced(|tx| {
                         tx.execute("DELETE FROM runner_move_cut WHERE cut_id=?1", [&cut])?;
-                        Ok(())
+                        restored::finish(finish, self, tx, reference)
                     })
                     .map_err(unavailable)?;
-                self.store.cuts.gate.lift_hold(&cut, reference);
+                self.open_after_abort(reference, &cut, returning);
                 return Ok(json!({"aborted": true}));
             }
             return Ok(json!({"aborted": false}));
@@ -2608,8 +2620,15 @@ impl Runner {
             ));
         }
         let files = Files::new(self.move_root()?, &intent, self.move_hosts.as_ref());
-        self.remove_translation(reference, &files, &intent, ready.as_ref(), keep_hold)
-            .await?;
+        self.remove_translation(
+            reference,
+            &files,
+            &intent,
+            ready.as_ref(),
+            keep_hold,
+            finish,
+        )
+        .await?;
         Ok(json!({"aborted": true}))
     }
 
@@ -2620,6 +2639,7 @@ impl Runner {
         intent: &Intent,
         ready: Option<&Ready>,
         preserve_hold: bool,
+        finish: Option<&restored::Finish<'_>>,
     ) -> Result<(), Refusal> {
         let cut = intent.cut_id();
         self.store
@@ -2675,7 +2695,7 @@ impl Runner {
         {
             tokio::task::yield_now().await;
         }
-        let demoted = self
+        let (demoted, returning) = self
             .store
             .cuts
             .db
@@ -2690,12 +2710,13 @@ impl Runner {
                 } else {
                     tx.execute("DELETE FROM runner_move_cut WHERE cut_id=?1", [&cut])?;
                 }
-                Ok(keep)
+                Ok((keep, restored::finish(finish, self, tx, reference)?))
             })
             .map_err(unavailable)?;
-        self.store.cuts.gate.thaw(&cut, [reference]);
-        if !demoted {
-            self.store.cuts.gate.lift_hold(&cut, reference);
+        if demoted {
+            self.store.cuts.gate.thaw(&cut, [reference]);
+        } else {
+            self.open_after_abort(reference, &cut, returning);
         }
         Ok(())
     }

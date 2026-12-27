@@ -43,7 +43,8 @@ fn old_rows(conn: &Connection) -> Vec<(String, u32, i64)> {
                                   'thalamus_step_pictures', 'thalamus_journal_position',
                                   'thalamus_bring_back', 'thalamus_bring_back_chosen_folder',
                                   'thalamus_bring_back_held_files', 'thalamus_open_turn_notes',
-                                  'thalamus_ride_refs', 'thalamus_import_deletion')
+                                  'thalamus_ride_refs', 'thalamus_import_deletion',
+                                  'thalamus_restored_sessions')
          ORDER BY namespace, version",
     )
     .unwrap()
@@ -120,6 +121,7 @@ fn new_chains() -> BTreeMap<String, u32> {
         ("thalamus_submit_call_index".into(), 1),
         ("thalamus_import_prepare".into(), 1),
         ("thalamus_import_deletion".into(), 1),
+        ("thalamus_restored_sessions".into(), 1),
         ("thalamus_tool_result".into(), 1),
         ("thalamus_call_recovery".into(), 1),
         ("thalamus_idle_checks".into(), 1),
@@ -753,6 +755,7 @@ fn a_previous_store_upgrades_to_an_indexed_delivery_retirement_lookup() {
     previous.remove("thalamus_submit_call_index");
     previous.remove("thalamus_import_prepare");
     previous.remove("thalamus_import_deletion");
+    previous.remove("thalamus_restored_sessions");
     previous.remove("thalamus_tool_result");
     previous.remove("thalamus_call_recovery");
     previous.remove("thalamus_idle_checks");
@@ -870,6 +873,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
                         | "harness_runner_open_turn_note"
                         | "harness_runner_payer_pending_run"
                         | "harness_runner_pending_import"
+                        | "harness_runner_restored_session"
                         | "harness_runner_ride_without_ref"
                         | "harness_runner_run_by_id"
                         | "harness_runner_send_client"
@@ -950,6 +954,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
             "harness_runner_pending_import",
             "harness_runner_post_tool",
             "harness_runner_pre_tool",
+            "harness_runner_restored_session",
             "harness_runner_retirement_erase",
             "harness_runner_routing_admissions",
             "harness_runner_sealed_move",

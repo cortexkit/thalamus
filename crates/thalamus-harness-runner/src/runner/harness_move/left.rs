@@ -1,11 +1,11 @@
-//! What a move with sealed parts leaves behind: the source session, which nothing uses again,
-//! and the part, which the destination goes on writing.
+//! What a move with sealed parts leaves behind: the source session stops running, and the
+//! destination goes on writing the chat's sealed messages.
 //!
 //! The source is left in the transaction that starts the destination. Its messages before the
 //! border live on in the part, so neither the session nor the part can be deleted alone:
 //! `sealed_history.release_part` deletes the part with every session whose messages it holds.
 
-use super::{border, calls, foreign, state, unavailable, waiting, Intent, Refusal, Runner};
+use super::{border, calls, state, unavailable, waiting, Intent, Refusal, Runner};
 use crate::agent_data::{cuts, parts};
 use crate::runner::{
     store::{closed_parts, sealed_moves},
@@ -14,11 +14,11 @@ use crate::runner::{
 use cortexkit_role_llm_runner::{
     errors::SealedHistoryRefusal,
     ops,
-    sealed::{LeaveRequest, ReleasePartAnswer, ReleasePartRequest},
+    sealed::{ReleasePartAnswer, ReleasePartRequest},
     session_retention::Released,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction};
-use serde_json::{json, Value};
+use serde_json::Value;
 use subc_protocol::Principal;
 use thalamus_harness_archive::{locator_address, HARNESSES};
 
@@ -117,23 +117,6 @@ impl Runner {
                     sealed_moves::is_left_and_kept(tx.tx, reference)
                 })
                 .unwrap_or(true)
-    }
-
-    /// `sealed_history.leave` between two harnesses of this runner. The destination's start
-    /// already left the source, so this only says whether it did.
-    pub(super) fn leave_source(
-        &self,
-        reference: &str,
-        request: &LeaveRequest,
-    ) -> Result<Value, Refusal> {
-        let left = self
-            .store
-            .read(reference, |tx| sealed_moves::at_source(tx.tx, reference))?
-            .is_some_and(|found| found.left && found.move_id == request.move_id);
-        if !left {
-            return Err(foreign::still_here());
-        }
-        Ok(json!({}))
     }
 
     /// `sealed_history.release_part`: delete a part and every session whose messages it holds.

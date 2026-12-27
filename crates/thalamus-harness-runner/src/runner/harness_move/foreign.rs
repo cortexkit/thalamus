@@ -17,6 +17,7 @@ use super::{
 use crate::agent_data::cuts;
 use crate::management::OpenModel;
 use crate::runner::{
+    from_backup,
     store::{closed_parts, sealed_moves},
     Binding,
 };
@@ -35,7 +36,6 @@ use std::{
     sync::{Arc, Mutex},
 };
 use subc_protocol::Principal;
-use thalamus_harness_support::MODULE_ID;
 use uuid::Uuid;
 
 /// The imports that read another module's package now, by the new session: the move of each, and
@@ -366,8 +366,15 @@ impl Runner {
             return Err(super::past_no_return());
         }
         let files = Files::new(self.move_root()?, intent, self.move_hosts.as_ref());
-        self.remove_translation(destination, &files, intent, staged.ready.as_ref(), false)
-            .await
+        self.remove_translation(
+            destination,
+            &files,
+            intent,
+            staged.ready.as_ref(),
+            false,
+            None,
+        )
+        .await
     }
 
     /// Delete the move list of a chat that came from another module and has started: nobody
@@ -446,76 +453,106 @@ impl Runner {
         }))
     }
 
-    /// `sealed_history.leave` for a chat that went to another module, whose start this runner
-    /// never sees: the call itself leaves the session. `false` when move `move_id` didn't
-    /// export the session for another module, or something still runs in it.
-    pub(super) async fn leave_for_another(
+    /// Confirm a matching departure, or leave for another module whose start we can't see.
+    /// The caller holds the send gate, so replay and abort can't race this decision.
+    pub(super) async fn leave_move_source(
         &self,
         reference: &str,
         move_id: &str,
+        asked: &calls::Asked,
     ) -> Result<bool, Refusal> {
-        let _source = self.send_gate(reference).await;
         let _guard = self.lock(reference).await;
         let Some(session) = self.session(reference)? else {
             return Ok(false);
         };
-        let gone_to = |frozen: &sealed_moves::Frozen| {
-            let reader = frozen.exported_to.as_deref();
-            reader.is_some_and(|reader| reader != MODULE_ID)
-        };
         let now = self.now();
         let gate = &self.store.cuts.gate;
-        let reservation = self
+        let answer = serde_json::json!({});
+        let (left, reservation) = self
             .store
             .cuts
             .db
             .with_conn_fenced(|tx| {
-                let found = sealed_moves::at_source(tx, reference)?
-                    .filter(|found| found.move_id == move_id && !found.left);
-                let Some((found, frozen)) = found.and_then(|found| {
-                    let frozen = found.frozen.clone().filter(gone_to)?;
-                    Some((found, frozen))
-                }) else {
-                    return Ok(None);
+                let (cut, last, new) = match sealed_moves::at_source(tx, reference)? {
+                    Some(found) if found.move_id == move_id && found.left => {
+                        from_backup::forget(tx, reference)?;
+                        asked.answered(tx, &answer, now)?;
+                        return Ok((true, None));
+                    }
+                    Some(found) if found.move_id == move_id => {
+                        let Some(frozen) = found
+                            .frozen
+                            .filter(sealed_moves::Frozen::exported_elsewhere)
+                        else {
+                            return Ok((false, None));
+                        };
+                        let last = frozen
+                            .sealed
+                            .as_ref()
+                            .and_then(|sealed| sealed.parts.last())
+                            .map(|part| part.through.ordinal)
+                            .or(frozen.through.map(|through| through.source_entry));
+                        (found.cut, last, false)
+                    }
+                    None if from_backup::unchanged(tx, reference)? => {
+                        let last = self
+                            .store
+                            .reading(tx, reference)
+                            .closed_session()?
+                            .and_then(|closed| {
+                                closed
+                                    .part
+                                    .through()
+                                    .or_else(|| closed.earlier.last().map(|part| &part.through))
+                                    .map(|through| through.ordinal)
+                            });
+                        (Uuid::new_v4().simple().to_string(), last, true)
+                    }
+                    _ => return Ok((false, None)),
                 };
-                let waiting = waiting::Waiting::MayStay;
-                let blocker = self.freeze_blocker(tx, reference, Some(&found.cut), waiting)?;
-                if blocker.is_some() {
-                    return Ok(None);
+                let busy = if gate.returning(reference).is_some() {
+                    super::restored::durably_busy(tx, reference)?
+                } else {
+                    let hold = (!new).then_some(cut.as_str());
+                    self.freeze_blocker(tx, reference, hold, waiting::Waiting::MayStay)?
+                        .is_some()
+                };
+                if busy {
+                    return Ok((false, None));
                 }
-                let Ok(reservation) = gate.reserve(&found.cut, &[reference]) else {
-                    return Ok(None);
+                let Ok(reservation) = gate.reserve_for_left(&cut, &[reference]) else {
+                    return Ok((false, None));
                 };
-                let border = frozen
-                    .sealed
-                    .as_ref()
-                    .and_then(|sealed| sealed.parts.last());
-                let last = border
-                    .map(|part| part.through.ordinal)
-                    .or(frozen.through.as_ref().map(|through| through.source_entry));
+                if new {
+                    sealed_moves::begin(tx, &cut, move_id, reference)?;
+                } else {
+                    crate::agent_data::fences::remove(tx, &cut)?;
+                }
                 if let Some(last) = last {
                     closed_parts::leave(tx, reference, last)?;
                 }
                 waiting::end(tx, reference, now)?;
-                sealed_moves::mark_left(tx, &found.cut, now)?;
+                crate::agent_streams::bring_back::forget(tx, reference)?;
+                sealed_moves::mark_left(tx, &cut, now)?;
                 let native = session.launch.native_id.as_ref();
                 let native = native.map_or("", |native| native.0.as_str());
                 cuts::begin(
                     tx,
-                    &found.cut,
+                    &cut,
                     &super::source_refs(reference, &session.harness)?,
                     std::iter::once((reference, session.session.as_str(), native)),
                 )?;
-                Ok(Some(reservation))
+                asked.answered(tx, &answer, now)?;
+                Ok((true, Some(reservation)))
             })
             .map_err(unavailable)?;
-        let Some(reservation) = reservation else {
-            return Ok(false);
-        };
-        reservation.committed();
-        // The senders of what was still waiting hear that it is never delivered.
-        self.wake.notify_one();
-        Ok(true)
+        if let Some(reservation) = reservation {
+            reservation.committed();
+            gate.returned(reference);
+            // The senders of what was still waiting hear that it is never delivered.
+            self.wake.notify_one();
+        }
+        Ok(left)
     }
 
     /// Forget the move of a released session whose chat went to another module.

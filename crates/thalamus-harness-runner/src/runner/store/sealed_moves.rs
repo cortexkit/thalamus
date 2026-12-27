@@ -25,6 +25,14 @@ pub(crate) struct Frozen {
     pub exported_to: Option<String>,
 }
 
+impl Frozen {
+    pub(crate) fn exported_elsewhere(&self) -> bool {
+        self.exported_to
+            .as_deref()
+            .is_some_and(|reader| reader != thalamus_harness_support::MODULE_ID)
+    }
+}
+
 /// A move at its source, from the freeze that took hold until its abort, or until the source
 /// is deleted.
 #[derive(Clone, Debug, PartialEq)]
@@ -34,7 +42,8 @@ pub(crate) struct SealedMove {
     pub move_id: String,
     pub source: String,
     pub frozen: Option<Frozen>,
-    /// The destination started, so the source is left for good.
+    /// The destination started, so the source no longer runs. Only settling a switch after
+    /// restoring a backup can undo this mark.
     pub left: bool,
 }
 
@@ -133,6 +142,11 @@ pub(crate) fn mark_left(conn: &Connection, cut: &str, now: u64) -> rusqlite::Res
     conn.execute(
         "UPDATE harness_runner_sealed_move SET left_at=COALESCE(left_at,?2) WHERE cut_id=?1",
         params![cut, sql_i64(now)?],
+    )?;
+    conn.execute(
+        "DELETE FROM harness_runner_restored_session
+         WHERE session_ref=(SELECT source FROM harness_runner_sealed_move WHERE cut_id=?1)",
+        [cut],
     )?;
     Ok(())
 }

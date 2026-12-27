@@ -2480,3 +2480,6 @@ mod pi;
 
 #[path = "sealed_repeated.rs"]
 mod repeated;
+
+#[path = "sealed_calls_restored.rs"]
+mod restored;

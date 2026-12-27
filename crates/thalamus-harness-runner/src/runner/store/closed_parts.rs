@@ -281,6 +281,39 @@ pub(crate) fn leave(
     Ok(())
 }
 
+/// A restored source continues writing the same part instead of handing it off.
+pub(crate) fn reopen(conn: &rusqlite::Connection, reference: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE harness_runner_closed_session SET last=NULL WHERE session_ref=?1",
+        [reference],
+    )?;
+    Ok(())
+}
+
+/// A later local session could have extended the old part. Give the reopened
+/// source a new part without changing what existing references to the old one read.
+pub(crate) fn start_after_restore(
+    source: &Tx<'_>,
+    earlier: &[SealedPart],
+    now: u64,
+) -> rusqlite::Result<()> {
+    source.tx.execute(
+        "DELETE FROM harness_runner_closed_session WHERE session_ref=?1",
+        [source.session_ref],
+    )?;
+    if let Some(last) = earlier.last() {
+        let name = format!("part_{}", uuid::Uuid::new_v4().simple());
+        source.start_closed_part(
+            &name,
+            last.through.ordinal + 1,
+            last.through.tag_checkpoint,
+            earlier,
+            now,
+        )?;
+    }
+    Ok(())
+}
+
 impl super::Store {
     /// The parts with files that a seal step replaced and that can be deleted at `now`.
     pub(crate) fn collectable_parts(&self, now: u64) -> Result<Vec<String>, super::Error> {

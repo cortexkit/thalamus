@@ -32,6 +32,17 @@ fn reference(name: &str) -> String {
     chat(name).session_ref().unwrap()
 }
 
+fn name_agent(f: &Fixture, name: &str) {
+    f.runner
+        .store
+        .write(&reference(name), |tx| {
+            let mut session = tx.session::<SessionRecord>()?.unwrap();
+            session.launch.agent = Some(format!("agent-{name}"));
+            tx.put_session(&session, f.runner.now())
+        })
+        .unwrap();
+}
+
 async fn send(f: &Fixture, name: &str, text: &str, id: &str) {
     let message = json!({"prompt": text, "send_id": id});
     f.call(&chat(name), "session.send", message).await.unwrap();
@@ -234,12 +245,60 @@ fn said_later() -> Vec<Value> {
 
 /// The start of the module on what is in `dir`, up to where it would serve.
 async fn start(dir: tempfile::TempDir, door: &Arc<StandInDoor>) -> Fixture {
+    start_with_thaw(dir, door, None).await
+}
+
+struct NoClosedKeys;
+
+#[async_trait::async_trait]
+impl crate::runner::closed::files::ClosedKeys for NoClosedKeys {
+    async fn load(
+        &self,
+        _: &thalamus_harness_archive::DeploymentKey,
+        _: bool,
+    ) -> Result<(), String> {
+        Err("this test does not write sealed parts".into())
+    }
+}
+
+async fn move_call(
+    f: &Fixture,
+    name: &str,
+    method: &str,
+    params: Value,
+) -> Result<Value, crate::runner::Refusal> {
+    use crate::runner::harness_move::{app, calls};
+    let binding = chat(name);
+    let caller = binding.principal.as_ref();
+    let body = json!({"method": method, "params": params}).to_string();
+    if let Some(operation) = calls::operation(body.as_bytes()) {
+        return calls::serve(
+            &f.runner,
+            operation,
+            caller,
+            Some(&binding),
+            body.as_bytes(),
+        )
+        .await;
+    }
+    let route = app::admit(method, caller, binding.stamp.is_some(), Some(&binding))?;
+    app::serve_route(&f.runner, route, body.as_bytes()).await
+}
+
+async fn start_with_thaw(
+    dir: tempfile::TempDir,
+    door: &Arc<StandInDoor>,
+    thaw: Option<bool>,
+) -> Fixture {
     let (store, ledger, _) = crate::wire::open_ledger(&retention_ack(dir.path())).unwrap();
     let numbers = ledger.lock().unwrap().high_water().unwrap();
     let restored = crate::agent_streams::restore_reported(numbers.report());
     assert!(restored, "{:?}", numbers.report());
-    assert!(bring_back::prepare(&store, restored).unwrap());
-    let f = stand_in::fixture_over(dir, OPENCODE2, &[OPENCODE2, PI], store.clone(), ledger);
+    let listed = bring_back::prepare(&store, restored).unwrap();
+    if thaw.is_none() {
+        assert!(listed);
+    }
+    let mut f = stand_in::fixture_over(dir, OPENCODE2, &[OPENCODE2, PI], store.clone(), ledger);
     f.clock.store(crate::now().0, Ordering::SeqCst);
     f.runner.set_resume_after_restart(true);
     *f.host.chat_files.lock().unwrap() = Some(f._dir.path().join("chats"));
@@ -254,6 +313,60 @@ async fn start(dir: tempfile::TempDir, door: &Arc<StandInDoor>) -> Fixture {
         &mut crate::high_water::Transition(&f.runner),
     )
     .unwrap();
+
+    if let Some(left) = thaw {
+        let session = reference("streamed");
+        assert!(
+            !f.runner.is_returning(&session),
+            "a hold keeps the chat out of bring-back"
+        );
+        f.runner.set_harness_move_root(f._dir.path().to_path_buf());
+        f.runner
+            .set_closed_files(crate::runner::closed::files::ClosedFiles::new(
+                &f._dir.path().join("closed-history"),
+                Arc::new(NoClosedKeys),
+            ));
+        let abort = move_call(
+            &f,
+            "streamed",
+            "harness_move.abort",
+            json!({
+                "move_id": "switch", "request_key": "restore-abort"
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            abort,
+            if left {
+                json!({"lifted": "left"})
+            } else {
+                json!({})
+            }
+        );
+        let refused = f
+            .call(
+                &chat("streamed"),
+                "session.send",
+                json!({"prompt":"too soon", "send_id":"too-soon"}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, "session_restoring");
+        assert_eq!(handed(&f, "too soon"), 0);
+        if left {
+            // Restart after the thaw, but before the recovery job can fetch a file.
+            f.restart();
+            f.runner.set_resume_after_restart(true);
+            assert!(f.runner.is_returning(&session));
+            crate::high_water::runner_state::settle_lost_sessions(
+                &store,
+                &numbers,
+                &mut crate::high_water::Transition(&f.runner),
+            )
+            .unwrap();
+        }
+    }
 
     let refused = f.call(&chat("streamed"), "session.read", json!({})).await;
     assert_eq!(refused.unwrap_err().code, "session_restoring");
@@ -285,6 +398,106 @@ async fn start(dir: tempfile::TempDir, door: &Arc<StandInDoor>) -> Fixture {
         f.runner.sweep().await;
     }
     f
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restored_move_thaw_brings_back_the_missing_harness_file_before_sending() {
+    crate::runner_assembly::use_for_stand_in();
+    for left in [false, true] {
+        let elsewhere = tempfile::tempdir().unwrap();
+        let file = elsewhere.path().join("streamed.jsonl");
+        let door = Arc::new(StandInDoor::uploading());
+        let old = old_computer(&file, &door).await;
+        name_agent(&old, "streamed");
+        let session = reference("streamed");
+        let cut = "0123456789abcdef0123456789abcdef";
+        let frozen = json!({"through": null, "sealed": null, "exported_to": "broca"});
+        old.store.with_conn_fenced(|tx| {
+            tx.execute("INSERT INTO runner_move_cut VALUES (?1,'[]','none')", [cut])?;
+            tx.execute("INSERT INTO runner_move_reply VALUES (?1,'harness_move.freeze',?2,'{}')",
+                [cut, &json!(session).to_string()])?;
+            if left {
+                tx.execute("INSERT INTO runner_move_freeze VALUES (?1,?2,'streamed','native-streamed')",
+                    [&session, cut])?;
+            }
+            tx.execute("INSERT INTO harness_runner_sealed_move(cut_id,move_id,source,frozen,left_at)
+                        VALUES (?1,'switch',?2,?3,?4)", rusqlite::params![cut, session, frozen.to_string(), left.then_some(1)])?;
+            Ok(())
+        }).unwrap();
+        let folder = elsewhere.path().join("restored");
+        back_up(old._dir.path(), &folder);
+        drop(old);
+        std::fs::remove_file(&file).unwrap();
+        door.keep_only_in_cloud(&session);
+        let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+        {
+            let (_store, ledger, _) = crate::wire::open_ledger(&retention_ack(dir.path())).unwrap();
+            ledger
+                .lock()
+                .unwrap()
+                .high_water()
+                .unwrap()
+                .close()
+                .unwrap();
+        }
+        payer(dir.path());
+        assert_eq!(restore(&[folder.as_ref()], dir.path()), 0);
+        let new = start_with_thaw(dir, &door, Some(left)).await;
+        assert!(new
+            ._dir
+            .path()
+            .join("chats/native-streamed.jsonl")
+            .is_file());
+        assert!(!new.runner.restore_waits(&session));
+        send(&new, "streamed", "after the thaw", "next").await;
+        assert_eq!(handed(&new, "after the thaw"), 1);
+    }
+}
+
+#[tokio::test]
+async fn restored_move_leave_refuses_after_a_real_send() {
+    let f = stand_in::fixture_for_harness_move(OPENCODE2, PI);
+    f.clock.store(crate::now().0, Ordering::SeqCst);
+    let name = "waiting";
+    send(&f, name, "before the restore", "first").await;
+    answer(&f, name).await;
+    name_agent(&f, name);
+    let data = f._dir.path();
+    let path = data.join("store.db");
+    let file = thalamus_high_water::restore_install::FileId::of(&path).unwrap();
+    std::fs::write(
+        data.join("restore-from-backup"),
+        json!({
+            "placement": uuid::Uuid::new_v4(), "file": file, "sessions": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    super::finish_backup_restore(&f.store, &path, |_| {}).unwrap();
+    f.runner.set_harness_move_root(data.to_path_buf());
+    f.runner
+        .set_closed_files(crate::runner::closed::files::ClosedFiles::new(
+            &data.join("closed-history"),
+            Arc::new(NoClosedKeys),
+        ));
+    f.clock.fetch_add(100, Ordering::SeqCst);
+    send(&f, name, "after the restore", "second").await;
+    answer(&f, name).await;
+    assert_eq!(handed(&f, "after the restore"), 1);
+    assert!(runs(&f, name).iter().all(|run| run.state == "completed"));
+    let refused = move_call(
+        &f,
+        name,
+        "sealed_history.leave",
+        json!({
+            "move_id": "switch", "request_key": "leave"
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused.code, "session_not_frozen");
+    send(&f, name, "still here", "third").await;
+    assert_eq!(handed(&f, "still here"), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

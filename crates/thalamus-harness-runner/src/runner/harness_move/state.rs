@@ -20,7 +20,8 @@ const TO_PI: &str = "harness_move.translate.pi";
 
 pub fn owns_cut(tx: &Connection, cut_id: &str) -> rusqlite::Result<bool> {
     tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM runner_move_reply WHERE cut_id=?1 AND op IN (?2,?3,?4,?5,?6))",
+        "SELECT EXISTS(SELECT 1 FROM runner_move_reply WHERE cut_id=?1 AND op IN (?2,?3,?4,?5,?6))
+             OR EXISTS(SELECT 1 FROM harness_runner_sealed_move WHERE cut_id=?1)",
         params![cut_id, TRANSLATE, REVERSE, FREEZE, TO_ANTIGRAVITY, TO_PI],
         |row| row.get(0),
     )

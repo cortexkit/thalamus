@@ -907,7 +907,7 @@ async fn every_session_keyed_table_is_classified() {
     );
     // Session content is moved, or the command refuses the session. Routing grants,
     // held-step facts under the source's budget holds, session-ref stream offsets
-    // and discards, and live block-order holes belong to the source and stay there.
+    // and discards, restore eligibility, and gaps in the live block order belong to the source.
     for (table, columns) in &tables {
         if columns.iter().any(|column| column == "session_ref") {
             if matches!(
@@ -918,6 +918,7 @@ async fn every_session_keyed_table_is_classified() {
                     | "harness_runner_move_stream"
                     | "harness_runner_move_stream_id"
                     | "harness_runner_journal_position"
+                    | "harness_runner_restored_session"
                     | "harness_runner_stream_discard"
                     | "harness_runner_stream_version"
                     | "thalamus_block_order"

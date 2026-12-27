@@ -210,6 +210,11 @@ pub const TABLES: &[(&str, Treatment, SnapshotTreatment)] =
             Local,
         ),
         (
+            "harness_runner_restored_session",
+            NotMoved("sessions restored on this computer"),
+            Local,
+        ),
+        (
             "harness_runner_stopped_step",
             NotMoved("finalized facts for step events and payer rows owned by the source"),
             Local,

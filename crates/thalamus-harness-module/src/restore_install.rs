@@ -359,6 +359,7 @@ pub(crate) fn finish_backup_restore(
     // The same whether the backup was made on this computer or on another one: it is older
     // than what its computer did since.
     crate::runner::from_backup::end_open_work(store, crate::now().0)?;
+    crate::runner::from_backup::record_restored_sessions(store)?;
     // While one of them can't be deleted, the marker stays, and so does the start.
     crate::claude_code::gateway::forget_saved_warming(parent)?;
     std::fs::remove_file(&path)?;

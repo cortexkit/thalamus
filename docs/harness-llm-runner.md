@@ -88,6 +88,31 @@ A send that lists `idle_start` holds the chat while it is queued. So does one wh
 to the harness has begun, until its outcome is known, and one that a `session.promote`
 moved into a turn. A freeze without a `move_id` waits for every queued send.
 
+After a restore from a backup, the coordinator can repeat the end of a switch. It uses
+`sealed_history.leave` when the destination exists. The source can then be left even if
+the backup was taken before its freeze, provided the session hasn't changed, nothing
+keeps it busy, and no other move holds it. Confirming a leave that was already in the
+backup also makes it final on this computer.
+
+If the destination is missing, `harness_move.abort` with the original `move_id` can
+reopen an unchanged source that the backup held as left for another module, so long as
+no leave was accepted since the restore. An abort with the original id still refuses to
+undo a started switch between harnesses here.
+
+When the coordinator's backup didn't know the switch at all, it uses an id beginning
+with `restore:` on the session it still owns. This ends a harness move's hold on an
+unchanged restored source. If the switch was local, the newer sessions are left, not
+deleted, and the old one writes a new sealed part after the prefix that the move froze.
+It doesn't change the shared part that the newer sessions wrote. The shared part can't
+be released while the reopened session needs it. A move between computers is not a
+harness move and isn't changed by this call.
+
+An abort that reopens a source left in the backup answers `{"lifted":"left"}`; a
+`restore:` abort that lifts a freeze answers `{"lifted":"frozen"}`. Otherwise the
+answer is `{}`. As before, the request key replays the answer. If the reopened session
+hasn't got its harness data on this computer yet, it answers `session_restoring` until
+they are back, just as a restored session that was never held does.
+
 Antigravity sessions declare less. Their ops are `role.describe`,
 `session.baseline`, `session.send`, `session.send_status`, `send.status`,
 `session.read`, `session.plan_view`, `session.history`, `session.head`,

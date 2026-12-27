@@ -317,7 +317,7 @@ impl Runner {
     }
 
     /// The answer kept under the key of `asked`, if there is one.
-    fn replay(&self, asked: &Asked) -> Result<Option<Value>, Refusal> {
+    pub(super) fn replay(&self, asked: &Asked) -> Result<Option<Value>, Refusal> {
         let kept = self.store.read("", |tx| {
             sealed_moves::reply(tx.tx, &asked.route, &asked.key)
         })?;
@@ -338,7 +338,11 @@ impl Runner {
     }
 
     /// Keep the outcome of a call that is over, and answer it.
-    fn conclude(&self, asked: &Asked, outcome: Result<Value, Refusal>) -> Result<Value, Refusal> {
+    pub(super) fn conclude(
+        &self,
+        asked: &Asked,
+        outcome: Result<Value, Refusal>,
+    ) -> Result<Value, Refusal> {
         let kept = match &outcome {
             Ok(answer) => json!({ "result": answer }),
             Err(refused) if ends_call(refused) => json!({ "refusal": refused }),
@@ -1282,6 +1286,11 @@ impl Runner {
         length("move_id", &request.move_id, 128)?;
         let route = binding.session_ref()?;
         let asked = Asked::new(&route, ABORT, &request.request_key, &request)?;
+        if request.move_id.starts_with("restore:") {
+            return self
+                .abort_restored_move(binding, &route, &request.move_id, &asked)
+                .await;
+        }
         if let Some(answer) = self.replay(&asked)? {
             return Ok(answer);
         }
@@ -1304,7 +1313,22 @@ impl Runner {
                 }
                 Err(error) => return Err(error),
             }
-            self.undo_move(&found, found.source == route).await?;
+            let at_source = found.source == route;
+            let _source = self.send_gate(&found.source).await;
+            if self
+                .store
+                .read(&found.source, |tx| {
+                    sealed_moves::at_source(tx.tx, &found.source)
+                })?
+                .as_ref()
+                != Some(&found)
+            {
+                continue;
+            }
+            if found.left && at_source && self.reopen_left(&found, &asked, None).await? {
+                return Ok(json!({"lifted": "left"}));
+            }
+            self.undo_move(&found, at_source).await?;
         }
         self.conclude(&asked, Ok(json!({})))
     }
@@ -1315,18 +1339,18 @@ impl Runner {
         if found.left {
             return Err(started());
         }
-        self.abort_translation_for(
-            super::Abort {
-                session_ref: found.source.clone(),
-            },
-            !at_source,
-        )
-        .await
-        .map_err(|refused| match refused.code.as_ref() {
-            "harness_move_committed" => started(),
-            _ => refused,
-        })?;
-        if at_source {
+        let finish = super::restored::Finish {
+            found: Some(found),
+            reply: None,
+        };
+        let answer = self
+            .abort_translation_held(&found.source, !at_source, at_source.then_some(&finish))
+            .await
+            .map_err(|refused| match refused.code.as_ref() {
+                "harness_move_committed" => started(),
+                _ => refused,
+            })?;
+        if at_source && answer["aborted"] == false {
             self.remove_package_files(&found.cut)?;
             self.store
                 .cuts
@@ -1343,18 +1367,20 @@ impl Runner {
         length("move_id", &request.move_id, 128)?;
         let reference = binding.session_ref()?;
         let asked = Asked::new(&reference, METHOD, &request.request_key, &request)?;
-        if let Some(answer) = self.replay(&asked)? {
-            return Ok(answer);
-        }
+        let _source = self.send_gate(&reference).await;
         self.movable(binding, &reference)?;
-        let outcome = match self.leave_source(&reference, &request) {
-            Err(_) if self.leave_for_another(&reference, &request.move_id).await? => Ok(json!({})),
-            outcome => outcome,
-        };
-        if outcome.is_ok() {
+        // A reply from the backup also confirms the departure on this computer.
+        let replay = self.replay(&asked)?;
+        if !self
+            .leave_move_source(&reference, &request.move_id, &asked)
+            .await?
+        {
+            return Err(super::foreign::still_here());
+        }
+        if replay.is_none() {
             self.stop_left(&reference);
         }
-        self.conclude(&asked, outcome)
+        Ok(json!({}))
     }
 
     async fn release_part(&self, caller: &Principal, params: Value) -> Result<Value, Refusal> {

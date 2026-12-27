@@ -27,7 +27,7 @@ use crate::sqlite_integer::sql_i64;
 use cortexkit_role_llm_runner::run::{interrupt_reasons::RUNNER_CRASH, states};
 use cortexkit_role_llm_runner::send::delivered_as;
 use cortexkit_store::SqliteStore;
-use rusqlite::{Connection, Transaction};
+use rusqlite::{params, Connection, Transaction};
 use serde_json::json;
 use thalamus_harness::{
     contract::DeliveryId,
@@ -37,6 +37,54 @@ use thalamus_harness::{
 
 #[cfg(test)]
 mod tests;
+
+/// Replace the record of what came back, after ending open work and before serving.
+/// If the restore marker survives a stop, the next start can replace the same rows again.
+pub fn record_restored_sessions(db: &SqliteStore) -> Result<(), Error> {
+    db.with_conn_fenced(|tx| -> rusqlite::Result<()> {
+        tx.execute("DELETE FROM harness_runner_restored_session", [])?;
+        tx.execute(
+            "INSERT INTO harness_runner_restored_session(session_ref,last_activity)
+             SELECT s.session_ref,json_extract(s.record,'$.last_activity')
+               FROM harness_runner_session s
+              WHERE NOT EXISTS (SELECT 1 FROM runner_retention r
+                                WHERE r.session=s.session_ref AND r.retired=1)",
+            [],
+        )?;
+        Ok(())
+    })?;
+    Ok(())
+}
+
+pub(super) fn unchanged(conn: &Connection, reference: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM harness_runner_restored_session r
+         JOIN harness_runner_session s USING(session_ref)
+         WHERE r.session_ref=?1 AND r.last_activity=json_extract(s.record,'$.last_activity')
+           AND json_extract(s.record,'$.released') IS NULL
+           AND json_extract(s.record,'$.expired_at') IS NULL
+           AND NOT EXISTS (SELECT 1 FROM runner_retention t
+                           WHERE t.session=s.session_ref AND t.retired=1))",
+        params![reference],
+        |row| row.get(0),
+    )
+}
+
+pub(super) fn listed(conn: &Connection, reference: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM harness_runner_restored_session WHERE session_ref=?1)",
+        [reference],
+        |row| row.get(0),
+    )
+}
+
+pub(super) fn forget(conn: &Connection, reference: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM harness_runner_restored_session WHERE session_ref=?1",
+        [reference],
+    )?;
+    Ok(())
+}
 
 /// The sessions with something to end. Each part reads an index that holds only what hasn't
 /// ended, so no chat is read that has nothing. A retired session has no such work, and its

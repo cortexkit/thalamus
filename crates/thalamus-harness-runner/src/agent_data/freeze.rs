@@ -191,8 +191,19 @@ impl State {
     }
 
     fn blocked(&self, session: &str, same_cut: Option<&str>) -> Option<Blocked> {
+        self.blocked_for_freeze(session, same_cut, false)
+    }
+
+    fn blocked_for_freeze(
+        &self,
+        session: &str,
+        same_cut: Option<&str>,
+        may_end_wait: bool,
+    ) -> Option<Blocked> {
         if self.closed.contains_key(session)
-            || self.returning.contains_key(session)
+            || (!may_end_wait && self.returning.contains_key(session))
+            || (may_end_wait
+                && (self.settling.contains_key(session) || self.arriving.contains_key(session)))
             || self
                 .frozen
                 .get(session)
@@ -562,13 +573,36 @@ impl Gate {
         cut: &str,
         sessions: &[&str],
     ) -> Result<Reservation, Vec<(usize, Blocked)>> {
+        self.reserve_freeze(cut, sessions, false)
+    }
+
+    /// Leaving a restored session can end its wait for the harness's copy of its
+    /// messages, but must not interrupt a writer or a move bringing that copy here.
+    pub(crate) fn reserve_for_left(
+        &self,
+        cut: &str,
+        sessions: &[&str],
+    ) -> Result<Reservation, Vec<(usize, Blocked)>> {
+        self.reserve_freeze(cut, sessions, true)
+    }
+
+    fn reserve_freeze(
+        &self,
+        cut: &str,
+        sessions: &[&str],
+        may_end_wait: bool,
+    ) -> Result<Reservation, Vec<(usize, Blocked)>> {
         let mut state = self
             .lock()
             .expect("only a move-enabled runner can reserve a freeze");
         let blocked: Vec<_> = sessions
             .iter()
             .enumerate()
-            .filter_map(|(i, session)| state.blocked(session, Some(cut)).map(|reason| (i, reason)))
+            .filter_map(|(i, session)| {
+                state
+                    .blocked_for_freeze(session, Some(cut), may_end_wait)
+                    .map(|reason| (i, reason))
+            })
             .collect();
         if !blocked.is_empty() {
             return Err(blocked);

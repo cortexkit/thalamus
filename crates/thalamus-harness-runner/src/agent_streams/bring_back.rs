@@ -167,9 +167,13 @@ fn list(store: &SqliteStore, now: impl FnOnce() -> u64) -> Result<(), crate::Err
         if record.released.is_some() || !super::backs_up(&record) {
             continue;
         }
-        let (closed, left) = store
-            .with_read(|conn| Ok((cuts::is_closed(conn, &session)?, is_left(conn, &session)?)))?;
-        if left {
+        let (closed, held) = store.with_read(|conn| {
+            Ok((
+                cuts::is_closed(conn, &session)?,
+                harness_move_holds(conn, &session)?,
+            ))
+        })?;
+        if held {
             continue;
         }
         let agent = super::is_agent_head(&record);
@@ -217,6 +221,34 @@ fn list(store: &SqliteStore, now: impl FnOnce() -> u64) -> Result<(), crate::Err
 }
 
 type Databases = HashMap<PathBuf, crate::host_db::Reader>;
+
+fn harness_move_holds(conn: &Connection, reference: &str) -> rusqlite::Result<bool> {
+    Ok(is_left(conn, reference)? || hold_at_source(conn, reference)?.is_some())
+}
+
+/// A harness move kept this session out of recovery. Check for its own file or
+/// database rows in the harness, and queue recovery with the thaw if they are missing.
+pub(crate) fn list_after_thaw(
+    conn: &Connection,
+    reference: &str,
+    record: &SessionRecord,
+) -> rusqlite::Result<bool> {
+    if record.released.is_some() || !super::backs_up(record) {
+        return Ok(false);
+    }
+    let Some((source, _)) = record.content.as_ref().and_then(Source::of) else {
+        return Ok(false);
+    };
+    if matches!(present(&source, &mut HashMap::new()), Ok(true)) {
+        return Ok(false);
+    }
+    conn.execute(
+        "INSERT INTO harness_runner_bring_back(session_ref,state,used_at_ms) VALUES (?1,?2,?3)
+         ON CONFLICT(session_ref) DO UPDATE SET state=excluded.state,due_at_ms=0,code=NULL,reason=NULL",
+        params![reference, WAITING, sql(record.last_activity)],
+    )?;
+    Ok(true)
+}
 
 /// Whether the harness holds something for the chat, told from its files alone: no server
 /// runs yet at the start.
@@ -725,7 +757,7 @@ impl Drop for Service {
 }
 
 impl Service {
-    /// Start once the hosts run. The task ends when no chat is listed any more.
+    /// Start once the hosts run. A thaw can list another chat after the first work is done.
     pub fn start(
         store: Arc<SqliteStore>,
         door: Arc<dyn Transport>,
@@ -808,7 +840,10 @@ impl Worker {
                     continue;
                 }
                 Ok(Some(pause)) => pause,
-                Ok(None) => return,
+                Ok(None) => {
+                    asked.notified().await;
+                    continue;
+                }
                 Err(error) => {
                     tracing::warn!(target: "agent_streams", %error, "the chats to bring back can't be read");
                     AWAY
@@ -930,7 +965,10 @@ impl Worker {
             // A move or a restore out of the archive goes on, and brings the data itself.
             Some(_) => return self.put_off(runner, row, now + AWAY),
         };
-        if self.store.with_read(|conn| is_left(conn, session))? {
+        if self
+            .store
+            .with_read(|conn| harness_move_holds(conn, session))?
+        {
             return self.unwanted(runner, row);
         }
         if crate::agent_data::receive::handoff::fenced(&self.store, session, true)? {
