@@ -1,0 +1,40 @@
+{
+  "first_ordinal": 1,
+  "head": {
+    "session": "00e01c18b76c0892",
+    "sub_index": 199,
+    "wal_seq": 3
+  },
+  "history_intake": "running",
+  "history_version": 0,
+  "incarnation": "inc_9fa63d8086e447da81ec3e1e0c35909c",
+  "input": {
+    "attachments": "unknown"
+  },
+  "last_ordinal": 100,
+  "model": {
+    "model": "claude-opus-5-5",
+    "provider": "anthropic"
+  },
+  "retention_policy": {
+    "archive_after_days": 0,
+    "backup": false,
+    "keep": "forever",
+    "request_dumps": false
+  },
+  "retention_state": {
+    "source": "runner"
+  },
+  "sender": {
+    "interrupt": true,
+    "modes": [
+      "tool_result",
+      "turn_system_cleared",
+      "steer",
+      "idle_start"
+    ],
+    "owner": true
+  },
+  "service_tier": "standard",
+  "updated_at": 1798380779973
+}

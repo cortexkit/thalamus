@@ -376,13 +376,18 @@ impl Runner {
 }
 
 impl store::Tx<'_> {
-    pub(super) fn close_history_intake(&self, lineage: &str) -> rusqlite::Result<()> {
-        self.tx.execute(
+    /// The first history is in. A watching reader hears it from an event of the same write:
+    /// the last message's own event comes before it, while the head still says `running`.
+    pub(super) fn close_history_intake(&mut self, lineage: &str) -> rusqlite::Result<()> {
+        let closed = self.tx.execute(
             "UPDATE harness_runner_session SET record=json_remove(record,'$.history_intake_open')
              WHERE session_ref=?1 AND json_extract(record,'$.lineage')=?2
                  AND json_extract(record,'$.history_intake_open')=1",
             rusqlite::params![self.session_ref, lineage],
         )?;
+        if closed > 0 {
+            self.event(serde_json::json!({"event": "history_intake_ended"}));
+        }
         Ok(())
     }
 }

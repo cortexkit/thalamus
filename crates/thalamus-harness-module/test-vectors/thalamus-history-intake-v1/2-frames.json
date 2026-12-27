@@ -1,0 +1,29 @@
+[
+  {
+    "cursor": {
+      "session": "00e01c18b76c0892",
+      "sub_index": 199,
+      "wal_seq": 8
+    },
+    "event": {
+      "mid": "msg_moved000499",
+      "type": "message_finished"
+    },
+    "kind": "control",
+    "mid": "msg_moved000499",
+    "ordinal": 500,
+    "role": "assistant",
+    "runner_event": "message",
+    "seq": 801
+  },
+  {
+    "cursor": {
+      "session": "00e01c18b76c0892",
+      "sub_index": 0,
+      "wal_seq": 9
+    },
+    "kind": "control",
+    "runner_event": "history_intake_ended",
+    "seq": 802
+  }
+]

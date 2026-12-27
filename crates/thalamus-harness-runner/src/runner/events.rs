@@ -875,6 +875,21 @@ impl Runner {
         if !recovering {
             self.drain_deferred_interrupts(session_ref, guard).await?;
         }
+        // No turn starts while a chat's first history is read in, so there is nothing to ask the
+        // host about. Each stored batch would also throw the answer away, and a reader that
+        // watches a long history come in asks several times a second. A reading that ended
+        // early goes on below, for the sends that wait for it.
+        if session.history_intake_open
+            && !recovering
+            && self.intake_running(session_ref)
+            && self
+                .store
+                .snapshot(session_ref, |tx| tx.live_runs::<RunRecord>())?
+                .iter()
+                .all(|run| run.state != "active")
+        {
+            return Ok(host::HostState::Unknown);
+        }
 
         let Some(host) = session.host.clone() else {
             self.host_waiting(session_ref, Some("host_unreachable"))?;

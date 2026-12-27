@@ -490,6 +490,7 @@ struct IntakeHost {
     cannot_start: AtomicBool,
     intake_reads: AtomicUsize,
     active_reads: AtomicUsize,
+    state_reads: AtomicUsize,
     gate: tokio::sync::watch::Sender<bool>,
 }
 
@@ -668,6 +669,7 @@ impl host::Host for IntakeHost {
         key: &str,
         session: &SessionId,
     ) -> Result<(host::HostState, Option<Usage>), ReadError> {
+        self.state_reads.fetch_add(1, Ordering::Relaxed);
         self.inner.state(key, session).await
     }
     async fn delete(&self, key: &str, session: &SessionId) -> bool {
@@ -709,6 +711,7 @@ impl Rig {
             cannot_start: AtomicBool::new(false),
             intake_reads: AtomicUsize::new(0),
             active_reads: AtomicUsize::new(0),
+            state_reads: AtomicUsize::new(0),
             gate,
         });
         let runner = Self::open(&store, &host);
@@ -904,9 +907,16 @@ async fn reads_and_sends_answer_while_the_history_is_still_being_taken_in() {
     rig.holds(BATCH).await;
     assert!(rig.intake_running());
 
+    let mut watch = rig
+        .runner
+        .subscribe(&owner(), &json!({"from": "live"}))
+        .await
+        .unwrap();
+    let asked = rig.host.state_reads.load(Ordering::Relaxed);
     let head = within("session.head", rig.call("session.head", json!({})))
         .await
         .unwrap();
+    let while_reading = head.clone();
     assert_eq!(intake_state(&head).as_deref(), Some("running"), "{head}");
     assert_eq!(head["last_ordinal"], json!(BATCH), "{head}");
     let read = within(
@@ -930,6 +940,11 @@ async fn reads_and_sends_answer_while_the_history_is_still_being_taken_in() {
             "{form}: {page}"
         );
     }
+    assert_eq!(
+        rig.host.state_reads.load(Ordering::Relaxed),
+        asked,
+        "a read asked the host for its state while no turn can run"
+    );
     let sent = within(
         "session.send",
         rig.call(
@@ -977,6 +992,46 @@ async fn reads_and_sends_answer_while_the_history_is_still_being_taken_in() {
     }
     let head = rig.call("session.head", json!({})).await.unwrap();
     assert_eq!(intake_state(&head), None, "{head}");
+    // A reader that watches hears of the end once, after the last message of the history.
+    let mut frames = Vec::new();
+    loop {
+        let page = rig.runner.poll(&mut watch).unwrap();
+        if page.is_empty() {
+            break;
+        }
+        frames.extend(page);
+    }
+    let ends: Vec<_> = (0..frames.len())
+        .filter(|at| frames[*at]["runner_event"] == "history_intake_ended")
+        .collect();
+    let last = moved_ids(HISTORY - 1..HISTORY).remove(0);
+    let stored = frames
+        .iter()
+        .position(|frame| frame["runner_event"] == "message" && frame["mid"] == last)
+        .unwrap_or_else(|| {
+            panic!(
+                "no event of {last} in {} frames: {:?}",
+                frames.len(),
+                frames.last()
+            )
+        });
+    assert!(ends.len() == 1 && ends[0] > stored, "{frames:?}");
+    assert_eq!(frames[ends[0]]["kind"], "control");
+    assert!(frames[ends[0]]["cursor"].is_object());
+    assert!(frames[ends[0]].get("event").is_none(), "{frames:?}");
+    if let Some(folder) = std::env::var_os("THALAMUS_HISTORY_INTAKE_SAMPLES") {
+        let folder =
+            std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../..")).join(folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        for (name, body) in [
+            ("1-head-while-reading", &while_reading),
+            ("2-frames", &json!(frames[stored..=ends[0]])),
+            ("3-head-after", &head),
+        ] {
+            let text = format!("{}\n", serde_json::to_string_pretty(body).unwrap());
+            std::fs::write(folder.join(name).with_extension("json"), text).unwrap();
+        }
+    }
     rig.holds(HISTORY + 1).await;
     assert_eq!(rig.held()[..HISTORY], moved_ids(0..HISTORY));
     let prompt = rig
