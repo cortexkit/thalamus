@@ -87,6 +87,7 @@ pub(super) mod reasons {
     pub const OUTSIDE_HOURS: &str = "outside-hours";
     pub const RUN_ENDED: &str = "run-ended";
     pub const SESSION_ENDED: &str = "session-ended";
+    pub const SPEND_LIMIT: &str = "spend-limit";
     pub const UNSUPPORTED: &str = "unsupported";
 }
 
@@ -429,10 +430,12 @@ impl Warmer {
                 self.rearm(&session_ref, generation, clock.due(), clock);
                 self.save(&session_ref);
             }
-            // A limit that is used up stays so for longer than the cache lives. The contract has
-            // no word of its own for it, and `cost-cap` means the warms' own cost.
-            Outcome::Lost | Outcome::Refused | Outcome::OverLimit => {
+            Outcome::Lost | Outcome::Refused => {
                 self.stop(&session_ref, Some(generation), Some(reasons::UNSUPPORTED));
+            }
+            // A limit that is used up stays so for longer than the cache lives.
+            Outcome::OverLimit => {
+                self.stop(&session_ref, Some(generation), Some(reasons::SPEND_LIMIT));
             }
             Outcome::RunEnded => {
                 self.stop(&session_ref, Some(generation), Some(reasons::RUN_ENDED));

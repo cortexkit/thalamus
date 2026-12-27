@@ -1,6 +1,7 @@
 use super::*;
 use crate::runner::stand_in::{binding_as, fixture_for, owner, Fixture};
 use crate::runner::tests::worker_plan;
+use cortexkit_role_llm_runner::session_hold::MAX_REV;
 use std::sync::atomic::Ordering::SeqCst;
 use thalamus_harness::ledger::ReceiptState;
 

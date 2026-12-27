@@ -1957,7 +1957,7 @@ reports from the plugin or gateway.
   real request starts it again. On a sign-in that is paid by use, each warm first asks the
   Spending Tracker, for a hold of its own, under a `request_id` that begins with `warm-`.
   It names no run, sends `card: "never"`, and states what reading the cached tokens costs,
-  or no amount when the price is unknown. A used-up limit stops warming (`unsupported`).
+  or no amount when the price is unknown. A used-up limit stops warming (`spend-limit`).
   Without an answer the warm counts as a failed one and is tried again. Its payer row
   carries that id as `admission_id`, and the hold goes back once the row is stored or the
   warm didn't go out. Without a Spending Tracker on the computer nothing is asked. Each
