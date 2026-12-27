@@ -20,9 +20,31 @@ pub(crate) fn for_host(mut answer: Value) -> Value {
 /// `tool-result/v1` and reads differently as a legacy reply ([`needs_format`]).
 pub(crate) const FORMAT: &str = "result_format";
 
-/// Reduce a completed outcome to the model's part of its reply, in place.
+/// A provider can say why it refused in a form that an app puts into the person's language
+/// (`detail.causes`). The model has the code and the message, so those facts stay out of its
+/// text. A detail that held nothing else reads as the absent one that it was before.
+pub(crate) fn drop_causes(outcome: &mut Value) {
+    fn drop_from(detail: &mut Value) {
+        let Some(members) = detail.as_object_mut() else {
+            return;
+        };
+        if members.remove("causes").is_some() && members.is_empty() {
+            *detail = Value::Null;
+        }
+    }
+    if let Some(detail) = outcome.get_mut("detail") {
+        drop_from(detail);
+        // An unknown outcome on another computer keeps the refusal's own detail in its detail.
+        if let Some(refused) = detail.get_mut("detail") {
+            drop_from(refused);
+        }
+    }
+}
+
+/// Reduce an outcome to the model's part, in place: a completed one to its part of the reply.
 pub(crate) fn project_outcome(outcome: &mut Value) {
     if outcome["outcome"] != "completed" {
+        drop_causes(outcome);
         return;
     }
     let negotiated = outcome
@@ -226,4 +248,32 @@ pub(crate) fn render_notice_body(body: &Value) -> (bool, String) {
         None => body.to_string(),
     };
     (body["isError"] == true, text)
+}
+
+#[cfg(test)]
+#[test]
+fn a_refused_call_reads_the_same_to_the_model_with_and_without_causes() {
+    let causes = json!([{"code": "example.away", "group": "connection", "started": "no"}]);
+    let refused = |detail: Value| {
+        json!({"outcome": "provider_error", "code": "fed_peer_away",
+        "message": "away", "detail": detail})
+    };
+    let unknown = |detail: Value| {
+        json!({"outcome": "outcome_unknown", "code": "fed_partition",
+        "detail": {"message": "lost", "detail": detail}})
+    };
+    for case in [refused as fn(Value) -> Value, unknown] {
+        for detail in [Value::Null, json!({"field": "step"})] {
+            let plain = case(detail.clone());
+            let mut detail = if detail.is_null() { json!({}) } else { detail };
+            detail["causes"] = causes.clone();
+            let with_causes = case(detail);
+            let served = for_host(json!({"result": with_causes.clone()}));
+            assert_eq!(served["result"], plain);
+            let text = |outcome: &Value| {
+                crate::runner::store::entry_codec::anthropic_formats::outcome_result(outcome, None)
+            };
+            assert_eq!(text(&with_causes), text(&plain));
+        }
+    }
 }

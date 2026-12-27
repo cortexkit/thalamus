@@ -127,6 +127,7 @@ pub fn outcome_result(outcome: &Value, provider: Option<&str>) -> Value {
         Some("completed") => completed(&outcome["result"]),
         Some("outcome_unknown") => {
             let mut outcome = outcome.clone();
+            crate::tool_result::drop_causes(&mut outcome);
             outcome["message"] = json!(unknown_message_of(&outcome));
             refusal(&outcome.to_string())
         }
@@ -136,7 +137,11 @@ pub fn outcome_result(outcome: &Value, provider: Option<&str>) -> Value {
                 .unwrap_or("unknown");
             refusal(&format!("provider_unavailable: {provider}"))
         }
-        Some(_) => refusal(&outcome.to_string()),
+        Some(_) => {
+            let mut outcome = outcome.clone();
+            crate::tool_result::drop_causes(&mut outcome);
+            refusal(&outcome.to_string())
+        }
         None => refusal(&json!({"outcome": "invalid_reply"}).to_string()),
     }
 }
