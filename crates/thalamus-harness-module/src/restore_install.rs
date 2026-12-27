@@ -407,7 +407,14 @@ pub(crate) fn finish_backup_restore_with<T>(
     }
     // The same whether the backup was made on this computer or on another one: it is older
     // than what its computer did since.
-    crate::runner::from_backup::end_open_work_except(store, crate::now().0, &marker.kept)?;
+    let now = crate::now().0;
+    crate::runner::from_backup::end_open_work_except(store, now, &marker.kept)?;
+    crate::runner::from_backup::end_open_moves_except(
+        store,
+        &crate::private_fs::resolve_root(parent)?,
+        now,
+        &marker.kept,
+    )?;
     crate::runner::from_backup::record_restored_sessions_except(store, &marker.kept)?;
     // While one of them can't be deleted, the marker stays, and so does the start.
     crate::claude_code::gateway::forget_saved_warming(parent, &marker.kept)?;

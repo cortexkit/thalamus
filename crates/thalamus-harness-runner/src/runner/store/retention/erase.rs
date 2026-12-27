@@ -175,6 +175,12 @@ pub fn resume(store: &SqliteStore) -> Result<(), StoreError> {
         let Some(session) = session else {
             return Ok(());
         };
-        while !store.with_conn_fenced(|tx| Tx::detached(tx, &session).erase_content_step())? {}
+        while !store.with_conn_fenced(|tx| {
+            // Replay may have retired a copy whose old move is still frozen until
+            // restore startup. Its cleanup must finish before the store opens.
+            crate::agent_data::fences::lifted(tx, || {
+                Tx::detached(tx, &session).erase_content_step()
+            })
+        })? {}
     }
 }

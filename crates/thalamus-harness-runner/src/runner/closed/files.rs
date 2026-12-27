@@ -21,6 +21,10 @@ pub trait ClosedKeys: Send + Sync {
 /// The folder beside the archive where parts from another computer wait until their move goes on.
 const ARRIVING: &str = "closed-history-arriving";
 
+pub(crate) fn arriving_root(data: &Path) -> PathBuf {
+    data.join(ARRIVING)
+}
+
 /// How many readers are kept.
 const READERS: usize = 32;
 /// Of how many parts the format names are kept.
@@ -178,7 +182,7 @@ impl ClosedFiles {
     /// Where the parts wait that a move brings here. It lies on the archive's own disk, so that
     /// a finished file only has to be renamed into its place.
     pub(crate) fn arriving(&self) -> PathBuf {
-        self.data.join(ARRIVING)
+        arriving_root(&self.data)
     }
 
     /// A folder with the archive's layout at `root`, opened with the archive's keys.

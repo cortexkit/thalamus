@@ -686,6 +686,80 @@ async fn session_retention_replays_and_erases_the_incoming_copy_before_placing_i
 }
 
 #[tokio::test]
+async fn backup_restore_start_replays_a_removal_through_an_old_move_fence() {
+    let rig = session_retention_restore_fixture().await;
+    let cut = "0123456789abcdef0123456789abcdef";
+    let (reference, lineage): (String, String) = {
+        let backup = rusqlite::Connection::open(&rig.restored).unwrap();
+        let chat: (String, String) = backup
+            .query_row(
+                "SELECT session_ref, json_extract(record,'$.lineage') FROM harness_runner_session
+             WHERE json_extract(record,'$.session')='runner-default'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        backup
+            .execute(
+                "INSERT INTO runner_move_cut VALUES (?1,'[]','prepared')",
+                [cut],
+            )
+            .unwrap();
+        backup
+            .execute(
+                "INSERT INTO runner_move_freeze VALUES (?1,?2,'runner-default','runner-default')",
+                rusqlite::params![chat.0, cut],
+            )
+            .unwrap();
+        // Older modules kept their move fences in the database itself. This one
+        // must not prevent a newer journaled removal from being applied first.
+        backup.execute_batch(
+            "CREATE TRIGGER runner_move_block_restored_chat BEFORE UPDATE ON harness_runner_session
+             WHEN EXISTS(SELECT 1 FROM runner_move_freeze WHERE session_ref=OLD.session_ref)
+             BEGIN SELECT RAISE(ABORT,'session_moving'); END;",
+        ).unwrap();
+        chat
+    };
+    let descriptor = serde_json::from_value(retention_ack(&rig.live).storage.unwrap()).unwrap();
+    let live = crate::removals::open(&descriptor).unwrap();
+    live.remove(
+        crate::removals::RUNNER_SESSION,
+        crate::runner::retention::removal_ids(&reference, &lineage, 123, "policy_expired"),
+        |_, _| Ok(()),
+    )
+    .unwrap();
+    drop(live);
+    // Place the backup and its marker so that normal startup, not scratch
+    // installation, is the first reader to replay its removals.
+    let path = rig.live.join("store.db");
+    std::fs::copy(&rig.restored, &path).unwrap();
+    let marker = super::backup_marker(&path, super::Source::Backup)
+        .unwrap()
+        .unwrap();
+    let marker_path = rig
+        .live
+        .join(thalamus_high_water::restore_install::RESTORE_FROM_BACKUP);
+    std::fs::write(&marker_path, marker).unwrap();
+
+    let (store, _) = start_retention(&rig.live);
+    assert!(!retained_names(&store)
+        .iter()
+        .any(|name| name == "runner-default"));
+    assert!(!marker_path.exists());
+    let counts = store
+        .with_read(|conn| {
+            conn.query_row(
+                "SELECT (SELECT count(*) FROM runner_move_cut WHERE cut_id=?1),
+                (SELECT count(*) FROM harness_runner_run WHERE session_ref=?2)",
+                rusqlite::params![cut, reference],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+        })
+        .unwrap();
+    assert_eq!(counts, (0, 0));
+}
+
+#[tokio::test]
 async fn session_retention_legacy_open_refuses_unknown_backup_removal_without_erasing() {
     struct Legacy;
     impl cortexkit_store::RemovalsHandler for Legacy {

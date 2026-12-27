@@ -19,6 +19,7 @@ use crate::runner::host_journal::{LineCutDone, PiPromotionEntries, PiReplay, Sta
 use crate::runner::store::harness_content::ContentLocator;
 use cortexkit_role_llm_runner::serializer_profile::{pi_served_body, PiEdit};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use thalamus_harness_pi::content::{Found, Journal, PathBatch};
 
 /// How many of the line's newest entries the first read after an attach reads again from
@@ -244,6 +245,31 @@ fn served(found: &Found) -> Result<Value, &'static str> {
         Some(edit) => PiEdit::Replaced(&edit["replacement"]),
     };
     pi_served_body(&entry, edit).map_err(|_| "invalid_message")
+}
+
+pub(in crate::pi_head) fn restored_tail(
+    record: &crate::runner::SessionRecord,
+    file: &Path,
+    native: &str,
+) -> Result<
+    Option<crate::runner::host::StoredMessageIdentity>,
+    thalamus_harness::read_surface::ReadError,
+> {
+    use thalamus_harness::read_surface::ReadError;
+    let tail = Journal::new(file, native)
+        .newest_in_tail(WRITE_BYTES as u64, |entry| {
+            counted(entry)
+                && !id_of(entry).is_some_and(|id| record.excluded_message_ids().contains(id))
+        })
+        .map_err(|error| match error {
+            thalamus_harness_pi::content::Error::Io(_) => ReadError::TransportUnavailable,
+            _ => ReadError::Unsupported,
+        })?;
+    tail.map(|found| {
+        let (mid, body) = standing_row(&found).map_err(|_| ReadError::Unsupported)?;
+        crate::runner::host::stored_message_identity(record, mid, &body)
+    })
+    .transpose()
 }
 
 /// A blocking read of the journal, off the async runtime's threads.

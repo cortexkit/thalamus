@@ -240,7 +240,11 @@ impl Runner {
     }
 
     /// A move was called off: the chats go on sealing into the parts it held.
-    pub(crate) fn seal_again(&self, refs: &Refs) {
+    pub(crate) fn seal_again(
+        &self,
+        refs: &Refs,
+        only: Option<&std::collections::BTreeSet<String>>,
+    ) {
         for locator in super::locators(refs) {
             let writer = self.store.read("", |tx| {
                 Ok(match tx.closed_part_at(locator)? {
@@ -249,6 +253,9 @@ impl Runner {
                 })
             });
             if let Ok(Some(session)) = writer {
+                if only.is_some_and(|only| !only.contains(&session)) {
+                    continue;
+                }
                 self.queue_sealing(&session, false);
             }
         }

@@ -3088,6 +3088,12 @@ pub(crate) fn cleans_replies(
 }
 
 impl SessionRecord {
+    /// Native messages left out of the chat's applied history, such as a reply
+    /// from a turn that the runner stopped before it could finish.
+    pub fn excluded_message_ids(&self) -> &std::collections::BTreeSet<String> {
+        &self.excluded_message_ids
+    }
+
     /// Whether an operation that needs the host has to wake it, or finish a recovery that
     /// was put off until then, before it goes on.
     fn waits_for_wake(&self) -> bool {

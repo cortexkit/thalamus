@@ -30,6 +30,7 @@ use cortexkit_store::SqliteStore;
 use rusqlite::{params, Connection, Transaction};
 use serde_json::json;
 use std::collections::BTreeSet;
+use std::path::Path;
 use thalamus_harness::{
     contract::DeliveryId,
     ledger::{LedgerRefusal, ReceiptState, Timestamp},
@@ -124,6 +125,16 @@ const WITH_OPEN_WORK: &str = "
 /// done and those that aren't, so the next call goes on. Answers how many sessions had work.
 pub fn end_open_work(db: &SqliteStore, now: u64) -> Result<usize, Error> {
     end_open_work_except(db, now, &BTreeSet::new())
+}
+
+/// A coordinator outside this store cannot resume the backup's unfinished moves.
+pub fn end_open_moves_except(
+    db: &SqliteStore,
+    data: &Path,
+    now: u64,
+    kept: &BTreeSet<String>,
+) -> Result<(), Error> {
+    crate::agent_data::restored::end(db, data, now, kept)
 }
 
 pub fn end_open_work_except(

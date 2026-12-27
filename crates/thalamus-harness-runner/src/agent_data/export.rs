@@ -138,3 +138,11 @@ pub(super) fn clear(conn: &Connection, cut: &str) -> rusqlite::Result<bool> {
     )?;
     Ok(true)
 }
+
+pub(super) fn forget_restored(conn: &Connection, cut: &str, session: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM runner_move_reply WHERE cut_id=?1 AND op=?2",
+        params![cut, format!("{PREFIX}{session}")],
+    )?;
+    Ok(())
+}

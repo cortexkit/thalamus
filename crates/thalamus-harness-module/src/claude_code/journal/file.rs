@@ -1,4 +1,5 @@
 use super::{Journal, JournalError, Span};
+use serde_json::Value;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -90,6 +91,68 @@ fn check_regular(file: File) -> io::Result<File> {
         return Err(not_regular());
     }
     Ok(file)
+}
+
+/// A provider reply has the same id in the native file and in the runner. User
+/// entries, in contrast, are named by their merged body's hash and repeat number;
+/// a native row's UUID does not identify that runner entry.
+pub(in crate::claude_code) fn restored_tail_id(
+    path: &Path,
+    excluded: &std::collections::BTreeSet<String>,
+) -> Result<Option<String>, thalamus_harness::read_surface::ReadError> {
+    use thalamus_harness::read_surface::ReadError;
+    let passing = |_| ReadError::TransportUnavailable;
+    let mut file = open_regular(path).map_err(passing)?;
+    let length = file.metadata().map_err(passing)?.len();
+    if length == 0 {
+        return Ok(None);
+    }
+    let mut bytes = 256 << 10;
+    const LIMIT: u64 = 32 << 20;
+    loop {
+        let start = length.saturating_sub(bytes);
+        file.seek(SeekFrom::Start(start)).map_err(passing)?;
+        let mut tail = vec![0; (length - start) as usize];
+        file.read_exact(&mut tail).map_err(passing)?;
+        if !tail.ends_with(b"\n") {
+            return Err(ReadError::TransportUnavailable);
+        }
+        let complete = if start == 0 {
+            tail.as_slice()
+        } else {
+            tail.iter()
+                .position(|&byte| byte == b'\n')
+                .map_or(&[][..], |at| &tail[at + 1..])
+        };
+        for line in complete
+            .rsplit(|&byte| byte == b'\n')
+            .filter(|line| !line.is_empty())
+        {
+            let row: Value = serde_json::from_slice(line).map_err(|_| ReadError::Unsupported)?;
+            let kind = row["type"].as_str();
+            if !matches!(kind, Some("user" | "assistant"))
+                || row["isSidechain"] == true
+                || row["isMeta"] == true
+            {
+                continue;
+            }
+            let message = &row["message"];
+            if kind != Some("assistant") || message["model"] == "<synthetic>" {
+                return Err(ReadError::Unsupported);
+            }
+            let id = message["id"]
+                .as_str()
+                .filter(|id| id.starts_with("msg_"))
+                .ok_or(ReadError::Unsupported)?;
+            if !excluded.contains(id) {
+                return Ok(Some(id.to_owned()));
+            }
+        }
+        if start == 0 || bytes == LIMIT {
+            return Err(ReadError::Unsupported);
+        }
+        bytes *= 2;
+    }
 }
 
 impl Journal {
@@ -190,6 +253,39 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::sync::Arc;
+
+    #[test]
+    fn restored_tail_finds_a_provider_reply_behind_long_metadata_but_not_behind_a_prompt() {
+        use thalamus_harness::read_surface::ReadError;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let mut file = File::create(&path).unwrap();
+        // A bad line before the tail must not be read. The metadata after the reply
+        // is longer than the initial read, so the scan needs to widen once.
+        writeln!(file, "{}", "x".repeat(1 << 20)).unwrap();
+        writeln!(
+            file,
+            "{}",
+            serde_json::json!({"type":"assistant","message":{"id":"msg_reply"}})
+        )
+        .unwrap();
+        writeln!(
+            file,
+            "{}",
+            serde_json::json!({"type":"system","opaque":"x".repeat(300 << 10)})
+        )
+        .unwrap();
+        let excluded = Default::default();
+        assert_eq!(
+            restored_tail_id(&path, &excluded).unwrap().as_deref(),
+            Some("msg_reply")
+        );
+        writeln!(file, "{}", serde_json::json!({"type":"user","uuid":"not-the-runner-id","message":{"content":"new prompt"}})).unwrap();
+        assert_eq!(
+            restored_tail_id(&path, &excluded),
+            Err(ReadError::Unsupported)
+        );
+    }
 
     #[test]
     fn journal_refuses_an_oversized_line_without_advancing_past_it() {

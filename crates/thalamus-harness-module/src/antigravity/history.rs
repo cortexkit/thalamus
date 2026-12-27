@@ -554,6 +554,34 @@ impl Journal {
         Ok(rows)
     }
 
+    /// Only one page of raw steps, even if a stopped turn left many hidden steps.
+    pub(super) fn restored_tail(
+        &self,
+    ) -> Result<Option<(String, Value)>, thalamus_harness::read_surface::ReadError> {
+        use thalamus_harness::read_surface::ReadError;
+        let Some(connection) = self.open().map_err(|_| ReadError::TransportUnavailable)? else {
+            return Err(ReadError::Unsupported);
+        };
+        let saved = kept::Saved::new(&self.kept);
+        const LIMIT: i64 = 8;
+        let raw = self
+            .stored(&connection, &saved, NEWEST_FIRST, [i64::MAX, -1, LIMIT])
+            .map_err(|_| ReadError::TransportUnavailable)?;
+        let exhausted = raw.len() < LIMIT as usize;
+        let mut shown = self
+            .shown(&connection, &saved, raw)
+            .map_err(|_| ReadError::Unsupported)?
+            .into_iter();
+        match shown.next() {
+            Some(step) if step.pictures.is_empty() => {
+                Ok(Some((self.names.mid(step.idx), step.body)))
+            }
+            Some(_) => Err(ReadError::Unsupported),
+            None if exhausted => Ok(None),
+            None => Err(ReadError::Unsupported),
+        }
+    }
+
     pub fn before(&self, before: i64, floor: i64) -> Result<Vec<(i64, Value)>, String> {
         self.bodies(NEWEST_FIRST, before, floor, PAGE)
     }

@@ -593,12 +593,15 @@ async fn restored_move_prefix_ignores_an_unadopted_import_and_an_agent_data_cut(
         .await
         .unwrap();
 
+    drop(restore(&world));
+    // A cut made after the restore is still active. The old harness-move name
+    // must not be able to abort this separate move.
     world.store.with_conn_fenced(|tx| {
         tx.execute("INSERT INTO runner_move_cut VALUES ('0123456789abcdef0123456789abcdef','[]','prepared')", [])?;
         tx.execute("INSERT INTO runner_move_freeze(cut_id,session_ref,runner_session,native_session)
                     VALUES ('0123456789abcdef0123456789abcdef',?1,'s','n')", [&rig.key])
     }).unwrap();
-    rig.runner = restore(&world);
+    rig.runner = world.runner();
     assert_eq!(
         call(
             &rig.runner,

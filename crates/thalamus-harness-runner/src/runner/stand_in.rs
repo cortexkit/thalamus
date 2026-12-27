@@ -77,6 +77,7 @@ pub struct StandInHost {
     /// goes before it.
     pub program: Mutex<Option<Option<super::program_refusal::NoProgram>>>,
     pub move_version: Mutex<Result<Option<String>, super::program_refusal::NoProgram>>,
+    pub stored_tail: Mutex<Option<(String, String)>>,
     /// While set, nothing runs because nobody has asked for the program. The first work that
     /// needs it ends that.
     pub program_waits: AtomicBool,
@@ -359,6 +360,7 @@ impl StandInHost {
             not_installed: AtomicBool::new(false),
             program: Mutex::default(),
             move_version: Mutex::new(Ok(None)),
+            stored_tail: Mutex::default(),
             program_waits: AtomicBool::new(false),
             setup_trouble: Mutex::default(),
             program_needed: Default::default(),
@@ -1346,6 +1348,19 @@ impl host::Host for StandInHost {
         _session: &SessionId,
     ) -> Result<Vec<Box<RawValue>>, ReadError> {
         Err(ReadError::Unsupported)
+    }
+
+    async fn stored_message_tail(
+        &self,
+        _reference: &str,
+        _session: &super::SessionRecord,
+    ) -> Result<Option<host::StoredMessageIdentity>, ReadError> {
+        Ok(self
+            .stored_tail
+            .lock()
+            .unwrap()
+            .clone()
+            .map(|(mid, digest)| host::StoredMessageIdentity::Digested { mid, digest }))
     }
     fn renders_compaction(&self) -> bool {
         self.compaction.load(Ordering::SeqCst)

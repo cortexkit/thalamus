@@ -17,6 +17,28 @@ pub use super::model_unavailable::{ModelLogin, ModelUnavailable};
 
 pub const CLAUDE_CODE: &str = "claude-code";
 pub const ANTIGRAVITY: &str = "antigravity";
+
+/// Digest a native row with the same codec as host intake.
+pub fn stored_message_identity(
+    session: &super::SessionRecord,
+    mid: String,
+    body: &Value,
+) -> Result<StoredMessageIdentity, ReadError> {
+    use super::store::entry_codec;
+    let codec = entry_codec::for_session(session).map_err(|_| ReadError::Unsupported)?;
+    let entry = entry_codec::decode_with_id(codec, body, &mid);
+    if entry.mid != Some(mid.as_str()) || entry.semantic_digest.is_empty() {
+        return Err(ReadError::Unsupported);
+    }
+    let digest = entry.semantic_digest;
+    Ok(StoredMessageIdentity::Digested { mid, digest })
+}
+
+/// A native identifier is enough only when the host never reuses it on a fork.
+pub enum StoredMessageIdentity {
+    UniqueId(String),
+    Digested { mid: String, digest: String },
+}
 pub const OPENCODE2: &str = "opencode2";
 pub const PI: &str = "pi";
 
@@ -1597,6 +1619,17 @@ pub trait Host: std::any::Any + Send + Sync {
     /// The newest native messages, used only to recover an unfinished crash tail.
     async fn newest(&self, key: &str, session: &SessionId)
         -> Result<Vec<Box<RawValue>>, ReadError>;
+
+    /// The newest message in an offline chat, as its intake would identify and digest it.
+    /// An implementation must not start a chat, write its index, or fall back to reading
+    /// its whole history when the tail isn't enough to identify the message.
+    async fn stored_message_tail(
+        &self,
+        _reference: &str,
+        _session: &super::SessionRecord,
+    ) -> Result<Option<StoredMessageIdentity>, ReadError> {
+        Err(ReadError::Unsupported)
+    }
     async fn state(
         &self,
         key: &str,

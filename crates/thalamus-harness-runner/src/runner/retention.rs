@@ -1376,7 +1376,7 @@ fn replay_removal_with_scope(
     let closed = has_move_chain && crate::agent_data::cuts::is_closed(tx, session_ref)?;
     let harness_release =
         has_move_chain && reason == "deleted" && super::harness_move::is_left(tx, session_ref)?;
-    let mut retire = || {
+    let retire = || {
         store::retention::erase::prepare_replay(tx)?;
         if closed || harness_release {
             session.released = Some(Released::new(expired_at, expired_at));
@@ -1392,7 +1392,9 @@ fn replay_removal_with_scope(
     } else if harness_release {
         super::harness_move::retiring_source(tx, session_ref, retire)
     } else {
-        retire()
+        // A journaled removal is newer than the backup's freeze. The restore sweep
+        // comes later, so replay must be able to write through that freeze now.
+        crate::agent_data::fences::lifted(tx, retire)
     }
 }
 

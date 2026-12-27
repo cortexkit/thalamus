@@ -180,8 +180,24 @@ fn erase_export_proof(conn: &Connection, cut: &str, key: &str) -> rusqlite::Resu
     Ok(())
 }
 
+pub(super) fn forget_restored_export(
+    conn: &Connection,
+    cut: &str,
+    key: &str,
+) -> rusqlite::Result<()> {
+    erase_export_proof(conn, cut, key)?;
+    let mut digests = export_digests(conn, cut)?;
+    let before = digests.len();
+    digests.retain(|(session, _)| session != key);
+    if before != digests.len() {
+        conn.execute("UPDATE runner_move_reply SET reply=?2 WHERE cut_id=?1 AND op='internal.export_digests'",
+            params![cut, value(digests).to_string()])?;
+    }
+    Ok(())
+}
+
 /// The saved answer that marks a waiting chat as brought by a cut, before the chat's name.
-const ARRIVING: &str = "internal.arriving:";
+pub(super) const ARRIVING: &str = "internal.arriving:";
 
 /// The waiting chats that an open move brings here, each with its cuts.
 pub(super) fn arriving(
@@ -342,6 +358,36 @@ impl Cuts {
                 .map_err(|_| unavailable("the saved agent-data request is malformed"))?;
             let same = op != Op::Prepare || same_others(before.as_ref(), others);
             return if same && compare(&first, request) == Repeat::Replay {
+                if op == Op::Export && current == Step::Exported {
+                    // A restore can thaw one chat of a cut without discarding the kept
+                    // chats' replies. The old export no longer describes the whole cut.
+                    for reference in request.refs().expect("export refs").as_slice() {
+                        if let Some(harness) = super::ref_harness(&reference.ref_kind) {
+                            let routed =
+                                crate::runner::route_session_ref(harness, &reference.r#ref);
+                            let frozen = self
+                                .db
+                                .with_read(|conn| {
+                                    conn.query_row(
+                                        "SELECT EXISTS(SELECT 1 FROM runner_move_freeze
+                                 WHERE cut_id=?1 AND session_ref IN (?2,?3))",
+                                        params![id, reference.r#ref, routed],
+                                        |row| row.get::<_, bool>(0),
+                                    )
+                                })
+                                .map_err(store_error)?;
+                            if !frozen {
+                                return Err(ErrorBody::with_typed_detail(
+                                    Detail::InvalidState(InvalidStateDetail::new(current)),
+                                    format!(
+                                        "session {} is not frozen by this cut",
+                                        reference.r#ref
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
                 Ok(Some(reply))
             } else {
                 Err(ErrorBody::new(
@@ -413,15 +459,18 @@ impl Cuts {
         self.db.with_conn_fenced(|tx| {
             let digests = export_digests(tx, id)?;
             for &(reference, session, _) in sessions {
-                if !digests.iter().any(|(key, _)| key == session) {
-                    return Ok(Err(unavailable(format!("the exported stream digest for {} was not recorded", reference.r#ref))));
-                }
                 let frozen = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM runner_move_freeze WHERE session_ref=?1 AND cut_id=?2)",
                     params![session, id], |r| r.get::<_, bool>(0),
                 )?;
                 if !frozen {
-                    return Ok(Err(unavailable("the exported session no longer has its write fence")));
+                    return Ok(Err(ErrorBody::with_typed_detail(
+                        Detail::InvalidState(InvalidStateDetail::new(Step::Exported)),
+                        format!("session {} is not frozen by this cut", reference.r#ref),
+                    )));
+                }
+                if !digests.iter().any(|(key, _)| key == session) {
+                    return Ok(Err(unavailable(format!("the exported stream digest for {} was not recorded", reference.r#ref))));
                 }
             }
             finish(tx, request, Step::Released, &reply)?;
@@ -701,6 +750,14 @@ pub(super) fn active_freezes(db: &SqliteStore) -> Result<BTreeMap<String, String
     Ok(db.with_read(|conn| {
         conn.prepare("SELECT session_ref, cut_id FROM runner_move_freeze")?
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect()
+    })?)
+}
+
+pub(crate) fn frozen_by(db: &SqliteStore, cut: &str) -> Result<BTreeSet<String>, crate::Error> {
+    Ok(db.with_read(|conn| {
+        conn.prepare("SELECT session_ref FROM runner_move_freeze WHERE cut_id=?1")?
+            .query_map([cut], |row| row.get(0))?
             .collect()
     })?)
 }

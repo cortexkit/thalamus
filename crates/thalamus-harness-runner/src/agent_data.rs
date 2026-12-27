@@ -18,6 +18,7 @@ pub(crate) mod fences;
 pub mod freeze;
 pub mod parts;
 pub mod receive;
+pub(crate) mod restored;
 
 /// The agent-data service uses a session reference to find its Engram backup when
 /// transferring the session to another computer.

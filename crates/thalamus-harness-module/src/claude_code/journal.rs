@@ -31,6 +31,7 @@
 //! earlier message in that request, so the id depends only on what the file says, never
 //! on when or how often it was read.
 mod file;
+pub(super) use file::restored_tail_id;
 pub(crate) const LINE_LIMIT: usize = file::LINE_LIMIT;
 pub mod held_continuation;
 pub mod host_parts;

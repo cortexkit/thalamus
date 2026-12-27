@@ -434,6 +434,7 @@ impl Runner {
                     receiver.check_abort(cuts, cut_id)?;
                 }
                 self.check_parts_abort(req)?;
+                let frozen = cuts::frozen_by(&cuts.db, cut_id).map_err(cuts::store_error)?;
                 let reply = data::value(EmptyReply::new());
                 cuts.finish_abort(&request, &reply, self.now())?;
                 if let Some(receiver) = self.move_receiver.get() {
@@ -441,7 +442,8 @@ impl Runner {
                 }
                 self.drop_arriving(cut_id).await;
                 self.stream_discard_wake.notify_one();
-                self.seal_again(&req.refs);
+                // A restored chat detached from this cut wasn't thawed by this abort.
+                self.seal_again(&req.refs, (!frozen.is_empty()).then_some(&frozen));
                 Ok(reply)
             }
             Request::Export(req) => self.move_export(&request, req).await,
@@ -791,7 +793,7 @@ impl Runner {
         let cuts = &self.store.cuts;
         cuts.cancel_prepare(req.cut_id.as_str(), self.now())?;
         self.stream_discard_wake.notify_one();
-        self.seal_again(&req.refs);
+        self.seal_again(&req.refs, None);
         Ok(())
     }
 

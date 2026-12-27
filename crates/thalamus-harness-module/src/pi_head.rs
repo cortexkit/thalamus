@@ -3684,6 +3684,23 @@ impl Host for PiHeadHost {
         Err(ReadError::Unsupported)
     }
 
+    #[cfg(any(unix, windows))]
+    async fn stored_message_tail(
+        &self,
+        _reference: &str,
+        record: &SessionRecord,
+    ) -> Result<Option<crate::runner::host::StoredMessageIdentity>, ReadError> {
+        let record = record.clone();
+        tokio::task::spawn_blocking(move || {
+            let Some(ContentLocator::Pi { file, session }) = &record.content else {
+                return Err(ReadError::Unsupported);
+            };
+            open::intake::restored_tail(&record, file, session)
+        })
+        .await
+        .map_err(|_| ReadError::TransportUnavailable)?
+    }
+
     async fn state(
         &self,
         key: &str,

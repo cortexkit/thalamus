@@ -3776,6 +3776,24 @@ impl Host for ClaudeCodeHost {
         Err(ReadError::Unsupported)
     }
 
+    async fn stored_message_tail(
+        &self,
+        _reference: &str,
+        record: &SessionRecord,
+    ) -> Result<Option<crate::runner::host::StoredMessageIdentity>, ReadError> {
+        let Some(ContentLocator::ClaudeCode { file, .. }) = &record.content else {
+            return Err(ReadError::Unsupported);
+        };
+        let file = file.clone();
+        let excluded = record.excluded_message_ids().clone();
+        tokio::task::spawn_blocking(move || {
+            super::journal::restored_tail_id(&file, &excluded)
+                .map(|mid| mid.map(crate::runner::host::StoredMessageIdentity::UniqueId))
+        })
+        .await
+        .map_err(|_| ReadError::TransportUnavailable)?
+    }
+
     /// A session with no process is idle: its next delivery starts one. One whose process
     /// still owes a turn to a steer it was handed is busy ([`State::steer_open`]), also in
     /// the moment between the `result` that ended the steered turn and the next turn's

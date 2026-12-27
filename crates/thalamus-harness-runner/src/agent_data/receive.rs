@@ -169,7 +169,7 @@ impl Receiver {
         opencode: Option<Arc<dyn Host>>,
     ) -> Self {
         Self {
-            root: root.join("agent-move-staging"),
+            root: staging_root(root),
             door: Door::new(door),
             registry,
             opencode,
@@ -423,7 +423,7 @@ impl Receiver {
                             pending.digest.end,
                             &pending.digest.digest,
                         ));
-                        staged.push((key, raw, pending));
+                        staged.push((key, raw, pending, None));
                         continue;
                     }
                 }
@@ -435,7 +435,11 @@ impl Receiver {
                 })
                 .await?;
                 let digest = stage::download(&self.door, id, key, &path).await?;
-                let (loaded, former_folder) = load(cuts, key, path, digest.clone(), kind).await?;
+                let ParsedMove {
+                    loaded,
+                    former_folder,
+                    restored_index,
+                } = load(cuts, key, path, digest.clone(), kind, waits).await?;
                 check_format(kind, &loaded.format, &version)?;
                 parts::receive::check_own(loaded.needs_part.as_deref(), &req.refs)?;
                 let folder = folder::find(
@@ -486,12 +490,32 @@ impl Receiver {
                     None if !present => {}
                     _ => return Err(held(raw)),
                 }
+                let comparison = if waits {
+                    let has_files = cuts
+                        .db
+                        .with_read(|conn| bring_back::held_files_since(conn, key))
+                        .map_err(cuts::store_error)?
+                        .is_some();
+                    let native = if has_files {
+                        Some(restored_message_tail(runner, key).await)
+                    } else {
+                        None
+                    };
+                    Some(RestoredIndex {
+                        incoming: restored_index
+                            .expect("waiting copy requested an index")
+                            .map_err(|error| ComparisonFailure::Unreadable(error.to_string())),
+                        native,
+                    })
+                } else {
+                    None
+                };
                 items.push(ImportedItem::new(
                     key,
                     pending.digest.end,
                     &pending.digest.digest,
                 ));
-                staged.push((key, raw, pending));
+                staged.push((key, raw, pending, comparison));
             }
         }
         let arriving = runner.stage_parts(self, req).await?;
@@ -506,19 +530,22 @@ impl Receiver {
         cuts.db.with_conn_fenced(|tx| {
             // Check every ref before writing any; another cut or a fresh admission may
             // have installed the same logical or native session while the door was read.
-            for (key, raw, pending) in &staged {
+            for (key, raw, pending, comparison) in &staged {
                 if unavailable_target(tx, key)?
                     || kept_copy(tx, key)? != pending.closed
                     || native_reserved(tx, key, &pending.native)?
                 {
                     return Ok(Err(held(raw)));
                 }
+                if let Err(refusal) = check_restored_index(tx, key, comparison.as_ref()) {
+                    return Ok(Err(refusal));
+                }
             }
             cuts::finish(tx, request, Step::Imported, &reply)?;
             for part in &arriving {
                 parts::put_arrived(tx, id, &part.container, &part.arrived)?;
             }
-            for (key, _, pending) in &staged {
+            for (key, _, pending, _) in &staged {
                 // While a return is staged, billing still describes the local copy.
                 let mut metadata = value(pending);
                 if bring_back::waits_elsewhere(tx, key)? || deleted(tx, key)? {
@@ -621,12 +648,13 @@ impl Receiver {
                     }
                     pending.downloaded_reopen = true;
                 }
-                let (mut loaded, _) = load(
+                let ParsedMove { mut loaded, .. } = load(
                     cuts,
                     &key,
                     self.path(id, &key),
                     pending.digest.clone(),
                     kind,
+                    false,
                 )
                 .await?;
                 if (
@@ -1011,11 +1039,12 @@ impl Receiver {
             let key = key.to_owned();
             let folder = pending.folder.path.clone();
             stage::blocking(move || {
-                let (mut loaded, _) = load_from_replay(
+                let ParsedMove { mut loaded, .. } = load_from_replay(
                     &db,
                     &key,
                     kind,
                     stage::replay_prefix(&path, &new, &old, kind)?,
+                    false,
                 )?;
                 if kind == Kind::Pi {
                     loaded.rewrite_pi(&folder, None)?;
@@ -1099,6 +1128,10 @@ impl Receiver {
             tracing::warn!(cut, %error, "move staging cleanup did not finish");
         }
     }
+}
+
+pub(super) fn staging_root(data: &Path) -> PathBuf {
+    data.join("agent-move-staging")
 }
 
 // Only evidence that the incoming copy differs permits checking the closed copy for replacement.
@@ -1250,7 +1283,7 @@ async fn check_exact(
             };
             let sealed: Digest = cuts::read_json(row, 1)?;
             let stamp: cuts::NativeStamp = cuts::read_json(row, 2)?;
-            let (source, newest) = match runner_snapshot::inspect_move(conn, bytes, &key) {
+            let runner_snapshot::MoveInspection { source, newest, .. } = match runner_snapshot::inspect_move(conn, bytes, &key, false) {
                 Ok(evidence) => evidence,
                 Err(error) => return Ok(Err(snapshot_error(error))),
             };
@@ -1315,17 +1348,30 @@ impl Loaded {
     }
 }
 
+struct ParsedMove {
+    loaded: Loaded,
+    former_folder: Option<String>,
+    restored_index: Option<Result<runner_snapshot::MoveIndex, runner_snapshot::Error>>,
+}
+
 async fn load(
     cuts: &Cuts,
     key: &str,
     path: PathBuf,
     digest: Digest,
     kind: Kind,
-) -> Result<(Loaded, Option<String>), ErrorBody> {
+    compare_index: bool,
+) -> Result<ParsedMove, ErrorBody> {
     let db = cuts.db.clone();
     let key = key.to_owned();
     tokio::task::spawn_blocking(move || {
-        load_from_replay(&db, &key, kind, stage::replay(&path, &digest, kind)?)
+        load_from_replay(
+            &db,
+            &key,
+            kind,
+            stage::replay(&path, &digest, kind)?,
+            compare_index,
+        )
     })
     .await
     .map_err(cuts::store_error)?
@@ -1336,10 +1382,22 @@ fn load_from_replay(
     key: &str,
     kind: Kind,
     stream: stage::Stream,
-) -> Result<(Loaded, Option<String>), ErrorBody> {
+    compare_index: bool,
+) -> Result<ParsedMove, ErrorBody> {
     let bytes = stream.state.state_bytes()?;
-    let (source, newest) = db
-        .with_read(|conn| Ok(runner_snapshot::inspect_move(conn, &bytes, key)))
+    let runner_snapshot::MoveInspection {
+        source,
+        newest,
+        index: restored_index,
+    } = db
+        .with_read(|conn| {
+            Ok(runner_snapshot::inspect_move(
+                conn,
+                &bytes,
+                key,
+                compare_index,
+            ))
+        })
         .map_err(cuts::store_error)?
         .map_err(snapshot_error)?;
     let sealed = runner_snapshot::sealed_history(&bytes).map_err(snapshot_error)?;
@@ -1412,8 +1470,8 @@ fn load_from_replay(
         || FRAME_VERSION.to_string(),
         |header| header["format"].to_string(),
     );
-    Ok((
-        Loaded {
+    Ok(ParsedMove {
+        loaded: Loaded {
             format: super::format(&source.harness, &source.host_version, frame),
             stream,
             native,
@@ -1422,7 +1480,8 @@ fn load_from_replay(
             needs_part,
         },
         former_folder,
-    ))
+        restored_index,
+    })
 }
 
 struct Staged {
@@ -1585,8 +1644,129 @@ fn current_target(conn: &Connection, key: &str, pending: &Pending) -> rusqlite::
         && !retiring(conn, key)?)
 }
 
-/// Whether the move comes for a chat that waits here while another computer has it. It is
-/// refused when the harness holds something where the chat's record says.
+struct RestoredIndex {
+    incoming: Result<runner_snapshot::MoveIndex, ComparisonFailure>,
+    native: Option<Result<Option<crate::runner::host::StoredMessageIdentity>, ComparisonFailure>>,
+}
+
+#[derive(Clone)]
+enum ComparisonFailure {
+    Different(String),
+    Unreadable(String),
+    Retry(ErrorBody),
+}
+
+impl From<rusqlite::Error> for ComparisonFailure {
+    fn from(error: rusqlite::Error) -> Self {
+        match error {
+            rusqlite::Error::SqliteFailure(..) => Self::Retry(cuts::store_error(error)),
+            _ => Self::Unreadable(error.to_string()),
+        }
+    }
+}
+
+async fn restored_message_tail(
+    runner: &crate::runner::Runner,
+    key: &str,
+) -> Result<Option<crate::runner::host::StoredMessageIdentity>, ComparisonFailure> {
+    use thalamus_harness::read_surface::ReadError;
+    let session = runner
+        .session(key)
+        .map_err(|error| ComparisonFailure::Retry(cuts::store_error(error.message)))?
+        .ok_or_else(|| {
+            ComparisonFailure::Unreadable("the restored session's record is missing".into())
+        })?;
+    let host = runner
+        .host_for(&session)
+        .map_err(|error| ComparisonFailure::Unreadable(error.to_string()))?;
+    host.stored_message_tail(key, &session)
+        .await
+        .map_err(|error| match error {
+            ReadError::TransportUnavailable => {
+                ComparisonFailure::Retry(unavailable("the restored chat's files could not be read"))
+            }
+            _ => ComparisonFailure::Unreadable(format!(
+                "the native message tail could not be read: {error:?}"
+            )),
+        })
+}
+
+/// A checked, unused restored copy can be replaced only if the arriving chat contains it.
+/// Read the applied message index in the staging transaction, not the stream cursor: a
+/// computer that lost its claim could keep writing messages without moving its cursor.
+fn check_restored_index(
+    conn: &Connection,
+    key: &str,
+    comparison: Option<&RestoredIndex>,
+) -> Result<(), ErrorBody> {
+    let mut count = 0;
+    let checked = (|| -> Result<(), ComparisonFailure> {
+        if !bring_back::waits_elsewhere(conn, key)? {
+            return Ok(());
+        }
+        let comparison = comparison.ok_or_else(|| {
+            ComparisonFailure::Unreadable("the restored chat was not checked".into())
+        })?;
+        let incoming = comparison.incoming.as_ref().map_err(Clone::clone)?;
+        let lineage: String = conn.query_row(
+            "SELECT json_extract(record,'$.lineage') FROM harness_runner_session WHERE session_ref=?1",
+            [key], |r| r.get(0),
+        )?;
+        let mut query = conn.prepare(
+            "SELECT ordinal, mid, entry_digest FROM harness_runner_entry
+             WHERE session_ref=?1 AND lineage=?2 ORDER BY ordinal",
+        )?;
+        let mut rows = query.query(params![key, lineage])?;
+        let mut first_difference = None;
+        while let Some(row) = rows.next()? {
+            let (ordinal, mid, digest): (i64, String, String) =
+                (row.get(0)?, row.get(1)?, row.get(2)?);
+            count += 1;
+            if first_difference.is_none() && !incoming.contains(ordinal, &mid, &digest) {
+                first_difference = Some((ordinal, mid));
+            }
+        }
+        if let Some((ordinal, mid)) = first_difference {
+            return Err(ComparisonFailure::Different(format!(
+                "message {mid} at ordinal {ordinal} differs"
+            )));
+        }
+        if bring_back::held_files_since(conn, key)?.is_some() {
+            let native = comparison
+                .native
+                .as_ref()
+                .ok_or_else(|| {
+                    ComparisonFailure::Unreadable("the native message tail was not checked".into())
+                })?
+                .as_ref()
+                .map_err(Clone::clone)?;
+            if let Some(native) = native {
+                use crate::runner::host::StoredMessageIdentity;
+                let (mid, digest) = match native {
+                    StoredMessageIdentity::UniqueId(mid) => (mid, None),
+                    StoredMessageIdentity::Digested { mid, digest } => (mid, Some(digest.as_str())),
+                };
+                if !incoming.contains_native(mid, digest) {
+                    return Err(ComparisonFailure::Different(format!(
+                        "the newest native message {mid} differs"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    })();
+    checked.map_err(|failure| {
+        let (reason, sentence) = match failure {
+            ComparisonFailure::Retry(error) => return error,
+            ComparisonFailure::Different(reason) => (reason, "The destination already has messages that aren't in the chat being moved."),
+            ComparisonFailure::Unreadable(reason) => (reason, "The two copies of the chat could not be compared."),
+        };
+        tracing::warn!(session_ref = key, messages = count, %reason, "the restored chat cannot be replaced by the arriving copy");
+        ErrorBody::new(RefusalCode::LocalAdvanced, sentence)
+    })
+}
+
+/// Whether the move comes for a chat that waits here while another computer has it.
 fn arrives_at_waiting(cuts: &Cuts, key: &str, raw: &str) -> Result<bool, ErrorBody> {
     let (waits, nothing) = cuts
         .db
@@ -1714,11 +1894,22 @@ pub(crate) fn recount(conn: &Connection, key: &str, seq: u64) -> rusqlite::Resul
 
 /// Forget what cut `id` staged, and put back the receipts that it had replaced.
 pub(super) fn unstage(conn: &Connection, id: &str) -> rusqlite::Result<()> {
+    unstage_only(conn, id, None)
+}
+
+pub(super) fn unstage_only(
+    conn: &Connection,
+    id: &str,
+    session: Option<&str>,
+) -> rusqlite::Result<()> {
     let staged: Vec<(String, Pending)> = conn
-        .prepare("SELECT session_ref, metadata FROM runner_move_receive WHERE cut_id=?1")?
-        .query_map([id], |row| Ok((row.get(0)?, cuts::read_json(row, 1)?)))?
+        .prepare("SELECT session_ref, metadata FROM runner_move_receive WHERE cut_id=?1 AND (?2 IS NULL OR session_ref=?2)")?
+        .query_map(params![id, session], |row| Ok((row.get(0)?, cuts::read_json(row, 1)?)))?
         .collect::<rusqlite::Result<_>>()?;
-    conn.execute("DELETE FROM runner_move_receive WHERE cut_id=?1", [id])?;
+    conn.execute(
+        "DELETE FROM runner_move_receive WHERE cut_id=?1 AND (?2 IS NULL OR session_ref=?2)",
+        params![id, session],
+    )?;
     for (key, pending) in staged {
         if let Some(previous) = pending.previous {
             conn.execute(

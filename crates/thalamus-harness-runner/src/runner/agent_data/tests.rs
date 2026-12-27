@@ -706,6 +706,75 @@ pub async fn assert_send_refused(f: &Fixture, binding: &Binding) {
 }
 
 #[tokio::test]
+async fn backup_restore_thaws_a_chat_and_it_can_make_a_new_move() {
+    let (mut f, binding, reference) = idle_export().await;
+    let door = Arc::new(StandInDoor::uploading());
+    let producer = stream(&f, &door, &reference).await;
+    cut(&f.runner, "prepare", &reference).await.unwrap();
+    cut(&f.runner, "export", &reference).await.unwrap();
+    assert_send_refused(&f, &binding).await;
+    drop(producer);
+    let now = f.runner.now();
+    super::super::from_backup::end_open_work(&f.store, now).unwrap();
+    super::super::from_backup::end_open_moves_except(
+        &f.store,
+        f._dir.path(),
+        now,
+        &Default::default(),
+    )
+    .unwrap();
+    f.restart();
+    f.runner.check_move_write(&reference.r#ref).unwrap();
+    // The test journal backs the move stream, not the stand-in's live message intake.
+    let mut record = f.runner.session(&reference.r#ref).unwrap().unwrap();
+    let journal = record.content.take();
+    f.runner
+        .store
+        .write(&reference.r#ref, |tx| tx.put_session(&record, now))
+        .unwrap();
+    f.store
+        .with_conn_fenced(|tx| {
+            tx.execute(
+                "DELETE FROM harness_runner_content_source WHERE session_ref=?1",
+                [&reference.r#ref],
+            )
+        })
+        .unwrap();
+    // The chat's agent lives here, so residence doesn't hold it back after the restore.
+    f.call(
+        &binding,
+        ops::SESSION_SEND,
+        send("After restore", "after-restore"),
+    )
+    .await
+    .unwrap();
+    f.handover_finished(&reference.r#ref).await;
+    f.host.answer(&f.host.only(), "Hello again");
+    f.observe(&reference.r#ref).await;
+    let mut record = f.runner.session(&reference.r#ref).unwrap().unwrap();
+    record.content = journal;
+    f.runner
+        .store
+        .write(&reference.r#ref, |tx| {
+            tx.put_session(&record, f.runner.now())?;
+            for (mid, _) in tx.owed_output_refs()? {
+                tx.finish_output_ref_request(&mid)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let _producer = stream(&f, &door, &reference).await;
+    let params = json!({"cutId":"fedcba9876543210fedcba9876543210", "refs":[reference]});
+    for op in ["prepare", "export"] {
+        let req = Request::decode(&format!("agent_data.{op}"), &params).unwrap();
+        assert_eq!(
+            f.runner.agent_data(req).await.unwrap()["items"][0]["sessionRef"],
+            reference.r#ref
+        );
+    }
+}
+
+#[tokio::test]
 async fn release_turns_the_freeze_into_a_durable_hidden_tombstone() {
     let (mut f, binding, reference) = idle_export().await;
     let door = Arc::new(StandInDoor::uploading());

@@ -1854,6 +1854,45 @@ impl Host for AntigravityHost {
             .collect()
     }
 
+    async fn stored_message_tail(
+        &self,
+        reference: &str,
+        record: &SessionRecord,
+    ) -> Result<Option<crate::runner::host::StoredMessageIdentity>, ReadError> {
+        let Some(ContentLocator::Antigravity {
+            file,
+            session,
+            executable,
+            version,
+            sha256,
+        }) = &record.content
+        else {
+            return Err(ReadError::Unsupported);
+        };
+        let names = self
+            .step_names(
+                reference,
+                session.parse().map_err(|_| ReadError::Unsupported)?,
+            )
+            .map_err(|_| ReadError::TransportUnavailable)?;
+        let decoder = descriptor::recorded(executable, version, sha256, Some(&self.layouts()))
+            .map_err(|_| ReadError::Unsupported)?;
+        let file = file.clone();
+        let record = record.clone();
+        tokio::task::spawn_blocking(move || {
+            let excluded = record.excluded_message_ids().clone();
+            history::Journal::new(file, decoder, names)
+                .leaving_out(Arc::new(move || Ok(excluded.clone())))
+                .restored_tail()?
+                .map(|(mid, body)| {
+                    crate::runner::host::stored_message_identity(&record, mid, &body)
+                })
+                .transpose()
+        })
+        .await
+        .map_err(|_| ReadError::TransportUnavailable)?
+    }
+
     async fn state(
         &self,
         key: &str,

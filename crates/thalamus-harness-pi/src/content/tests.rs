@@ -32,6 +32,37 @@ fn append(path: &Path, lines: &[Value]) {
 }
 
 #[test]
+fn restored_message_tail_reads_the_latest_edit_without_reading_the_old_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.jsonl");
+    let newest = message("b", Some("a"), "tail");
+    let edited = edit("e", "b", "b", json!({"content":"edited"}));
+    write(
+        &path,
+        &[
+            header(),
+            message("a", None, &"x".repeat(1 << 20)),
+            newest.clone(),
+            edited.clone(),
+        ],
+    );
+    let found = Journal::new(&path, SESSION)
+        .newest_in_tail(4096, |entry| entry["type"] == "message")
+        .unwrap();
+    assert_eq!(
+        found,
+        Some(Found {
+            entry: newest,
+            last_edit: Some(edited)
+        })
+    );
+    assert!(matches!(
+        Journal::new(&path, SESSION).newest_in_tail(4096, |entry| entry["id"] == "a"),
+        Err(Error::Invalid(_))
+    ));
+}
+
+#[test]
 fn reads_active_path_entries_with_their_last_edit_and_never_an_abandoned_branch() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("session.jsonl");

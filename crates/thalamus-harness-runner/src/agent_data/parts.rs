@@ -244,6 +244,22 @@ pub(crate) fn forget_arrived(
     Ok(())
 }
 
+/// Staged parts explicitly tied to a chat that is still writing them. Parts with no
+/// writer belong to the cut as a whole and stay until its last chat goes.
+pub(super) fn arriving_for(
+    conn: &Connection,
+    cut: &str,
+    session: &str,
+) -> rusqlite::Result<Vec<String>> {
+    conn.prepare(
+        "SELECT substr(op,length(?2)+1) FROM runner_move_reply
+         WHERE cut_id=?1 AND substr(op,1,length(?2))=?2
+           AND json_extract(reply,'$.header.run_by.session')=?3",
+    )?
+    .query_map(params![cut, ARRIVED, session], |row| row.get(0))?
+    .collect()
+}
+
 /// The references that the first `prepare` of `cut` named beside its own.
 pub(super) fn others(conn: &Connection, cut: &str) -> rusqlite::Result<Option<Refs>> {
     row(conn, cut, OTHERS)

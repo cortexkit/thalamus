@@ -355,6 +355,62 @@ impl Journal {
         self.bounded_prefix(&mut file, after, None, rows, bytes, floor)
     }
 
+    /// Read the newest matching entry and its active edit without walking any of
+    /// the path before the tail budget. Use a fresh reader for this proof.
+    pub fn newest_in_tail(
+        mut self,
+        bytes: u64,
+        matches: impl Fn(&Value) -> bool,
+    ) -> Result<Option<Found>, Error> {
+        let mut file = File::open(&self.path)?;
+        let length = file.metadata()?.len();
+        let header = self.read_header(&mut file, length)?;
+        self.check_header(&header)?;
+        let floor = length.saturating_sub(bytes);
+        self.start_from_tail(&mut file, length, floor)?;
+        if self.index.end != length {
+            return Err(io::Error::from(io::ErrorKind::WouldBlock).into());
+        }
+        let mut seen = 0;
+        loop {
+            if seen == self.index.order.len() {
+                if self.index.frontier.is_none() {
+                    return if seen != 0 || floor == 0 {
+                        Ok(None)
+                    } else {
+                        Err(Error::Invalid(
+                            "the tail does not reach a journal entry".into(),
+                        ))
+                    };
+                }
+                self.walk_from(&mut file, floor, &|index| index.order.len() > seen)?;
+                if seen == self.index.order.len() {
+                    return Err(Error::Invalid(
+                        "the newest message is outside the tail budget".into(),
+                    ));
+                }
+            }
+            let (at, id) = self.index.order[self.index.order.len() - 1 - seen].clone();
+            let entry = self.read_entry(&mut file, at)?;
+            if entry["id"].as_str() != Some(&*id) {
+                return Err(Error::Invalid(
+                    "journal changed while reading its tail".into(),
+                ));
+            }
+            if matches(&entry) {
+                let last_edit = self
+                    .index
+                    .edits
+                    .get(&*id)
+                    .copied()
+                    .map(|at| self.read_entry(&mut file, at))
+                    .transpose()?;
+                return Ok(Some(Found { entry, last_edit }));
+            }
+            seen += 1;
+        }
+    }
+
     fn bounded_prefix(
         &mut self,
         file: &mut File,

@@ -4736,6 +4736,43 @@ impl Host for Opencode2Host {
         Err(ReadError::Unsupported)
     }
 
+    async fn stored_message_tail(
+        &self,
+        _reference: &str,
+        record: &crate::runner::SessionRecord,
+    ) -> Result<Option<crate::runner::host::StoredMessageIdentity>, ReadError> {
+        use thalamus_harness_opencode::http::ClientError;
+        let Some(ContentLocator::Opencode2 { session, .. }) = &record.content else {
+            return Err(ReadError::Unsupported);
+        };
+        let host = self
+            .server_for_content(record.content.as_ref())
+            .map_err(|_| ReadError::TransportUnavailable)?;
+        let client = host
+            .client()
+            .await
+            .map_err(|_| ReadError::TransportUnavailable)?;
+        let (rows, cursors, _) = client
+            .messages_bounded(session, "desc", None, 16, 8 << 20)
+            .await
+            .map_err(|error| match error {
+                ClientError::TooLarge => ReadError::EntryTooLarge,
+                _ => ReadError::TransportUnavailable,
+            })?;
+        for row in rows {
+            let mid = row["id"].as_str().ok_or(ReadError::Unsupported)?;
+            if !record.excluded_message_ids().contains(mid) {
+                return Ok(Some(crate::runner::host::StoredMessageIdentity::UniqueId(
+                    mid.to_owned(),
+                )));
+            }
+        }
+        match fetch_budget::continuation(&cursors, &mut HashSet::new()) {
+            Ok(None) => Ok(None),
+            _ => Err(ReadError::Unsupported),
+        }
+    }
+
     async fn state(
         &self,
         key: &str,

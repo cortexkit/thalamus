@@ -209,13 +209,87 @@ pub(crate) fn sealed_history(bytes: &[u8]) -> Result<Option<SealedHistory>, Erro
     Ok(serde_json::from_slice::<Brings>(bytes)?.sealed_history)
 }
 
+/// Only the identities of entries on the arriving applied line are needed to check
+/// whether it contains a restored copy. Other lines can contain abandoned messages.
+pub(crate) struct MoveIndex(BTreeMap<i64, MoveEntry>);
+
+struct MoveEntry {
+    mid: String,
+    digest: String,
+    native_digest: Option<String>,
+}
+
+impl MoveIndex {
+    fn read(snapshot: &Snapshot) -> Result<Self, Error> {
+        let lineage = snapshot.session["lineage"]
+            .as_str()
+            .ok_or_else(|| invalid("the cut has no applied line"))?;
+        let mut index = BTreeMap::new();
+        if let Some(entries) = snapshot.tables.get("harness_runner_entry") {
+            let line = entries.column("lineage")?;
+            let ordinal = entries.column("ordinal")?;
+            let mid = entries.column("mid")?;
+            let digest = entries.column("entry_digest")?;
+            let native_digest = entries.column("host_semantic_digest")?;
+            let origin = entries.column("origin")?;
+            for row in &entries.rows {
+                if row[line].text() != Some(lineage) {
+                    continue;
+                }
+                let unreadable = || invalid("the cut has an unreadable message index");
+                let at = row[ordinal].integer().ok_or_else(unreadable)?;
+                let text = |at: usize| row[at].text().map(str::to_owned).ok_or_else(unreadable);
+                if index
+                    .insert(
+                        at,
+                        MoveEntry {
+                            mid: text(mid)?,
+                            digest: text(digest)?,
+                            native_digest: (row[origin].text() == Some("host"))
+                                .then(|| text(native_digest))
+                                .transpose()?,
+                        },
+                    )
+                    .is_some()
+                {
+                    return Err(invalid("the cut repeats a message ordinal"));
+                }
+            }
+        }
+        Ok(Self(index))
+    }
+
+    pub(crate) fn contains(&self, ordinal: i64, mid: &str, digest: &str) -> bool {
+        self.0
+            .get(&ordinal)
+            .is_some_and(|entry| entry.mid == mid && entry.digest == digest)
+    }
+
+    pub(crate) fn contains_native(&self, mid: &str, digest: Option<&str>) -> bool {
+        self.0.values().any(|entry| {
+            entry.mid == mid
+                && entry
+                    .native_digest
+                    .as_deref()
+                    .is_some_and(|native| digest.is_none_or(|digest| digest == native))
+        })
+    }
+}
+
+pub(crate) struct MoveInspection {
+    pub source: Source,
+    pub newest: Option<String>,
+    pub index: Option<Result<MoveIndex, Error>>,
+}
+
 /// Verify that the portable runner records belong to the requested head, and find its
 /// latest indexed native entry on the current lineage (runner-only entries have no host id).
 pub(crate) fn inspect_move(
     tx: &Connection,
     bytes: &[u8],
     reference: &str,
-) -> Result<(Source, Option<String>), Error> {
+    compare_index: bool,
+) -> Result<MoveInspection, Error> {
     let snapshot = decode(bytes)?;
     validate::document(tx, &snapshot)?;
     if snapshot.session_ref != reference {
@@ -241,6 +315,7 @@ pub(crate) fn inspect_move(
         }
         None => None,
     };
+    let index = compare_index.then(|| MoveIndex::read(&snapshot));
     let source = snapshot.source.ok_or_else(|| {
         refuse(
             "runner_move_source_missing",
@@ -255,7 +330,11 @@ pub(crate) fn inspect_move(
             "the move source has no agent, version, or matching harness",
         ));
     }
-    Ok((source, newest))
+    Ok(MoveInspection {
+        source,
+        newest,
+        index,
+    })
 }
 
 /// Validate and stage the snapshot in the caller's write transaction. No session

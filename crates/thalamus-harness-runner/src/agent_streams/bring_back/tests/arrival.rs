@@ -104,7 +104,7 @@ fn head_binding(project: &Path) -> Binding {
 }
 
 /// The chat as the other computer sends it: another history line, and none of the sends here.
-fn arriving_state(reference: &str) -> Vec<u8> {
+fn arriving_state(reference: &str, entries: &[(&str, &str)]) -> Vec<u8> {
     let mut db = Connection::open_in_memory().unwrap();
     for (_, chain) in crate::store_schema::CHAINS {
         for migration in chain {
@@ -125,12 +125,30 @@ fn arriving_state(reference: &str) -> Vec<u8> {
     ] {
         tx.execute(sql, [reference]).unwrap();
     }
+    index_entries(&tx, reference, "arrived", entries).unwrap();
     let source = crate::runner_snapshot::Source {
         agent_id: MOVED_AGENT.into(),
         harness: PI.into(),
         host_version: PI_VERSION.into(),
     };
     crate::runner_snapshot::snapshot_with_source(&tx, reference, Some(source)).unwrap()
+}
+
+fn index_entries(
+    conn: &Connection,
+    key: &str,
+    line: &str,
+    entries: &[(&str, &str)],
+) -> rusqlite::Result<()> {
+    for (ordinal, (mid, digest)) in entries.iter().enumerate() {
+        conn.execute(
+            "INSERT INTO harness_runner_entry(session_ref,lineage,ordinal,mid,written_at,role,
+                 origin,host_semantic_digest,entry_digest,tag_rendered,raw_bytes)
+             VALUES (?1,?2,?3,?4,100,'user','host',?5,?5,0,1)",
+            params![key, line, i64::try_from(ordinal + 1).unwrap(), mid, digest],
+        )?;
+    }
+    Ok(())
 }
 
 impl Arrival {
@@ -141,6 +159,10 @@ impl Arrival {
     }
 
     async fn with_saved_location(local_file_present: Option<bool>) -> Self {
+        Self::with_index(local_file_present, &[]).await
+    }
+
+    async fn with_index(local_file_present: Option<bool>, incoming: &[(&str, &str)]) -> Self {
         let rig = Rig::streaming(&["pattern"]).await;
         rig.change("pattern", |record| {
             record.launch.agent = Some(MOVED_AGENT.into());
@@ -148,7 +170,7 @@ impl Arrival {
         });
         let key = reference("pattern");
         let journal = json!({"type":"session", "version":3, "id":"native-pattern", "cwd":"/there"});
-        let state = arriving_state(&key);
+        let state = arriving_state(&key, incoming);
         let door = Door::new(rig.door.clone());
         let mut end = rig.door.stream(&key).1.len() as u64;
         for (kind, bytes) in [
@@ -194,6 +216,26 @@ impl Arrival {
         }
         this.receive();
         this
+    }
+
+    fn restored_index(&self, entries: &[(&str, &str)]) {
+        self.rig
+            .f
+            .store
+            .with_conn_fenced(|tx| {
+                let key = reference("pattern");
+                let lineage: String = tx.query_row(
+                    "SELECT json_extract(record,'$.lineage') FROM harness_runner_session WHERE session_ref=?1",
+                    [&key],
+                    |row| row.get(0),
+                )?;
+                tx.execute(
+                    "DELETE FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2",
+                    params![key, lineage],
+                )?;
+                index_entries(tx, &key, &lineage, entries)
+            })
+            .unwrap();
     }
 
     /// [`Self::new`], and the bring-back task has learned that the chat is elsewhere.
@@ -363,6 +405,134 @@ async fn a_move_replaces_the_present_files_of_a_chat_checked_elsewhere() {
     let journal = std::fs::read_to_string(target).unwrap();
     assert!(journal.contains("native-pattern"));
     assert!(!journal.contains("older local copy"));
+}
+
+const MISSING_MESSAGES: &str =
+    "The destination already has messages that aren't in the chat being moved.";
+const RESTORED: [(&str, &str); 2] = [("one", "first-digest"), ("two", "last-digest")];
+
+async fn assert_restored_index(incoming: &[(&str, &str)], accepted: bool) {
+    let this = Arrival::with_index(None, incoming).await;
+    this.rig.work(&this.rig.worker()).await;
+    assert_eq!(this.row().unwrap().state, ELSEWHERE);
+    this.restored_index(&RESTORED);
+    let before = this.records();
+    assert_eq!(
+        this.call("diverged").await.unwrap()["refs"][0]["state"],
+        "at_cut"
+    );
+    let imported = this.call("import").await;
+    if accepted {
+        imported.unwrap();
+        this.call("activate").await.unwrap();
+        assert!(this.row().is_none());
+        assert!(this.target().is_file());
+    } else {
+        let refused = imported.unwrap_err();
+        assert_eq!(refused.code, RefusalCode::LocalAdvanced);
+        assert_eq!(refused.message, MISSING_MESSAGES);
+        assert_eq!(this.records(), before);
+        assert!(!this.target().exists());
+        assert!(!this
+            .journals
+            .root
+            .join("agent-move-staging")
+            .join(CUT)
+            .exists());
+    }
+}
+
+#[tokio::test]
+async fn restored_arrival_requires_the_newest_indexed_message() {
+    assert_restored_index(&RESTORED[..1], false).await;
+    assert_restored_index(&RESTORED, true).await;
+}
+
+#[tokio::test]
+async fn restored_arrival_rejects_the_same_id_with_a_different_digest() {
+    assert_restored_index(&[RESTORED[0], ("two", "different-text")], false).await;
+}
+
+#[tokio::test]
+async fn restored_arrival_rejects_a_fork_before_a_matching_newest_message() {
+    assert_restored_index(&[("one", "a-fork"), RESTORED[1]], false).await;
+}
+
+#[tokio::test]
+async fn restored_arrival_rejects_matching_messages_in_different_ordinals() {
+    assert_restored_index(&[RESTORED[1], RESTORED[0]], false).await;
+}
+
+#[tokio::test]
+async fn restored_arrival_checks_a_message_only_the_native_file_has() {
+    let tail = [("native-only", "digest-of-native-only")];
+    for (incoming, accepted) in [(&[][..], false), (&tail[..], true)] {
+        let this = Arrival::with_index(Some(true), incoming).await;
+        this.rig.work(&this.rig.worker()).await;
+        assert!(this.row().unwrap().held_files);
+        this.restored_index(&[]);
+        *this.rig.f.host.stored_tail.lock().unwrap() = Some((tail[0].0.into(), tail[0].1.into()));
+        this.journals.replace.store(true, SeqCst);
+        let before = this.records();
+        let imported = this.call("import").await;
+        if accepted {
+            imported.unwrap();
+            this.call("activate").await.unwrap();
+            assert!(this.row().is_none());
+            assert_ne!(std::fs::read(this.target()).unwrap(), b"older local copy\n");
+        } else {
+            let refused = imported.unwrap_err();
+            assert_eq!(refused.code, RefusalCode::LocalAdvanced);
+            assert_eq!(refused.message, MISSING_MESSAGES);
+            assert_eq!(this.records(), before);
+            assert_eq!(std::fs::read(this.target()).unwrap(), b"older local copy\n");
+        }
+    }
+}
+
+#[tokio::test]
+async fn backup_restore_ends_imported_arrival_and_another_cut_can_arrive() {
+    let mut this = Arrival::elsewhere().await;
+    this.rig.arrived_once("pattern");
+    let before = this.records();
+    this.call("import").await.unwrap();
+    let staging = this.journals.root.join("agent-move-staging").join(CUT);
+    let parts = this.journals.root.join("closed-history-arriving").join(CUT);
+    std::fs::create_dir_all(&parts).unwrap();
+    std::fs::write(parts.join("sealed-part"), b"not installed").unwrap();
+    assert!(staging.join(reference("pattern")).is_file());
+
+    crate::runner::from_backup::end_open_moves_except(
+        &this.rig.f.store,
+        &this.journals.root,
+        this.rig.f.runner.now(),
+        &BTreeSet::new(),
+    )
+    .unwrap();
+    this.restart();
+    assert!(!staging.exists());
+    assert!(!parts.exists());
+    assert!(!this.target().exists());
+    assert_eq!(this.records(), before);
+    assert_eq!(
+        this.call("activate").await.unwrap_err().code,
+        RefusalCode::CutUnknown
+    );
+
+    let new_cut = "00000000000000000000000000000052";
+    let key = reference("pattern");
+    let end = this.rig.door.stream(&key).1.len() as u64;
+    this.rig.door.seal_for_move(new_cut, &key, end);
+    for op in ["import", "activate"] {
+        let req = Request::decode(
+            &format!("agent_data.{op}"),
+            &json!({"cutId":new_cut, "refs":[{"ref_kind":"pi-session","ref":key}]}),
+        )
+        .unwrap();
+        this.rig.f.runner.agent_data(req).await.unwrap();
+    }
+    assert!(this.target().is_file());
+    assert!(this.row().is_none());
 }
 
 #[tokio::test]
