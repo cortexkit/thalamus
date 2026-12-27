@@ -333,7 +333,8 @@ impl Host for Harness {
         })
     }
     async fn deliver(&self, _: &str, _: DeliveryRequest) -> Result<Receipt, DeliverError> {
-        unreachable!("no prompt goes out in these tests")
+        // These chats have no program behind them that could take a prompt.
+        Err(DeliverError::TransportUnavailable)
     }
     async fn prepare_ids(&self, _: &str, _: DeliveryRequest) -> Result<Receipt, DeliverError> {
         unreachable!("no prompt goes out in these tests")
