@@ -530,7 +530,21 @@ async fn a_chat_that_comes_back_to_where_it_changed_its_program_starts_again() {
         sent["state"] == "pending" || sent["state"] == "active",
         "{sent}"
     );
-    assert_eq!(here.old_messages(border).await, before);
+    let after = here.old_messages(border).await;
+    assert_eq!(after["rows"], before["rows"]);
+    for tag in 0..60 {
+        // How many tokens a part is worth is an estimate that the chat's start may change.
+        let part = |answers: &Value| {
+            let mut entries = answers["tags"][tag].clone();
+            for entry in entries.as_array_mut().into_iter().flatten() {
+                for part in entry["parts"].as_array_mut().unwrap() {
+                    part.as_object_mut().unwrap().remove("tokens");
+                }
+            }
+            entries
+        };
+        assert_eq!(part(&after), part(&before), "tag {}", tag + 1);
+    }
 }
 
 /// The part that the chat goes on writing, once it reaches past `old`.
