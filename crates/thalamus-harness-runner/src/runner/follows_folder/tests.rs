@@ -272,12 +272,9 @@ async fn follows_folder_same_send_id_replays_a_direct_refusal_after_the_folder_a
         refused.detail,
         Some(json!(WorkdirMissingDetail::new(path.to_str().unwrap())))
     );
-    record_vector(
-        "direct-refusal.error.json",
-        &json!({"code": refused.code,
-        "message": refused.message, "detail": refused.detail}),
-        dir.path(),
-    );
+    let told = json!(refused);
+    assert_eq!(told["detail"]["causes"][0]["code"], "folder_missing");
+    record_vector("direct-refusal.error.json", &told, dir.path());
     assert!(f
         .runner
         .session(&binding.session_ref().unwrap())

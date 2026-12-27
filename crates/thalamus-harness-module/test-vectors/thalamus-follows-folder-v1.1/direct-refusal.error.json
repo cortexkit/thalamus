@@ -1,6 +1,17 @@
 {
   "code": "invalid_params",
   "detail": {
+    "causes": [
+      {
+        "code": "folder_missing",
+        "group": "not_found",
+        "module": "llm-runner",
+        "started": "unknown",
+        "values": {
+          "folder": "/example/follows-folder/project"
+        }
+      }
+    ],
     "field": "scope",
     "path": "/example/follows-folder/project",
     "problem": "workdir_missing"
