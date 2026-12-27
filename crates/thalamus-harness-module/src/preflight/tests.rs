@@ -11,6 +11,25 @@ use std::time::Instant;
 #[cfg(unix)]
 use thalamus_harness::process_identity::signal_process;
 
+/// Pause a process, and return once it stands still. The signal's sender doesn't wait for that:
+/// a process on another processor can still answer a request that was sent after the signal.
+#[cfg(unix)]
+fn pause(process: &thalamus_harness::process_identity::ProcessIdentity) {
+    assert!(matches!(signal_process(process, libc::SIGSTOP), Ok(true)));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let listed = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &process.pid.to_string()])
+            .output()
+            .unwrap();
+        if listed.stdout.trim_ascii().starts_with(b"T") {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{process:?}: {listed:?}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 fn descriptor(store: &Path) -> StorageDescriptor {
     StorageDescriptor {
         module_id: crate::MODULE_ID.into(),
@@ -372,7 +391,7 @@ async fn a_holder_this_build_cant_serve_refuses_live_or_paused_and_a_gone_one_ne
     #[cfg(unix)]
     {
         let holder = launched.record.holder.identity.clone();
-        assert!(matches!(signal_process(&holder, libc::SIGSTOP), Ok(true)));
+        pause(&holder);
         let started = Instant::now();
         let paused = check_holders(&dir, &this_build, &secrets, Duration::from_millis(800)).await;
         assert!(matches!(signal_process(&holder, libc::SIGCONT), Ok(true)));
@@ -414,7 +433,7 @@ async fn the_preflight_waits_on_every_holder_at_once() {
         second.record.holder.identity.clone(),
     ];
     for holder in &paused {
-        assert!(matches!(signal_process(holder, libc::SIGSTOP), Ok(true)));
+        pause(holder);
     }
     let started = Instant::now();
     let problems = check_holders(
@@ -446,7 +465,7 @@ async fn a_holder_silent_at_the_preflight_isnt_waited_on_again_at_adoption() {
     let data = tempfile::tempdir().unwrap();
     let mut first = held(data.path(), "first", &[]);
     let holder = first.record.holder.identity.clone();
-    assert!(matches!(signal_process(&holder, libc::SIGSTOP), Ok(true)));
+    pause(&holder);
     let compat = Compat::this_build();
     let wait = Duration::from_secs(2);
     let secrets = crate::module_secrets::Secrets::stand_in_for(&[&first]);
