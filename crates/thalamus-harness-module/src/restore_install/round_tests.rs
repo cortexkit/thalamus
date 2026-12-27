@@ -128,6 +128,155 @@ fn payer(data: &Path) -> (i64, String) {
     (rows, crate::payer::store::incarnation(&store).unwrap())
 }
 
+fn write_bills(
+    store: &cortexkit_store::SqliteStore,
+    clock: &thalamus_high_water::HighWater,
+    who: &str,
+    count: usize,
+) {
+    use crate::payer::{report::Row, store};
+    store::declare(store, "pi", who, Some(who), 99).unwrap();
+    let rows = (1..=count).map(|n| serde_json::from_value::<Row>(json!({
+        "attempt_id": format!("{who}-{n}"), "harness": "pi", "session": who,
+        "request_kind": "main", "step_ref": format!("step-{n}"), "provider": "provider",
+        "model": who, "charge_basis": "api", "auth_selection": "login", "account_ref": "account",
+        "outcome": "success", "provider_request_id": format!("request-{n}"),
+        "provider_response_id": format!("response-{n}"), "admission_id": "admission", "run_id": "run",
+        "turn_id": "turn", "usage_json": format!("{{\"usage\":{{\"input\":{n}}}}}")
+    })).unwrap()).collect::<Vec<_>>();
+    assert_eq!(store::insert(store, clock, &rows, 123).unwrap().new, count);
+}
+
+/// Compare every stored billing field except the sequence the destination assigns.
+fn bills(store: &cortexkit_store::SqliteStore) -> Vec<String> {
+    store
+        .with_read(|db| {
+            db.prepare(
+                "SELECT json_array(attempt_id, harness, session, request_kind, step_ref,
+            recorded_at_ms, provider, model, charge_basis, auth_selection, account_ref, outcome,
+            provider_request_id, provider_response_id, usage_json, admission_id, run_id, turn_id)
+            FROM payer_record ORDER BY seq",
+            )?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect()
+        })
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn payer_rows_survive_restore_and_undo() {
+    crate::runner_assembly::use_for_stand_in();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let door = Arc::new(StandInDoor::uploading());
+    let old = old_computer(&elsewhere.path().join("streamed.jsonl"), &door).await;
+    let folder = elsewhere.path().join("restored");
+    let open = |path: &Path| crate::payer::store::open(&crate::payer::store::path(path)).unwrap();
+    let old_bills = {
+        let (store, clock) = open(old._dir.path());
+        write_bills(&store, &clock, "backup", 3);
+        bills(&store)
+    };
+    back_up(old._dir.path(), &folder);
+    drop(old);
+
+    let here = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+    let data = here.path();
+    {
+        let (_store, ledger, _) = crate::wire::open_ledger(&retention_ack(data)).unwrap();
+        ledger
+            .lock()
+            .unwrap()
+            .high_water()
+            .unwrap()
+            .close()
+            .unwrap();
+    }
+    let (here_bills, incarnation) = {
+        let (store, clock) = open(data);
+        write_bills(&store, &clock, "here", 2);
+        crate::payer::store::declare(&store, "pi", "not-billed-yet", Some("owner"), 98).unwrap();
+        clock.close().unwrap();
+        (
+            bills(&store),
+            crate::payer::store::incarnation(&store).unwrap(),
+        )
+    };
+    let before = snapshot(data);
+    assert_eq!(restore(&[folder.as_ref(), "--check".as_ref()], data), 0);
+    let non_lease = |mut files: std::collections::BTreeMap<PathBuf, Option<Vec<u8>>>| {
+        files.retain(|path, _| path.extension().is_none_or(|ext| ext != "lease"));
+        files
+    };
+    assert_eq!(non_lease(snapshot(data)), non_lease(before));
+    assert_eq!(restore(&[folder.as_ref()], data), 0);
+    let undo = std::fs::read_dir(data.join("restore-undo"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let cutoff: Value =
+        serde_json::from_slice(&std::fs::read(undo.join("PLACED")).unwrap()).unwrap();
+    assert_eq!(cutoff["payer_seq"], 3);
+
+    let later = {
+        let (store, clock) = open(data);
+        let combined = [old_bills, here_bills.clone()].concat();
+        assert_eq!(bills(&store), combined, "both sides' bills were kept once");
+        assert!(!data.join("payer/carried").exists());
+        assert_eq!(
+            store
+                .with_read(|db| {
+                    db.query_row(
+                        "SELECT owner_principal, declared_at_ms FROM payer_session WHERE session='not-billed-yet'",
+                        [], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+                    )
+                })
+                .unwrap(),
+            ("owner".into(), 98)
+        );
+        write_bills(&store, &clock, "after-restore", 2);
+        clock.close().unwrap();
+        bills(&store).split_off(combined.len())
+    };
+    assert_eq!(restore(&["--undo".as_ref(), undo.as_ref()], data), 0);
+    let expected = [here_bills, later].concat();
+    let (store, clock) = open(data);
+    assert_eq!(
+        bills(&store),
+        expected,
+        "undo keeps only this computer's bills"
+    );
+    let mut declared: Vec<_> = crate::payer::store::sessions(&store)
+        .unwrap()
+        .into_iter()
+        .map(|(_, session)| session)
+        .collect();
+    declared.sort_unstable();
+    assert_eq!(
+        declared,
+        ["after-restore", "here", "not-billed-yet"],
+        "undo leaves backup-only declarations behind"
+    );
+    assert_eq!(
+        crate::payer::store::incarnation(&store).unwrap(),
+        incarnation
+    );
+    assert_eq!(
+        crate::payer::store::delete_read(&store, 124 + crate::payer::store::GRACE_MS, |_, _| true)
+            .unwrap(),
+        0
+    );
+    clock.close().unwrap();
+    drop(store);
+    drop(clock);
+    assert_eq!(
+        bills(&open(data).0),
+        expected,
+        "another start cannot reimport bills"
+    );
+}
+
 fn producer(f: &Fixture, door: &Arc<StandInDoor>) -> Driver {
     Driver::new(Parts {
         store: f.store.clone(),

@@ -13,7 +13,7 @@ use cortexkit_restore::run::{Phase, RestoreRunReply, Step};
 use std::path::{Path, PathBuf};
 
 /// What the service's step says about the files.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Allowed {
     /// The module's data folder, when the service names its storage.
     pub data: Option<PathBuf>,

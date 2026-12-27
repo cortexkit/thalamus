@@ -55,8 +55,8 @@ depends on what this computer has:
 | The data directory | What `restore` does |
 |---|---|
 | The store the backup was made of, or no store and no `store.high-water` | Places the backup, keeping chats created since it was made. For chats on both sides, the backup wins. If the removals journal is missing, the backup's is put in place first. Without a store, the backup's `payer/` is placed too |
-| Another readable store | Places the backup and carries the chats from this computer into it. If both stores have a chat, the copy here wins unless it was left behind by a move and the backup's was not |
-| An unreadable store | `--here` names it as `{"what": "unreadable"}`. Its files go into the undo folder only with the person's yes: in a run of the service the confirmed plan has to name it (otherwise `plan_changed`), by hand it needs `--replace` (otherwise `would_delete`) |
+| Another readable store | Places the backup and carries this computer's chats and billing rows into it. If both stores have a chat, the copy here wins unless it was left behind by a move and the backup's was not |
+| An unreadable store | `--here` names it as `{"what": "unreadable"}`. Its files go into the undo folder only with the person's yes: in a run of the service the confirmed plan has to name it (otherwise `plan_changed`), by hand it needs `--replace` (otherwise `would_delete`). Billing records that can't be read are always refused (`here_unreadable`), since nobody can say what they held |
 
 The new files are staged and checked beside the live ones and placed by renames, all of
 them or none. A file `PLACING` in the undo folder says what was going to move, so that the
@@ -79,8 +79,9 @@ ours, or one path inside another) refuses the description.
 
 `--undo` puts the files of an undo folder back and moves what is there now into an undo
 folder of its own, for a module that isn't well after a restore. For a caller-named folder
-that is `taken-back/` inside it; one from an earlier try keeps its files as `taken-back-1`. It never opens the
-store files that are currently in the data folder (the module may have converted them).
+that is `taken-back/` inside it; one from an earlier try keeps its files as `taken-back-1`. It reads only the payer
+store in the data folder, to carry back bills written since placement. If that store can't be read, undo warns
+and continues; the files are still kept in the undo folder.
 For our own undo folders it has the guards of before: it refuses a folder that isn't
 an undo folder of this data directory (`undo_folder_unknown`), one whose files went
 back already (`undo_folder_used`), and one that lacks a file (`undo_folder_incomplete`).

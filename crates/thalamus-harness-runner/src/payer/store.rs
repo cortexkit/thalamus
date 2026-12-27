@@ -16,6 +16,8 @@ use std::{
 };
 use thalamus_high_water::{HighWater, Scrub};
 
+mod carried;
+
 pub const NAMESPACE: &str = "payer";
 pub(crate) const VERSION: u32 = 2;
 
@@ -201,6 +203,7 @@ pub(super) fn open_configured(
         tracing::warn!(target: "payer", path = %path.display(), report = ?handle.report(),
             "payer store restored from an older copy, or its restore check found an anomaly");
     }
+    carried::take_over(directory, &store, &handle, paid_credits);
     Ok((store, handle))
 }
 
@@ -216,11 +219,7 @@ fn repair(tx: &Transaction<'_>, scrub: &Scrub) -> rusqlite::Result<()> {
          ON CONFLICT(key) DO UPDATE SET value=excluded.value",
         [],
     )?;
-    tx.execute(
-        "INSERT INTO payer_meta(key, value) VALUES (?1, ?2)
-         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-        params![RESTORED_AT, crate::now().0.to_string()],
-    )?;
+    set_restored_at(tx, crate::now().0 as i64)?;
     let seq: Option<i64> = tx
         .query_row(
             "SELECT seq FROM sqlite_sequence WHERE name='payer_record'",
@@ -235,6 +234,15 @@ fn repair(tx: &Transaction<'_>, scrub: &Scrub) -> rusqlite::Result<()> {
             [i64::try_from(raised).unwrap_or(i64::MAX)],
         )?;
     }
+    Ok(())
+}
+
+fn set_restored_at(tx: &Transaction<'_>, now_ms: i64) -> rusqlite::Result<()> {
+    tx.execute(
+        "INSERT INTO payer_meta(key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        params![RESTORED_AT, now_ms.to_string()],
+    )?;
     Ok(())
 }
 
@@ -271,6 +279,20 @@ pub fn declare(
         Ok(())
     })?;
     Ok(())
+}
+
+fn keep_declaration(
+    tx: &Transaction<'_>,
+    harness: &str,
+    session: &str,
+    owner: Option<&str>,
+    at_ms: i64,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "INSERT INTO payer_session(harness, session, owner_principal, declared_at_ms)
+         VALUES (?1, ?2, ?3, ?4) ON CONFLICT(harness, session) DO NOTHING",
+        params![harness, session, owner, at_ms],
+    )
 }
 
 /// What [`insert`] did with the rows it was given.
@@ -317,12 +339,47 @@ pub(super) fn insert_configured(
     now_ms: u64,
     paid_credits: bool,
 ) -> Result<Inserted, crate::Error> {
+    write_rows(
+        store,
+        high_water,
+        rows.iter().map(|row| WriteRow {
+            row,
+            recorded_at_ms: now_ms as i64,
+            declaration: None,
+            provider_paid_credits: None,
+        }),
+        paid_credits,
+        None,
+    )
+}
+
+struct WriteRow<'a> {
+    row: &'a Row,
+    recorded_at_ms: i64,
+    declaration: Option<&'a carried::Declaration>,
+    provider_paid_credits: Option<bool>,
+}
+
+fn write_rows<'a>(
+    store: &SqliteStore,
+    high_water: &HighWater,
+    rows: impl Iterator<Item = WriteRow<'a>> + Clone,
+    paid_credits: bool,
+    restored_at_ms: Option<i64>,
+) -> Result<Inserted, crate::Error> {
     let mut failure = None;
     let mut reused = Vec::new();
     let written = store.with_conn_fenced(|tx| {
         let mut written = 0;
         reused.clear();
-        for row in rows {
+        for WriteRow { row, recorded_at_ms, declaration, provider_paid_credits } in rows.clone() {
+            if restored_at_ms.is_some() && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM payer_record WHERE attempt_id=?1)",
+                [&row.attempt_id],
+                |r| r.get::<_, bool>(0),
+            )? {
+                continue;
+            }
             let new = tx.execute(
                 "INSERT OR IGNORE INTO payer_record(attempt_id, harness, session, request_kind,
                     step_ref, recorded_at_ms, provider, model, charge_basis, auth_selection,
@@ -335,7 +392,7 @@ pub(super) fn insert_configured(
                     row.session,
                     row.request_kind,
                     row.step_ref,
-                    now_ms as i64,
+                    recorded_at_ms,
                     row.provider,
                     row.model,
                     row.charge_basis,
@@ -353,14 +410,20 @@ pub(super) fn insert_configured(
             written += new;
             if new == 0 {
                 reused.extend(other_request(tx, row)?);
-            } else if paid_credits && row.paid_credits {
+            } else if paid_credits && (row.paid_credits || provider_paid_credits.is_some()) {
                 tx.execute(
-                    "UPDATE payer_record SET paid_credits=1 WHERE seq=?1",
-                    [tx.last_insert_rowid()],
+                    "UPDATE payer_record SET paid_credits=?1, provider_paid_credits=?2 WHERE seq=?3",
+                    params![row.paid_credits.then_some(1), provider_paid_credits, tx.last_insert_rowid()],
                 )?;
+            }
+            if let Some(session) = declaration.filter(|_| new > 0) {
+                keep_declaration(tx, &row.harness, &row.session, session.owner.as_deref(), session.at_ms)?;
             }
         }
         if written > 0 {
+            if let Some(at) = restored_at_ms {
+                set_restored_at(tx, at)?;
+            }
             if let Err(error) = high_water.admit(tx, ROWS.name, written as u64) {
                 failure = Some(error);
                 return Err(rusqlite::Error::InvalidQuery);

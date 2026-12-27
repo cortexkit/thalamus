@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::restore_install::command::{self, Entries};
+use crate::restore_install::here_store;
 use cortexkit_restore::folder::{restore_json_sha256, FolderEntry, Handoff};
 use serde_json::{json, Value};
 use std::cell::RefCell;
@@ -91,15 +92,27 @@ fn answer(phase: &str, data: &Path, folder: Option<&Path>, undo: Option<&Path>) 
         "plan_sha256": digest(&plan), "plan": plan, "step": step})
 }
 
-/// Run the command with `reply` as the service's answer.
+/// Run the command with `reply` as the service's answer, however often it is asked.
 fn call(default_dir: &Path, reply: Result<Value, String>, args: &[&std::ffi::OsStr]) -> i32 {
-    let asked = RefCell::new(Vec::new());
+    call_with(default_dir, &[reply], args).0
+}
+
+/// The service gives `replies` one after the other and then repeats the last. Answers the exit
+/// code and how often it was asked.
+fn call_with(
+    default_dir: &Path,
+    replies: &[Result<Value, String>],
+    args: &[&std::ffi::OsStr],
+) -> (i32, usize) {
+    let asked = RefCell::new(0);
     let ask = |run: &str| {
-        asked.borrow_mut().push(run.to_owned());
-        reply.clone()
+        assert_eq!(run, RUN);
+        *asked.borrow_mut() += 1;
+        replies[(*asked.borrow() - 1).min(replies.len() - 1)].clone()
     };
     let module = Module {
         ask_run: Some(&ask),
+        confirm: None,
         ..whole_module(default_dir)
     };
     let mut args: Vec<OsString> = args.iter().map(OsString::from).collect();
@@ -107,8 +120,8 @@ fn call(default_dir: &Path, reply: Result<Value, String>, args: &[&std::ffi::OsS
     let code = command::run(&module, &ENTRIES, "usage", args, |_| {
         Ok(Some(b"{}".to_vec()))
     });
-    assert_eq!(*asked.borrow(), [RUN], "asked once, about this run");
-    code
+    let asked = *asked.borrow();
+    (code, asked)
 }
 
 struct Rig {
@@ -205,6 +218,90 @@ fn without_the_services_yes_nothing_is_touched() {
     assert_same(&snapshot(rig.root.path()), &before, "another undo folder");
 }
 
+/// Copying can take minutes, in which the service may have ended the run or gone on.
+#[test]
+fn the_service_is_asked_once_more_before_the_first_file_moves() {
+    let rig = rig();
+    let (folder, undo) = (rig.folder.as_path(), rig.undo.as_path());
+    let place = || answer("place", &rig.data, Some(folder), Some(undo));
+    let mut stopped = place();
+    stopped["state"] = json!("stopped");
+    let mut elsewhere = place();
+    elsewhere["step"]["undo"] = json!(rig.root.path().join("another"));
+    let gone = || Err("connection refused".to_owned());
+    let before = exchanged(rig.root.path());
+    for second in [Ok(stopped), Ok(elsewhere), gone()] {
+        let replies = [Ok(place()), second];
+        let placed = call_with(&rig.data, &replies, &[folder.as_os_str()]);
+        assert_eq!(placed, (1, 2));
+        assert_same(&exchanged(rig.root.path()), &before, "not placed");
+    }
+    let check = answer("check", &rig.data, Some(folder), Some(undo));
+    let args = [folder.as_os_str(), "--check".as_ref()];
+    assert_eq!(call_with(&rig.data, &[Ok(check)], &args), (0, 1));
+
+    let placed = call_with(&rig.data, &[Ok(place())], &[folder.as_os_str()]);
+    assert_eq!(placed, (0, 2));
+    let after = exchanged(rig.root.path());
+    let back = answer("undo", &rig.data, None, Some(undo));
+    let args = ["--undo".as_ref(), undo.as_os_str()];
+    let replies = [Ok(back.clone()), gone()];
+    assert_eq!(call_with(&rig.data, &replies, &args), (1, 2));
+    assert_same(&exchanged(rig.root.path()), &after, "not undone");
+    assert_eq!(call_with(&rig.data, &[Ok(back)], &args), (0, 2));
+}
+
+/// The service asks what is here before it stops the module, which goes on writing.
+#[test]
+fn a_store_is_read_beside_the_module_that_has_it_open() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("running");
+    std::fs::create_dir(&data).unwrap();
+    let (store, handle) = open_journaled(&data);
+    allocate(&store, &handle, "x");
+    let path = data.join("store.db");
+    let log = std::fs::metadata(data.join("store.db-wal")).unwrap().len();
+    assert!(log > 0, "the newest rows lie in the log alone");
+
+    let sessions = |db: &rusqlite::Connection| -> i64 {
+        db.query_row("SELECT count(*) FROM demo_counter", [], |row| row.get(0))
+            .unwrap()
+    };
+    let here = here_store::open(&path).unwrap();
+    assert_eq!(sessions(&here.db), 1);
+    allocate(&store, &handle, "y");
+    assert_eq!(sessions(&here.db), 2, "it isn't a copy");
+    drop(here);
+
+    // A stop without a clean close leaves the log behind, and nobody who may read it.
+    let left = root.path().join("left");
+    std::fs::create_dir(&left).unwrap();
+    for end in ["", "-wal"] {
+        let name = format!("store.db{end}");
+        std::fs::copy(data.join(&name), left.join(&name)).unwrap();
+    }
+    let before = snapshot(&left);
+    let here = here_store::open(&left.join("store.db")).unwrap();
+    assert_eq!(sessions(&here.db), 2);
+    drop(here);
+    assert_same(&snapshot(&left), &before, "looking changes nothing");
+
+    std::fs::remove_file(left.join("store.db-wal")).unwrap();
+    std::fs::write(left.join("store.db"), b"damaged").unwrap();
+    assert!(here_store::open(&left.join("store.db")).is_err());
+}
+
+/// Spending records may not be put aside unread, and the person hears it before they say yes.
+#[test]
+fn unreadable_billing_records_are_refused_before_anybody_confirms() {
+    let rig = rig();
+    std::fs::write(rig.data.join("payer/payer.db"), b"damaged").unwrap();
+    let before = exchanged(rig.root.path());
+    let here = answer("here", &rig.data, None, None);
+    assert_eq!(call(&rig.data, Ok(here), &["--here".as_ref()]), 1);
+    assert_same(&exchanged(rig.root.path()), &before, "--here only looks");
+}
+
 /// Nobody can say what an unreadable store holds, so the plan names it and the person says yes
 /// to that.
 #[test]
@@ -247,24 +344,41 @@ fn a_placement_that_was_cut_off_and_undone_can_be_tried_again() {
         restored.backup.undo_dir = Some(undo.clone());
 
         let cut = take_over(&new, &restored, Fault::CrashAfterRename(cuts)).0;
+        if cut.is_ok() {
+            let db = rusqlite::Connection::open(new.join("payer/payer.db")).unwrap();
+            db.execute(
+                "INSERT INTO payer_record(row) VALUES ('billed after restore')",
+                [],
+            )
+            .unwrap();
+        }
         let back = restore_install::undo(
             &whole_module(&new),
             &new,
             &undo,
             &mut Seen::default(),
             Fault::None,
+            &restore_install::progress::silent(),
         );
         back.unwrap();
         assert_same(&exchanged(&new), &before, &format!("undone, cut {cuts}"));
 
         take_over(&new, &restored, Fault::None).0.unwrap().unwrap();
         assert_eq!(whose(&new), owned(&["a", "x"], "old"), "{cuts}");
+        if cut.is_ok() {
+            assert!(
+                carried(&new).contains(&(1, "old,billed after restore".into())),
+                "the retry must keep the bills that were still pending after the first undo"
+            );
+        }
         go_back(&new, &undo, Fault::None).unwrap();
         assert_same(&exchanged(&new), &before, &format!("undone again {cuts}"));
         assert_eq!(whose(&undo.join("taken-back")), owned(&["a", "x"], "old"));
         if cut.is_ok() {
             // The first try was whole, so its undo took files back as well. They are kept.
-            assert_eq!(whose(&undo.join("taken-back-1")), owned(&["a", "x"], "old"));
+            let mut first = owned(&["a", "x"], "old");
+            first.2 = "old,billed after restore".into();
+            assert_eq!(whose(&undo.join("taken-back-1")), first);
             break;
         }
     }

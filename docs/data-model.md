@@ -331,6 +331,18 @@ deletion rule below.
   advances an existing `payer_record` SQLite sequence. A copy made before the first payer
   row has no sequence to advance; readers must key their cursor by incarnation and
   sequence. A copy with no loss keeps its incarnation.
+- **Restore and undo.** A restore from another computer sets aside this computer's payer store
+  and stages a SQLite snapshot of it, including committed WAL rows, beside the restored payer
+  database. The undo record keeps the highest billing sequence in the backup; undo stages a
+  snapshot with that cutoff, so only bills written after placement are taken back. A repair
+  from this store's own backup leaves the payer store alone. Pending snapshots also travel
+  with each exchange under `payer/carried/<number>/`, each with `payer.db` and `from.json`.
+  At startup the payer writer takes them in order, preserving timestamps and assigning new
+  sequences only to unseen attempt IDs. A full placement keeps declarations even for sessions
+  without bills; an undo carries declarations only for the bills it takes back. It gives imported rows
+  a fresh pruning grace period without changing the incarnation, and removes each snapshot
+  only after its rows commit. An unreadable snapshot is left for inspection and does not stop
+  the module from starting.
 - **Sessions.** `payer_session` is written for the hosts the module configuration's
   `payer.declare` names ([module surface](module-surface.md#21-configuration);
   `claude_code`, `opencode`, and `pi` by default): right after the commit of the runner

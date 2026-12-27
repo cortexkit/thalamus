@@ -54,6 +54,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub mod command;
+pub(crate) mod here_store;
+mod payer_carry;
 mod placing;
 pub mod progress;
 mod service_run;
@@ -108,6 +110,18 @@ pub const PAYER_DIR: &str = "payer";
 /// The payer store's file inside [`PAYER_DIR`].
 pub const PAYER_FILE: &str = "payer.db";
 
+pub use payer_carry::{pending_payer_carries, PayerCarry, PAYER_CARRIED};
+
+/// Check the payer records without writing the live store or its journals.
+pub fn check_payer_here(module: &Module<'_>, dir: &Path) -> Result<(), Refusal> {
+    match &module.payer {
+        Some(companion) => {
+            payer_carry::check_here(&dir.join(PAYER_DIR).join(PAYER_FILE), companion)
+        }
+        None => Ok(()),
+    }
+}
+
 /// The journal files SQLite may keep beside a database. A restored file with any of
 /// them beside it is not the plain file Engram produces, and its contents are not
 /// the file's alone.
@@ -133,6 +147,7 @@ pub struct CarryFiles<'a> {
 }
 
 /// What a binary tells the command about its own store.
+#[derive(Clone)]
 pub struct Module<'a> {
     /// The binary's name, used in every printed line.
     pub binary: &'a str,
@@ -182,6 +197,10 @@ pub struct Module<'a> {
     /// is none. `None` refuses every call with `--run`.
     #[allow(clippy::type_complexity)]
     pub ask_run: Option<&'a dyn Fn(&str) -> Result<serde_json::Value, String>>,
+    /// Asked before the exchange, after the new files are staged. A refusal discards staging.
+    /// `restore --run` sets it itself, so a binary leaves it `None`.
+    #[allow(clippy::type_complexity)]
+    pub confirm: Option<&'a dyn Fn() -> Result<(), Refusal>>,
 }
 
 /// Counts the chats in a store opened read-only, also one of an older schema. The second
@@ -189,6 +208,7 @@ pub struct Module<'a> {
 pub type CountChats = fn(&Connection, bool) -> rusqlite::Result<u64>;
 
 /// Another SQLite store of the module, which travels with its main one.
+#[derive(Clone)]
 pub struct Companion<'a> {
     /// The namespace its owner row names, under the module's own id.
     pub namespace: &'a str,
@@ -349,6 +369,8 @@ pub enum Refusal {
     HostsMayBeAlive(String),
     /// Nobody can say what a store that can't be read held.
     HereUnreadable(String),
+    /// Spending records may not be set aside as unreadable chats can be.
+    PayerUnreadable(String),
     /// The folder doesn't hold this module's store as the backup service restores it.
     BackupWithoutStore(String),
     /// The backup's own description can't be read, or describes another module's.
@@ -406,7 +428,7 @@ impl Refusal {
             Self::RemovalsHandlerRequired => "removals-handler-required",
             Self::ModuleRunning(_) => "module-running",
             Self::HostsMayBeAlive(_) => "hosts-may-be-alive",
-            Self::HereUnreadable(_) => "here_unreadable",
+            Self::HereUnreadable(_) | Self::PayerUnreadable(_) => "here_unreadable",
             Self::BackupWithoutStore(_) => "backup-without-store",
             Self::BackupDescriptionUnreadable(_) => "backup-description-unreadable",
             Self::UndoFolderUnknown(_) => "undo-folder-unknown",
@@ -471,6 +493,7 @@ impl fmt::Display for Refusal {
             Self::ModuleRunning(detail) => write!(f, "the module holds its store; stop it first ({detail})"),
             Self::HostsMayBeAlive(detail) => f.write_str(detail),
             Self::HereUnreadable(detail) => write!(f, "the live store can't be read: {detail}"),
+            Self::PayerUnreadable(detail) => write!(f, "{detail}"),
             Self::BackupWithoutStore(detail) | Self::BackupDescriptionUnreadable(detail) => {
                 f.write_str(detail)
             }
@@ -799,6 +822,7 @@ fn run(
         let store = incoming.join(STORE_FILE);
         let journal = journal.as_ref().unwrap_or(&lease);
         stage(module, journal, &request.scratch, &store, dir, reporter)?;
+        let mut payer_seq = None;
         if let Some(backup) = backup {
             // Counted again: the removals journal may have taken chats out of the copy.
             seen.comes_back = count_chats(module, open_read_only(&store), true);
@@ -809,6 +833,24 @@ fn run(
                 create_private_dir(&incoming.join(PAYER_DIR))?;
                 copy_file(from, &incoming.join(PAYER_DIR).join(PAYER_FILE), reporter)?;
                 sync_dir(&incoming.join(PAYER_DIR))?;
+            }
+            if let Some(companion) = module
+                .payer
+                .as_ref()
+                .filter(|_| scope.whole || (scope.payer && backup.payer.is_some()))
+            {
+                let payer = incoming.join(PAYER_DIR);
+                payer_seq = Some(payer_carry::staged_seq(&payer)?);
+                let copied = payer_carry::stage(
+                    &dir.join(PAYER_DIR),
+                    &payer,
+                    &incoming,
+                    0,
+                    Some(companion),
+                    reporter,
+                    &mut Vec::new(),
+                )?;
+                seen.needs_bytes = seen.needs_bytes.map(|n| n + copied);
             }
         }
         let mut bytes = marker(&store)?;
@@ -859,10 +901,15 @@ fn run(
             write_marker(&incoming, RESTORE_FROM_BACKUP, &bytes)?;
         }
         sync_dir(&incoming)?;
-        Ok(incoming)
+        if !backup.is_some_and(|backup| backup.check) {
+            if let Some(confirm) = module.confirm {
+                confirm()?;
+            }
+        }
+        Ok((incoming, payer_seq))
     })();
-    let incoming = match staged {
-        Ok(incoming) if !backup.is_some_and(|backup| backup.check) => incoming,
+    let (incoming, payer_seq) = match staged {
+        Ok(staged) if !backup.is_some_and(|backup| backup.check) => staged,
         done => {
             if caller_undo.is_some() {
                 placing::clean_incoming(&undo);
@@ -885,6 +932,7 @@ fn run(
         })
         .collect();
     let mut plan = placing::Plan::new(dir, &leaving, &incoming, None);
+    plan.payer_seq = payer_seq;
     plan.kept_for = found.id.map(|(id, _)| id).filter(|_| !scope.whole);
     if let Some(folder) = caller_undo {
         placing::write_caller(folder)?;
@@ -1003,14 +1051,15 @@ pub enum UndoOutcome {
 /// change places with what is there now, which gets an undo folder of its own. For a module
 /// that isn't well after a restore, so the copies themselves are not judged here.
 ///
-/// Never opens the files that are in place in `dir`: the module may have converted them
-/// since, and `--undo` only moves files.
+/// The module may have converted the files in `dir` since. Only the payer store is
+/// read, to keep billing rows made since placement.
 pub fn undo(
     module: &Module<'_>,
     dir: &Path,
     folder: &Path,
     seen: &mut Seen,
     fault: Fault,
+    reporter: &progress::SharedReporter,
 ) -> Result<UndoOutcome, Refusal> {
     let live = dir.join(STORE_FILE);
     if !dir.is_dir() {
@@ -1025,7 +1074,7 @@ pub fn undo(
         check_placement(dir)?;
     }
     if !placing::in_undo_root(dir, folder) {
-        return undo_external(module, dir, folder, seen, fault);
+        return undo_external(module, dir, folder, seen, fault, reporter);
     }
 
     let completed = placing::recover(module.binary, dir, None)?;
@@ -1056,16 +1105,37 @@ pub fn undo(
     let kept_for = kept_for_of_undo(module, dir, folder, &earlier)?;
     seen.comes_back = count(&folder.join(STORE_FILE));
     seen.here_now = None;
-    // The way back only moves files.
-    seen.needs_bytes = Some(0);
+    let payer_seq = prepare_undo(module, dir, folder, &earlier, seen, reporter)?;
     let undo = create_undo_dir(dir)?;
     let leaving: Vec<&str> = earlier.names.iter().map(String::as_str).collect();
     let name = folder.file_name().expect("checked above").to_string_lossy();
     let mut plan = placing::Plan::new(dir, &leaving, folder, Some(name.into_owned()));
+    plan.payer_seq = payer_seq;
     plan.kept_for = kept_for;
     placing::place(dir, &undo, &plan, fault)?;
     placing::clear_pointer(dir);
     Ok(UndoOutcome::Undone(placed(dir, undo, plan, None)))
+}
+
+fn prepare_undo(
+    module: &Module<'_>,
+    dir: &Path,
+    folder: &Path,
+    earlier: &placing::Plan,
+    seen: &mut Seen,
+    reporter: &progress::SharedReporter,
+) -> Result<Option<i64>, Refusal> {
+    let staged = payer_carry::stage_undo(dir, folder, earlier, reporter);
+    if let Some(confirm) = module.confirm {
+        if let Err(error) = confirm() {
+            if let Some(staged) = staged {
+                staged.discard();
+            }
+            return Err(error);
+        }
+    }
+    seen.needs_bytes = Some(staged.as_ref().map_or(0, |staged| staged.bytes));
+    Ok(staged.and_then(|staged| staged.payer_seq))
 }
 
 /// Refuse when another store may have taken this store's place and companion files
@@ -1103,6 +1173,7 @@ fn undo_external(
     folder: &Path,
     seen: &mut Seen,
     fault: Fault,
+    reporter: &progress::SharedReporter,
 ) -> Result<UndoOutcome, Refusal> {
     // Other interrupted exchanges settle under the lease; `folder` is read below in
     // the exact state the cut left it in.
@@ -1159,7 +1230,7 @@ fn undo_external(
         let kept_for = kept_for_of_undo(module, dir, folder, &earlier)?;
         seen.comes_back = count(&folder.join(STORE_FILE));
         seen.here_now = None;
-        seen.needs_bytes = Some(0);
+        let payer_seq = prepare_undo(module, dir, folder, &earlier, seen, reporter)?;
         let own = placing::is_caller_undo(folder);
         let undo = if own {
             placing::taken_back(folder)?
@@ -1171,6 +1242,7 @@ fn undo_external(
             .map(|path| path.to_string_lossy().into_owned())
             .unwrap_or_else(|_| folder.to_string_lossy().into_owned());
         let mut plan = placing::Plan::new(dir, &leaving, folder, Some(takes_back));
+        plan.payer_seq = payer_seq;
         plan.kept_for = kept_for;
         if own {
             // It lies outside the data folder, where a start wouldn't find a cut-off undo.

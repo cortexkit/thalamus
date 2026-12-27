@@ -48,6 +48,7 @@ fn module(default_dir: &Path) -> Module<'static> {
         migrate: &migrate,
         check_placement: None,
         ask_run: None,
+        confirm: None,
         removals: None,
         chats: None,
         carry: None,

@@ -66,6 +66,10 @@ pub(super) struct Plan {
     /// are, when they did: the exchange was between two states of that store.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept_for: Option<String>,
+    /// Highest billing row number in the payer store that was placed. An undo only
+    /// carries later rows back. Absent when the payer store stayed or was not tracked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payer_seq: Option<i64>,
 }
 
 impl Plan {
@@ -94,6 +98,7 @@ impl Plan {
             placed: owned(placed),
             takes_back,
             kept_for: None,
+            payer_seq: None,
         }
     }
 

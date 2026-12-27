@@ -6,7 +6,8 @@ use crate::restore_install::{tree_size, Backup, Companion, Seen};
 
 const PAYER: &[Migration] = &[Migration {
     version: 1,
-    statements: "CREATE TABLE demo_payer (row TEXT);",
+    statements: "CREATE TABLE payer_record (seq INTEGER PRIMARY KEY AUTOINCREMENT, row TEXT);
+                 CREATE TABLE payer_session (session TEXT PRIMARY KEY);",
 }];
 
 fn whole_module(default_dir: &Path) -> Module<'static> {
@@ -61,7 +62,7 @@ fn computer(root: &Path, name: &str, sessions: &[&str]) -> PathBuf {
     let store = cortexkit_store::open_sqlite(&payer).unwrap();
     store.migrate("demo_payer", PAYER).unwrap();
     store
-        .with_conn_fenced(|tx| tx.execute("INSERT INTO demo_payer VALUES (?1)", [name]))
+        .with_conn_fenced(|tx| tx.execute("INSERT INTO payer_record(row) VALUES (?1)", [name]))
         .unwrap();
     std::fs::write(dir.join("logs"), name).unwrap();
     dir
@@ -132,17 +133,32 @@ fn take_over(
 
 /// Whose files `dir` holds: its chats, its closed messages and its payer rows.
 fn whose(dir: &Path) -> (Vec<String>, String, String) {
-    let payer = rusqlite::Connection::open(dir.join("payer/payer.db"))
-        .unwrap()
-        .query_row("SELECT group_concat(row) FROM demo_payer", [], |row| {
-            row.get(0)
-        })
-        .unwrap();
     (
         sessions(&dir.join("store.db")),
         std::fs::read_to_string(dir.join("closed-history/heads/head")).unwrap(),
-        payer,
+        billing(&dir.join("payer/payer.db")),
     )
+}
+
+fn billing(db: &Path) -> String {
+    rusqlite::Connection::open(db)
+        .unwrap()
+        .query_row("SELECT group_concat(row) FROM payer_record", [], |row| {
+            row.get(0)
+        })
+        .unwrap()
+}
+
+fn carried(dir: &Path) -> Vec<(i64, String)> {
+    restore_install::pending_payer_carries(&dir.join("payer/carried"))
+        .unwrap()
+        .into_iter()
+        .map(|(_, path)| {
+            let marker: restore_install::PayerCarry =
+                serde_json::from_slice(&std::fs::read(path.join("from.json")).unwrap()).unwrap();
+            (marker.after_seq, billing(&path.join("payer.db")))
+        })
+        .collect()
 }
 
 fn owned(sessions: &[&str], name: &str) -> (Vec<String>, String, String) {
@@ -259,6 +275,7 @@ fn a_store_with_chats_carries_them_into_the_backup() {
     assert_eq!((seen.comes_back, seen.here_now), (Some(2), Some(0)));
     assert_eq!(whose(&new), owned(&["a", "b", "x"], "old"));
     assert_eq!(whose(&placed.undo), owned(&["x"], "new"));
+    assert_eq!(carried(&new), [(0, "new".into())]);
 }
 
 /// A stop without a clean close leaves the newest chats beside the store's file.
@@ -270,6 +287,68 @@ fn chats_that_only_the_wal_holds_are_carried() {
     leave_wal(&new);
     take_over(&new, &back_up(&old), Fault::None).0.unwrap();
     assert_eq!(sessions(&new.join("store.db")).len(), 2);
+}
+
+#[test]
+fn payer_rows_that_only_the_wal_holds_are_carried_and_counted() {
+    let root = tempfile::tempdir().unwrap();
+    let old = computer(root.path(), "old", &["a"]);
+    let restored = back_up(&old);
+    let new = computer(root.path(), "new", &[]);
+    let payer = new.join("payer/payer.db");
+    {
+        use rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
+        let db = rusqlite::Connection::open(&payer).unwrap();
+        db.pragma_update(None, "journal_mode", "WAL").unwrap();
+        db.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+            .unwrap();
+        db.execute("INSERT INTO payer_record(row) VALUES ('only in WAL')", [])
+            .unwrap();
+    }
+    let base = root.path().join("only-main.db");
+    std::fs::copy(&payer, &base).unwrap();
+    assert_eq!(billing(&base), "new");
+    let mut trial = back_up_for_check(&restored);
+    let parked = root.path().join("parked-payer");
+    std::fs::rename(new.join("payer"), &parked).unwrap();
+    let (would, without) = take_over(&new, &trial, Fault::None);
+    assert!(would.unwrap().is_none());
+    std::fs::rename(parked, new.join("payer")).unwrap();
+    let scratch = std::fs::metadata(&payer).unwrap().len()
+        + std::fs::metadata(journal(&payer, "-wal")).unwrap().len();
+    let before = snapshot(&new);
+    restore_install::check_payer_here(&whole_module(&new), &new).unwrap();
+    assert_same(
+        &snapshot(&new),
+        &before,
+        "reading the payer WAL left no trace",
+    );
+    let (would, checked) = take_over(&new, &trial, Fault::None);
+    assert!(would.unwrap().is_none());
+    assert_same(
+        &snapshot(&new),
+        &before,
+        "WAL and payer files unchanged by --check",
+    );
+    trial.backup.check = false;
+    let (placed, seen) = take_over(&new, &trial, Fault::None);
+    placed.unwrap().unwrap();
+    assert_eq!(carried(&new), [(0, "new,only in WAL".into())]);
+    assert_eq!(checked.needs_bytes, seen.needs_bytes);
+    assert_eq!(
+        seen.needs_bytes.unwrap() - without.needs_bytes.unwrap(),
+        scratch + tree_size(&new.join("payer/carried"), &[]).unwrap()
+    );
+}
+
+fn back_up_for_check(restored: &Restored) -> Restored {
+    Restored {
+        store: restored.store.clone(),
+        backup: Backup {
+            check: true,
+            ..restored.backup.clone()
+        },
+    }
 }
 
 /// Nobody knows how many chats such a store has, so it isn't set aside unasked.
@@ -314,6 +393,7 @@ fn the_backups_own_store_is_replaced_as_a_single_file_is() {
     let before = kept(&old);
     let placed = take_over(&old, &restored, Fault::None).0.unwrap().unwrap();
     assert_eq!(placed.moved, ["store.db", "closed-history"]);
+    assert!(carried(&old).is_empty());
     assert_eq!(
         sessions(&old.join("store.db")),
         ["a", "later"],
@@ -382,6 +462,23 @@ fn a_damaged_or_newer_payer_copy_keeps_everything_out() {
     take_over(&new, &restored, Fault::None).0.unwrap();
 }
 
+#[test]
+fn unreadable_live_billing_records_cannot_be_set_aside_even_with_replace() {
+    let root = tempfile::tempdir().unwrap();
+    let old = computer(root.path(), "old", &["a"]);
+    let mut restored = back_up(&old);
+    let new = computer(root.path(), "new", &["x"]);
+    std::fs::write(new.join("payer/payer.db"), b"not SQLite").unwrap();
+    let before = snapshot(&new);
+    let refusal = restore_install::check_payer_here(&whole_module(&new), &new).unwrap_err();
+    assert!(matches!(refusal, Refusal::PayerUnreadable(_)));
+    assert_eq!(refusal.code(), "here_unreadable");
+    assert_same(&snapshot(&new), &before, "the payer preflight is read-only");
+    restored.backup.replace = true;
+    let (refusal, _) = assert_refused(&new, &restored);
+    assert!(matches!(refusal, Refusal::PayerUnreadable(_)));
+}
+
 /// Killed after any one of the renames, the next run ends with the backup in place and the
 /// files from before in one undo folder.
 #[test]
@@ -417,6 +514,7 @@ fn a_crash_after_any_rename_is_settled_by_the_next_run() {
         }
         take_over(&new, &restored, Fault::None).0.unwrap();
         assert_eq!(whose(&new), owned(&["a", "x"], "old"), "{renames}");
+        assert_eq!(carried(&new), [(0, "new".into())], "{renames}");
         // The last run found the backup's own store when the crashed one counted as done. It
         // then left the payer store in place, so its undo folder has none.
         let undone = std::fs::read_dir(new.join("restore-undo"))
@@ -455,23 +553,115 @@ fn a_trial_run_does_every_check_and_leaves_no_trace() {
     assert_eq!(refusal.code(), "removals-journal-missing");
 }
 
-fn go_back(dir: &Path, folder: &Path, fault: Fault) -> Result<restore_install::Placed, Refusal> {
-    restore_install::undo(&whole_module(dir), dir, folder, &mut Seen::default(), fault).and_then(
-        |outcome| match outcome {
-            restore_install::UndoOutcome::Undone(placed) => Ok(placed),
-            restore_install::UndoOutcome::Nothing => {
-                Err(Refusal::UndoFolderUnknown(folder.to_path_buf()))
-            }
-        },
-    )
+#[test]
+fn a_confirmation_refusal_discards_placement_and_undo_staging() {
+    for caller in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let old = computer(root.path(), "old", &["a"]);
+        let mut restored = back_up(&old);
+        let new = computer(root.path(), "new", &["x"]);
+        let folder = root.path().join("caller-undo");
+        if caller {
+            std::fs::create_dir(&folder).unwrap();
+            restored.backup.undo_dir = Some(folder.clone());
+        }
+        let calls = std::cell::Cell::new(0);
+        let refuse = || {
+            calls.set(calls.get() + 1);
+            Err(Refusal::RunUnknown("the run stopped".into()))
+        };
+        let module = Module {
+            confirm: Some(&refuse),
+            ..whole_module(&new)
+        };
+        let report = restore_install::progress::silent();
+        let request = Request {
+            scratch: restored.store.clone(),
+            into: new.clone(),
+        };
+        let place = |backup: &Backup| {
+            restore_install::restore(
+                &module,
+                &request,
+                backup,
+                &mut Seen::default(),
+                Fault::None,
+                &report,
+                |_| Ok(None),
+            )
+        };
+        let before = snapshot(root.path());
+        assert!(place(&Backup {
+            check: true,
+            ..restored.backup.clone()
+        })
+        .unwrap()
+        .is_none());
+        assert_eq!(calls.get(), 0, "--check does not confirm an exchange");
+        assert_eq!(place(&restored.backup).unwrap_err().code(), "run_unknown");
+        assert_eq!(calls.get(), 1);
+        assert_same(
+            &snapshot(root.path()),
+            &before,
+            "a declined placement leaves no trace",
+        );
+
+        let placed = take_over(&new, &restored, Fault::None).0.unwrap().unwrap();
+        let db = rusqlite::Connection::open(new.join("payer/payer.db")).unwrap();
+        db.execute(
+            "INSERT INTO payer_record(row) VALUES ('billed on restored store')",
+            [],
+        )
+        .unwrap();
+        drop(db);
+        let before = snapshot(root.path());
+        assert_eq!(
+            restore_install::undo(
+                &module,
+                &new,
+                &placed.undo,
+                &mut Seen::default(),
+                Fault::None,
+                &report,
+            )
+            .unwrap_err()
+            .code(),
+            "run_unknown"
+        );
+        assert_eq!(calls.get(), 2);
+        assert_same(
+            &snapshot(root.path()),
+            &before,
+            "a declined undo leaves no payer snapshots or exchange markers",
+        );
+    }
 }
 
-/// The files that may change places. The lease files beside them stay, and so do the undo
-/// folders.
+fn go_back(dir: &Path, folder: &Path, fault: Fault) -> Result<restore_install::Placed, Refusal> {
+    restore_install::undo(
+        &whole_module(dir),
+        dir,
+        folder,
+        &mut Seen::default(),
+        fault,
+        &restore_install::progress::silent(),
+    )
+    .and_then(|outcome| match outcome {
+        restore_install::UndoOutcome::Undone(placed) => Ok(placed),
+        restore_install::UndoOutcome::Nothing => {
+            Err(Refusal::UndoFolderUnknown(folder.to_path_buf()))
+        }
+    })
+}
+
+/// Compare the exchanged files byte-for-byte, apart from the new billing snapshots
+/// that undo intentionally adds. Lease files and undo folders are not exchanged.
 fn exchanged(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
     let mut files = snapshot(dir);
     files.retain(|path, _| {
-        !path.starts_with("restore-undo") && path.extension().is_none_or(|ext| ext != "lease")
+        !path.starts_with("restore-undo")
+            && !path.starts_with("payer/carried")
+            && path.extension().is_none_or(|ext| ext != "lease")
     });
     files
 }
@@ -560,7 +750,15 @@ fn a_way_back_past_another_stores_restore_is_refused_until_that_is_undone() {
         ..whole_module(&mine)
     };
     let seen = &mut Seen::default();
-    restore_install::undo(&module, &mine, &back.undo, seen, Fault::None).unwrap();
+    restore_install::undo(
+        &module,
+        &mine,
+        &back.undo,
+        seen,
+        Fault::None,
+        &restore_install::progress::silent(),
+    )
+    .unwrap();
 }
 
 /// Where nothing was before, nothing is afterwards: not the backup's files, and not what the
@@ -597,6 +795,11 @@ fn a_way_back_cut_off_after_any_rename_is_finished_by_the_same_call() {
         }
         let back = go_back(&new, &placed.undo, Fault::None).unwrap();
         assert_same(&exchanged(&new), &before, &format!("rename {renames}"));
+        assert!(!carried(&new).is_empty(), "rename {renames}");
+        assert!(
+            carried(&new).iter().all(|row| row == &(0, "new".into())),
+            "rename {renames}"
+        );
         assert_eq!(whose(&back.undo), owned(&["a", "x"], "old"));
         assert_eq!(
             go_back(&new, &placed.undo, Fault::None).unwrap_err().code(),
@@ -671,6 +874,7 @@ fn undo_of_an_empty_caller_folder_answers_nothing_and_changes_nothing() {
         &empty,
         &mut Seen::default(),
         Fault::None,
+        &restore_install::progress::silent(),
     )
     .unwrap();
     assert!(
@@ -695,6 +899,7 @@ fn undo_of_an_empty_caller_folder_answers_nothing_and_changes_nothing() {
         &partial,
         &mut Seen::default(),
         Fault::None,
+        &restore_install::progress::silent(),
     )
     .unwrap();
     assert!(matches!(outcome, restore_install::UndoOutcome::Nothing));
@@ -714,6 +919,7 @@ fn undo_of_an_empty_caller_folder_answers_nothing_and_changes_nothing() {
         &own_empty,
         &mut Seen::default(),
         Fault::None,
+        &restore_install::progress::silent(),
     )
     .unwrap_err();
     assert_eq!(refusal.code(), "undo-folder-unknown");
@@ -742,6 +948,7 @@ fn a_caller_undo_folder_works_twice_and_our_own_refuses_the_second_time() {
         &caller_undo,
         &mut Seen::default(),
         Fault::None,
+        &restore_install::progress::silent(),
     )
     .unwrap();
     assert!(matches!(again, restore_install::UndoOutcome::Nothing));
@@ -807,6 +1014,7 @@ fn undo_after_a_cut_between_renames_leaves_the_files_that_were_there_before() {
             &caller_undo,
             &mut Seen::default(),
             Fault::None,
+            &restore_install::progress::silent(),
         )
         .unwrap();
         assert!(
@@ -823,6 +1031,7 @@ fn undo_after_a_cut_between_renames_leaves_the_files_that_were_there_before() {
             &caller_undo,
             &mut Seen::default(),
             Fault::None,
+            &restore_install::progress::silent(),
         )
         .unwrap();
         assert!(matches!(second, restore_install::UndoOutcome::Nothing));
@@ -854,6 +1063,7 @@ fn undo_does_not_open_the_files_currently_in_the_data_folder() {
 
         let garbage = b"not a database; converted by a newer module\0\xff";
         std::fs::write(new.join("store.db"), garbage).unwrap();
+        std::fs::write(new.join("payer/payer.db"), garbage).unwrap();
         std::fs::remove_file(new.join(SIDECAR_FILE)).ok();
 
         let outcome = restore_install::undo(
@@ -862,12 +1072,22 @@ fn undo_does_not_open_the_files_currently_in_the_data_folder() {
             &undo_folder,
             &mut Seen::default(),
             Fault::None,
+            &restore_install::progress::silent(),
         )
         .unwrap();
         let restore_install::UndoOutcome::Undone(back) = outcome else {
             panic!("undo must go through without opening new files");
         };
         assert_eq!(std::fs::read(back.undo.join("store.db")).unwrap(), garbage);
+        assert_eq!(
+            std::fs::read(back.undo.join("payer/payer.db")).unwrap(),
+            garbage
+        );
+        assert_eq!(
+            carried(&new),
+            [(0, "new".into())],
+            "readable pending bills still come back"
+        );
         assert_eq!(
             sessions(&new.join("store.db")),
             vec!["x".to_string()],

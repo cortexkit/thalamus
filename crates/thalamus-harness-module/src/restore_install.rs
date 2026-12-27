@@ -95,6 +95,7 @@ pub(crate) fn module(default_dir: PathBuf) -> Module<'static> {
         }),
         closed_history_local: CLOSED_HISTORY_LOCAL,
         ask_run: Some(&ask_run),
+        confirm: None,
     }
 }
 

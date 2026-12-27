@@ -48,6 +48,7 @@ fn module(default_dir: &Path) -> Module<'static> {
         migrate: &|store| crate::restore_install::apply(&store, "demo", DEMO),
         check_placement: None,
         ask_run: None,
+        confirm: None,
         removals: Some(&REPLAY),
         chats: None,
         carry: None,
@@ -341,6 +342,10 @@ fn a_full_small_restore_reports_every_check_and_copy_phase() {
     let root = tempfile::tempdir().unwrap();
     let store_path = small_store(&root.path().join("src"), "default", 200);
     let payer_path = small_store(&root.path().join("payer-src"), "contract-payer", 50);
+    rusqlite::Connection::open(&payer_path)
+        .unwrap()
+        .execute_batch("CREATE TABLE payer_record (seq INTEGER PRIMARY KEY AUTOINCREMENT)")
+        .unwrap();
     let pieces = root.path().join("pieces");
     fs::create_dir_all(&pieces).unwrap();
     {

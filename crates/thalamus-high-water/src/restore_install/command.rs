@@ -211,9 +211,11 @@ pub fn run(
     // The undo folder of the service's step, which counts and not the document's.
     let mut undo_of_run = None;
     let mut may_replace = false;
+    let mut step_of_run = None;
     if let Some(run) = &parsed.run {
         match super::service_run::allowed(module, run, &parsed.asked) {
             Ok(allowed) => {
+                step_of_run = Some(allowed.clone());
                 if let Some(data) = allowed.data {
                     parsed.into = data;
                 }
@@ -226,6 +228,25 @@ pub fn run(
             }
         }
     }
+    // Copying takes minutes, and `ck` can be gone by then: the service may have ended the run or
+    // gone on to another step. So it is asked once more before the first file moves.
+    let still_allowed = || match (&parsed.run, &step_of_run) {
+        (Some(run), Some(before)) => {
+            let now = super::service_run::allowed(module, run, &parsed.asked)?;
+            if now == *before {
+                Ok(())
+            } else {
+                Err(Refusal::RunUnknown(
+                    "the run's step changed while the files were copied".into(),
+                ))
+            }
+        }
+        _ => Ok(()),
+    };
+    let confirming = Module {
+        confirm: Some(&still_allowed),
+        ..module.clone()
+    };
     let reporter = if as_json {
         super::progress::json_lines()
     } else {
@@ -240,11 +261,12 @@ pub fn run(
         if matches!(parsed.asked, Asked::Here) {
             let live = parsed.into.join(super::STORE_FILE);
             if super::placing::present(&live) {
-                let read = || -> rusqlite::Result<()> {
-                    let conn = super::open_read_only(&live)?;
-                    super::namespace_versions(&conn)?;
+                let read = || -> Result<(), String> {
+                    let here = super::here_store::open(&live)?;
+                    let failed = |error: rusqlite::Error| error.to_string();
+                    super::namespace_versions(&here.db).map_err(failed)?;
                     if let Some(chats) = module.chats {
-                        chats(&conn, false)?;
+                        chats(&here.db, false).map_err(failed)?;
                     }
                     Ok(())
                 };
@@ -256,6 +278,7 @@ pub fn run(
                     seen.unreadable = true;
                 }
             }
+            super::check_payer_here(module, &parsed.into)?;
             seen.here_now = (!seen.unreadable).then_some(0);
             return Ok(Outcome::Nothing);
         }
@@ -265,14 +288,18 @@ pub fn run(
         }
         match &parsed.asked {
             Asked::Here => unreachable!(),
-            Asked::Undo(folder) => {
-                super::undo(module, &parsed.into, folder, &mut seen, Fault::None).map(|outcome| {
-                    match outcome {
-                        super::UndoOutcome::Undone(placed) => Outcome::Placed(Some(placed), true),
-                        super::UndoOutcome::Nothing => Outcome::Nothing,
-                    }
-                })
-            }
+            Asked::Undo(folder) => super::undo(
+                &confirming,
+                &parsed.into,
+                folder,
+                &mut seen,
+                Fault::None,
+                &reporter,
+            )
+            .map(|outcome| match outcome {
+                super::UndoOutcome::Undone(placed) => Outcome::Placed(Some(placed), true),
+                super::UndoOutcome::Nothing => Outcome::Nothing,
+            }),
             Asked::TakeOver {
                 folder,
                 replace,
@@ -298,7 +325,7 @@ pub fn run(
                     into: parsed.into.clone(),
                 };
                 super::restore(
-                    module,
+                    &confirming,
                     &request,
                     &located.backup,
                     &mut seen,
@@ -874,6 +901,7 @@ impl Refusal {
                 "A program that a chat runs in may still be open, so its files can't be exchanged."
             }
             Self::HereUnreadable(_) => "The chats on this computer can't be read.",
+            Self::PayerUnreadable(_) => "The billing records on this computer can't be read.",
             Self::BackupDescriptionUnreadable(_) => {
                 "The description of the backup can't be read."
             }
@@ -974,6 +1002,7 @@ mod tests {
             migrate: &|_| Ok(()),
             check_placement: None,
             ask_run: None,
+            confirm: None,
             removals: None,
             chats: None,
             carry: None,
