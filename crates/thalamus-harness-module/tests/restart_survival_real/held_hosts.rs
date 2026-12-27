@@ -159,7 +159,8 @@ pub(super) async fn hosted_pi(rig: &Rig, mock: &Mock, name: &str) -> (Head, Hold
         }
         assert!(
             Instant::now() < deadline,
-            "Pi head was not stored: {stored}"
+            "Pi head was not stored: {stored}\n{}",
+            logs(&rig.root)
         );
         sleep(Duration::from_millis(100)).await;
     }
