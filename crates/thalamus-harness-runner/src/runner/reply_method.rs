@@ -25,10 +25,19 @@ pub(crate) fn enabled(harness: &str) -> bool {
     declares_group(harness, groups::REPLY_METHOD)
 }
 
-/// Only an applied plan can name the method. Identical system text can lend
-/// a newer rich UI stamp but cannot tell us how the plan told the model to answer.
-pub(super) fn for_start(session: &SessionRecord) -> Option<ReplyMethod> {
+/// The method of the plan in effect.
+pub(super) fn in_effect(session: &SessionRecord) -> Option<ReplyMethod> {
     session.reply_method.filter(|_| enabled(&session.harness))
+}
+
+/// The method of a run that starts now. Only the plan it runs under can name it: that is the
+/// plan in effect or a change that takes effect with this start. Identical system text can
+/// lend a newer rich UI stamp but cannot tell us how the plan told the model to answer.
+pub(super) fn for_start(session: &SessionRecord) -> Option<ReplyMethod> {
+    match super::session_change::starts_with_the_run(session) {
+        Some(change) => change.reply_method.filter(|_| enabled(&session.harness)),
+        None => in_effect(session),
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

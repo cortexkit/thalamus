@@ -68,8 +68,12 @@ struct StepStamp {
 impl Recorded {
     pub fn for_start(session: &SessionRecord) -> Option<Box<Self>> {
         session.plan_identity.as_ref()?;
+        let word = match super::session_change::starts_with_the_run(session) {
+            Some(change) => change.turn_end_word.as_ref(),
+            None => session.turn_end_word.as_ref(),
+        };
         Some(Box::new(Self {
-            start: from_applied_word(session.turn_end_word.as_ref()),
+            start: from_applied_word(word),
             changes: Vec::new(),
         }))
     }

@@ -710,6 +710,18 @@ pub(super) fn ready(session: &SessionRecord, pending: &PendingPlan) -> bool {
         || pending.reaches_view_point(session.change.rendered_view_version())
 }
 
+/// The change that takes effect with the run starting now without touching the model's
+/// input ([`Runner::apply_no_surface_at_start`]). It is applied after the start is recorded,
+/// and a short run can be over by then, so what a run's start records of its plan comes from
+/// here.
+pub(super) fn starts_with_the_run(session: &SessionRecord) -> Option<&PendingPlan> {
+    session
+        .change
+        .pending
+        .as_ref()
+        .filter(|pending| pending.surfaces().is_empty() && ready(session, pending))
+}
+
 pub(super) fn due_in_place(session: &SessionRecord) -> Option<&PendingPlan> {
     session
         .change
