@@ -640,7 +640,12 @@ async fn app_harness_move_forward_names_what_a_restart_left_behind() {
         .unwrap();
     let artifacts = f.runner.test_move_artifacts(reference);
     let read = |name: &str| std::fs::read_to_string(artifacts[name].as_str().unwrap()).unwrap();
-    let list: Value = serde_json::from_str(&read("move_list")).unwrap();
+    let list = read("move_list");
+    // A sample for the provider that reads such lists.
+    if let Some(folder) = std::env::var_os("THALAMUS_MOVE_LIST_OUTPUT") {
+        std::fs::write(Path::new(&folder).join("left-behind.json"), &list).unwrap();
+    }
+    let list: Value = serde_json::from_str(&list).unwrap();
     let rows: Vec<_> = list["messages"]
         .as_array()
         .unwrap()
