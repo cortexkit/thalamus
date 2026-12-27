@@ -30,6 +30,10 @@ async fn capture(rig: &Rig, name: &str, values: &mut Vec<(String, Value)>) {
 
 #[tokio::test]
 async fn plan_pause_recorded_reader_sequence() {
+    crate::runner::causes::without_causes_for_test(record_plan_pause()).await;
+}
+
+async fn record_plan_pause() {
     let rig = Rig::new(true).await;
     let mut values = Vec::new();
     rig.says(json!({"blocked":true,"resets_at_ms":RESET}));
@@ -352,7 +356,7 @@ async fn plan_pause_repeated_without_a_reset_backs_off_and_keeps_its_beginning_a
     rig.at(START + restart::MAX_CHAT_PAUSE_MS).await;
     let ended = rig.status().await;
     assert_eq!(ended["state"], "error");
-    assert_eq!(ended["error"], original["error"]);
+    assert_plan_pause_ended(&ended, &original, None);
     assert_eq!(rig.offers(), 6);
 }
 
@@ -410,6 +414,25 @@ async fn plan_pause_survives_restart_before_looking_and_before_the_replacement_s
     assert_eq!(rig.offers(), offers);
 }
 
+fn assert_plan_pause_ended(ended: &Value, pause: &Value, reset: Option<u64>) {
+    let mut values = json!({"provider":{"id":"openai"}});
+    if let Some(reset) = reset {
+        values["until"] = json!(reset);
+    }
+    assert_eq!(
+        pause["error"]["detail"]["causes"],
+        json!([{
+            "code":"waits_for_plan","group":"wait","module":"llm-runner","started":"yes","values":values
+        }])
+    );
+    values["window"] = json!("seven_day");
+    let mut expected = pause["error"].clone();
+    expected["detail"]["causes"] = json!([{
+        "code":"plan_used_up","group":"limit","module":"llm-runner","started":"yes","values":values
+    }]);
+    assert_eq!(ended["error"], expected);
+}
+
 #[tokio::test]
 async fn plan_pause_can_be_cancelled_before_the_reset() {
     let rig = Rig::new(true).await;
@@ -452,7 +475,7 @@ async fn plan_pause_queues_a_same_model_message_but_a_new_model_ends_the_wait() 
     rig.call("session.send", json!({"send_id":"switch","prompt":"new model","model":{"provider":"openai","model":"model-b"}})).await;
     let ended = rig.status().await;
     assert_eq!(ended["state"], "error", "{ended}");
-    assert_eq!(ended["error"], pause["error"]);
+    assert_plan_pause_ended(&ended, &pause, Some(RESET));
     assert_eq!(rig.offers(), 0);
 }
 

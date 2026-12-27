@@ -313,8 +313,23 @@ impl Runner {
             host_error_code = error["provider_code"].as_str().unwrap_or("unknown"),
             host_error_class = error["class"].as_str().unwrap_or("unknown"),
             "the run ended for want of an account; its error says so by routing's answer in place of the host's");
-        run.error
-            .replace(serde_json::to_value(built).expect("run error is JSON"))
+        let mut rewritten = serde_json::to_value(built).expect("run error is JSON");
+        // The account report supplies the limit, but the host's HTTP response is
+        // evidence of a provider request. Keep the proof without copying the status.
+        if super::causes::enabled()
+            && matches!(event, crate::routing::AccountEvent::Limit { .. })
+            && error["status"] == 429
+        {
+            let model = run.model.as_ref().map(|model| json!(model));
+            if let Some(cause) = super::causes::run_cause(&rewritten, model.as_ref(), None) {
+                super::causes::finish_run_error(
+                    &mut rewritten,
+                    cause,
+                    cortexkit_causes::Started::YES.into(),
+                );
+            }
+        }
+        run.error.replace(rewritten)
     }
 
     pub(super) fn plan_pause_at_failure(

@@ -1910,7 +1910,6 @@ async fn without_sealed_history_a_move_id_is_an_unknown_member() {
         .await
         .unwrap();
     assert_ne!(with, describe);
-    let sealed_describe = with.clone();
     cortexkit_role_llm_runner::describe::check_describe(&with).unwrap();
     let readable = thalamus_harness_archive::readable_formats();
     assert_eq!(
@@ -1934,7 +1933,16 @@ async fn without_sealed_history_a_move_id_is_an_unknown_member() {
         json!(to_pi),
         json!([{"from": OPENCODE2, "to": PI}, {"from": CLAUDE_CODE, "to": PI}])
     );
-    record_describes(&describe, &sealed_describe);
+    crate::runner::causes::without_causes_for_test(async {
+        let legacy = dispatch(&rig.runner, &owner, "role.describe", json!({}))
+            .await
+            .unwrap();
+        let legacy_sealed = dispatch(&runner, &owner, "role.describe", json!({}))
+            .await
+            .unwrap();
+        record_describes(&legacy, &legacy_sealed);
+    })
+    .await;
     // Only these pairs, the group, its member and the operations were added.
     with.as_object_mut().unwrap().remove("sealed_history");
     let groups = with["capabilities"].as_array_mut().unwrap();

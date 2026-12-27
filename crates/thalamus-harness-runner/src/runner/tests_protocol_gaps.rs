@@ -20,7 +20,6 @@ const HARNESSES: [(char, &str); 4] = [
 const WITH_THE_HOST: &str =
     "declared for a session or by a setting, so the module's own answer doesn't have it";
 const NOBODY_ASKS: &str = "nothing sends or reads it yet";
-const NEXT_VERSION: &str = "built, and declared once its readers have passed the samples";
 const BEING_BUILT: &str = "being built for all four harnesses";
 
 /// Groups that the module's own `role.describe` lacks for these harnesses.
@@ -48,11 +47,6 @@ const GROUPS_NOT_DECLARED: &[(&str, &str, &str)] = &[
         "Google serves each effort of a model as a model of its own, so a question at another \
          effort would miss the chat's cached prefix, which the group must keep",
     ),
-    ("on_spend_limit", "OPCA", NEXT_VERSION),
-    ("session_hold", "OPCA", NEXT_VERSION),
-    ("turn_end_stamp", "OPCA", NEXT_VERSION),
-    ("wait_for_account", "OPCA", NEXT_VERSION),
-    ("causes", "OPCA", NEXT_VERSION),
     ("follows_folder", "OPCA", BEING_BUILT),
     ("spend_check_wait", "OPCA", BEING_BUILT),
     (
@@ -144,21 +138,23 @@ const HOOKS_NOT_SERVED: &[(&str, &str)] = &[(
     "a harness writes its reply itself, before this runner could change it",
 )];
 
-fn describe(harness: char) -> Value {
-    match harness {
-        'O' => describe_opencode2_with(false),
-        'P' => describe_pi_with(false),
-        'C' => describe_claude_code(),
-        _ => serde_json::to_value(describe_antigravity_contract(true)).unwrap(),
-    }
-}
-
-#[test]
-fn each_part_of_the_contract_is_served_or_has_a_reason() {
+#[tokio::test]
+async fn each_part_of_the_contract_is_served_or_has_a_reason() {
     let known: BTreeSet<&str> = capabilities::GROUPS.iter().map(|(name, _)| *name).collect();
     let mut wrong = Vec::new();
     for (letter, harness) in HARNESSES {
-        let description = describe(letter);
+        let fixture = stand_in::fixture_for(harness);
+        let runner = &fixture.runner;
+        runner.set_plan_waits(true);
+        runner.set_session_holds(true);
+        runner.set_spend_limit_refusals(true);
+        runner.set_turn_end_stamps(true);
+        let mut binding = stand_in::owner();
+        binding.identity = subc_protocol::BindIdentity::new(harness, "s1");
+        let description = fixture
+            .call(&binding, "role.describe", json!({}))
+            .await
+            .unwrap();
         let declared: BTreeSet<&str> = description["capabilities"]
             .as_array()
             .unwrap()

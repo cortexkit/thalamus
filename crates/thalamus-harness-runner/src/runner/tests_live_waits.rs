@@ -16,20 +16,17 @@ const RECORD_DIR: &str = "THALAMUS_RECORD_HELD_CALLS_DIR";
 
 #[tokio::test]
 async fn runner_causes_waits_leave_tool_holds_to_their_own_card() {
-    super::causes::with_causes_for_test(async {
-        let rig = Turn::start(host::OPENCODE2).await;
-        rig.dispatch("tool");
-        rig.hold("tool", "needs_approval");
-        let status = rig.status().await;
-        assert_eq!(status["awaits"]["reason"], "tool_held");
-        assert!(status.get("causes").is_none());
-        assert!(status["awaits"].get("causes").is_none());
-        let result = rig.ask("run.result", json!({"run_id":rig.run})).await;
-        assert!(result.get("causes").is_none());
-        let head = rig.ask("session.head", json!({})).await;
-        assert!(head.get("last_run_causes").is_none());
-    })
-    .await;
+    let rig = Turn::start(host::OPENCODE2).await;
+    rig.dispatch("tool");
+    rig.hold("tool", "needs_approval");
+    let status = rig.status().await;
+    assert_eq!(status["awaits"]["reason"], "tool_held");
+    assert!(status.get("causes").is_none());
+    assert!(status["awaits"].get("causes").is_none());
+    let result = rig.ask("run.result", json!({"run_id":rig.run})).await;
+    assert!(result.get("causes").is_none());
+    let head = rig.ask("session.head", json!({})).await;
+    assert!(head.get("last_run_causes").is_none());
 }
 
 fn prompt(harness: &str, id: &str) -> Value {

@@ -93,15 +93,27 @@ async fn choose_folder_wire_bodies_are_pinned() {
         })
         .unwrap();
     fixture.runner.close_returning_for_test();
-    let waiting = fixture
-        .call(
+    let send = || {
+        fixture.call(
             &owner,
             "session.send",
             json!({"prompt":"again", "send_id":"next"}),
         )
-        .await
-        .unwrap_err();
-    capture.body("before", "reply", &json!(waiting));
+    };
+    let waiting = json!(send().await.unwrap_err());
+    assert_eq!(
+        waiting,
+        json!({"code":"session_restoring",
+        "message":"Choose a folder for this chat on this computer to bring it back. Its previous folder was /old/work.",
+        "detail":{"folder":OLD,"reason":"needs_folder","retry_after_ms":5000,"causes":[{
+            "code":"folder_missing","group":"not_found","module":"llm-runner","started":"no",
+            "values":{"folder":OLD}
+        }]}})
+    );
+    let legacy =
+        crate::runner::causes::without_causes_for_test(async { json!(send().await.unwrap_err()) })
+            .await;
+    capture.body("before", "reply", &legacy);
 
     let mut scoped = app.clone();
     scoped["scope"] = json!(subc_protocol::scope::ScopeStamp::new(

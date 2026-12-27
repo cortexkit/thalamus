@@ -777,9 +777,11 @@ pub(crate) fn open_runner(
     );
     runner.set_harness_move_root(root.to_path_buf());
     runner.set_switched_off(crate::runner_assembly::switched_off(&config.settings));
-    // Let a turn that has already started continue after the plan limit resets. Pending sends
-    // have their own opt-in group, which this module does not advertise yet.
     runner.set_plan_pauses(true);
+    runner.set_plan_waits(true);
+    runner.set_session_holds(true);
+    runner.set_spend_limit_refusals(true);
+    runner.set_turn_end_stamps(true);
     runner.set_package_source(Arc::new(
         crate::runner::harness_move::package_route::Daemon::new(
             connection_file_path.to_path_buf(),
@@ -3283,7 +3285,7 @@ async fn serve_control<R: AsyncRead + Unpin>(
                         };
                         let egress = tx.clone();
                         let serving = serving.clone();
-                        event_jobs.spawn(async move {
+                        let work = async move {
                             let response = operator_confirm::then(&frame, question, async {
                                 let runner = if request.needs_runner() {
                                     match served_once_started(serving).await {
@@ -3301,7 +3303,10 @@ async fn serve_control<R: AsyncRead + Unpin>(
                             if let Ok(response) = response {
                                 let _ = send(&egress, response).await;
                             }
-                        });
+                        };
+                        #[cfg(test)]
+                        let work = crate::causes::inherit_for_test(work);
+                        event_jobs.spawn(work);
                         continue;
                     }
                     if let Some(operation) = runner_operation(&frame) {

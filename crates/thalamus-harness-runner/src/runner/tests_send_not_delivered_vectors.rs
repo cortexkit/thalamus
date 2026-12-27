@@ -120,6 +120,10 @@ async fn run_ended_event(f: &Fixture, run_id: &str) -> String {
 
 #[tokio::test]
 async fn send_not_delivered_bodies_are_pinned() {
+    crate::runner::causes::without_causes_for_test(record_send_not_delivered()).await;
+}
+
+async fn record_send_not_delivered() {
     let f = fixture();
     let params = send("Synthetic prompt never handed over", "never-handed");
     // Every hand-over is refused before the ledger records it, as by an adapter that can't

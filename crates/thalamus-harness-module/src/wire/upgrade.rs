@@ -79,7 +79,7 @@ impl Connection {
         let replies = Arc::new(config_gate::Replies::default());
         #[cfg(not(windows))]
         let notice = Arc::new(Notice::new(signal));
-        let task = tokio::spawn({
+        let work = {
             let (tx, replies) = (tx.clone(), replies.clone());
             #[cfg(not(windows))]
             let notice = notice.clone();
@@ -107,7 +107,10 @@ impl Connection {
                 health.connected(false);
                 result
             }
-        });
+        };
+        #[cfg(test)]
+        let work = crate::causes::inherit_for_test(work);
+        let task = tokio::spawn(work);
         Ok(Self {
             tx,
             replies,

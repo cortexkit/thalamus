@@ -90,7 +90,8 @@ async fn a_pi_that_cant_run_is_passed_over_and_its_reason_kept_when_none_can() {
         row,
         json!({"harness":"pi", "state":"needs_update", "source":"person", "path":old,
             "version":"1.5.2", "label":"known_broken", "reason":sentence,
-            "newer_version":"1.10.0"})
+            "newer_version":"1.10.0","causes":[{"code":"program_too_old","group":"update",
+                "module":"thalamus-harness","values":{"program":{"id":"pi"},"version":"1.5.2","needed":"1.6.0"}}]})
     );
     assert_eq!(rig.asked(), 0, "a version that can't run needs no start");
     rig.npm_pi("lame", "1.11.0", "v20.11.0");

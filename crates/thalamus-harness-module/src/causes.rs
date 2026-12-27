@@ -2,15 +2,30 @@
 use cortexkit_causes::{Cause, Group, Value as Fact};
 use serde_json::Value;
 
-const EMIT_HEALTH_CAUSES: bool = false;
-const EMIT_PROGRAM_CAUSES: bool = false;
+const EMIT_HEALTH_CAUSES: bool = true;
+const EMIT_PROGRAM_CAUSES: bool = true;
+
+/// A test that reads an older wire format passes its override to the tasks it starts.
+#[cfg(test)]
+pub(crate) fn inherit_for_test<F: std::future::Future>(
+    work: F,
+) -> impl std::future::Future<Output = F::Output> {
+    let legacy = crate::runner::causes::disabled_for_test();
+    async move {
+        if legacy {
+            crate::runner::causes::without_causes_for_test(work).await
+        } else {
+            work.await
+        }
+    }
+}
 
 pub(crate) fn health_enabled() -> bool {
-    EMIT_HEALTH_CAUSES || crate::runner::causes::enabled_for_test()
+    EMIT_HEALTH_CAUSES && !crate::runner::causes::disabled_for_test()
 }
 
 pub(crate) fn program_enabled() -> bool {
-    EMIT_PROGRAM_CAUSES || crate::runner::causes::enabled_for_test()
+    EMIT_PROGRAM_CAUSES && !crate::runner::causes::disabled_for_test()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

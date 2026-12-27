@@ -1,5 +1,5 @@
 use super::*;
-use crate::runner::causes::{tests::waits::record_case, with_causes_for_test};
+use crate::runner::causes::{tests::waits::record_case, without_causes_for_test};
 
 async fn replies(rig: &Rig) -> Value {
     let status = rig.status("second").await;
@@ -40,9 +40,9 @@ async fn runner_causes_waits_send_plan_and_hold_explain_only_the_visible_wait() 
     let rig = Rig::new(OPENCODE2, false).await;
     rig.f.runner.set_session_holds(true);
     send_with_model(&rig).await;
-    let before = replies(&rig).await;
-    assert_eq!(before["session.send_status"]["send_awaits"], waits());
-    let on = with_causes_for_test(replies(&rig)).await;
+    let before = without_causes_for_test(replies(&rig)).await;
+    assert_eq!(before["session.send_status"]["send_awaits"], legacy_waits());
+    let on = replies(&rig).await;
     assert_send(
         &on,
         json!({"code":"waits_for_plan","group":"wait","module":"llm-runner","started":"no",
@@ -66,8 +66,8 @@ async fn runner_causes_waits_send_plan_and_hold_explain_only_the_visible_wait() 
         serde_json::to_vec(&before).unwrap()
     );
 
-    let before_describe = rig.call("role.describe", json!({})).await;
-    let after_describe = with_causes_for_test(rig.call("role.describe", json!({}))).await;
+    let before_describe = without_causes_for_test(rig.call("role.describe", json!({}))).await;
+    let after_describe = rig.call("role.describe", json!({})).await;
     assert!(!before_describe["capabilities"]
         .as_array()
         .unwrap()
@@ -82,7 +82,7 @@ async fn runner_causes_waits_send_plan_and_hold_explain_only_the_visible_wait() 
         json!({"on":true,"rev":1,"reason":"agent_asleep"}),
     )
     .await;
-    let held = with_causes_for_test(replies(&rig)).await;
+    let held = replies(&rig).await;
     assert_send(
         &held,
         json!({"code":"chat_on_hold","group":"wait","module":"llm-runner","started":"no"}),
@@ -100,7 +100,7 @@ async fn runner_causes_waits_send_plan_and_hold_explain_only_the_visible_wait() 
         json!({"on":true,"rev":2,"reason":"a_later_reason"}),
     )
     .await;
-    let later = with_causes_for_test(replies(&rig)).await;
+    let later = replies(&rig).await;
     assert_eq!(later["run.status"]["awaits"]["reason"], "a_later_reason");
     assert_eq!(later["run.status"]["causes"], held["run.status"]["causes"]);
 }
@@ -111,7 +111,7 @@ async fn runner_causes_waits_send_sign_in_distinguishes_a_refused_key() {
     let rig = Rig::new(OPENCODE2, false).await;
     rig.signed_out();
     send_with_model(&rig).await;
-    let sign_in = with_causes_for_test(replies(&rig)).await;
+    let sign_in = replies(&rig).await;
     assert_send(
         &sign_in,
         json!({"code":"waits_for_sign_in","group":"sign_in","module":"llm-runner","started":"no",
@@ -132,7 +132,7 @@ async fn runner_causes_waits_send_sign_in_distinguishes_a_refused_key() {
             tx.set_send_awaits(&send.send_id, Some(&wait))
         })
         .unwrap();
-    let key = with_causes_for_test(replies(&rig)).await;
+    let key = replies(&rig).await;
     assert_send(
         &key,
         json!({"code":"key_refused","group":"sign_in","module":"llm-runner","started":"no",

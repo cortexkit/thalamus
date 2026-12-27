@@ -29,6 +29,7 @@ pub mod stop_all;
 #[derive(Default)]
 pub struct State {
     pub service_tier_sessions: std::collections::BTreeSet<String>,
+    pub(super) routing: super::routing_fixture::Routing,
     /// Start of each configured case's provider observations. The kit runs one case at a time.
     pub fork_tools_sessions: BTreeMap<String, usize>,
     pub fork_tool_calls: Vec<Value>,
@@ -1195,7 +1196,16 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
     let mut midstream = None;
     let mut stopped_part = None;
     let mut prefix_end = None;
-    let answer = if request.url() == "/stop-all" {
+    let answer = if request.url() == "/routing" {
+        let answer = super::routing_fixture::answer(&shared.0.lock().unwrap(), &body);
+        let (status, body) = match answer {
+            Ok(body) => (200, body),
+            Err(body) => (409, body),
+        };
+        let _ = request
+            .respond(tiny_http::Response::from_string(body.to_string()).with_status_code(status));
+        return;
+    } else if request.url() == "/stop-all" {
         match stop_all::answer(&mut shared.0.lock().unwrap(), &body) {
             Ok((failed, answer)) => {
                 let response = tiny_http::Response::from_string(answer.to_string())

@@ -325,7 +325,7 @@ impl super::Runner {
             .await?
             .map_err(models_unknown)?;
         if route.is_none() {
-            return Err(super::host::ModelUnavailable::Unknown.refusal(&model));
+            return Err(super::host::ModelUnavailable::Unknown.send_refusal(&model));
         }
         if let Some(variant) = variant.as_deref() {
             check_variant(&**host, &model, variant)?;

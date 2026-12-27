@@ -551,7 +551,12 @@ async fn claude_gateway_media_step_refusal_ends_with_the_named_limit() {
         ended["error"]["provider_code"], "media_limit_exceeded",
         "{ended}"
     );
-    assert_eq!(ended["error"]["detail"], json!({"limit":"long_edge_above"}));
+    assert_eq!(
+        ended["error"]["detail"],
+        json!({"limit":"long_edge_above","causes":[
+            {"code":"too_much_attached","group":"limit","module":"llm-runner","started":"unknown"}
+        ]})
+    );
     super::media_limits::samples::check(
         &rig.runner,
         &rig.binding,

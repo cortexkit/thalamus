@@ -994,6 +994,10 @@ async fn record_pi(capture: &mut Capture, daemon: &Daemon) {
 // that start with its name, and a section to the set's README.
 #[tokio::test]
 async fn harness_management_install_vectors_match_recorded_wire_bodies() {
+    crate::runner::causes::without_causes_for_test(record_install_vectors()).await;
+}
+
+async fn record_install_vectors() {
     let daemon = Daemon::new();
     let mut capture = Capture::default();
     record_explicit_paths(&mut capture, &daemon).await;

@@ -508,6 +508,19 @@ impl Runner {
                         if let Some(error) = &mut run.error {
                             error["message"] = json!(message);
                             error["detail"] = detail.clone();
+                            if off && super::causes::enabled() {
+                                // The receipts proved no delivery before we retired them.
+                                // The new terminal receipts no longer carry that proof.
+                                if let Some(cause) =
+                                    super::causes::run_cause(error, None, Some(&session.harness))
+                                {
+                                    super::causes::finish_run_error(
+                                        error,
+                                        cause,
+                                        cortexkit_causes::Started::NO.into(),
+                                    );
+                                }
+                            }
                         }
                     }
                 }

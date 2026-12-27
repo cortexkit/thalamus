@@ -416,7 +416,12 @@ async fn queued_media_refusal_ends_the_pending_run_but_never_its_successor() {
     );
     let ended = read(&first);
     assert_eq!(ended.state, "error");
-    assert_eq!(ended.error.unwrap()["detail"], json!({"limit":"count"}));
+    assert_eq!(
+        ended.error.unwrap()["detail"],
+        json!({"limit":"count","causes":[
+            {"code":"too_much_attached","group":"limit","module":"llm-runner","started":"unknown"}
+        ]})
+    );
 
     *f.host.park_next_delivery.lock().unwrap() = true;
     let second = f
@@ -462,7 +467,13 @@ async fn an_item_media_refusal_has_no_invented_count_detail() {
     assert_eq!(ended.state, "error");
     let error = ended.error.unwrap();
     assert_eq!(error["provider_code"], "media_limit_exceeded");
-    assert!(error.get("detail").is_none(), "{error}");
+    assert_eq!(
+        error["detail"],
+        json!({"causes":[
+            {"code":"too_much_attached","group":"limit","module":"llm-runner","started":"unknown"}
+        ]}),
+        "{error}"
+    );
 }
 
 /// A step's render report and its refusal share run, step and attempt, and are still two

@@ -7,6 +7,10 @@ use serde_json::Value;
 
 #[tokio::test(start_paused = true)]
 async fn spend_pause_reader_samples_match_all_four_projections() {
+    crate::runner::causes::without_causes_for_test(read_legacy_spend_pause()).await;
+}
+
+async fn read_legacy_spend_pause() {
     macro_rules! sample {
         ($file:literal) => {
             serde_json::from_str::<Value>(include_str!(concat!(

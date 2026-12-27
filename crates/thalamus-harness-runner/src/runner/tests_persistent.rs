@@ -160,7 +160,14 @@ async fn a_reply_cut_at_the_deadline_ends_its_run_with_an_error() {
         .await
         .unwrap();
     assert_eq!(status["state"], "error", "{status}");
-    sample("deadline-run-error.json", &status["error"]);
+    let legacy = crate::runner::causes::without_causes_for_test(f.call(
+        &owner(),
+        "run.status",
+        json!({"run_id": run}),
+    ))
+    .await
+    .unwrap();
+    sample("deadline-run-error.json", &legacy["error"]);
     let read = f.call(&owner(), "session.read", json!({})).await.unwrap();
     assert!(read.to_string().contains("As far as I got"), "{read}");
 }

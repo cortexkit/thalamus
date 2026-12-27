@@ -3990,8 +3990,16 @@ impl Runner {
             self.check_left(&reference, method)?;
             self.check_held_elsewhere(&reference, method)?;
         }
-        self.check_returning(binding, method)?;
-        self.check_move_operation(binding, method)?;
+        let before_send = |refusal| {
+            if method == ops::SESSION_SEND {
+                causes::unrecorded_send(refusal)
+            } else {
+                refusal
+            }
+        };
+        self.check_returning(binding, method).map_err(before_send)?;
+        self.check_move_operation(binding, method)
+            .map_err(before_send)?;
         // A compaction provider's own route carries only its three ops, admitted to the
         // session's provider alone (compaction contract W2.5).
         if binding.serves_compaction_provider() {
@@ -4022,7 +4030,7 @@ impl Runner {
         ) {
             if let Some(imported) = self.unadopted_import(&binding.session_ref()?)? {
                 if method == ops::SESSION_SEND {
-                    return Err(import::admission::session_moving());
+                    return Err(causes::unrecorded_send(import::admission::session_moving()));
                 }
                 imported.check_owner_and_view(binding)?;
             }

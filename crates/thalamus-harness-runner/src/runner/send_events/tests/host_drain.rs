@@ -36,7 +36,8 @@ async fn status(f: &Fixture) -> Value {
 }
 
 fn waits(since: u64, deadline: u64) -> Value {
-    json!({"party":"runner", "reason":"runner_restart", "since_ms":since, "deadline_ms":deadline})
+    json!({"party":"runner", "reason":"runner_restart", "since_ms":since, "deadline_ms":deadline,
+        "causes":[{"code":"restarting","group":"wait","module":"llm-runner","started":"no"}]})
 }
 
 fn stored(f: &Fixture, reference: &str) -> SendRecord {
@@ -311,18 +312,22 @@ async fn host_drain_send_awaits_are_published_and_recorded() {
     let (f, reference) = ready().await;
     begin(&f);
     f.clock.store(1_000_500, SeqCst);
-    let reply = f
-        .call(
-            &owner(),
+    let binding = owner();
+    let send = || {
+        f.call(
+            &binding,
             "session.send",
             send_params("Turn after update", "during-update"),
         )
-        .await
-        .unwrap();
+    };
+    let reply = send().await.unwrap();
     assert_eq!(reply["state"], "pending");
     assert_eq!(reply["send_awaits"], waits(1_000_500, 1_660_000));
-    let held = status(&f).await;
-    assert_eq!(held, reply);
+    assert_eq!(status(&f).await, reply);
+    let legacy_reply = crate::runner::causes::without_causes_for_test(send())
+        .await
+        .unwrap();
+    let legacy_status = crate::runner::causes::without_causes_for_test(status(&f)).await;
 
     let bus = Capture::default();
     flush(&f, &bus).await;
@@ -362,8 +367,8 @@ async fn host_drain_send_awaits_are_published_and_recorded() {
     assert!(cleared_body["seq"].as_u64().unwrap() > body["seq"].as_u64().unwrap());
 
     pin_samples(&[
-        ("session-send.json", &reply.to_string()),
-        ("session-send-status.json", &held.to_string()),
+        ("session-send.json", &legacy_reply.to_string()),
+        ("session-send-status.json", &legacy_status.to_string()),
         ("send-state-added.json", &added.body),
         ("send-state-cleared.json", &cleared.body),
     ]);

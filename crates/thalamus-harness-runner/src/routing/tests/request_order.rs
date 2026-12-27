@@ -2,7 +2,7 @@ use super::*;
 
 #[tokio::test]
 async fn runner_causes_routing_preview_preserves_spending_decisions() {
-    use crate::runner::causes::with_causes_for_test;
+    use crate::runner::causes::without_causes_for_test;
 
     let vectors = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../thalamus-harness-module/test-vectors/thalamus-causes-v1/routing-inputs");
@@ -48,9 +48,9 @@ async fn runner_causes_routing_preview_preserves_spending_decisions() {
                     .await
             }
         };
-        let old = select(frame("old")).await;
+        let old = without_causes_for_test(select(frame("old"))).await;
         let new_frame = frame("new");
-        let new = with_causes_for_test(select(new_frame.clone())).await;
+        let new = select(new_frame.clone()).await;
         assert_eq!(old.refused, new.refused, "{case}");
         assert_eq!(old.retry_after_secs, new.retry_after_secs, "{case}");
         assert_eq!(old.resets_at_ms, new.resets_at_ms, "{case}");

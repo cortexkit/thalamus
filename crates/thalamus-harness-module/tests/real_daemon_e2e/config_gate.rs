@@ -174,6 +174,25 @@ async fn converted_settings(gate: bool) {
             !groups.iter().any(|group| group == "fork_tools"),
             "converted setting was not used: {describe}"
         );
+        for group in [
+            "causes",
+            "wait_for_account",
+            "session_hold",
+            "on_spend_limit",
+            "turn_end_stamp",
+        ] {
+            assert!(
+                groups.contains(&json!(group)),
+                "Pi did not declare {group}: {describe}"
+            );
+        }
+        assert!(
+            describe["result"]["majors"][0]["ops"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("session.hold")),
+            "{describe}"
+        );
     }
     #[cfg(windows)]
     assert_eq!(

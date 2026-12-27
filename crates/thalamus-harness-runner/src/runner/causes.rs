@@ -17,26 +17,26 @@ impl super::Runner {
     }
 }
 
-const EMIT_CAUSES: bool = false;
+const EMIT_CAUSES: bool = true;
 
 #[cfg(any(test, feature = "test-seams"))]
-tokio::task_local! { static CAUSES_FOR_TEST: (); }
+tokio::task_local! { static WITHOUT_CAUSES_FOR_TEST: (); }
 
 #[cfg(any(test, feature = "test-seams"))]
-pub async fn with_causes_for_test<F: std::future::Future>(test: F) -> F::Output {
-    CAUSES_FOR_TEST.scope((), test).await
+pub async fn without_causes_for_test<F: std::future::Future>(test: F) -> F::Output {
+    WITHOUT_CAUSES_FOR_TEST.scope((), test).await
 }
 
 pub(crate) fn enabled() -> bool {
-    EMIT_CAUSES || enabled_for_test()
+    EMIT_CAUSES && !disabled_for_test()
 }
 
 /// Share the task-local test override without tying other producers to the runner's switch.
 #[doc(hidden)]
-pub fn enabled_for_test() -> bool {
+pub fn disabled_for_test() -> bool {
     #[cfg(any(test, feature = "test-seams"))]
     {
-        CAUSES_FOR_TEST.try_with(|_| ()).is_ok()
+        WITHOUT_CAUSES_FOR_TEST.try_with(|_| ()).is_ok()
     }
     #[cfg(not(any(test, feature = "test-seams")))]
     {
@@ -256,18 +256,21 @@ pub(super) fn seal_run(tx: &super::store::Tx<'_>, id: &str, run: &mut Value) {
         remove_causes(&mut run["error"]);
         return;
     }
-    if matches!(
-        error["provider_code"].as_str(),
-        Some("provider_not_signed_in" | "model_unknown")
-    ) && error
-        .pointer("/detail/causes/0/module")
-        .and_then(Value::as_str)
-        == Some("llm-runner")
-        && error
-            .pointer("/detail/causes/0/started")
-            .and_then(Value::as_str)
-            .is_some()
-    {
+    let local_proof = error.pointer("/detail/causes/0").is_some_and(|first| {
+        first["module"] == "llm-runner"
+            && match error["provider_code"].as_str() {
+                Some("provider_not_signed_in" | "model_unknown") => first["started"].is_string(),
+                Some("account_limit_exhausted") => {
+                    first["code"] == "plan_used_up" && first["started"] == "yes"
+                }
+                _ => {
+                    error["cause"] == "switched_off"
+                        && first["code"] == "program_off"
+                        && first["started"] == "no"
+                }
+            }
+    });
+    if local_proof {
         return;
     }
     // A terminal record can be rewritten by work that held an earlier snapshot of it.

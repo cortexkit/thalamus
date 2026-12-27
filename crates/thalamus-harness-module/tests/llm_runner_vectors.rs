@@ -74,7 +74,7 @@ fn role_describe_reply_is_pinned() {
                 "session.output_refs", "session.output_ref_read", "role.describe", "session.baseline", "session.send", "session.send_status", "send.status", "session.read", "session.history", "session.head", "run.result", "run.status", "run.cancel", "session.retract", "session.subscribe", "run.tool_calls", "session.user_command", "session.user_command_status", "session.upload_begin", "session.upload_append", "session.upload_status", "session.upload_commit", "session.media_read", "session.adopt", "session.refresh", "session.refresh_policy", "session.flush_prefix"
             ], "stability": "alpha"}],
             "implementation_version": env!("CARGO_PKG_VERSION"),
-            "capabilities": ["output_refs", "app_readers", "sender_succession", "read_display_facts", "call_identity", "transcript_reads", "host_history", "history_display", "client_message_id", "run_ops", "run_status", "held_calls", "run_cancel", "run_cancel_by_interrupt", "queue", "steer", "interrupt", "retract", "streaming", "live_events", "plans", "system_text_default", "retention", "delivery_order", "send_status", "run_tool_calls", "run_usage", "turn_directives", "interrupt_reason", "user_commands", "attachments", "adopt", "session_usage", "head_sender", "session_change", "refresh_relaunch", "rich_ui_stamp", "finish_reason", "message_senders", "message_marks", "serves", "agent-data/v1", "harness_move", "ordered_hook_phases"],
+            "capabilities": ["output_refs", "app_readers", "sender_succession", "read_display_facts", "call_identity", "transcript_reads", "host_history", "history_display", "client_message_id", "run_ops", "run_status", "held_calls", "run_cancel", "run_cancel_by_interrupt", "queue", "steer", "interrupt", "retract", "streaming", "live_events", "plans", "system_text_default", "retention", "delivery_order", "send_status", "run_tool_calls", "run_usage", "turn_directives", "interrupt_reason", "user_commands", "attachments", "adopt", "session_usage", "head_sender", "session_change", "refresh_relaunch", "rich_ui_stamp", "finish_reason", "message_senders", "message_marks", "serves", "agent-data/v1", "harness_move", "ordered_hook_phases", "causes"],
             "harness_move": {"format": "harness-move/v1", "exports": [], "imports": [], "within": [
                 {"from": "opencode2", "to": "claude-code"},
                 {"from": "claude-code", "to": "opencode2"},
@@ -92,10 +92,8 @@ fn role_describe_reply_is_pinned() {
     );
 }
 
-/// The documentation's `role.describe` table lists exactly what the module serves each
-/// harness's sessions: every op and capability group that harness's `role.describe`
-/// declares, in that order, and nothing else. The table has one column per harness,
-/// OpenCode 2's and then Pi's.
+/// The documentation lists the base descriptions in order, then the common rules
+/// that the running module adds for each harness.
 #[test]
 fn role_describe_documentation_lists_actual_ops_and_groups() {
     let documentation = include_str!("../../../docs/harness-llm-runner.md");
@@ -162,4 +160,32 @@ fn role_describe_documentation_lists_actual_ops_and_groups() {
     };
     assert_eq!(named(ops), declared(&describe["majors"][0]["ops"]));
     assert_eq!(named(capabilities), declared(&describe["capabilities"]));
+
+    let extra_ops = cell("Additional operation", 2);
+    let extra_groups = cell("Additional capabilities", 2);
+    let vectors = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("test-vectors/thalamus-new-rules-describe-v1");
+    for (harness, base) in [
+        ("opencode2", hm::runner::describe_opencode2()),
+        ("pi", hm::runner::describe_pi()),
+        ("claude-code", hm::runner::describe_claude_code()),
+        ("antigravity", describe),
+    ] {
+        let recorded: Value = serde_json::from_slice(
+            &std::fs::read(vectors.join(format!("{harness}.json"))).unwrap(),
+        )
+        .unwrap();
+        let mut ops = strings(&base["majors"][0]["ops"]);
+        ops.extend(extra_ops.iter().cloned());
+        assert_eq!(strings(&recorded["majors"][0]["ops"]), ops, "{harness}");
+        let mut capabilities = strings(&base["capabilities"]);
+        // The published descriptions of the four rules predate cause emission.
+        capabilities.retain(|name| name != "causes");
+        capabilities.extend(extra_groups.iter().cloned());
+        assert_eq!(
+            strings(&recorded["capabilities"]),
+            capabilities,
+            "{harness}"
+        );
+    }
 }

@@ -379,7 +379,8 @@ async fn status_rows_prefer_first_usable_copy_and_do_not_probe_unsafe_private_pa
         first,
         &json!({"harness":"claude-code", "state":"needs_update", "source":"person",
         "path":broken, "version":"2.1.9", "label":"known_broken", "reason":"Exits while reading café", "update_available":true,
-        "newer_version":"2.1.10"})
+        "newer_version":"2.1.10","causes":[{"code":"program_has_fault","group":"update",
+            "module":"thalamus-harness","values":{"program":{"id":"claude-code"},"version":"2.1.9"}}]})
     );
     let later = rig.script("later/claude.exe", "echo '2.1.400 (Claude Code)'");
     let ready = &rig.rows(&config).await[0];

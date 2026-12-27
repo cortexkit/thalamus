@@ -25,13 +25,24 @@ pub async fn check(
     assert_eq!(result["state"], "error");
     assert_eq!(result["error"], status["error"]);
 
-    let event = runner
-        .poll(subscription)
-        .unwrap()
-        .into_iter()
-        .map(|mut frame| frame["event"].take())
-        .find(|event| event["type"] == "run_finished" && event["run_id"] == run)
-        .expect("the refused run sends a session event when it ends");
+    let (status, result, event) = crate::runner::causes::without_causes_for_test(async {
+        let value = |method| async move {
+            let request = json!({"method":method,"params":{"run_id":run}}).to_string();
+            let reply = Box::pin(runner.dispatch(binding, request.as_bytes()))
+                .await
+                .unwrap();
+            serde_json::from_str::<Value>(&reply).unwrap()
+        };
+        let event = runner
+            .poll(subscription)
+            .unwrap()
+            .into_iter()
+            .map(|mut frame| frame["event"].take())
+            .find(|event| event["type"] == "run_finished" && event["run_id"] == run)
+            .expect("the refused run sends a session event when it ends");
+        (value("run.status").await, value("run.result").await, event)
+    })
+    .await;
     assert_eq!(event["reason"], "error");
 
     let host = binding.harness();

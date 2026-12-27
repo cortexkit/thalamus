@@ -57,7 +57,11 @@ async fn run_status_preserves_a_stored_routing_error_with_open_detail() {
         .await
         .unwrap();
     assert_eq!(status["state"], "error", "{status}");
-    assert_eq!(status["error"], error, "{status}");
+    let mut expected = error;
+    expected["detail"]["causes"] = json!([{
+        "code":"no_account_yet","group":"other","module":"llm-runner","started":"unknown"
+    }]);
+    assert_eq!(status["error"], expected, "{status}");
 }
 
 #[tokio::test]
@@ -1239,7 +1243,9 @@ async fn a_withheld_refusal_builds_the_runs_error_from_routings_answer() {
         json!({"class": "transient",
             "message": "the account's usage limit is reached; continue the work once it resets",
             "provider_code": "account_limit_exhausted", "retry_after_secs": 120.0,
-            "routing_code": "account_pool_exhausted", "limit_window": "seven_day"})
+            "routing_code": "account_pool_exhausted", "limit_window": "seven_day",
+            "detail":{"causes":[{"code":"plan_used_up","group":"limit","module":"llm-runner",
+                "started":"unknown","values":{"provider":{"id":"anthropic"},"window":"seven_day"}}]}})
     );
     let (status, head) = read_end(&f, &binding, &ended.run_id).await;
     assert_eq!(status["error"], error, "{status}");
@@ -1250,6 +1256,9 @@ async fn a_withheld_refusal_builds_the_runs_error_from_routings_answer() {
         "{head}"
     );
     if let Some(dir) = std::env::var_os("THALAMUS_RECORD_DIR") {
+        let (status, head) =
+            crate::runner::causes::without_causes_for_test(read_end(&f, &binding, &ended.run_id))
+                .await;
         let dir = std::path::Path::new(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../thalamus-harness-module"
@@ -2030,29 +2039,16 @@ async fn auth_required_ends_the_run_asking_the_person_to_sign_in() {
 /// otherwise have asked for.
 #[tokio::test]
 async fn a_reported_limit_builds_the_error_without_adding_backoff() {
-    let (f, binding, session, fake) = started_as("apikey").await;
-    f.runner
-        .route_account(
-            &session,
-            &json!({"op": "report", "sequence": 1, "report": {"account_id": "a",
-                "credential_id": "c", "outcome": "exhausted", "window": "5h",
-                "resets_at": FAILED_AT + 30_000}}),
-        )
-        .await;
-    let ended = fail(
-        &f,
-        &session,
-        json!({"type": "provider.rate-limit", "message": "slow down", "status": 429,
-            "retryAfterMs": 30_000}),
-    )
-    .await;
+    let (f, binding, fake, ended) = end_after_limit_report(Some(429)).await;
     let error = ended.error.clone().unwrap();
     assert_eq!(
         error,
         json!({"class": "transient",
             "message": "the account's usage limit is reached; continue the work once it resets",
             "provider_code": "account_limit_exhausted", "resets_at_ms": FAILED_AT + 30_000,
-            "limit_window": "five_hour"})
+            "limit_window": "five_hour",
+            "detail":{"causes":[{"code":"plan_used_up","group":"limit","module":"llm-runner",
+                "started":"yes","values":{"provider":{"id":"anthropic"},"until":FAILED_AT + 30_000,"window":"five_hour"}}]}})
     );
     let (_, head) = read_end(&f, &binding, &ended.run_id).await;
     assert_eq!(
@@ -2073,6 +2069,47 @@ async fn a_reported_limit_builds_the_error_without_adding_backoff() {
         ],
         "{o:?}"
     );
+}
+
+#[tokio::test]
+async fn a_limit_report_retains_the_provider_response_as_start_proof_only() {
+    let (_, _, _, with_response) = end_after_limit_report(Some(429)).await;
+    let (_, _, _, without_response) = end_after_limit_report(None).await;
+    let with_response = with_response.error.unwrap();
+    let mut without_response = without_response.error.unwrap();
+    assert!(with_response.get("status").is_none());
+    assert_eq!(
+        without_response["detail"]["causes"][0]["started"],
+        "unknown"
+    );
+    without_response["detail"]["causes"][0]["started"] = json!("yes");
+    assert_eq!(with_response, without_response);
+}
+
+async fn end_after_limit_report(
+    status: Option<u16>,
+) -> (
+    crate::runner::stand_in::Fixture,
+    Binding,
+    Arc<Fake>,
+    RunRecord,
+) {
+    let (f, binding, session, fake) = started_as("apikey").await;
+    f.runner
+        .route_account(
+            &session,
+            &json!({"op": "report", "sequence": 1, "report": {"account_id": "a",
+                "credential_id": "c", "outcome": "exhausted", "window": "5h",
+                "resets_at": FAILED_AT + 30_000}}),
+        )
+        .await;
+    let mut failure =
+        json!({"type":"provider.rate-limit","message":"slow down","retryAfterMs":30_000});
+    if let Some(status) = status {
+        failure["status"] = json!(status);
+    }
+    let ended = fail(&f, &session, failure).await;
+    (f, binding, fake, ended)
 }
 
 /// The router must accept the decision before the prompt reaches the host, even

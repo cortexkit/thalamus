@@ -422,6 +422,8 @@ async fn daemon_handshake(#[cfg_attr(not(unix), allow(unused_variables))] shutdo
         json!(["harness.host_start"]),
         "{result}"
     );
+    let contract = cortexkit_role_llm_runner::describe::check_describe(&answer).unwrap();
+    assert!(contract.declares("causes"), "{result}");
     // The real daemon's HELLO_ACK must satisfy the module's feature check.
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {

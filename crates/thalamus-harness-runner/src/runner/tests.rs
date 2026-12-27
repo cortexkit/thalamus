@@ -199,6 +199,7 @@ fn describe_declares_exactly_the_served_groups_and_the_delete_extension() {
             cortexkit_role_agent_data::PROVIDES,
             groups::HARNESS_MOVE,
             groups::ORDERED_HOOK_PHASES,
+            groups::CAUSES,
         ])
         .collect();
     assert_eq!(decoded.capabilities, expected);

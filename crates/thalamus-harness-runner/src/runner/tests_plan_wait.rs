@@ -159,13 +159,27 @@ fn model(name: &str) -> Value {
     json!({"provider":"anthropic", "model":name})
 }
 
-fn waits() -> Value {
+fn legacy_waits() -> Value {
     json!({"party":"runner", "reason":"account_limit", "since_ms":1_000_000, "next_ms":RESET})
 }
 
-fn auth_wait() -> Value {
+fn waits() -> Value {
+    let mut wait = legacy_waits();
+    wait["causes"] = json!([{"code":"waits_for_plan","group":"wait","module":"llm-runner","started":"no",
+        "values":{"provider":{"id":"anthropic"},"until":RESET}}]);
+    wait
+}
+
+fn legacy_auth_wait() -> Value {
     json!({"party":"person", "reason":"auth_required", "since_ms":1_000_000,
         "person":{"action":"sign_in","on":EMAIL}})
+}
+
+fn auth_wait() -> Value {
+    let mut wait = legacy_auth_wait();
+    wait["causes"] = json!([{"code":"waits_for_sign_in","group":"sign_in","module":"llm-runner","started":"no",
+        "values":{"provider":{"id":"anthropic"}}}]);
+    wait
 }
 
 const EVERY: [(&str, bool); 5] = [
@@ -399,7 +413,12 @@ async fn a_message_taken_back_or_out_of_time_never_goes_out() {
         rig.settle().await;
         assert_eq!(rig.status("second").await["send_awaits"], waits());
         rig.after(LOOK).await;
-        assert_eq!(rig.status("second").await, json!({"state":"expired"}));
+        assert_eq!(
+            rig.status("second").await,
+            json!({"state":"expired","causes":[
+                {"code":"message_expired","group":"other","module":"llm-runner","started":"no"}
+            ]})
+        );
         rig.says(json!({"blocked":false}));
         rig.after(LOOK).await;
         assert_eq!(rig.given(), ["first"], "{harness} {held}");
@@ -528,7 +547,19 @@ async fn an_ended_sign_in_is_refused_without_opt_in_and_waits_with_it() {
             .call(&rig.binding, "session.send", plain)
             .await
             .unwrap_err();
-        assert_eq!(ended, expected, "{harness} {held}");
+        let detail = |code| {
+            json!({"provider":"anthropic","model":"model-a","causes":[{
+                "code":code,"group":"sign_in","module":"llm-runner","started":"no",
+                "values":{"provider":{"id":"anthropic"}}
+            }]})
+        };
+        assert_eq!(json!(expected)["detail"], detail("no_sign_in"));
+        assert_eq!(
+            json!(ended),
+            json!({"code":expected.code,"message":expected.message,
+            "detail":detail("sign_in_ended")}),
+            "{harness} {held}"
+        );
         let reply = rig
             .call(
                 "session.send",
@@ -893,7 +924,10 @@ async fn the_switches_control_discovery_for_every_host() {
         if (harness, held) == (OPENCODE2, true) {
             continue; // The same description as without a holder.
         }
-        let recorded = serde_json::to_string_pretty(&switched).unwrap() + "\n";
+        // The published descriptions predate causes; keep testing those exact bytes.
+        let published =
+            super::causes::without_causes_for_test(rig.call("role.describe", json!({}))).await;
+        let recorded = serde_json::to_string_pretty(&published).unwrap() + "\n";
         let file = folder.join(format!("{harness}.json"));
         if std::env::var_os("THALAMUS_RECORD_NEW_RULES").is_some() {
             std::fs::create_dir_all(&folder).unwrap();
@@ -910,6 +944,10 @@ async fn the_switches_control_discovery_for_every_host() {
 
 #[tokio::test]
 async fn wait_for_account_recorded_reader_sequence() {
+    super::causes::without_causes_for_test(wait_for_account_reader_sequence()).await;
+}
+
+async fn wait_for_account_reader_sequence() {
     let rig = Rig::new(OPENCODE2, false).await;
     let send = |id: &str| json!({"send_id":id,"prompt":id,"wait_for_account":true});
     let limited = rig.call("session.send", send("second")).await;
@@ -938,7 +976,7 @@ async fn wait_for_account_recorded_reader_sequence() {
     expiring["delivery"] = json!(["idle_start"]);
     expiring["expires_at_ms"] = json!(1_005_000);
     let reply = rig.call("session.send", expiring).await;
-    assert_eq!(reply["send_awaits"], auth_wait());
+    assert_eq!(reply["send_awaits"], legacy_auth_wait());
     rig.after(5_000).await;
     let expired = rig.status("second").await;
 

@@ -2731,7 +2731,12 @@ mod tests {
             ended["error"]["provider_code"], "media_limit_exceeded",
             "{ended}"
         );
-        assert_eq!(ended["error"]["detail"], json!({"limit":"count"}));
+        assert_eq!(
+            ended["error"]["detail"],
+            json!({"limit":"count","causes":[
+                {"code":"too_much_attached","group":"limit","module":"llm-runner","started":"unknown"}
+            ]})
+        );
         crate::runner::media_limits::samples::check(
             &f.runner,
             &binding,

@@ -195,7 +195,10 @@ async fn a_waiting_note_stays_behind_and_ends_when_its_chat_leaves() {
     for _ in 0..2 {
         assert_eq!(
             status(&rig, "note").await,
-            json!({"state": "not_delivered", "reason": "session_moved"})
+            json!({"state": "not_delivered", "reason": "session_moved", "causes":[{
+                "code":"message_not_delivered","group":"other","module":"llm-runner","started":"no",
+                "values":{"program":{"id":"opencode2"}}
+            }]})
         );
         rig.runner = world.runner();
     }
@@ -402,7 +405,10 @@ async fn a_note_expires_in_a_frozen_chat() {
     assert_eq!(ask(&rig, "first").await["queued"], 1);
     world.clock.fetch_add(200_000, Ordering::SeqCst);
     rig.runner.observe(&rig.key).await;
-    assert_eq!(status(&rig, "note").await, json!({"state": "expired"}));
+    let expired = json!({"state":"expired","causes":[{
+        "code":"message_expired","group":"other","module":"llm-runner","started":"no"
+    }]});
+    assert_eq!(status(&rig, "note").await, expired);
     assert_eq!(ask(&rig, "second").await["queued"], 0);
     abort(&rig).await;
 
@@ -413,7 +419,7 @@ async fn a_note_expires_in_a_frozen_chat() {
     wait_with(&rig, "late", modes, Some(later)).await;
     let frozen = ask(&rig, "freeze").await;
     go_on(&mut world, &mut rig, &frozen, async |_: &Rig| {}).await;
-    assert_eq!(status(&rig, "late").await, json!({"state": "expired"}));
+    assert_eq!(status(&rig, "late").await, expired);
     assert_eq!(told(&rig, "late"), ["pending", "expired"]);
 }
 

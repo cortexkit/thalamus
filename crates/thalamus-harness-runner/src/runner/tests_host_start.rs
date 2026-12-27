@@ -49,6 +49,10 @@ fn unversioned(text: &str) -> String {
 /// With `THALAMUS_DESCRIBE_PIN_DIR` the answers are written there instead of compared.
 #[tokio::test]
 async fn every_role_describe_matches_the_pinned_wire_bytes() {
+    crate::runner::causes::without_causes_for_test(record_legacy_descriptions()).await;
+}
+
+async fn record_legacy_descriptions() {
     let output = std::env::var_os("THALAMUS_DESCRIBE_PIN_DIR").map(std::path::PathBuf::from);
     let f = fixture();
     f.runner.set_turn_system_cleared(false);

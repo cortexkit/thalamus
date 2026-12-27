@@ -329,6 +329,7 @@ async fn a_run_ends_when_its_scope_has_been_gone_for_a_minute() {
     assert_eq!(
         ended.error.unwrap(),
         json!({"class": "permanent", "provider_code": "scope_ended",
+            "detail":{"causes":[{"code":"work_ended","group":"other","module":"llm-runner","started":"unknown"}]},
             "message": "This chat's access has ended. Send a new message to go on."})
     );
     assert_eq!(chat.f.host.session(|session| session.interrupts), 1);

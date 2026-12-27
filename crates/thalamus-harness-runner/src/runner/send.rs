@@ -973,7 +973,8 @@ impl Runner {
             self.check_plan_wait(object)?;
         }
         let session_ref = binding.session_ref()?;
-        self.check_move_intake(&session_ref)?;
+        self.check_move_intake(&session_ref)
+            .map_err(super::causes::unrecorded_send)?;
         if !provider_notice
             && !super::recovery_reads::local_only()
             && params.get("template").is_none_or(Value::is_null)
@@ -990,16 +991,24 @@ impl Runner {
         };
         let mut send_gate = Some(self.send_gate(&session_ref).await);
         // The send gate serializes intake even while host I/O releases the session lock.
-        self.check_move_intake(&session_ref)?;
+        self.check_move_intake(&session_ref)
+            .map_err(super::causes::unrecorded_send)?;
         let mut _guard = Some(self.lock(&session_ref).await);
         if self.unadopted_import(&session_ref)?.is_some() {
-            return Err(import::admission::session_moving());
+            return Err(super::causes::unrecorded_send(
+                import::admission::session_moving(),
+            ));
         }
-        let _move_activity =
-            self.move_activity(&session_ref, crate::agent_data::freeze::Work::Write)?;
+        let _move_activity = self
+            .move_activity(&session_ref, crate::agent_data::freeze::Work::Write)
+            .map_err(super::causes::unrecorded_send)?;
         // History intake may write while a restored chat is held; sends may not. Recheck
         // after entering, since the chat can have started reopening after dispatch.
-        self.store.cuts.gate.check_served(&session_ref)?;
+        self.store
+            .cuts
+            .gate
+            .check_served(&session_ref)
+            .map_err(|why| super::causes::unrecorded_send(why.into()))?;
         super::send_clock::mark("gate");
         let object = params.as_object().cloned().unwrap_or_default();
         // An unkeyed send is refused first, by who sent it, before any other check reads
@@ -3181,7 +3190,9 @@ impl Runner {
             }
         }
         for (mime, _) in self.upload_facts(session_ref, uploads)? {
-            super::attachments::check_model(&input, &mime, &session.harness)?;
+            // This check precedes admission, even for an attempt to steer a live turn.
+            super::attachments::check_model(&input, &mime, &session.harness)
+                .map_err(super::causes::unrecorded_send)?;
         }
         Ok(checked)
     }

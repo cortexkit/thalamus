@@ -36,6 +36,10 @@ async fn record(wire: &mut DuplexStream, rig: &Rig, capture: &mut Capture, case:
 /// still installs.
 #[tokio::test]
 async fn the_row_of_a_switched_off_program_says_so_in_every_answer() {
+    crate::runner::causes::without_causes_for_test(record_legacy_switched_off_rows()).await;
+}
+
+async fn record_legacy_switched_off_rows() {
     let daemon = Daemon::new();
     let mut capture = Capture::default();
     let server = TcpListener::bind("127.0.0.1:0").await.unwrap();

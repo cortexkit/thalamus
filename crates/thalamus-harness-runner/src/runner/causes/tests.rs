@@ -191,41 +191,38 @@ async fn runner_causes_preserve_an_origin_object_and_legacy_refusal_bytes() {
         .with_origin_causes(&json!({"causes": entries}), "test-routing")
     };
     assert_eq!(
-        serde_json::to_string(&refusal()).unwrap(),
+        without_causes_for_test(async { serde_json::to_string(&refusal()).unwrap() }).await,
         r#"{"code":"fetch_unavailable","message":"legacy words","detail":{"retry":true}}"#
     );
-    with_causes_for_test(async {
-        let reply = serde_json::to_value(refusal()).unwrap();
-        let causes = reply["detail"]["causes"].as_array().unwrap();
-        assert_eq!(causes.len(), 3);
-        assert_eq!(causes[0]["code"], "part_refused");
-        assert_eq!(causes[0]["started"], "no");
-        let mut expected = entries[1].clone();
-        expected["module"] = json!("test-routing");
-        assert_eq!(
-            serde_json::to_vec(&causes[1]).unwrap(),
-            serde_json::to_vec(&expected).unwrap()
-        );
-        assert_eq!(
-            serde_json::to_vec(&causes[2]).unwrap(),
-            serde_json::to_vec(&entries[2]).unwrap()
-        );
+    let reply = serde_json::to_value(refusal()).unwrap();
+    let causes = reply["detail"]["causes"].as_array().unwrap();
+    assert_eq!(causes.len(), 3);
+    assert_eq!(causes[0]["code"], "part_refused");
+    assert_eq!(causes[0]["started"], "no");
+    let mut expected = entries[1].clone();
+    expected["module"] = json!("test-routing");
+    assert_eq!(
+        serde_json::to_vec(&causes[1]).unwrap(),
+        serde_json::to_vec(&expected).unwrap()
+    );
+    assert_eq!(
+        serde_json::to_vec(&causes[2]).unwrap(),
+        serde_json::to_vec(&entries[2]).unwrap()
+    );
 
-        let approval = Refusal::new(
-            "spend_limit_reached",
-            "legacy words",
-            Some(json!({"card":"sample"})),
-        )
-        .with_cause(
-            RunnerCause::SpendingApprovalPending,
-            Some(Started::NO.into()),
-        );
-        assert_eq!(
-            serde_json::to_string(&approval).unwrap(),
-            r#"{"code":"spend_limit_reached","message":"legacy words","detail":{"card":"sample"}}"#
-        );
-    })
-    .await;
+    let approval = Refusal::new(
+        "spend_limit_reached",
+        "legacy words",
+        Some(json!({"card":"sample"})),
+    )
+    .with_cause(
+        RunnerCause::SpendingApprovalPending,
+        Some(Started::NO.into()),
+    );
+    assert_eq!(
+        serde_json::to_string(&approval).unwrap(),
+        r#"{"code":"spend_limit_reached","message":"legacy words","detail":{"card":"sample"}}"#
+    );
 }
 
 #[tokio::test]
@@ -237,20 +234,19 @@ async fn a_side_question_refused_after_a_request_says_why_and_that_it_had_starte
             Some(json!({"provider": "synthetic-provider"})),
         )
     };
-    let quiet = ended_side_question(refused(), "synthetic-program");
+    let quiet =
+        without_causes_for_test(async { ended_side_question(refused(), "synthetic-program") })
+            .await;
     assert_eq!(quiet.detail, refused().detail);
-    with_causes_for_test(async {
-        let error = ended_side_question(refused(), "synthetic-program");
-        let detail = error.detail.unwrap();
-        assert_eq!(detail["provider"], "synthetic-provider");
-        assert_eq!(detail["causes"][0]["code"], "plan_used_up");
-        assert_eq!(detail["causes"][0]["started"], "yes");
-        let limit = json!({"limit": {"kind": "synthetic"}});
-        let spent = Refusal::new("spend_limit_reached", "over it", Some(limit.clone()));
-        assert_eq!(
-            ended_side_question(spent, "synthetic-program").detail,
-            Some(limit)
-        );
-    })
-    .await;
+    let error = ended_side_question(refused(), "synthetic-program");
+    let detail = error.detail.unwrap();
+    assert_eq!(detail["provider"], "synthetic-provider");
+    assert_eq!(detail["causes"][0]["code"], "plan_used_up");
+    assert_eq!(detail["causes"][0]["started"], "yes");
+    let limit = json!({"limit": {"kind": "synthetic"}});
+    let spent = Refusal::new("spend_limit_reached", "over it", Some(limit.clone()));
+    assert_eq!(
+        ended_side_question(spent, "synthetic-program").detail,
+        Some(limit)
+    );
 }

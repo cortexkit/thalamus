@@ -75,6 +75,20 @@ fn stored(rig: &Rig) -> (usize, usize) {
 }
 
 fn refusal(why: ModelUnavailable, provider: &str, model: &str) -> Refusal {
+    use super::causes::{RunnerCause, Thing};
+    let provider_thing = Thing::new(provider).ok();
+    let cause = match &why {
+        NotSignedIn => RunnerCause::NoSignIn {
+            provider: provider_thing.unwrap(),
+        },
+        ModelUnavailable::SignInEnded { .. } => RunnerCause::SignInEnded {
+            provider: provider_thing,
+        },
+        Unknown => RunnerCause::ModelMissing {
+            provider: provider_thing,
+            model: Thing::new(model).unwrap(),
+        },
+    };
     let (code, words) = match why {
         NotSignedIn | ModelUnavailable::SignInEnded { .. } => (
             "provider_not_signed_in",
@@ -87,6 +101,7 @@ fn refusal(why: ModelUnavailable, provider: &str, model: &str) -> Refusal {
     };
     let detail = json!({"provider": provider, "model": model});
     Refusal::new(code, &words, Some(detail))
+        .with_cause(cause, Some(cortexkit_causes::Started::NO.into()))
 }
 
 fn plan_refusal() -> (&'static str, Option<Value>) {
@@ -217,11 +232,11 @@ async fn a_waiting_message_ends_undelivered_with_the_cause_and_the_next_one_goes
         let (run, send) = run_of(&rig, "second");
         let run = run.unwrap();
         assert_eq!(run.state, "error");
-        let expected = refusal(why, PROVIDER, MODEL);
+        let expected = json!(refusal(why, PROVIDER, MODEL));
         assert_eq!(
             run.error,
-            Some(json!({"class": "permanent", "message": expected.message,
-                "provider_code": expected.code, "provider": PROVIDER, "detail": expected.detail}))
+            Some(json!({"class": "permanent", "message": expected["message"],
+                "provider_code": expected["code"], "provider": PROVIDER, "detail": expected["detail"]}))
         );
         assert_eq!(send.delivered.unwrap().r#as, "not_sent");
         let told = ask(&rig, "session.send_status", json!({"send_id": "second"})).await;
@@ -360,6 +375,10 @@ const VECTORS: &str = concat!(
 /// into the folder that `THALAMUS_MODEL_UNAVAILABLE_SAMPLES` names.
 #[tokio::test]
 async fn the_published_samples_are_what_the_runner_answers() {
+    crate::runner::causes::without_causes_for_test(record_model_unavailability()).await;
+}
+
+async fn record_model_unavailability() {
     const AT: (&str, &str) = ("example-provider", "big-model");
     let mut samples = BTreeMap::new();
     let mut add = |name: &str, body: Value| {

@@ -292,15 +292,16 @@ async fn held_sends_wait_and_start_in_order() {
         chat.f.observe(&chat.key).await;
         assert_eq!(chat.prompts(), ["first"], "{harness}");
         let status = chat.status("second").await;
-        assert_eq!(
-            status["send_awaits"],
-            json!({"party":"person","reason":"agent_asleep","since_ms":chat.f.runner.now()})
-        );
+        let wait = json!({"party":"person","reason":"agent_asleep","since_ms":chat.f.runner.now()});
+        let causes =
+            json!([{"code":"chat_on_hold","group":"wait","module":"llm-runner","started":"no"}]);
+        let mut send_wait = wait.clone();
+        send_wait["causes"] = causes.clone();
+        assert_eq!(status["send_awaits"], send_wait);
         if harness == host::OPENCODE2 {
-            assert_eq!(
-                chat.call("run.status", json!({"run_id": run})).await["awaits"],
-                status["send_awaits"]
-            );
+            let run_status = chat.call("run.status", json!({"run_id": run})).await;
+            assert_eq!(run_status["awaits"], wait);
+            assert_eq!(run_status["causes"], causes);
         }
         RELEASE_OBSERVATION
             .scope(Default::default(), async {
@@ -594,6 +595,10 @@ const VECTORS: &str = concat!(
 /// into the folder that `THALAMUS_SESSION_HOLD_SAMPLES` names.
 #[tokio::test]
 async fn the_published_samples_are_what_a_chat_on_hold_answers() {
+    crate::runner::causes::without_causes_for_test(record_chat_on_hold()).await;
+}
+
+async fn record_chat_on_hold() {
     let mut samples = BTreeMap::new();
     let mut add = |name: &str, body: Value| {
         let text = serde_json::to_string_pretty(&body).unwrap() + "\n";

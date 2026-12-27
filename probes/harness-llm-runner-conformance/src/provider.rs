@@ -326,7 +326,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     authenticate_client(&mut stream, &config, Duration::from_secs(3)).await?;
     let flags = Flags::new(false, Priority::Interactive, false);
     let provides = if id == "conformance-routing" {
-        json!([{"role":"management_surface","operations":[{"name":"role.describe","kind":"query"},{"name":"route.account_for","kind":"mutate"},{"name":"route.account_observe","kind":"mutate"}],
+        json!([{"role":"management_surface","operations":[{"name":"role.describe","kind":"query"},{"name":"route.pool_block","kind":"query"},{"name":"route.account_for","kind":"mutate"},{"name":"route.account_observe","kind":"mutate"},{"name":"budget.verdict","kind":"mutate"},{"name":"budget.release","kind":"mutate"}],
             "config_schema":{"type":"object"},"observability":[],"identity_scope":[],"concurrency":"module_managed"}])
     } else if matches!(
         id.as_str(),
@@ -345,7 +345,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         json!([])
     };
     let capabilities = if id == "conformance-routing" {
-        vec!["routing/v1"]
+        if std::env::var_os("CONFORMANCE_MODEL_ADDRESS").is_some() {
+            vec!["routing/v1", "budget/v1", "budget-unpriced-extend/v1"]
+        } else {
+            vec!["routing/v1"]
+        }
     } else if matches!(
         id.as_str(),
         "conformance-tools"
@@ -420,8 +424,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
     // The compaction provider publishes its daemon-attested identity as the scope owners
     // do, so the adapter can make the provider's `compaction-runner/v1` reads in its name.
-    // The model catalog does so too: the adapter waits for it before the first run.
-    if matches!(id.as_str(), "conformance-compaction" | MODEL_CATALOG) {
+    // The adapter waits for the model catalog or router before the first run that uses it.
+    if matches!(
+        id.as_str(),
+        "conformance-compaction" | "conformance-routing" | MODEL_CATALOG
+    ) {
         if let Ok(path) = std::env::var("CONFORMANCE_IDENTITY") {
             write_identity(&PathBuf::from(path), &id, json!(nonce.value()))?;
         }
@@ -515,8 +522,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 let params = &body["params"];
                 match body["method"].as_str() {
                     Some("role.describe") => {
-                        json!({"result":{"role":"routing","version":1,"capabilities":["service_tier"],"ops":["role.describe","route.account_for","route.account_observe"],"consumers":[],"requirement_fields":[],"detail_supported":false}})
+                        json!({"result":{"role":"routing","version":1,"capabilities":["service_tier","pool_block_runner","account_for_card"],"ops":["role.describe","route.pool_block","route.account_for","route.account_observe"],"consumers":[],"requirement_fields":[],"detail_supported":false}})
                     }
+                    Some(
+                        method @ ("route.pool_block" | "route.account_for" | "budget.verdict"),
+                    ) if std::env::var_os("CONFORMANCE_MODEL_ADDRESS").is_some() => {
+                        match post("/routing", &json!({"method":method,"params":params})).await {
+                            Ok((true, result)) => json!({"result":result}),
+                            Ok((false, refusal)) => {
+                                ty = FrameType::Error;
+                                refusal
+                            }
+                            Err(error) => {
+                                ty = FrameType::Error;
+                                json!({"code":"fixture_failed","message":error.to_string()})
+                            }
+                        }
+                    }
+                    Some("route.pool_block") => json!({"result":{"blocked":false}}),
+                    Some("budget.release") => json!({"result":{"released":true}}),
                     Some("route.account_for") => {
                         let mut answer = json!({"account":{"account_id":"kit-account","credential_id":"kit-credential","method":"chatgpt","provider":"openai"},"admission":{"state":"committed","id":params["admission_id"]}});
                         if let Some(tier) = params.get("service_tier") {

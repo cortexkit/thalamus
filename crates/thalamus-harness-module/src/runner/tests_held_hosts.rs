@@ -1593,7 +1593,8 @@ async fn a_host_drain_holds_new_turns_without_host_wait_but_accepts_a_steer() {
     assert!(deadline > 1_600_000, "{reply}");
     assert_eq!(
         wait,
-        &json!({"party":"runner", "reason":"runner_restart", "since_ms":1_000_000, "deadline_ms":deadline})
+        &json!({"party":"runner", "reason":"runner_restart", "since_ms":1_000_000, "deadline_ms":deadline,
+            "causes":[{"code":"restarting","group":"wait","module":"llm-runner","started":"no"}]})
     );
     assert_eq!(
         f.call(&owner(), "session.send_status", json!({"send_id":"held"}))

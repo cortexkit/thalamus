@@ -226,11 +226,28 @@ async fn work_that_starts_a_process_is_refused_before_anything_is_recorded() {
                 refusal.detail,
                 Some(json!({"subject": {"harness": "claude-code"}}))
             );
+            let causes = match (method, code) {
+                ("session.send", "harness_not_installed") => {
+                    Some(("program_not_there", "not_found"))
+                }
+                ("session.send", _) => Some(("program_broken", "other")),
+                _ => None,
+            }
+            .map(|(code, group)| {
+                json!([{"code":code,"group":group,"module":"llm-runner",
+                "started":"no","values":{"program":{"id":"claude-code"}}}])
+            });
+            assert_eq!(json!(refusal).pointer("/detail/causes"), causes.as_ref());
             let case = method.rsplit('.').next().unwrap().replace('_', "-");
-            capture.body(
-                &format!("{case}-{}", code.replace('_', "-")),
-                &serde_json::to_value(&refusal).unwrap(),
-            );
+            let legacy = crate::runner::causes::without_causes_for_test(async {
+                let refusal = module
+                    .call(binding, method, params.clone())
+                    .await
+                    .unwrap_err();
+                serde_json::to_value(refusal).unwrap()
+            })
+            .await;
+            capture.body(&format!("{case}-{}", code.replace('_', "-")), &legacy);
         }
         assert_eq!(module.rows(), before, "{code} was recorded");
         assert_eq!(module.description(&chat).await, described);

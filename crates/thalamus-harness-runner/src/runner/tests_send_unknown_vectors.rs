@@ -145,6 +145,10 @@ fn pin_recordings(recordings: &[(&str, String)]) {
 
 #[tokio::test]
 async fn send_unknown_reply_bodies_are_pinned() {
+    crate::runner::causes::without_causes_for_test(record_send_unknown()).await;
+}
+
+async fn record_send_unknown() {
     let head = fixture();
     let head_params = send("Synthetic head prompt", "head-unknown");
     *head.host.park_next_delivery.lock().unwrap() = true;

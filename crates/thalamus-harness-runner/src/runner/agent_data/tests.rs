@@ -698,7 +698,9 @@ pub async fn assert_send_refused(f: &Fixture, binding: &Binding) {
         json!({
             "code": "session_moving",
             "message": "This agent is being moved between computers or between harnesses. Try again when the move is complete.",
-            "detail": {"cutId": CUT},
+            "detail": {"cutId": CUT,"causes":[{
+                "code":"chat_moving","group":"wait","module":"llm-runner","started":"no"
+            }]},
         }),
     );
 }

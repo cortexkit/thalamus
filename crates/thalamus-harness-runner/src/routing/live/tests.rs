@@ -875,6 +875,8 @@ async fn provider_receives_attested_runner_route_without_scope_or_caller() {
             timeout: TIMEOUT,
             ..CallOptions::default()
         }
+        .with_consumer_capability("causes/v1")
+        .unwrap()
     );
     assert_eq!(
         request.body,
@@ -1306,6 +1308,7 @@ async fn a_route_names_final_refusals_only_when_that_is_switched_on() {
                 .with_consumer_capability("account-final-on-resume/v1")
                 .unwrap();
         }
+        let expected = expected.with_consumer_capability("causes/v1").unwrap();
         assert_eq!(options.reverse_requests, expected.reverse_requests);
     }
     // The word goes to routing with the version that brings the readers.

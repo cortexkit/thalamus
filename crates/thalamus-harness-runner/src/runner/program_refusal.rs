@@ -161,7 +161,16 @@ impl Runner {
             return None;
         }
         let name = self.switched_off.get()?.get(harness)?;
-        Some(switched_off(harness, name, wanted))
+        let refusal = switched_off(harness, name, wanted);
+        if !super::causes::enabled() {
+            return Some(refusal);
+        }
+        let Ok(program) = super::causes::Thing::new(harness) else {
+            return Some(refusal);
+        };
+        let cause = super::causes::RunnerCause::ProgramOff { program };
+        let started = (wanted == Wanted::Send).then(|| cortexkit_causes::Started::NO.into());
+        Some(refusal.with_cause(cause, started))
     }
 
     /// Whether the person has switched any harness off.

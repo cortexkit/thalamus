@@ -1270,7 +1270,12 @@ async fn pi_media_step_refusal_ends_with_the_named_limit() {
         ended["error"]["provider_code"], "media_limit_exceeded",
         "{ended}"
     );
-    assert_eq!(ended["error"]["detail"], json!({"limit":"request_bytes"}));
+    assert_eq!(
+        ended["error"]["detail"],
+        json!({"limit":"request_bytes","causes":[
+            {"code":"too_much_attached","group":"limit","module":"llm-runner","started":"unknown"}
+        ]})
+    );
     crate::runner::media_limits::samples::check(
         &f.endpoint.runner,
         &binding,

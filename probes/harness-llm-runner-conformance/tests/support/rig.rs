@@ -1,7 +1,9 @@
 pub use super::crash::private_dir;
 use super::host::Host;
 use super::model::tag_read_case;
-use super::{claude_code, crash, model, native, route, step_hooks, tool_result_cut};
+use super::{
+    claude_code, crash, model, native, route, routing_fixture, step_hooks, tool_result_cut,
+};
 #[path = "captures.rs"]
 mod capture;
 #[path = "shown.rs"]
@@ -22,9 +24,9 @@ mod restart;
 #[path = "step_events.rs"]
 mod step_events;
 use cortexkit_role_llm_runner_conformance::{
-    AttachmentMimeFixture, Capability, LlmRunnerSubject, ModelRequestObservation, RunnerRoute as _,
-    Script, ScriptedPart, ScriptedToolOutcome, ScriptedTurn, ToolResultLimitObservation,
-    ToolResultObservation,
+    AccountWaitCause, AttachmentMimeFixture, Capability, LlmRunnerSubject, ModelRequestObservation,
+    RunnerRoute as _, Script, ScriptedPart, ScriptedToolOutcome, ScriptedTurn, SpendLimitPoint,
+    ToolResultLimitObservation, ToolResultObservation,
 };
 use cortexkit_test_support::ckdev_binary;
 use harness_llm_runner_conformance::LEGACY_ERROR_RESULT;
@@ -1059,6 +1061,21 @@ impl Subject {
                 .repo
                 .join("probes/harness-llm-runner-conformance/tests/support/speed-auth")));
         }
+        if self
+            .current_case
+            .lock()
+            .unwrap()
+            .starts_with("on_spend_limit_")
+        {
+            let plugins = opencode2["hosts"]
+                .as_object_mut()
+                .unwrap()
+                .entry("plugins")
+                .or_insert(json!([]));
+            plugins.as_array_mut().unwrap().push(json!(self
+                .repo
+                .join("probes/harness-llm-runner-conformance/tests/support/spend-auth")));
+        }
         // A run with KIT_LOADER set puts the plugin behind its fixed loader, the way a
         // production build staged with STAGE_LOADERS=1 runs it: the server loads the
         // loader, and the loader loads the plugin folder as the version the module names.
@@ -1269,6 +1286,11 @@ impl Subject {
             daemon_config["modules"]["conformance-routing"] =
                 json!({"program":self.provider,"reserved":true,"args":[],"env":{}});
         }
+        let routing = routing_fixture::case_needs_routing(&self.current_case.lock().unwrap());
+        if routing {
+            daemon_config["modules"]["conformance-routing"] = json!({"program":self.provider,"reserved":true,"args":[],
+                "env":{"CONFORMANCE_MODEL_ADDRESS":self.model.address, "CONFORMANCE_IDENTITY":root.join(routing_fixture::READY_FILE)}});
+        }
         json_file(&root.join("config/cortexkit/subc.jsonc"), &daemon_config)?;
         if let Some(bus) = &bus {
             bus.configure(root)?;
@@ -1280,6 +1302,7 @@ impl Subject {
             .map(String::from)
             .chain(SCOPE_OWNERS.iter().map(|id| format!("{id}.json")))
             .chain([COMPACTION_PROVIDER, MODEL_CATALOG].map(|id| format!("{id}.json")))
+            .chain(std::iter::once(routing_fixture::READY_FILE.to_owned()))
         {
             match std::fs::remove_file(root.join(stale)) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(error(e)),
@@ -1328,6 +1351,9 @@ impl Subject {
         if catalog {
             wait_file(&root.join(format!("{MODEL_CATALOG}.json"))).await?;
         }
+        if routing {
+            wait_file(&root.join(routing_fixture::READY_FILE)).await?;
+        }
         if let Some(mut bus) = bus {
             bus.subscribe(root).await?;
             *instance.state.events.lock().unwrap() = Some(Arc::new(bus));
@@ -1346,11 +1372,12 @@ impl Subject {
         // durable state rather than retaining the preceding case's idle hosts.
         // Cases that observe step events need the bus subscriber started before their
         // first send: the step-event cases and the cache step report.
-        let (events, catalog) = {
+        let (events, catalog, routing) = {
             let case = self.current_case.lock().unwrap();
             (
                 case.starts_with("step_events_") || case.as_str() == "cache_policy_step_report",
                 model_catalog_case(&case),
+                routing_fixture::case_needs_routing(&case),
             )
         };
         let catalog_runs = || {
@@ -1359,6 +1386,7 @@ impl Subject {
         };
         if (events && instance.state.events.lock().unwrap().is_none())
             || (catalog && !catalog_runs())
+            || (routing && !instance.root.join(routing_fixture::READY_FILE).exists())
         {
             instance.state.stop(true);
         }
@@ -1376,6 +1404,17 @@ impl Subject {
         root: &Path,
         session: &str,
         stamp: &RouteStamp,
+    ) -> Result<route::Route, HarnessError> {
+        self.bound_root_with_capabilities(root, session, stamp, &[])
+            .await
+    }
+
+    async fn bound_root_with_capabilities(
+        &self,
+        root: &Path,
+        session: &str,
+        stamp: &RouteStamp,
+        capabilities: &[&str],
     ) -> Result<route::Route, HarnessError> {
         let id = stamp
             .principal
@@ -1398,7 +1437,10 @@ impl Subject {
             serde_json::from_slice(&std::fs::read(root.join(format!("{id}.json"))).map_err(error)?)
                 .map_err(error)?;
         // The principal and scope in the bind are produced by the daemon, not injected into the runner.
-        let request = json!({"op":"route.open","target":{"kind":"management_surface","module_id":"thalamus-harness"},"identity":{"project_root":root.join("project"),"harness":self.host.harness(),"session":native::bound_name(session)},"consumer_identity":consumer,"scope":{"owner":{"kind":"reserved","module_id":owner},"ref":"conformance","scope_epoch":1}});
+        let mut request = json!({"op":"route.open","target":{"kind":"management_surface","module_id":"thalamus-harness"},"identity":{"project_root":root.join("project"),"harness":self.host.harness(),"session":native::bound_name(session)},"consumer_identity":consumer,"scope":{"owner":{"kind":"reserved","module_id":owner},"ref":"conformance","scope_epoch":1}});
+        if !capabilities.is_empty() {
+            request["consumer_capabilities"] = json!(capabilities);
+        }
         let mut route =
             route::Route::open(&root.join("runtime/subc-connection.json"), request).await?;
         let case = self.current_case.lock().unwrap();
@@ -2433,6 +2475,20 @@ impl LlmRunnerSubject for Subject {
             }
             let model = self.model(session);
             let provider = self.model_provider(session, &model);
+            let model = if self
+                .model
+                .shared
+                .0
+                .lock()
+                .unwrap()
+                .routing
+                .refusal_sessions
+                .contains(session)
+            {
+                "missing-conformance-model".to_owned()
+            } else {
+                model
+            };
             let mut fields = json!({"model":{"provider":provider,"model":model},"plan":plan});
             if session.contains("stop_all_") {
                 let plan = &mut fields["plan"];
@@ -3103,6 +3159,71 @@ impl LlmRunnerSubject for Subject {
         progress("SESSION_SCRIPT", session);
         model::install(&self.model.shared, session, script);
         Ok(())
+    }
+
+    async fn causes_refusal_routes(
+        &self,
+        handle: &Instance,
+        session: &str,
+    ) -> Result<(route::Route, route::Route), HarnessError> {
+        self.model
+            .shared
+            .0
+            .lock()
+            .unwrap()
+            .routing
+            .refusal_sessions
+            .insert(session.to_owned());
+        let stamp = self.owner_stamp();
+        let control = self.bound(handle, session, &stamp).await?;
+        let enriched = self
+            .bound_root_with_capabilities(&handle.root, session, &stamp, &["causes/v1"])
+            .await?;
+        Ok((control, enriched))
+    }
+
+    async fn prepare_account_wait(
+        &self,
+        session: &str,
+        cause: AccountWaitCause,
+    ) -> Result<Option<String>, HarnessError> {
+        let AccountWaitCause::AccountLimit { next_ms } = cause else {
+            return Ok(None);
+        };
+        let mut state = self.model.shared.0.lock().unwrap();
+        let model = model::model_id(&mut state, session);
+        state.routing.account_limits.insert(model, next_ms);
+        Ok(Some("account_limit_exhausted".to_owned()))
+    }
+
+    async fn release_account_wait(&self, session: &str) -> Result<bool, HarnessError> {
+        let mut state = self.model.shared.0.lock().unwrap();
+        let model = model::model_id(&mut state, session);
+        Ok(state.routing.account_limits.remove(&model).is_some())
+    }
+
+    async fn prepare_spend_limit(
+        &self,
+        session: &str,
+        point: SpendLimitPoint,
+        limit: &Value,
+    ) -> Result<bool, HarnessError> {
+        if self.host != Host::OpenCode2 {
+            return Ok(false);
+        }
+        let mut state = self.model.shared.0.lock().unwrap();
+        let model = model::model_id(&mut state, session);
+        let initial_requests = model::observations(&state, session).len();
+        state.routing.budgets.insert(
+            model,
+            routing_fixture::Budget {
+                session: session.to_owned(),
+                point,
+                limit: limit.clone(),
+                initial_requests,
+            },
+        );
+        Ok(true)
     }
     /// OpenCode 2 stores a user message only when a model step takes it: a prompt that
     /// doesn't resume stays in the session's inbox and never becomes a message. Every
@@ -3831,6 +3952,12 @@ fn advertised_host(host: Host) -> BTreeSet<Capability> {
         .map(|group| group.as_str().expect("capability group is a string"))
         .collect();
     let mut declared = advertised(&groups);
+    // The executable enables these groups when it starts the runner.
+    declared.extend([
+        Capability::SessionHold,
+        Capability::OnSpendLimit,
+        Capability::WaitForAccount,
+    ]);
     // The kit selects cases before startup. The gateway and the configured
     // loopback providers add both cache groups to the live role description.
     declared.insert(Capability::CachePolicy);

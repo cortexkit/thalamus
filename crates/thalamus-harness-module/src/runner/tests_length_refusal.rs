@@ -144,7 +144,7 @@ async fn recorded_provider_media_refusal_ends_the_run_and_rides_only_media() {
         status["error"]["provider_code"], "media_limit_exceeded",
         "{status}"
     );
-    assert_eq!(status["error"]["detail"], json!({"limit":"count"}));
+    assert_eq!(status["error"]["detail"], provider_media_limit());
     until("the media ride", || {
         !mc.calls_to("compaction.ride").is_empty()
     })
@@ -176,12 +176,18 @@ async fn provider_media_refusal_keeps_private_upstream_text_out_of_run_status() 
     let status = run_status(&f, &run).await;
     assert_eq!(status["state"], "error");
     assert_eq!(status["error"]["provider_code"], "media_limit_exceeded");
-    assert_eq!(status["error"]["detail"], json!({"limit":"count"}));
+    assert_eq!(status["error"]["detail"], provider_media_limit());
     assert!(status["error"]["message"]
         .as_str()
         .unwrap()
         .contains("too many images"));
     assert!(!status.to_string().contains(marker));
+}
+
+fn provider_media_limit() -> Value {
+    json!({"limit":"count","causes":[{
+        "code":"too_much_attached","group":"limit","module":"llm-runner","started":"yes"
+    }]})
 }
 
 /// A provider's length refusal ends the run `error` / `context_overflow` with the
@@ -214,6 +220,13 @@ async fn a_length_refusal_ends_context_overflow_and_rides_once_with_the_provider
             "{status}"
         );
         assert_eq!(status["error"]["status"], 400, "{status}");
+        assert_eq!(
+            status["error"]["detail"],
+            json!({"causes":[{
+                "code":"chat_too_long","group":"limit","module":"llm-runner","started":"yes",
+                "values":{"model":{"id":"claude-opus-5"}}
+            }]})
+        );
         assert!(status.get("reason").is_none(), "{status}");
         assert!(status.get("context_ceiling").is_none(), "{status}");
 
@@ -250,7 +263,9 @@ async fn a_length_refusal_ends_context_overflow_and_rides_once_with_the_provider
         };
         recordings.push((name, pretty(ride)));
         if count.is_some() {
-            recordings.push(("03-context-overflow-run-status.json", pretty(&status)));
+            let legacy =
+                crate::runner::causes::without_causes_for_test(run_status(&f, &run_id)).await;
+            recordings.push(("03-context-overflow-run-status.json", pretty(&legacy)));
         }
     }
     recordings.sort();

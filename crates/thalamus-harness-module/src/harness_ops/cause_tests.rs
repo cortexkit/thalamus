@@ -3,7 +3,7 @@ use crate::{
     causes::{HarnessCause, Thing},
     harness_install::InstallError,
     health::Health,
-    runner::causes::with_causes_for_test,
+    runner::causes::without_causes_for_test,
     wire::{health_answer_for_test, start_hold::VaultWait},
 };
 use std::path::Path;
@@ -51,9 +51,9 @@ async fn health_case(health: &Arc<Health>, code: &str, values: Value) -> Value {
             .remove("host_orphans");
         report
     }
-    let off = stable(health).await;
+    let off = without_causes_for_test(stable(health)).await;
     assert!(off.get("causes").is_none());
-    let on = with_causes_for_test(stable(health)).await;
+    let on = stable(health).await;
     assert_cause(&on["causes"], code, values);
     assert_eq!(strip_causes(on.clone()), off);
     on
@@ -64,9 +64,9 @@ async fn status_case(rig: &Rig, code: &str) -> Value {
         let rows = reader.status(b"{}").await.unwrap().result.harnesses;
         serde_json::to_value(&rows[0]).unwrap()
     }
-    let before = claude(&rig.reader).await;
+    let before = without_causes_for_test(claude(&rig.reader)).await;
     assert!(before.get("causes").is_none());
-    let after = with_causes_for_test(claude(&rig.reader)).await;
+    let after = claude(&rig.reader).await;
     assert_cause(&after["causes"], code, program());
     assert_eq!(strip_causes(after.clone()), before);
     after
@@ -80,7 +80,7 @@ async fn refuse_install(rig: &Rig) -> Value {
 #[tokio::test]
 async fn health_and_program_causes_preserve_the_old_wire_bodies() {
     let health = healthy();
-    assert!(with_causes_for_test(health_answer_for_test(&health))
+    assert!(health_answer_for_test(&health)
         .await
         .get("causes")
         .is_none());
@@ -106,13 +106,13 @@ async fn health_and_program_causes_preserve_the_old_wire_bodies() {
     let rig = Rig::for_wire(None);
     rig.store()
         .fail(CLAUDE, "failure from /home/private/fixture");
-    let failed = with_causes_for_test(rig.reader.status(b"{}"))
-        .await
-        .unwrap();
+    let failed = rig.reader.status(b"{}").await.unwrap();
     let row = serde_json::to_value(&failed.result.harnesses[0]).unwrap();
     assert_eq!(row["state"], "failed");
     assert!(row.get("causes").is_none());
-    let bad = with_causes_for_test(rig.reader.install(br#"{"harness":"typo"}"#))
+    let bad = rig
+        .reader
+        .install(br#"{"harness":"typo"}"#)
         .await
         .unwrap_err();
     assert_eq!(bad.code, "invalid_params");
@@ -123,10 +123,10 @@ async fn health_and_program_causes_preserve_the_old_wire_bodies() {
 async fn program_causes_keep_a_refusal_distinct_from_a_status_setting() {
     let rig = Rig::for_wire(None);
     rig.reader.set_switched_off(vec![Harness::ClaudeCode]);
-    let before = rig.reader.status(b"{}").await.unwrap();
-    let after = with_causes_for_test(rig.reader.status(b"{}"))
+    let before = without_causes_for_test(rig.reader.status(b"{}"))
         .await
         .unwrap();
+    let after = rig.reader.status(b"{}").await.unwrap();
     let off = serde_json::to_value(&before.result.harnesses[0]).unwrap();
     let on = serde_json::to_value(&after.result.harnesses[0]).unwrap();
     assert_eq!(on["state"], "not_installed");
@@ -136,7 +136,7 @@ async fn program_causes_keep_a_refusal_distinct_from_a_status_setting() {
 
     let ready = rig.script("explicit/old", "echo '2.1.1 (Claude Code)'");
     rig.config(json!({"format":2,"claude_code":{"executable":ready,"version":"2.1.1"}}));
-    let refused = with_causes_for_test(refuse_install(&rig)).await;
+    let refused = refuse_install(&rig).await;
     assert_eq!(refused["code"], "harness_broken");
     assert_cause(
         &refused["detail"]["causes"],
@@ -145,7 +145,10 @@ async fn program_causes_keep_a_refusal_distinct_from_a_status_setting() {
             "program":{"id":"claude-code"},"version":"2.1.1","needed":"2.1.330"
         }),
     );
-    assert_eq!(strip_causes(refused), refuse_install(&rig).await);
+    assert_eq!(
+        strip_causes(refused),
+        without_causes_for_test(refuse_install(&rig)).await
+    );
 }
 
 const CLAUDE: DiscoverableHarness = DiscoverableHarness::ClaudeCode;
@@ -246,11 +249,7 @@ async fn record_thalamus_health_and_program_causes() {
 
     let rig = Rig::for_wire(None);
     rig.script("bin/claude.exe", "echo '2.1.9 (Claude Code)'");
-    let row = with_causes_for_test(rig.reader.status(b"{}"))
-        .await
-        .unwrap()
-        .result
-        .harnesses;
+    let row = rig.reader.status(b"{}").await.unwrap().result.harnesses;
     let known = serde_json::to_value(&row[0]).unwrap();
     assert_cause(
         &known["causes"],
@@ -261,7 +260,7 @@ async fn record_thalamus_health_and_program_causes() {
 
     let rig = Rig::for_wire(None);
     rig.expire_list();
-    let old = with_causes_for_test(refuse_install(&rig)).await;
+    let old = refuse_install(&rig).await;
     assert_eq!(old["code"], "list_expired");
     assert_cause(
         &old["detail"]["causes"],
@@ -271,14 +270,17 @@ async fn record_thalamus_health_and_program_causes() {
     samples.insert("version-list-old.refusal", old);
 
     rig.set_clock("2039-12-05T12:00:00Z".parse().unwrap());
-    let clock = with_causes_for_test(refuse_install(&rig)).await;
+    let clock = refuse_install(&rig).await;
     assert_eq!(clock["code"], "clock_wrong");
     assert_cause(
         &clock["detail"]["causes"],
         "clock_wrong",
         json!({"shown": 2_206_699_200_000u64}),
     );
-    assert_eq!(strip_causes(clock.clone()), refuse_install(&rig).await);
+    assert_eq!(
+        strip_causes(clock.clone()),
+        without_causes_for_test(refuse_install(&rig)).await
+    );
     samples.insert("clock-wrong.refusal", clock);
 
     rig.selected("echo '2.1.10 (Claude Code)'");
@@ -289,9 +291,7 @@ async fn record_thalamus_health_and_program_causes() {
         .unwrap()
         .guard
         .unwrap();
-    let refused = with_causes_for_test(rig.reader.remove(INSTALL))
-        .await
-        .unwrap_err();
+    let refused = rig.reader.remove(INSTALL).await.unwrap_err();
     let refused = serde_json::to_value(refused).unwrap();
     assert_eq!(refused["code"], "busy");
     assert_cause(&refused["detail"]["causes"], "program_in_use", program());

@@ -40,15 +40,26 @@ async fn ask(rig: &stand_in::Fixture, method: &str, params: Value) -> Result<Val
 fn refused(answer: Result<Value, Refusal>, then: &str) {
     let refusal = answer.unwrap_err();
     assert_eq!(
-        refusal,
-        Refusal::new(
-            "harness_broken",
-            &format!(
+        json!(refusal),
+        json!({
+            "code":"harness_broken",
+            "message":format!(
                 "The Harness is switched off. Switch it on in Alfonso's settings, under Third-Party Harnesses{then}."
             ),
-            Some(json!({"subject": {"harness": HARNESS}, "cause": "switched_off"})),
-        )
+            "detail":off_detail((then == SEND).then_some("no")),
+        })
     );
+}
+
+fn off_detail(started: Option<&str>) -> Value {
+    let mut cause = json!({
+        "code":"program_off","group":"settings","module":"llm-runner",
+        "values":{"program":{"id":HARNESS}}
+    });
+    if let Some(started) = started {
+        cause["started"] = json!(started);
+    }
+    json!({"subject":{"harness":HARNESS},"cause":"switched_off","causes":[cause]})
 }
 
 const SEND: &str = ", then send your message again";
@@ -98,7 +109,7 @@ fn assert_off(error: &Value, then: &str) {
     );
     assert_eq!(
         error["detail"],
-        json!({"subject": {"harness": HARNESS}, "cause": "switched_off"})
+        off_detail(Some(if then == SEND { "no" } else { "unknown" }))
     );
 }
 
@@ -125,14 +136,21 @@ async fn a_message_that_waits_for_a_switched_off_harness_ends_and_names_the_swit
     assert_eq!(ended["run_id"], sent["run_id"]);
     let asked = json!({"run_id": sent["run_id"]});
     let run = ask(&rig, "run.result", asked.clone()).await.unwrap();
-    let state = ask(&rig, "run.status", asked).await.unwrap();
+    let state = ask(&rig, "run.status", asked.clone()).await.unwrap();
     assert_eq!(state["state"], "error", "{state}");
     assert_eq!(state["error"], run["error"]);
-    for (file, answer) in [
-        ("waited.session.send_status.reply.json", &ended),
-        ("waited.run.status.reply.json", &state),
-    ] {
-        tests::record_runner_entry_sample(file, answer);
+    if std::env::var_os("THALAMUS_RUNNER_ENTRY_SAMPLES").is_some() {
+        crate::runner::causes::without_causes_for_test(async {
+            tests::record_runner_entry_sample(
+                "waited.session.send_status.reply.json",
+                &second_message(&rig).await,
+            );
+            tests::record_runner_entry_sample(
+                "waited.run.status.reply.json",
+                &ask(&rig, "run.status", asked).await.unwrap(),
+            );
+        })
+        .await;
     }
     assert_eq!(run["state"], "error", "{run}");
     assert_off(&run["error"], SEND);

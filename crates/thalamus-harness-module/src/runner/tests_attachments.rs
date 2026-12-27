@@ -108,8 +108,10 @@ async fn refuses_photo_without_writing(f: &Fixture, binding: &Binding, params: V
     let before = writes();
     let sent = f.call(binding, "session.send", params).await;
     assert_eq!(
-        sent.unwrap_err(),
-        Refusal::new("media_unsupported", "media_unsupported", None)
+        json!(sent.unwrap_err()),
+        json!({"code":"media_unsupported","message":"media_unsupported","detail":{"causes":[
+            {"code":"file_kind_not_read","group":"input","module":"llm-runner","started":"no"}
+        ]}})
     );
     assert_eq!(writes(), before, "a refused send wrote to the store");
 }

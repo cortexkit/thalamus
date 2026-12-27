@@ -30,47 +30,69 @@ fn spend_reask_schedule_coalesces_resets_without_restarting_backoff() {
 
 #[tokio::test]
 async fn runner_causes_keep_the_routing_card_and_its_facts_across_restart() {
-    crate::runner::causes::with_causes_for_test(async {
-        let vectors = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../thalamus-harness-module/test-vectors/thalamus-causes-v1/routing-inputs");
-        let mut old = None;
-        for version in ["old", "new"] {
-            let mut f = stand_in::fixture();
-            let owner = stand_in::owner();
-            let session = owner.session_ref().unwrap();
-            let fake = Fake::new();
-            let relay = Relay::open(fake.clone(), f.store.clone(), None).unwrap();
-            f.runner.set_routing(relay);
-            f.runner.set_resume_after_restart(true);
-            let sent = f.call(&owner, "session.send", json!({"send_id":"fixture-send","prompt":"Synthetic message",
-                "model":{"provider":"anthropic","model":"opus"}})).await.unwrap();
-            f.handover_finished(&session).await;
-            f.observe(&session).await;
-            let input: Value = serde_json::from_slice(&std::fs::read(vectors.join(format!("pending.{version}.json"))).unwrap()).unwrap();
-            *fake.answer.lock().unwrap() = Err(input.clone());
-            let answer = f.runner.route_account_reply(&session, &json!({"op":"account_for",
-                "provider":"anthropic","model":"opus","request_id":"fixture-step","step":"main","refusals":true})).await;
-            assert_eq!(answer["refused"]["routing_code"], "spend_limit");
-            let pause = |f: &stand_in::Fixture| {
-                f.runner.store.read(&session, |tx| tx.run_state::<RunRecord>(sent["run_id"].as_str().unwrap()))
-                    .unwrap().unwrap().restart.as_ref().unwrap().spend_pause().unwrap().owned()
-            };
-            let before = pause(&f);
-            f.restart();
-            let after = pause(&f);
-            assert_eq!(after.as_ref().refusal(), before.as_ref().refusal());
-            assert_eq!(after.as_ref().origin_causes(), before.as_ref().origin_causes());
-            if version == "old" {
-                assert!(after.as_ref().origin_causes().is_empty());
-                old = Some(after.as_ref().refusal());
-            } else {
-                assert_eq!(Some(after.as_ref().refusal()), old);
-                let mut expected = input["detail"]["causes"][0].clone();
-                expected["module"] = json!("router");
-                assert_eq!(after.as_ref().origin_causes(), [expected]);
-            }
+    let vectors = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../thalamus-harness-module/test-vectors/thalamus-causes-v1/routing-inputs");
+    let mut old = None;
+    for version in ["old", "new"] {
+        let mut f = stand_in::fixture();
+        let owner = stand_in::owner();
+        let session = owner.session_ref().unwrap();
+        let fake = Fake::new();
+        let relay = Relay::open(fake.clone(), f.store.clone(), None).unwrap();
+        f.runner.set_routing(relay);
+        f.runner.set_resume_after_restart(true);
+        let sent = f
+            .call(
+                &owner,
+                "session.send",
+                json!({"send_id":"fixture-send","prompt":"Synthetic message",
+            "model":{"provider":"anthropic","model":"opus"}}),
+            )
+            .await
+            .unwrap();
+        f.handover_finished(&session).await;
+        f.observe(&session).await;
+        let input: Value = serde_json::from_slice(
+            &std::fs::read(vectors.join(format!("pending.{version}.json"))).unwrap(),
+        )
+        .unwrap();
+        *fake.answer.lock().unwrap() = Err(input.clone());
+        let answer = f.runner.route_account_reply(&session, &json!({"op":"account_for",
+            "provider":"anthropic","model":"opus","request_id":"fixture-step","step":"main","refusals":true})).await;
+        assert_eq!(answer["refused"]["routing_code"], "spend_limit");
+        let pause = |f: &stand_in::Fixture| {
+            f.runner
+                .store
+                .read(&session, |tx| {
+                    tx.run_state::<RunRecord>(sent["run_id"].as_str().unwrap())
+                })
+                .unwrap()
+                .unwrap()
+                .restart
+                .as_ref()
+                .unwrap()
+                .spend_pause()
+                .unwrap()
+                .owned()
+        };
+        let before = pause(&f);
+        f.restart();
+        let after = pause(&f);
+        assert_eq!(after.as_ref().refusal(), before.as_ref().refusal());
+        assert_eq!(
+            after.as_ref().origin_causes(),
+            before.as_ref().origin_causes()
+        );
+        if version == "old" {
+            assert!(after.as_ref().origin_causes().is_empty());
+            old = Some(after.as_ref().refusal());
+        } else {
+            assert_eq!(Some(after.as_ref().refusal()), old);
+            let mut expected = input["detail"]["causes"][0].clone();
+            expected["module"] = json!("router");
+            assert_eq!(after.as_ref().origin_causes(), [expected]);
         }
-    }).await;
+    }
 }
 
 #[tokio::test]
@@ -353,6 +375,10 @@ const PLACEMENT_VECTORS: &str = concat!(
 /// the published set, or written into the folder that `THALAMUS_SPENDING_PLACEMENT_SAMPLES` names.
 #[tokio::test]
 async fn the_published_samples_are_what_an_ended_spending_check_answers() {
+    crate::runner::causes::without_causes_for_test(record_ended_spending_check()).await;
+}
+
+async fn record_ended_spending_check() {
     let owner = stand_in::owner();
     let session = owner.session_ref().unwrap();
     let mut samples = std::collections::BTreeMap::new();
