@@ -122,6 +122,9 @@ impl ResetRig {
             )
             .await
             .unwrap();
+        // The chat's first model request goes out only after its history is in.
+        let reference = self.destination.session_ref().unwrap();
+        self.f.runner.intake_ended_for_test(&reference).await;
     }
 
     async fn stage_abort_adopt(&self) -> (Value, PathBuf, PathBuf) {

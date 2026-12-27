@@ -22,6 +22,7 @@ async fn ask_on(
         method: Some(method.into()),
         provider: Some("anthropic".into()),
     };
+    rig.pricing.no_request_waits.store(true, SeqCst);
     rig.f
         .runner
         .ask_warm_spend(&rig.session, &choice, "anthropic", "opus", cached_tokens)

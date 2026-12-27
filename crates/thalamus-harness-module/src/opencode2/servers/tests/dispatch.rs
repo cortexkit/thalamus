@@ -6,7 +6,7 @@ use crate::{
         fork::ForkRecord,
         stand_in::owner,
         test_fakes::{FakeProvider, ProviderHandle},
-        Binding, RunRecord, SessionRecord,
+        Binding, RunRecord, SendRecord, SessionRecord,
     },
 };
 use subc_protocol::scope::ScopeKind;
@@ -292,18 +292,42 @@ async fn opencode2_existing_send_is_recorded_and_its_run_names_machine_configura
             Ok(tx.run::<RunRecord>(run_id)?.unwrap().send_id)
         })
         .unwrap();
-    // The existing host-unavailable wait still applies to already accepted sends.
+    // The existing host-unavailable wait still applies to already accepted sends. This one
+    // is the chat's first, so what the host can't start for is the read of its history.
+    let waits = || {
+        let send: SendRecord = rig
+            .runner
+            .store_for_test()
+            .read(&reference, |tx| tx.send(&send_id))
+            .unwrap()
+            .unwrap();
+        send.host_wait.is_some()
+    };
+    for _ in 0..500 {
+        if waits() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(waits(), "the message waits for its harness");
     rig.runner
         .age_host_wait_for_test(&reference, &send_id, 5 * 60 * 1000);
-    rig.runner.observe_for_test(&reference).await;
-    let run = call(
-        &rig,
-        &binding,
-        "run.status",
-        json!({"run_id":sent["run_id"]}),
-    )
-    .await
-    .unwrap();
+    let mut run = Value::Null;
+    for _ in 0..200 {
+        rig.runner.observe_for_test(&reference).await;
+        run = call(
+            &rig,
+            &binding,
+            "run.status",
+            json!({"run_id":sent["run_id"]}),
+        )
+        .await
+        .unwrap();
+        if run["state"] != "pending" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
     assert_eq!(run["state"], "error", "{run}");
     assert_eq!(run["error"]["class"], "host_unavailable", "{run}");
     assert_eq!(

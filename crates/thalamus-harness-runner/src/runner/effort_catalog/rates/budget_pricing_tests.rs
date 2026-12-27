@@ -17,6 +17,8 @@ pub struct PricingCatalog {
     pub stall_next_get: Mutex<Option<Pause>>,
     /// The models named "unpriced" have rates now, as after the catalog learned them.
     pub all_priced: AtomicBool,
+    /// The caller holds no request back for the price, so it may wait longer for it.
+    pub no_request_waits: AtomicBool,
 }
 
 fn fact(units: i64, exponent: u8, per: Option<u64>) -> Value {
@@ -37,7 +39,7 @@ impl Transport for PricingCatalog {
         let reply = match body["name"].as_str() {
             Some("catalog.get") => {
                 assert!(
-                    budget <= BUDGET,
+                    budget <= BUDGET || self.no_request_waits.load(SeqCst),
                     "cold pricing must use the shared pre-send budget"
                 );
                 let args = &body["arguments"];

@@ -5,6 +5,9 @@ use tokio::sync::{watch, Semaphore};
 pub(super) struct Intakes {
     background: Arc<Semaphore>,
     sessions: Mutex<BTreeMap<String, Intake>>,
+    /// Why each chat's last read failed, so that a read tried again every second logs a
+    /// reason once.
+    told: Mutex<BTreeMap<String, String>>,
     stopping: AtomicBool,
 }
 
@@ -13,6 +16,7 @@ impl Default for Intakes {
         Self {
             background: Arc::new(Semaphore::new(1)),
             sessions: Default::default(),
+            told: Default::default(),
             stopping: AtomicBool::new(false),
         }
     }
@@ -92,6 +96,29 @@ impl Runner {
 
     pub(super) fn start_send_history_intake(&self, reference: &str) {
         self.schedule_history_intake(reference, Kind::Requested, true);
+    }
+
+    /// Read the history again for sends that wait for it, if the last read ended without
+    /// all of it: its host couldn't start, for example. Nothing else would go on with them.
+    pub(super) fn read_history_for_waiting(
+        &self,
+        reference: &str,
+        record: &SessionRecord,
+        sends: &[SendRecord],
+    ) {
+        let waits = |send: &SendRecord| {
+            send.state == SendState::Accepted
+                && send.delivered.is_none()
+                && send.not_delivered.is_none()
+        };
+        if record.history_intake_open
+            && !self.intake_scheduled(reference)
+            && !self.held(reference)
+            && self.can_intake_history(reference, record)
+            && sends.iter().any(waits)
+        {
+            self.start_send_history_intake(reference);
+        }
     }
 
     pub(super) async fn wait_for_send_history(&self, reference: &str) -> Result<(), Refusal> {
@@ -179,10 +206,7 @@ impl Runner {
                     Ok(Err(error)) => Some(error.to_string()),
                     Err(error) => Some(error.to_string()),
                 };
-                if let Some(error) = error {
-                    tracing::warn!(target: "runner", session = %reference, %error,
-                        "the host could not complete its first history intake");
-                }
+                runner.tell_intake_failure(&reference, error);
             }
             drop(_slot);
             runner.finish_history_intake(&reference, Some(&stop)).await;
@@ -289,9 +313,22 @@ impl Runner {
             }
         };
         let Some(job) = job else { return };
-        if *job.stop.borrow()
-            || !matches!(self.session(reference), Ok(Some(record)) if !record.history_intake_open)
-        {
+        if *job.stop.borrow() {
+            return;
+        }
+        let Ok(Some(record)) = self.session(reference) else {
+            return;
+        };
+        if record.history_intake_open {
+            // The sends that wait for the history wait for the host then, and end like any
+            // other send whose host stays away.
+            if self.can_intake_history(reference, &record) {
+                let _guard = self.lock(reference).await;
+                if let Err(error) = self.host_waiting(reference, Some("host_unreachable")) {
+                    tracing::warn!(target: "runner", session = %reference, %error,
+                        "could not note that a chat's messages wait for its harness");
+                }
+            }
             return;
         }
         // Check the session again so the sends held during intake can go to the host.
@@ -299,6 +336,34 @@ impl Runner {
         if job.notice_held {
             self.compaction_wrote(reference);
         }
+    }
+
+    fn tell_intake_failure(&self, reference: &str, error: Option<String>) {
+        let mut told = self.intakes.told.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(error) = error else {
+            told.remove(reference);
+            return;
+        };
+        if told.get(reference) != Some(&error) {
+            tracing::warn!(target: "runner", session = %reference, %error,
+                "the host could not complete its first history intake");
+            told.insert(reference.to_owned(), error);
+        }
+    }
+
+    /// Wait until the chat's first history intake is complete.
+    #[cfg(any(test, feature = "test-seams"))]
+    pub async fn intake_ended_for_test(&self, reference: &str) {
+        let ended = async {
+            while self.intake_scheduled(reference)
+                || matches!(self.session(reference), Ok(Some(record)) if record.history_intake_open)
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(20), ended)
+            .await
+            .expect("the chat's first history intake ends");
     }
 
     pub(super) fn hold_notice_for_intake(&self, reference: &str) -> bool {

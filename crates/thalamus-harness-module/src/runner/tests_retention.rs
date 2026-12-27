@@ -546,6 +546,9 @@ async fn a_pi_head_refuses_a_sends_retention_before_anything_is_done_for_it() {
     pi::subscribe_pre_user(&f, &mc);
     let core = pi::adopted_head(&f, "pi-retention").await;
     let runner = pi::runner(&f);
+    runner
+        .intake_ended_for_test(&core.session_ref().unwrap())
+        .await;
     let before = stored(&runner, &core);
     refused_by_name(pi::call_as(&runner, &core, "session.send", retained()).await);
     let hooked = mc.calls_to("transform.hook");

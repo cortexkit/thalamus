@@ -486,6 +486,8 @@ struct IntakeHost {
     runner: std::sync::Mutex<Weak<Runner>>,
     passes: std::sync::Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
     running: AtomicBool,
+    /// The host can't start, so the first read of a chat's history fails.
+    cannot_start: AtomicBool,
     intake_reads: AtomicUsize,
     active_reads: AtomicUsize,
     gate: tokio::sync::watch::Sender<bool>,
@@ -511,6 +513,9 @@ impl host::Host for IntakeHost {
         self.intake_reads.fetch_add(1, Ordering::SeqCst);
         self.active_reads.fetch_add(1, Ordering::SeqCst);
         let _read = Reading(&self.active_reads);
+        if self.cannot_start.load(Ordering::SeqCst) {
+            return Err("the host can't start".into());
+        }
         if start_host {
             self.running.store(true, Ordering::SeqCst);
         } else if !self.running.load(Ordering::SeqCst) {
@@ -701,6 +706,7 @@ impl Rig {
             runner: Default::default(),
             passes: Default::default(),
             running: AtomicBool::new(true),
+            cannot_start: AtomicBool::new(false),
             intake_reads: AtomicUsize::new(0),
             active_reads: AtomicUsize::new(0),
             gate,
@@ -786,6 +792,14 @@ impl Rig {
     /// How many messages the head's host holds.
     fn host_holds(&self) -> usize {
         self.host.inner.session(|s| s.rows.len())
+    }
+
+    fn store_send(&self, reference: &str, send_id: &str) -> crate::runner::SendRecord {
+        self.runner
+            .store_for_test()
+            .read(reference, |tx| tx.send(send_id))
+            .unwrap()
+            .unwrap()
     }
 
     fn intake_running(&self) -> bool {
@@ -1242,6 +1256,53 @@ async fn a_send_resumes_first_history_after_restart_and_the_head_says_so() {
     rig.host.gate.send_replace(true);
     rig.intake_ends().await;
     assert_eq!(rig.held()[..HISTORY], moved_ids(0..HISTORY));
+}
+
+/// A message sent while the chat's history can't be read waits for its harness, like every
+/// other, and goes out once the harness is there again, after the whole history.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_send_whose_history_cannot_be_read_waits_for_its_host_and_goes_out_later() {
+    let rig = Rig::new();
+    let reference = owner().session_ref().unwrap();
+    rig.moved_head().await;
+    rig.host.cannot_start.store(true, Ordering::SeqCst);
+    rig.host.gate.send_replace(true);
+    rig.call("session.adopt", adopt("adopt")).await.unwrap();
+    let sent = rig
+        .call(
+            "session.send",
+            json!({"send_id": "first", "prompt": "Hello.", "model": model()}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sent["state"], "pending", "{sent}");
+    let waits = || {
+        rig.store_send(&reference, "first")
+            .host_wait
+            .is_some_and(|wait| json!(wait)["cause"] == "host_unreachable")
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !waits() {
+        assert!(tokio::time::Instant::now() < deadline, "no host wait");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let tried = rig.host.intake_reads.load(Ordering::SeqCst);
+    while rig.host.intake_reads.load(Ordering::SeqCst) == tried {
+        assert!(tokio::time::Instant::now() < deadline, "no other try");
+        rig.runner.observe_for_test(&reference).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(rig.held().is_empty());
+    assert_eq!(rig.host_holds(), HISTORY, "nothing went out");
+
+    rig.host.cannot_start.store(false, Ordering::SeqCst);
+    while rig.host_holds() == HISTORY {
+        assert!(tokio::time::Instant::now() < deadline, "never went out");
+        rig.runner.observe_for_test(&reference).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(rig.held()[..HISTORY], moved_ids(0..HISTORY));
+    assert!(rig.store_send(&reference, "first").delivered.is_some());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -1071,6 +1071,7 @@ impl Runner {
         let starts_held = session.history_intake_open
             || self.intake_scheduled(session_ref)
             || self.host_drain_phase(&session).is_some();
+        self.read_history_for_waiting(session_ref, &session, &sends);
         // A queued ordered send cannot start a run. Reserve the next owner's
         // pending run so its steers can be staged before that input starts the
         // host, rather than racing the first model request's transform.
