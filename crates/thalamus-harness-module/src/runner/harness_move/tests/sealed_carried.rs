@@ -489,6 +489,50 @@ async fn a_chat_goes_to_another_computer_and_back_and_there_again_with_its_old_m
     assert_eq!(here.old_messages(border).await, before);
 }
 
+/// The chat changed its program on this computer once, and that change is still on record here.
+/// The move back ends with the chat's next start, so that record must not refuse it. A chat on Pi
+/// starts with its next message, one on another harness when Agent Coordination calls
+/// `harness.host_start`. Both ask the same question about the record.
+#[tokio::test]
+async fn a_chat_that_comes_back_to_where_it_changed_its_program_starts_again() {
+    let (mut here, mut there, border, parts) = two().await;
+    let before = here.old_messages(border).await;
+    assert!(here.rig.runner.test_staged_at(&here.rig.key).is_some());
+    let native = here.native();
+    go(&mut here, &mut there, &cut(1), &parts).await;
+    let refs = send(&mut there, &cut(2), &parts, &mut Vec::new()).await;
+    let params = json!({"refs": refs, "cutId": cut(2)});
+    for op in ["import", "activate"] {
+        here.call(op, params.clone()).await.unwrap();
+    }
+
+    let mut route = owner_of(&here.rig);
+    route.set_folder(here.world.root().join("project"));
+    let stamp = route.stamp.as_mut().unwrap();
+    stamp.kind = subc_protocol::scope::ScopeKind::Head;
+    stamp.owner_authorized = true;
+    stamp.attributes.agent_id = Some(AGENT.into());
+    stamp.project_id = Some("the-project".into());
+    let pi = &here.world.harnesses[PI];
+    pi.launches.store(true, Ordering::SeqCst);
+    *pi.content.lock().unwrap() = Some(ContentLocator::Pi {
+        file: here.journal(),
+        session: native,
+    });
+    let mut plan = crate::runner::tests_opencode2_real::plan(&["prefrontal-core"]);
+    plan["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+    let next = json!({"prompt": "back again", "plan": plan, "send_id": "next",
+        "model": model(PI)});
+    let sent = dispatch(&here.rig.runner, &route, "session.send", next)
+        .await
+        .unwrap();
+    assert!(
+        sent["state"] == "pending" || sent["state"] == "active",
+        "{sent}"
+    );
+    assert_eq!(here.old_messages(border).await, before);
+}
+
 /// The part that the chat goes on writing, once it reaches past `old`.
 async fn grown(computer: &Computer, old: &SealedPart) -> SealedPart {
     for _ in 0..2_000 {

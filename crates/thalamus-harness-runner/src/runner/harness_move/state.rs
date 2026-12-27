@@ -437,6 +437,14 @@ pub fn admission(
     let Some(record) = record.filter(|record| record.intent.destination == reference) else {
         return Ok(None);
     };
+    // This change of harness is finished, and the chat has been on another computer since. It
+    // comes back with a move that ends with the very start asked about here, so the old record
+    // has no say in it.
+    if matches!(record.phase, Phase::Committed)
+        && crate::agent_data::receive::admission(tx, reference)?.is_some()
+    {
+        return Ok(None);
+    }
     let cut = record.intent.cut_id();
     let held = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM runner_move_reply WHERE cut_id=?1 AND op=?2)",
