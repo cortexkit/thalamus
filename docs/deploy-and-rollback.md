@@ -118,7 +118,7 @@ The rollback executable for Claude Code 2.1.358 is 2.1.357. An older rollback fr
 2.1.335 to 2.1.332 renames a historical message carrying text sent while the turn
 was running. The delivery receipt still points at the old name.
 
-A rollback to 0.1.1 or 0.1.0 does not honor a session hold. The chat can start work, and
+A rollback to 0.1.2 or older does not honor a session hold. The chat can start work, and
 the older build drops the hold if it rewrites the session. Set the hold again
 after updating. A move to an older receiver likewise leaves the chat awake; set
 the hold after arrival on a receiver that supports it.
