@@ -134,8 +134,8 @@ pub(super) async fn start_claude_code(
 
 /// Where Claude Code's gateway sends model requests, and the vault their accounts are read
 /// from: Anthropic, with the module's own vault. A build with the `test-support` feature
-/// sends them instead to the loopback stand-in model its environment names, with one fixed
-/// test account (`claude_code::gateway::stand_in`); a shipped build has no such code.
+/// can instead use a loopback stand-in model with a fixed test account or synthetic vault
+/// credentials (`claude_code::gateway::stand_in`). A shipped build has neither.
 pub(super) fn claude_code_gateway_ends(
     resolver: Arc<dyn cortexkit_claustrum_client::CredentialResolver>,
 ) -> Result<
@@ -146,6 +146,10 @@ pub(super) fn claude_code_gateway_ends(
     Error,
 > {
     use crate::claude_code::gateway;
+    #[cfg(feature = "test-support")]
+    if let Some(ends) = gateway::stand_in::with_fixture_vault(resolver.clone())? {
+        return Ok(ends);
+    }
     #[cfg(feature = "test-support")]
     if let Some(stand_in) = gateway::stand_in::from_environment()? {
         tracing::warn!(target: "lifecycle",

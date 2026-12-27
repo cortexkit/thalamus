@@ -14,6 +14,17 @@ const ENDS_ON_FINAL_REFUSAL: &str = "account-final-on-resume/v1";
 /// need the words for it.
 const NAMES_FINAL_REFUSALS: bool = false;
 
+#[cfg(feature = "test-support")]
+fn test_names_final_refusals() -> bool {
+    std::env::var_os("THALAMUS_TEST_ROUTING_FINAL_REFUSALS")
+        .is_some_and(|path| PathBuf::from(path).is_file())
+}
+
+#[cfg(not(feature = "test-support"))]
+fn test_names_final_refusals() -> bool {
+    false
+}
+
 #[derive(Debug)]
 enum Failure {
     Transport,
@@ -158,21 +169,50 @@ impl Connection for DaemonConnection {
     ) -> Result<Vec<u8>, Failure> {
         let idempotent = serde_json::from_slice::<Value>(&body)
             .is_ok_and(|body| body["method"] == "route.account_for");
-        self.upgrade
+        let result = self
+            .upgrade
             .replay(Budget::Attempt(options.timeout), idempotent, |remaining| {
                 let mut options = options.clone();
                 options.timeout = remaining;
                 self.consumer
                     .call(target.clone(), binding.clone(), body.clone(), options)
             })
-            .await
-            .map_err(failure)
+            .await;
+        #[cfg(feature = "test-support")]
+        if idempotent {
+            trace_account_question(&body, &result);
+        }
+        result.map_err(failure)
     }
 }
 
 #[async_trait]
 trait Connect: Send + Sync {
     async fn connect(&self) -> Result<Arc<dyn Connection>, Failure>;
+}
+
+/// Keep the routing answer before the relay reduces it to a choice or refusal, so a
+/// private integration test can distinguish an unanswered question from a new wire shape.
+#[cfg(feature = "test-support")]
+fn trace_account_question(body: &[u8], result: &Result<Vec<u8>, CallError>) {
+    use std::io::Write;
+    let Some(path) = std::env::var_os("THALAMUS_TEST_ROUTING_TRACE") else {
+        return;
+    };
+    let reply = match result {
+        Ok(bytes) => json!({"response": String::from_utf8_lossy(bytes)}),
+        Err(CallError::Module(error)) => json!({"error": error}),
+        Err(error) => json!({"call_error": error.to_string()}),
+    };
+    let line = json!({"request": String::from_utf8_lossy(body), "reply": reply});
+    let written = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut file| file.write_all(format!("{line}\n").as_bytes()));
+    if let Err(error) = written {
+        tracing::warn!(%error, "could not record the private routing test trace");
+    }
 }
 
 struct DaemonConnection {
@@ -510,7 +550,7 @@ impl Live {
                 .with_consumer_capability("causes/v1")
                 .expect("a static capability");
         }
-        if self.names_final_refusals {
+        if self.names_final_refusals || test_names_final_refusals() {
             options = options
                 .with_consumer_capability(ENDS_ON_FINAL_REFUSAL)
                 .expect("a static capability");

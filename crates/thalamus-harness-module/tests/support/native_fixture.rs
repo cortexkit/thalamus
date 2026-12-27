@@ -5,6 +5,8 @@ use subc_protocol::{Flags, Frame, FrameType, Priority};
 use subc_transport::{authenticate_client, connection_file, read_frame, write_frame};
 
 mod module_secrets_fixture;
+#[cfg(all(target_os = "linux", feature = "real-routing"))]
+mod routing_fixture;
 mod turn_event_reader;
 
 fn core_scope_sync() -> Value {
@@ -15,6 +17,11 @@ fn core_scope_sync() -> Value {
         for scope in sync["scopes"].as_array_mut().unwrap() {
             scope["workdir"] = json!(PathBuf::from(&workdir));
         }
+    }
+    #[cfg(all(target_os = "linux", feature = "real-routing"))]
+    if std::env::var_os("FIXTURE_ROUTING_SCOPE").is_some() {
+        sync["scopes"][0]["carriers"] = json!([{"principal":{"kind":"reserved",
+            "module_id":"thalamus-harness"},"targets":["aft","striatum","astrocyte"]}]);
     }
     sync
 }
@@ -71,6 +78,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let vault_state = (id == "claustrum")
         .then(|| std::env::var_os("FIXTURE_VAULT_STATE").map(PathBuf::from))
         .flatten();
+    #[cfg(all(target_os = "linux", feature = "real-routing"))]
+    let mut routing = routing_fixture::Fixture::for_module(&id, &mut manifest);
     let mut secrets = match vault_state.as_deref() {
         Some(path) => module_secrets_fixture::Vault::load(path)?,
         None => module_secrets_fixture::Vault::default(),
@@ -181,6 +190,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             continue;
         }
         let body: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
+        #[cfg(all(target_os = "linux", feature = "real-routing"))]
+        if let Some((ty, answer)) = routing
+            .as_mut()
+            .and_then(|fixture| fixture.answer(&request, &body))
+        {
+            write_frame(
+                &mut stream,
+                &Frame::build(
+                    ty,
+                    flags,
+                    request.header.channel,
+                    request.header.epoch,
+                    request.header.corr,
+                    answer.to_string().into_bytes(),
+                )?,
+            )
+            .await?;
+            continue;
+        }
         if body["method"] == "fixture.control" {
             // Only this connection may register the owner's scopes. The daemon's reply goes
             // back to the caller.

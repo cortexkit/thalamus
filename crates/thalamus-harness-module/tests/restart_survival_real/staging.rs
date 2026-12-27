@@ -68,34 +68,7 @@ impl Rig {
         method: &str,
         params: Value,
     ) -> Result<Value, Value> {
-        let evidence = self.root.join("scope-owner.json");
-        let deadline = Instant::now() + MODULE_START;
-        while !evidence.exists() {
-            assert!(
-                Instant::now() < deadline,
-                "scope owner didn't start: {}",
-                logs(&self.root)
-            );
-            sleep(Duration::from_millis(50)).await;
-        }
-        let owner: Value = serde_json::from_slice(&std::fs::read(evidence).unwrap()).unwrap();
-        // A chat works in the rig's own folder, unless its test made it one of its own.
-        let own = self.root.join("projects").join(session);
-        let folder = if own.is_dir() { &own } else { &self.root };
-        let mut stream = self.control().await;
-        let opened = request(
-            &mut stream,
-            1,
-            json!({"op": "route.open",
-            "target": {"kind": "management_surface", "module_id": MODULE_ID},
-            "identity": {"project_root": folder, "harness": harness, "session": session},
-            "consumer_identity": owner["consumer_identity"],
-            "scope": {"owner":{"kind":"reserved","module_id":"prefrontal-core"},"ref":"not-carrier","scope_epoch":1}}),
-        )
-        .await.map_err(|error| serde_json::from_str::<Value>(&error)
-            .unwrap_or_else(|_| json!({"code":"invalid_response", "message":error})))?;
-        let channel = opened["route_channel"].as_u64().unwrap() as u16;
-        let epoch = opened["route_epoch"].as_u64().unwrap() as u32;
+        let (mut stream, channel, epoch) = self.session_route(harness, session).await?;
         let frame = Frame::build(
             FrameType::Request,
             Flags::new(false, Priority::Interactive, false),
@@ -124,6 +97,42 @@ impl Rig {
         })
         .await
         .expect("session route reply")
+    }
+
+    pub(super) async fn session_route(
+        &self,
+        harness: &str,
+        session: &str,
+    ) -> Result<(TcpStream, u16, u32), Value> {
+        let evidence = self.root.join("scope-owner.json");
+        let deadline = Instant::now() + MODULE_START;
+        while !evidence.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "scope owner didn't start: {}",
+                logs(&self.root)
+            );
+            sleep(Duration::from_millis(50)).await;
+        }
+        let owner: Value = serde_json::from_slice(&std::fs::read(evidence).unwrap()).unwrap();
+        // A chat works in the rig's own folder, unless its test made it one of its own.
+        let own = self.root.join("projects").join(session);
+        let folder = if own.is_dir() { &own } else { &self.root };
+        let mut stream = self.control().await;
+        let opened = request(
+            &mut stream,
+            1,
+            json!({"op": "route.open",
+            "target": {"kind": "management_surface", "module_id": MODULE_ID},
+            "identity": {"project_root": folder, "harness": harness, "session": session},
+            "consumer_identity": owner["consumer_identity"],
+            "scope": {"owner":{"kind":"reserved","module_id":"prefrontal-core"},"ref":"not-carrier","scope_epoch":1}}),
+        )
+        .await.map_err(|error| serde_json::from_str::<Value>(&error)
+            .unwrap_or_else(|_| json!({"code":"invalid_response", "message":error})))?;
+        let channel = opened["route_channel"].as_u64().unwrap() as u16;
+        let epoch = opened["route_epoch"].as_u64().unwrap() as u32;
+        Ok((stream, channel, epoch))
     }
 
     pub(super) async fn opencode_record(&self) -> (PathBuf, HolderRecord) {

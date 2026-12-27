@@ -208,6 +208,23 @@ stand-in model. Each needs its pinned version:
   `<folder>/claude.exe`. Pass `2.1.357` to both steps for rollback. Both steps verify
   the archive's checksum; do not commit it.
 
+- **AI Model Routing v0.1.1 with Claude Code** (Linux x64): stage `ck-striatum`
+  with `bash probes/routing-linux/fetch.sh <routing-folder>` and set
+  `THALAMUS_ROUTING_BIN=<routing-folder>/ck-striatum`. Stage Claude Code as
+  above and name the pinned daemon checkout in `THALAMUS_SUBCONSCIOUS_ROOT`
+  (`THALAMUS_SUBCONSCIOUS_BIN` can name its prebuilt `ck-subc`). Run only the
+  routing cases:
+
+  ```sh
+  cargo nextest run --locked -p thalamus-harness-module --features test-support,real-routing \
+    --test restart_survival_real --run-ignored only --no-fail-fast -E 'test(real_routing::)'
+  ```
+
+  The vault contains only synthetic keys, the budget and catalog replies are
+  scripted, and Claude Code sends to a loopback model. The cases print the
+  routing requests and answers and the fixture calls; no installed account or
+  daemon is used. Setting up these cases does not require OpenCode 2 or Pi.
+
 - **Antigravity 1.6.1:** `probes/antigravity-linux/fetch.sh <folder>` or
   `probes/antigravity-windows/fetch.sh <folder>`, then unpack the archive in that folder.
   Set `THALAMUS_ANTIGRAVITY_BIN` to the unpacked program and `THALAMUS_TEST_HOLDER_IMAGE`

@@ -86,7 +86,15 @@ impl ClaudeCodeHost {
             return ModelLogin::Unverified;
         };
         if provider == PROVIDER {
-            logins.check(super::gateway::takes_subscription).await
+            logins
+                .check(|row| {
+                    #[cfg(feature = "test-support")]
+                    if super::gateway::stand_in::is_fixture_key(row) {
+                        return true;
+                    }
+                    super::gateway::takes_subscription(row)
+                })
+                .await
         } else if !is_vendor(provider) {
             logins
                 .check(|row| is_gateway(row) && row.provider_ids.iter().any(|id| id == provider))

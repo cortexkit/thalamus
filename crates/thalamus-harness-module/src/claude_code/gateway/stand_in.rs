@@ -4,9 +4,9 @@
 //! no code that reads [`UPSTREAM_ENV`]. When a test build's environment names a loopback
 //! address there, the gateway sends every model request to that address over plain HTTP
 //! and signs it with the one fixed test subscription [`StandInVault`] lists, in place of
-//! Anthropic and the module's vault. The address and the account always change together:
-//! a gateway sending to a stand-in never reads the module's vault, so no real account's
-//! token can reach the stand-in.
+//! Anthropic and the module's vault. The real-routing test uses a separate setting:
+//! it keeps the vault resolver to exercise scoped reads, but the upstream allowlist
+//! contains only the fixture's synthetic credential IDs.
 
 use super::{Upstream, Vault};
 use cortexkit_claustrum_client::{
@@ -17,6 +17,43 @@ use std::{net::SocketAddr, sync::Arc};
 
 /// The variable naming the stand-in model's loopback `ip:port`.
 pub const UPSTREAM_ENV: &str = "THALAMUS_TEST_CLAUDE_CODE_UPSTREAM";
+const FIXTURE_UPSTREAM_ENV: &str = "THALAMUS_TEST_CLAUDE_ROUTING_UPSTREAM";
+const FIXTURE_KEYS: [&str; 3] = [
+    "apikey:anthropic:thalamus-fixture-initial",
+    "apikey:anthropic:thalamus-fixture-approved",
+    "apikey:anthropic:thalamus-fixture-replacement",
+];
+
+pub(crate) fn is_fixture_key(row: &ListedCredential) -> bool {
+    std::env::var_os(FIXTURE_UPSTREAM_ENV).is_some()
+        && row.auth_method.as_deref() == Some("apikey")
+        && FIXTURE_KEYS.contains(&row.id.as_str())
+}
+
+/// Keep the daemon vault resolver, but accept only named synthetic test credentials
+/// for the direct Anthropic endpoint. The fixture never exposes a company gateway.
+pub(crate) fn with_fixture_vault(
+    resolver: Arc<dyn CredentialResolver>,
+) -> Result<Option<(Upstream, Vault)>, String> {
+    const ENV: &str = FIXTURE_UPSTREAM_ENV;
+    let Some(authority) = std::env::var_os(ENV) else {
+        return Ok(None);
+    };
+    let authority = authority
+        .to_str()
+        .ok_or_else(|| format!("{ENV} isn't UTF-8"))?;
+    let upstream = loopback(ENV, authority)?;
+    let source = super::credential::TestUpstreams(
+        FIXTURE_KEYS
+            .into_iter()
+            .map(|id| (id.to_owned(), upstream.clone()))
+            .collect(),
+    );
+    Ok(Some((
+        upstream,
+        Vault::new(resolver).with_test_upstreams(source),
+    )))
+}
 
 /// The one subscription the stand-in vault lists: its credential id, its account and the
 /// token every request sent to the stand-in carries.
@@ -42,18 +79,22 @@ pub fn from_environment() -> Result<Option<(Upstream, Vault)>, String> {
 /// address and port is taken: a host name could resolve anywhere, and the stand-in's
 /// requests must never leave the machine.
 pub fn ends(authority: &str) -> Result<(Upstream, Vault), String> {
+    Ok((
+        loopback(UPSTREAM_ENV, authority)?,
+        Vault::new(Arc::new(StandInVault)),
+    ))
+}
+
+fn loopback(variable: &str, authority: &str) -> Result<Upstream, String> {
     let address: SocketAddr = authority.parse().map_err(|_| {
-        format!("{UPSTREAM_ENV} must be a loopback IP address and port, not {authority:?}")
+        format!("{variable} must be a loopback IP address and port, not {authority:?}")
     })?;
     if !address.ip().is_loopback() {
         return Err(format!(
-            "{UPSTREAM_ENV} must name a loopback address, not {address}"
+            "{variable} must name a loopback address, not {address}"
         ));
     }
-    Ok((
-        Upstream::plain_http(&address.to_string())?,
-        Vault::new(Arc::new(StandInVault)),
-    ))
+    Upstream::plain_http(&address.to_string())
 }
 
 /// A vault holding one Claude subscription, [`CREDENTIAL_ID`], whose token is [`TOKEN`]

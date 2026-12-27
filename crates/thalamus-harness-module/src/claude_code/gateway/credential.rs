@@ -567,6 +567,22 @@ fn same_claude_account(a: &str, b: &str) -> bool {
 /// The vault's account for `choice`, an account routing admitted: a company gateway's
 /// credential it names, or a Claude subscription the module can read.
 pub(super) async fn routed_account(vault: &Vault, choice: Choice) -> Result<Account, Refusal> {
+    // The test endpoint is an allowlist of synthetic credentials. Only the test
+    // gateway can take an API-key choice rather than a Claude subscription.
+    #[cfg(feature = "test-support")]
+    if choice.method.as_deref() == Some("apikey")
+        && matches!(
+            vault.upstreams.for_credential(&choice.credential_id),
+            Ok(Upstream::SubscriptionStandIn(_))
+        )
+    {
+        return Ok(Account {
+            credential_id: choice.credential_id.clone(),
+            account_id: choice.account_id.clone(),
+            plan_tier: None,
+            routing: Some(choice),
+        });
+    }
     if choice.method.as_deref() == Some(crate::routing::GATEWAY_METHOD) {
         return vault.gateway_account(&choice).await;
     }

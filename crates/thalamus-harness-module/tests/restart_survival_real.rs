@@ -75,6 +75,10 @@ mod public_update;
 #[path = "restart_survival_real/real_engram.rs"]
 mod real_engram;
 
+#[cfg(all(target_os = "linux", feature = "real-routing"))]
+#[path = "restart_survival_real/real_routing.rs"]
+mod real_routing;
+
 #[cfg(target_os = "macos")]
 #[path = "restart_survival_real/fleet.rs"]
 mod staging_fleet;
@@ -198,7 +202,7 @@ struct Rig {
     root: PathBuf,
     /// The copy of the module executable the daemon launches, inside `root`.
     module_exe: PathBuf,
-    hosts: Hosts,
+    hosts: Option<Hosts>,
     daemon: Option<Child>,
     private_node: Option<pi_inventory::PrivateNode>,
 }
@@ -237,8 +241,27 @@ impl Rig {
         module_env: Value,
         binary: Option<PathBuf>,
     ) -> Self {
-        let root = std::fs::canonicalize(root).unwrap();
         let hosts = Hosts::staged(&root.join("versions")).await;
+        Self::start_configured(
+            root,
+            module_config,
+            module_env,
+            binary,
+            Some(hosts),
+            |_, _| {},
+        )
+        .await
+    }
+
+    async fn start_configured(
+        root: &Path,
+        module_config: Value,
+        module_env: Value,
+        binary: Option<PathBuf>,
+        hosts: Option<Hosts>,
+        configure: impl FnOnce(&mut Value, &Path),
+    ) -> Self {
+        let root = std::fs::canonicalize(root).unwrap();
         let daemon_exe = pinned_daemon_exe();
         let staged = binary.unwrap_or_else(staged_module_exe);
         for dir in [
@@ -315,7 +338,6 @@ impl Rig {
         env.insert("HOME".into(), json!(root.join("home")));
         env.insert("XDG_CONFIG_HOME".into(), json!(root.join("config")));
         env.insert("PATH".into(), json!(std::env::var("PATH").unwrap()));
-        #[cfg_attr(not(feature = "real-engram"), allow(unused_mut))]
         let mut daemon_config = json!({
                 "version": 1,
                 "storage": {"backend": "sqlite", "data_home": root.join("data")},
@@ -338,6 +360,7 @@ impl Rig {
         {
             daemon_config["modules"]["engram"] = real_engram::module(&root);
         }
+        configure(&mut daemon_config["modules"], &fixture_exe);
         std::fs::write(
             root.join("config/cortexkit/subc.jsonc"),
             serde_json::to_vec_pretty(&daemon_config).unwrap(),
@@ -750,7 +773,7 @@ async fn the_module_runs_under_the_pinned_daemon_which_carries_its_containment()
         opencode2,
         claude_code,
         pi,
-    } = &rig.hosts;
+    } = rig.hosts.as_ref().unwrap();
     for host in [opencode2, claude_code, pi] {
         assert!(!host.starts_with(&rig.root), "{}", host.display());
     }
@@ -1057,7 +1080,7 @@ impl Rig {
         }
         let work = self.root.join(format!("work-{name}"));
         scratch::create_private_dir_all(&work).unwrap();
-        let session_file = first_session(&self.hosts.pi, &home, &agent, &work);
+        let session_file = first_session(&self.hosts.as_ref().unwrap().pi, &home, &agent, &work);
         let listed = Command::new(&self.module_exe)
             .args(["pi-head", "add", "--data"])
             .arg(data)
