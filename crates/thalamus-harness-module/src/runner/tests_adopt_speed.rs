@@ -794,10 +794,15 @@ impl Rig {
         self.host.inner.session(|s| s.rows.len())
     }
 
-    fn store_send(&self, reference: &str, send_id: &str) -> crate::runner::SendRecord {
+    /// The stored record of the send that `run` started with.
+    fn send_of(&self, reference: &str, run: &Value) -> crate::runner::SendRecord {
+        let run = run.as_str().unwrap();
         self.runner
             .store_for_test()
-            .read(reference, |tx| tx.send(send_id))
+            .read(reference, |tx| {
+                let run = tx.run::<crate::runner::RunRecord>(run)?.unwrap();
+                tx.send(&run.send_id)
+            })
             .unwrap()
             .unwrap()
     }
@@ -1231,7 +1236,7 @@ async fn a_send_resumes_first_history_after_restart_and_the_head_says_so() {
     let rig = restarted_adoption();
     assert_eq!(rig.held(), moved_ids(0..BATCH));
     let head = rig.call("session.head", json!({})).await.unwrap();
-    assert_eq!(intake_state(&head), None, "{head}");
+    assert_eq!(intake_state(&head).as_deref(), Some("running"), "{head}");
     assert!(!rig.host.running.load(Ordering::SeqCst));
     let sent = within(
         "send after restart",
@@ -1277,7 +1282,7 @@ async fn a_send_whose_history_cannot_be_read_waits_for_its_host_and_goes_out_lat
         .unwrap();
     assert_eq!(sent["state"], "pending", "{sent}");
     let waits = || {
-        rig.store_send(&reference, "first")
+        rig.send_of(&reference, &sent["run_id"])
             .host_wait
             .is_some_and(|wait| json!(wait)["cause"] == "host_unreachable")
     };
@@ -1302,7 +1307,7 @@ async fn a_send_whose_history_cannot_be_read_waits_for_its_host_and_goes_out_lat
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(rig.held()[..HISTORY], moved_ids(0..HISTORY));
-    assert!(rig.store_send(&reference, "first").delivered.is_some());
+    assert!(rig.send_of(&reference, &sent["run_id"]).delivered.is_some());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1310,7 +1315,7 @@ async fn a_host_that_runs_again_resumes_history_without_a_send() {
     let rig = restarted_adoption();
     assert_eq!(rig.held(), moved_ids(0..BATCH));
     let head = rig.call("session.head", json!({})).await.unwrap();
-    assert_eq!(intake_state(&head), None, "{head}");
+    assert_eq!(intake_state(&head).as_deref(), Some("running"), "{head}");
     assert!(!rig.host.running.load(Ordering::SeqCst));
 
     // The host's own watcher found the server running for an unrelated reason.

@@ -102,6 +102,7 @@ async fn real_app_harness_move_opencode_to_antigravity() {
     )
     .await;
     let source_ref = source.session_ref().unwrap();
+    rig.runner.intake_ended_for_test(&source_ref).await;
 
     rig._watcher.abort();
     rig.running.release().await;
@@ -284,6 +285,7 @@ pub(super) async fn move_and_continue(
     )
     .await
     .unwrap();
+    runner.intake_ended_for_test(&destination_ref).await;
     // Intake numbers the moved steps exactly as the move list did.
     let index = runner.stored_entry_index(&destination_ref).unwrap();
     let indexed: Vec<_> = index

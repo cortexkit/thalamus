@@ -488,6 +488,7 @@ async fn forward_move(route_name: &str, round_trip: bool, app: Option<AppMove>) 
     )
     .await;
     let source_ref = source.session_ref().unwrap();
+    rig.runner.intake_ended_for_test(&source_ref).await;
     let source_last = rig
         .call(
             &source,
@@ -804,6 +805,7 @@ async fn forward_move(route_name: &str, round_trip: bool, app: Option<AppMove>) 
     )
     .await
     .unwrap();
+    runner.intake_ended_for_test(destination_ref).await;
     paged(&runner, &destination, &list, tag).await;
     let marker_text = journal
         .lines()
@@ -1253,14 +1255,7 @@ async fn reverse_round_trip(
     .await
     .unwrap();
     write_reverse_evidence(&samples);
-    // Adoption can reply before the OpenCode driver has indexed the imported rows.
-    tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        while runner.intake_running(&destination_ref) {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the adopted OpenCode head did not finish its history intake");
+    runner.intake_ended_for_test(&destination_ref).await;
     paged(runner, &destination, &list, tag).await;
     let moved_runs = same_runs(runner, (source, catalog.end - 1), &destination, &list).await;
     let before = call(

@@ -2155,8 +2155,8 @@ from a failure on the head alone.
 For a chat brought in with host history, `session.adopt` schedules the first history
 intake without waiting for it to finish. Background intakes run one at a time. A send
 that starts a turn can move its chat ahead of the queue, but its prompt goes out only
-after the history is in. `session.head` reports `history_intake: "running"` while that
-first intake is being worked on, including when a send starts it. A template send waits
+after the history is in. `session.head` reports `history_intake: "running"` until that
+first intake is complete, also while it waits in line or for its host. A template send waits
 for the history before rendering its prompt, since part numbers can depend on the whole
 transcript. After a restart, an interrupted intake can
 continue when its host runs again or a send needs it; the restart alone doesn't start

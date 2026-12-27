@@ -3690,9 +3690,9 @@ impl Runner {
         session: &SessionRecord,
         input: cortexkit_role_llm_runner::read::HeadInput,
     ) -> Result<(HeadMeta, Option<Value>), Refusal> {
-        // The stored marker alone does not mean work is under way: an intake can be
-        // queued, interrupted by a restart, or waiting for the host to be available.
-        let intake = session.history_intake_open && self.intake_running(session_ref);
+        // Also while the intake waits in line, or for its host: a reader takes a head that
+        // doesn't say so for complete, and would count the rest as new messages later.
+        let intake = session.history_intake_open;
         let catalog = self
             .store
             .read(session_ref, |tx| tx.entry_catalog(&session.lineage))?;
@@ -3850,8 +3850,8 @@ impl Runner {
         if let Some(sender) = head_sender(binding, session, &declared) {
             meta = meta.with_sender(sender);
         }
-        // While a moved head's first history intake runs, `last_ordinal` names only what is
-        // stored so far (`history_intake`).
+        // Until a moved head's first history intake is complete, `last_ordinal` names only
+        // what is stored so far (`history_intake`).
         if intake {
             meta = meta.with_history_intake_running();
         }

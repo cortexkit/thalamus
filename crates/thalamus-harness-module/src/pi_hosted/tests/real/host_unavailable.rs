@@ -9,6 +9,7 @@ async fn real_hosted_pi_host_unavailable_retires_before_reattach_and_never_hands
     rig.adopt(&runner, false).await;
     let core = rig.core();
     let reference = core.session_ref().unwrap();
+    runner.intake_ended_for_test(&reference).await;
     runner.hold_host_handover_for_test(&reference);
     let pending = open_tests::call_as(
         &runner,
