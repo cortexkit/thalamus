@@ -855,8 +855,8 @@ impl Runner {
                     };
                     let dispatched =
                         super::call_identity::dispatch_or_refusal_of(tx, &keyed, &call, pi)?;
-                    let record = if claude_code || event["event"]["type"] == "tool_started" {
-                        keyed.recorded(|key| tx.tool_call_record(key))?
+                    let name = if event["event"]["type"] == "tool_started" {
+                        keyed.recorded(|key| tx.recorded_tool(key))?
                     } else {
                         None
                     };
@@ -868,13 +868,13 @@ impl Runner {
                         // A Claude Code call's pin is the one its MCP gate dispatched it
                         // under, kept on the gate's record of the call while that is kept,
                         // as its display row serves it.
-                        None if claude_code => record
-                            .as_ref()
-                            .map(|record| record.schema_pin.clone())
+                        None if claude_code => tx
+                            .tool_call_record(&keyed.key)?
+                            .map(|record| record.schema_pin)
                             .filter(|pin| !pin.is_empty()),
                         None => None,
                     };
-                    Ok(Some((keyed, pin, record.map(|record| record.tool))))
+                    Ok(Some((keyed, pin, name)))
                 })?;
                 if let Some((keyed, pin, name)) = served {
                     recorded_name = name;

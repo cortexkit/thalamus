@@ -96,16 +96,7 @@ pub(super) fn calls(
                 CallState::Writing | CallState::Running => ("pending", None),
             };
             let mut call = call(stored, outcome, ordinal).with_position(position as u32);
-            let record = stored
-                .call_key
-                .as_deref()
-                .map(|key| tx.tool_call_record(key))
-                .transpose()?
-                .flatten();
-            call.name = record.map_or_else(
-                || names.plan_name(&stored.name).to_owned(),
-                |record| record.tool,
-            );
+            call.name = names.of_keyed_call(tx, &stored.name, stored.call_key.as_deref())?;
             call.result_bytes =
                 result.map(|v| serde_json::to_vec(v).expect("stored result is JSON").len() as u64);
             if result.is_some() {
@@ -850,14 +841,11 @@ impl Runner {
                 let id = block["id"].as_str().unwrap_or_default();
                 let name = block["name"].as_str().unwrap_or_default();
                 let keyed = keys.pi(&index, message, id)?;
-                let record = keyed
-                    .as_ref()
-                    .map(|keyed| keyed.recorded(|key| tx.tool_call_record(key)))
-                    .transpose()?
-                    .flatten();
-                let plan_name = record
-                    .as_ref()
-                    .map_or_else(|| names.plan_name(name), |record| &record.tool);
+                let plan_name = names.of_call(name, || {
+                    let keyed = keyed.as_ref();
+                    let found = keyed.map(|keyed| keyed.recorded(|key| tx.recorded_tool(key)));
+                    Ok(found.transpose()?.flatten())
+                })?;
                 let RecordedDispatch { route, pre_tool } = keyed
                     .as_ref()
                     .map(|keyed| keyed.recorded(|key| tx.recorded_dispatch(key)))

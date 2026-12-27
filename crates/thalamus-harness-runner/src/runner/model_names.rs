@@ -1,17 +1,37 @@
 //! Tool names at the model boundary. The frozen plan and tool routes keep their own names.
 
-use super::{Runner, SessionRecord};
-use broca_protocol::tool_name_alias::{NameGrammar, ToolNameMap};
+use super::{store, Runner, SessionRecord};
+use broca_protocol::tool_name_alias::{normalize_in, NameGrammar, ToolNameMap};
 use serde_json::Value;
 
+/// One grammar even if the session switches providers.
+const GRAMMAR: NameGrammar = NameGrammar::LetterFirst;
+
+/// Whether `name` has the form of an alias: it ends with `_` and six letters or digits. Few
+/// other names do, so a stored call's record is looked up only for these.
+fn can_be_alias(name: &str) -> bool {
+    let suffix = name.len().checked_sub(7).map(|at| &name.as_bytes()[at..]);
+    suffix.is_some_and(|suffix| {
+        suffix[0] == b'_' && suffix[1..].iter().all(u8::is_ascii_alphanumeric)
+    })
+}
+
+/// Empty when every name goes to the model as it is, which holds for most plans.
 #[derive(Default)]
 pub(super) struct ModelNames(ToolNameMap);
 
 impl ModelNames {
-    pub(super) fn from_names(names: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
-        // Use one grammar even if the session switches providers. Ordinary additions keep
-        // their predecessors' aliases; on a collision the map gives valid names priority.
-        Self(ToolNameMap::from_names_in(names, NameGrammar::LetterFirst))
+    pub(super) fn from_names<N: AsRef<str>>(
+        names: impl IntoIterator<Item = N, IntoIter: Clone>,
+    ) -> Self {
+        let names = names.into_iter();
+        let fits = |name: N| normalize_in(name.as_ref(), GRAMMAR) == name.as_ref();
+        if names.clone().all(fits) {
+            return Self::default();
+        }
+        // Ordinary additions keep their predecessors' aliases; on a collision the map gives
+        // valid names priority.
+        Self(ToolNameMap::from_names_in(names, GRAMMAR))
     }
 
     pub(super) fn from_tools(tools: &Value) -> Self {
@@ -38,6 +58,32 @@ impl ModelNames {
 
     pub(super) fn plan_name<'a>(&'a self, model_name: &'a str) -> &'a str {
         self.0.canonical_name(model_name)
+    }
+
+    /// The plan's name of a call that the host stored as `name`. When the tool has left the
+    /// plan since, the call's own record still has it: `recorded` looks that up.
+    pub(super) fn of_call(
+        &self,
+        name: &str,
+        recorded: impl FnOnce() -> rusqlite::Result<Option<String>>,
+    ) -> rusqlite::Result<String> {
+        let plan = self.plan_name(name);
+        if plan != name || !can_be_alias(name) {
+            return Ok(plan.to_owned());
+        }
+        Ok(recorded()?.unwrap_or_else(|| name.to_owned()))
+    }
+
+    /// [`Self::of_call`] for a call recorded under `key`.
+    pub(super) fn of_keyed_call(
+        &self,
+        tx: &store::Tx<'_>,
+        name: &str,
+        key: Option<&str>,
+    ) -> rusqlite::Result<String> {
+        self.of_call(name, || {
+            Ok(key.map(|key| tx.recorded_tool(key)).transpose()?.flatten())
+        })
     }
 
     pub(super) fn render_tools(&self, tools: &mut Value) {

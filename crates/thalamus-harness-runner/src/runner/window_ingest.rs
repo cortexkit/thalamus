@@ -993,6 +993,7 @@ impl Runner {
                     tx.put_transport(&state)?;
                 }
                 let call_keys = super::call_identity::CallKeys::of(&session);
+                let names = super::model_names::ModelNames::for_session(&session);
                 for ((message, fresh), owner) in batch.messages.iter().zip(&fresh).zip(&owners) {
                     if *fresh {
                         // No reader waits for the calls of a run that ended elsewhere.
@@ -1115,7 +1116,7 @@ impl Runner {
                         &message.message,
                         assigned.ordinal,
                         &session.registrations,
-                        &super::model_names::ModelNames::for_session(&session),
+                        &names,
                     )? {
                         closed_result |= tx.upsert_call(owner, &message.mid, &call)?;
                     }
@@ -1425,6 +1426,7 @@ impl Runner {
                     .run_state::<super::RunRecord>(&owner)?
                     .is_some_and(|run| !run.calls_lineage_changed)
                 {
+                    let names = super::model_names::ModelNames::for_session(&session);
                     for entry in &moved {
                         let message: Value = serde_json::from_str(&entry.raw)
                             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
@@ -1434,7 +1436,7 @@ impl Runner {
                             &message,
                             entry.ordinal,
                             &session.registrations,
-                            &super::model_names::ModelNames::for_session(&session),
+                            &names,
                         )? {
                             tx.upsert_call(&owner, &entry.mid, &call)?;
                         }

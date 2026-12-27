@@ -50,6 +50,12 @@ const GROUPS_NOT_DECLARED: &[(&str, &str, &str)] = &[
     ("on_spend_limit", "OPCA", NEXT_VERSION),
     ("session_hold", "OPCA", NEXT_VERSION),
     ("turn_end_stamp", "OPCA", NEXT_VERSION),
+    ("wait_for_account", "OPCA", NEXT_VERSION),
+    (
+        "adopt_import",
+        "OPCA",
+        "harness.host_start gives an imported chat its plan at the end of the import",
+    ),
     ("call_outcomes", "OPCA", NOBODY_ASKS),
     ("dispatch_attribution", "OPCA", NOBODY_ASKS),
     ("head_fallback", "OPCA", NOBODY_ASKS),

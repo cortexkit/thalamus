@@ -3130,11 +3130,10 @@ impl Runner {
                         if let Some(plan) =
                             name.and_then(crate::neutral::antigravity::plan_tool_name)
                         {
-                            let record = keyed.recorded(|key| tx.tool_call_record(key))?;
-                            call = call.with_name(record.map_or_else(
-                                || names.plan_name(plan).to_owned(),
-                                |record| record.tool,
-                            ));
+                            call =
+                                call.with_name(names.of_call(plan, || {
+                                    keyed.recorded(|key| tx.recorded_tool(key))
+                                })?);
                         }
                         match super::call_identity::dispatch_or_refusal_of(tx, &keyed, id, false)? {
                             Some(Dispatched::To(_, pin)) => call = call.with_schema_pin(pin),
@@ -3186,17 +3185,14 @@ impl Runner {
                         .find(|block| block["type"] == "tool_use" && block["id"] == call.call_id)
                         .and_then(|block| block["name"].as_str())
                     {
-                        let record = self
-                            .store
-                            .snapshot(session_ref, |tx| tx.tool_call_record(&own))?;
-                        time = time.with_name(record.map_or_else(
-                            || {
-                                names
-                                    .plan_name(super::output_refs::claude_code_tool_name(name))
-                                    .to_owned()
-                            },
-                            |record| record.tool,
-                        ));
+                        let bare = super::output_refs::claude_code_tool_name(name);
+                        let plan = names.of_call(bare, || {
+                            self.store
+                                .snapshot(session_ref, |tx| tx.recorded_tool(&own))
+                        })?;
+                        if plan != name {
+                            time = time.with_name(plan);
+                        }
                     }
                     let pin = match self.claude_call_pin(session_ref, &keyed.key)? {
                         None if keyed.key != own => self.claude_call_pin(session_ref, &own)?,
@@ -3277,16 +3273,10 @@ impl Runner {
                     let Some(&name) = in_message.get(time.tool_call_id.as_str()) else {
                         continue;
                     };
-                    let record = time
-                        .call_key
-                        .as_deref()
-                        .map(|key| tx.tool_call_record(key))
-                        .transpose()?
-                        .flatten();
-                    time.name = Some(
-                        record
-                            .map_or_else(|| names.plan_name(name).to_owned(), |record| record.tool),
-                    );
+                    let plan = names.of_keyed_call(tx, name, time.call_key.as_deref())?;
+                    if plan != name {
+                        time.name = Some(plan);
+                    }
                 }
                 Ok(())
             })?;

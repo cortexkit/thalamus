@@ -357,6 +357,17 @@ impl Tx<'_> {
             .map(|found| found.map(|(_, record)| record))
     }
 
+    /// The plan's name of the tool that call `key` was made with, without the rest of its
+    /// record, which can hold a long result.
+    pub(crate) fn recorded_tool(&self, key: &str) -> rusqlite::Result<Option<String>> {
+        self.tx
+            .prepare_cached(
+                "SELECT tool FROM harness_runner_tool_call WHERE session_ref=?1 AND call_key=?2",
+            )?
+            .query_row(params![self.session_ref, key], |row| row.get(0))
+            .optional()
+    }
+
     /// Whether a reply's key prefix has any recorded call, including settled siblings.
     pub(crate) fn has_calls_of_reply(&self, prefix: &str) -> rusqlite::Result<bool> {
         // The slash separates the reply identity from each call id. Zero immediately
