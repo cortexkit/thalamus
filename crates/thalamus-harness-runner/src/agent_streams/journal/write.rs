@@ -360,6 +360,7 @@ fn fill(file: &Path, facts: &Facts, records: &mut Records) -> Result<(), Refused
         rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(failed)?;
+    cortexkit_store::prepare_sqlite_connection(&conn).map_err(failed)?;
     // The write-ahead log is what lets the stream's own reads leave the agent alone.
     conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA fullfsync=ON;")
         .map_err(failed)?;
@@ -646,12 +647,7 @@ pub(crate) fn whole(file: &Path, steps: &str, newest: Option<&Key>) -> Result<bo
     if !file.try_exists().map_err(|error| error.to_string())? {
         return Ok(false);
     }
-    let damaged = |error: &rusqlite::Error| {
-        matches!(
-            error.sqlite_error_code(),
-            Some(rusqlite::ErrorCode::NotADatabase | rusqlite::ErrorCode::DatabaseCorrupt)
-        )
-    };
+    let damaged = cortexkit_store::sqlite_error_is_damaged;
     let reader = match crate::host_db::open_readonly(file) {
         Ok(reader) => reader,
         Err(error) => {

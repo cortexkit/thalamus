@@ -1,4 +1,4 @@
-use super::{count, evidence, finding, path_value, within, Paths};
+use super::{causes::Problem, count, evidence, finding_saying, path_value, within, Paths};
 use cortexkit_doctor::{Finding, PathCategory};
 use std::fs;
 use std::io;
@@ -44,7 +44,13 @@ pub(super) fn check(paths: &Paths, out: &mut Vec<Finding>) -> io::Result<()> {
     }
     if seen > 0 {
         entries.extend(evidence([("count", count(seen))]));
-        finding(out, "data.permissions", entries);
+        finding_saying(
+            out,
+            "data.permissions",
+            None,
+            entries,
+            [Problem::OthersCanRead(root).into()],
+        );
     }
     Ok(())
 }

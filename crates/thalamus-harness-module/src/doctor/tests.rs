@@ -53,6 +53,32 @@ fn value<'a>(finding: &'a Finding, name: &str) -> &'a EvidenceValue {
         .value()
 }
 
+fn assert_cause(finding: &Finding, code: &str, values: Value) {
+    let cause = finding
+        .causes()
+        .iter()
+        .find(|cause| {
+            let json = cause.to_json_value();
+            json["code"] == code && json["values"] == values
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "{} has no {code} with {values}: {finding:?}",
+                finding.id().as_str()
+            )
+        });
+    let list = match cause.module.as_deref() {
+        Some("cortexkit-store") => cortexkit_store::CAUSES_JSON,
+        Some("cortexkit-doctor") => cortexkit_doctor::CAUSES_JSON,
+        None => include_str!("../../causes/thalamus-harness.json"),
+        Some(module) => panic!("unexpected cause owner {module}"),
+    };
+    cortexkit_causes::CauseList::parse(list)
+        .unwrap()
+        .allows(cause)
+        .unwrap();
+}
+
 #[test]
 fn every_summary_fits_the_wire_limit() {
     let mut findings = Vec::new();
@@ -86,6 +112,11 @@ fn settings_only_reports_rules_beyond_the_schema() {
     assert_eq!(ids(&findings), ["settings.invalid"]);
     assert_eq!(value(&findings[0], "field"), &code("pi.env"));
     assert_eq!(findings[0].summary(), "Third-Party Harnesses can't run its agents: the setting pi.env isn't allowed (variable selects executable code). Correct it in Alfonso Desktop's Settings.");
+    assert_cause(
+        &findings[0],
+        "setting_unusable",
+        json!({"setting":"pi.env", "effect":"not_started"}),
+    );
     assert_eq!(
         value(&findings[0], "path"),
         &path_value(&paths.settings, PathCategory::Config)
@@ -129,10 +160,9 @@ fn deployment_none_and_invalid_are_distinct() {
         ["deployment.none"]
     );
     deploy(&paths, json!({"format": 1}));
-    assert_eq!(
-        ids(&deployment_findings(&paths, Mode::Quick)),
-        ["deployment.invalid"]
-    );
+    let findings = deployment_findings(&paths, Mode::Quick);
+    assert_eq!(ids(&findings), ["deployment.invalid"]);
+    assert_cause(&findings[0], "installation_damaged", Value::Null);
     deploy(&paths, json!({"format": 2}));
     assert!(deployment_findings(&paths, Mode::Quick).is_empty());
 }
@@ -151,6 +181,16 @@ fn unsupported_versions_are_typed_and_startup_keeps_its_first_refusal() {
     deploy(&paths, config.clone());
     let findings = deployment_findings(&paths, Mode::Quick);
     assert_eq!(ids(&findings), ["host.version_unsupported"]);
+    assert_cause(
+        &findings[0],
+        "program_too_old",
+        json!({"program":{"id":"claude-code", "name":"Claude Code"}, "version":"0.0.0"}),
+    );
+    assert_cause(
+        &findings[0],
+        "program_too_old",
+        json!({"program":{"id":"antigravity", "name":"Antigravity"}, "version":"0.0.1"}),
+    );
     assert_eq!(value(&findings[0], "count"), &count(2));
     assert_eq!(value(&findings[0], "harness_1"), &code("claude-code"));
     assert_eq!(
@@ -207,6 +247,21 @@ fn executable_check_uses_enabled_hosts_and_never_runs_the_program() {
     let findings = deployment_findings(&paths, Mode::Quick);
     assert_eq!(ids(&findings), ["host.executable_missing"]);
     assert_eq!(value(&findings[0], "count"), &count(3));
+    assert_cause(
+        &findings[0],
+        "program_missing",
+        json!({"program":{"id":"pi", "name":"Pi"}}),
+    );
+    assert_cause(
+        &findings[0],
+        "program_missing",
+        json!({"program":{"id":"node", "name":"Node.js"}}),
+    );
+    assert_cause(
+        &findings[0],
+        "program_does_not_start",
+        json!({"program":{"id":"claude-code", "name":"Claude Code"}}),
+    );
     assert_eq!(
         value(&findings[0], "path_2"),
         &path_value(&node.join("node"), PathCategory::Data)
@@ -322,7 +377,7 @@ fn machine_checks_reuse_launch_refusals_and_respect_enablement() {
         machine::check_at(
             &settings,
             || Ok(crate::opencode2::machine_config::Paths::under(machine)),
-            || crate::claude_code::host::managed_settings::check(&claude),
+            || crate::claude_code::host::managed_settings::diagnose(&claude),
             || crate::antigravity::company::blocking(&agent),
             &mut findings,
         );
@@ -350,6 +405,26 @@ fn machine_checks_reuse_launch_refusals_and_respect_enablement() {
     // Whoever manages the computer reads which rule it is, also in a finding with a long path.
     assert!(findings[1].summary().contains("disableAllHooks"));
     assert!(findings[2].summary().contains("through a proxy"));
+    assert_cause(
+        &findings[0],
+        "machine_settings_in_way",
+        json!({"program":{"id":"opencode", "name":"OpenCode"}, "file":opencode}),
+    );
+    assert_cause(
+        &findings[1],
+        "company_forbids",
+        json!({"program":{"id":"claude-code", "name":"Claude Code"}, "rule":"disableAllHooks"}),
+    );
+    assert_cause(
+        &findings[2],
+        "company_forbids",
+        json!({"program":{"id":"antigravity", "name":"Antigravity"}, "rule":"proxy"}),
+    );
+    // If the policy cannot be decoded, the check may refuse to start but cannot name a rule.
+    write(&agent, "not JSON");
+    let unreadable = check(crate::settings::Settings::default());
+    assert_eq!(unreadable[2].id().as_str(), "antigravity.managed_policy");
+    assert!(unreadable[2].causes().is_empty());
     let said = |program: &str, why: &str| machine::blocked(program, why);
     assert_eq!(
         said(
@@ -398,6 +473,7 @@ fn permissions_report_broad_entries_and_never_offer_a_fix() {
     mode(&root.join("payer"), 0o720);
     let findings = check();
     assert_eq!(ids(&findings), ["data.permissions"]);
+    assert_cause(&findings[0], "others_can_read", json!({"folder":root}));
     assert_eq!(value(&findings[0], "count"), &count(2));
     assert_eq!(
         value(&findings[0], "folder"),
@@ -426,7 +502,7 @@ fn database(path: &Path, versions: &[(&str, u32)]) {
 }
 
 #[test]
-fn each_store_with_a_sidecar_is_skipped_before_opening_sqlite() {
+fn a_wal_without_a_lease_skips_only_that_store() {
     let (_temp, paths) = rig();
     let check = || {
         let mut findings = Vec::new();
@@ -437,13 +513,19 @@ fn each_store_with_a_sidecar_is_skipped_before_opening_sqlite() {
     let payer = thalamus_harness_runner::payer::store::path(paths.root());
     write(&paths.store, b"not SQLite");
     write(&payer, b"not SQLite either");
-    write(&paths.store.with_file_name("store.db-wal"), b"in use");
+    write(&paths.store.with_file_name("store.db-wal"), [b'x'; 40]);
     write(&payer.with_file_name("payer.db-shm"), b"in use");
     let findings = check();
-    assert_eq!(ids(&findings), ["store.in_use"]);
-    assert_eq!(value(&findings[0], "count"), &count(2));
+    assert_eq!(ids(&findings), ["store.in_use", "store.unreadable"]);
+    let [cause] = findings[0].causes() else {
+        panic!("{findings:?}")
+    };
     assert_eq!(
-        value(&findings[0], "store_2"),
+        cause.to_json_value(),
+        json!({"module":"cortexkit-doctor", "code":"not_checked_maybe_in_use", "group":"wait"})
+    );
+    assert_eq!(
+        value(&findings[1], "store_1"),
         &path_value(&payer, PathCategory::Data)
     );
     assert!(!paths.store.with_file_name("store.db-shm").exists());
@@ -490,6 +572,11 @@ fn a_damaged_store_is_a_finding_beside_the_others() {
             &path_value(&paths.store, PathCategory::Data)
         );
         assert_eq!(value(store, "reason_1"), &code("damaged"));
+        assert_cause(
+            store,
+            "database_damaged",
+            json!({"module":{"id": crate::MODULE_ID}}),
+        );
     }
     // A folder in the file's place is something the system refuses to read as a file.
     fs::remove_file(&paths.store).unwrap();
@@ -497,9 +584,12 @@ fn a_damaged_store_is_a_finding_beside_the_others() {
     let findings = paths.check(Mode::Quick).unwrap();
     let store = findings
         .iter()
-        .find(|finding| finding.id().as_str() == "store.unreadable")
+        .find(|finding| finding.id().as_str() == "store.not_checked")
         .unwrap();
-    assert_eq!(value(store, "reason_1"), &code("not_readable"));
+    let [cause] = store.causes() else {
+        panic!("{store:?}")
+    };
+    assert_eq!(cause.to_json_value()["code"], "not_checked_unreadable");
 }
 
 /// The folder can't be looked into at all, so neither can its permissions be checked.
@@ -535,6 +625,11 @@ fn main_and_payer_use_their_own_migration_versions_not_user_version() {
     database(&payer, &[("payer_runs", 3)]);
     let findings = check();
     assert_eq!(ids(&findings), ["store.schema_ahead"]);
+    assert_cause(
+        &findings[0],
+        "database_newer",
+        json!({"module":{"id": crate::MODULE_ID}}),
+    );
     assert_eq!(value(&findings[0], "count"), &count(2));
     assert_eq!(value(&findings[0], "chain_1"), &code("thalamus"));
     assert_eq!(value(&findings[0], "chain_2"), &code("payer_runs"));

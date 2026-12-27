@@ -131,6 +131,7 @@ fn write(
     let sql = |error: rusqlite::Error| error.to_string();
     {
         let mut conn = rusqlite::Connection::open(file).map_err(sql)?;
+        cortexkit_store::prepare_sqlite_connection(&conn).map_err(|error| error.to_string())?;
         let tx = conn.transaction().map_err(sql)?;
         let existing: i64 = tx
             .query_row("SELECT count(*) FROM steps", [], |row| row.get(0))
@@ -199,6 +200,7 @@ fn rename_in_summaries(path: &Path, from: &str, to: &str) -> Result<(), String> 
     }
     let sql = |error: rusqlite::Error| error.to_string();
     let mut conn = rusqlite::Connection::open(path).map_err(sql)?;
+    cortexkit_store::prepare_sqlite_connection(&conn).map_err(|error| error.to_string())?;
     let tx = conn.transaction().map_err(sql)?;
     let tables: Vec<String> = tx
         .prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'")

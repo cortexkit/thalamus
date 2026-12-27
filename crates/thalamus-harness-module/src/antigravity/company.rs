@@ -21,7 +21,7 @@ pub(crate) fn platform_path() -> PathBuf {
 
 /// Refuse settings under which the agent's requests or tools wouldn't go through the module.
 pub(crate) fn check(path: &Path) -> Result<(), String> {
-    settings(path).map_err(|what| {
+    settings(path).map_err(|(what, _)| {
         format!(
             "The company's settings for Antigravity on this computer ({}) {what}, so CortexKit \
              doesn't use Antigravity here.",
@@ -31,11 +31,16 @@ pub(crate) fn check(path: &Path) -> Result<(), String> {
 }
 
 /// [`check`], naming only what is wrong: the doctor has its own sentence around it.
-pub(crate) fn blocking(path: &Path) -> Result<(), String> {
-    settings(path).map_err(|what| format!("the settings {what} ({})", path.display()))
+pub(crate) fn blocking(path: &Path) -> Result<(), (String, Option<String>)> {
+    settings(path).map_err(|(what, rule)| {
+        (
+            format!("the settings {what} ({})", path.display()),
+            rule.map(str::to_owned),
+        )
+    })
 }
 
-fn settings(path: &Path) -> Result<(), &'static str> {
+fn settings(path: &Path) -> Result<(), (&'static str, Option<&'static str>)> {
     let text = match std::fs::read(path) {
         Ok(text) => text,
         Err(error)
@@ -46,12 +51,12 @@ fn settings(path: &Path) -> Result<(), &'static str> {
         {
             return Ok(());
         }
-        Err(_) => return Err("can't be read"),
+        Err(_) => return Err(("can't be read", None)),
     };
     // Windows tools like to put a byte order mark in front.
     let text = text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&text);
     let Ok(settings) = serde_json::from_slice::<Value>(text) else {
-        return Err("aren't valid");
+        return Err(("aren't valid", None));
     };
     let set = |value: &Value| match value {
         Value::Null => false,
@@ -59,10 +64,10 @@ fn settings(path: &Path) -> Result<(), &'static str> {
         _ => true,
     };
     if set(&settings["proxy"]) {
-        return Err("send its requests through a proxy");
+        return Err(("send its requests through a proxy", Some("proxy")));
     }
     if set(&settings["gateway"]) {
-        return Err("decide where its requests go");
+        return Err(("decide where its requests go", Some("gateway")));
     }
     let tools = &settings["mcpControls"];
     let allowed = &tools["mcpAllowlist"]["mcpServers"];
@@ -72,7 +77,10 @@ fn settings(path: &Path) -> Result<(), &'static str> {
             .is_some_and(|servers| !servers.is_empty())
     });
     if tools["mcpEnabled"] == false || lists_some {
-        return Err("don't allow the tools that CortexKit gives it");
+        return Err((
+            "don't allow the tools that CortexKit gives it",
+            Some("mcpControls"),
+        ));
     }
     Ok(())
 }

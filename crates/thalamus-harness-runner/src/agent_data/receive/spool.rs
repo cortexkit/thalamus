@@ -146,6 +146,7 @@ impl Records {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )
         .map_err(stage::io_error)?;
+        cortexkit_store::prepare_sqlite_connection(&db).map_err(stage::io_error)?;
         // The spool is rebuilt from the sealed cut on retry. It is not a recovery log.
         db.execute_batch(
             "PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF;

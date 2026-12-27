@@ -1,6 +1,7 @@
-use super::{count, evidence, finding, finding_saying, path_value};
+use super::{causes::Problem, count, evidence, finding_saying, path_value};
 use crate::antigravity::company;
 use crate::claude_code::host::managed_settings;
+use crate::harness_versions::Harness;
 use crate::opencode2::machine_config::Paths;
 use crate::settings::Settings;
 use cortexkit_doctor::{Finding, PathCategory};
@@ -10,7 +11,7 @@ pub(super) fn check(settings: &Settings, out: &mut Vec<Finding>) {
     check_at(
         settings,
         Paths::system,
-        managed_settings::check_computer,
+        managed_settings::diagnose_computer,
         || company::blocking(&company::platform_path()),
         out,
     );
@@ -19,8 +20,8 @@ pub(super) fn check(settings: &Settings, out: &mut Vec<Finding>) {
 pub(super) fn check_at(
     settings: &Settings,
     opencode: impl FnOnce() -> io::Result<Paths>,
-    claude: impl FnOnce() -> Result<(), String>,
-    antigravity: impl FnOnce() -> Result<(), String>,
+    claude: impl FnOnce() -> Result<(), (String, Option<String>)>,
+    antigravity: impl FnOnce() -> Result<(), (String, Option<String>)>,
     out: &mut Vec<Finding>,
 ) {
     if let Some(path) = settings
@@ -30,31 +31,44 @@ pub(super) fn check_at(
         .and_then(Result::ok)
         .and_then(|paths| paths.blocking_entry())
     {
-        finding(
+        finding_saying(
             out,
             "opencode.machine_config",
+            None,
             evidence([
                 ("count", count(1)),
                 ("path", path_value(&path, PathCategory::Other)),
             ]),
+            [Problem::MachineSettingsInWay {
+                program: Harness::OpenCode,
+                file: &path,
+            }
+            .into()],
         );
     }
     let policies = [
         (
             settings.claude_code.enabled.then(claude),
             "claude_code.managed_policy",
-            "Claude Code",
+            Harness::ClaudeCode,
         ),
         (
             settings.antigravity.enabled.then(antigravity),
             "antigravity.managed_policy",
-            "Antigravity",
+            Harness::Antigravity,
         ),
     ];
     for (checked, id, program) in policies {
-        if let Some(Err(why)) = checked {
-            let said = blocked(program, &why);
-            finding_saying(out, id, said.as_deref(), evidence([("count", count(1))]));
+        if let Some(Err((why, rule))) = checked {
+            let said = blocked(program.name(), &why);
+            finding_saying(
+                out,
+                id,
+                said.as_deref(),
+                evidence([("count", count(1))]),
+                rule.as_deref()
+                    .map(|rule| Problem::CompanyForbids { program, rule }.into()),
+            );
         }
     }
 }

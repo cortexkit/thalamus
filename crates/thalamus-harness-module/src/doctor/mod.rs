@@ -1,11 +1,13 @@
 //! Offline diagnostics: no registration, logging, host launches or store migrations.
 
+mod causes;
 mod deployment;
 mod machine;
 #[cfg(unix)]
 mod permissions;
 mod store;
 
+use cortexkit_causes::Cause;
 use cortexkit_doctor::module::{self, CheckError, FixOutcome, FixRefusal, PreflightError};
 use cortexkit_doctor::{
     Evidence, EvidenceValue, Finding, FindingId, Fix, Mode, PathCategory, Severity,
@@ -21,7 +23,6 @@ use std::time::{Duration, Instant};
 pub(crate) const PROVIDES: &str = "doctor/v1";
 const MANIFEST: &str = include_str!("../../doctor-manifest.json");
 const FINDINGS: &[(&str, Severity, &str)] = &[
-    ("store.in_use", Severity::Info, "Third-Party Harnesses' store is in use, so this check skipped it."),
     ("store.missing", Severity::Info, "Third-Party Harnesses hasn't started on this computer yet, so there's no store to check."),
     ("store.schema_ahead", Severity::Error, "Third-Party Harnesses' store was upgraded by a newer version, so this version won't start on it. Run `ck upgrade` to install the newest release."),
     ("store.unreadable", Severity::Error, "Third-Party Harnesses can't read one of its data files: it's damaged, or your account may not open it. Its agents may not start. Send a doctor report so it can be repaired."),
@@ -168,7 +169,7 @@ fn open_regular(path: &Path) -> io::Result<File> {
 }
 
 fn finding(out: &mut Vec<Finding>, id: &str, evidence: Vec<Evidence>) {
-    finding_saying(out, id, None, evidence);
+    finding_saying(out, id, None, evidence, []);
 }
 
 /// A finding with `summary` in place of the table's own, for one whose text names what is
@@ -178,12 +179,13 @@ fn finding_saying(
     id: &str,
     summary: Option<&str>,
     evidence: Vec<Evidence>,
+    causes: impl IntoIterator<Item = Cause>,
 ) {
     let &(_, severity, declared) = FINDINGS
         .iter()
         .find(|row| row.0 == id)
         .expect("doctor finding is declared");
-    out.push(
+    out.push(causes::attach(
         Finding::new(
             FindingId::new(id).unwrap(),
             severity,
@@ -192,7 +194,8 @@ fn finding_saying(
             Fix::none(false),
         )
         .unwrap(),
-    );
+        causes,
+    ));
 }
 
 fn path_value(path: &Path, category: PathCategory) -> EvidenceValue {
@@ -223,6 +226,7 @@ fn evidence<const N: usize>(entries: [(&str, EvidenceValue); N]) -> Vec<Evidence
 struct Targets {
     total: u64,
     evidence: Vec<Evidence>,
+    causes: Vec<Cause>,
 }
 
 impl Targets {
@@ -244,8 +248,12 @@ impl Targets {
         if self.total > 0 {
             let mut list = evidence([("count", count(self.total))]);
             list.extend(self.evidence);
-            finding_saying(out, id, summary, list);
+            finding_saying(out, id, summary, list, self.causes);
         }
+    }
+
+    fn cause(&mut self, cause: impl Into<Cause>) {
+        self.causes.push(cause.into());
     }
 }
 

@@ -115,6 +115,26 @@ fn lines_of(buf: &[u8]) -> Vec<serde_json::Value> {
 }
 
 #[test]
+fn a_damaged_or_full_copy_keeps_the_restore_verification_refusal() {
+    let path = Path::new("test-store");
+    for (error, message) in [
+        (
+            StoreError::Damaged("database disk image is malformed".into()),
+            "database disk image is malformed",
+        ),
+        (
+            StoreError::StorageFull("database or disk is full".into()),
+            "database or disk is full",
+        ),
+    ] {
+        let legacy = open_refusal(StoreError::Backend(message.into()), path);
+        let refusal = open_refusal(error, path);
+        assert_eq!(refusal.code(), "verify-failed");
+        assert_eq!(refusal.to_string(), legacy.to_string());
+    }
+}
+
+#[test]
 fn a_phase_that_makes_no_headway_prints_no_more_lines() {
     let millis = Rc::new(Cell::new(0u64));
     let clock_now = Rc::clone(&millis);

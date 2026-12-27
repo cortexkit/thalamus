@@ -1,4 +1,4 @@
-use super::super::{path_value, within, Paths, Targets};
+use super::super::{causes::Problem, path_value, within, Paths, Targets};
 use crate::config::Deployment;
 use cortexkit_doctor::{Finding, Mode};
 use sha2::{Digest, Sha256};
@@ -14,10 +14,31 @@ pub(super) fn check(paths: &Paths, deployment: &Deployment, mode: Mode, out: &mu
     let folders = deployment.artifact_folders();
     for path in &folders {
         let entry = || [("path", path_value(path, paths.category(path)))];
-        if !path.is_dir() {
-            missing.push(entry());
-        } else if mode == Mode::Full && !seal_matches(path).unwrap_or(false) {
-            altered.push(entry());
+        match fs::metadata(path) {
+            Ok(meta) if meta.is_dir() => {
+                if mode == Mode::Full {
+                    match seal_matches(path) {
+                        Ok(true) => (),
+                        result => {
+                            altered.push(entry());
+                            if result.is_ok()
+                                || result
+                                    .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+                            {
+                                altered.cause(Problem::InstallationDamaged);
+                            }
+                        }
+                    }
+                }
+            }
+            result => {
+                missing.push(entry());
+                if result.is_ok()
+                    || result.is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+                {
+                    missing.cause(Problem::InstallationDamaged);
+                }
+            }
         }
     }
     missing.report(out, "plugin.folder_missing");

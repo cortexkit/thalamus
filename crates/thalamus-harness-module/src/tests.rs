@@ -171,6 +171,52 @@ pub(crate) const SCHEMA_BASELINE: &str = "test-vectors/store-schema-baseline.sql
 /// The same, of the first public version: every table in it is on people's computers.
 const RELEASED_SCHEMA: &str = "test-vectors/store-schema-0.1.0.sql";
 
+#[test]
+fn a_deleted_row_leaves_no_readable_text_in_the_upgraded_first_release_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.db");
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(include_str!("../test-vectors/store-schema-0.1.0.sql"))
+        .unwrap();
+    let secret = b"sample text that must not survive the deletion";
+    let found = || {
+        std::fs::read(&path)
+            .unwrap()
+            .windows(secret.len())
+            .any(|bytes| bytes == secret)
+    };
+    let (writer, ledger, _) = wire::open_ledger(&ack(&path)).unwrap();
+    writer
+        .with_conn_fenced(|db| {
+            db.execute_batch(
+                "CREATE TABLE wipe_probe(id INTEGER PRIMARY KEY, body TEXT);
+                         INSERT INTO wipe_probe VALUES (1, 'a neighboring row that stays');",
+            )?;
+            db.execute(
+                "INSERT INTO wipe_probe VALUES (2, ?1)",
+                [std::str::from_utf8(secret).unwrap()],
+            )
+        })
+        .unwrap();
+    writer
+        .with_conn(|db| db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)"))
+        .unwrap();
+    assert!(
+        found(),
+        "the probe text must have reached the database file"
+    );
+    writer
+        .with_conn_fenced(|db| db.execute("DELETE FROM wipe_probe WHERE id = 2", []))
+        .unwrap();
+    drop(ledger);
+    drop(writer);
+    assert!(
+        !found(),
+        "deleted text remains readable in the database file"
+    );
+}
+
 /// A store never reruns a migration version it recorded, so an edit to a version that
 /// has already shipped reaches only stores created after it: every store created
 /// before keeps the old schema, and a query relying on the edit fails there. (Three

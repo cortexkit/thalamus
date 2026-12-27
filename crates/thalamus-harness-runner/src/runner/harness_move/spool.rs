@@ -100,8 +100,12 @@ impl Spool {
         } else {
             OpenFlags::SQLITE_OPEN_READ_ONLY
         };
-        Connection::open_with_flags(path, access | OpenFlags::SQLITE_OPEN_NOFOLLOW)
-            .map_err(io_error)
+        let db = Connection::open_with_flags(path, access | OpenFlags::SQLITE_OPEN_NOFOLLOW)
+            .map_err(io_error)?;
+        if write {
+            cortexkit_store::prepare_sqlite_connection(&db).map_err(io::Error::other)?;
+        }
+        Ok(db)
     }
 
     fn initialize(db: Connection) -> io::Result<Self> {

@@ -351,15 +351,17 @@ fn copy(
         return Err(no_space(needed, free));
     }
 
+    let destination = Connection::open(to).map_err(internal)?;
+    cortexkit_store::prepare_sqlite_connection(&destination).map_err(internal)?;
     let mut copy = Copy {
         from: &tx,
-        to: Connection::open(to).map_err(internal)?,
+        to: destination,
         stop,
     };
     let done = copy.fill(native, &index, api, job);
     done.map_err(|error| match error {
         Stopped::Cancelled => cancelled(),
-        Stopped::Sql(error) if error.sqlite_error_code() == Some(ErrorCode::DiskFull) => {
+        Stopped::Sql(error) if cortexkit_store::sqlite_error_is_storage_full(&error) => {
             no_space(needed, available(folder).unwrap_or(0))
         }
         Stopped::Sql(error) => bad(error),

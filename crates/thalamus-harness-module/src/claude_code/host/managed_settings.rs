@@ -12,16 +12,23 @@ mod computer;
 /// takes the first one that has any; each is checked here, because a lower one counts as soon
 /// as the higher one goes.
 pub(crate) fn check_computer() -> Result<(), String> {
-    check_places(computer::places())?;
-    check(platform_path())
+    diagnose_computer().map_err(|(text, _)| text)
 }
 
-fn check_places(places: Vec<computer::Place>) -> Result<(), String> {
+// Name a rule only when we read the policy and established what it blocks.
+type Diagnosis = Result<(), (String, Option<String>)>;
+
+pub(crate) fn diagnose_computer() -> Diagnosis {
+    check_places(computer::places())?;
+    diagnose(platform_path())
+}
+
+fn check_places(places: Vec<computer::Place>) -> Diagnosis {
     for (place, policy) in places {
-        let policy = policy.map_err(|why| format!("{} {why}", place.display()))?;
+        let policy = policy.map_err(|why| (format!("{} {why}", place.display()), None))?;
         if let Some(settings) = policy {
             let mut policy = Policy::default();
-            policy.take(&settings, &place)?;
+            policy.take(&settings, &place).map_err(|why| (why, None))?;
             policy.check()?;
         }
     }
@@ -38,9 +45,14 @@ pub(crate) fn platform_path() -> &'static Path {
     Path::new(path)
 }
 
+#[cfg(test)]
 pub(crate) fn check(path: &Path) -> Result<(), String> {
+    diagnose(path).map_err(|(text, _)| text)
+}
+
+pub(crate) fn diagnose(path: &Path) -> Diagnosis {
     let mut policy = Policy::default();
-    policy.read(path)?;
+    policy.read(path).map_err(|why| (why, None))?;
     let folder = path.with_file_name("managed-settings.d");
     let entries = match std::fs::read_dir(&folder) {
         Ok(entries) => entries,
@@ -52,19 +64,23 @@ pub(crate) fn check(path: &Path) -> Result<(), String> {
         {
             return policy.check();
         }
-        Err(error) => return Err(format!("{} unreadable: {error}", folder.display())),
+        Err(error) => return Err((format!("{} unreadable: {error}", folder.display()), None)),
     };
     let mut documents = Vec::new();
     for entry in entries {
-        let entry = entry.map_err(|error| format!("{} unreadable: {error}", folder.display()))?;
+        let entry =
+            entry.map_err(|error| (format!("{} unreadable: {error}", folder.display()), None))?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if name.starts_with('.') || !name.ends_with(".json") {
             continue;
         }
-        let kind = entry
-            .file_type()
-            .map_err(|error| format!("{} unreadable: {error}", entry.path().display()))?;
+        let kind = entry.file_type().map_err(|error| {
+            (
+                format!("{} unreadable: {error}", entry.path().display()),
+                None,
+            )
+        })?;
         if kind.is_file() || kind.is_symlink() {
             documents.push(entry.path());
         }
@@ -78,7 +94,7 @@ pub(crate) fn check(path: &Path) -> Result<(), String> {
             .collect::<Vec<_>>()
     });
     for document in documents {
-        policy.read(&document)?;
+        policy.read(&document).map_err(|why| (why, None))?;
     }
     policy.check()
 }
@@ -161,11 +177,12 @@ impl Policy {
         self.settings.insert(key, (value, path.to_owned()));
     }
 
-    fn check(self) -> Result<(), String> {
+    fn check(self) -> Diagnosis {
         if let Some((name, document)) = self.diverting() {
-            return Err(format!(
-                "managed setting env.{name} in {}",
-                document.display()
+            let rule = format!("env.{name}");
+            return Err((
+                format!("managed setting {rule} in {}", document.display()),
+                Some(rule),
             ));
         }
         for (key, (value, document)) in self.settings {
@@ -174,15 +191,21 @@ impl Policy {
             {
                 continue;
             }
-            return Err(format!("managed setting {key} in {}", document.display()));
+            return Err((
+                format!("managed setting {key} in {}", document.display()),
+                Some(key.into()),
+            ));
         }
         for (denial, document) in self.denials {
             if matches_server(denial.as_bytes(), b"mcp__thalamus", false)
                 || matches_server(denial.as_bytes(), b"mcp__thalamus__", true)
             {
-                return Err(format!(
-                    "managed setting permissions.deny: {denial} in {}",
-                    document.display()
+                return Err((
+                    format!(
+                        "managed setting permissions.deny: {denial} in {}",
+                        document.display()
+                    ),
+                    Some("permissions.deny".into()),
                 ));
             }
         }
@@ -278,7 +301,9 @@ mod tests {
             let file = folder.join("com.anthropic.claudecode.plist");
             plist::to_file_binary(file, settings).unwrap();
         };
-        let look = |user| check_places(computer::profiles(dir.path(), Some(user)));
+        let look = |user| {
+            check_places(computer::profiles(dir.path(), Some(user))).map_err(|(text, _)| text)
+        };
         assert_eq!(look("somebody"), Ok(()));
 
         profile(dir.path(), &json!({"cleanupPeriodDays": 20}));
@@ -310,7 +335,7 @@ mod tests {
     fn a_registry_text_is_read_as_the_policy() {
         let at = |text: &str| {
             let place = PathBuf::from(r"HKLM\SOFTWARE\Policies\ClaudeCode\Settings");
-            check_places(vec![(place, computer::from_text(text))])
+            check_places(vec![(place, computer::from_text(text))]).map_err(|(text, _)| text)
         };
         assert_eq!(at(""), Ok(()));
         assert_eq!(at(r#"{"model":"opus"}"#), Ok(()));

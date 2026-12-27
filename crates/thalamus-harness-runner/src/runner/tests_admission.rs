@@ -723,14 +723,22 @@ fn a_refusal_names_a_full_disk() {
     for error in full {
         let refusal = Refusal::from(error);
         assert_eq!(refusal.code, "transient");
+        assert_eq!(
+            refusal.message,
+            "This computer's disk is full. Free some space, then try again."
+        );
         assert_eq!(refusal.detail, Some(json!({"cause": "disk_full"})));
     }
-    let other: [crate::Error; 2] = [
+    let other: [crate::Error; 4] = [
         sqlite(rusqlite::ffi::SQLITE_BUSY).into(),
+        sqlite(rusqlite::ffi::SQLITE_CORRUPT_INDEX).into(),
+        StoreError::Damaged("database or disk is full".into()).into(),
         StoreError::Io(io::ErrorKind::TimedOut.into()).into(),
     ];
     for error in other {
+        let message = error.to_string();
         let refusal = Refusal::from(error);
         assert_eq!((refusal.code.as_str(), refusal.detail), ("transient", None));
+        assert_eq!(refusal.message, message);
     }
 }

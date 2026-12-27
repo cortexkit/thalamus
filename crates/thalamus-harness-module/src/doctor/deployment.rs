@@ -1,8 +1,8 @@
 mod cards;
 
+use super::causes::{Problem, Program};
 use super::{
-    code, count, evidence, finding, finding_saying, open_regular, path_value, within, Paths,
-    Targets,
+    code, count, evidence, finding_saying, open_regular, path_value, within, Paths, Targets,
 };
 use crate::config::{Deployment, LaunchConfig};
 use crate::harness_discovery::DiscoverableHarness;
@@ -40,8 +40,12 @@ pub(super) fn settings(paths: &Paths, out: &mut Vec<Finding>) -> Option<Settings
                 evidence([
                     ("count", count(1)),
                     ("path", path_value(&paths.settings, PathCategory::Config)),
-                    ("field", code(field)),
+                    ("field", code(&field)),
                 ]),
+                [Problem::SettingUnusable {
+                    setting: (field != "document").then_some(field.as_str()),
+                }
+                .into()],
             );
             None
         }
@@ -82,17 +86,22 @@ pub(super) fn check(
             nothing_set_up = true;
             Deployment::default()
         }
-        result => match result
-            .ok()
-            .flatten()
-            .and_then(|bytes| Deployment::for_doctor(&bytes).ok())
-        {
-            Some(deployment) => deployment,
-            None => {
-                deployment_finding(out, &path, "deployment.invalid");
+        Ok(Some(bytes)) => match Deployment::for_doctor(&bytes) {
+            Ok(deployment) => deployment,
+            Err(_) => {
+                deployment_finding(
+                    out,
+                    &path,
+                    "deployment.invalid",
+                    Some(Problem::InstallationDamaged),
+                );
                 return;
             }
         },
+        Err(_) => {
+            deployment_finding(out, &path, "deployment.invalid", None);
+            return;
+        }
     };
 
     let mut versions = Targets::default();
@@ -101,6 +110,17 @@ pub(super) fn check(
             ("harness", code(harness)),
             ("version", version_value(version)),
         ]);
+        let program = match harness {
+            "claude-code" => Harness::ClaudeCode,
+            "antigravity" => Harness::Antigravity,
+            _ => continue,
+        };
+        if program.unsupported(version).is_some() {
+            versions.cause(Problem::ProgramTooOld {
+                program,
+                version: Some(version),
+            });
+        }
     }
     versions.report(out, "host.version_unsupported");
     cards::check(paths, &deployment, mode, out);
@@ -154,7 +174,7 @@ pub(super) fn report_missing(
         .map(|(harness, _)| *harness)
         .partition(|harness| {
             sign_ins.is_some_and(|sign_ins| sign_ins.need(*harness))
-                || *harness == DiscoverableHarness::OpenCode && has_opencode_chats(paths.root())
+                || *harness == DiscoverableHarness::OpenCode && has_opencode_chats(paths)
                 || *harness == DiscoverableHarness::Pi && has_pi_chats(paths.root())
         });
     for harness in &needed {
@@ -166,24 +186,40 @@ pub(super) fn report_missing(
             }
             DiscoverableHarness::Pi => "harness.pi_needed",
         };
-        let too_old = (*harness == DiscoverableHarness::OpenCode)
-            .then(|| own::unusable(paths.root()))
-            .flatten()
-            .map(|why| {
-                format!("{why} Update it, or run `ck harness install opencode`, which leaves yours alone.")
-            });
+        let program = Harness::from(*harness);
+        let unusable = (*harness == DiscoverableHarness::OpenCode)
+            .then(|| own::unusable_with_version(paths.root()))
+            .flatten();
+        let too_old = unusable.as_ref().map(|(_, why)| {
+            format!(
+                "{why} Update it, or run `ck harness install opencode`, which leaves yours alone."
+            )
+        });
+        let cause = match &unusable {
+            Some((version, _)) => Some(Problem::ProgramTooOld {
+                program,
+                version: Some(version),
+            }),
+            // Pi discovery rejects both missing packages and packages it cannot use.
+            // The finding says “no usable Pi”; it does not establish which is true.
+            None if program == Harness::Pi => None,
+            None => Some(Problem::ProgramMissing(program.into())),
+        };
         finding_saying(
             out,
             id,
             too_old.as_deref(),
-            evidence([
-                ("count", count(1)),
-                ("harness", code(Harness::from(*harness).as_str())),
-            ]),
+            evidence([("count", count(1)), ("harness", code(program.as_str()))]),
+            cause.map(Into::into),
         );
     }
     if nothing_set_up && needed.is_empty() && !found.iter().any(|(_, here)| *here) {
-        deployment_finding(out, &paths.root().join("config.json"), "deployment.none");
+        deployment_finding(
+            out,
+            &paths.root().join("config.json"),
+            "deployment.none",
+            None,
+        );
     } else {
         let mut missing = Targets::default();
         // Nobody chooses OpenCode for new work, and people bring Pi themselves, so these are
@@ -198,7 +234,9 @@ pub(super) fn report_missing(
             })
             .collect();
         for harness in &unneeded {
-            missing.push([("harness", code(Harness::from(*harness).as_str()))]);
+            let program = Harness::from(*harness);
+            missing.push([("harness", code(program.as_str()))]);
+            missing.cause(Problem::ProgramMissing(program.into()));
         }
         let summary = match unneeded[..] {
             [DiscoverableHarness::ClaudeCode] => CLAUDE_CODE_NOT_INSTALLED,
@@ -221,45 +259,75 @@ fn has_pi_chats(root: &Path) -> bool {
     std::fs::read_dir(root.join("pi-sessions")).is_ok_and(|mut entries| entries.next().is_some())
 }
 
-fn has_opencode_chats(root: &Path) -> bool {
+fn has_opencode_chats(paths: &Paths) -> bool {
     use crate::{opencode2::stored_media::database, runner::host::ServerRole};
     [ServerRole::Heads, ServerRole::Workers]
         .into_iter()
         .any(|role| {
-            super::store::opencode_chats(&database(&root.join(role.handle_id()).to_string_lossy()))
+            super::store::opencode_chats(
+                &database(&paths.root().join(role.handle_id()).to_string_lossy()),
+                &paths.data_home,
+            )
         })
 }
 
-fn deployment_finding(out: &mut Vec<Finding>, path: &Path, id: &str) {
-    finding(
+fn deployment_finding(out: &mut Vec<Finding>, path: &Path, id: &str, problem: Option<Problem<'_>>) {
+    finding_saying(
         out,
         id,
+        None,
         evidence([
             ("count", count(1)),
             ("path", path_value(path, PathCategory::Data)),
         ]),
+        problem.map(Into::into),
     );
 }
 
 fn check_executables(paths: &Paths, config: LaunchConfig, out: &mut Vec<Finding>) {
     let mut missing = Targets::default();
-    let mut check = |harness: &str, path: &Path, version: Option<&str>, script: bool| {
-        if executable(path, script) {
-            return;
-        }
-        let pair = [
-            ("harness", code(harness)),
-            ("path", path_value(path, paths.category(path))),
-        ];
-        if let Some(version) = version {
-            let [harness, path] = pair;
-            missing.push([harness, path, ("version", version_value(version))]);
-        } else {
-            missing.push(pair);
-        }
-    };
+    let mut check =
+        |harness: Harness, path: &Path, version: Option<&str>, script: bool, program: Program| {
+            let metadata = std::fs::metadata(path);
+            if metadata
+                .as_ref()
+                .is_ok_and(|meta| executable(path, meta, script))
+            {
+                return;
+            }
+            match metadata {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    missing.cause(Problem::ProgramMissing(program))
+                }
+                Ok(_) => missing.cause(Problem::ProgramDoesNotStart(program)),
+                Err(_) => (),
+            }
+            let pair = [
+                (
+                    "harness",
+                    code(if harness == Harness::OpenCode {
+                        "opencode2"
+                    } else {
+                        harness.as_str()
+                    }),
+                ),
+                ("path", path_value(path, paths.category(path))),
+            ];
+            if let Some(version) = version {
+                let [harness, path] = pair;
+                missing.push([harness, path, ("version", version_value(version))]);
+            } else {
+                missing.push(pair);
+            }
+        };
     if let Some(host) = &config.opencode2 {
-        check("opencode2", &host.executable, None, false);
+        check(
+            Harness::OpenCode,
+            &host.executable,
+            None,
+            false,
+            Harness::OpenCode.into(),
+        );
     }
     if let Some(head) = config
         .pi
@@ -267,39 +335,55 @@ fn check_executables(paths: &Paths, config: LaunchConfig, out: &mut Vec<Finding>
         .and_then(|host| host.hosted_heads.as_ref())
         .filter(|head| head.found.is_none())
     {
-        check("pi", &head.pi, None, cfg!(windows));
+        check(
+            Harness::Pi,
+            &head.pi,
+            None,
+            cfg!(windows),
+            Harness::Pi.into(),
+        );
         let node = head
             .node
             .join(if cfg!(windows) { "node.exe" } else { "node" });
-        check("pi", &node, None, false);
+        check(Harness::Pi, &node, None, false, Program::Node);
     }
     if let Some(host) = &config.claude_code {
-        check("claude-code", &host.executable, Some(&host.version), false);
+        check(
+            Harness::ClaudeCode,
+            &host.executable,
+            Some(&host.version),
+            false,
+            Harness::ClaudeCode.into(),
+        );
     }
     if let Some(host) = &config.antigravity {
-        check("antigravity", &host.executable, Some(&host.version), false);
+        check(
+            Harness::Antigravity,
+            &host.executable,
+            Some(&host.version),
+            false,
+            Harness::Antigravity.into(),
+        );
     }
     missing.report(out, "host.executable_missing");
 }
 
-fn executable(path: &Path, script: bool) -> bool {
-    std::fs::metadata(path).is_ok_and(|meta| {
-        if !meta.is_file() {
-            return false;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            script || meta.permissions().mode() & 0o111 != 0
-        }
-        #[cfg(not(unix))]
-        {
-            script
-                || path
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
-        }
-    })
+fn executable(_path: &Path, meta: &std::fs::Metadata, script: bool) -> bool {
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        script || meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        script
+            || _path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+    }
 }
 
 fn version_value(version: &str) -> EvidenceValue {

@@ -130,6 +130,8 @@ pub fn reason(error: &StoreError) -> Option<&'static str> {
         | StoreError::UnsupportedBackend(_)
         | StoreError::Migration(_)
         | StoreError::Backend(_)
+        | StoreError::Damaged(_)
+        | StoreError::StorageFull(_)
         | StoreError::Io(_)
         | StoreError::OwnershipMismatch { .. }
         | StoreError::Fenced { .. } => None,

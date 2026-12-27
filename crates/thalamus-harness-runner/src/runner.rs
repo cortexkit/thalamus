@@ -1984,7 +1984,7 @@ fn is_full_disk(error: &(dyn std::error::Error + 'static)) -> bool {
         };
     }
     if let Some(error) = error.downcast_ref::<rusqlite::Error>() {
-        return error.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull);
+        return cortexkit_store::sqlite_error_is_storage_full(error);
     }
     error.downcast_ref::<io::Error>().is_some_and(full)
 }

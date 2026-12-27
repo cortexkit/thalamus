@@ -308,14 +308,32 @@ pub(super) fn partly_approved_sentence(reason: &str) -> String {
 /// What a person reads while the start can't go on, for `error`.
 pub(crate) fn start_sentence(error: &Error) -> String {
     let text = error.to_string();
-    // Most errors reach the start as text, and the lease's error type isn't public, so the
-    // cause is read from the operating system's number and from SQLite's and the lease's
-    // own words. Anything else is shown as it is.
-    let kind = os_error(&text).map(|error| error.kind());
+    let not_opened = error.downcast_ref::<StoreNotOpened>();
+    let store_error = not_opened
+        .map(|error| &error.error)
+        .or_else(|| error.downcast_ref());
+    let sqlite_error = error.downcast_ref::<rusqlite::Error>();
+    let kind = if let Some(store_error) = store_error {
+        match store_error {
+            StoreError::Io(error) | StoreError::Lease(cortexkit_store::LeaseError::Io(error)) => {
+                Some(error.kind())
+            }
+            _ => None,
+        }
+    } else if sqlite_error.is_some() {
+        None
+    } else {
+        // Some startup checks still carry only the OS error number in their summary.
+        error
+            .downcast_ref::<io::Error>()
+            .map(io::Error::kind)
+            .or_else(|| os_error(&text).map(|error| error.kind()))
+    };
     if matches!(
         kind,
         Some(io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded)
-    ) || text.contains("database or disk is full")
+    ) || store_error.is_some_and(StoreError::is_storage_full)
+        || sqlite_error.is_some_and(cortexkit_store::sqlite_error_is_storage_full)
     {
         return DISK_FULL.into();
     }
@@ -329,8 +347,11 @@ pub(crate) fn start_sentence(error: &Error) -> String {
             ". It starts by itself once the file can be read.",
         );
     }
-    if let Some(store) = error.downcast_ref::<StoreNotOpened>() {
-        if text.contains("held by a live writer") {
+    if let Some(store) = not_opened {
+        if matches!(
+            store.error,
+            StoreError::Lease(cortexkit_store::LeaseError::Held { .. })
+        ) {
             return STORE_IN_USE.into();
         }
         if kind == Some(io::ErrorKind::PermissionDenied) {

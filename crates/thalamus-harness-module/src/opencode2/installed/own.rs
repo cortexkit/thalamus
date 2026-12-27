@@ -144,8 +144,13 @@ pub(super) fn taken(root: &Path) -> Option<(Taken, PathBuf)> {
 /// Why the person's own OpenCode can't be used, as the module last found it, while its file is
 /// the same. For the doctor, which starts no program.
 pub(crate) fn unusable(root: &Path) -> Option<String> {
+    unusable_with_version(root).map(|(_, reason)| reason)
+}
+
+pub(crate) fn unusable_with_version(root: &Path) -> Option<(String, String)> {
     let seen = state(root).unusable.filter(Seen::unchanged)?;
-    Harness::OpenCode.unsupported(&seen.version)
+    let reason = Harness::OpenCode.unsupported(&seen.version)?;
+    Some((seen.version, reason))
 }
 
 pub(crate) struct Own {

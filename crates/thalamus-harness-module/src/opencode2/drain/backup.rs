@@ -215,18 +215,19 @@ fn checkpoint_wal(database: &Path) -> io::Result<()> {
         Ok(meta) if meta.is_file() => {
             // The previous server is proven gone and the next has not yet opened the
             // database. Fold any remaining committed WAL pages into the main copy.
-            let checkpoint = || {
+            let checkpoint = || -> Result<_, crate::Error> {
                 let db = rusqlite::Connection::open_with_flags(
                     database,
                     rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
                 )?;
-                db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                cortexkit_store::prepare_sqlite_connection(&db)?;
+                Ok(db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
                     Ok((
                         row.get::<_, i64>(0)?,
                         row.get::<_, i64>(1)?,
                         row.get::<_, i64>(2)?,
                     ))
-                })
+                })?)
             };
             let (busy, frames, checkpointed) = checkpoint()
                 .map_err(|error| io::Error::other(format!("WAL checkpoint failed: {error}")))?;

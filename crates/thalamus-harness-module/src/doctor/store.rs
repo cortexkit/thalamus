@@ -1,12 +1,15 @@
-use super::{code, count, evidence, finding, open_regular, path_value, within, Paths, Targets};
+use super::{causes::Problem, code, count, evidence, finding, path_value, within, Paths, Targets};
+use cortexkit_doctor::store::{NotRead, Store, READ_PRAGMAS};
 use cortexkit_doctor::{Finding, PathCategory};
+use cortexkit_store::{causes::database_newer, sqlite_error_cause, StoreError};
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags};
-use std::io::{self, Read};
+use std::io;
 use std::path::Path;
 use thalamus_harness_runner::payer::store as payer;
 
 pub(super) fn check(paths: &Paths, out: &mut Vec<Finding>) {
-    let mut in_use = Targets::default();
+    let mut skipped = Vec::<Finding>::new();
     let mut unreadable = Targets::default();
     let mut ahead = Targets::default();
     let mut main_missing = false;
@@ -17,14 +20,38 @@ pub(super) fn check(paths: &Paths, out: &mut Vec<Finding>) {
     ] {
         let value = || path_value(path, PathCategory::Data);
         match inspect(path, &paths.data_home, chains) {
-            Err(error) => unreadable.push([
-                ("store", value()),
-                ("reason", code(unreadable_reason(error.as_ref()))),
-            ]),
-            Ok(Store::InUse) => in_use.push([("store", value())]),
-            Ok(Store::Missing) if path == paths.store => main_missing = true,
-            Ok(Store::Missing) => (),
-            Ok(Store::Versions(versions)) => {
+            Err(error) => {
+                unreadable.push([("store", value()), ("reason", code("not_readable"))]);
+                if error.kind() == io::ErrorKind::PermissionDenied && error.raw_os_error().is_some()
+                {
+                    unreadable.cause(Problem::FolderClosed(path.parent().unwrap()));
+                } else {
+                    unreadable.cause(StoreError::Io(error).cause(crate::MODULE_ID));
+                }
+            }
+            Ok(Inspection::Skipped(reason)) => {
+                let finding = reason.finding();
+                if !skipped.iter().any(|other| other.id() == finding.id()) {
+                    skipped.push(finding);
+                }
+            }
+            Ok(Inspection::Missing) if path == paths.store => main_missing = true,
+            Ok(Inspection::Missing) => (),
+            Ok(Inspection::Read(Err(error))) => {
+                let cause = match error {
+                    ReadError::Sqlite(error) => sqlite_error_cause(&error, crate::MODULE_ID),
+                    ReadError::Empty => {
+                        StoreError::Damaged("empty database".into()).cause(crate::MODULE_ID)
+                    }
+                };
+                // Keep the legacy SQLite evidence code for callers that don't read causes.
+                unreadable.push([("store", value()), ("reason", code("damaged"))]);
+                unreadable.cause(cause);
+            }
+            Ok(Inspection::Read(Ok(versions))) => {
+                if !versions.is_empty() {
+                    ahead.cause(database_newer(crate::MODULE_ID));
+                }
                 for (chain, recorded, supported) in versions {
                     ahead.push([
                         ("store", value()),
@@ -36,7 +63,7 @@ pub(super) fn check(paths: &Paths, out: &mut Vec<Finding>) {
             }
         }
     }
-    in_use.report(out, "store.in_use");
+    out.extend(skipped);
     if main_missing {
         finding(
             out,
@@ -51,145 +78,80 @@ pub(super) fn check(paths: &Paths, out: &mut Vec<Finding>) {
     unreadable.report(out, "store.unreadable");
 }
 
-/// Whether the file itself is damaged, or the system refused to read it. A file too short
-/// for SQLite's header is a damaged one.
-fn unreadable_reason(error: &(dyn std::error::Error + 'static)) -> &'static str {
-    match error.downcast_ref::<io::Error>() {
-        Some(error) if error.kind() != io::ErrorKind::UnexpectedEof => "not_readable",
-        _ => "damaged",
-    }
+enum ReadError {
+    Empty,
+    Sqlite(rusqlite::Error),
 }
 
-enum Store {
+type Versions = Vec<(&'static str, u64, u32)>;
+
+enum Inspection {
     Missing,
-    InUse,
-    // Only chains ahead of this binary are retained.
-    Versions(Vec<(&'static str, u64, u32)>),
+    Skipped(NotRead),
+    Read(Result<Versions, ReadError>),
 }
 
-fn inspect(
-    path: &Path,
-    home: &Path,
-    chains: Vec<(&'static str, u32)>,
-) -> Result<Store, crate::Error> {
+fn inspect(path: &Path, home: &Path, chains: Vec<(&'static str, u32)>) -> io::Result<Inspection> {
     let parent = path
         .parent()
         .expect("module stores have a parent directory");
     let parent = match within(parent, home) {
         Ok(parent) => parent,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Store::Missing),
-        Err(error) => return Err(error.into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Inspection::Missing),
+        Err(error) => return Err(error),
     };
     let path = parent.join(path.file_name().expect("module stores have a file name"));
-    // Check sidecars even if the main file is absent. A dangling symlink at a
-    // sidecar name also counts as present; doctor never tries to recover a store.
-    if sidecars(&path)? {
-        return Ok(Store::InUse);
-    }
-    let resolved = match within(&path, home) {
-        Ok(path) => path,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Store::Missing),
-        Err(error) => return Err(error.into()),
-    };
-    if path != resolved && sidecars(&resolved)? {
-        return Ok(Store::InUse);
-    }
+    let result = Store::new(path).read(|uri| {
+        let connection = open_read_only(uri).map_err(ReadError::Sqlite)?;
+        let pages: i64 = connection
+            .query_row("PRAGMA page_count", [], |row| row.get(0))
+            .map_err(ReadError::Sqlite)?;
+        if pages == 0 {
+            return Err(ReadError::Empty);
+        }
+        ahead_versions(&connection, chains).map_err(ReadError::Sqlite)
+    });
+    Ok(match result {
+        Ok(None) => Inspection::Missing,
+        Ok(Some(versions)) => Inspection::Read(versions),
+        Err(reason) => Inspection::Skipped(reason),
+    })
+}
 
-    let mut header = [0; 64];
-    open_regular(&resolved)?.read_exact(&mut header)?;
-    if !header.starts_with(b"SQLite format 3\0") {
-        return Err("unrecognized SQLite header".into());
-    }
-    // The pinned header field is not the module's chain version, which lives in
-    // cortexkit_schema_version (there are several independent chains per store).
-    let _user_version = u32::from_be_bytes(header[60..64].try_into().unwrap());
-    if sidecars(&path)? || (path != resolved && sidecars(&resolved)?) {
-        return Ok(Store::InUse);
-    }
+fn open_read_only(uri: &str) -> rusqlite::Result<Connection> {
     let connection = Connection::open_with_flags(
-        immutable_uri(&resolved)?,
+        uri,
         OpenFlags::SQLITE_OPEN_READ_ONLY
             | OpenFlags::SQLITE_OPEN_URI
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
-    // An immutable reader never uses the live writer's lock or its WAL. If the
-    // writer started during this inspection, don't report the old snapshot.
-    let versions = ahead_versions(&connection, chains);
-    if sidecars(&path)? || (path != resolved && sidecars(&resolved)?) {
-        return Ok(Store::InUse);
-    }
-    Ok(Store::Versions(versions?))
+    connection.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+    connection.execute_batch(READ_PRAGMAS)?;
+    Ok(connection)
 }
 
 /// Whether the OpenCode database at `path` holds a chat. One that can't be read may.
-pub(super) fn opencode_chats(path: &Path) -> bool {
-    match std::fs::symlink_metadata(path) {
+pub(super) fn opencode_chats(path: &Path, home: &Path) -> bool {
+    let parent = match within(path.parent().unwrap(), home) {
+        Ok(parent) => parent,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return false,
-        _ => {}
-    }
-    let read = || -> Result<bool, crate::Error> {
-        // The data folder can lie behind a link, which SQLite is told not to follow.
-        let path = path.canonicalize()?;
-        if sidecars(&path)? {
-            return Ok(true);
-        }
-        let connection = Connection::open_with_flags(
-            immutable_uri(&path)?,
-            OpenFlags::SQLITE_OPEN_READ_ONLY
-                | OpenFlags::SQLITE_OPEN_URI
-                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )?;
-        connection.pragma_update(None, "trusted_schema", false)?;
-        Ok(
-            connection.query_row("SELECT EXISTS(SELECT 1 FROM session_v2)", [], |row| {
-                row.get(0)
-            })?,
-        )
+        Err(_) => return true,
     };
-    read().unwrap_or(true)
-}
-
-fn sidecars(path: &Path) -> io::Result<bool> {
-    for suffix in ["-wal", "-shm"] {
-        let mut sibling = path.as_os_str().to_os_string();
-        sibling.push(suffix);
-        match std::fs::symlink_metadata(sibling) {
-            Ok(_) => return Ok(true),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(false)
-}
-
-fn immutable_uri(path: &Path) -> Result<String, crate::Error> {
-    use std::fmt::Write;
-
-    let path = path.to_str().ok_or("SQLite path is not UTF-8")?;
-    #[cfg(windows)]
-    let path = path
-        .strip_prefix(r"\\?\")
-        .unwrap_or(path)
-        .replace('\\', "/");
-    let mut uri = String::from("file:");
-    #[cfg(windows)]
-    uri.push('/');
-    for byte in path.bytes() {
-        if byte.is_ascii_alphanumeric() || b"/:-_.".contains(&byte) {
-            uri.push(char::from(byte));
-        } else {
-            write!(uri, "%{byte:02X}").unwrap();
-        }
-    }
-    uri.push_str("?mode=ro&immutable=1");
-    Ok(uri)
+    let store = Store::new(parent.join(path.file_name().unwrap()));
+    !matches!(
+        store.read(|uri| {
+            open_read_only(uri)?.query_row("SELECT EXISTS(SELECT 1 FROM session_v2)", [], |row| {
+                row.get(0)
+            })
+        }),
+        Ok(None | Some(Ok(false)))
+    )
 }
 
 fn ahead_versions(
     connection: &Connection,
     chains: Vec<(&'static str, u32)>,
 ) -> rusqlite::Result<Vec<(&'static str, u64, u32)>> {
-    connection.pragma_update(None, "trusted_schema", false)?;
     let recorded: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'cortexkit_schema_version' AND type = 'table')", [], |row| row.get(0),
     )?;

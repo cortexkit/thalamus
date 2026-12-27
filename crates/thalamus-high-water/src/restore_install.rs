@@ -1500,7 +1500,10 @@ fn stage_live(
             copy_file(&file, &with_suffix(&raw, suffix), reporter)?;
             extra += fs::metadata(file)?.len();
         }
-        Connection::open(&raw)
+        let db = Connection::open(&raw).map_err(unreadable)?;
+        cortexkit_store::prepare_sqlite_connection(&db)
+            .map_err(|error| Refusal::HereUnreadable(error.to_string()))?;
+        Ok(db)
     }
     .map_err(unreadable)?;
     if let Some(problems) =
@@ -1515,6 +1518,8 @@ fn stage_live(
     }
     let copy = work.join("live.db");
     let mut target = Connection::open(&copy)
+        .map_err(|error| Refusal::Io(format!("create the live snapshot: {error}")))?;
+    cortexkit_store::prepare_sqlite_connection(&target)
         .map_err(|error| Refusal::Io(format!("create the live snapshot: {error}")))?;
     let backup = rusqlite::backup::Backup::new(&source, &mut target).map_err(unreadable)?;
     backup
@@ -1568,8 +1573,8 @@ fn open_refusal(error: StoreError, dir: &Path) -> Refusal {
             Refusal::RemovalsOwnerMismatch(error.to_string())
         }
         StoreError::RemovalsHandlerRequired => Refusal::RemovalsHandlerRequired,
-        // `StoreError` is non-exhaustive. Every other failure, including a variant a
-        // later cortexkit-store adds, refuses: the copy is never placed.
+        // Full storage and damage are still verification failures. Any other error,
+        // including a variant a later cortexkit-store adds, also prevents placement.
         other => Refusal::VerifyFailed(format!("open the copy: {other}")),
     }
 }

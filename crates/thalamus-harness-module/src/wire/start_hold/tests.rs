@@ -55,6 +55,49 @@ fn a_store_that_does_not_open_is_named_by_its_cause() {
 }
 
 #[test]
+fn start_distinguishes_full_and_damaged_sqlite_by_code_even_with_misleading_text() {
+    use rusqlite::{ffi, Error::SqliteFailure};
+
+    let cause = |code, message: &str| SqliteFailure(ffi::Error::new(code), Some(message.into()));
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("store.db");
+    std::fs::write(&path, [b'X'; 4096]).unwrap();
+    let descriptor = serde_json::from_value(crate::tests::ack(&path).storage.unwrap()).unwrap();
+    let error = crate::removals::open(&descriptor).err().unwrap();
+    assert!(error.is_damaged());
+    let before = format!("Third-Party Harnesses can't start: {error}. It tries again by itself.");
+    assert_eq!(person_reads(error), before);
+
+    let space = tempfile::tempdir().unwrap();
+    let path = space.path().join("store.db");
+    let descriptor = serde_json::from_value(crate::tests::ack(&path).storage.unwrap()).unwrap();
+    let store = cortexkit_store::open_sqlite(&descriptor).unwrap();
+    store
+        .with_conn(|db| {
+            db.execute_batch("CREATE TABLE write_probe(body BLOB)")?;
+            let pages: u32 = db.query_row("PRAGMA page_count", [], |row| row.get(0))?;
+            db.pragma_update(None, "max_page_count", pages)
+        })
+        .unwrap();
+    let full = store
+        .with_conn_fenced(|db| db.execute("INSERT INTO write_probe VALUES (zeroblob(100000))", []))
+        .unwrap_err();
+    assert!(full.is_storage_full());
+    assert_eq!(person_reads(full), DISK_FULL);
+    assert_eq!(
+        person_reads(cause(ffi::SQLITE_FULL, "write failed")),
+        DISK_FULL
+    );
+    let misleading = "database or disk is full";
+    let corrupt = cause(ffi::SQLITE_CORRUPT_INDEX, misleading);
+    assert!(cortexkit_store::sqlite_error_is_damaged(&corrupt));
+    assert_eq!(
+        person_reads(corrupt),
+        format!("Third-Party Harnesses can't start: {misleading}. It tries again by itself.")
+    );
+}
+
+#[test]
 fn any_other_cause_is_shown_and_fits_the_daemons_rule_for_a_summary() {
     assert_eq!(
         person_reads("the folder /data/holders can't be read: Permission denied"),

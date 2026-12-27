@@ -51,7 +51,8 @@ required-features = ["restart-survival-real"]
 # Verifies the signed harness version list.
 cortexkit-trust = { version = "=0.1.4", features = ["file-store"] }
 ed25519-dalek = "2.2"
-cortexkit-doctor = "=0.4.2"
+cortexkit-doctor = { workspace = true }
+cortexkit-causes = "=0.1.2"
 cortexkit-role-agent-data = { workspace = true }
 cortexkit-role-compaction = { workspace = true }
 cortexkit-compaction-view = { workspace = true }
@@ -153,8 +154,8 @@ plist = "1.11"
 plist = "1.11"
 rcgen = { workspace = true }
 tokio-rustls = { workspace = true }
-cortexkit-doctor-conformance = "=0.4.2"
-cortexkit-log-manifest = "=0.3.1"
+cortexkit-doctor-conformance = { workspace = true }
+cortexkit-log-manifest = "=0.3.5"
 # The runner's test-only code and test helpers the module's tests use (test-seams). The
 # runner's test-support code, which changes behaviour, follows this crate's own
 # test-support feature, as it did when the runner was part of this crate.

@@ -201,6 +201,7 @@ fn create(file: &Path) -> Result<Connection, String> {
         }
     }
     let db = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(text)?;
+    cortexkit_store::prepare_sqlite_connection(&db).map_err(text)?;
     db.busy_timeout(std::time::Duration::from_secs(2))
         .map_err(text)?;
     // The agent may empty the originals as soon as the caller goes on, so a commit has to

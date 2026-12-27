@@ -18,6 +18,8 @@ pub fn chats(files: &CarryFiles<'_>) -> Result<(Vec<String>, u64), Refusal> {
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_URI,
     )
     .map_err(failed)?;
+    cortexkit_store::prepare_sqlite_connection(&db)
+        .map_err(|error| Refusal::VerifyFailed(format!("carry live chats: {error}")))?;
     let live = Connection::open_with_flags(files.live_copy, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(failed)?;
     let live_path = files.live_copy.to_str().ok_or_else(|| {
