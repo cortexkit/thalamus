@@ -212,6 +212,15 @@ pub(crate) fn forget_arrivals(conn: &Connection, cut: Option<&str>) -> rusqlite:
     Ok(())
 }
 
+pub(crate) fn forget_restored_arrivals(conn: &Connection, kept: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM runner_move_reply WHERE op GLOB ?1||'*'
+          AND substr(op,length(?1)+1) NOT IN (SELECT value FROM json_each(?2))",
+        params![ARRIVING, kept],
+    )?;
+    Ok(())
+}
+
 impl Cuts {
     /// Those of `keys` that wait here while another computer has them come with cut `id` now:
     /// the bring-back task leaves them alone until the cut is activated or aborted, also after

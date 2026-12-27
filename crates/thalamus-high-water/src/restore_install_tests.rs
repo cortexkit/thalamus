@@ -49,6 +49,7 @@ fn module(default_dir: &Path) -> Module<'static> {
         check_placement: None,
         removals: None,
         chats: None,
+        carry: None,
         payer: None,
         closed_history_local: &[],
     }

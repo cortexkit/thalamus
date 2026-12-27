@@ -72,9 +72,7 @@ pub(super) fn save(
 /// The session, request and clock saved at `path`.
 pub(super) fn load(path: &Path) -> io::Result<(String, KeptRequest, Clock)> {
     let mut file = BufReader::new(open_private(path)?);
-    let mut line = Vec::new();
-    file.read_until(b'\n', &mut line)?;
-    let metadata: Metadata = serde_json::from_slice(&line)?;
+    let metadata = metadata(&mut file)?;
     let mut headers = HeaderMap::new();
     for (name, value) in metadata.headers {
         let name = HeaderName::from_bytes(name.as_bytes()).map_err(io::Error::other)?;
@@ -99,6 +97,16 @@ pub(super) fn load(path: &Path) -> io::Result<(String, KeptRequest, Clock)> {
     )
     .with_catalog(metadata.catalog.unwrap_or(Held::Data(None)));
     Ok((metadata.session_ref, request, metadata.clock))
+}
+
+pub(super) fn session(path: &Path) -> io::Result<String> {
+    Ok(metadata(&mut BufReader::new(open_private(path)?))?.session_ref)
+}
+
+fn metadata(file: &mut impl BufRead) -> io::Result<Metadata> {
+    let mut line = Vec::new();
+    file.read_until(b'\n', &mut line)?;
+    Ok(serde_json::from_slice(&line)?)
 }
 
 /// Delete the warming state saved in the session folder `dir`, if any.

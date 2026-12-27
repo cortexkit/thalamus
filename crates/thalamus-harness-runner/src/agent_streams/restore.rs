@@ -933,6 +933,23 @@ fn lacking(
     }))
 }
 
+/// Another native chat still owns one of the ids that this import would write.
+fn import_collision(
+    database: &std::path::Path,
+    native: &str,
+    records: &[(String, Vec<u8>)],
+) -> Result<bool, crate::Error> {
+    let ids = serde_json::to_string(&records.iter().map(|(id, _)| id).collect::<Vec<_>>())?;
+    crate::host_db::open_readonly(database)?.read(|conn| {
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM session_message
+                            WHERE session_id<>?1 AND id IN (SELECT value FROM json_each(?2)))",
+            rusqlite::params![native, ids],
+            |row| row.get(0),
+        )?)
+    })
+}
+
 /// The newest sequence number that the server's database gives one of the messages `ids`.
 fn newest_seq(
     database: &std::path::Path,
@@ -1597,6 +1614,25 @@ impl Restorer {
                 }
                 let body = import_body(info, &records, &head.project_root)
                     .map_err(|error| refuse("agent_stream_replay_refused", error.to_string()))?;
+                // Two imports can retain the same source message ids under different session
+                // ids. OpenCode can store only one such copy. Leave the local owner's chat
+                // alone and retry when the owner has released it and cleanup has finished.
+                let collision = {
+                    let (database, native) = (database.clone(), native.clone());
+                    blocking(move || {
+                        let collision = import_collision(&database, &native, &records)
+                            .map_err(|error| ("opencode2_unavailable".into(), error.to_string()))?;
+                        Ok((collision, records))
+                    })
+                    .await?
+                };
+                let (collision, records) = collision;
+                if collision {
+                    return Err(refuse(
+                        "opencode2_import_collision",
+                        "another chat still holds messages from the same import".into(),
+                    ));
+                }
                 self.heads
                     .begin_import(&cursor.session_ref)
                     .map_err(unavailable)?;
@@ -1749,6 +1785,23 @@ pub(crate) fn import_body(
 #[cfg(test)]
 mod tests {
     use super::import_body;
+
+    #[test]
+    fn a_second_import_waits_until_the_other_chats_messages_are_released() {
+        let files = tempfile::tempdir().unwrap();
+        let path = files.path().join("opencode.db");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE session_message(id TEXT PRIMARY KEY, session_id TEXT NOT NULL);
+            INSERT INTO session_message VALUES ('the-first-message','chat-on-this-computer');",
+        )
+        .unwrap();
+        let records = vec![("the-first-message".into(), Vec::new())];
+        assert!(super::import_collision(&path, "restored-chat", &records).unwrap());
+        assert!(!super::import_collision(&path, "chat-on-this-computer", &records).unwrap());
+        db.execute("DELETE FROM session_message", []).unwrap();
+        assert!(!super::import_collision(&path, "restored-chat", &records).unwrap());
+    }
 
     /// The import request carries the session info and every message as the stream holds
     /// them, keys in their stored order, and refuses a message that isn't one JSON value.

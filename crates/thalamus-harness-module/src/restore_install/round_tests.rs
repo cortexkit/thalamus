@@ -18,6 +18,9 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[path = "carry_tests.rs"]
+mod carry;
+
 const WAITING: &str = "the message that waited in line";
 
 /// Chat `streamed` is a Pi one, whose file a stream can bring back.

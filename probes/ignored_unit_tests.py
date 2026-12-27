@@ -738,6 +738,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_claude_code_real::agent_streams::real_claude_code_session_comes_back_on_another_computer",
     "thalamus-harness-module runner::tests_claude_code_real::agent_streams::real_claude_code_moved_session_comes_back_on_another_computer",
     "thalamus-harness-module runner::tests_opencode2_real::agent_streams::real_opencode2_session_comes_back_on_another_computer",
+    "thalamus-harness-module runner::tests_opencode2_real::agent_streams::real_restore_keeps_both_local_opencode_and_claude_chats",
     "thalamus-harness-module runner::tests_opencode2_real::agent_streams::real_opencode2_moved_session_comes_back_on_another_computer",
     # A store backup from before a move or from when the chat was away, with real native files.
     "thalamus-harness-module runner::tests_claude_code_real::agent_streams::real_claude_code_restored_open_copy_allows_the_move_back",

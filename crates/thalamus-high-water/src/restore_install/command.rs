@@ -88,6 +88,7 @@ enum Asked {
         check: bool,
     },
     Undo(PathBuf),
+    Here,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,7 +103,7 @@ fn parse(args: Vec<OsString>, default_dir: &Path) -> Result<Parsed, Refusal> {
         Err(Refusal::Usage(why.into()))
     }
     let (mut folder, mut undo, mut into, mut run) = (None, None, None, None);
-    let (mut check, mut replace, mut json) = (false, false, false);
+    let (mut check, mut replace, mut json, mut here) = (false, false, false, false);
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         let text = arg.to_string_lossy().into_owned();
@@ -114,6 +115,7 @@ fn parse(args: Vec<OsString>, default_dir: &Path) -> Result<Parsed, Refusal> {
             "--check" => once(&mut check)?,
             "--replace" => once(&mut replace)?,
             "--json" => once(&mut json)?,
+            "--here" => once(&mut here)?,
             "--run" => {
                 let Some(value) = args.next().filter(|value| !value.is_empty()) else {
                     return usage("--run needs an id");
@@ -144,16 +146,23 @@ fn parse(args: Vec<OsString>, default_dir: &Path) -> Result<Parsed, Refusal> {
             }
         }
     }
-    let asked = match (folder, undo) {
-        (Some(folder), None) => Asked::TakeOver {
-            folder,
-            replace,
-            check,
-        },
-        (None, Some(folder)) if !check && !replace => Asked::Undo(folder),
-        (None, Some(_)) => return usage("--undo goes with neither --check nor --replace"),
-        (Some(_), Some(_)) => return usage("--undo takes the undo folder and no other"),
-        (None, None) => return usage("the backup's folder is required"),
+    let asked = if here {
+        if folder.is_some() || undo.is_some() || check || replace {
+            return usage("--here takes no backup or undo folder, --check or --replace");
+        }
+        Asked::Here
+    } else {
+        match (folder, undo) {
+            (Some(folder), None) => Asked::TakeOver {
+                folder,
+                replace,
+                check,
+            },
+            (None, Some(folder)) if !check && !replace => Asked::Undo(folder),
+            (None, Some(_)) => return usage("--undo goes with neither --check nor --replace"),
+            (Some(_), Some(_)) => return usage("--undo takes the undo folder and no other"),
+            (None, None) => return usage("the backup's folder is required"),
+        }
     };
     Ok(Parsed {
         asked,
@@ -204,11 +213,26 @@ pub fn run(
     }
     let mut computer = None;
     let result = (|| {
+        if matches!(parsed.asked, Asked::Here) {
+            let live = parsed.into.join(super::STORE_FILE);
+            if super::placing::present(&live) {
+                let unreadable =
+                    |error: rusqlite::Error| Refusal::HereUnreadable(error.to_string());
+                let conn = super::open_read_only(&live).map_err(unreadable)?;
+                super::namespace_versions(&conn).map_err(unreadable)?;
+                if let Some(chats) = module.chats {
+                    chats(&conn, false).map_err(unreadable)?;
+                }
+            }
+            seen.here_now = Some(0);
+            return Ok(Outcome::Nothing);
+        }
         // Before anything is read or opened: a surviving host may write to these files.
         if let Some(check) = module.check_placement {
             check(&parsed.into)?;
         }
         match &parsed.asked {
+            Asked::Here => unreachable!(),
             Asked::Undo(folder) => {
                 super::undo(module, &parsed.into, folder, &mut seen, Fault::None).map(|outcome| {
                     match outcome {
@@ -257,7 +281,7 @@ pub fn run(
             0
         }
         Ok(Outcome::Nothing) => {
-            answered_nothing(&seen, as_json);
+            answered_nothing(&seen, as_json, matches!(parsed.asked, Asked::Here));
             0
         }
         Err(refusal) => {
@@ -335,8 +359,12 @@ fn answered(
     }
 }
 
-fn answered_nothing(seen: &Seen, as_json: bool) {
-    let sentence = "There is nothing from a restore to put back.";
+fn answered_nothing(seen: &Seen, as_json: bool, here: bool) {
+    let sentence = if here {
+        "A restore would not delete any chats here."
+    } else {
+        "There is nothing from a restore to put back."
+    };
     if as_json {
         print_json(
             json!({"result": "nothing", "code": "nothing", "sentence": sentence}),
@@ -355,7 +383,11 @@ fn print_json(mut answer: serde_json::Value, seen: &Seen) {
         None => json!([]),
     };
     answer["comes_back"] = counted(seen.comes_back);
-    answer["here_now"] = counted(seen.here_now);
+    answer["here_now"] = if answer["code"] == "here_unreadable" {
+        json!([{"what": "unreadable"}])
+    } else {
+        counted(seen.here_now.filter(|count| *count > 0))
+    };
     if let Some(bytes) = seen.needs_bytes {
         answer["needs_bytes"] = json!(bytes);
     }
@@ -774,17 +806,7 @@ impl Refusal {
             Self::HostsMayBeAlive(_) => {
                 "A program that a chat runs in may still be open, so its files can't be exchanged."
             }
-            Self::LiveStoreHasChats(Some(count)) => {
-                return match count {
-                    1 => "There is 1 chat on this computer already, which would be set aside.".into(),
-                    count => format!(
-                        "There are {count} chats on this computer already, which would be set aside."
-                    ),
-                };
-            }
-            Self::LiveStoreHasChats(None) => {
-                "The chats on this computer can't be counted, and they would be set aside."
-            }
+            Self::HereUnreadable(_) => "The chats on this computer can't be read.",
             Self::BackupDescriptionUnreadable(_) => {
                 "The description of the backup can't be read."
             }
@@ -886,6 +908,7 @@ mod tests {
             check_placement: None,
             removals: None,
             chats: None,
+            carry: None,
             payer: None,
             closed_history_local: &[],
         }
@@ -1271,7 +1294,7 @@ mod tests {
             (Refusal::ForeignStore("x".into()), "other_module"),
             (Refusal::ModuleRunning("x".into()), "in_use"),
             (Refusal::HostsMayBeAlive("x".into()), "hosts_may_be_alive"),
-            (Refusal::LiveStoreHasChats(Some(2)), "live_store_has_chats"),
+            (Refusal::HereUnreadable("x".into()), "here_unreadable"),
             (Refusal::RunUnknown, "run_unknown"),
         ] {
             assert_eq!(answer_code(&refusal), expected);
@@ -1304,7 +1327,7 @@ mod tests {
             Refusal::RemovalsHandlerRequired,
             Refusal::ModuleRunning("x".into()),
             Refusal::HostsMayBeAlive("x".into()),
-            Refusal::LiveStoreHasChats(None),
+            Refusal::HereUnreadable("x".into()),
             Refusal::BackupWithoutStore("x".into()),
             Refusal::BackupDescriptionUnreadable("x".into()),
             Refusal::UndoFolderUnknown("/x".into()),

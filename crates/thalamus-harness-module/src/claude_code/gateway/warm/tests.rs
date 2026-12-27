@@ -697,15 +697,15 @@ async fn a_warm_that_the_provider_never_answered_is_billed_with_unknown_counts()
 #[test]
 fn a_saved_state_that_cannot_be_deleted_is_an_error() {
     let root = tempfile::tempdir().unwrap();
-    forget_saved_warming(root.path()).unwrap();
+    forget_saved_warming(root.path(), &Default::default()).unwrap();
     let session = root.path().join("claude-code/sessions").join(SESSION);
     let file = session.join(record::FILE);
     // A folder in the file's place can't be deleted as a file.
     std::fs::create_dir_all(&file).unwrap();
-    assert!(forget_saved_warming(root.path()).is_err());
+    assert!(forget_saved_warming(root.path(), &Default::default()).is_err());
     std::fs::remove_dir(&file).unwrap();
     std::fs::write(&file, "{}").unwrap();
-    forget_saved_warming(root.path()).unwrap();
+    forget_saved_warming(root.path(), &Default::default()).unwrap();
     assert!(!file.exists());
 }
 

@@ -282,7 +282,7 @@ impl Arrival {
             .f
             .store
             .with_conn_fenced(|tx| {
-                for (table, _, treatment) in move_sessions::TABLES {
+                for (table, _, _, treatment) in move_sessions::TABLES {
                     let kept = matches!(
                         treatment,
                         SnapshotTreatment::Keep

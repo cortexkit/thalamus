@@ -539,7 +539,7 @@ fn check_target(src: &Connection, target: &Connection, plans: &[Plan]) -> Result
         ));
     }
     for plan in plans {
-        for (table, treatment, _) in TABLES {
+        for (table, treatment, _, _) in TABLES {
             let column = match treatment {
                 Treatment::Refused(why) => {
                     if rows_naming(target, table, &plan.to_ref, &plan.session)
@@ -684,7 +684,7 @@ fn copy(
     let (from, to) = (plan.from_ref.as_str(), plan.to_ref.as_str());
     let tables: Vec<&str> = TABLES
         .iter()
-        .map(|(name, _, _)| *name)
+        .map(|(name, _, _, _)| *name)
         .filter(|name| plan.rows.contains_key(*name))
         .collect();
     for table in tables {

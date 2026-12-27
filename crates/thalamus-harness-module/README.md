@@ -35,6 +35,7 @@ as a rollback snapshot. Stop the module with a terminal stop
 
 ```sh
 ck-thalamus-harness restore <folder> [--check] [--json] [--replace]
+ck-thalamus-harness restore --here [--json]
 ck-thalamus-harness restore --undo <undo folder> [--json]
 ```
 
@@ -46,14 +47,9 @@ depends on what this computer has:
 
 | The data directory | What `restore` does |
 |---|---|
-| The store the backup was made of, or no store and no `store.high-water` | Replaces the store and its closed messages, as `restore-install --from-backup` does. If the removals journal is missing, the backup's is put in place first. Without a store, the backup's `payer/` is placed too |
-| Another store without a chat: the module has started on a new computer | Everything of that store goes to the undo folder: `store.db` with its side files, `store.high-water`, `removals/`, `closed-history/` and `payer/`. The backup's files take its place |
-| Another store with chats | Refuses with `live_store_has_chats` and says how many. With `--replace` it does as in the line above |
-
-The chats of two computers can't be joined in one store. With `--replace` the chats that
-were on this computer disappear from it, and are kept in the undo folder. A session counts
-as a chat until it has expired. A store that can't be read and isn't known to be the
-backup's own counts as one with chats.
+| The store the backup was made of, or no store and no `store.high-water` | Places the backup, keeping chats created since it was made. For chats on both sides, the backup wins. If the removals journal is missing, the backup's is put in place first. Without a store, the backup's `payer/` is placed too |
+| Another readable store | Places the backup and carries the chats from this computer into it. If both stores have a chat, the copy here wins unless it was left behind by a move and the backup's was not |
+| An unreadable store | Refuses with `here_unreadable`. For a manual restore, `--replace` puts the unreadable files into the undo folder |
 
 The new files are staged and checked beside the live ones and placed by renames, all of
 them or none. A file `PLACING` in the undo folder says what was going to move, so that the
@@ -98,7 +94,7 @@ integrity checks and migrations report `what: "checks"` with `done` counting up 
 ```json
 {"progress":{"done":1048576,"total":10485760,"what":"bytes"}}
 {"result": "placed", "code": "placed", "sentence": "…", "undo": "<folder>",
- "comes_back": [{"what": "chats", "count": 312}], "here_now": [{"what": "chats", "count": 0}],
+ "comes_back": [{"what": "chats", "count": 312}], "here_now": [],
  "needs_bytes": 1048576}
 ```
 
@@ -111,10 +107,11 @@ its own. Shared refusal codes are `update_required` (also when `entries[].format
 a format number higher than this program reads), `other_module`, `folder_unreadable`,
 `in_use` and `run_unknown` (`--run <id>` is accepted and refuses with `run_unknown` in
 this build); other refusals keep their meaning with underscores (`hosts_may_be_alive`,
-`live_store_has_chats`, …). `undo` is there with `placed` and `undone`. `comes_back` and
-`here_now` are empty lists when a count can't be read (its row is left out). `needs_bytes`
-is the room that the placement takes beside the backup's folder, whose files it
-copies; `--check` takes it for a moment, too. A refusal that came before it was known
+…). `undo` is there with `placed` and `undone`. `comes_back` counts only chats in the
+backup. `here_now` names no lost chats for a readable store; `--here` checks that without
+placing anything. `needs_bytes` includes the live store snapshot and carried sealed files
+as well as the backup files copied beside the backup's folder. `--check` takes that room
+for a moment, too. A refusal that came before it was known
 leaves it out. The exit code is 0 for `placed`, `would_place`, `undone` and `nothing`,
 1 for `refused`, and 2 for a wrong call (which prints its reason on stderr and no answer
 line). The codes don't change; the sentences may.

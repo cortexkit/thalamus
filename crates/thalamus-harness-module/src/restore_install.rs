@@ -2,9 +2,9 @@
 //! its store for the shared placement commands in [`thalamus_high_water::restore_install`],
 //! and what the first start after a restore from the backup still has to do.
 
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::{collections::BTreeSet, ffi::OsString};
 
 use cortexkit_store::SqliteStore;
 use serde::{Deserialize, Serialize};
@@ -21,11 +21,12 @@ enum Source {
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct BackupRestore {
     placement: uuid::Uuid,
     file: restore_install::FileId,
     sessions: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    kept: BTreeSet<String>,
 }
 
 mod holders;
@@ -84,6 +85,7 @@ pub(crate) fn module(default_dir: PathBuf) -> Module<'static> {
         // content back.
         removals: Some(&crate::removals::REMOVALS),
         chats: Some(count_chats),
+        carry: Some(carry_chats),
         payer: Some(Companion {
             namespace: "thalamus-harness-payer",
             identifying_namespaces: &[crate::payer::store::NAMESPACE],
@@ -93,6 +95,24 @@ pub(crate) fn module(default_dir: PathBuf) -> Module<'static> {
         }),
         closed_history_local: CLOSED_HISTORY_LOCAL,
     }
+}
+
+fn carry_chats(
+    files: &restore_install::CarryFiles<'_>,
+    bytes: &mut Option<Vec<u8>>,
+) -> Result<u64, restore_install::Refusal> {
+    let failed =
+        |error: serde_json::Error| restore_install::Refusal::VerifyFailed(error.to_string());
+    let (kept, size) = thalamus_harness_runner::move_sessions::carry::chats(files)?;
+    if let Some(raw) = bytes.as_mut() {
+        let mut marker: BackupRestore = serde_json::from_slice(raw).map_err(failed)?;
+        marker.kept.extend(kept);
+        marker
+            .sessions
+            .retain(|(reference, _)| !marker.kept.contains(reference));
+        *raw = serde_json::to_vec(&marker).map_err(failed)?;
+    }
+    Ok(size)
 }
 
 /// The folder in which each computer says who writes the closed messages on it now.
@@ -283,6 +303,7 @@ fn backup_marker(
         placement: uuid::Uuid::new_v4(),
         file: restore_install::FileId::of(incoming)?,
         sessions,
+        kept: BTreeSet::new(),
     };
     Ok(Some(
         serde_json::to_vec(&marker).map_err(|error| verify_failed(error.into()))?,
@@ -315,18 +336,28 @@ fn backup_exclusions(incoming: &Path) -> Result<Vec<(String, String)>, crate::Er
 ///
 /// Only the marker of an explicit placement authorizes this. That `store.high-water` shows
 /// an older store isn't enough: a power loss and a rollback look the same there.
+#[cfg(test)]
 pub(crate) fn finish_backup_restore(
     store: &SqliteStore,
     store_path: &Path,
     report: impl Fn(Option<String>),
 ) -> Result<(), crate::Error> {
+    finish_backup_restore_with(store, store_path, report, |_| Ok(()))
+}
+
+pub(crate) fn finish_backup_restore_with<T>(
+    store: &SqliteStore,
+    store_path: &Path,
+    report: impl Fn(Option<String>),
+    open: impl FnOnce(&BTreeSet<String>) -> Result<T, crate::Error>,
+) -> Result<T, crate::Error> {
     let parent = store_path.parent().ok_or("store path has no parent")?;
     let path = parent.join(restore_install::RESTORE_FROM_BACKUP);
     let raw = match std::fs::read(&path) {
         Ok(raw) => raw,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             report(None);
-            return Ok(());
+            return open(&BTreeSet::new());
         }
         Err(error) => return Err(error.into()),
     };
@@ -342,7 +373,7 @@ pub(crate) fn finish_backup_restore(
         );
         tracing::warn!(target: "lifecycle", %mismatch);
         report(Some(mismatch));
-        return Ok(());
+        return open(&BTreeSet::new());
     }
     report(Some(format!(
         "backup restore {} is ending what was open in the backup before serving",
@@ -358,14 +389,15 @@ pub(crate) fn finish_backup_restore(
     }
     // The same whether the backup was made on this computer or on another one: it is older
     // than what its computer did since.
-    crate::runner::from_backup::end_open_work(store, crate::now().0)?;
-    crate::runner::from_backup::record_restored_sessions(store)?;
+    crate::runner::from_backup::end_open_work_except(store, crate::now().0, &marker.kept)?;
+    crate::runner::from_backup::record_restored_sessions_except(store, &marker.kept)?;
     // While one of them can't be deleted, the marker stays, and so does the start.
-    crate::claude_code::gateway::forget_saved_warming(parent)?;
+    crate::claude_code::gateway::forget_saved_warming(parent, &marker.kept)?;
+    let opened = open(&marker.kept)?;
     std::fs::remove_file(&path)?;
     restore_install::sync_dir(parent)?;
     report(None);
-    Ok(())
+    Ok(opened)
 }
 
 #[cfg(test)]

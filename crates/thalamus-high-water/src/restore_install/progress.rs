@@ -125,7 +125,7 @@ fn step_handler(reporter: &SharedReporter) -> impl FnMut() -> bool + Send + 'sta
 
 /// Run `work` on `conn` with SQLite's progress handler on that connection, taking it
 /// off again afterwards, also when `work` returns an error.
-pub(crate) fn conn_phase<T>(
+pub fn conn_phase<T>(
     conn: &mut Connection,
     reporter: &SharedReporter,
     work: impl FnOnce(&Connection) -> rusqlite::Result<T>,

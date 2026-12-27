@@ -40,6 +40,14 @@ pub fn exists(tx: &Connection, table: &str) -> rusqlite::Result<bool> {
 }
 
 pub fn repair(tx: &Transaction<'_>, scrub: &Scrub) -> rusqlite::Result<()> {
+    repair_preserving(tx, scrub, &std::collections::BTreeSet::new())
+}
+
+pub fn repair_preserving(
+    tx: &Transaction<'_>,
+    scrub: &Scrub,
+    kept: &std::collections::BTreeSet<String>,
+) -> rusqlite::Result<()> {
     let mut highest = 0;
     if exists(tx, "harness_adapter_checkpoint")? {
         let mut q = tx.prepare("SELECT adapter,session,checkpoint FROM harness_adapter_checkpoint WHERE json_type(checkpoint,'$.sequence')='integer'")?;
@@ -59,6 +67,9 @@ pub fn repair(tx: &Transaction<'_>, scrub: &Scrub) -> rusqlite::Result<()> {
                 .as_u64()
                 .ok_or(rusqlite::Error::InvalidQuery)?;
             highest = highest.max(old);
+            if kept.contains(&session) {
+                continue;
+            }
             value["sequence"] = scrub.raise(SESSION_EVENT.name).apply(old).into();
             tx.execute("UPDATE harness_adapter_checkpoint SET checkpoint=?3 WHERE adapter=?1 AND session=?2", params![adapter,session,value.to_string()])?;
         }

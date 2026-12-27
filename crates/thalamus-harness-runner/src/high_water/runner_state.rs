@@ -101,6 +101,14 @@ fn retired(tx: &Transaction<'_>, session: &str) -> rusqlite::Result<bool> {
 /// repair; the floors are raised all the same, so sessions created later start above
 /// anything the family could have handed out.
 pub fn repair(tx: &Transaction<'_>, scrub: &Scrub) -> rusqlite::Result<()> {
+    repair_preserving(tx, scrub, &std::collections::BTreeSet::new())
+}
+
+pub(super) fn repair_preserving(
+    tx: &Transaction<'_>,
+    scrub: &Scrub,
+    kept: &std::collections::BTreeSet<String>,
+) -> rusqlite::Result<()> {
     let mut sessions = std::collections::BTreeSet::new();
     let tags = scrub.raise(TAGS.name);
     let mut highest_tag = 0;
@@ -113,6 +121,9 @@ pub fn repair(tx: &Transaction<'_>, scrub: &Scrub) -> rusqlite::Result<()> {
         for (session, high_water) in rows {
             let high_water = stored(high_water);
             highest_tag = highest_tag.max(high_water);
+            if kept.contains(&session) {
+                continue;
+            }
             // A retired session's tag row stays until its cleanup runs, and its retention
             // fence refuses every write to it; its counter still bounds the floor.
             if !tags.is_noop() && !retired(tx, &session)? {
@@ -160,6 +171,9 @@ pub fn repair(tx: &Transaction<'_>, scrub: &Scrub) -> rusqlite::Result<()> {
         } in rows
         {
             highest_seq = highest_seq.max(seq);
+            if kept.contains(&session) {
+                continue;
+            }
             // A discarded view's version must never apply again, so the staleness
             // floor takes the highest version this store applied or staged.
             let high_water = high_water
@@ -180,6 +194,8 @@ pub fn repair(tx: &Transaction<'_>, scrub: &Scrub) -> rusqlite::Result<()> {
         // The views go: the model may have seen a newer one than the store remembers,
         // and the new lineage starts from Setup's initial message. Restored notices and
         // queued events are dropped rather than re-sent.
+        let kept = serde_json::to_string(kept)
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
         for table in [
             "runner_compaction_notice",
             "runner_compaction_event",
@@ -187,7 +203,12 @@ pub fn repair(tx: &Transaction<'_>, scrub: &Scrub) -> rusqlite::Result<()> {
             "runner_compaction_pending",
             "runner_compaction_view",
         ] {
-            tx.execute(&format!("DELETE FROM {table}"), [])?;
+            tx.execute(
+                &format!(
+                    "DELETE FROM {table} WHERE session NOT IN (SELECT value FROM json_each(?1))"
+                ),
+                [&kept],
+            )?;
         }
     }
     scrub.lift_floor(tx, NOTICES.name, highest_seq)?;

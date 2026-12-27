@@ -110,7 +110,7 @@ pub struct Source {
 pub fn snapshot_treatment(table: &str) -> Option<SnapshotTreatment> {
     TABLES
         .iter()
-        .find_map(|&(name, _, kind)| (name == table).then_some(kind))
+        .find_map(|&(name, _, _, kind)| (name == table).then_some(kind))
 }
 
 /// Read a deterministic JSON document in the caller's read transaction. The caller
@@ -300,7 +300,7 @@ fn reopen_with(tx: &Transaction<'_>, snapshot: &Snapshot) -> Result<(), Error> {
     if session::portable(&record) != snapshot.session {
         session::merge(tx, snapshot)?;
     }
-    for (table, _, treatment) in move_sessions::TABLES {
+    for (table, _, _, treatment) in move_sessions::TABLES {
         match treatment {
             SnapshotTreatment::Keep
             | SnapshotTreatment::Entry
@@ -334,7 +334,7 @@ fn name_client_messages(tx: &Transaction<'_>, snapshot: &Snapshot) -> Result<(),
 }
 
 pub(crate) fn clear_portable(tx: &Transaction<'_>, reference: &str) -> Result<(), Error> {
-    for (table, _, treatment) in move_sessions::TABLES {
+    for (table, _, _, treatment) in move_sessions::TABLES {
         if matches!(
             treatment,
             SnapshotTreatment::Keep | SnapshotTreatment::Entry | SnapshotTreatment::OutputContent

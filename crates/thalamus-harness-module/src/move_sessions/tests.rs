@@ -898,7 +898,7 @@ async fn every_session_keyed_table_is_classified() {
     // real table unclassified.
     let unknown: Vec<&str> = TABLES
         .iter()
-        .map(|(name, _, _)| *name)
+        .map(|(name, _, _, _)| *name)
         .filter(|name| !tables.contains_key(*name))
         .collect();
     assert!(

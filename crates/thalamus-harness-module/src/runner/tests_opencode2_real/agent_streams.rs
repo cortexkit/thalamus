@@ -1161,6 +1161,51 @@ async fn real_opencode2_session_comes_back_on_another_computer() {
     comes_back_elsewhere(false).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the pinned THALAMUS_OPENCODE2_BIN and THALAMUS_CLAUDE_CODE_BIN; loopback stand-in models"]
+async fn real_restore_keeps_both_local_opencode_and_claude_chats() {
+    use crate::runner::tests_claude_code_real::turn_in_carried_claude_chat;
+
+    let root = crate::tests::scratch::scratch("restore-keeps-two-hosts");
+    let here = root.join("here");
+    let turn = |here: std::path::PathBuf, after_restore| async move {
+        let rig = Rig::start_at(here).await;
+        let binding = rig.binding("ses_carried");
+        let mut send = json!({"prompt":"The first OpenCode message.", "send_id":"first",
+            "model":model(),"plan":plan(&["aft", "prefrontal-core"])});
+        if after_restore {
+            let history = rig
+                .call(&binding, "session.read", json!({"from_ordinal":1}))
+                .await;
+            assert!(
+                history.to_string().contains("The first OpenCode message."),
+                "{history}"
+            );
+            send = json!({"prompt":"The next OpenCode message.", "send_id":"next"});
+        }
+        let done = rig.turn(&binding, send).await;
+        assert_eq!(done["state"], "completed", "{done}");
+        rig.running.shutdown().await;
+    };
+    turn(here.clone(), false).await;
+    turn_in_carried_claude_chat(&here, false).await;
+    let old = root.join("old");
+    std::fs::create_dir(&old).unwrap();
+    drop(crate::tests::open(&old.join("store.db")));
+    let handoff = root.join("handoff");
+    crate::agent_streams::round_trip::back_up_store(&old, &handoff.join("thalamus-harness_store"));
+    assert_eq!(
+        crate::restore_install::run_restore([
+            handoff.into_os_string(),
+            "--into".into(),
+            here.clone().into_os_string(),
+        ]),
+        0
+    );
+    turn(here.clone(), true).await;
+    turn_in_carried_claude_chat(&here, true).await;
+}
+
 /// The same for an agent's chat that had come to the lost computer by a move. What was counted
 /// where it came from stays behind the same limit, whatever numbers the server gives now.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

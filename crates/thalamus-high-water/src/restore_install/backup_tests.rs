@@ -17,6 +17,19 @@ fn whole_module(default_dir: &Path) -> Module<'static> {
             })
             .map(i64::unsigned_abs)
         }),
+        carry: Some(|files, _| {
+            let merge = || -> rusqlite::Result<()> {
+                let db = rusqlite::Connection::open(files.staged)?;
+                db.execute("ATTACH ?1 AS local", [files.live_copy.to_str().unwrap()])?;
+                db.execute(
+                    "INSERT OR IGNORE INTO main.demo_counter SELECT * FROM local.demo_counter",
+                    [],
+                )?;
+                Ok(())
+            };
+            merge().map_err(|error| Refusal::VerifyFailed(error.to_string()))?;
+            Ok(0)
+        }),
         payer: Some(Companion {
             namespace: "restore-tests-payer",
             identifying_namespaces: &["demo_payer"],
@@ -236,32 +249,27 @@ fn a_missing_journal_of_the_backup_is_refused_only_if_the_copy_needs_it() {
 }
 
 #[test]
-fn a_store_with_chats_is_replaced_only_on_the_persons_word() {
+fn a_store_with_chats_carries_them_into_the_backup() {
     let root = tempfile::tempdir().unwrap();
     let old = computer(root.path(), "old", &["a", "b"]);
-    let mut restored = back_up(&old);
+    let restored = back_up(&old);
     let new = computer(root.path(), "new", &["x"]);
-    let (refusal, seen) = assert_refused(&new, &restored);
-    assert_eq!(refusal, Refusal::LiveStoreHasChats(Some(1)));
-    assert_eq!(refusal.code(), "live-store-has-chats");
-    assert_eq!((seen.comes_back, seen.here_now), (Some(2), Some(1)));
-
-    restored.backup.replace = true;
-    let placed = take_over(&new, &restored, Fault::None).0.unwrap().unwrap();
-    assert_eq!(whose(&new), owned(&["a", "b"], "old"));
+    let (placed, seen) = take_over(&new, &restored, Fault::None);
+    let placed = placed.unwrap().unwrap();
+    assert_eq!((seen.comes_back, seen.here_now), (Some(2), Some(0)));
+    assert_eq!(whose(&new), owned(&["a", "b", "x"], "old"));
     assert_eq!(whose(&placed.undo), owned(&["x"], "new"));
 }
 
 /// A stop without a clean close leaves the newest chats beside the store's file.
 #[test]
-fn chats_that_only_the_wal_holds_are_counted() {
+fn chats_that_only_the_wal_holds_are_carried() {
     let root = tempfile::tempdir().unwrap();
     let old = computer(root.path(), "old", &["a"]);
     let new = computer(root.path(), "new", &[]);
     leave_wal(&new);
-    let (refusal, _) = take_over(&new, &back_up(&old), Fault::None);
-    assert_eq!(refusal.unwrap_err(), Refusal::LiveStoreHasChats(Some(1)));
-    assert!(new.join("store.db").exists());
+    take_over(&new, &back_up(&old), Fault::None).0.unwrap();
+    assert_eq!(sessions(&new.join("store.db")).len(), 2);
 }
 
 /// Nobody knows how many chats such a store has, so it isn't set aside unasked.
@@ -273,7 +281,7 @@ fn a_store_that_cant_be_read_and_named_is_treated_as_one_with_chats() {
     std::fs::write(new.join("store.db"), b"this store was damaged").unwrap();
     let mut restored = back_up(&old);
     let (refusal, seen) = assert_refused(&new, &restored);
-    assert_eq!(refusal, Refusal::LiveStoreHasChats(None));
+    assert!(matches!(refusal, Refusal::HereUnreadable(_)));
     assert_eq!(seen.here_now, None);
     restored.backup.replace = true;
     let placed = take_over(&new, &restored, Fault::None).0.unwrap().unwrap();
@@ -308,8 +316,8 @@ fn the_backups_own_store_is_replaced_as_a_single_file_is() {
     assert_eq!(placed.moved, ["store.db", "closed-history"]);
     assert_eq!(
         sessions(&old.join("store.db")),
-        ["a"],
-        "the live journal is replayed onto the copy"
+        ["a", "later"],
+        "the live journal removes b and the chat newer than the backup stays"
     );
     assert_same(&kept(&old), &before, "the rest stays");
     let (_store, handle) = open_journaled(&old);
@@ -403,12 +411,12 @@ fn a_crash_after_any_rename_is_settled_by_the_next_run() {
         assert_eq!(settled.unwrap_err().code(), "place-failed");
         if new.join("restore-undo").exists() {
             // Every rename had happened, so the crashed run counts as done.
-            assert_eq!(whose(&new), owned(&["a"], "old"), "{renames}");
+            assert_eq!(whose(&new), owned(&["a", "x"], "old"), "{renames}");
         } else {
             assert_same(&snapshot(&new), &before, &format!("rename {renames}"));
         }
         take_over(&new, &restored, Fault::None).0.unwrap();
-        assert_eq!(whose(&new), owned(&["a"], "old"), "{renames}");
+        assert_eq!(whose(&new), owned(&["a", "x"], "old"), "{renames}");
         // The last run found the backup's own store when the crashed one counted as done. It
         // then left the payer store in place, so its undo folder has none.
         let undone = std::fs::read_dir(new.join("restore-undo"))
@@ -485,7 +493,7 @@ fn the_way_back_puts_everything_from_before_in_place_again() {
     }
     let back = go_back(&new, &placed.undo, Fault::None).unwrap();
     assert_same(&exchanged(&new), &before, "everything is as before");
-    assert_eq!(whose(&back.undo).0, ["a", "later"]);
+    assert_eq!(whose(&back.undo).0, ["a", "later", "x"]);
 
     let used = go_back(&new, &placed.undo, Fault::None).unwrap_err();
     assert_eq!(used.code(), "undo-folder-used");
@@ -499,7 +507,7 @@ fn the_way_back_puts_everything_from_before_in_place_again() {
     }
     // And forward again.
     go_back(&new, &back.undo, Fault::None).unwrap();
-    assert_eq!(whose(&new).0, ["a", "later"]);
+    assert_eq!(whose(&new).0, ["a", "later", "x"]);
 }
 
 /// A restore of the store's own backup leaves the removals journal and the payer store in
@@ -589,7 +597,7 @@ fn a_way_back_cut_off_after_any_rename_is_finished_by_the_same_call() {
         }
         let back = go_back(&new, &placed.undo, Fault::None).unwrap();
         assert_same(&exchanged(&new), &before, &format!("rename {renames}"));
-        assert_eq!(whose(&back.undo), owned(&["a"], "old"));
+        assert_eq!(whose(&back.undo), owned(&["a", "x"], "old"));
         assert_eq!(
             go_back(&new, &placed.undo, Fault::None).unwrap_err().code(),
             "undo-folder-used"
@@ -631,7 +639,7 @@ fn replaced_files_go_to_the_caller_named_undo_folder_and_nothing_is_left_elsewhe
         !new.join("restore-undo").exists(),
         "no undo folder made in the data directory"
     );
-    assert_eq!(whose(&new), owned(&["a", "b"], "old"));
+    assert_eq!(whose(&new), owned(&["a", "b", "x"], "old"));
     assert_eq!(whose(&caller_undo), owned(&["x"], "new"));
     assert!(
         caller_undo.join(SIDECAR_FILE).exists(),

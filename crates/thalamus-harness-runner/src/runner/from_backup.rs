@@ -29,6 +29,7 @@ use cortexkit_role_llm_runner::send::delivered_as;
 use cortexkit_store::SqliteStore;
 use rusqlite::{params, Connection, Transaction};
 use serde_json::json;
+use std::collections::BTreeSet;
 use thalamus_harness::{
     contract::DeliveryId,
     ledger::{LedgerRefusal, ReceiptState, Timestamp},
@@ -41,6 +42,14 @@ mod tests;
 /// Replace the record of what came back, after ending open work and before serving.
 /// If the restore marker survives a stop, the next start can replace the same rows again.
 pub fn record_restored_sessions(db: &SqliteStore) -> Result<(), Error> {
+    record_restored_sessions_except(db, &BTreeSet::new())
+}
+
+pub fn record_restored_sessions_except(
+    db: &SqliteStore,
+    kept: &BTreeSet<String>,
+) -> Result<(), Error> {
+    let kept = serde_json::to_string(kept)?;
     db.with_conn_fenced(|tx| -> rusqlite::Result<()> {
         tx.execute("DELETE FROM harness_runner_restored_session", [])?;
         tx.execute(
@@ -48,8 +57,9 @@ pub fn record_restored_sessions(db: &SqliteStore) -> Result<(), Error> {
              SELECT s.session_ref,json_extract(s.record,'$.last_activity')
                FROM harness_runner_session s
               WHERE NOT EXISTS (SELECT 1 FROM runner_retention r
-                                WHERE r.session=s.session_ref AND r.retired=1)",
-            [],
+                                WHERE r.session=s.session_ref AND r.retired=1)
+                AND s.session_ref NOT IN (SELECT value FROM json_each(?1))",
+            [&kept],
         )?;
         Ok(())
     })?;
@@ -106,19 +116,30 @@ const WITH_OPEN_WORK: &str = "
         UNION SELECT f.session_ref FROM harness_runner_fork_ask a JOIN harness_runner_fork f USING(fork_id)
          WHERE json_type(a.record,'$.flight')='object'
     ) WHERE NOT EXISTS(SELECT 1 FROM runner_retention WHERE session=session_ref AND retired=1)
+      AND session_ref NOT IN (SELECT value FROM json_each(?1))
     ORDER BY session_ref";
 
 /// End everything that `db`, a store placed from the backup, still has open. The caller holds
 /// the store's lease and serves nothing yet. A stop in between leaves the sessions that are
 /// done and those that aren't, so the next call goes on. Answers how many sessions had work.
 pub fn end_open_work(db: &SqliteStore, now: u64) -> Result<usize, Error> {
+    end_open_work_except(db, now, &BTreeSet::new())
+}
+
+pub fn end_open_work_except(
+    db: &SqliteStore,
+    now: u64,
+    kept: &BTreeSet<String>,
+) -> Result<usize, Error> {
+    let kept = serde_json::to_string(kept)?;
     // The computer that the copy is from has long told these: another "the turn has ended" now
     // would start somebody's automation again. The ends that follow here are told as new ones.
     db.with_conn_fenced(|tx| {
-        let told = "UPDATE harness_event_body SET published_at=?1 WHERE published_at IS NULL";
-        tx.execute(told, [sql_i64(now)?])
+        let told = "UPDATE harness_event_body SET published_at=?1 WHERE published_at IS NULL
+                    AND session_ref NOT IN (SELECT value FROM json_each(?2))";
+        tx.execute(told, params![sql_i64(now)?, kept])
     })?;
-    let sessions = db.with_read(with_open_work)?;
+    let sessions = db.with_read(|conn| with_open_work(conn, &kept))?;
     for session in &sessions {
         // A session that a move froze when the copy was taken goes on if the move is given
         // up, so its work ends too, although its fences refuse every other write.
@@ -133,9 +154,9 @@ pub fn end_open_work(db: &SqliteStore, now: u64) -> Result<usize, Error> {
     Ok(sessions.len())
 }
 
-fn with_open_work(conn: &Connection) -> rusqlite::Result<Vec<String>> {
+fn with_open_work(conn: &Connection, kept: &str) -> rusqlite::Result<Vec<String>> {
     conn.prepare(WITH_OPEN_WORK)?
-        .query_map([], |row| row.get(0))?
+        .query_map([kept], |row| row.get(0))?
         .collect()
 }
 

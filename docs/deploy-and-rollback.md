@@ -544,6 +544,14 @@ those sessions are kept. A plain local snapshot copy-back also keeps them; openi
 older store never authorizes backup-policy removal. A store containing such sessions
 cannot be placed with `restore-install` unless you specify one of the two flags.
 
+A whole `restore` carries this computer's non-expired chats into the staged store. On
+the first start the `kept` list in `restore-from-backup` distinguishes them from the
+backup: their waiting sends and existing history numbers are not reset. Start with the
+build that placed the restore before rolling the binary back. A build that ignores the
+list treats those chats as restored, ending their open work without deleting the saved
+messages. Builds that reject unknown marker fields cannot complete that first start;
+start with the placing build, or undo the restore before rolling the binary back.
+
 The policy and release marker on a session record require no migration. A rollback
 binary ignores both fields: it can serve a released session again and won't expire a
 head using the days policy. If the rollback binary rewrites a record, its older

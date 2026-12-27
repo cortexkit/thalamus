@@ -4,7 +4,7 @@ use crate::sqlite_integer::{read_optional_u64, read_u64, sql_i64};
 use cortexkit_store::SqliteStore;
 use runner_state::{self as runner, LostSession, RunnerStateLost};
 use rusqlite::{params, Transaction};
-use std::{path::Path, sync::Arc};
+use std::{collections::BTreeSet, path::Path, sync::Arc};
 use thalamus_harness::high_water::{exists, RECEIPT_OUTBOX, SESSION_EVENT};
 use thalamus_high_water::{HighWater, Scrub, LINEAGES};
 
@@ -73,20 +73,53 @@ fn retired(tx: &Transaction<'_>, session: &str) -> rusqlite::Result<bool> {
 }
 
 pub(crate) fn repair(tx: &Transaction<'_>, scrub: &Scrub) -> rusqlite::Result<()> {
+    repair_preserving(tx, scrub, &BTreeSet::new())
+}
+
+fn repair_preserving(
+    tx: &Transaction<'_>,
+    scrub: &Scrub,
+    kept: &BTreeSet<String>,
+) -> rusqlite::Result<()> {
     // The repair raises every session's counters, a session frozen for a move included:
     // otherwise numbers handed out before the restore could be handed out again once it
     // thaws. The move's write fences would refuse that and fail the whole open, so they
     // are dropped for this transaction only and put back before it commits.
     crate::agent_data::fences::lifted(tx, || {
-        repair_counters(tx, scrub)?;
+        repair_counters(tx, scrub, kept)?;
         // In the same transaction, so that a stop right after it can't lose the order.
         crate::agent_streams::bring_back::owe(tx)
     })
 }
 
-fn repair_counters(tx: &Transaction<'_>, scrub: &Scrub) -> rusqlite::Result<()> {
-    runner::repair(tx, scrub)?;
-    thalamus_harness::high_water::repair(tx, scrub)?;
+fn repair_counters(
+    tx: &Transaction<'_>,
+    scrub: &Scrub,
+    kept: &BTreeSet<String>,
+) -> rusqlite::Result<()> {
+    runner::repair_preserving(tx, scrub, kept)?;
+    let mut native = BTreeSet::new();
+    for session in kept {
+        let keys = tx.query_row(
+            "SELECT json_extract(record,'$.session'), json_extract(record,'$.host.native_id'),
+                    json_extract(record,'$.launch.native_id'), json_extract(record,'$.host.id')
+             FROM harness_runner_session WHERE session_ref=?1",
+            [session],
+            |row| {
+                Ok([
+                    row.get::<_, Option<String>>(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                ])
+            },
+        );
+        use rusqlite::OptionalExtension;
+        if let Some(keys) = keys.optional()? {
+            native.extend(keys.into_iter().flatten());
+        }
+    }
+    thalamus_harness::high_water::repair_preserving(tx, scrub, &native)?;
     let mut highest = 0;
     let mut highest_render = 0;
     if exists(tx, "harness_runner_session")? {
@@ -107,11 +140,14 @@ fn repair_counters(tx: &Transaction<'_>, scrub: &Scrub) -> rusqlite::Result<()> 
         for (session, lineage_no, lineage_generation, history_version) in rows {
             let rendered: u64 = tx.query_row("SELECT COALESCE(json_extract(record,'$.render_seq'),0) FROM harness_runner_session WHERE session_ref=?1", [&session], |row| read_u64(row, 0))?;
             highest_render = highest_render.max(rendered);
-            tx.execute("UPDATE harness_runner_session SET record=json_set(record,'$.render_seq',?2) WHERE session_ref=?1", params![session,sql_i64(scrub.raise(RENDERS.name).apply(rendered))?])?;
             highest = highest
                 .max(lineage_no)
                 .max(lineage_generation)
                 .max(history_version);
+            if kept.contains(&session) {
+                continue;
+            }
+            tx.execute("UPDATE harness_runner_session SET record=json_set(record,'$.render_seq',?2) WHERE session_ref=?1", params![session,sql_i64(scrub.raise(RENDERS.name).apply(rendered))?])?;
             tx.execute(
                 "UPDATE harness_runner_session SET record=json_set(record,'$.lineage_no',?2,'$.lineage_generation',?3,'$.history_version',?4) WHERE session_ref=?1",
                 params![session, sql_i64(scrub.raise(LINEAGES.name).apply(lineage_no))?,sql_i64(scrub.raise(LINEAGES.name).apply(lineage_generation))?,sql_i64(scrub.raise(LINEAGES.name).apply(history_version))?],
@@ -149,19 +185,35 @@ fn repair_counters(tx: &Transaction<'_>, scrub: &Scrub) -> rusqlite::Result<()> 
     scrub.lift_floor(tx, LINEAGES.name, highest)?;
     scrub.lift_floor(tx, RENDERS.name, highest_render)?;
     if exists(tx, "harness_compaction_state")? {
-        tx.execute("DELETE FROM harness_compaction_state", [])?;
+        let kept = serde_json::to_string(kept)
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        tx.execute("DELETE FROM harness_compaction_state WHERE session NOT IN (SELECT value FROM json_each(?1))", [kept])?;
     }
     Ok(())
 }
 
 pub fn open(store: Arc<SqliteStore>, path: &Path) -> Result<Arc<HighWater>, crate::Error> {
+    open_preserving(store, path, &BTreeSet::new())
+}
+
+pub fn open_preserving(
+    store: Arc<SqliteStore>,
+    path: &Path,
+    kept: &BTreeSet<String>,
+) -> Result<Arc<HighWater>, crate::Error> {
     #[cfg(any(test, feature = "test-seams"))]
     let registered = Arc::downgrade(&store);
     let handle = thalamus_high_water::check(
         &store,
         &thalamus_high_water::Config::new(crate::MODULE_ID, path, FAMILIES),
     )?
-    .finish(store.clone(), repair)?;
+    .finish(store.clone(), |tx, scrub| {
+        if kept.is_empty() {
+            repair(tx, scrub)
+        } else {
+            repair_preserving(tx, scrub, kept)
+        }
+    })?;
     // Moves' fences last only as long as the store is open. An offline command that writes to
     // the store opens it here and never opens a runner, which sets them up too.
     store.with_conn_fenced(|tx| {

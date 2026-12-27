@@ -584,8 +584,18 @@ fn open_ledger_reporting(
         cortexkit_store_types::StorageBackend::Sqlite { path } => PathBuf::from(path),
         _ => unreachable!(),
     };
-    crate::restore_install::finish_backup_restore(&store, &path, restore_status)?;
-    let handle = crate::high_water::open(store.clone(), &path)?;
+    let handle = crate::restore_install::finish_backup_restore_with(
+        &store,
+        &path,
+        restore_status,
+        |kept| {
+            let handle = crate::high_water::open_preserving(store.clone(), &path, kept)?;
+            if !kept.is_empty() {
+                crate::agent_streams::bring_back::prepare_preserving(&store, kept)?;
+            }
+            Ok(handle)
+        },
+    )?;
     // The restart sweep of deliveries left in flight runs once the hosts have started
     // (`sweep_in_flight`), since one handed to a host its holder kept settles from that
     // host instead.
@@ -1555,7 +1565,9 @@ async fn run_inner(
             let restored = crate::agent_streams::restore_reported(high_water.report());
             // Before the runner opens: a chat without its data serves nothing until it is back.
             // Every stream is checked again while such a chat is left, also at a later start.
-            let restored = crate::agent_streams::bring_back::prepare(&store, restored)? || restored;
+            // The high-water repair records that the streams need checking. Don't queue
+            // this again: the first start may already have listed just the backup chats.
+            let restored = crate::agent_streams::bring_back::prepare(&store, false)? || restored;
             crate::high_water::start_top_up(&high_water);
             health.storage(None);
             health.watch_lease(&store);

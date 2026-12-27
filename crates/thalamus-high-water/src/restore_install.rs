@@ -118,6 +118,19 @@ pub type PlacementGuard = fn(&Path) -> Result<(), Refusal>;
 /// Checks the restored file's recorded versions before it is copied or migrated.
 pub type VersionGuard = fn(&[(String, u32)]) -> Result<(), Refusal>;
 
+/// Merge from a migrated snapshot of the live store into the staged backup. Both
+/// stores are closed; only the staged files may be changed. Return the bytes copied
+/// in addition to the database snapshots, and update the optional startup marker.
+pub type Carry = fn(&CarryFiles<'_>, &mut Option<Vec<u8>>) -> Result<u64, Refusal>;
+
+pub struct CarryFiles<'a> {
+    pub staged: &'a Path,
+    pub live_copy: &'a Path,
+    pub live_dir: &'a Path,
+    pub same_store: bool,
+    pub reporter: &'a progress::SharedReporter,
+}
+
 /// What a binary tells the command about its own store.
 pub struct Module<'a> {
     /// The binary's name, used in every printed line.
@@ -155,10 +168,10 @@ pub struct Module<'a> {
     /// `None` for a module that keeps no journal; its copy is opened with
     /// [`StoreLease::open_scratch`], which refuses a live store that has one.
     pub removals: Option<&'a dyn RemovalsHandler>,
-    /// How many chats a store holds that aren't over. A store is never replaced by another
-    /// one's backup without the person's word while it has any. `None` for a module that
-    /// never takes a whole [`Backup`].
+    /// How many chats a store holds that aren't over.
     pub chats: Option<CountChats>,
+    /// Preserve the live chats during whole backup placement, even with `--replace`.
+    pub carry: Option<Carry>,
     /// The module's payer store, when it has one: a backup's copy is checked like the store.
     pub payer: Option<Companion<'a>>,
     /// The folders at the top of [`CLOSED_HISTORY`] that belong to the computer they were
@@ -257,7 +270,7 @@ pub struct Backup {
     pub closed_history: Option<PathBuf>,
     /// The payer store's file.
     pub payer: Option<PathBuf>,
-    /// Set the chats of another store aside, if this computer has any.
+    /// For an interactive restore only: permit setting an unreadable live store aside.
     pub replace: bool,
     /// Do everything but the placement, and leave no trace of it.
     pub check: bool,
@@ -271,7 +284,7 @@ pub struct Backup {
 pub struct Seen {
     /// The chats in the files that are, or would be, taken into use.
     pub comes_back: Option<u64>,
-    /// The chats in the live store. `None` also when it can't be read.
+    /// The chats that would be lost. `None` also when the live store can't be read.
     pub here_now: Option<u64>,
     /// The room that the placement takes beside the backup's own files, which it copies. The
     /// disk may need less, where a copy shares its blocks. `None` until it is known.
@@ -327,9 +340,8 @@ pub enum Refusal {
     RemovalsHandlerRequired,
     ModuleRunning(String),
     HostsMayBeAlive(String),
-    /// The live store is another one than the backup's and has chats, which would be set
-    /// aside. `None` when it can't be read, so that nobody knows how many.
-    LiveStoreHasChats(Option<u64>),
+    /// Nobody can say what a store that can't be read held.
+    HereUnreadable(String),
     /// The folder doesn't hold this module's store as the backup service restores it.
     BackupWithoutStore(String),
     /// The backup's own description can't be read, or describes another module's.
@@ -387,7 +399,7 @@ impl Refusal {
             Self::RemovalsHandlerRequired => "removals-handler-required",
             Self::ModuleRunning(_) => "module-running",
             Self::HostsMayBeAlive(_) => "hosts-may-be-alive",
-            Self::LiveStoreHasChats(_) => "live-store-has-chats",
+            Self::HereUnreadable(_) => "here_unreadable",
             Self::BackupWithoutStore(_) => "backup-without-store",
             Self::BackupDescriptionUnreadable(_) => "backup-description-unreadable",
             Self::UndoFolderUnknown(_) => "undo-folder-unknown",
@@ -452,14 +464,7 @@ impl fmt::Display for Refusal {
             ),
             Self::ModuleRunning(detail) => write!(f, "the module holds its store; stop it first ({detail})"),
             Self::HostsMayBeAlive(detail) => f.write_str(detail),
-            Self::LiveStoreHasChats(Some(count)) => write!(
-                f,
-                "the live store is another one than the backup's and has {count} chats; --replace moves them into the undo folder"
-            ),
-            Self::LiveStoreHasChats(None) => write!(
-                f,
-                "the live store can't be read, so it may be another one than the backup's and have chats; --replace moves it into the undo folder"
-            ),
+            Self::HereUnreadable(detail) => write!(f, "the live store can't be read: {detail}"),
             Self::BackupWithoutStore(detail) | Self::BackupDescriptionUnreadable(detail) => {
                 f.write_str(detail)
             }
@@ -677,9 +682,9 @@ pub fn install_with_marker(
 ///
 /// | The live directory | What happens |
 /// |---|---|
-/// | The backup's own store, or none | The store is replaced, and what the directory lacks comes from the backup |
-/// | Another store without chats | Everything of it goes to the undo folder, `store.high-water` too |
-/// | Another store with chats | Refused, unless `backup.replace` |
+/// | The backup's own store, or none | The store is replaced, carrying any chats new to the backup |
+/// | Another readable store | Everything goes to undo, but its chats are carried into the staged copy |
+/// | Unreadable store | Refused, unless `backup.replace` |
 ///
 /// The restored set never brings a `store.high-water`. Without one the next start knows that
 /// nothing says how far the copy is behind, and raises every number that must not come twice.
@@ -741,25 +746,28 @@ fn run(
     } else {
         placing::recover(module.binary, dir, None)?;
     }
-    let found = look_at_live(module, &descriptor, dir)?;
+    let mut found = look_at_live(module, &descriptor, dir)?;
     let scope = match backup {
         None => {
             refuse_another_store(&restored, &found, dir)?;
             Scope::default()
         }
         Some(backup) => {
-            if live.exists() {
-                seen.here_now = count_chats(module, open_live(&live), false);
+            if let Some(detail) = &found.unreadable {
+                if !backup.replace {
+                    return Err(Refusal::HereUnreadable(detail.clone()));
+                }
             } else {
                 seen.here_now = Some(0);
             }
-            let scope = scope(&restored, &found, backup, seen.here_now, dir)?;
+            let scope = scope(&restored, &found, backup, dir);
             seen.needs_bytes = Some(needs_bytes(module, request, backup, &scope)?);
             scope
         }
     };
 
     let caller_undo = backup.and_then(|backup| backup.undo_dir.as_deref());
+    let had_undo_root = placing::present(&dir.join(UNDO_DIR));
     let undo = match caller_undo {
         Some(folder) => {
             validate_caller_undo(folder)?;
@@ -795,7 +803,50 @@ fn run(
                 sync_dir(&incoming.join(PAYER_DIR))?;
             }
         }
-        if let Some(bytes) = marker(&store)? {
+        let mut bytes = marker(&store)?;
+        if let (Some(backup), Some(carry)) = (backup, module.carry) {
+            if found.store && found.unreadable.is_none() {
+                let work = incoming.join("carry");
+                create_private_dir(&work)?;
+                let fallback_journal = backup.removals.as_deref().filter(|_| scope.removals);
+                match stage_live(
+                    module,
+                    &descriptor,
+                    &live,
+                    &work,
+                    fallback_journal,
+                    reporter,
+                ) {
+                    Ok((live_copy, needed)) => {
+                        let files = CarryFiles {
+                            staged: &store,
+                            live_copy: &live_copy,
+                            live_dir: dir,
+                            same_store: found.store_id.is_some()
+                                && found.store_id == restored.store_id,
+                            reporter,
+                        };
+                        let sealed = carry(&files, &mut bytes)?;
+                        seen.needs_bytes = seen.needs_bytes.map(|n| n + needed + sealed);
+                        for suffix in JOURNALS {
+                            if placing::present(&with_suffix(&store, suffix)) {
+                                return Err(Refusal::VerifyFailed(
+                                    "the carry left a journal beside the staged store".into(),
+                                ));
+                            }
+                        }
+                        sync_file(&store)?;
+                    }
+                    Err(Refusal::HereUnreadable(detail)) if backup.replace => {
+                        found.unreadable = Some(detail);
+                        seen.here_now = None;
+                    }
+                    Err(error) => return Err(error),
+                }
+                fs::remove_dir_all(&work)?;
+            }
+        }
+        if let Some(bytes) = bytes {
             write_marker(&incoming, RESTORE_FROM_BACKUP, &bytes)?;
         }
         sync_dir(&incoming)?;
@@ -806,6 +857,9 @@ fn run(
         done => {
             if caller_undo.is_some() {
                 placing::clean_incoming(&undo);
+            } else if had_undo_root {
+                let _ = fs::remove_dir_all(&undo);
+                let _ = sync_dir(&dir.join(UNDO_DIR));
             } else {
                 discard_undo_dir(dir, &undo);
             }
@@ -1193,13 +1247,7 @@ struct Scope {
 }
 
 /// Decide by the table of [`restore`].
-fn scope(
-    restored: &Restored,
-    found: &Found,
-    backup: &Backup,
-    chats: Option<u64>,
-    dir: &Path,
-) -> Result<Scope, Refusal> {
+fn scope(restored: &Restored, found: &Found, backup: &Backup, dir: &Path) -> Scope {
     let another = match (&restored.store_id, &found.id) {
         (Some(restored), Some((live, _))) => restored != live,
         (None, Some(_)) => true,
@@ -1207,21 +1255,18 @@ fn scope(
         // backup's own.
         (_, None) => found.store,
     };
-    if another {
-        if chats != Some(0) && !backup.replace {
-            return Err(Refusal::LiveStoreHasChats(chats));
-        }
-        return Ok(Scope {
+    if another || found.unreadable.is_some() {
+        return Scope {
             whole: true,
             ..Scope::default()
-        });
+        };
     }
     let journal = dir.join(REMOVALS_DIR).join("journal");
-    Ok(Scope {
+    Scope {
         whole: false,
         removals: backup.removals.is_some() && !placing::present(&journal),
         payer: !found.store,
-    })
+    }
 }
 
 /// Copy the restored folder `from` beside the staged store copy `incoming`, so that it is
@@ -1250,7 +1295,7 @@ fn stage_tree_with(
 ///
 /// Modes are not taken over: a restored folder has the mode of whatever wrote it, and
 /// these files are the owner's alone.
-fn copy_tree(
+pub fn copy_tree(
     from: &Path,
     root: &Path,
     skip: &[&str],
@@ -1291,7 +1336,11 @@ fn copy_tree(
 
 /// Copy a standalone restored file as its own `bytes` phase, for its owner alone,
 /// and flush it.
-fn copy_file(from: &Path, to: &Path, reporter: &progress::SharedReporter) -> Result<(), Refusal> {
+pub fn copy_file(
+    from: &Path,
+    to: &Path,
+    reporter: &progress::SharedReporter,
+) -> Result<(), Refusal> {
     let failed = |error: std::io::Error| Refusal::Io(format!("copy {}: {error}", from.display()));
     let total = fs::metadata(from).map_err(failed)?.len();
     progress::lock(reporter).begin(progress::BYTES, Some(total));
@@ -1358,6 +1407,16 @@ fn stage(
     #[cfg(windows)]
     broca_owner_only::repair(incoming)?;
     sync_file(incoming)?;
+    migrate_copy(module, lease, incoming, dir, reporter)
+}
+
+fn migrate_copy(
+    module: &Module<'_>,
+    lease: &StoreLease,
+    incoming: &Path,
+    dir: &Path,
+    reporter: &progress::SharedReporter,
+) -> Result<(), Refusal> {
     // The replay runs inside the open, against the copy only: never on the file Engram
     // produced (it was copied above) and never through the module's normal open, whose
     // high-water check would rewrite `store.high-water`. It runs before the module's
@@ -1412,6 +1471,78 @@ fn stage(
     }
     sync_file(incoming)?;
     Ok(())
+}
+
+/// A stopped writer may have left committed WAL frames or a rollback journal. Open
+/// those on private copies, so even SQLite's recovery or SHM writes can't change live files.
+fn stage_live(
+    module: &Module<'_>,
+    descriptor: &StorageDescriptor,
+    live: &Path,
+    work: &Path,
+    fallback_journal: Option<&Path>,
+    reporter: &progress::SharedReporter,
+) -> Result<(PathBuf, u64), Refusal> {
+    let unreadable = |error: rusqlite::Error| Refusal::HereUnreadable(error.to_string());
+    let journals: Vec<_> = ["-wal", "-journal"]
+        .into_iter()
+        .map(|suffix| (suffix, with_suffix(live, suffix)))
+        .filter(|(_, file)| placing::present(file))
+        .collect();
+    let raw = work.join("live-with-journals.db");
+    let mut extra = 0;
+    let mut source = if journals.is_empty() {
+        open_read_only(live)
+    } else {
+        copy_file(live, &raw, reporter)?;
+        extra += fs::metadata(&raw)?.len();
+        for (suffix, file) in journals {
+            copy_file(&file, &with_suffix(&raw, suffix), reporter)?;
+            extra += fs::metadata(file)?.len();
+        }
+        Connection::open(&raw)
+    }
+    .map_err(unreadable)?;
+    if let Some(problems) =
+        progress::conn_phase(&mut source, reporter, integrity_problems).map_err(unreadable)?
+    {
+        return Err(Refusal::HereUnreadable(problems));
+    }
+    let versions = namespace_versions(&source).map_err(unreadable)?;
+    check_chains(&module.chains, &versions)?;
+    if let Some(check) = module.check_versions {
+        check(&versions)?;
+    }
+    let copy = work.join("live.db");
+    let mut target = Connection::open(&copy)
+        .map_err(|error| Refusal::Io(format!("create the live snapshot: {error}")))?;
+    let backup = rusqlite::backup::Backup::new(&source, &mut target).map_err(unreadable)?;
+    backup
+        .run_to_completion(128, std::time::Duration::from_millis(1), None)
+        .map_err(|error| Refusal::VerifyFailed(format!("snapshot the live store: {error}")))?;
+    drop(backup);
+    drop(target);
+    drop(source);
+    let live_journal = live.with_file_name(REMOVALS_DIR);
+    let journal = if placing::present(&live_journal.join("journal")) {
+        Some(live_journal.as_path())
+    } else {
+        fallback_journal
+    };
+    if let Some(journal) = journal.filter(|_| module.removals.is_some()) {
+        extra += tree_size(journal, &[])?;
+        copy_tree(journal, &work.join(REMOVALS_DIR), &[], reporter)?;
+    }
+    let lease = take_lease(&descriptor_at(
+        descriptor,
+        &work.join("lease-of-the-live-copy.db"),
+    ))?;
+    migrate_copy(module, &lease, &copy, work, reporter)?;
+    if let Some(chats) = module.chats {
+        chats(&open_read_only(&copy).map_err(unreadable)?, false).map_err(unreadable)?;
+    }
+    let size = fs::metadata(&copy)?.len();
+    Ok((copy, size + extra))
 }
 
 /// The refusal for a failed open of the copy. Every removals-journal error has its own
@@ -1687,6 +1818,8 @@ struct Found {
     store: bool,
     /// Why it couldn't be read, when it couldn't.
     unreadable: Option<String>,
+    /// Identity from SQLite, not the sidecar (which may describe an earlier store).
+    store_id: Option<String>,
     /// The live store's id, and where it was read.
     id: Option<(String, String)>,
 }
@@ -1726,17 +1859,19 @@ fn look_at_live(
             )));
         }
     }
+    let store_id = live.and_then(|(_, id)| id);
     let id = match crate::sidecar::read(&dir.join(SIDECAR_FILE), module.high_water_module_id) {
         Ok(crate::sidecar::Found::Usable(body)) => {
             Some((body.store_uuid, SIDECAR_FILE.to_string()))
         }
-        _ => live
-            .and_then(|(_, id)| id)
+        _ => store_id
+            .clone()
             .map(|id| (id, "the live store".to_string())),
     };
     Ok(Found {
         store,
         unreadable,
+        store_id,
         id,
     })
 }
@@ -1776,22 +1911,6 @@ fn open_read_only(path: &Path) -> rusqlite::Result<Connection> {
     let uri = format!("file:{}?mode=ro&immutable=1", uri_path(path));
     Connection::open_with_flags(
         uri,
-        OpenFlags::SQLITE_OPEN_READ_ONLY
-            | OpenFlags::SQLITE_OPEN_URI
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-}
-
-/// Open the live store at `path` read-only with everything committed to it, also what a stop
-/// without a clean close left in its `-wal`. Only under the lease: SQLite may then make a
-/// `-shm` beside it, which goes wherever the store goes.
-fn open_live(path: &Path) -> rusqlite::Result<Connection> {
-    let wal = with_suffix(path, "-wal");
-    if !fs::metadata(wal).is_ok_and(|wal| wal.len() > 0) {
-        return open_read_only(path);
-    }
-    Connection::open_with_flags(
-        format!("file:{}?mode=ro", uri_path(path)),
         OpenFlags::SQLITE_OPEN_READ_ONLY
             | OpenFlags::SQLITE_OPEN_URI
             | OpenFlags::SQLITE_OPEN_NO_MUTEX,

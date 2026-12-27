@@ -30,7 +30,7 @@ use crate::runner::{Runner, SessionRecord};
 use cortexkit_store::SqliteStore;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -117,7 +117,7 @@ fn prepare_at(
     if restored {
         store.with_conn_fenced(|tx| owe(tx))?;
     }
-    list(store, now)?;
+    list(store, now, &BTreeSet::new())?;
     Ok(store.with_read(|conn| {
         conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM harness_runner_bring_back WHERE due_at_ms<?1)",
@@ -127,7 +127,18 @@ fn prepare_at(
     })?)
 }
 
-fn list(store: &SqliteStore, now: impl FnOnce() -> u64) -> Result<(), crate::Error> {
+pub fn prepare_preserving(
+    store: &SqliteStore,
+    kept: &BTreeSet<String>,
+) -> Result<(), crate::Error> {
+    list(store, thalamus_high_water::now_ms, kept)
+}
+
+fn list(
+    store: &SqliteStore,
+    now: impl FnOnce() -> u64,
+    kept: &BTreeSet<String>,
+) -> Result<(), crate::Error> {
     let sessions: Option<Vec<(String, rusqlite::Result<SessionRecord>)>> =
         store.with_read(|conn| {
             let owed: bool = conn.query_row(
@@ -157,6 +168,9 @@ fn list(store: &SqliteStore, now: impl FnOnce() -> u64) -> Result<(), crate::Err
     let mut databases = HashMap::new();
     let mut listed = Vec::new();
     for (session, record) in sessions {
+        if kept.contains(&session) {
+            continue;
+        }
         let record = match record {
             Ok(record) => record,
             Err(error) => {
@@ -195,14 +209,18 @@ fn list(store: &SqliteStore, now: impl FnOnce() -> u64) -> Result<(), crate::Err
             }
         }
     }
+    let kept = serde_json::to_string(kept)?;
     store.with_conn_fenced(|tx| {
         // The rows that came with the store describe the computer it was copied from. A chat
         // that was deleted there while it lived elsewhere isn't this computer's either.
         tx.execute(
-            &format!("DELETE FROM harness_runner_bring_back WHERE NOT ({PARKED_ROW})"),
-            [],
+            &format!(
+                "DELETE FROM harness_runner_bring_back WHERE NOT ({PARKED_ROW})
+                      AND session_ref NOT IN (SELECT value FROM json_each(?1))"
+            ),
+            [&kept],
         )?;
-        cuts::forget_arrivals(tx, None)?;
+        cuts::forget_restored_arrivals(tx, &kept)?;
         for (session, state, used) in &listed {
             tx.execute(
                 "INSERT INTO harness_runner_bring_back(session_ref, state, used_at_ms)
@@ -732,6 +750,7 @@ fn passes(code: &str) -> bool {
             "lease_unavailable",
             STREAM_CLAIMED,
             "opencode2_unavailable",
+            "opencode2_import_collision",
             crate::agent_data::freeze::CODE,
         ]
         .contains(&code)

@@ -49,6 +49,7 @@ fn module(default_dir: &Path) -> Module<'static> {
         check_placement: None,
         removals: Some(&REPLAY),
         chats: None,
+        carry: None,
         payer: Some(Companion {
             namespace: "contract-payer",
             identifying_namespaces: &["demo"],

@@ -110,6 +110,30 @@ struct Rig {
     watcher: tokio::task::JoinHandle<()>,
 }
 
+/// Run either side of the real two-host restore test on its shared data directory.
+pub(super) async fn turn_in_carried_claude_chat(root: &std::path::Path, after_restore: bool) {
+    let rig = Rig::start_at(root.to_owned(), None, &json!({})).await;
+    let binding = rig.binding("carry-claude");
+    let mut send = json!({"prompt":"The first Claude message.", "send_id":"first"});
+    if after_restore {
+        let history = rig
+            .call(&binding, "session.read", json!({"from_ordinal":1}))
+            .await;
+        assert!(
+            history.to_string().contains("The first Claude message."),
+            "{history}"
+        );
+        send = json!({"prompt":"The next Claude message.", "send_id":"next"});
+    } else {
+        send["plan"] = plan();
+        send["model"] = model();
+    }
+    let done = rig.turn(&binding, send).await;
+    assert_eq!(done["state"], "completed", "{done}");
+    rig.host.shutdown().await;
+    rig.watcher.abort();
+}
+
 #[cfg(windows)]
 impl Drop for Rig {
     fn drop(&mut self) {
