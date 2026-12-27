@@ -209,31 +209,21 @@ async fn an_answer_whose_harness_is_switched_off_ends_with_what_waits_behind_it(
     assert_eq!(rig.host.session(|session| session.rows.len()), prompts);
 }
 
-/// Agent Coordination waits with a change of the plan or of the program by this cause.
+/// Neither needs the harness: a chat that has its owner says so when it is adopted once more,
+/// and a change of the plan waits for the next turn.
 #[tokio::test]
-async fn a_plan_change_and_an_adoption_name_the_switch_at_once() {
+async fn a_plan_change_and_a_repeated_adoption_are_answered_without_the_harness() {
     let rig = switched_off().await;
     let reference = stand_in::owner().session_ref().unwrap();
     rig.runner.recover_session(&reference).await.unwrap();
-    let plan = tests::worker_plan();
-    refused(
-        ask(
-            &rig,
-            "session.refresh",
-            json!({"plan": plan, "generation": 2}),
-        )
-        .await,
-        OTHER,
-    );
-    refused(
-        ask(
-            &rig,
-            "session.adopt",
-            json!({"plan": plan, "send_id": "adopted"}),
-        )
-        .await,
-        OTHER,
-    );
+    let adopt = json!({"plan": first_message()["plan"], "send_id": "adopted"});
+    let adopted = ask(&rig, "session.adopt", adopt).await.unwrap();
+    assert_eq!(adopted["owner_bound"], true, "{adopted}");
+
+    let change = json!({"plan": tests::worker_plan(), "generation": 1, "policy": "immediately"});
+    let kept = ask(&rig, "session.refresh", change).await.unwrap();
+    assert_eq!(kept["accepted_generation"], 1, "{kept}");
+    assert_eq!(kept["applies_from_next_run"], true, "{kept}");
 }
 
 /// A harness that a holder kept over the restart is stopped only after the chat was looked at.
