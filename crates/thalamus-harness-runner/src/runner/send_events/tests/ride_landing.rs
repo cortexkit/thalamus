@@ -10,6 +10,7 @@ use thalamus_harness::{
 
 const SESSION: &str = "synthetic-session";
 const RUN: &str = "synthetic-run";
+const SENDER: &str = "aft:";
 const OLD_STEERS: &[&str] = &["zeta", "é", "a\0b", "alpha"];
 
 #[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
@@ -305,7 +306,11 @@ async fn assert_snapshot(case: Case, expected: &[(&str, u64, &str)], base: (&str
             "SELECT json_array(event_name,pending,dropped) FROM harness_fact_metrics ORDER BY event_name",
         ] {
             hash.update(sql);
-            let mut query = conn.prepare(sql)?;
+            let without_sender = sql.replace(
+                "event_id",
+                &format!("replace(event_id,'{SENDER}{SESSION}:','{SESSION}:')"),
+            );
+            let mut query = conn.prepare(&without_sender)?;
             for row in query.query_map([], |row| row.get::<_, String>(0))? {
                 hash.update(row?);
                 hash.update(b"\n");
@@ -315,6 +320,12 @@ async fn assert_snapshot(case: Case, expected: &[(&str, u64, &str)], base: (&str
     }).unwrap();
     let mut frames = Sha256::new();
     for notice in published.iter() {
+        let id = notice.event_key.strip_prefix(SENDER).unwrap();
+        assert!(id.starts_with(SESSION));
+        let notice = Notice {
+            event_key: id.to_owned(),
+            ..notice.clone()
+        };
         frames.update(
             encode(&(
                 &notice.event_name,
@@ -333,8 +344,10 @@ async fn assert_snapshot(case: Case, expected: &[(&str, u64, &str)], base: (&str
     );
 }
 
-// The bus hashes were recorded with the full run rewrite, using the same fixtures. The row
-// hashes were recorded again when a landing stopped naming its call as the receipt's message.
+// The hashes are older than the sender in a notice's id (llm-runner contract 0.10.92), so the
+// sender is checked apart and left out of them. The bus hashes were recorded with the full run
+// rewrite, using the same fixtures. The row hashes were recorded again when a landing stopped
+// naming its call as the receipt's message.
 #[tokio::test]
 async fn ride_landing_preserves_plain_landing_bytes() {
     assert_snapshot(
