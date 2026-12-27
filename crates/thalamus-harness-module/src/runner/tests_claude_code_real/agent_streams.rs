@@ -708,6 +708,8 @@ async fn comes_back_elsewhere(moved: bool, follows_folder: bool) {
     assert_eq!(first["state"], "completed", "{first}");
     let new_root = homes.join("new-user/data");
     back_up_store(&old.root, &new_root);
+    // The restored copy knows the folder of the time of the backup, not a later name.
+    let old_folder = old.runner.session(&reference).unwrap().unwrap().project_root;
     let kept = if moved {
         "claude-code-moved"
     } else {
@@ -792,7 +794,6 @@ async fn comes_back_elsewhere(moved: bool, follows_folder: bool) {
         panic!("no Claude Code locator")
     };
     let original = std::fs::read(&file).unwrap();
-    let old_folder = record.project_root;
     old.host.shutdown().await;
     old.watcher.abort();
     let old_root = old.root.clone();
