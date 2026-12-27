@@ -3333,6 +3333,14 @@ impl Opencode2Host {
         }
     }
 
+    /// Leave the server stopped with its bindings intact until the next real caller.
+    #[cfg(test)]
+    pub(crate) async fn stop_until_requested_for_test(&self) {
+        self.shutdown_server().await;
+        self.shut_down
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
     async fn shutdown_server(&self) {
         let mut server = self.server.lock().await;
         *self.adoption.lock().unwrap() = Adoption::NotClassified;
@@ -3948,6 +3956,31 @@ impl Host for Opencode2Host {
             return Ok(());
         }
         self.bring_in(&session.0).await.map(drop)
+    }
+
+    async fn intake_history(
+        &self,
+        key: &str,
+        session: &SessionId,
+        start_host: bool,
+    ) -> Result<bool, crate::Error> {
+        if self.session(key).as_ref() != Some(session) {
+            return Ok(false);
+        }
+        let _client = if start_host {
+            Some(self.client().await.map_err(|why| why.to_string())?)
+        } else {
+            None
+        };
+        let driver = self
+            .driver
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .ok_or("the history reader isn't running")?;
+        driver.bring_in(&session.0).await?;
+        // The driver closes intake with its last batch, not when a pass merely
+        // returns (a budget or an unfinished reply may have stopped it).
+        Ok(false)
     }
 
     /// OpenCode stores a marker first as `running` and fills in its text and checkpoint

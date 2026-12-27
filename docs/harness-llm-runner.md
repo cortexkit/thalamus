@@ -2147,6 +2147,16 @@ state, usage and the caller's own sender grant. A latest run that ended `error` 
 reader can tell an account wait (`account_limit_exhausted`, `account_selection_refused`)
 from a failure on the head alone.
 
+For a chat brought in with host history, `session.adopt` schedules the first history
+intake without waiting for it to finish. Background intakes run one at a time. A send
+that starts a turn can move its chat ahead of the queue, but its prompt goes out only
+after the history is in. `session.head` reports `history_intake: "running"` while that
+first intake is being worked on, including when a send starts it. A template send waits
+for the history before rendering its prompt, since part numbers can depend on the whole
+transcript. After a restart, an interrupted intake can
+continue when its host runs again or a send needs it; the restart alone doesn't start
+a host for intake. A chat begun by the runner does not report `history_intake`.
+
 A message has its host's own id. Antigravity only numbers the steps of a conversation, from
 0, so its messages are `step-<N>`. A chat that changed its harness and left its closed messages
 in sealed history starts a new conversation there, and the chat may have been on Antigravity

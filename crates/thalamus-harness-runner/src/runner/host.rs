@@ -1074,6 +1074,19 @@ pub trait Host: std::any::Any + Send + Sync {
     async fn catch_up(&self, _key: &str, _session: &SessionId) -> Result<(), crate::Error> {
         Ok(())
     }
+
+    /// Read the first history of an adopted chat. A resumed background report may
+    /// use a host that's already running but must not start one (`start_host` is false).
+    /// Return true if the runner should close the intake now. A host that closes it
+    /// in the transaction storing its final batch reports false here.
+    async fn intake_history(
+        &self,
+        key: &str,
+        session: &SessionId,
+        _start_host: bool,
+    ) -> Result<bool, crate::Error> {
+        self.catch_up(key, session).await.map(|()| true)
+    }
     /// Whether this host writes its own compaction marker at a view's cut
     /// ([`Host::place_marker`]). A host that doesn't still renders every step from the
     /// view: its requests keep the whole history, and the render leaves out what the view

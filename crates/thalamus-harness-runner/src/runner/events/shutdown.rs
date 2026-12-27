@@ -11,6 +11,7 @@ impl Runner {
     /// Antigravity was given is sealed too ([`Runner::cut_before_start`]).
     pub async fn shutdown(&self) -> Result<(), Error> {
         self.fence_restart_triggers();
+        self.stop_history_intakes();
         let sealing = self.seal_shutdown_runs(None);
         tokio::time::timeout(SHUTDOWN_SEAL_BUDGET, sealing).await?
     }
@@ -20,6 +21,7 @@ impl Runner {
     /// sealed. The sessions on the hosts that go on are left open.
     pub async fn shutdown_ending_hosts(&self) -> Result<(), Error> {
         self.fence_restart_triggers();
+        self.stop_history_intakes();
         let ending: std::collections::BTreeSet<&str> = self
             .hosts
             .iter()

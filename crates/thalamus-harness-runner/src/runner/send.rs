@@ -1104,6 +1104,12 @@ impl Runner {
             if catch_up {
                 super::send_clock::mark("checks");
                 self.catch_up_send(&session_ref, &mut _guard).await?;
+                if record
+                    .as_ref()
+                    .is_some_and(|record| record.history_intake_open)
+                {
+                    self.start_send_history_intake(&session_ref);
+                }
                 super::send_clock::mark("catch_up");
             }
             if catch_up || record.as_ref().is_some_and(SessionRecord::waits_for_wake) {
@@ -1288,7 +1294,16 @@ impl Runner {
         // Neither should happen for a request local validation already refuses.
         super::send_clock::mark("checks");
         if catch_up {
-            self.catch_up_send(&session_ref, &mut _guard).await?;
+            if template
+                && record
+                    .as_ref()
+                    .is_some_and(|session| session.awaiting_adopt && !session.history_intake_open)
+            {
+                self.session_io_host(&session_ref, &mut _guard, self.catch_up(&session_ref))
+                    .await?;
+            } else {
+                self.catch_up_send(&session_ref, &mut _guard).await?;
+            }
             super::send_clock::mark("catch_up");
         }
         let parked = record.as_ref().is_some_and(SessionRecord::waits_for_wake);
@@ -1313,6 +1328,20 @@ impl Runner {
         }
         let (prompt, delivery, ordered, urgent) = if template || parked {
             let numbering = if template {
+                // A template's part numbers must come from the whole transcript, not
+                // the prefix that would be enough to accept an ordinary send.
+                if record
+                    .as_ref()
+                    .is_some_and(|session| session.history_intake_open)
+                {
+                    self.start_send_history_intake(&session_ref);
+                    self.session_io_host(
+                        &session_ref,
+                        &mut _guard,
+                        Box::pin(self.wait_for_send_history(&session_ref)),
+                    )
+                    .await??;
+                }
                 self.session_io_host(
                     &session_ref,
                     &mut _guard,
@@ -1562,6 +1591,9 @@ impl Runner {
         if catch_up && !restart_wait {
             super::send_clock::mark("checks");
             self.catch_up_send(&session_ref, &mut guard).await?;
+            if session.history_intake_open {
+                self.start_send_history_intake(&session_ref);
+            }
             super::send_clock::mark("catch_up");
             self.awaken_guarded(&session_ref, &mut guard).await?;
             super::send_clock::mark("awaken");
@@ -1585,7 +1617,10 @@ impl Runner {
     ) -> Result<(), Refusal> {
         // A head imported with existing history can take sends while its first
         // history report runs.
-        if !self.intake_running(session_ref) {
+        if !self.intake_scheduled(session_ref)
+            && !matches!(self.session(session_ref)?, Some(record)
+                if record.history_intake_open || self.needs_first_history_read(session_ref, &record)?)
+        {
             self.session_io_host(session_ref, guard, self.catch_up(session_ref))
                 .await?;
         }
@@ -2509,6 +2544,7 @@ impl Runner {
             head: head.is_some(),
             hosted_since: head.is_some().then(|| self.now()),
             awaiting_adopt: head.is_some(),
+            history_intake_open: false,
             change: Box::new(super::session_change::ChangeState {
                 tools_digest,
                 plan_without_effort,
@@ -3517,6 +3553,9 @@ impl Runner {
             send.interrupt_started = false;
             send.interrupt_target = None;
         }
+        if self.needs_first_history_read(session_ref, &session)? {
+            session.history_intake_open = true;
+        }
         let now = self.now();
         // The send, its run and its events, written in the same transaction as the session.
         let record_send = |tx: &mut super::store::Tx<'_>,
@@ -3726,6 +3765,9 @@ impl Runner {
                     .0;
             }
         }
+        if session.history_intake_open {
+            self.start_send_history_intake(session_ref);
+        }
         if base
             .as_ref()
             .is_some_and(|base| base.launch.scope != session.launch.scope)
@@ -3779,7 +3821,10 @@ impl Runner {
         let starts_now = would_start
             && starter_turn
             && drain != Some(super::host_drain::Phase::Stopping)
-            && (joins || (drain.is_none() && !self.intake_running(session_ref)));
+            && (joins
+                || (drain.is_none()
+                    && !session.history_intake_open
+                    && !self.intake_running(session_ref)));
         // Check a routing decision or a run that won't wait at a spending limit before
         // its prompt reaches the host.
         let decision_ready = !starts_now
@@ -4373,6 +4418,9 @@ impl Runner {
         // The first adoption of a host-started head records its caller as the owner,
         // in the same transaction as the adoption.
         let bound = record.awaiting_adopt;
+        let opens_intake = bound
+            && !record.history_intake_open
+            && self.needs_first_history_read(&session_ref, &record)?;
         if bound {
             record.awaiting_adopt = false;
             record.owner = Owner {
@@ -4382,6 +4430,9 @@ impl Runner {
                     .expect("adopt refuses a caller without an attested principal"),
                 scope_owner: binding.stamp.as_ref().map(|s| s.owner.clone()),
             };
+        }
+        if opens_intake {
+            record.history_intake_open = true;
         }
         super::retention::admit_policy(
             adoption.request.retention_policy.as_ref(),
@@ -4413,6 +4464,9 @@ impl Runner {
             tx.event(json!({"event": "adopted", "send_id": adoption.request.send_id}));
             Ok(())
         })?;
+        if opens_intake {
+            self.queue_history_intake(&session_ref);
+        }
         if bound {
             self.publish_billing_change(Some(before), &record).await?;
         }

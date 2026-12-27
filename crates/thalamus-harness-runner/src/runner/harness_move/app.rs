@@ -399,6 +399,7 @@ impl Runner {
         if let Some(reservation) = reservation {
             reservation.committed();
         }
+        self.cancel_history_intake(reference);
         Ok(blocker)
     }
 

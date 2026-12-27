@@ -10,10 +10,11 @@ use crate::management::OpenModel;
 use crate::runner::stand_in::{owner, StandInHost};
 use crate::runner::tests::fakes::{FakeProvider, ProviderHandle};
 use crate::runner::tests::worker_plan;
-use crate::runner::{host, Refusal, Runner, HOST_START_EXTENSION};
+use crate::runner::{host, Binding, Refusal, Runner, HOST_START_EXTENSION};
 use crate::RunnerAssembly;
 use serde_json::{json, value::RawValue, Value};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 use thalamus_harness::contract::{DeliverError, InterruptError, SessionId};
@@ -477,13 +478,16 @@ fn pi_entry(n: usize) -> Value {
 
 /// The in-memory host, whose report of its changes (`catch_up`) hands the runner every
 /// finished message it holds that the runner doesn't, oldest first, in batches, one
-/// report at a time per host, and then has the runner observe the session: what OpenCode
+/// report at a time per session, and then has the runner observe the session: what OpenCode
 /// 2's driver does in a pass. While the test keeps the gate closed, a report stops after
 /// its first batch, as a long history still being taken in does.
 struct IntakeHost {
     inner: Arc<StandInHost>,
-    runner: OnceLock<Weak<Runner>>,
-    pass: tokio::sync::Mutex<()>,
+    runner: std::sync::Mutex<Weak<Runner>>,
+    passes: std::sync::Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    running: AtomicBool,
+    intake_reads: AtomicUsize,
+    active_reads: AtomicUsize,
     gate: tokio::sync::watch::Sender<bool>,
 }
 
@@ -492,12 +496,45 @@ impl host::Host for IntakeHost {
     fn starts_sessions(&self) -> bool {
         true
     }
-    async fn catch_up(&self, _key: &str, session: &SessionId) -> Result<(), crate::Error> {
-        let Some(runner) = self.runner.get().and_then(Weak::upgrade) else {
+    async fn intake_history(
+        &self,
+        key: &str,
+        session: &SessionId,
+        start_host: bool,
+    ) -> Result<bool, crate::Error> {
+        struct Reading<'a>(&'a AtomicUsize);
+        impl Drop for Reading<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        self.intake_reads.fetch_add(1, Ordering::SeqCst);
+        self.active_reads.fetch_add(1, Ordering::SeqCst);
+        let _read = Reading(&self.active_reads);
+        if start_host {
+            self.running.store(true, Ordering::SeqCst);
+        } else if !self.running.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        self.catch_up(key, session).await.map(|()| true)
+    }
+
+    async fn catch_up(&self, key: &str, session: &SessionId) -> Result<(), crate::Error> {
+        if !self.running.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let Some(runner) = self.runner.lock().unwrap().upgrade() else {
             return Ok(());
         };
-        let reference = owner().session_ref().map_err(|refusal| refusal.message)?;
-        let _pass = self.pass.lock().await;
+        let reference = self.inner.references.lock().unwrap()[key].clone();
+        let pass = self
+            .passes
+            .lock()
+            .unwrap()
+            .entry(reference.clone())
+            .or_default()
+            .clone();
+        let _pass = pass.lock().await;
         let rows: Vec<Value> = self
             .inner
             .sessions
@@ -647,6 +684,7 @@ impl host::Host for IntakeHost {
 /// One runner over the intake host, serving the owner's head.
 struct Rig {
     _dir: tempfile::TempDir,
+    store: Arc<cortexkit_store::SqliteStore>,
     runner: Arc<Runner>,
     host: Arc<IntakeHost>,
 }
@@ -660,14 +698,28 @@ impl Rig {
         let (gate, _) = tokio::sync::watch::channel(false);
         let host = Arc::new(IntakeHost {
             inner,
-            runner: OnceLock::new(),
-            pass: tokio::sync::Mutex::new(()),
+            runner: Default::default(),
+            passes: Default::default(),
+            running: AtomicBool::new(true),
+            intake_reads: AtomicUsize::new(0),
+            active_reads: AtomicUsize::new(0),
             gate,
         });
+        let runner = Self::open(&store, &host);
+        Arc::new(Self {
+            _dir: dir,
+            store,
+            runner,
+            host,
+        })
+    }
+
+    fn open(store: &Arc<cortexkit_store::SqliteStore>, host: &Arc<IntakeHost>) -> Arc<Runner> {
+        let provider = host.inner.provider.clone().unwrap();
         let runner = Runner::with_hosts(
             store.clone(),
-            crate::high_water::test_handle(&store),
-            ledger,
+            crate::high_water::test_handle(store),
+            host.inner.ledger.clone(),
             BTreeMap::from([(
                 crate::runner::host::OPENCODE2.to_owned(),
                 host.clone() as Arc<dyn host::Host>,
@@ -677,22 +729,27 @@ impl Rig {
         .unwrap();
         crate::runner::test_providers::attach_to_runner(
             &runner,
-            &store,
+            store,
             &Arc::new(crate::runner::test_providers::Mc::default()),
         );
-        host.runner.set(Arc::downgrade(&runner)).unwrap();
-        Arc::new(Self {
-            _dir: dir,
-            runner,
-            host,
-        })
+        *host.runner.lock().unwrap() = Arc::downgrade(&runner);
+        runner
     }
 
     async fn call(&self, method: &str, params: Value) -> Result<Value, Refusal> {
+        self.call_on(&owner(), method, params).await
+    }
+
+    async fn call_on(
+        &self,
+        binding: &Binding,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, Refusal> {
         let body = json!({"method": method, "params": params}).to_string();
         // Boxed so the dispatch's large, deeply nested future lives on the heap: a test's
         // own future sits on its thread's stack, which it could overflow.
-        Box::pin(self.runner.dispatch(&owner(), body.as_bytes()))
+        Box::pin(self.runner.dispatch(binding, body.as_bytes()))
             .await
             .map(|text| serde_json::from_str(&text).unwrap())
     }
@@ -750,8 +807,12 @@ impl Rig {
     /// The ids of the entries the runner holds, oldest first, read from its store: not
     /// through an operation, which would wait for the host's report first.
     fn held(&self) -> Vec<String> {
+        self.held_on(&owner())
+    }
+
+    fn held_on(&self, binding: &Binding) -> Vec<String> {
         self.runner
-            .stored_mids(&owner().session_ref().unwrap())
+            .stored_mids(&binding.session_ref().unwrap())
             .unwrap()
     }
 
@@ -927,6 +988,11 @@ async fn reads_and_sends_answer_while_the_history_is_still_being_taken_in() {
         .unwrap_or_else(|| panic!("{status}"))
         .to_owned();
     assert_eq!(status["state"], "active", "{status}");
+    assert_eq!(
+        rig.host_holds(),
+        HISTORY + 1,
+        "the waiting prompt went out once"
+    );
     rig.host
         .inner
         .answer(&rig.host.inner.only(), "Welcome back.");
@@ -953,8 +1019,8 @@ async fn an_ordinary_sessions_reads_still_wait_for_the_hosts_report() {
     let rig = Rig::new();
     rig.host.gate.send_replace(true);
     rig.moved_head().await;
-    let adopted = rig.call("session.adopt", adopt("adopt")).await.unwrap();
-    assert_eq!(adopted["last_ordinal"], json!(HISTORY), "{adopted}");
+    rig.call("session.adopt", adopt("adopt")).await.unwrap();
+    rig.holds(HISTORY).await;
     rig.intake_ends().await;
     let whole = HISTORY + 2 * BATCH;
     rig.host.gate.send_replace(false);
@@ -1002,4 +1068,340 @@ async fn an_ordinary_sessions_reads_still_wait_for_the_hosts_report() {
         .unwrap()
         .unwrap();
     assert_eq!(mids(&read), moved_ids(HISTORY..whole));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adopting_starts_the_host_and_reads_history_without_a_send() {
+    let rig = Rig::new();
+    rig.moved_head().await;
+    rig.host.running.store(false, Ordering::SeqCst);
+    within("adopt", rig.call("session.adopt", adopt("adopt")))
+        .await
+        .unwrap();
+    within("the first batch from the dormant host", rig.holds(BATCH)).await;
+    assert!(rig.host.running.load(Ordering::SeqCst));
+    let head = rig.call("session.head", json!({})).await.unwrap();
+    assert_eq!(intake_state(&head).as_deref(), Some("running"), "{head}");
+    rig.host.gate.send_replace(true);
+    rig.intake_ends().await;
+    assert_eq!(rig.held(), moved_ids(0..HISTORY));
+    let head = rig.call("session.head", json!({})).await.unwrap();
+    assert_eq!(intake_state(&head), None, "{head}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn background_intakes_run_one_at_a_time_and_a_send_overtakes() {
+    let rig = Rig::new();
+    let mut bindings = Vec::new();
+    for n in 0..10 {
+        let mut binding = owner();
+        binding.identity = subc_protocol::BindIdentity::new(host::OPENCODE2, format!("intake-{n}"));
+        rig.call_on(
+            &binding,
+            HOST_START_EXTENSION,
+            json!({"send_id": "start", "plan": worker_plan(), "model": model()}),
+        )
+        .await
+        .unwrap();
+        rig.push_history(0..HISTORY);
+        bindings.push(binding);
+    }
+    let mut adoptions = tokio::task::JoinSet::new();
+    for binding in &bindings {
+        let binding = binding.clone();
+        let rig = rig.clone();
+        adoptions.spawn(async move {
+            rig.call_on(&binding, "session.adopt", adopt("adopt"))
+                .await
+                .unwrap();
+        });
+    }
+    within("all ten adoptions", async {
+        while let Some(join) = adoptions.join_next().await {
+            join.unwrap();
+        }
+    })
+    .await;
+    within("one background intake to take its first batch", async {
+        while !bindings
+            .iter()
+            .any(|binding| rig.held_on(binding).len() == BATCH)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    tokio::time::sleep(HELD_FOR).await;
+    assert_eq!(
+        rig.host.intake_reads.load(Ordering::SeqCst),
+        1,
+        "multiple background intakes started with the first still held"
+    );
+    let waiting = bindings
+        .iter()
+        .find(|binding| rig.held_on(binding).is_empty())
+        .unwrap();
+    let sent = within(
+        "send",
+        rig.call_on(
+            waiting,
+            "session.send",
+            json!({"send_id": "overtake", "prompt": "After the import.", "model": model()}),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(sent["state"], "pending", "{sent}");
+    within(
+        "the send's history to overtake the held background intake",
+        async {
+            while rig.held_on(waiting).len() < BATCH {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        },
+    )
+    .await;
+    let head = rig
+        .call_on(waiting, "session.head", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(intake_state(&head).as_deref(), Some("running"), "{head}");
+    assert_eq!(rig.host.intake_reads.load(Ordering::SeqCst), 2);
+
+    rig.host.gate.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !bindings
+            .iter()
+            .all(|binding| rig.held_on(binding).len() >= HISTORY)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("all ten histories arrived");
+    assert_eq!(
+        rig.host.intake_reads.load(Ordering::SeqCst),
+        10,
+        "the overtaken background entry ran a second intake"
+    );
+}
+
+fn restarted_adoption() -> Rig {
+    let rig = std::thread::spawn(|| {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let rig = Rig::new();
+            rig.moved_head().await;
+            rig.call("session.adopt", adopt("adopt")).await.unwrap();
+            rig.holds(BATCH).await;
+            assert!(rig.intake_running());
+            rig
+        })
+        // Dropping the runtime cuts off the intake without changing its stored record.
+    })
+    .join()
+    .unwrap();
+    let mut rig = Arc::into_inner(rig).unwrap();
+    rig.host.running.store(false, Ordering::SeqCst);
+    let reopened = Rig::open(&rig.store, &rig.host);
+    rig.runner = reopened;
+    rig
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_send_resumes_first_history_after_restart_and_the_head_says_so() {
+    let rig = restarted_adoption();
+    assert_eq!(rig.held(), moved_ids(0..BATCH));
+    let head = rig.call("session.head", json!({})).await.unwrap();
+    assert_eq!(intake_state(&head), None, "{head}");
+    assert!(!rig.host.running.load(Ordering::SeqCst));
+    let sent = within(
+        "send after restart",
+        rig.call(
+            "session.send",
+            json!({"send_id": "resume", "prompt": "After restarting.", "model": model()}),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(sent["state"], "pending", "{sent}");
+    rig.holds(2 * BATCH).await;
+    let head = within(
+        "head during the send's intake",
+        rig.call("session.head", json!({})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(intake_state(&head).as_deref(), Some("running"), "{head}");
+    assert_eq!(rig.held(), moved_ids(0..2 * BATCH));
+    assert_eq!(rig.host_holds(), HISTORY);
+    rig.host.gate.send_replace(true);
+    rig.intake_ends().await;
+    assert_eq!(rig.held()[..HISTORY], moved_ids(0..HISTORY));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_that_runs_again_resumes_history_without_a_send() {
+    let rig = restarted_adoption();
+    assert_eq!(rig.held(), moved_ids(0..BATCH));
+    let head = rig.call("session.head", json!({})).await.unwrap();
+    assert_eq!(intake_state(&head), None, "{head}");
+    assert!(!rig.host.running.load(Ordering::SeqCst));
+
+    // The host's own watcher found the server running for an unrelated reason.
+    rig.host.running.store(true, Ordering::SeqCst);
+    let reference = owner().session_ref().unwrap();
+    assert!(!rig.runner.admit_history_pass(&reference).await);
+    rig.holds(2 * BATCH).await;
+    let head = rig.call("session.head", json!({})).await.unwrap();
+    assert_eq!(intake_state(&head).as_deref(), Some("running"), "{head}");
+    rig.host.gate.send_replace(true);
+    rig.intake_ends().await;
+    assert_eq!(rig.held(), moved_ids(0..HISTORY));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deleting_a_chat_ends_its_background_history_intake() {
+    let rig = Rig::new();
+    rig.moved_head().await;
+    rig.call("session.adopt", adopt("adopt")).await.unwrap();
+    rig.holds(BATCH).await;
+    assert_eq!(rig.host.active_reads.load(Ordering::SeqCst), 1);
+
+    let reference = owner().session_ref().unwrap();
+    let mut guard = Some(rig.runner.lock(&reference).await);
+    let record = rig.runner.session(&reference).unwrap().unwrap();
+    within(
+        "expire",
+        Box::pin(rig.runner.expire(&reference, record, &mut guard)),
+    )
+    .await
+    .unwrap();
+    drop(guard);
+    within("the unfinished intake to drop", async {
+        while rig.host.active_reads.load(Ordering::SeqCst) != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    // The tombstone no longer has a history line to read, even as an empty page.
+    assert!(rig.runner.never_stored_a_message(&reference).unwrap());
+    assert!(!rig.intake_running());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn freezing_a_chat_ends_its_background_history_intake() {
+    use crate::runner::harness_move::{app, FREEZE};
+
+    let rig = Rig::new();
+    rig.runner.set_harness_move_root(rig._dir.path().to_owned());
+    let mut binding = owner();
+    let stamp = binding.stamp.as_mut().unwrap();
+    stamp.kind = subc_protocol::scope::ScopeKind::Head;
+    stamp.owner_authorized = true;
+    stamp.attributes.agent_id = Some("intake-test-agent".into());
+    rig.call_on(
+        &binding,
+        HOST_START_EXTENSION,
+        json!({"send_id": "start", "plan": worker_plan(), "model": model()}),
+    )
+    .await
+    .unwrap();
+    rig.push_history(0..HISTORY);
+    rig.call_on(&binding, "session.adopt", adopt("adopt"))
+        .await
+        .unwrap();
+    within("the first batch", async {
+        while rig.held_on(&binding).len() < BATCH {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert_eq!(rig.host.active_reads.load(Ordering::SeqCst), 1);
+
+    let request = json!({"method": FREEZE, "params": {}}).to_string();
+    let route = app::Route::Session(Box::new(binding.clone()));
+    let frozen = within(
+        "freeze",
+        Box::pin(app::serve_route(&rig.runner, route, request.as_bytes())),
+    )
+    .await
+    .unwrap();
+    assert_eq!(frozen["frozen"], true, "{frozen}");
+    within("the unfinished intake to drop", async {
+        while rig.host.active_reads.load(Ordering::SeqCst) != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert_eq!(rig.held_on(&binding), moved_ids(0..BATCH));
+    assert!(!rig.runner.intake_running(&binding.session_ref().unwrap()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_runner_started_chat_does_not_open_history_intake() {
+    let rig = Rig::new();
+    rig.call(
+        "session.send",
+        json!({"send_id": "new", "prompt": "Start here.",
+        "model": model(), "plan": worker_plan()}),
+    )
+    .await
+    .unwrap();
+    let head = rig.call("session.head", json!({})).await.unwrap();
+    assert_eq!(intake_state(&head), None, "{head}");
+    assert_eq!(rig.host.intake_reads.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_template_send_waits_to_render_until_first_history_is_in() {
+    use cortexkit_role_llm_runner::delivery_order::{template_digest, Template};
+
+    let rig = Rig::new();
+    let template: Template = serde_json::from_value(json!({
+        "id": "note", "text": "Note {n}",
+        "slots": {"n": {"type": "integer", "min": 1, "max": 9}}
+    }))
+    .unwrap();
+    let digest = template_digest(&template);
+    let mut plan = worker_plan();
+    plan["senders"] = json!([{"module": "peer", "idle_start": true, "templates": [template]}]);
+    rig.start_head(plan.clone()).await;
+    rig.push_history(0..HISTORY);
+    rig.call("session.adopt", json!({"send_id": "adopt", "plan": plan}))
+        .await
+        .unwrap();
+    rig.holds(BATCH).await;
+
+    let sending = tokio::spawn({
+        let rig = rig.clone();
+        async move {
+            let peer = crate::runner::stand_in::binding_as("peer");
+            rig.call_on(
+                &peer,
+                "session.send",
+                json!({
+                    "send_id": "note", "delivery": ["idle_start"],
+                    "template": {"id": "note", "digest": digest, "slots": {"n": 4}}
+                }),
+            )
+            .await
+        }
+    });
+    tokio::time::sleep(HELD_FOR).await;
+    assert!(
+        !sending.is_finished(),
+        "the template answered over a partial history"
+    );
+    rig.host.gate.send_replace(true);
+    let sent = within("template after the intake", sending)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(sent["state"], "pending", "{sent}");
+    assert_eq!(rig.held()[..HISTORY], moved_ids(0..HISTORY));
 }

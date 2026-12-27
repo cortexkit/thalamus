@@ -54,6 +54,7 @@ pub(crate) fn carry_concurrent_writes(
         // `session.adopt` of a head records its owner.
         owner: _,
         awaiting_adopt: _,
+        history_intake_open: _,
         // Startup recovery clears these once it has done what they ask.
         parked_recovery: _,
         restore_recovery: _,
@@ -131,6 +132,7 @@ pub(crate) fn carry_concurrent_writes(
     carry!(released);
     carry!(owner);
     carry!(awaiting_adopt);
+    carry!(history_intake_open);
     carry!(parked_recovery);
     carry!(restore_recovery);
     carry!(excluded_message_ids);

@@ -3688,10 +3688,9 @@ impl Runner {
         session: &SessionRecord,
         input: cortexkit_role_llm_runner::read::HeadInput,
     ) -> Result<(HeadMeta, Option<Value>), Refusal> {
-        // Checked before the history's extent is read: an intake ends only once it has
-        // stored everything it took in, so when none runs here, the extent read next is
-        // the whole history.
-        let intake = self.intake_running(session_ref);
+        // The stored marker alone does not mean work is under way: an intake can be
+        // queued, interrupted by a restart, or waiting for the host to be available.
+        let intake = session.history_intake_open && self.intake_running(session_ref);
         let catalog = self
             .store
             .read(session_ref, |tx| tx.entry_catalog(&session.lineage))?;

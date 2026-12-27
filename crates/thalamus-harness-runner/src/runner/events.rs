@@ -1230,8 +1230,9 @@ impl Runner {
         )?;
         // History intake and a host update both hold starts, not joins. The intake's end
         // or the replacement host's readiness observes the waiting sends again.
-        let starts_held =
-            self.intake_running(session_ref) || self.host_drain_phase(&session).is_some();
+        let starts_held = session.history_intake_open
+            || self.intake_scheduled(session_ref)
+            || self.host_drain_phase(&session).is_some();
         // A queued ordered send cannot start a run. Reserve the next owner's
         // pending run so its steers can be staged before that input starts the
         // host, rather than racing the first model request's transform.

@@ -458,6 +458,7 @@ impl Runner {
                     head_selection: pi_selection(&request.model, self.now()),
                     render_tags: false,
                     awaiting_adopt: true,
+                    history_intake_open: false,
                     ended_reason: None,
                     relaunch_failure: None,
                     tool_result_step: None,

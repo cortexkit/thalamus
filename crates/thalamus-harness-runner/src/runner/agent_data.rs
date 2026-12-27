@@ -724,6 +724,9 @@ impl Runner {
             })
             .map_err(cuts::store_error)??;
         reservation.committed();
+        for head in &heads {
+            self.cancel_history_intake(head.session_ref.as_str());
+        }
         held.keep();
         // The senders of dropped messages are told.
         self.wake.notify_one();

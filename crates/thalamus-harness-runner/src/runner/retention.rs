@@ -525,6 +525,7 @@ impl Runner {
         };
         self.forget_display(session_ref);
         self.forget_host_activity(session_ref);
+        self.cancel_history_intake(session_ref);
         let expired_at = session
             .expired_at
             .or_else(|| self.expiry(session_ref, &session))
@@ -694,6 +695,7 @@ impl Runner {
             } else {
                 self.store.write(&session_ref, write)?
             };
+            self.cancel_history_intake(&session_ref);
             match waits {
                 Some(waits) if !elsewhere => waits.end_wait(),
                 // The name is held before the wait's own writes are over.

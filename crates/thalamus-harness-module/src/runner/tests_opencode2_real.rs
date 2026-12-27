@@ -10850,6 +10850,79 @@ async fn sampling<T>(
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs the pinned OpenCode 2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_adoption_starts_a_dormant_server_and_reads_imported_history() {
+    const SIZE: usize = 2_000;
+    let mc = Arc::new(super::test_providers::Mc::default());
+    let mut rig = Rig::start_with("opencode2-adopt-dormant-import", Some(mc.clone())).await;
+    let (prompt, reply) = cost_shapes(&rig).await;
+    let id = "ses_adoptdormant2000";
+    seed_cost_history(&rig, id, &prompt, &reply, SIZE);
+    let expected = server_message_ids(&rig, id);
+    assert_eq!(expected.len(), SIZE);
+    rig.restart().await;
+
+    let binding = rig.binding(id);
+    let reference = binding.session_ref().unwrap();
+    let mut head_plan = plan(&["prefrontal-core"]);
+    head_plan["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+    let driver = rig.running.driver();
+    // The host-start call attaches the binding. Keep its scheduled pass from
+    // reading the history before we have stopped the server.
+    let pass = driver.hold_pass_for_test(id).await;
+    let started = rig
+        .call(
+            &binding,
+            "harness.host_start",
+            json!({"send_id": "start", "plan": head_plan, "model": wide_model()}),
+        )
+        .await;
+    assert_eq!(started["started"], true, "{started}");
+    let host = rig.running.host();
+    host.stop_until_requested_for_test().await;
+    assert!(host.running_client().await.is_none());
+    assert!(rig.runner.stored_mids(&reference).unwrap().is_empty());
+    drop(pass);
+
+    rig.call(
+        &binding,
+        "session.adopt",
+        json!({"send_id": "adopt", "plan": head_plan}),
+    )
+    .await;
+    tokio::time::timeout(std::time::Duration::from_secs(90), async {
+        loop {
+            let head = rig.call(&binding, "session.head", json!({})).await;
+            if head.get("history_intake").is_none()
+                && rig.runner.stored_mids(&reference).unwrap().len() == SIZE
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("adopt did not start the server and finish storing the imported history");
+    assert_eq!(rig.runner.stored_mids(&reference).unwrap(), expected);
+
+    let setups_before = mc.calls_to("compaction.setup").len();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        rig.call(
+            &binding,
+            "session.send",
+            json!({"send_id": "first", "prompt": "After importing."}),
+        )
+        .await;
+        while mc.calls_to("compaction.setup").len() == setups_before {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("compaction Setup took more than two seconds after the first send");
+    rig.running.shutdown().await;
+}
+
 /// A head moved in with a long history (as a move from OpenCode 1 leaves it): core starts
 /// it with `harness.host_start` and adopts it at once. Adopt answers within a few seconds
 /// while the runner is still taking the history in, instead of after the whole intake,

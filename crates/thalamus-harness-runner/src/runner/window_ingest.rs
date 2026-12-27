@@ -34,6 +34,8 @@ pub struct PartOfRead<'a> {
 pub enum Then {
     /// Nothing: the runs are observed.
     End,
+    /// The host accounted for its whole history; close the first intake with this batch.
+    HistoryEnd,
     /// The person's next prompt. The runs are observed if the turn before it is over, so
     /// that a long history's runs end as it is taken in, and not all in one write.
     Prompt,
@@ -846,7 +848,7 @@ impl Runner {
         let harness = session.harness.clone();
         let rows = if self.intake_running(session_ref) {
             super::subscribe::WindowRows::History {
-                more: matches!(observe, Some(Observe::Part(part)) if part.then != Then::End),
+                more: matches!(observe, Some(Observe::Part(part)) if !matches!(part.then, Then::End | Then::HistoryEnd)),
             }
         } else {
             super::subscribe::WindowRows::Live
@@ -1162,6 +1164,9 @@ impl Runner {
                     state["refusal"] = json!(refusal);
                 }
                 let seq = tx.put_transport(&state)?;
+                if matches!(observe, Some(Observe::Part(PartOfRead { then: Then::HistoryEnd, .. }))) {
+                    tx.close_history_intake(&session.lineage)?;
+                }
                 if moving.is_some() {
                     super::lineage::rewrite_step(
                         session_ref,
@@ -1304,7 +1309,7 @@ impl Runner {
             Some(Observe::Publish(facts)) => facts.observes,
             Some(Observe::Default) => true,
             Some(Observe::Part(PartOfRead { then, .. })) => match then {
-                Then::End => true,
+                Then::End | Then::HistoryEnd => true,
                 Then::MoreOfTheTurn => false,
                 Then::Prompt => {
                     loop_ended_at.is_some()

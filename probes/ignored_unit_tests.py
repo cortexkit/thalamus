@@ -789,6 +789,8 @@ LOCAL_HOST_BINARY = {
     # The head and a send after adopt answer within a few seconds too, and the send's run
     # starts after the whole history and completes.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_adopt_answers_while_a_long_history_is_taken_in",
+    # Adoption starts a dormant server and reads the imported history before the first send.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_adoption_starts_a_dormant_server_and_reads_imported_history",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_plan_change_applies_at_the_next_run",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_step_cause_digests_follow_plan_content",
     # A session started without a compaction provider gains one by a plan change: the

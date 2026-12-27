@@ -323,6 +323,13 @@ async fn a_long_chat_with_nothing_stored_is_not_listed_to_its_start_first() {
         .with_conn(|conn| conn.execute("DELETE FROM harness_runner_message_index", []))
         .unwrap();
     assert!(f.runner.never_stored_a_message(&key).unwrap());
+    let mut record = f.runner.session(&key).unwrap().unwrap();
+    record.history_intake_open = true;
+    f.runner
+        .store
+        .write(&key, |tx| tx.put_session(&record, f.runner.now()))
+        .unwrap();
+    assert!(f.runner.begin_intake(&key));
     let hosted = TestDriver::hosting(&f.runner, &key);
     // Most rows are ones the runner stores nothing of, which keeps the test short.
     let row = |n: usize| {
@@ -362,9 +369,22 @@ async fn a_long_chat_with_nothing_stored_is_not_listed_to_its_start_first() {
     })
     .await;
     assert!(hosted.driver.event_client.set(fake.client.clone()).is_ok());
-    assert!(Box::pin(hosted.driver.bring_in(&hosted.native))
+    let first = Box::pin(hosted.driver.pass(&hosted.native, true))
         .await
-        .unwrap());
+        .unwrap();
+    assert!(first.more_history);
+    assert!(
+        f.runner.session(&key).unwrap().unwrap().history_intake_open,
+        "a read budget is not the end of the history"
+    );
+    Box::pin(hosted.driver.bring_in(&hosted.native))
+        .await
+        .unwrap();
+    assert!(
+        !f.runner.session(&key).unwrap().unwrap().history_intake_open,
+        "the last batch closes intake"
+    );
+    f.runner.end_intake(&key).await;
     for n in [0, 500, ROWS - 500] {
         let mid = format!("msg_{n:06}");
         assert!(f.runner.message_stored(&key, &mid).unwrap(), "{mid}");

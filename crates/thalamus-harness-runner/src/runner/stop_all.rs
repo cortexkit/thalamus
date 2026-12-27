@@ -201,6 +201,7 @@ impl Runner {
                 tx.note_stop_start(&request.request_id, ending.as_deref(), now)
             })?;
         }
+        self.cancel_history_intake(&session_ref);
         if let Some(run_id) = &ending {
             let params = json!({"run_id": run_id, "at": "now"});
             match self.self_ref.upgrade() {

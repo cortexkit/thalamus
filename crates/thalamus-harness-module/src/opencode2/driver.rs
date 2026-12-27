@@ -695,13 +695,7 @@ impl Driver {
     /// answers [`Activity::Unknown`]).
     async fn pass(self: &Arc<Self>, native: &str, quiet: bool) -> Result<Pass, Failure> {
         let _activity = self.host.activity();
-        let lock = self
-            .passes
-            .lock()
-            .unwrap()
-            .entry(native.to_owned())
-            .or_default()
-            .clone();
+        let lock = self.pass_lock(native);
         let _pass = lock.lock().await;
         let Some(runner) = self.runner.upgrade() else {
             return Ok(Pass::done(Activity::Idle, false));
@@ -722,6 +716,23 @@ impl Driver {
             return Ok(Pass::done(Activity::Idle, false));
         };
         Box::pin(self.pass_on_server(runner, client, native, reference, quiet)).await
+    }
+
+    fn pass_lock(&self, native: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.passes
+            .lock()
+            .unwrap()
+            .entry(native.to_owned())
+            .or_default()
+            .clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn hold_pass_for_test(
+        &self,
+        native: &str,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        self.pass_lock(native).lock_owned().await
     }
 
     async fn pass_on_server(
@@ -749,6 +760,9 @@ impl Driver {
             .session(&reference)
             .map_err(|refusal| stored(format!("{refusal:?}")))?
             .ok_or_else(|| stored("session_missing".into()))?;
+        if record.history_intake_open && !runner.admit_history_pass(&reference).await {
+            return Ok(Pass::done(Activity::Idle, false));
+        }
         if !quiet && record.parked {
             return Err(Failure::Parked {
                 during_ingest: false,
@@ -1036,7 +1050,15 @@ impl Driver {
             launched_at_ms,
         };
         let unchanged = late.is_empty() && self.handed.lock().unwrap().get(native) == Some(&handed);
-        if quiet && !seeking && !ascending && unchanged && !removed && !took_file && !retaken {
+        if quiet
+            && !record.history_intake_open
+            && !seeking
+            && !ascending
+            && unchanged
+            && !removed
+            && !took_file
+            && !retaken
+        {
             self.finish_named_rows(native, &mentions);
             return Ok(Pass::done(Activity::Unknown, edited));
         }
@@ -1121,6 +1143,7 @@ impl Driver {
             }
         }
         let host = self.host.clone();
+        let last = record.history_intake_open && next_catch_up.is_none();
         let stored_now = ingest_ordered(
             &runner,
             &reference,
@@ -1129,6 +1152,7 @@ impl Driver {
             read_at,
             launched_at_ms,
             order,
+            last,
             |id, mid| host.land(id, mid),
         )
         .await
@@ -1591,6 +1615,7 @@ pub(crate) async fn ingest(
         read_at,
         launched_at_ms,
         None,
+        false,
         land,
     )
     .await
@@ -1613,6 +1638,7 @@ async fn ingest_ordered(
     read_at: crate::runner::DispatchMark,
     launched_at_ms: Option<u64>,
     order: Option<&OpencodeOrder>,
+    last: bool,
     land: impl Fn(&str, &str) -> Result<(), crate::Error>,
 ) -> Result<Stored, crate::Error> {
     #[cfg(test)]
@@ -1627,6 +1653,7 @@ async fn ingest_ordered(
         IntakeSource {
             launched_at_ms,
             order,
+            last,
             ..IntakeSource::default()
         },
     )
@@ -1693,6 +1720,7 @@ pub(crate) async fn store_rows(
             historical,
             launched_at_ms,
             order: None,
+            last: false,
         },
     )
     .await
@@ -1704,6 +1732,7 @@ struct IntakeSource<'a> {
     historical: bool,
     launched_at_ms: Option<u64>,
     order: Option<&'a OpencodeOrder>,
+    last: bool,
 }
 
 async fn store_rows_inner(
@@ -1718,6 +1747,7 @@ async fn store_rows_inner(
         historical,
         launched_at_ms,
         order,
+        last,
     }: IntakeSource<'_>,
 ) -> Result<Stored, crate::Error> {
     for row in &fresh {
@@ -1747,6 +1777,7 @@ async fn store_rows_inner(
         order,
         so_far: &so_far,
         observes: true,
+        last: false,
     };
     let mut abandoned = std::collections::HashSet::new();
     let mut abandoned_order = Vec::new();
@@ -1831,7 +1862,14 @@ async fn store_rows_inner(
         messages.push(message(row)?);
     }
     wrote |= !messages.is_empty();
-    intake.store(messages, &mut abandoned, &mut pace).await?;
+    let last = last && stopped_at.is_none();
+    if last && messages.is_empty() {
+        runner.close_history_intake(reference, lineage).await?;
+    } else {
+        Intake { last, ..intake }
+            .store(messages, &mut abandoned, &mut pace)
+            .await?;
+    }
     Ok(Stored {
         wrote,
         replies,
@@ -1890,6 +1928,7 @@ struct Intake<'a> {
     /// Whether the runner looks at the session's runs after the last batch. Without it, a
     /// stopped reply that the caller has yet to deal with follows.
     observes: bool,
+    last: bool,
 }
 
 impl Intake<'_> {
@@ -1936,6 +1975,7 @@ impl Intake<'_> {
             let started = std::time::Instant::now();
             let then = match following {
                 Some(true) => Then::Prompt,
+                None if self.last => Then::HistoryEnd,
                 None if self.observes => Then::End,
                 _ => Then::MoreOfTheTurn,
             };

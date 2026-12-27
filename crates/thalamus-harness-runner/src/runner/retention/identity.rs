@@ -56,6 +56,7 @@ pub(super) fn forget_session_content(session: &mut SessionRecord) {
         head_selection: _,
         render_tags: _,
         awaiting_adopt: _,
+        history_intake_open,
         incarnation: _,
         ended_reason: _,
         tool_result_step: _,
@@ -68,6 +69,7 @@ pub(super) fn forget_session_content(session: &mut SessionRecord) {
         changed_messages: _,
         hold: _,
     } = session;
+    *history_intake_open = false;
     forget_launch_content(launch);
     // The plan and what its providers answered: system text, tools and their parameters, which
     // can all quote the chat.
