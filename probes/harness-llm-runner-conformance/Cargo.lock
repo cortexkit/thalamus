@@ -3405,6 +3405,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "broca-owner-only",
+ "broca-protocol",
  "bytes",
  "cortexkit-bus-client",
  "cortexkit-bus-naming",
