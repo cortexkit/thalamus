@@ -453,6 +453,48 @@ impl Trial {
         }
     }
 
+    /// The turn is over: its hold is given back and its approval ends. The Tracker answers the
+    /// release at once and writes both rows within about a second.
+    async fn retired(&self, run: &Value, card: &Value, rows: &Rows) {
+        let hold = &rows
+            .holds
+            .iter()
+            .find(|row| row["placement"] == card["hold_request_id"])
+            .unwrap()["hold_id"];
+        let (release, _) = self
+            .budget_exchange(|ask, reply| {
+                ask["request"]["method"] == "budget.release"
+                    && ask["request"]["params"]["hold_id"] == *hold
+                    && reply["result"]["released"].is_boolean()
+            })
+            .await;
+        assert_eq!(
+            release["request"]["params"]["ended_run_id"], run,
+            "{release}"
+        );
+        let rows = self
+            .wait_rows("the released hold and retired approval", |rows| {
+                rows.cards.iter().any(|row| {
+                    row["card_id"] == card["card_id"]
+                        && row["state"] == "abandoned"
+                        && !row["first_use_ms"].is_null()
+                }) && rows
+                    .holds
+                    .iter()
+                    .filter(|row| row["placement"] == card["hold_request_id"])
+                    .all(released)
+            })
+            .await;
+        // What Routing reserved for the turn, then one amount for each of its two priced steps.
+        let grants: Vec<_> = rows
+            .holds
+            .iter()
+            .filter(|row| row["placement"] == card["hold_request_id"])
+            .map(|row| row["grant_nanos"].as_u64().unwrap())
+            .collect();
+        assert_eq!(grants, [160_000_000, 2_250_000, 2_250_000]);
+    }
+
     async fn approve(&self, run: &Value, card: &Value, pending: &[Value]) -> Rows {
         assert_eq!(
             self.requests(),
@@ -732,6 +774,7 @@ async fn restarting_the_runner_keeps_the_open_card_and_replays_once() {
             .count(),
         1
     );
+    trial.retired(&run, &card, &trial.rows()).await;
     trial.snapshot("after replaying the approved step");
 }
 
@@ -741,34 +784,7 @@ async fn finishing_the_turn_releases_its_hold_and_retires_its_approval() {
     let trial = Trial::start("approval-terminal-release").await;
     let (run, card, pending) = trial.start_paused(false).await;
     let approved = trial.approve(&run, &card, &pending).await;
-    let hold = &approved
-        .holds
-        .iter()
-        .find(|row| row["placement"] == card["hold_request_id"])
-        .unwrap()["hold_id"];
-    let (release, _) = trial
-        .budget_exchange(|ask, reply| {
-            ask["request"]["method"] == "budget.release"
-                && ask["request"]["params"]["hold_id"] == *hold
-                && reply["result"]["released"].is_boolean()
-        })
-        .await;
-    assert_eq!(
-        release["request"]["params"]["ended_run_id"], run,
-        "{release}"
-    );
-    trial
-        .wait_rows("the released hold and retired approval", |rows| {
-            rows.cards.iter().any(|row| {
-                row["card_id"] == card["card_id"]
-                    && row["state"] == "abandoned"
-                    && !row["first_use_ms"].is_null()
-            }) && rows
-                .holds
-                .iter()
-                .any(|row| row["placement"] == card["hold_request_id"] && released(row))
-        })
-        .await;
+    trial.retired(&run, &card, &approved).await;
     trial.snapshot("after the terminal release");
 }
 
