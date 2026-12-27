@@ -1,5 +1,89 @@
 use super::*;
 
+#[tokio::test]
+async fn runner_causes_routing_preview_preserves_spending_decisions() {
+    use crate::runner::causes::with_causes_for_test;
+
+    let vectors = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../thalamus-harness-module/test-vectors/thalamus-causes-v1/routing-inputs");
+    for case in [
+        "refuse",
+        "pending",
+        "caller-bearing-pending",
+        "continuation-hold",
+        "totals-unsynced",
+        "unrecognized-reason",
+    ] {
+        let frame = |version| -> Value {
+            let bytes = std::fs::read(vectors.join(format!("{case}.{version}.json"))).unwrap();
+            serde_json::from_slice(&bytes).unwrap()
+        };
+        let select = |frame: Value| async move {
+            let fake = router();
+            let relay = Relay::new(fake.clone());
+            if case == "continuation-hold" {
+                ask(&relay, "fixture-run", "opus", Some("fixture-step"), 100).await;
+                *fake.answer.lock().unwrap() = Ok(frame["result"].clone());
+                follow(
+                    &relay,
+                    "fixture-run",
+                    Some("fixture-step"),
+                    Some(&continuation_proof(Some(200))),
+                )
+                .await
+                .expect("a hold is a continuation answer")
+            } else {
+                *fake.answer.lock().unwrap() = Err(frame);
+                relay
+                    .select(
+                        "s",
+                        "fixture-run",
+                        "anthropic",
+                        "opus",
+                        None,
+                        None,
+                        None,
+                        || 500,
+                    )
+                    .await
+            }
+        };
+        let old = select(frame("old")).await;
+        let new_frame = frame("new");
+        let new = with_causes_for_test(select(new_frame.clone())).await;
+        assert_eq!(old.refused, new.refused, "{case}");
+        assert_eq!(old.retry_after_secs, new.retry_after_secs, "{case}");
+        assert_eq!(old.resets_at_ms, new.resets_at_ms, "{case}");
+        assert_eq!(old.refusal(false), new.refusal(false), "{case}");
+        let old = old.spend_denial.expect(case);
+        let new = new.spend_denial.expect(case);
+        assert_eq!(old.spend_limit, new.spend_limit, "{case}");
+        assert_eq!(old.account_id, new.account_id, "{case}");
+        assert_eq!(old.refusal(), new.refusal(), "{case}");
+        let mut expected = new_frame
+            .pointer("/detail/causes")
+            .or_else(|| new_frame.pointer("/result/detail/causes"))
+            .unwrap()
+            .clone();
+        for cause in expected.as_array_mut().unwrap() {
+            cause["module"] = json!("router");
+        }
+        assert!(old.causes.is_empty());
+        assert_eq!(
+            serde_json::to_value(&new.causes).unwrap(),
+            expected,
+            "{case}"
+        );
+        let pause = crate::runner::spend_check::RoutingPause {
+            plugin_request_id: Some("fixture-step".into()),
+            denial: new,
+        };
+        let restored: crate::runner::spend_check::RoutingPause =
+            serde_json::from_slice(&serde_json::to_vec(&pause).unwrap()).unwrap();
+        assert_eq!(restored, pause, "{case}");
+    }
+}
+
 fn router() -> Arc<Fake> {
     let fake = Fake::new();
     *fake.capabilities.lock().unwrap() = Some(BTreeSet::from([

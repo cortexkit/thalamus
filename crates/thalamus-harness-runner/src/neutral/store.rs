@@ -128,6 +128,9 @@ pub struct SetupState {
     /// step instead of being sent in a loop.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed_at_ms: Option<u64>,
+    /// The latest Setup's refusal facts, scoped to the provider that answered it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_refusal_causes: Option<(String, Vec<serde_json::Value>)>,
     /// Whether the provider's catalog entry listed `compaction-entry-speaks-for/v1` when
     /// the runner last called Setup (compaction contract W1.4): only then do the entries
     /// it is sent carry the agent each relayed message speaks for. Read again at every

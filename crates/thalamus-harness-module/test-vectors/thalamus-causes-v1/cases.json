@@ -1,0 +1,495 @@
+{
+  "chat_elsewhere": {
+    "session.send": {
+      "code": "session_held_elsewhere",
+      "detail": {
+        "causes": [
+          {
+            "code": "chat_elsewhere",
+            "group": "not_found",
+            "module": "llm-runner",
+            "started": "unknown"
+          }
+        ]
+      },
+      "message": "session lives on another computer"
+    }
+  },
+  "cut_by_restart": {
+    "run.status": {
+      "causes": [
+        {
+          "code": "cut_by_restart",
+          "group": "other",
+          "module": "llm-runner",
+          "started": "unknown"
+        }
+      ],
+      "reason": "restart_loop",
+      "state": "interrupted",
+      "undelivered_steers": [],
+      "usage": {
+        "by_model": [],
+        "steps": 0,
+        "unreported_steps": 0
+      }
+    },
+    "turn_ended": {
+      "at_ms": 9001,
+      "causes": [
+        {
+          "code": "cut_by_restart",
+          "group": "other",
+          "module": "llm-runner",
+          "started": "unknown"
+        }
+      ],
+      "ended_at_ms": 9001,
+      "harness": "opencode2",
+      "outcome": "stopped",
+      "quality": "strong",
+      "scope": {
+        "epoch": 1,
+        "owner": "reserved:prefrontal-core",
+        "ref": "agent-scope"
+      },
+      "seq": 4096,
+      "session": "s1",
+      "session_ref": "195525b9a0da4dd28bb9ce4e999404ce",
+      "source": "protocol_event",
+      "start_message": "m0003",
+      "turn_id": "0e2d713abf19408193d858f53ca0a478"
+    }
+  },
+  "model_missing": {
+    "session.send": {
+      "code": "model_unknown",
+      "detail": {
+        "causes": [
+          {
+            "code": "model_missing",
+            "group": "not_found",
+            "module": "llm-runner",
+            "started": "no",
+            "values": {
+              "model": {
+                "id": "claude-opus-5"
+              },
+              "provider": {
+                "id": "anthropic"
+              }
+            }
+          }
+        ],
+        "model": "claude-opus-5",
+        "provider": "anthropic"
+      },
+      "message": "The model claude-opus-5 from anthropic isn't available here. Choose another model."
+    }
+  },
+  "no_account_fits": {
+    "run.status": {
+      "awaits": {
+        "party": "nobody",
+        "since_ms": 1000000
+      },
+      "error": {
+        "class": "permanent",
+        "detail": {
+          "causes": [
+            {
+              "code": "no_account_fits",
+              "group": "other",
+              "module": "llm-runner",
+              "started": "unknown",
+              "values": {
+                "provider": {
+                  "id": "anthropic"
+                }
+              }
+            },
+            {
+              "code": "fixture_account_refused",
+              "future": {
+                "kept": true
+              },
+              "group": "sign_in",
+              "module": "router"
+            }
+          ]
+        },
+        "message": "routing refused an account for the run's model request, and waiting will not change that",
+        "provider_code": "account_selection_final",
+        "routing_code": "account_unservable"
+      },
+      "final_step_finish_reason": "error",
+      "finish": "error",
+      "state": "error",
+      "undelivered_steers": [],
+      "usage": {
+        "by_model": [],
+        "steps": 0,
+        "unreported_steps": 0
+      }
+    },
+    "turn_ended": {
+      "at_ms": 9001,
+      "causes": [
+        {
+          "code": "no_account_fits",
+          "group": "other",
+          "module": "llm-runner",
+          "started": "unknown",
+          "values": {
+            "provider": {
+              "id": "anthropic"
+            }
+          }
+        },
+        {
+          "code": "fixture_account_refused",
+          "future": {
+            "kept": true
+          },
+          "group": "sign_in",
+          "module": "router"
+        }
+      ],
+      "ended_at_ms": 9001,
+      "error_class": "unknown",
+      "harness": "opencode2",
+      "outcome": "failed",
+      "quality": "strong",
+      "scope": {
+        "epoch": 1,
+        "owner": "reserved:prefrontal-core",
+        "ref": "agent-scope"
+      },
+      "seq": 4096,
+      "session": "s1",
+      "session_ref": "195525b9a0da4dd28bb9ce4e999404ce",
+      "source": "protocol_event",
+      "start_message": "m0003",
+      "turn_id": "0e2d713abf19408193d858f53ca0a478"
+    }
+  },
+  "no_sign_in": {
+    "session.send": {
+      "code": "provider_not_signed_in",
+      "detail": {
+        "causes": [
+          {
+            "code": "no_sign_in",
+            "group": "sign_in",
+            "module": "llm-runner",
+            "started": "no",
+            "values": {
+              "provider": {
+                "id": "anthropic"
+              }
+            }
+          }
+        ],
+        "model": "claude-opus-5",
+        "provider": "anthropic"
+      },
+      "message": "There is no active key or sign-in for anthropic. Add one, or choose another model."
+    }
+  },
+  "plan_used_up": {
+    "run.status": {
+      "awaits": {
+        "party": "caller",
+        "since_ms": 1000000
+      },
+      "error": {
+        "class": "provider_unavailable",
+        "detail": {
+          "causes": [
+            {
+              "code": "plan_used_up",
+              "group": "limit",
+              "module": "llm-runner",
+              "started": "yes",
+              "values": {
+                "provider": {
+                  "id": "anthropic"
+                }
+              }
+            }
+          ]
+        },
+        "message": "Synthetic limit",
+        "provider_code": "account_limit_exhausted",
+        "provider_detail_code": "provider.go-limit",
+        "status": 429
+      },
+      "final_step_finish_reason": "error",
+      "finish": "error",
+      "state": "error",
+      "undelivered_steers": [],
+      "usage": {
+        "by_model": [],
+        "steps": 0,
+        "unreported_steps": 0
+      }
+    },
+    "turn_ended": {
+      "at_ms": 9001,
+      "causes": [
+        {
+          "code": "plan_used_up",
+          "group": "limit",
+          "module": "llm-runner",
+          "started": "yes",
+          "values": {
+            "provider": {
+              "id": "anthropic"
+            }
+          }
+        }
+      ],
+      "ended_at_ms": 9001,
+      "error_class": "unknown",
+      "harness": "opencode2",
+      "outcome": "failed",
+      "quality": "strong",
+      "scope": {
+        "epoch": 1,
+        "owner": "reserved:prefrontal-core",
+        "ref": "agent-scope"
+      },
+      "seq": 4096,
+      "session": "s1",
+      "session_ref": "195525b9a0da4dd28bb9ce4e999404ce",
+      "source": "protocol_event",
+      "start_message": "m0003",
+      "turn_id": "0e2d713abf19408193d858f53ca0a478"
+    }
+  },
+  "program_not_there": {
+    "session.send": {
+      "code": "harness_not_installed",
+      "detail": {
+        "causes": [
+          {
+            "code": "program_not_there",
+            "group": "not_found",
+            "module": "llm-runner",
+            "started": "no",
+            "values": {
+              "program": {
+                "id": "opencode2"
+              }
+            }
+          }
+        ],
+        "subject": {
+          "harness": "opencode2"
+        }
+      },
+      "message": "OpenCode isn't installed on this computer"
+    }
+  },
+  "provider_busy": {
+    "run.status": {
+      "awaits": {
+        "party": "nobody",
+        "since_ms": 1000000
+      },
+      "error": {
+        "class": "transient",
+        "detail": {
+          "causes": [
+            {
+              "code": "provider_busy",
+              "group": "provider",
+              "module": "llm-runner",
+              "started": "yes",
+              "values": {
+                "provider": {
+                  "id": "anthropic"
+                }
+              }
+            }
+          ]
+        },
+        "message": "Synthetic overload",
+        "provider_code": "provider.internal",
+        "status": 529
+      },
+      "final_step_finish_reason": "error",
+      "finish": "error",
+      "state": "error",
+      "undelivered_steers": [],
+      "usage": {
+        "by_model": [],
+        "steps": 0,
+        "unreported_steps": 0
+      }
+    },
+    "turn_ended": {
+      "at_ms": 9001,
+      "causes": [
+        {
+          "code": "provider_busy",
+          "group": "provider",
+          "module": "llm-runner",
+          "started": "yes",
+          "values": {
+            "provider": {
+              "id": "anthropic"
+            }
+          }
+        }
+      ],
+      "ended_at_ms": 9001,
+      "error_class": "unknown",
+      "harness": "opencode2",
+      "outcome": "failed",
+      "quality": "strong",
+      "scope": {
+        "epoch": 1,
+        "owner": "reserved:prefrontal-core",
+        "ref": "agent-scope"
+      },
+      "seq": 4096,
+      "session": "s1",
+      "session_ref": "195525b9a0da4dd28bb9ce4e999404ce",
+      "source": "protocol_event",
+      "start_message": "m0003",
+      "turn_id": "0e2d713abf19408193d858f53ca0a478"
+    }
+  },
+  "provider_unreachable": {
+    "run.status": {
+      "awaits": {
+        "party": "nobody",
+        "since_ms": 1000000
+      },
+      "error": {
+        "class": "transient",
+        "detail": {
+          "causes": [
+            {
+              "code": "provider_unreachable",
+              "group": "connection",
+              "module": "llm-runner",
+              "started": "unknown",
+              "values": {
+                "provider": {
+                  "id": "anthropic"
+                }
+              }
+            }
+          ]
+        },
+        "message": "Synthetic transport failure",
+        "provider_code": "provider.transport"
+      },
+      "final_step_finish_reason": "error",
+      "finish": "error",
+      "state": "error",
+      "undelivered_steers": [],
+      "usage": {
+        "by_model": [],
+        "steps": 0,
+        "unreported_steps": 0
+      }
+    },
+    "turn_ended": {
+      "at_ms": 9001,
+      "causes": [
+        {
+          "code": "provider_unreachable",
+          "group": "connection",
+          "module": "llm-runner",
+          "started": "unknown",
+          "values": {
+            "provider": {
+              "id": "anthropic"
+            }
+          }
+        }
+      ],
+      "ended_at_ms": 9001,
+      "error_class": "unknown",
+      "harness": "opencode2",
+      "outcome": "failed",
+      "quality": "strong",
+      "scope": {
+        "epoch": 1,
+        "owner": "reserved:prefrontal-core",
+        "ref": "agent-scope"
+      },
+      "seq": 4096,
+      "session": "s1",
+      "session_ref": "195525b9a0da4dd28bb9ce4e999404ce",
+      "source": "protocol_event",
+      "start_message": "m0003",
+      "turn_id": "0e2d713abf19408193d858f53ca0a478"
+    }
+  },
+  "too_much_attached": {
+    "run.status": {
+      "awaits": {
+        "party": "nobody",
+        "since_ms": 1000000
+      },
+      "error": {
+        "class": "permanent",
+        "detail": {
+          "causes": [
+            {
+              "code": "too_much_attached",
+              "group": "limit",
+              "module": "llm-runner",
+              "started": "yes"
+            }
+          ],
+          "limit": "count"
+        },
+        "message": "the model provider refused the request because it contained too many images",
+        "provider_code": "media_limit_exceeded",
+        "provider_detail_code": "provider.invalid-request",
+        "status": 400
+      },
+      "final_step_finish_reason": "error",
+      "finish": "error",
+      "state": "error",
+      "undelivered_steers": [],
+      "usage": {
+        "by_model": [],
+        "steps": 0,
+        "unreported_steps": 0
+      }
+    },
+    "turn_ended": {
+      "at_ms": 9001,
+      "causes": [
+        {
+          "code": "too_much_attached",
+          "group": "limit",
+          "module": "llm-runner",
+          "started": "yes"
+        }
+      ],
+      "ended_at_ms": 9001,
+      "error_class": "unknown",
+      "harness": "opencode2",
+      "outcome": "failed",
+      "quality": "strong",
+      "scope": {
+        "epoch": 1,
+        "owner": "reserved:prefrontal-core",
+        "ref": "agent-scope"
+      },
+      "seq": 4096,
+      "session": "s1",
+      "session_ref": "195525b9a0da4dd28bb9ce4e999404ce",
+      "source": "protocol_event",
+      "start_message": "m0003",
+      "turn_id": "0e2d713abf19408193d858f53ca0a478"
+    }
+  }
+}

@@ -551,16 +551,30 @@ pub(super) fn fetch_unavailable(provider: &str, reason: &str, code: Option<&str>
 pub(super) const REFUSED: &str = "refused";
 
 /// Why one fetch failed, as `(reason, provider_code)` in the fetch-plan vocabulary.
-fn failure(error: &OpenSessionError) -> (&'static str, Option<String>) {
+fn failure(error: OpenSessionError) -> (&'static str, Option<String>, Vec<Value>) {
     match error {
-        OpenSessionError::NativePresetInvalid { .. } => (REFUSED, Some("invalid_request".into())),
-        OpenSessionError::ScopeNotCarrier => (REFUSED, Some("scope_not_carrier".into())),
-        OpenSessionError::NativeCatalogRefused { code, .. } => (REFUSED, Some(code.clone())),
+        OpenSessionError::NativePresetInvalid { .. } => {
+            (REFUSED, Some("invalid_request".into()), Vec::new())
+        }
+        OpenSessionError::ScopeNotCarrier => {
+            (REFUSED, Some("scope_not_carrier".into()), Vec::new())
+        }
+        OpenSessionError::NativeCatalogRefused { code, causes, .. } => {
+            (REFUSED, Some(code), causes)
+        }
         // The scoped fetch reports every other failure as unavailable without saying
         // whether the provider refused or never answered, so it is reported as the
         // retryable case.
-        _ => ("timeout", None),
+        _ => ("timeout", None, Vec::new()),
     }
+}
+
+fn fetch_failure(
+    provider: &str,
+    (reason, code, causes): (&str, Option<String>, Vec<Value>),
+) -> Refusal {
+    fetch_unavailable(provider, reason, code.as_deref())
+        .with_origin_causes(&json!({"causes": causes}), provider)
 }
 
 fn stale(differences: Vec<Value>) -> Refusal {
@@ -618,11 +632,11 @@ pub(super) async fn fetch_with_refetch(
                     // The refusal names only the provider and a reason class; the
                     // underlying error goes to the log so a refused start can be traced.
                     tracing::warn!(target: "thalamus-harness.runner", module, scope = %scope.scope_ref, ?error, "a plan item's catalog fetch failed");
-                    failure(&error)
+                    failure(error)
                 }),
                 Err(_) => {
                     tracing::warn!(target: "thalamus-harness.runner", module, scope = %scope.scope_ref, "a plan item's catalog fetch ran past the admission deadline");
-                    Err(("timeout", None))
+                    Err(("timeout", None, Vec::new()))
                 }
             }
         }
@@ -677,7 +691,7 @@ pub(super) async fn fetch_with_refetch(
         let asked = std::time::Instant::now();
         let fetched = get(item.provider.clone(), request.clone())
             .await
-            .map_err(|(reason, code)| fetch_unavailable(&item.provider, reason, code.as_deref()))?;
+            .map_err(|error| fetch_failure(&item.provider, error))?;
         tool_catalogs.push(super::tool_discovery::Catalog {
             provider: item.provider.clone(),
             request,
@@ -827,11 +841,13 @@ pub(super) async fn fetch_with_refetch(
                 let answer = if modules.contains(&item.provider) {
                     get(item.provider.clone(), request).await
                 } else {
-                    Err(("unknown_module", None))
+                    Err(("unknown_module", None, Vec::new()))
                 };
                 match answer {
                     Ok(answer) => answer.catalog.system_text,
-                    Err((reason, code)) if item.optional && !refetch.contains(&item.provider) => {
+                    Err((reason, code, _))
+                        if item.optional && !refetch.contains(&item.provider) =>
+                    {
                         // Keep the identity but no text digest: an absent answer cannot
                         // prove that its text matches the currently applied answer.
                         rich_ui_answers.push(super::rich_ui::Answer::new(item, None, None));
@@ -843,9 +859,7 @@ pub(super) async fn fetch_with_refetch(
                         });
                         continue;
                     }
-                    Err((reason, code)) => {
-                        return Err(fetch_unavailable(&item.provider, reason, code.as_deref()))
-                    }
+                    Err(error) => return Err(fetch_failure(&item.provider, error)),
                 }
             }
         };

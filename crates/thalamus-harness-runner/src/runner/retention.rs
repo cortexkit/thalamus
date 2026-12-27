@@ -641,7 +641,7 @@ impl Runner {
                 self.check_not_staged(&session_ref)?;
             }
             if let Some(expect) = request.expect {
-                let (head, waiting) = self.project_head(
+                let (head, waiting, causes) = self.project_head(
                     binding,
                     &session_ref,
                     &session,
@@ -649,6 +649,9 @@ impl Runner {
                 )?;
                 if !expect.matches(&head) {
                     let mut detail = json!(RevisionChangedDetail::new(head));
+                    if let Some(causes) = causes {
+                        detail["head"]["last_run_causes"] = causes;
+                    }
                     if let Some(waiting) = waiting {
                         detail["head"][super::plan_wait::WAITING_SEND] = waiting;
                     }

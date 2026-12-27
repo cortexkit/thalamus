@@ -83,9 +83,11 @@ fn notices_with_references(
                 ..Observation::default()
             };
             contract::from_adapter_event(&binding, &event, &observed).map(|mut event| {
+                let mut causes = None;
                 if let (true, contract::SessionEvent::TurnEnded(ended)) = (references, &mut event) {
                     ended.session = Some(session.session.clone());
                     if let Some(run) = run_record(run_id) {
+                        causes = super::causes::run_event_causes(&run).cloned();
                         ended.start_message = run.start_message;
                         ended.first_reply = run.first_reply.filter(|mid| {
                             cortexkit_role_llm_runner::step_events::valid_message_id(mid)
@@ -97,6 +99,7 @@ fn notices_with_references(
                     session.launch.agent.clone(),
                     session.launch.scope.clone(),
                 )
+                .with_causes(causes)
                 .of_run(run_id)
             })
         })

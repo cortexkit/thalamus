@@ -229,10 +229,21 @@ pub struct Registration {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "error", rename_all = "snake_case")]
 pub enum OpenSessionError {
-    NativePresetInvalid { module_id: String, preset: String },
-    NativeToolNameCollision { name: String },
-    NativeCatalogUnavailable { module_id: String },
-    NativeCatalogRefused { module_id: String, code: String },
+    NativePresetInvalid {
+        module_id: String,
+        preset: String,
+    },
+    NativeToolNameCollision {
+        name: String,
+    },
+    NativeCatalogUnavailable {
+        module_id: String,
+    },
+    NativeCatalogRefused {
+        module_id: String,
+        code: String,
+        causes: Vec<Value>,
+    },
     ScopeNotCarrier,
 }
 
@@ -1201,6 +1212,7 @@ pub(crate) async fn fetch_plan_catalog(
     // keeps its existing unavailable/refused distinction.
     let wire: Value = fetch_catalog_inner(provider, module_id, bind, scope, request, true).await?;
     let invalid = |field: &str| OpenSessionError::NativeCatalogRefused {
+        causes: Vec::new(),
         module_id: module_id.into(),
         code: field.into(),
     };
@@ -1335,6 +1347,7 @@ async fn fetch_catalog_inner<T: serde::de::DeserializeOwned>(
                 OpenSessionError::NativeCatalogRefused {
                     module_id: module_id.into(),
                     code,
+                    causes: Vec::new(),
                 }
             }
             outcome => {
@@ -1385,12 +1398,13 @@ async fn fetch_catalog_answer<T: serde::de::DeserializeOwned>(
         outcome @ Outcome::ProviderError { .. } if preserve_refusal => {
             tracing::warn!(target: "runner", module = module_id, preset = request.preset.as_deref().unwrap_or("-"),
                 outcome = %logged_outcome(&outcome), "a tool catalog was refused");
-            let Outcome::ProviderError { code, .. } = outcome else {
+            let Outcome::ProviderError { code, detail, .. } = outcome else {
                 unreachable!("matched above")
             };
             OpenSessionError::NativeCatalogRefused {
                 module_id: module_id.into(),
                 code,
+                causes: crate::runner::causes::origin_causes(&detail, module_id),
             }
         }
         outcome => {

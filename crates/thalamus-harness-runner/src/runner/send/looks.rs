@@ -30,7 +30,7 @@ impl Looks {
             Some((looked, why)) if looked == model => {
                 tracing::info!(target: "runner", provider = %model.provider, model = %model.id,
                     reason = why.code(), "a message is refused: no turn can run on its model");
-                Err(why.refusal(model))
+                Err(why.send_refusal(model))
             }
             _ => Ok(()),
         }

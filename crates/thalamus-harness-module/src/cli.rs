@@ -90,6 +90,14 @@ fn make_repair_hidden_pi_replies(args: Vec<OsString>) -> Command {
 /// A new command must add an entry with its own usage, or the help census fails.
 pub const COMMANDS: &[HelpCommand] = &[
     HelpCommand {
+        name: "--causes",
+        summary: "Print the module's cause list as JSON.",
+        synopsis: &["--causes"],
+        options: &[HELP_FLAG],
+        subcommands: &[],
+        make: |_| Command::Causes,
+    },
+    HelpCommand {
         name: "--manifest",
         summary: "Print the registration manifest as JSON (built-in defaults, no hosts started).",
         synopsis: &["--manifest"],
@@ -427,6 +435,7 @@ pub enum Command {
     Help,
     Version,
     MigrationChains,
+    Causes,
     Manifest,
     Run(PathBuf),
     /// `restore-install` and the arguments after it, which its own parser reads.
@@ -872,6 +881,7 @@ mod tests {
             vec!["--bad", "--version"],
             vec!["--manifest", "--bad"],
             vec!["--manifest", "--subc", "x"],
+            vec!["--causes", "--subc", "x"],
             vec!["--subc", "x", "--manifest"],
             vec!["--subc", "x", "--bad"],
             vec!["--subc"],
@@ -886,6 +896,7 @@ mod tests {
             ("-V", Command::Version),
             ("--migration-chains", Command::MigrationChains),
             ("--manifest", Command::Manifest),
+            ("--causes", Command::Causes),
             ("--help", Command::Help),
         ] {
             assert_eq!(parse([OsString::from(flag)]).unwrap(), expected);

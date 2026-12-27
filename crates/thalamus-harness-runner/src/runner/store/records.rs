@@ -619,7 +619,6 @@ impl Tx<'_> {
         object.remove("call_cursors");
         object.insert("calls_external".into(), json!(true));
         encoded(Kind::Run);
-        let raw = encode(&value)?;
         if value["state"]
             .as_str()
             .is_some_and(|state| !matches!(state, "pending" | "active"))
@@ -630,6 +629,9 @@ impl Tx<'_> {
             ).optional()?.unwrap_or_default();
             // Rewriting an already ended run is not another ending. Keep the first
             // transition's order, but use its final error if this transaction rewrites it.
+            if super::super::causes::enabled() && value.get("causes").is_none() {
+                super::super::causes::seal_run(self, id, &mut value);
+            }
             if previous
                 .as_deref()
                 .is_none_or(|state| matches!(state, "pending" | "active"))
@@ -657,6 +659,7 @@ impl Tx<'_> {
                 }
             }
         }
+        let raw = encode(&value)?;
         // The caller can hold a snapshot from before intake stored the first reply.
         // A later run-state write must not erase or replace that reference.
         self.tx.prepare_cached("INSERT INTO harness_runner_run(session_ref,run_id,seq,record,summary)

@@ -815,6 +815,7 @@ pub struct Selection {
     pub side_admission: bool,
     pub refused: Option<String>,
     refusal_reason: Option<String>,
+    refusal_causes: Vec<Value>,
     capacity: Option<CapacityRefusal>,
     /// The capacity wait is for a saved reset that is setting an account's usage limit
     /// back (`detail.waiting_for`). It only informs: the wait is the same as for a place.
@@ -851,14 +852,23 @@ pub struct RoutingSpendDenial {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_id: Option<String>,
     pub spend_limit: cortexkit_role_budget::SpendLimitReached,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) causes: Vec<Value>,
 }
 
 impl RoutingSpendDenial {
-    fn from_refusal(detail: &Value, question: Value, account_id: Option<String>) -> Option<Self> {
+    fn from_refusal(
+        detail: &Value,
+        question: Value,
+        account_id: Option<String>,
+        module: &str,
+    ) -> Option<Self> {
+        let (spend_limit, causes) = spend_limit_detail(detail, module)?;
         Some(Self {
             question,
             account_id,
-            spend_limit: serde_json::from_value(detail.clone()).ok()?,
+            spend_limit,
+            causes,
         })
     }
 
@@ -870,6 +880,16 @@ impl RoutingSpendDenial {
             "routing_code": crate::runner::spend_check::SPEND_LIMIT_ROUTING_CODE,
             "spend_limit": self.spend_limit})
     }
+}
+
+fn spend_limit_detail(
+    detail: &Value,
+    module: &str,
+) -> Option<(cortexkit_role_budget::SpendLimitReached, Vec<Value>)> {
+    let causes = crate::runner::causes::origin_causes(detail, module);
+    let mut detail = detail.clone();
+    detail.as_object_mut()?.remove("causes");
+    Some((serde_json::from_value(detail).ok()?, causes))
 }
 
 #[derive(Clone, Copy)]
@@ -1037,6 +1057,10 @@ pub(crate) fn request_uuid<const N: usize>(parts: [&str; N]) -> String {
 }
 
 impl Selection {
+    pub(crate) fn refusal_causes(&self) -> &[Value] {
+        &self.refusal_causes
+    }
+
     /// A selection that refused nothing, such as an earlier answer reused.
     pub(crate) fn of(admission: Admission) -> Self {
         Self {
@@ -1049,6 +1073,7 @@ impl Selection {
             side_admission: false,
             refused: None,
             refusal_reason: None,
+            refusal_causes: Vec::new(),
             capacity: None,
             saved_reset: false,
             waited: false,
@@ -1235,6 +1260,7 @@ pub(crate) enum AccountEvent {
         limit_window: Option<String>,
         /// Why, where an app has something of its own to say: [`placement_changed`].
         cause: Option<&'static str>,
+        origin_causes: Vec<Value>,
         /// The module kept the request from being sent. When it didn't (a host plugin
         /// that, given no account, sends on one of its own), whatever ends the run
         /// afterwards is not this refusal's doing.
@@ -1408,8 +1434,16 @@ impl AccountEvent {
         if let Some(code) = routing_code {
             error = error.with_routing_code(code);
         }
-        if let Self::Refused { cause, .. } = self {
+        if let Self::Refused {
+            cause,
+            origin_causes,
+            ..
+        } = self
+        {
             error.cause = cause.map(str::to_owned);
+            if !origin_causes.is_empty() {
+                error.detail = Some(json!({"causes": origin_causes}));
+            }
             if *cause == Some(SPENDING_PLACEMENT_CHANGED) {
                 error.message = "the spending limit was checked for another sign-in or a lower cost than this request has now; start the work again to check it anew".into();
             }
@@ -2002,6 +2036,7 @@ impl Relay {
                                 == cortexkit_role_llm_runner::errors::provider_codes::ACCOUNT_LIMIT_EXHAUSTED
                         }),
                         cause: placement_changed(code, selection.refusal_reason.as_deref()),
+                        origin_causes: selection.refusal_causes.clone(),
                         withheld,
                     })
                 }
@@ -2417,6 +2452,7 @@ impl Relay {
         let mut spend_card = false;
         let mut tier_sent = false;
         let mut question = None;
+        let mut refusal_causes = Vec::new();
         let result = tokio::time::timeout_at(deadline, async {
             let (module, capabilities) = self.provider.target().await.map_err(|why| match why {
                 Undiscovered::NoRouter => AccountForError::NoRouter,
@@ -2496,13 +2532,18 @@ impl Relay {
                 }
             }
             if let Err(AccountForError::Refused(body)) = &answer {
+                refusal_causes = crate::runner::causes::origin_causes(&body["detail"], &module);
                 if body["code"] == cortexkit_role_budget::SPEND_LIMIT_REACHED {
                     spend_card = body["detail"]["card_id"].is_string();
                     let account_id = self
                         .recorded_choice(session, run, provider, model)
                         .map(|(choice, _)| choice.account_id);
-                    spend_denial =
-                        RoutingSpendDenial::from_refusal(&body["detail"], params, account_id);
+                    spend_denial = RoutingSpendDenial::from_refusal(
+                        &body["detail"],
+                        params,
+                        account_id,
+                        &module,
+                    );
                 }
             }
             let answer = answer?;
@@ -2860,6 +2901,7 @@ impl Relay {
             side_admission,
             refused,
             refusal_reason,
+            refusal_causes,
             capacity,
             saved_reset,
             waited: false,

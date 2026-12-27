@@ -4,7 +4,7 @@ use cortexkit_role_routing::account_continue::ContinueAnswer;
 use rusqlite::{params, Connection};
 
 pub(crate) enum Reasked {
-    Denied(cortexkit_role_budget::SpendLimitReached),
+    Denied(cortexkit_role_budget::SpendLimitReached, Vec<Value>),
     /// Asking again would bring the same answer, so the paused run ends with this error.
     Ended(Box<cortexkit_role_llm_runner::run::RunError>),
     Chosen(Box<ReaskedChoice>),
@@ -168,15 +168,15 @@ impl Relay {
                     retry_after_secs: None,
                     limit_window: None,
                     cause: Some(cause),
+                    origin_causes: crate::runner::causes::origin_causes(detail, &module),
                     withheld: true,
                 };
                 return Some(Reasked::Ended(Box::new(refused.run_error())));
             }
             (code == cortexkit_role_budget::SPEND_LIMIT_REACHED)
                 .then(|| {
-                    serde_json::from_value(detail.clone())
-                        .ok()
-                        .map(Reasked::Denied)
+                    spend_limit_detail(detail, &module)
+                        .map(|(limit, causes)| Reasked::Denied(limit, causes))
                 })
                 .flatten()
         };

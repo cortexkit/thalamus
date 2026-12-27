@@ -46,6 +46,21 @@ impl ModelLogin {
 }
 
 impl ModelUnavailable {
+    fn cause(&self, provider: &str, model: &str) -> super::causes::RunnerCause {
+        use super::causes::{RunnerCause, Thing};
+        let provider = Thing(provider.into());
+        match self {
+            Self::NotSignedIn => RunnerCause::NoSignIn { provider },
+            Self::SignInEnded { .. } => RunnerCause::SignInEnded {
+                provider: Some(provider),
+            },
+            Self::Unknown => RunnerCause::ModelMissing {
+                model: Thing(model.into()),
+                provider: Some(provider),
+            },
+        }
+    }
+
     pub(super) fn code(&self) -> &'static str {
         match self {
             Self::NotSignedIn | Self::SignInEnded { .. } => errors::PROVIDER_NOT_SIGNED_IN,
@@ -79,12 +94,26 @@ impl ModelUnavailable {
         )
     }
 
+    pub(super) fn send_refusal(&self, model: &OpenModel) -> Refusal {
+        let refusal = self.refusal(model);
+        if super::causes::enabled() {
+            let provider = provider_names::fleet_provider(&model.provider);
+            refusal.with_cause(
+                self.cause(provider, &model.id),
+                Some(cortexkit_causes::Started::NO.into()),
+            )
+        } else {
+            refusal
+        }
+    }
+
     /// The end of a run on `model` whose message was accepted and never sent.
     fn run_error(self, model: &OpenModel) -> RunError {
         let provider = provider_names::fleet_provider(&model.provider);
         let words = self.words(provider, &model.id);
         let mut error = RunError::new("permanent", words, self.code()).with_provider(provider);
         error.detail = Some(Self::detail(provider, &model.id));
+        super::causes::set_unstarted_error(&mut error, self.cause(provider, &model.id));
         error
     }
 }
@@ -104,7 +133,7 @@ impl NamedBy {
     /// The refusal of a model that the host doesn't have.
     pub(super) fn unsupported(&self) -> Refusal {
         match self {
-            Self::Send(model) => ModelUnavailable::Unknown.refusal(model),
+            Self::Send(model) => ModelUnavailable::Unknown.send_refusal(model),
             Self::Plan => head_selection::plan_refusal(PlanModelProblem::UnsupportedModel),
             Self::Other => head_selection::start_model_refusal(),
         }

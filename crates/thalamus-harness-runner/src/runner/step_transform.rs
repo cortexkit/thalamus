@@ -182,7 +182,11 @@ fn declared(
             }
             tracing::warn!(target: "runner", %provider, %code, refusal_message = %message,
                 "a step-transform provider refused its declaration");
-            Err(refused(provider, &code, Some(&message), field))
+            let refusal = refused(provider, &code, Some(&message), field);
+            Err(match detail.as_ref() {
+                Some(detail) => refusal.with_origin_causes(detail, provider),
+                None => refusal,
+            })
         }
         Err(client::Error::Malformed) => Err(refused(provider, "invalid_answer", None, None)),
         Err(_) => Err(unavailable(provider)),

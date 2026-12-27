@@ -464,7 +464,7 @@ impl Runner {
             Ok(reply) => decide_reply(&question_mid, reply),
         };
         decided.reply.error =
-            ended_by.map(|why| fork_answer::ForkAskError::new(why.code, why.detail));
+            ended_by.map(|why| crate::runner::causes::ended_side_question(why, binding.harness()));
         let revoked = self.fork_answered(host, &fork, &request.ask_id, &run_id, &mut decided)?;
         drop(claim);
         // The fork was revoked (its caller dropped from the head's plan) while its question

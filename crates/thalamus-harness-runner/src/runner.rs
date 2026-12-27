@@ -16,6 +16,7 @@ pub mod billing;
 pub mod cache_policy;
 pub use cache_policy::claude_code_marker_ttl_ms;
 pub mod catalog_trust;
+pub mod causes;
 pub mod connection;
 pub mod effort_catalog;
 pub mod key_providers;
@@ -1921,12 +1922,13 @@ fn describe_contract(
 }
 
 /// A refusal: the `{code, message, detail?}` body of an ERROR frame.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct Refusal {
     pub code: String,
     pub message: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<Value>,
+    #[serde(skip)]
+    causes: Option<Box<causes::Entries>>,
 }
 impl Refusal {
     pub fn new(code: &str, message: &str, detail: Option<Value>) -> Self {
@@ -1934,6 +1936,7 @@ impl Refusal {
             code: code.into(),
             message: message.into(),
             detail,
+            causes: None,
         }
     }
     pub fn invalid(field: impl Into<String>) -> Self {
@@ -2599,6 +2602,8 @@ pub struct RunRecord {
     /// Internal run-ending diagnostics; not part of the published result shape.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_detail: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub causes: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_ceiling: Option<cortexkit_role_llm_runner::errors::ContextCeilingDetail>,
     #[serde(default)]
@@ -3924,7 +3929,24 @@ impl Runner {
                     refusal.detail = None;
                 }
             }
-            refusal
+            if causes::enabled()
+                && serde_json::from_slice::<Value>(body).is_ok_and(|request| {
+                    matches!(
+                        request["method"].as_str(),
+                        Some(
+                            ops::SESSION_SEND
+                                | ops::SESSION_RETRACT
+                                | ops::SESSION_FORK_PREPARE
+                                | ops::SESSION_FORK_ASK
+                                | "session.stop_all"
+                        )
+                    )
+                })
+            {
+                causes::send_refusal(refusal, binding.harness())
+            } else {
+                refusal
+            }
         })
     }
 

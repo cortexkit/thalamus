@@ -1515,6 +1515,7 @@ fn person_run(
         reason: None,
         error: None,
         end_detail: None,
+        causes: None,
         context_ceiling: None,
         calls: vec![],
         call_cursors: std::collections::BTreeMap::new(),

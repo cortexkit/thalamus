@@ -936,10 +936,6 @@ impl Runner {
         })
     }
 
-    pub async fn send(&self, binding: &Binding, params: Value) -> Result<Value, Refusal> {
-        self.send_inner(binding, params, false, false).await
-    }
-
     pub(crate) async fn send_provider_notice(
         &self,
         binding: &Binding,
@@ -1279,7 +1275,8 @@ impl Runner {
             }
         }
         self.check_program(&session_ref, &mut _guard, binding.harness(), live)
-            .await?;
+            .await
+            .map_err(super::causes::unrecorded_send)?;
         self.check_catalog_trust(
             &session_ref,
             &mut _guard,
@@ -1288,7 +1285,8 @@ impl Runner {
             &preflight.1,
             preflight.2.as_ref(),
         )
-        .await?;
+        .await
+        .map_err(super::causes::unrecorded_send)?;
         let uploads = self.send_uploads(&session_ref, record.is_some(), &object)?;
         // Catch-up can ingest host rows and waking a private host renews retention.
         // Neither should happen for a request local validation already refuses.
@@ -1373,7 +1371,8 @@ impl Runner {
                     errors::TOO_LARGE,
                     "the message and its attachments are too large for one delivery to the host",
                     Some(json!({"bytes": bytes, "limit": limit})),
-                ));
+                )
+                .with_start_proof(cortexkit_causes::Started::NO.into()));
             }
         }
         // A lineage past its retention is expired even before deletion finishes; a send
@@ -3644,6 +3643,7 @@ impl Runner {
                         reason: None,
                         error: Some(serde_json::to_value(error).expect("run error is JSON")),
                         end_detail: None,
+                        causes: None,
                         context_ceiling: None,
                         calls: vec![],
                         call_cursors: BTreeMap::new(),
@@ -3697,6 +3697,7 @@ impl Runner {
                         reason: None,
                         error: None,
                         end_detail: None,
+                        causes: None,
                         context_ceiling: None,
                         calls: vec![],
                         call_cursors: BTreeMap::new(),
@@ -4444,11 +4445,12 @@ impl Runner {
             )
             .await?;
         if run.refuses_limit && selection.refused.as_deref() == Some(super::spend_limit::REASON) {
-            let detail = selection
-                .spend_denial
-                .as_ref()
-                .map(|denial| &denial.spend_limit);
-            self.refuse_spend_before_handover(session_ref, session, run, detail)?;
+            self.refuse_spend_before_handover(
+                session_ref,
+                session,
+                run,
+                selection.spend_denial.as_ref(),
+            )?;
             return Ok(true);
         }
         // The plugin can reuse this admission without another routing answer.
@@ -4473,6 +4475,9 @@ impl Runner {
         )
         .with_reason(UNKNOWN_DECISION);
         error.provider = Some(provider);
+        if !selection.refusal_causes().is_empty() {
+            error.detail = Some(json!({"causes": selection.refusal_causes()}));
+        }
         let reason = cortexkit_role_llm_runner::send::REASON_ROUTING_REFUSED;
         self.end_run_before_delivery(session_ref, &run.run_id, reason, error)?;
         Ok(true)
@@ -4609,7 +4614,12 @@ pub(super) fn reply_for(
     handed: bool,
 ) -> Value {
     if matches!(send.state, SendState::Superseded | SendState::Expired) {
-        return json!({"state": if send.state == SendState::Superseded {"superseded"} else {"expired"}});
+        return super::causes::send_outcome(
+            send,
+            run,
+            harness,
+            json!({"state": if send.state == SendState::Superseded {"superseded"} else {"expired"}}),
+        );
     }
     // A send proved not to have landed and unable to land later: final, the same on
     // every read, with no `delivered` receipt. Its run id is
@@ -4630,7 +4640,12 @@ pub(super) fn reply_for(
         if send.first {
             reply = reply.with_baseline(baseline.clone());
         }
-        return serde_json::to_value(reply).expect("send reply is JSON");
+        return super::causes::send_outcome(
+            send,
+            run,
+            harness,
+            serde_json::to_value(reply).expect("send reply is JSON"),
+        );
     }
     if let Some(run) = run.filter(|run| run.restart_wait().is_some()) {
         let mut reply = SendReply::new("paused")
@@ -4731,7 +4746,12 @@ pub(super) fn reply_for(
             reply = reply.with_send_awaits((**wait).clone());
         }
     }
-    serde_json::to_value(reply).expect("send reply is JSON")
+    super::causes::send_outcome(
+        send,
+        run,
+        harness,
+        serde_json::to_value(reply).expect("send reply is JSON"),
+    )
 }
 
 #[cfg(test)]

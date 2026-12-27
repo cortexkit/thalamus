@@ -155,6 +155,16 @@ impl Notice {
             ..self
         }
     }
+
+    pub(crate) fn with_causes(mut self, causes: Option<Value>) -> Self {
+        if let Some(causes) = causes {
+            let mut body: Value = serde_json::from_str(&self.body).expect("event body is JSON");
+            body["causes"] = causes;
+            self.body = body.to_string();
+            self.digest = digest(self.body.as_bytes());
+        }
+        self
+    }
     pub fn subject(&self, account: &str) -> Result<String, Error> {
         self.subject_for(account, crate::MODULE_ID)
     }

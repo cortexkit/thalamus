@@ -1829,6 +1829,7 @@ impl Tx<'_> {
                 continue;
             }
             if event["event"] == "run_ended" {
+                super::causes::project_end_event(&self, &mut event);
                 super::subscribe::record_run_end(&mut self, std::slice::from_ref(&event))?;
                 // A reader that fetches late gets the run's last live words before its end.
                 event["_order"] = super::subscribe::production_clock().into();

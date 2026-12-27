@@ -34,6 +34,7 @@ fn run(args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), Error> {
             println!("{}", thalamus_harness_module::cli::migration_chains())
         }
         Command::Manifest => println!("{}", thalamus_harness_module::cli::printed_manifest()?),
+        Command::Causes => print!("{}", include_str!("../causes/thalamus-harness.json")),
         Command::Help => println!("{}", top_usage()),
         Command::RestoreInstall(args) => {
             std::process::exit(thalamus_harness_module::restore_install::run(args))

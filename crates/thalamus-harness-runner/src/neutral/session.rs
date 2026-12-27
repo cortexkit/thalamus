@@ -1159,6 +1159,7 @@ impl Compaction {
             false
         });
         stored.setup.render_failed = render_failed_declared == Some(true);
+        stored.setup.setup_refusal_causes = None;
         match &outcome {
             SetupOutcome::Ready => {
                 stored.setup.ready = true;
@@ -1172,6 +1173,12 @@ impl Compaction {
                     .insert(session_ref.to_owned(), (generation, stamped));
             }
             SetupOutcome::Refused(refusal) => {
+                if let Some(detail) = &refusal.detail {
+                    let causes = crate::runner::causes::origin_causes(detail, &facts.provider);
+                    if !causes.is_empty() {
+                        stored.setup.setup_refusal_causes = Some((facts.provider.clone(), causes));
+                    }
+                }
                 tracing::warn!(target: "runner", session_ref, provider = %facts.provider,
                     code = %refusal.code, "compaction setup refused");
                 stored.setup.ready = false;

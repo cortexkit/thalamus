@@ -745,6 +745,7 @@ fn hand_over_withdrawn(
                     reason: None,
                     error: None,
                     end_detail: None,
+                    causes: None,
                     context_ceiling: None,
                     calls: vec![],
                     call_cursors: BTreeMap::new(),

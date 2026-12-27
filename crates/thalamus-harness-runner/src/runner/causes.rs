@@ -1,0 +1,408 @@
+//! Facts common to both runners, independent of the host and the English error text.
+use super::Refusal;
+mod classify;
+pub(super) use classify::{run_cause, send_outcome, send_refusal};
+use cortexkit_causes::{Cause, Causes, Started, MAX_CAUSES};
+mod vocabulary;
+use serde::{Serialize, Serializer};
+use serde_json::Value;
+pub use vocabulary::{Content, FileKind, RunnerCause, Thing, Window};
+
+impl super::Runner {
+    pub async fn send(&self, binding: &super::Binding, params: Value) -> Result<Value, Refusal> {
+        self.send_inner(binding, params, false, false)
+            .await
+            .map_err(|refusal| send_refusal(refusal, binding.harness()))
+    }
+}
+
+const EMIT_CAUSES: bool = false;
+
+#[cfg(any(test, feature = "test-seams"))]
+tokio::task_local! { static CAUSES_FOR_TEST: (); }
+
+#[cfg(any(test, feature = "test-seams"))]
+pub async fn with_causes_for_test<F: std::future::Future>(test: F) -> F::Output {
+    CAUSES_FOR_TEST.scope((), test).await
+}
+
+pub(crate) fn enabled() -> bool {
+    #[cfg(any(test, feature = "test-seams"))]
+    if CAUSES_FOR_TEST.try_with(|_| ()).is_ok() {
+        return true;
+    }
+    EMIT_CAUSES
+}
+
+/// Keep the producer's typed cause separate from the untouched wire objects we forward.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Entries {
+    own: Option<Cause>,
+    origin: Vec<Value>,
+    proof: Option<Started>,
+}
+
+impl Entries {
+    fn new(cause: RunnerCause, started: Option<Started>) -> Self {
+        let mut cause = cause.entry();
+        cause.started = started.clone();
+        Self {
+            own: cause.check().ok().map(|()| cause),
+            origin: Vec::new(),
+            proof: started,
+        }
+    }
+
+    fn json(&self) -> Option<Value> {
+        let own = self.own.as_ref()?;
+        Some(Value::Array(
+            std::iter::once(own.to_json_value())
+                .chain(self.origin.iter().cloned())
+                .take(MAX_CAUSES)
+                .collect(),
+        ))
+    }
+}
+
+/// Validate only what a reader needs, then keep the original object, not its decoded view.
+pub(crate) fn origin_causes(detail: &Value, module: &str) -> Vec<Value> {
+    if !enabled() {
+        return Vec::new();
+    }
+    detail
+        .get("causes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            Causes::from_detail(&serde_json::json!({"causes": [entry]}))?;
+            let mut entry = entry.clone();
+            entry
+                .as_object_mut()?
+                .entry("module")
+                .or_insert_with(|| Value::String(module.into()));
+            Some(entry)
+        })
+        .take(MAX_CAUSES - 1)
+        .collect()
+}
+
+fn detail_with(detail: Option<&Value>, causes: Value) -> Option<Value> {
+    let mut detail = detail
+        .cloned()
+        .unwrap_or_else(|| Value::Object(Default::default()));
+    // Scalar legacy details have no room to add a member without changing their meaning.
+    detail.as_object_mut()?.insert("causes".into(), causes);
+    Some(detail)
+}
+
+/// A producer with proof that no request reached the model may seal its error here.
+pub(super) fn set_unstarted_error(
+    error: &mut cortexkit_role_llm_runner::run::RunError,
+    cause: RunnerCause,
+) {
+    if enabled() {
+        if let Some(detail) = Entries::new(cause, Some(Started::NO.into()))
+            .json()
+            .and_then(|list| detail_with(error.detail.as_ref(), list))
+        {
+            error.detail = Some(detail);
+        }
+    }
+}
+
+pub(crate) fn finish_run_error(error: &mut Value, cause: RunnerCause, started: Started) {
+    let mut entries = Entries::new(cause, Some(started));
+    if let Some(origin) = error.pointer("/detail/causes").and_then(Value::as_array) {
+        entries.origin = origin.clone();
+    }
+    if let Some(detail) = entries
+        .json()
+        .and_then(|list| detail_with(error.get("detail"), list))
+    {
+        error["detail"] = detail;
+    }
+}
+
+pub(super) fn project_run_causes(causes: Option<&Value>, out: &mut Value) {
+    if let Some(causes) = causes.filter(|_| enabled()) {
+        out["causes"] = causes.clone();
+    }
+}
+
+pub(super) fn project_end_event(tx: &super::store::Tx<'_>, event: &mut Value) {
+    if enabled() {
+        if let Some(id) = event["run_id"].as_str() {
+            if let Ok(Some(run)) = tx.run_state(id) {
+                project_run_causes(run_event_causes(&run), event);
+            }
+        }
+    }
+}
+
+pub(super) fn run_event_causes(run: &super::RunRecord) -> Option<&Value> {
+    if !enabled() {
+        return None;
+    }
+    match &run.error {
+        Some(error) if error["provider_code"] == "spend_limit_reached" => None,
+        Some(error) => error.pointer("/detail/causes"),
+        None => run.causes.as_ref(),
+    }
+}
+
+pub(super) fn published_error(mut error: Value) -> Value {
+    if (!enabled() || error["provider_code"] == "spend_limit_reached")
+        && error
+            .get_mut("detail")
+            .and_then(Value::as_object_mut)
+            .is_some_and(|detail| detail.remove("causes").is_some() && detail.is_empty())
+    {
+        error
+            .as_object_mut()
+            .expect("run error is an object")
+            .remove("detail");
+    }
+    error
+}
+
+impl Refusal {
+    pub fn with_cause(mut self, cause: RunnerCause, started: Option<Started>) -> Self {
+        let entries = self.causes.get_or_insert_with(Default::default);
+        let mut cause = cause.entry();
+        cause.started = started.or_else(|| entries.proof.clone());
+        entries.own = cause.check().ok().map(|()| cause);
+        self
+    }
+
+    pub(crate) fn with_origin_causes(mut self, detail: &Value, module: &str) -> Self {
+        let origin = origin_causes(detail, module);
+        if !origin.is_empty() {
+            self.causes.get_or_insert_with(Default::default).origin = origin;
+        }
+        self
+    }
+
+    /// `detail` with the causes in it, or none while there is nothing to add. A spending
+    /// refusal never gets any: released readers compare its detail as a whole.
+    fn detail_with_causes(&self) -> Option<Value> {
+        if !enabled() || self.code == "spend_limit_reached" {
+            return None;
+        }
+        detail_with(self.detail.as_ref(), self.causes.as_ref()?.json()?)
+    }
+
+    pub(super) fn with_start_proof(mut self, started: Started) -> Self {
+        if enabled() {
+            let entries = self.causes.get_or_insert_with(Default::default);
+            if let Some(cause) = &mut entries.own {
+                cause.started = Some(started.clone());
+            }
+            entries.proof = Some(started);
+        }
+        self
+    }
+}
+
+/// The error of a side question that was refused after a model request of it went out.
+pub(super) fn ended_side_question(
+    refusal: Refusal,
+    program: &str,
+) -> cortexkit_role_llm_runner::fork_answer::ForkAskError {
+    let refusal = send_refusal(refusal.with_start_proof(Started::YES.into()), program);
+    let detail = refusal.detail_with_causes().or(refusal.detail);
+    cortexkit_role_llm_runner::fork_answer::ForkAskError::new(refusal.code, detail)
+}
+
+pub(super) fn unrecorded_send(refusal: Refusal) -> Refusal {
+    refusal.with_start_proof(Started::NO.into())
+}
+
+/// Seal causes in the same transaction that stores the terminal run. Delivery is not
+/// proof of a model request; look for provider evidence or a provably unhanded send.
+pub(super) fn seal_run(tx: &super::store::Tx<'_>, id: &str, run: &mut Value) {
+    use super::{SendRecord, SessionRecord};
+    use thalamus_harness::ledger::ReceiptState;
+
+    let error = &run["error"];
+    if matches!(
+        error["provider_code"].as_str(),
+        Some("provider_not_signed_in" | "model_unknown")
+    ) && error
+        .pointer("/detail/causes/0/module")
+        .and_then(Value::as_str)
+        == Some("llm-runner")
+        && error
+            .pointer("/detail/causes/0/started")
+            .and_then(Value::as_str)
+            .is_some()
+    {
+        return;
+    }
+    // A terminal record can be rewritten by work that held an earlier snapshot of it.
+    // Keep the original proof when its state and reason haven't changed.
+    if let Some(previous) = tx.run_state::<super::RunRecord>(id).ok().flatten() {
+        if run["state"].as_str() == Some(previous.state.as_str())
+            && previous.reason.as_deref() == run["reason"].as_str()
+        {
+            if let Some(causes) = previous.causes.filter(|_| !error.is_object()) {
+                run["causes"] = causes;
+                return;
+            }
+            if let Some(mut past) = previous.error {
+                let earlier = remove_causes(&mut past);
+                let mut present = error.clone();
+                let carried = remove_causes(&mut present);
+                if past == present && (carried.is_none() || carried == earlier) {
+                    if let Some(detail) =
+                        earlier.and_then(|list| detail_with(error.get("detail"), list))
+                    {
+                        run["error"]["detail"] = detail;
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    let error = &run["error"];
+    let cause = if error.is_object() {
+        let session = tx.session::<SessionRecord>().ok().flatten();
+        run_cause(
+            error,
+            run.get("model"),
+            session.as_ref().map(|session| session.harness.as_str()),
+        )
+    } else {
+        let reason = run["reason"].as_str().or_else(|| run["state"].as_str());
+        reason
+            .and_then(|reason| run_cause(&serde_json::json!({"provider_code": reason}), None, None))
+    };
+    let Some(cause) = cause else {
+        return;
+    };
+    let usage = if let Some(lineage) = run["lineage"].as_str() {
+        tx.run_facts(lineage, id).ok().flatten()
+    } else {
+        None
+    };
+    let answered = error["status"]
+        .as_u64()
+        .is_some_and(|s| (100..=599).contains(&s));
+    let used = usage.is_some_and(|facts| {
+        facts.usage.input_tokens.unwrap_or_default() != 0
+            || facts.usage.output_tokens.unwrap_or_default() != 0
+    });
+    let never_handed = || -> rusqlite::Result<bool> {
+        if !run["started_at"].is_null()
+            || !run["start_message"].is_null()
+            || !run["first_reply"].is_null()
+        {
+            return Ok(false);
+        }
+        let Some(send_id) = run["send_id"].as_str() else {
+            return Ok(false);
+        };
+        let Some(send) = tx.send::<SendRecord>(send_id)? else {
+            return Ok(false);
+        };
+        // A replay can own a fresh delivery id even though an earlier attempt reached a host.
+        if send.redelivered
+            || send
+                .ordered
+                .as_ref()
+                .is_some_and(|order| order.requeued != 0)
+        {
+            return Ok(false);
+        }
+        let stem = send
+            .delivery_id
+            .strip_suffix(":start")
+            .or_else(|| send.delivery_id.strip_suffix(":join"))
+            .unwrap_or(&send.delivery_id);
+        if stem
+            .rsplit_once(':')
+            .is_some_and(|(_, tail)| tail.starts_with("again"))
+        {
+            return Ok(false);
+        }
+        let retained = tx.deliveries_under(stem)?;
+        let unhanded = |receipt: &thalamus_harness::ledger::Receipt| {
+            receipt.state == ReceiptState::Accepted
+                || (matches!(receipt.state, ReceiptState::NotSent { .. })
+                    && receipt.not_forwarded.is_some())
+        };
+        Ok(send.run_id == id
+            && tx
+                .delivery_receipt(&send.delivery_id)?
+                .as_ref()
+                .is_none_or(unhanded)
+            && retained.iter().all(unhanded))
+    };
+    let started = if answered || used {
+        Started::YES
+    } else if never_handed().unwrap_or(false) {
+        Started::NO
+    } else {
+        Started::UNKNOWN
+    };
+    if error.is_object() {
+        if matches!(cause, RunnerCause::MemoryUnavailable) {
+            if let Ok(Some(origin)) = tx.compaction_refusal_causes(error["provider"].as_str()) {
+                if let Some(detail) = detail_with(error.get("detail"), origin) {
+                    run["error"]["detail"] = detail;
+                }
+            }
+        }
+        finish_run_error(&mut run["error"], cause, started.into());
+    } else if let Some(causes) = Entries::new(cause, Some(started.into())).json() {
+        run["causes"] = causes;
+    }
+}
+
+fn remove_causes(error: &mut Value) -> Option<Value> {
+    let detail = error.get_mut("detail")?.as_object_mut()?;
+    let causes = detail.remove("causes")?;
+    if detail.is_empty() {
+        error.as_object_mut()?.remove("detail");
+    }
+    Some(causes)
+}
+
+impl super::store::Tx<'_> {
+    fn compaction_refusal_causes(&self, provider: Option<&str>) -> rusqlite::Result<Option<Value>> {
+        use rusqlite::OptionalExtension;
+        let Some(provider) = provider else {
+            return Ok(None);
+        };
+        let causes: Option<String> = self.tx.query_row(
+            "SELECT json_extract(setup,'$.setup_refusal_causes[1]') FROM runner_compaction_progress
+             WHERE session_ref=?1 AND json_extract(setup,'$.setup_refusal_causes[0]')=?2",
+            rusqlite::params![self.session_ref, provider],
+            |row| row.get(0),
+        ).optional()?;
+        Ok(causes.and_then(|raw| serde_json::from_str(&raw).ok()))
+    }
+}
+
+impl Serialize for Refusal {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Wire<'a> {
+            code: &'a str,
+            message: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            detail: Option<&'a Value>,
+        }
+
+        let enriched = self.detail_with_causes();
+        Wire {
+            code: &self.code,
+            message: &self.message,
+            detail: enriched.as_ref().or(self.detail.as_ref()),
+        }
+        .serialize(serializer)
+    }
+}
+
+#[cfg(test)]
+mod tests;

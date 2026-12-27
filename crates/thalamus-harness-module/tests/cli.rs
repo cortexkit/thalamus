@@ -169,6 +169,29 @@ fn the_module_has_one_identity() {
 }
 
 #[test]
+fn causes_print_the_published_bytes_without_opening_state() {
+    let binary = ckdev_binary(env!("CARGO_BIN_EXE_ck-thalamus-harness"));
+    let empty = tempfile::tempdir().unwrap();
+    let output = Command::new(binary)
+        .arg("--causes")
+        .current_dir(empty.path())
+        .env("XDG_DATA_HOME", empty.path())
+        .env("XDG_CONFIG_HOME", empty.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        output.stdout,
+        include_bytes!("../causes/thalamus-harness.json")
+    );
+    assert!(empty.path().read_dir().unwrap().next().is_none());
+}
+
+#[test]
 fn version_and_migration_chains_are_offline() {
     let binary = ckdev_binary(env!("CARGO_BIN_EXE_ck-thalamus-harness"));
     let output = Command::new(&binary).arg("--version").output().unwrap();

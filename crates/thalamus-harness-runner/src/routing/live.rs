@@ -505,6 +505,11 @@ impl Live {
             timeout: TIMEOUT,
             ..CallOptions::default()
         };
+        if method == "route.account_for" && crate::runner::causes::enabled() {
+            options = options
+                .with_consumer_capability("causes/v1")
+                .expect("a static capability");
+        }
         if self.names_final_refusals {
             options = options
                 .with_consumer_capability(ENDS_ON_FINAL_REFUSAL)

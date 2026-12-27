@@ -267,6 +267,13 @@ impl<'a> SpendPauseRef<'a> {
         }
     }
 
+    pub(super) fn origin_causes(&self) -> &'a [Value] {
+        match self {
+            Self::Routing(pause) => &pause.denial.causes,
+            Self::Verdict(_) => &[],
+        }
+    }
+
     pub(super) fn refusal(&self) -> Value {
         match self {
             Self::Routing(pause) => pause.denial.refusal(),
@@ -357,7 +364,8 @@ impl Runner {
         pause: SpendPause,
     ) -> rusqlite::Result<Stop> {
         if run.refuses_limit {
-            self.end_at_spend_limit_in(tx, run, Some(pause.as_ref().limit()))?;
+            let pause = pause.as_ref();
+            self.end_at_spend_limit_in(tx, run, Some(pause.limit()), pause.origin_causes())?;
             return Ok(Stop::RunEnded);
         }
         let detail = pause.as_ref().limit().clone();

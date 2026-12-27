@@ -309,6 +309,9 @@ impl Runner {
                         let detail = pause.as_ref().limit().clone();
                         restart.update_spend_pause(pause);
                         self.publish_spend_pause_in(tx, &run, detail)?;
+                    } else if pause.as_ref().origin_causes() != previous.origin_causes() {
+                        restart.update_spend_pause(pause);
+                        tx.put_run_state(&run.run_id, &run)?;
                     } else if selection_settled {
                         tx.put_run_state(&run.run_id, &run)?;
                     }
@@ -600,8 +603,11 @@ async fn ask(
             {
                 Some(Reasked::Chosen(choice)) => Answer::Routing(choice),
                 Some(Reasked::Ended(error)) => Answer::Ended(error),
-                Some(Reasked::Denied(spend_limit)) => {
+                Some(Reasked::Denied(spend_limit, causes)) => {
                     let mut pause = pause.clone();
+                    if !causes.is_empty() || pause.denial.spend_limit != spend_limit {
+                        pause.denial.causes = causes;
+                    }
                     pause.denial.spend_limit = spend_limit;
                     Answer::Denied(SpendPause::Routing(pause))
                 }

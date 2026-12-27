@@ -52,7 +52,7 @@ impl Runner {
         session_ref: &str,
         session: &SessionRecord,
         asked: &RunRecord,
-        detail: Option<&SpendLimitReached>,
+        denial: Option<&crate::routing::RoutingSpendDenial>,
     ) -> Result<(), Refusal> {
         let ledger = self
             .ledger
@@ -88,7 +88,12 @@ impl Runner {
             }
             super::events::mark_not_delivered(&mut send, REASON);
             tx.put_send(&send.send_id, &send)?;
-            self.end_at_spend_limit_in(tx, &mut run, detail)?;
+            self.end_at_spend_limit_in(
+                tx,
+                &mut run,
+                denial.map(|denial| &denial.spend_limit),
+                denial.map_or(&[], |denial| denial.causes.as_slice()),
+            )?;
             Ok(Some(retired))
         })?;
         drop(ledger);
@@ -103,9 +108,13 @@ impl Runner {
         tx: &mut store::Tx<'_>,
         run: &mut RunRecord,
         detail: Option<&SpendLimitReached>,
+        origin_causes: &[Value],
     ) -> rusqlite::Result<()> {
         let mut error = RunError::new("permanent", "the spending limit was reached", REASON);
         error.detail = detail.map(|detail| json!(detail));
+        if super::causes::enabled() && !origin_causes.is_empty() {
+            error.detail.get_or_insert_with(|| json!({}))["causes"] = json!(origin_causes);
+        }
         run.state = "error".into();
         run.reason = None;
         run.error = Some(json!(error));

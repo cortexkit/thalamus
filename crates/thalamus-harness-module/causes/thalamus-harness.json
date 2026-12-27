@@ -1,0 +1,564 @@
+{
+  "schema": "cortexkit.causes/v1",
+  "owner": "thalamus-harness",
+  "causes": [
+    {
+      "code": "backup_waits",
+      "group": "wait",
+      "about": "Some chats haven't been backed up for more than an hour. It's tried again by itself.",
+      "values": [
+        {
+          "name": "chats",
+          "type": "count",
+          "optional": true
+        },
+        {
+          "name": "since",
+          "type": "time",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "bus_not_reachable",
+      "group": "connection",
+      "about": "No connection to the Message Bus. Chats go on, but news about them may arrive late."
+    },
+    {
+      "code": "cleanup_waits",
+      "group": "wait",
+      "about": "Deleted chats aren't removed yet from an agent program's own store. It's tried again by itself.",
+      "values": [
+        {
+          "name": "program",
+          "type": "thing",
+          "of": "program",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "clock_wrong",
+      "group": "settings",
+      "about": "The clock of the computer seems to be wrong. The person sets it.",
+      "values": [
+        {
+          "name": "shown",
+          "type": "time"
+        }
+      ]
+    },
+    {
+      "code": "company_forbids",
+      "group": "permission",
+      "about": "Rules of the company on this computer forbid what CortexKit needs for this program. Whoever manages the computer can change them.",
+      "values": [
+        {
+          "name": "program",
+          "type": "thing",
+          "of": "program"
+        },
+        {
+          "name": "rule",
+          "type": "name",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "data_from_much_older",
+      "group": "update",
+      "about": "The chats come from a version that is too old for this one. The person installs a version in between first."
+    },
+    {
+      "code": "data_not_open",
+      "group": "wait",
+      "about": "The chats aren't open yet, or are being changed for a new version."
+    },
+    {
+      "code": "download_damaged",
+      "group": "connection",
+      "about": "What was downloaded isn't the tested file, so it wasn't used. The person tries again.",
+      "values": [
+        {
+          "name": "program",
+          "type": "thing",
+          "of": "program"
+        }
+      ]
+    },
+    {
+      "code": "download_failed",
+      "group": "connection",
+      "about": "The program couldn't be downloaded. The person checks the connection and tries again.",
+      "values": [
+        {
+          "name": "program",
+          "type": "thing",
+          "of": "program"
+        }
+      ]
+    },
+    {
+      "code": "events_not_kept",
+      "group": "defect",
+      "about": "Something that an agent program reported wasn't recorded."
+    },
+    {
+      "code": "extension_not_loaded",
+      "group": "defect",
+      "about": "A part of CortexKit inside an agent program couldn't be loaded.",
+      "values": [
+        {
+          "name": "program",
+          "type": "thing",
+          "of": "program",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "folder_closed",
+      "group": "disk",
+      "about": "The account of the person may not open the data folder. The person gives it the rights.",
+      "values": [
+        {
+          "name": "folder",
+          "type": "name"
+        }
+      ]
+    },
+    {
+      "code": "install_already_running",
+      "group": "wait",
+      "about": "This program is being installed or removed already.",
+      "values": [
+        {
+          "name": "program",
+          "type": "thing",
+          "of": "program"
+        }
+      ]
+    },
+    {
+      "code": "install_folder_unsafe",
+      "group": "permission",
+      "about": "Others may write into the folder for installed programs, so CortexKit doesn't use it.",
+      "values": [
+        {
+          "name": "folder",
+          "type": "name"
+        }
+      ]
+    },
+    {
+      "code": "install_records_damaged",
+      "group": "disk",
+      "about": "CortexKit's records of what it has installed are damaged."
+    },
+    {
+      "code": "install_took_too_long",
+      "group": "wait",
+      "about": "The installation took too long and was stopped. The person tries again.",
+      "values": [
+        {
+          "name": "program",
+          "type": "thing",
+          "of": "program"
+        }
+      ]
+    },
+    {
+      "code": "installation_damaged",
+      "group": "defect",
+      "about": "A part of the installation of Third-Party Harnesses is missing or changed. The person installs it again."
+    },
+    {
+      "code": "login_part_failed",
+      "group": "sign_in",
+      "about": "An agent program couldn't sign in at a provider.",
+      "values": [
+        {
+          "name": "program",
+          "type": "thing",
+          "of": "program"
+        },
+        {
+          "name": "provider",
+          "type": "thing",
+          "of": "provider",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "machine_settings_in_way",
+      "group": "settings",
+      "about": "Settings for the whole computer would change how the program runs, so CortexKit doesn't start it. The person moves the file away.",
+      "values": [
+        {
+          "name": "program",
+          "type": "thing",
+          "of": "program"
+        },
+        {
+          "name": "file",
+          "type": "name"
+        }
+      ]
+    },
+    {
+      "code": "moved_chats_differ",
+      "group": "defect",
+      "about": "The history of some moved chats differs from what was sent, so they stay closed.",
+      "values": [
+        {
+          "name": "chats",
+          "type": "count",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "newer_cortexkit_needed",
+      "group": "update",
+      "about": "The tested version needs a newer CortexKit. The person updates it.",
+      "values": [
+        {
+          "name": "program",
+          "type": "thing",
+          "of": "program",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "older_programs_running",
+      "group": "wait",
+      "about": "Agents that another version started are still running. It goes on by itself when they have ended."
+    },
+    {
+      "code": "others_can_read",
+      "group": "permission",
+      "about": "Other accounts on this computer can read the data. The person closes the folder for them.",
+      "values": [
+        {
+          "name": "folder",
+          "type": "name"
+        }
+      ]
+    },
+    {
+      "code": "pi_from_npm_needed",
+      "group": "not_found",
+      "about": "CortexKit uses the Pi that the person installs with npm, and there is none. The value is the command to type.",
+      "values": [
+        {
+          "name": "command",
+          "type": "name"
+        }
+      ]
+    },
+    {
+      "code": "program_does_not_start",
+      "group": "other",
+      "about": "The program is there but doesn't start.",
+      "values": [
+        {
+          "name": "program",
+          "type": "thing",
+          "of": "program"
+        }
+      ]
+    },
+    {
+      "code": "program_has_fault",
+      "group": "update",
+      "about": "This version of the program has a fault that is known. The person installs another one.",
+      "values": [
+        {
+          "name": "program",
+          "type": "thing",
+          "of": "program"
+        },
+        {
+          "name": "version",
+          "type": "name"
+        }
+      ]
+    },
+    {
+      "code": "program_in_use",
+      "group": "wait",
+      "about": "Chats use the program now, so it can't be removed yet.",
+      "values": [
+        {
+          "name": "program",
+          "type": "thing",
+          "of": "program"
+        }
+      ]
+    },
+    {
+      "code": "program_incomplete",
+      "group": "not_found",
+      "about": "Files of the installed program are missing or changed. The person installs it again.",
+      "values": [
+        {
+          "name": "program",
+          "type": "thing",
+          "of": "program"
+        }
+      ]
+    },
+    {
+      "code": "program_missing",
+      "group": "not_found",
+      "about": "The program isn't installed on this computer. The person installs it.",
+      "values": [
+        {
+          "name": "program",
+          "type": "thing",
+          "of": "program"
+        }
+      ]
+    },
+    {
+      "code": "program_missing_for_chats",
+      "group": "not_found",
+      "about": "There are chats of this program, and it isn't installed, so they can't start.",
+      "values": [
+        {
+          "name": "program",
+          "type": "thing",
+          "of": "program"
+        }
+      ]
+    },
+    {
+      "code": "program_missing_for_plan",
+      "group": "not_found",
+      "about": "The person is signed in with a plan that only this program can use, and it isn't installed.",
+      "values": [
+        {
+          "name": "program",
+          "type": "thing",
+          "of": "program"
+        },
+        {
+          "name": "provider",
+          "type": "thing",
+          "of": "provider",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "program_not_for_system",
+      "group": "not_found",
+      "about": "The program doesn't exist for this kind of computer.",
+      "values": [
+        {
+          "name": "program",
+          "type": "thing",
+          "of": "program"
+        }
+      ]
+    },
+    {
+      "code": "program_not_offered",
+      "group": "not_found",
+      "about": "CortexKit has no tested version of this program to install.",
+      "values": [
+        {
+          "name": "program",
+          "type": "thing",
+          "of": "program"
+        }
+      ]
+    },
+    {
+      "code": "program_not_ready",
+      "group": "wait",
+      "about": "One of the agent programs doesn't run yet. It's tried again by itself.",
+      "values": [
+        {
+          "name": "program",
+          "type": "thing",
+          "of": "program",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "program_silent",
+      "group": "other",
+      "about": "An agent program says nothing any more in one or more chats that are at work. The person may stop them.",
+      "values": [
+        {
+          "name": "program",
+          "type": "thing",
+          "of": "program",
+          "optional": true
+        },
+        {
+          "name": "chats",
+          "type": "count"
+        }
+      ]
+    },
+    {
+      "code": "program_switched_off",
+      "group": "settings",
+      "about": "The program is switched off in the settings.",
+      "values": [
+        {
+          "name": "program",
+          "type": "thing",
+          "of": "program"
+        }
+      ]
+    },
+    {
+      "code": "program_too_old",
+      "group": "update",
+      "about": "The installed program is older than what CortexKit can work with. The person updates it.",
+      "values": [
+        {
+          "name": "program",
+          "type": "thing",
+          "of": "program"
+        },
+        {
+          "name": "version",
+          "type": "name",
+          "optional": true
+        },
+        {
+          "name": "needed",
+          "type": "name",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "restore_unfinished",
+      "group": "other",
+      "about": "A restore from the backup stopped halfway. The person starts the same restore again. No chat is lost."
+    },
+    {
+      "code": "restored_chats_unread",
+      "group": "disk",
+      "about": "The history of some chats from a backup can't be read, so nobody can write in them.",
+      "values": [
+        {
+          "name": "chats",
+          "type": "count",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "service_not_connected",
+      "group": "connection",
+      "about": "No connection to the CortexKit service. It comes back by itself."
+    },
+    {
+      "code": "service_too_old",
+      "group": "update",
+      "about": "The CortexKit service lacks something that this version needs. The person updates CortexKit."
+    },
+    {
+      "code": "setting_unusable",
+      "group": "settings",
+      "about": "A setting has a value that can't be used. Until it's corrected, nothing starts, or the defaults count, or only that part is left out.",
+      "values": [
+        {
+          "name": "setting",
+          "type": "name",
+          "optional": true
+        },
+        {
+          "name": "effect",
+          "type": "choice",
+          "options": [
+            "not_started",
+            "defaults",
+            "part_left_out"
+          ]
+        }
+      ]
+    },
+    {
+      "code": "settings_not_approved",
+      "group": "settings",
+      "about": "The person hasn't approved the settings on this computer yet, so the defaults count. They approve them in Alfonso or with `ck config apply`."
+    },
+    {
+      "code": "start_failed",
+      "group": "defect",
+      "about": "The start failed inside, and is tried again by itself."
+    },
+    {
+      "code": "start_unclear",
+      "group": "other",
+      "about": "The start doesn't go on, and the reason couldn't be found out."
+    },
+    {
+      "code": "steps_refused",
+      "group": "other",
+      "about": "Some chats have refused to go on several times.",
+      "values": [
+        {
+          "name": "chats",
+          "type": "count",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "usage_records_closed",
+      "group": "disk",
+      "about": "The records of what calls cost can't be read or written. Costs may be missing meanwhile.",
+      "values": [
+        {
+          "name": "program",
+          "type": "thing",
+          "of": "program",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "usage_reports_wait",
+      "group": "wait",
+      "about": "Reports about accounts wait for AI Model Routing. They're sent later by themselves."
+    },
+    {
+      "code": "vault_not_answering",
+      "group": "vault_locked",
+      "about": "The start waits for the Credential Vault. The person unlocks it if it is locked."
+    },
+    {
+      "code": "version_list_damaged",
+      "group": "defect",
+      "about": "CortexKit's list of tested versions can't be trusted. Nothing is installed from it."
+    },
+    {
+      "code": "version_list_missing",
+      "group": "connection",
+      "about": "There's no list of tested versions yet, because it couldn't be fetched."
+    },
+    {
+      "code": "version_list_old",
+      "group": "connection",
+      "about": "CortexKit's list of tested versions has run out, and no newer one could be fetched. The person tries again later.",
+      "values": [
+        {
+          "name": "since",
+          "type": "time"
+        }
+      ]
+    }
+  ]
+}
