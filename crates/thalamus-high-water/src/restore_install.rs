@@ -55,6 +55,11 @@ use std::sync::Arc;
 
 pub mod command;
 mod placing;
+pub mod progress;
+
+#[cfg(test)]
+#[path = "restore_install/restore_contract_tests.rs"]
+mod contract_tests;
 
 use cortexkit_store::{
     acquire_store_lease, Isolation, Migration, RemovalsHandler, SqliteOpenOptions, SqliteStore,
@@ -64,6 +69,10 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
 pub use crate::sidecar::FileId;
 use crate::sidecar::SIDECAR_FILE;
+
+/// Present in the data directory while a restore whose undo folder the caller named
+/// (outside `restore-undo/`) is exchanging files: names that undo folder.
+pub const EXTERNAL_UNDO_FILE: &str = "restore-external-undo.json";
 
 /// The subcommand both binaries answer to.
 pub const SUBCOMMAND: &str = "restore-install";
@@ -252,6 +261,9 @@ pub struct Backup {
     pub replace: bool,
     /// Do everything but the placement, and leave no trace of it.
     pub check: bool,
+    /// A caller's empty folder for this restore's undo files and staging, instead of
+    /// making a folder under `restore-undo/`.
+    pub undo_dir: Option<PathBuf>,
 }
 
 /// What a run learned on its way, also one that is then refused.
@@ -283,6 +295,14 @@ pub enum Refusal {
         recorded: u32,
         chain: u32,
     },
+    /// An entry's declared format number is above what this program reads.
+    FormatAhead {
+        name: String,
+        recorded: u64,
+        readable: u64,
+    },
+    /// `--run` was passed, which asks the service about a run this build cannot ask yet.
+    RunUnknown,
     /// The copy has applied more journaled removals than the live journal holds: it
     /// is newer than the journal beside the live store, so that journal cannot be the
     /// one the copy was written with.
@@ -358,6 +378,8 @@ impl Refusal {
             Self::ForeignStore(_) => "foreign-store",
             Self::StoreBeforeSquashPoint(_) => "store_before_squash_point",
             Self::NamespaceAhead { .. } => "namespace-ahead",
+            Self::FormatAhead { .. } => "format-ahead",
+            Self::RunUnknown => "run_unknown",
             Self::CopyAheadOfRemovals { .. } => "copy-ahead-of-removals",
             Self::RemovalsJournalMissing { .. } => "removals-journal-missing",
             Self::RemovalsJournalUnreadable(_) => "removals-journal-unreadable",
@@ -400,6 +422,18 @@ impl fmt::Display for Refusal {
             Self::NamespaceAhead { namespace, recorded, chain } => write!(
                 f,
                 "namespace {namespace} is at version {recorded}, but this binary's chain ends at {chain}"
+            ),
+            Self::FormatAhead {
+                name,
+                recorded,
+                readable,
+            } => write!(
+                f,
+                "format {name} is at version {recorded}, but this binary reads up to {readable}"
+            ),
+            Self::RunUnknown => write!(
+                f,
+                "this program cannot ask the service about a restore run yet"
             ),
             Self::CopyAheadOfRemovals { journal_seq, copy_seq } => write!(
                 f,
@@ -627,7 +661,15 @@ pub fn install_with_marker(
     fault: Fault,
     marker: impl FnOnce(&Path) -> Result<Option<Vec<u8>>, Refusal>,
 ) -> Result<Placed, Refusal> {
-    let placed = run(module, request, None, &mut Seen::default(), fault, marker)?;
+    let placed = run(
+        module,
+        request,
+        None,
+        &mut Seen::default(),
+        fault,
+        &progress::silent(),
+        marker,
+    )?;
     Ok(placed.expect("only a trial run places nothing"))
 }
 
@@ -649,9 +691,10 @@ pub fn restore(
     backup: &Backup,
     seen: &mut Seen,
     fault: Fault,
+    reporter: &progress::SharedReporter,
     marker: impl FnOnce(&Path) -> Result<Option<Vec<u8>>, Refusal>,
 ) -> Result<Option<Placed>, Refusal> {
-    run(module, request, Some(backup), seen, fault, marker)
+    run(module, request, Some(backup), seen, fault, reporter, marker)
 }
 
 fn run(
@@ -660,6 +703,7 @@ fn run(
     backup: Option<&Backup>,
     seen: &mut Seen,
     fault: Fault,
+    reporter: &progress::SharedReporter,
     marker: impl FnOnce(&Path) -> Result<Option<Vec<u8>>, Refusal>,
 ) -> Result<Option<Placed>, Refusal> {
     let dir = &request.into;
@@ -667,7 +711,7 @@ fn run(
 
     // The restored files on their own. Nothing here touches the live directory, so a
     // refusal leaves it exactly as it was, the lease file included.
-    let restored = check_restored(module, &request.scratch, &live)?;
+    let restored = check_restored(module, &request.scratch, &live, reporter)?;
     if let Some(backup) = backup {
         if let (Some(payer), Some(companion)) = (&backup.payer, &module.payer) {
             check_companion(
@@ -675,6 +719,7 @@ fn run(
                 companion,
                 payer,
                 &dir.join(PAYER_DIR).join(PAYER_FILE),
+                reporter,
             )?;
         }
         seen.comes_back = count_chats(module, open_read_only(&request.scratch), true);
@@ -694,7 +739,7 @@ fn run(
     if backup.is_some_and(|backup| backup.check) {
         placing::refuse_interrupted(dir)?;
     } else {
-        placing::recover(module.binary, dir)?;
+        placing::recover(module.binary, dir, None)?;
     }
     let found = look_at_live(module, &descriptor, dir)?;
     let scope = match backup {
@@ -714,14 +759,21 @@ fn run(
         }
     };
 
-    let undo = create_undo_dir(dir)?;
+    let caller_undo = backup.and_then(|backup| backup.undo_dir.as_deref());
+    let undo = match caller_undo {
+        Some(folder) => {
+            validate_caller_undo(folder)?;
+            folder.to_path_buf()
+        }
+        None => create_undo_dir(dir)?,
+    };
     let staged = (|| {
         let incoming = undo.join(placing::INCOMING_DIR);
         create_private_dir(&incoming)?;
         // The journal that the copy is checked against is the one it will be placed with.
         let journal = if scope.removals || scope.whole {
             if let Some(from) = backup.and_then(|backup| backup.removals.as_ref()) {
-                copy_tree(from, &incoming.join(REMOVALS_DIR), &[])?;
+                copy_tree(from, &incoming.join(REMOVALS_DIR), &[], reporter)?;
             }
             let beside = descriptor_at(&descriptor, &incoming.join("lease-of-the-check.db"));
             Some(take_lease(&beside)?)
@@ -730,16 +782,16 @@ fn run(
         };
         let store = incoming.join(STORE_FILE);
         let journal = journal.as_ref().unwrap_or(&lease);
-        stage(module, journal, &request.scratch, &store, dir)?;
+        stage(module, journal, &request.scratch, &store, dir, reporter)?;
         if let Some(backup) = backup {
             // Counted again: the removals journal may have taken chats out of the copy.
             seen.comes_back = count_chats(module, open_read_only(&store), true);
             if let Some(from) = &backup.closed_history {
-                stage_tree(&store, from, module.closed_history_local)?;
+                stage_tree_with(&store, from, module.closed_history_local, reporter)?;
             }
             if let Some(from) = backup.payer.as_ref().filter(|_| scope.payer || scope.whole) {
                 create_private_dir(&incoming.join(PAYER_DIR))?;
-                copy_file(from, &incoming.join(PAYER_DIR).join(PAYER_FILE))?;
+                copy_file(from, &incoming.join(PAYER_DIR).join(PAYER_FILE), reporter)?;
                 sync_dir(&incoming.join(PAYER_DIR))?;
             }
         }
@@ -752,7 +804,11 @@ fn run(
     let incoming = match staged {
         Ok(incoming) if !backup.is_some_and(|backup| backup.check) => incoming,
         done => {
-            discard_undo_dir(dir, &undo);
+            if caller_undo.is_some() {
+                placing::clean_incoming(&undo);
+            } else {
+                discard_undo_dir(dir, &undo);
+            }
             return done.map(|_| None);
         }
     };
@@ -767,7 +823,19 @@ fn run(
         .collect();
     let mut plan = placing::Plan::new(dir, &leaving, &incoming, None);
     plan.kept_for = found.id.map(|(id, _)| id).filter(|_| !scope.whole);
-    placing::place(dir, &undo, &plan, fault)?;
+    if let Some(folder) = caller_undo {
+        placing::write_caller(folder)?;
+        placing::write_pointer(dir, folder)?;
+    }
+    let exchanged = placing::place(dir, &undo, &plan, fault);
+    match &exchanged {
+        Ok(())
+        | Err(Refusal::PlaceFailed {
+            rolled_back: true, ..
+        }) => placing::clear_pointer(dir),
+        Err(_) => {}
+    }
+    exchanged?;
     Ok(Some(placed(dir, undo, plan, found.unreadable)))
 }
 
@@ -815,7 +883,33 @@ pub(crate) fn tree_size(path: &Path, leave: &[&str]) -> std::io::Result<u64> {
 /// command can settle it. The files may be missing then. A module that makes new ones instead
 /// loses sight of the chats, and the command refuses to go on over them.
 pub fn is_interrupted(dir: &Path) -> bool {
-    !placing::interrupted(dir).is_empty()
+    if !placing::interrupted(dir).is_empty() {
+        return true;
+    }
+    match placing::read_pointer(dir) {
+        None => false,
+        Some(Err(_)) => true,
+        Some(Ok(external)) => {
+            if placing::present(&external.join(PLACING_FILE)) {
+                return true;
+            }
+            match fs::metadata(&external) {
+                Ok(meta) if meta.is_dir() => false,
+                Ok(_) => {
+                    placing::note_lost_external(dir, &external, "is not a folder");
+                    true
+                }
+                Err(error) => {
+                    placing::note_lost_external(
+                        dir,
+                        &external,
+                        &format!("cannot be read ({error})"),
+                    );
+                    true
+                }
+            }
+        }
+    }
 }
 
 fn placed(dir: &Path, undo: PathBuf, plan: placing::Plan, unreadable: Option<String>) -> Placed {
@@ -828,61 +922,72 @@ fn placed(dir: &Path, undo: PathBuf, plan: placing::Plan, unreadable: Option<Str
     }
 }
 
+/// What `restore --undo` did.
+#[derive(Debug)]
+pub enum UndoOutcome {
+    /// Earlier files are in place again, and what replaced them is in `Placed::undo`.
+    Undone(Placed),
+    /// A caller's undo folder held nothing that was exchanged (or already went back).
+    Nothing,
+}
+
 /// Go back to the files that the undo folder `folder` of an earlier placement holds: they
 /// change places with what is there now, which gets an undo folder of its own. For a module
 /// that isn't well after a restore, so the copies themselves are not judged here.
+///
+/// Never opens the files that are in place in `dir`: the module may have converted them
+/// since, and `--undo` only moves files.
 pub fn undo(
     module: &Module<'_>,
     dir: &Path,
     folder: &Path,
     seen: &mut Seen,
     fault: Fault,
-) -> Result<Placed, Refusal> {
+) -> Result<UndoOutcome, Refusal> {
     let live = dir.join(STORE_FILE);
     if !dir.is_dir() {
         return Err(Refusal::UndoFolderUnknown(folder.into()));
     }
-    let owner = [&live, &folder.join(STORE_FILE)]
-        .into_iter()
-        .filter(|path| path.is_file())
-        .find_map(|path| read_live(path).ok().and_then(|(owner, _)| owner));
+    let owner = read_live(&folder.join(STORE_FILE))
+        .ok()
+        .and_then(|(owner, _)| owner);
     let descriptor = descriptor(module, owner, &live);
     let _lease = take_lease(&descriptor)?;
     if let Some(check_placement) = module.check_placement {
         check_placement(dir)?;
     }
-    let completed = placing::recover(module.binary, dir)?;
+    if !placing::in_undo_root(dir, folder) {
+        return undo_external(module, dir, folder, seen, fault);
+    }
+
+    let completed = placing::recover(module.binary, dir, None)?;
     let count = |path: &Path| match path.exists() {
-        true => count_chats(module, open_live(path), false),
+        true => count_chats(module, open_read_only(path), false),
         false => Some(0),
     };
     // The run before this one was cut off right after its last rename: it is done.
     let done = completed.into_iter().find(|(_, plan)| {
-        plan.takes_back.is_some()
-            && plan.takes_back.as_deref().map(OsStr::new) == folder.file_name()
+        let Some(takes) = plan.takes_back.as_deref() else {
+            return false;
+        };
+        if Path::new(takes).is_absolute() {
+            Path::new(takes) == folder
+        } else {
+            folder
+                .file_name()
+                .is_some_and(|name| name == OsStr::new(takes))
+        }
     });
     if let Some((own, plan)) = done {
-        seen.comes_back = count(&live);
-        seen.here_now = count(&own.join(STORE_FILE));
+        seen.comes_back = count(&folder.join(STORE_FILE));
+        seen.here_now = None;
         seen.needs_bytes = Some(0);
-        return Ok(placed(dir, own, plan, None));
+        return Ok(UndoOutcome::Undone(placed(dir, own, plan, None)));
     }
     let earlier = placing::finished(dir, folder)?;
-    let mut kept_for = earlier.kept_for.clone();
-    if earlier.keeps_some() {
-        // Another store can have taken this one's place since. Its companion files would stay
-        // and be used with the store that comes back. So both have to say who they are.
-        kept_for = kept_for.or_else(|| {
-            let saved = read_live(&folder.join(STORE_FILE)).ok();
-            saved.and_then(|(_, id)| id)
-        });
-        let here = look_at_live(module, &descriptor, dir)?.id;
-        if kept_for.is_none() || here.map(|(id, _)| id) != kept_for {
-            return Err(Refusal::UndoFolderOutOfOrder(folder.into()));
-        }
-    }
+    let kept_for = kept_for_of_undo(module, dir, folder, &earlier)?;
     seen.comes_back = count(&folder.join(STORE_FILE));
-    seen.here_now = count(&live);
+    seen.here_now = None;
     // The way back only moves files.
     seen.needs_bytes = Some(0);
     let undo = create_undo_dir(dir)?;
@@ -891,7 +996,145 @@ pub fn undo(
     let mut plan = placing::Plan::new(dir, &leaving, folder, Some(name.into_owned()));
     plan.kept_for = kept_for;
     placing::place(dir, &undo, &plan, fault)?;
-    Ok(placed(dir, undo, plan, None))
+    placing::clear_pointer(dir);
+    Ok(UndoOutcome::Undone(placed(dir, undo, plan, None)))
+}
+
+/// Refuse when another store may have taken this store's place and companion files
+/// would stay behind, without opening the store file in `dir`.
+fn kept_for_of_undo(
+    module: &Module<'_>,
+    dir: &Path,
+    folder: &Path,
+    earlier: &placing::Plan,
+) -> Result<Option<String>, Refusal> {
+    let mut kept_for = earlier.kept_for.clone();
+    if earlier.keeps_some() {
+        kept_for = kept_for.or_else(|| {
+            read_live(&folder.join(STORE_FILE))
+                .ok()
+                .and_then(|(_, id)| id)
+        });
+        let here = match crate::sidecar::read(&dir.join(SIDECAR_FILE), module.high_water_module_id)
+        {
+            Ok(crate::sidecar::Found::Usable(body)) => Some(body.store_uuid),
+            _ => None,
+        };
+        if kept_for.is_none() || here != kept_for {
+            return Err(Refusal::UndoFolderOutOfOrder(folder.into()));
+        }
+    }
+    Ok(kept_for)
+}
+
+/// Go back to a caller-named undo folder, which lies outside `restore-undo/`. Handles
+/// the folder in any state a power cut can leave it in.
+fn undo_external(
+    module: &Module<'_>,
+    dir: &Path,
+    folder: &Path,
+    seen: &mut Seen,
+    fault: Fault,
+) -> Result<UndoOutcome, Refusal> {
+    // Other interrupted exchanges settle under the lease; `folder` is read below in
+    // the exact state the cut left it in.
+    placing::recover(module.binary, dir, Some(folder))?;
+    let meta =
+        fs::symlink_metadata(folder).map_err(|_| Refusal::UndoFolderUnknown(folder.into()))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(Refusal::UndoFolderUnknown(folder.into()));
+    }
+    let count = |path: &Path| match path.exists() {
+        true => count_chats(module, open_read_only(path), false),
+        false => Some(0),
+    };
+
+    if placing::present(&folder.join(PLACING_FILE)) {
+        let plan = placing::read(&folder.join(PLACING_FILE))?;
+        if plan.takes_back.is_some() {
+            return Err(Refusal::UndoFolderUnknown(folder.into()));
+        }
+        if !plan.complete(folder) {
+            // Half exchanged: put back what moved and answer as an undo.
+            placing::put_back(dir, folder, &plan)?;
+            placing::clean_incoming(folder);
+            placing::mark_caller_undone(folder, &plan)?;
+            placing::clear_pointer_for(dir, folder);
+            seen.comes_back = None;
+            seen.here_now = None;
+            seen.needs_bytes = Some(0);
+            return Ok(UndoOutcome::Undone(Placed {
+                store: dir.join(STORE_FILE),
+                undo: folder.to_path_buf(),
+                moved: Vec::new(),
+                closed_history: false,
+                live_unreadable: None,
+            }));
+        }
+        placing::finish(folder, &plan);
+    }
+
+    if folder.join(placing::PLACED_FILE).is_file() {
+        let earlier = placing::finished_external(folder)?;
+        let kept_for = kept_for_of_undo(module, dir, folder, &earlier)?;
+        seen.comes_back = count(&folder.join(STORE_FILE));
+        seen.here_now = None;
+        seen.needs_bytes = Some(0);
+        let undo = create_undo_dir(dir)?;
+        let leaving: Vec<&str> = earlier.names.iter().map(String::as_str).collect();
+        let takes_back = std::path::absolute(folder)
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| folder.to_string_lossy().into_owned());
+        let mut plan = placing::Plan::new(dir, &leaving, folder, Some(takes_back));
+        plan.kept_for = kept_for;
+        placing::place(dir, &undo, &plan, fault)?;
+        placing::clear_pointer_for(dir, folder);
+        return Ok(UndoOutcome::Undone(placed(dir, undo, plan, None)));
+    }
+
+    // Nothing is in exchange: an empty folder, only `incoming`, or already undone.
+    // Only our own marker and staging names may be present.
+    for entry in fs::read_dir(folder)? {
+        let name = entry?.file_name();
+        if name != OsStr::new(placing::INCOMING_DIR)
+            && name != OsStr::new(placing::CALLER_FILE)
+            && name != OsStr::new(placing::UNDONE_FILE)
+        {
+            return Err(Refusal::UndoFolderUnknown(folder.into()));
+        }
+    }
+    placing::clean_incoming(folder);
+    placing::clear_pointer_for(dir, folder);
+    seen.comes_back = None;
+    seen.here_now = None;
+    seen.needs_bytes = Some(0);
+    Ok(UndoOutcome::Nothing)
+}
+
+/// A caller's undo folder must be an absolute, empty, real directory (not a link).
+pub(crate) fn validate_caller_undo(path: &Path) -> Result<(), Refusal> {
+    let unreadable = |why: String| {
+        Refusal::BackupDescriptionUnreadable(format!("the undo folder {} {why}", path.display()))
+    };
+    if !path.is_absolute() {
+        return Err(unreadable("is not an absolute path".into()));
+    }
+    let meta = fs::symlink_metadata(path)
+        .map_err(|error| unreadable(format!("cannot be read: {error}")))?;
+    if meta.file_type().is_symlink() {
+        return Err(unreadable("is a link".into()));
+    }
+    if !meta.is_dir() {
+        return Err(unreadable("is not a folder".into()));
+    }
+    match fs::read_dir(path)
+        .map_err(|error| unreadable(format!("cannot be read: {error}")))?
+        .next()
+    {
+        None => Ok(()),
+        Some(Ok(_)) => Err(unreadable("is not empty".into())),
+        Some(Err(error)) => Err(unreadable(format!("cannot be read: {error}"))),
+    }
 }
 
 fn descriptor(
@@ -986,15 +1229,37 @@ fn scope(
 /// belong to the computer they were written on. Called by the module while it checks the
 /// staged copy, before anything in the live directory moves.
 pub fn stage_tree(incoming: &Path, from: &Path, skip: &[&str]) -> Result<(), Refusal> {
-    copy_tree(from, &incoming.with_file_name(CLOSED_HISTORY), skip)
+    stage_tree_with(incoming, from, skip, &progress::silent())
 }
 
-/// Copy the folder `from` to `root`, durably.
+fn stage_tree_with(
+    incoming: &Path,
+    from: &Path,
+    skip: &[&str],
+    reporter: &progress::SharedReporter,
+) -> Result<(), Refusal> {
+    copy_tree(
+        from,
+        &incoming.with_file_name(CLOSED_HISTORY),
+        skip,
+        reporter,
+    )
+}
+
+/// Copy the folder `from` to `root`, durably, reporting one `bytes` phase for the tree.
 ///
 /// Modes are not taken over: a restored folder has the mode of whatever wrote it, and
 /// these files are the owner's alone.
-fn copy_tree(from: &Path, root: &Path, skip: &[&str]) -> Result<(), Refusal> {
+fn copy_tree(
+    from: &Path,
+    root: &Path,
+    skip: &[&str],
+    reporter: &progress::SharedReporter,
+) -> Result<(), Refusal> {
     let failed = |error: std::io::Error| Refusal::Io(format!("copy {}: {error}", from.display()));
+    let total = tree_size(from, skip).map_err(failed)?;
+    progress::lock(reporter).begin(progress::BYTES, Some(total));
+    let mut copied = 0u64;
     let mut folders = vec![(from.to_path_buf(), root.to_path_buf())];
     while let Some((from_dir, to_dir)) = folders.pop() {
         create_private_dir(&to_dir).map_err(failed)?;
@@ -1008,7 +1273,10 @@ fn copy_tree(from: &Path, root: &Path, skip: &[&str]) -> Result<(), Refusal> {
             if kind.is_dir() {
                 folders.push((entry.path(), to));
             } else if kind.is_file() {
-                copy_file(&entry.path(), &to)?;
+                let size = entry.metadata().map_err(failed)?.len();
+                copy_into(&entry.path(), &to, copied, reporter)?;
+                copied += size;
+                progress::lock(reporter).report(copied);
             } else {
                 return Err(Refusal::Io(format!(
                     "{} is neither a file nor a folder",
@@ -1021,10 +1289,27 @@ fn copy_tree(from: &Path, root: &Path, skip: &[&str]) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// Copy a restored file, for its owner alone, and flush it.
-fn copy_file(from: &Path, to: &Path) -> Result<(), Refusal> {
+/// Copy a standalone restored file as its own `bytes` phase, for its owner alone,
+/// and flush it.
+fn copy_file(from: &Path, to: &Path, reporter: &progress::SharedReporter) -> Result<(), Refusal> {
     let failed = |error: std::io::Error| Refusal::Io(format!("copy {}: {error}", from.display()));
-    fs::copy(from, to).map_err(failed)?;
+    let total = fs::metadata(from).map_err(failed)?.len();
+    progress::lock(reporter).begin(progress::BYTES, Some(total));
+    copy_into(from, to, 0, reporter)
+}
+
+fn copy_into(
+    from: &Path,
+    to: &Path,
+    base: u64,
+    reporter: &progress::SharedReporter,
+) -> Result<(), Refusal> {
+    let failed = |error: std::io::Error| Refusal::Io(format!("copy {}: {error}", from.display()));
+    let total = fs::metadata(from).map_err(failed)?.len();
+    progress::copy_bytes(from, to, total, &|done| {
+        progress::lock(reporter).report(base + done)
+    })
+    .map_err(failed)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1059,8 +1344,15 @@ fn stage(
     scratch: &Path,
     incoming: &Path,
     dir: &Path,
+    reporter: &progress::SharedReporter,
 ) -> Result<(), Refusal> {
-    fs::copy(scratch, incoming).map_err(|e| Refusal::Io(format!("copy the restored file: {e}")))?;
+    let failed = |e: std::io::Error| Refusal::Io(format!("copy the restored file: {e}"));
+    let size = fs::metadata(scratch).map_err(failed)?.len();
+    progress::lock(reporter).begin(progress::BYTES, Some(size));
+    progress::copy_bytes(scratch, incoming, size, &|done| {
+        progress::lock(reporter).report(done)
+    })
+    .map_err(failed)?;
     // CopyFile can copy the source ACL too; the private undo directory protects the
     // copy until its own DACL is narrowed, before it can become the live store.
     #[cfg(windows)]
@@ -1079,21 +1371,25 @@ fn stage(
     };
     let store = opened.map_err(|error| open_refusal(error, dir))?;
     let store = Arc::new(store);
-    (module.migrate)(Arc::clone(&store)).map_err(|error| match error {
-        VerifyError::Ahead {
-            namespace,
-            recorded,
-            chain,
-        } => Refusal::NamespaceAhead {
-            namespace,
-            recorded,
-            chain,
-        },
-        VerifyError::Other(detail) => Refusal::VerifyFailed(detail),
+    progress::store_phase(&store, reporter, || {
+        (module.migrate)(Arc::clone(&store)).map_err(|error| match error {
+            VerifyError::Ahead {
+                namespace,
+                recorded,
+                chain,
+            } => Refusal::NamespaceAhead {
+                namespace,
+                recorded,
+                chain,
+            },
+            VerifyError::Other(detail) => Refusal::VerifyFailed(detail),
+        })
     })?;
-    let problems = store
-        .with_conn(integrity_problems)
-        .map_err(|e| Refusal::VerifyFailed(format!("integrity check of the migrated copy: {e}")))?;
+    let problems = progress::store_phase(&store, reporter, || {
+        store.with_conn(integrity_problems).map_err(|e| {
+            Refusal::VerifyFailed(format!("integrity check of the migrated copy: {e}"))
+        })
+    })?;
     if let Some(problems) = problems {
         return Err(Refusal::VerifyFailed(format!(
             "integrity check of the migrated copy: {problems}"
@@ -1259,8 +1555,13 @@ pub fn sync_dir(_dir: &Path) -> std::io::Result<()> {
 /// Every check on the restored file that needs nothing but the file. It is opened
 /// read-only and immutable: no journal exists beside it (that is checked first), so the
 /// main file is all there is, and SQLite creates nothing next to it.
-fn check_restored(module: &Module<'_>, scratch: &Path, live: &Path) -> Result<Restored, Refusal> {
-    let (conn, versions) = open_restored(scratch, live)?;
+fn check_restored(
+    module: &Module<'_>,
+    scratch: &Path,
+    live: &Path,
+    reporter: &progress::SharedReporter,
+) -> Result<Restored, Refusal> {
+    let (conn, versions) = open_restored(scratch, live, reporter)?;
     check_identity(module.identifying_namespaces, &versions)?;
     let unreadable = |e: rusqlite::Error| Refusal::ScratchUnreadable(e.to_string());
     let owner = read_owner(&conn).map_err(unreadable)?;
@@ -1289,8 +1590,9 @@ fn check_companion(
     companion: &Companion<'_>,
     restored: &Path,
     live: &Path,
+    reporter: &progress::SharedReporter,
 ) -> Result<(), Refusal> {
-    let (conn, versions) = open_restored(restored, live)?;
+    let (conn, versions) = open_restored(restored, live, reporter)?;
     check_identity(companion.identifying_namespaces, &versions)?;
     let owner = read_owner(&conn).map_err(|error| Refusal::ScratchUnreadable(error.to_string()))?;
     let expected = (module.module_id.to_owned(), companion.namespace.to_owned());
@@ -1304,7 +1606,11 @@ fn check_companion(
 }
 
 /// Open a restored file and read which migrations it records.
-fn open_restored(scratch: &Path, live: &Path) -> Result<(Connection, Vec<(String, u32)>), Refusal> {
+fn open_restored(
+    scratch: &Path,
+    live: &Path,
+    reporter: &progress::SharedReporter,
+) -> Result<(Connection, Vec<(String, u32)>), Refusal> {
     let meta = fs::metadata(scratch).map_err(|_| Refusal::ScratchMissing(scratch.into()))?;
     if !meta.is_file() {
         return Err(Refusal::ScratchMissing(scratch.into()));
@@ -1324,11 +1630,11 @@ fn open_restored(scratch: &Path, live: &Path) -> Result<(Connection, Vec<(String
     if read.is_err() || &header != b"SQLite format 3\0" {
         return Err(Refusal::NotSqlite(scratch.into()));
     }
-    let conn = open_read_only(scratch)
+    let mut conn = open_read_only(scratch)
         .map_err(|e| Refusal::ScratchUnreadable(format!("open {}: {e}", scratch.display())))?;
     let unreadable = |e: rusqlite::Error| Refusal::ScratchUnreadable(e.to_string());
     // Damage bad enough to stop the check itself is reported as its result.
-    match integrity_problems(&conn) {
+    match progress::conn_phase(&mut conn, reporter, integrity_problems) {
         Ok(None) => {}
         Ok(Some(problems)) => return Err(Refusal::IntegrityFailed(problems)),
         Err(error) => return Err(Refusal::IntegrityFailed(error.to_string())),

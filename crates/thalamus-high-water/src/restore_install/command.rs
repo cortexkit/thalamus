@@ -9,8 +9,11 @@
 use super::{Backup, Fault, Module, Placed, Refusal, Request, Seen, STORE_FILE};
 use serde::Deserialize;
 use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 pub const RESTORE: &str = "restore";
@@ -18,31 +21,37 @@ const DESCRIPTION_FILE: &str = "restore.json";
 const DESCRIPTION_FORMAT: &str = "engram-restore/v1";
 /// How deep below an entry's folder its database may lie.
 const DEEPEST: usize = 8;
+/// Largest `restore.json` read (1 MiB).
+const MAX_DESCRIPTION_BYTES: usize = 1024 * 1024;
+const MAX_ENTRIES: usize = 4096;
 
-/// The ids of a module's entries in the backup catalog.
+/// The ids of a module's entries in the backup catalog, and what it can read.
 #[derive(Debug, Clone, Copy)]
 pub struct Entries<'a> {
     pub store: &'a str,
     pub removals: &'a str,
     pub closed_history: &'a str,
     pub payer: &'a str,
+    /// Highest format number this program reads for a name declared under `stores`
+    /// or `formats` in its release manifest, `None` for a name it doesn't know.
+    pub formats: fn(&str) -> Option<u64>,
 }
 
 /// `restore.json`, as far as it is needed. Members that aren't named here are the backup
-/// service's own.
-#[derive(Debug, Default, Deserialize)]
+/// service's own and are passed over.
+#[derive(Debug, Deserialize)]
 struct Description {
     format: String,
     #[serde(default)]
     module: Option<String>,
     #[serde(default)]
     computer: Option<Computer>,
-    /// Whether the backup was made on this computer. Nothing depends on it: a backup is
-    /// older than what its computer did since, also when that is this one. So either way the
-    /// next start sends no message that was still waiting in the backup.
     #[serde(default, rename = "this_computer")]
     _this_computer: Option<bool>,
+    /// The caller's own empty folder for this restore's undo files.
     #[serde(default)]
+    undo: Option<String>,
+    /// Required member: a description without `entries` is refused.
     entries: Vec<Entry>,
 }
 
@@ -56,6 +65,10 @@ struct Computer {
 struct Entry {
     id: String,
     path: String,
+    #[serde(default)]
+    formats: Option<BTreeMap<String, u64>>,
+    #[serde(default)]
+    digest: Option<String>,
 }
 
 /// A backup's folder, with what this module needs of it.
@@ -81,13 +94,14 @@ enum Asked {
 struct Parsed {
     asked: Asked,
     into: PathBuf,
+    run: Option<String>,
 }
 
 fn parse(args: Vec<OsString>, default_dir: &Path) -> Result<Parsed, Refusal> {
     fn usage<T>(why: &str) -> Result<T, Refusal> {
         Err(Refusal::Usage(why.into()))
     }
-    let (mut folder, mut undo, mut into) = (None, None, None);
+    let (mut folder, mut undo, mut into, mut run) = (None, None, None, None);
     let (mut check, mut replace, mut json) = (false, false, false);
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
@@ -100,6 +114,15 @@ fn parse(args: Vec<OsString>, default_dir: &Path) -> Result<Parsed, Refusal> {
             "--check" => once(&mut check)?,
             "--replace" => once(&mut replace)?,
             "--json" => once(&mut json)?,
+            "--run" => {
+                let Some(value) = args.next().filter(|value| !value.is_empty()) else {
+                    return usage("--run needs an id");
+                };
+                let value: String = value.to_string_lossy().into_owned();
+                if run.replace(value).is_some() {
+                    return usage("--run given twice");
+                }
+            }
             "--undo" | "--into" => {
                 let Some(value) = args.next().filter(|value| !value.is_empty()) else {
                     return usage(&format!("{text} needs a folder"));
@@ -135,12 +158,13 @@ fn parse(args: Vec<OsString>, default_dir: &Path) -> Result<Parsed, Refusal> {
     Ok(Parsed {
         asked,
         into: into.unwrap_or_else(|| default_dir.to_path_buf()),
+        run,
     })
 }
 
-/// Run `restore` with the arguments after its name. Answers the exit code: 0 placed or would
-/// be placed, 1 refused, 2 a wrong call. `usage` is what a wrong call prints; `marker` is
-/// the one of [`super::install_with_marker`].
+/// Run `restore` with the arguments after its name. Answers the exit code: 0 when it
+/// answered `placed`, `would_place`, `undone` or `nothing`, 1 when it refused, 2 for a
+/// wrong call (whose reason goes to standard error with no answer line).
 pub fn run(
     module: &Module<'_>,
     entries: &Entries<'_>,
@@ -154,11 +178,30 @@ pub fn run(
     let parsed = match parse(args, &module.default_dir) {
         Ok(parsed) => parsed,
         Err(refusal) => {
-            refused(module, &refusal, &seen, as_json);
+            eprintln!(
+                "{} {RESTORE}: refused: {}: {refusal}",
+                module.binary,
+                refusal.code()
+            );
             eprintln!("{usage}");
             return 2;
         }
     };
+    if parsed.run.is_some() {
+        // Asking the service about a run arrives with the shared restore crate.
+        // Until then a call that names a run refuses without touching files.
+        refused(module, &Refusal::RunUnknown, &seen, as_json);
+        return 1;
+    }
+    let reporter = if as_json {
+        super::progress::json_lines()
+    } else {
+        super::progress::silent()
+    };
+    enum Outcome {
+        Placed(Option<Placed>, bool),
+        Nothing,
+    }
     let mut computer = None;
     let result = (|| {
         // Before anything is read or opened: a surviving host may write to these files.
@@ -167,7 +210,12 @@ pub fn run(
         }
         match &parsed.asked {
             Asked::Undo(folder) => {
-                super::undo(module, &parsed.into, folder, &mut seen, Fault::None).map(Some)
+                super::undo(module, &parsed.into, folder, &mut seen, Fault::None).map(|outcome| {
+                    match outcome {
+                        super::UndoOutcome::Undone(placed) => Outcome::Placed(Some(placed), true),
+                        super::UndoOutcome::Nothing => Outcome::Nothing,
+                    }
+                })
             }
             Asked::TakeOver {
                 folder,
@@ -196,15 +244,20 @@ pub fn run(
                     &located.backup,
                     &mut seen,
                     Fault::None,
+                    &reporter,
                     marker,
                 )
+                .map(|placed| Outcome::Placed(placed, false))
             }
         }
     })();
     match result {
-        Ok(placed) => {
-            let undone = matches!(parsed.asked, Asked::Undo(_));
+        Ok(Outcome::Placed(placed, undone)) => {
             answered(module, placed.as_ref(), undone, &seen, computer, as_json);
+            0
+        }
+        Ok(Outcome::Nothing) => {
+            answered_nothing(&seen, as_json);
             0
         }
         Err(refusal) => {
@@ -222,10 +275,22 @@ fn refused(module: &Module<'_>, refusal: &Refusal, seen: &Seen, as_json: bool) {
     );
     if as_json {
         print_json(
-            json!({"result": "refused", "code": refusal.code(),
+            json!({"result": "refused", "code": answer_code(refusal),
             "sentence": refusal.sentence()}),
             seen,
         );
+    }
+}
+
+/// The code of a refusal in `restore`'s JSON answer: underscores, never hyphens, and
+/// the shared names of the contract where one fits. `restore-install` never uses this.
+fn answer_code(refusal: &Refusal) -> String {
+    match refusal {
+        Refusal::NamespaceAhead { .. } | Refusal::FormatAhead { .. } => "update_required".into(),
+        Refusal::ForeignStore(_) => "other_module".into(),
+        Refusal::BackupDescriptionUnreadable(_) => "folder_unreadable".into(),
+        Refusal::ModuleRunning(_) => "in_use".into(),
+        other => other.code().replace('-', "_"),
     }
 }
 
@@ -240,11 +305,14 @@ fn answered(
     let sentence = sentence(placed.is_some(), undone, seen, computer.as_deref());
     if as_json {
         // The codes stand for the sentence, so that an app can say it in its own words.
-        let answer = match placed {
-            Some(placed) => json!({"result": "placed",
-                "code": if undone { "undone" } else { "placed_waiting_not_sent" },
+        let answer = match (placed, undone) {
+            (Some(placed), false) => json!({"result": "placed",
+                "code": "placed",
                 "sentence": sentence, "undo": placed.undo.display().to_string()}),
-            None => json!({"result": "would_place", "code": "would_place_waiting_not_sent",
+            (Some(placed), true) => json!({"result": "undone",
+                "code": "undone",
+                "sentence": sentence, "undo": placed.undo.display().to_string()}),
+            (None, _) => json!({"result": "would_place", "code": "would_place",
                 "sentence": sentence}),
         };
         print_json(answer, seen);
@@ -267,8 +335,21 @@ fn answered(
     }
 }
 
+fn answered_nothing(seen: &Seen, as_json: bool) {
+    let sentence = "There is nothing from a restore to put back.";
+    if as_json {
+        print_json(
+            json!({"result": "nothing", "code": "nothing", "sentence": sentence}),
+            seen,
+        );
+    } else {
+        println!("{sentence}");
+    }
+}
+
 /// Always the last line, on one line.
 fn print_json(mut answer: serde_json::Value, seen: &Seen) {
+    // A count that couldn't be read leaves its row out of the list.
     let counted = |count: Option<u64>| match count {
         Some(count) => json!([{"what": "chats", "count": count}]),
         None => json!([]),
@@ -279,6 +360,7 @@ fn print_json(mut answer: serde_json::Value, seen: &Seen) {
         answer["needs_bytes"] = json!(bytes);
     }
     println!("{answer}");
+    let _ = io::stdout().flush();
 }
 
 fn chats(count: u64) -> String {
@@ -333,6 +415,17 @@ fn locate(module: &Module<'_>, entries: &Entries<'_>, folder: &Path) -> Result<L
         )));
     }
     let description = describe(module, folder)?;
+    if let Some(description) = &description {
+        check_formats(description, entries)?;
+    }
+    let undo_dir = match description.as_ref().and_then(|d| d.undo.as_deref()) {
+        Some(raw) => {
+            let path = PathBuf::from(raw);
+            super::validate_caller_undo(&path)?;
+            Some(path)
+        }
+        None => None,
+    };
     let entry_path = |id: &str| -> Result<Option<PathBuf>, Refusal> {
         let path = match &description {
             Some(description) => {
@@ -387,6 +480,7 @@ fn locate(module: &Module<'_>, entries: &Entries<'_>, folder: &Path) -> Result<L
             removals: entry(entries.removals)?.filter(|path| path.join("journal").is_file()),
             closed_history,
             payer,
+            undo_dir,
             ..Backup::default()
         },
         computer: description
@@ -405,6 +499,9 @@ fn describe(module: &Module<'_>, folder: &Path) -> Result<Option<Description>, R
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(unreadable(error.to_string())),
     };
+    if bytes.len() > MAX_DESCRIPTION_BYTES {
+        return Err(unreadable(format!("is over 1 MiB ({} bytes)", bytes.len())));
+    }
     let description: Description =
         serde_json::from_slice(&bytes).map_err(|error| unreadable(error.to_string()))?;
     if description.format != DESCRIPTION_FORMAT {
@@ -413,13 +510,199 @@ fn describe(module: &Module<'_>, folder: &Path) -> Result<Option<Description>, R
             description.format
         )));
     }
-    match &description.module {
-        Some(named) if named != module.module_id => Err(unreadable(format!(
-            "it describes the backup of {named}, not of {}",
-            module.module_id
-        ))),
-        _ => Ok(Some(description)),
+    if let Some(named) = &description.module {
+        if named != module.module_id {
+            return Err(unreadable(format!(
+                "it describes the backup of {named}, not of {}",
+                module.module_id
+            )));
+        }
     }
+    if description.entries.len() > MAX_ENTRIES {
+        return Err(unreadable(format!(
+            "it names {} entries, more than {MAX_ENTRIES}",
+            description.entries.len()
+        )));
+    }
+
+    let mut ids = HashSet::new();
+    for entry in &description.entries {
+        if !ids.insert(&entry.id) {
+            return Err(unreadable(format!("it names entry {:?} twice", entry.id)));
+        }
+        if !valid_entry_path(&entry.path) {
+            return Err(unreadable(format!(
+                "it names {:?}, which isn't a plain relative path inside the folder",
+                entry.path
+            )));
+        }
+    }
+    // Equal paths, or one entry's path inside another's, name the same place twice.
+    // With the paths sorted, only neighbours in the order can overlap.
+    let mut paths: Vec<Vec<&str>> = description
+        .entries
+        .iter()
+        .map(|entry| entry.path.split('/').collect())
+        .collect();
+    paths.sort();
+    for pair in paths.windows(2) {
+        if pair[1].starts_with(&pair[0]) {
+            return Err(unreadable(
+                "one entry's path is the same as or lies inside another's".into(),
+            ));
+        }
+    }
+    check_entry_links_and_digests(folder, &description.entries).map_err(unreadable)?;
+    Ok(Some(description))
+}
+
+/// Whether `raw` is a relative path whose every part is a plain name: no empty part,
+/// `.` or `..`, backslash, drive letter or stream name.
+fn valid_entry_path(raw: &str) -> bool {
+    if raw.is_empty() || raw.starts_with('/') || raw.contains('\\') || raw.contains('\0') {
+        return false;
+    }
+    let parts_ok = raw
+        .split('/')
+        .all(|part| !part.is_empty() && part != "." && part != ".." && !part.contains(':'));
+    parts_ok
+        && Path::new(raw)
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+}
+
+fn check_entry_links_and_digests(folder: &Path, entries: &[Entry]) -> Result<(), String> {
+    let canon_root = folder
+        .canonicalize()
+        .map_err(|error| format!("cannot resolve {}: {error}", folder.display()))?;
+    for entry in entries {
+        let parts: Vec<&str> = entry.path.split('/').collect();
+        let mut current = folder.to_path_buf();
+        for (index, part) in parts.iter().enumerate() {
+            current.push(part);
+            match fs::symlink_metadata(&current) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    if index + 1 == parts.len() {
+                        return Err(format!("entry {:?} is itself a link", entry.path));
+                    }
+                    match current.canonicalize() {
+                        // A link that stays inside the backup's folder leads nowhere new.
+                        Ok(target) if target.starts_with(&canon_root) => {}
+                        _ => {
+                            return Err(format!(
+                                "entry {:?} leaves the folder through a link",
+                                entry.path
+                            ));
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+                Err(error) => return Err(format!("{}: {error}", current.display())),
+            }
+        }
+        if let Some(expected) = &entry.digest {
+            let full = folder.join(&entry.path);
+            let actual = entry_digest(&full).map_err(|error| {
+                format!("cannot read entry {:?} for its digest: {error}", entry.path)
+            })?;
+            let want = expected.strip_prefix("sha256:").unwrap_or(expected);
+            if !actual.eq_ignore_ascii_case(want) {
+                return Err(format!("entry {:?} differs from its digest", entry.path));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The declared format numbers an entry carries that this program can't read make a
+/// newer-version refusal. Without the member, nothing is decided here.
+fn check_formats(description: &Description, entries: &Entries<'_>) -> Result<(), Refusal> {
+    for entry in &description.entries {
+        let Some(formats) = &entry.formats else {
+            continue;
+        };
+        for (name, &number) in formats {
+            if let Some(readable) = (entries.formats)(name) {
+                if number > readable {
+                    return Err(Refusal::FormatAhead {
+                        name: name.clone(),
+                        recorded: number,
+                        readable,
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// SHA-256 of the lines `<sha256 of file>  <path in entry>\n` for every regular file
+/// of the entry, sorted by path bytes.
+fn entry_digest(path: &Path) -> io::Result<String> {
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    collect_digest_files(path, path, &mut files)?;
+    files.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    let mut hasher = Sha256::new();
+    for (relative, full) in &files {
+        let file_hex = file_sha256(full)?;
+        hasher.update(format!("{file_hex}  {relative}\n").as_bytes());
+    }
+    Ok(hex_of(&hasher.finalize()))
+}
+
+fn collect_digest_files(
+    root: &Path,
+    current: &Path,
+    out: &mut Vec<(String, PathBuf)>,
+) -> io::Result<()> {
+    let meta = fs::symlink_metadata(current)?;
+    if meta.is_file() {
+        let relative = if current == root {
+            current
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        } else {
+            current
+                .strip_prefix(root)
+                .unwrap_or(current)
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/")
+        };
+        out.push((relative, current.to_path_buf()));
+        return Ok(());
+    }
+    if meta.is_dir() {
+        for entry in fs::read_dir(current)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() || kind.is_file() {
+                collect_digest_files(root, &entry.path(), out)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn file_sha256(path: &Path) -> io::Result<String> {
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hex_of(&hasher.finalize()))
+}
+
+fn hex_of(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// The database file `name` of an entry: the entry itself, or the one below its folder.
@@ -470,9 +753,10 @@ impl Refusal {
             Self::StoreBeforeSquashPoint(_) => {
                 "The backup was made by a version that is too old for this one."
             }
-            Self::NamespaceAhead { .. } => {
+            Self::NamespaceAhead { .. } | Self::FormatAhead { .. } => {
                 "The backup was made by a newer version, so update CortexKit first."
             }
+            Self::RunUnknown => "The service doesn't know this restore run.",
             Self::CopyAheadOfRemovals { .. } => {
                 "The list of deleted chats is older than the backup's chats, so a deleted one could come back."
             }
@@ -565,10 +849,14 @@ mod tests {
             &["--undo"],
             &["/b", "--json", "--json"],
             &["/b", "--from-backup"],
+            &["/b", "--run"],
+            &["/b", "--run", "a", "--run", "b"],
         ] {
             let refusal = parse(args(wrong), live).unwrap_err();
             assert_eq!(refusal.code(), "usage", "{wrong:?}");
         }
+        let with_run = parse(args(&["/b", "--run", "rr_1", "--json"]), live).unwrap();
+        assert_eq!(with_run.run.as_deref(), Some("rr_1"));
     }
 
     const ENTRIES: Entries<'static> = Entries {
@@ -576,6 +864,12 @@ mod tests {
         removals: "demo/removals",
         closed_history: "demo/closed-history",
         payer: "demo/payer",
+        formats: |name| match name {
+            "store.db" => Some(34),
+            "payer/payer.db" => Some(3),
+            "sessions" => Some(26),
+            _ => None,
+        },
     };
 
     fn module() -> Module<'static> {
@@ -725,5 +1019,326 @@ mod tests {
         assert!(
             sentence(true, false, &one, None).starts_with("1 chat from the backup is in place.")
         );
+    }
+
+    fn write_description(root: &Path, value: &serde_json::Value) {
+        fs::write(
+            root.join(DESCRIPTION_FILE),
+            serde_json::to_vec(value).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn base_description() -> serde_json::Value {
+        json!({"format": "engram-restore/v1", "module": "demo", "entries": [
+            {"id": "demo/store", "path": "0/data/store.db"},
+            {"id": "demo/removals", "path": "1"}]})
+    }
+
+    fn refusal_code(root: &Path) -> String {
+        let refusal = locate(&module(), &ENTRIES, root).unwrap_err();
+        assert_eq!(
+            refusal.code(),
+            "backup-description-unreadable",
+            "{refusal:?}"
+        );
+        answer_code(&refusal)
+    }
+
+    fn is_valid_code(code: &str) -> bool {
+        let mut chars = code.chars();
+        let Some(first) = chars.next() else {
+            return false;
+        };
+        code.len() <= 64
+            && first.is_ascii_lowercase()
+            && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    }
+
+    #[test]
+    fn two_entries_with_the_same_id_are_refused_even_for_an_unknown_entry() {
+        let root = tempfile::tempdir().unwrap();
+        touch(&root.path().join("0/data/store.db"));
+        touch(&root.path().join("1/journal"));
+
+        let mut twice_known = base_description();
+        twice_known["entries"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id": "demo/store", "path": "2/store.db"}));
+        write_description(root.path(), &twice_known);
+        assert_eq!(refusal_code(root.path()), "folder_unreadable");
+
+        // An entry that isn't ours still may not name an id twice.
+        let mut twice_unknown = base_description();
+        twice_unknown["entries"].as_array_mut().unwrap().extend([
+            json!({"id": "another-module/thing", "path": "other-a"}),
+            json!({"id": "another-module/thing", "path": "other-b"}),
+        ]);
+        write_description(root.path(), &twice_unknown);
+        assert_eq!(refusal_code(root.path()), "folder_unreadable");
+
+        // One unknown entry, with unknown members beside it, is passed over.
+        let mut one_unknown = base_description();
+        one_unknown["entries"].as_array_mut().unwrap().push(
+            json!({"id": "another-module/thing", "path": "other-a", "to": "x", "format": 2, "extra": [1, 2]}),
+        );
+        write_description(root.path(), &one_unknown);
+        assert!(locate(&module(), &ENTRIES, root.path()).is_ok());
+    }
+
+    #[test]
+    fn the_reader_refuses_every_rule_of_the_folder_and_passes_over_the_rest() {
+        let root = tempfile::tempdir().unwrap();
+        touch(&root.path().join("0/data/store.db"));
+        touch(&root.path().join("1/journal"));
+        let whole = base_description();
+
+        // A document without `entries`.
+        let mut no_entries = whole.clone();
+        no_entries.as_object_mut().unwrap().remove("entries");
+        write_description(root.path(), &no_entries);
+        assert_eq!(refusal_code(root.path()), "folder_unreadable");
+
+        // Paths: twice, inside another, absolute, empty, `.`, `..`, backslash, drive, stream.
+        for bad in [
+            json!([{"id": "demo/store", "path": "0"}, {"id": "demo/removals", "path": "0"}]),
+            json!([{"id": "demo/store", "path": "0"}, {"id": "demo/removals", "path": "0/sub"}]),
+            json!([{"id": "demo/store", "path": "0/sub/deep"}, {"id": "demo/removals", "path": "0/sub"}]),
+            json!([{"id": "demo/store", "path": "/abs/store.db"}]),
+            json!([{"id": "demo/store", "path": ""}]),
+            json!([{"id": "demo/store", "path": "."}]),
+            json!([{"id": "demo/store", "path": "a/./b"}]),
+            json!([{"id": "demo/store", "path": "a/../b"}]),
+            json!([{"id": "demo/store", "path": "a//b"}]),
+            json!([{"id": "demo/store", "path": "a\\b"}]),
+            json!([{"id": "demo/store", "path": "C:/store.db"}]),
+            json!([{"id": "demo/store", "path": "C:store.db"}]),
+            json!([{"id": "demo/store", "path": "store.db:stream"}]),
+        ] {
+            let mut doc = whole.clone();
+            doc["entries"] = bad;
+            write_description(root.path(), &doc);
+            assert_eq!(refusal_code(root.path()), "folder_unreadable", "{doc}");
+        }
+
+        // Size over 1 MiB, and more than 4096 entries.
+        let mut big = whole.clone();
+        big["pad"] = json!("x".repeat(MAX_DESCRIPTION_BYTES));
+        write_description(root.path(), &big);
+        assert_eq!(refusal_code(root.path()), "folder_unreadable");
+
+        let many = |count: usize| {
+            let mut entries = vec![json!({"id": "demo/store", "path": "0"})];
+            for index in 1..count {
+                entries
+                    .push(json!({"id": format!("other/{index}"), "path": format!("extra{index}")}));
+            }
+            let mut doc = whole.clone();
+            doc["entries"] = json!(entries);
+            doc
+        };
+        write_description(root.path(), &many(MAX_ENTRIES + 1));
+        assert_eq!(refusal_code(root.path()), "folder_unreadable");
+        write_description(root.path(), &many(MAX_ENTRIES));
+        assert!(locate(&module(), &ENTRIES, root.path()).is_ok());
+
+        // Digest: exact match accepted, differing digest refused, missing digest fine.
+        let notes = root.path().join("2/notes");
+        fs::create_dir_all(notes.join("sub")).unwrap();
+        fs::write(notes.join("a.txt"), b"chat log line\n").unwrap();
+        let mut with_digest = whole.clone();
+        with_digest["entries"].as_array_mut().unwrap().push(json!({
+            "id": "demo/notes", "path": "2/notes",
+            "digest": "sha256:09bb6ff3a2ae32e51f3745bd0403a3e738c2785b645f67454382138da1ac2189"
+        }));
+        write_description(root.path(), &with_digest);
+        assert!(
+            locate(&module(), &ENTRIES, root.path()).is_err(),
+            "missing sub/b.txt"
+        );
+        fs::write(notes.join("sub/b.txt"), b"second\n").unwrap();
+        assert!(locate(&module(), &ENTRIES, root.path()).is_ok());
+        with_digest["entries"][2]["digest"] =
+            json!("sha256:0000000000000000000000000000000000000000000000000000000000000000");
+        write_description(root.path(), &with_digest);
+        assert_eq!(refusal_code(root.path()), "folder_unreadable");
+
+        // Single known vector for one file as an entry.
+        let single = root.path().join("3");
+        fs::create_dir(&single).unwrap();
+        fs::write(single.join("notes.txt"), b"chat log line\n").unwrap();
+        let mut one_file = whole.clone();
+        one_file["entries"].as_array_mut().unwrap().push(json!({
+            "id": "demo/notes", "path": "3/notes.txt",
+            "digest": "sha256:da01c129ba90646a6033189c7ed72562453627b977d8fe2d2049e36f604cfade"
+        }));
+        write_description(root.path(), &one_file);
+        assert!(locate(&module(), &ENTRIES, root.path()).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_entry_or_a_path_leaving_through_a_link_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        touch(&root.path().join("0/data/store.db"));
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("store.db"), b"outside").unwrap();
+        // A link that stays inside the folder is fine.
+        std::os::unix::fs::symlink(root.path().join("0"), root.path().join("inside-link")).unwrap();
+        let mut doc = base_description();
+        write_description(root.path(), &doc);
+        assert!(locate(&module(), &ENTRIES, root.path()).is_ok());
+
+        // The entry itself is a link.
+        std::os::unix::fs::symlink(root.path().join("0"), root.path().join("link-entry")).unwrap();
+        doc["entries"][0]["path"] = json!("link-entry");
+        write_description(root.path(), &doc);
+        assert_eq!(refusal_code(root.path()), "folder_unreadable");
+
+        // An intermediate link that leads out of the folder.
+        std::os::unix::fs::symlink(outside.path(), root.path().join("out-link")).unwrap();
+        doc["entries"][0]["path"] = json!("out-link");
+        write_description(root.path(), &doc);
+        assert_eq!(refusal_code(root.path()), "folder_unreadable");
+    }
+
+    #[test]
+    fn caller_undo_and_formats_and_codes_follow_the_answer_contract() {
+        let root = tempfile::tempdir().unwrap();
+        touch(&root.path().join("0/data/store.db"));
+        let undo = tempfile::tempdir().unwrap();
+
+        let mut doc = base_description();
+        doc["restore_run"] = json!("rr_123");
+        doc["undo"] = json!(undo.path().to_string_lossy());
+        doc["entries"][0]["to"] = json!("store.db");
+        doc["entries"][0]["format"] = json!("sqlite");
+        doc["entries"][0]["formats"] = json!({"store.db": 34, "sessions": 26});
+        write_description(root.path(), &doc);
+        let found = locate(&module(), &ENTRIES, root.path()).unwrap();
+        assert_eq!(found.backup.undo_dir.as_deref(), Some(undo.path()));
+
+        // Higher than this program reads -> `update_required`.
+        for (name, number) in [("store.db", 35), ("payer/payer.db", 4), ("sessions", 27)] {
+            let mut ahead = doc.clone();
+            ahead["entries"][0]["formats"] = json!({name: number});
+            write_description(root.path(), &ahead);
+            let refusal = locate(&module(), &ENTRIES, root.path()).unwrap_err();
+            assert_eq!(answer_code(&refusal), "update_required", "{name}");
+            assert_eq!(
+                refusal.sentence(),
+                "The backup was made by a newer version, so update CortexKit first."
+            );
+        }
+
+        // Bad `undo` values.
+        let non_empty = tempfile::tempdir().unwrap();
+        fs::write(non_empty.path().join("x"), b"x").unwrap();
+        let file_path = root.path().join("plain-file");
+        fs::write(&file_path, b"x").unwrap();
+        for bad_undo in [
+            json!("relative/undo"),
+            json!(non_empty.path().to_string_lossy()),
+            json!(file_path.to_string_lossy()),
+            json!(root.path().join("absent-undo").to_string_lossy()),
+        ] {
+            let mut bad = doc.clone();
+            bad["undo"] = bad_undo;
+            write_description(root.path(), &bad);
+            assert_eq!(refusal_code(root.path()), "folder_unreadable");
+        }
+        #[cfg(unix)]
+        {
+            let link = root.path().join("undo-link");
+            std::os::unix::fs::symlink(undo.path(), &link).unwrap();
+            let mut bad = doc.clone();
+            bad["undo"] = json!(link.to_string_lossy());
+            write_description(root.path(), &bad);
+            assert_eq!(refusal_code(root.path()), "folder_unreadable");
+        }
+
+        // Shared names and underscore spellings for every refusal kind.
+        for (refusal, expected) in [
+            (
+                Refusal::NamespaceAhead {
+                    namespace: "x".into(),
+                    recorded: 2,
+                    chain: 1,
+                },
+                "update_required",
+            ),
+            (Refusal::ForeignStore("x".into()), "other_module"),
+            (Refusal::ModuleRunning("x".into()), "in_use"),
+            (Refusal::HostsMayBeAlive("x".into()), "hosts_may_be_alive"),
+            (Refusal::LiveStoreHasChats(Some(2)), "live_store_has_chats"),
+            (Refusal::RunUnknown, "run_unknown"),
+        ] {
+            assert_eq!(answer_code(&refusal), expected);
+        }
+        for refusal in [
+            Refusal::Usage("x".into()),
+            Refusal::ScratchMissing("/x".into()),
+            Refusal::ScratchIsLive("/x".into()),
+            Refusal::ScratchHasJournal("/x".into()),
+            Refusal::NotSqlite("/x".into()),
+            Refusal::ScratchUnreadable("x".into()),
+            Refusal::IntegrityFailed("x".into()),
+            Refusal::ForeignStore("x".into()),
+            Refusal::StoreBeforeSquashPoint("x".into()),
+            Refusal::NamespaceAhead {
+                namespace: "x".into(),
+                recorded: 2,
+                chain: 1,
+            },
+            Refusal::CopyAheadOfRemovals {
+                journal_seq: 1,
+                copy_seq: 2,
+            },
+            Refusal::RemovalsJournalMissing {
+                copy_seq: 1,
+                dir: "/x".into(),
+            },
+            Refusal::RemovalsJournalUnreadable("x".into()),
+            Refusal::RemovalsOwnerMismatch("x".into()),
+            Refusal::RemovalsHandlerRequired,
+            Refusal::ModuleRunning("x".into()),
+            Refusal::HostsMayBeAlive("x".into()),
+            Refusal::LiveStoreHasChats(None),
+            Refusal::BackupWithoutStore("x".into()),
+            Refusal::BackupDescriptionUnreadable("x".into()),
+            Refusal::UndoFolderUnknown("/x".into()),
+            Refusal::UndoFolderUsed("/x".into()),
+            Refusal::UndoFolderOutOfOrder("/x".into()),
+            Refusal::UndoFolderIncomplete {
+                folder: "/x".into(),
+                missing: "store.db".into(),
+            },
+            Refusal::StoreIdMismatch {
+                restored: "a".into(),
+                live: "b".into(),
+                source: "s".into(),
+                dir: "/x".into(),
+            },
+            Refusal::InterruptedInstall("x".into()),
+            Refusal::VerifyFailed("x".into()),
+            Refusal::PlaceFailed {
+                detail: "x".into(),
+                rolled_back: true,
+            },
+            Refusal::Io("x".into()),
+            Refusal::FormatAhead {
+                name: "store.db".into(),
+                recorded: 40,
+                readable: 34,
+            },
+            Refusal::RunUnknown,
+        ] {
+            assert!(
+                is_valid_code(&answer_code(&refusal)),
+                "{refusal:?} -> {}",
+                answer_code(&refusal)
+            );
+        }
     }
 }

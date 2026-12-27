@@ -233,6 +233,7 @@ fn version_and_migration_chains_are_offline() {
 }
 
 /// The answers that the backup service reads: one object on the last line, and the exit code.
+/// Codes of `restore` use underscores and the shared names; `restore-install` keeps its own.
 #[test]
 fn restore_answers_in_json_and_goes_back() {
     let binary = staged_harness();
@@ -247,50 +248,454 @@ fn restore_answers_in_json_and_goes_back() {
             .unwrap();
         let stdout = String::from_utf8(output.stdout).unwrap();
         let last = stdout.lines().last().unwrap_or_default();
-        let answer: serde_json::Value = serde_json::from_str(last).unwrap();
-        assert!(!answer["sentence"].as_str().unwrap().is_empty());
-        (output.status.code().unwrap(), answer)
+        let answer = serde_json::from_str::<serde_json::Value>(last);
+        (output.status.code().unwrap(), stdout, answer)
     };
-    let (code, answer) = run(&[]);
-    assert_eq!((code, &answer["code"]), (2, &"usage".into()));
+    // A wrong call exits 2 with the reason on stderr and no answer line.
+    let (code, stdout, answer) = run(&[]);
+    assert_eq!(code, 2);
+    assert_eq!(stdout, "", "no answer line on a wrong call");
+    assert!(answer.is_err());
+
     std::fs::create_dir(&folder).unwrap();
-    let (code, answer) = run(&[folder.as_ref()]);
-    assert_eq!(code, 1);
-    assert_eq!(answer["result"], "refused");
-    assert_eq!(answer["code"], "backup-without-store");
+    let (code, _, answer) = run(&[folder.as_ref()]);
+    let answer = answer.unwrap();
+    assert_eq!((code, answer["result"].clone()), (1, "refused".into()));
+    assert_eq!(answer["code"], "backup_without_store");
+    assert!(valid_code(answer["code"].as_str().unwrap()));
     assert_eq!(answer["comes_back"], serde_json::json!([]));
     assert!(answer.get("undo").is_none());
 
     let store = folder.join("thalamus-harness_store/store.db");
-    std::fs::create_dir(store.parent().unwrap()).unwrap();
-    rusqlite::Connection::open(&store)
-        .unwrap()
-        .execute_batch(include_str!("../test-vectors/store-schema-baseline.sql"))
-        .unwrap();
+    write_baseline_store(&store);
     let none = serde_json::json!([{"what": "chats", "count": 0}]);
-    let (code, answer) = run(&[folder.as_ref(), "--check".as_ref()]);
-    assert_eq!((code, &answer["result"]), (0, &"would_place".into()));
+    let (code, _, answer) = run(&[folder.as_ref(), "--check".as_ref()]);
+    let answer = answer.unwrap();
+    assert_eq!(
+        (code, answer["result"].clone(), answer["code"].clone()),
+        (0, "would_place".into(), "would_place".into())
+    );
     assert_eq!((&answer["comes_back"], &answer["here_now"]), (&none, &none));
-    assert_eq!(answer["code"], "would_place_waiting_not_sent");
     let size = std::fs::metadata(&store).unwrap().len();
     assert_eq!(answer["needs_bytes"], size);
     assert!(answer.get("undo").is_none());
     assert!(!data.join("store.db").exists());
 
-    let (code, answer) = run(&[folder.as_ref()]);
-    assert_eq!((code, &answer["result"]), (0, &"placed".into()));
-    assert_eq!(answer["code"], "placed_waiting_not_sent");
+    let (code, _, answer) = run(&[folder.as_ref()]);
+    let answer = answer.unwrap();
+    assert_eq!(
+        (code, answer["result"].clone(), answer["code"].clone()),
+        (0, "placed".into(), "placed".into())
+    );
     assert!(data.join("store.db").exists());
     let undo = std::path::PathBuf::from(answer["undo"].as_str().unwrap());
-    let (code, answer) = run(&["--undo".as_ref(), undo.as_ref()]);
-    assert_eq!((code, &answer["result"]), (0, &"placed".into()));
+    let (code, _, answer) = run(&["--undo".as_ref(), undo.as_ref()]);
+    let answer = answer.unwrap();
     assert_eq!(
-        (&answer["code"], &answer["needs_bytes"]),
-        (&"undone".into(), &0.into())
+        (code, answer["result"].clone(), answer["code"].clone()),
+        (0, "undone".into(), "undone".into())
     );
+    assert_eq!(answer["needs_bytes"], 0);
     assert!(!data.join("store.db").exists());
-    let (code, answer) = run(&["--undo".as_ref(), undo.as_ref()]);
-    assert_eq!((code, &answer["code"]), (1, &"undo-folder-used".into()));
+
+    // Our own undo folder keeps today's refusals on a second `--undo`.
+    let (code, _, answer) = run(&["--undo".as_ref(), undo.as_ref()]);
+    let answer = answer.unwrap();
+    assert_eq!(
+        (code, answer["code"].clone()),
+        (1, "undo_folder_used".into())
+    );
+}
+
+fn write_baseline_store(path: &std::path::Path) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute_batch(include_str!("../test-vectors/store-schema-baseline.sql"))
+        .unwrap();
+}
+
+fn valid_code(code: &str) -> bool {
+    let mut chars = code.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    code.len() <= 64
+        && first.is_ascii_lowercase()
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// Every line before the last is a progress line; the last is the answer object.
+fn progress_then_answer(stdout: &[u8]) -> (Vec<serde_json::Value>, serde_json::Value) {
+    let text = std::str::from_utf8(stdout).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(!lines.is_empty(), "expected an answer line on stdout");
+    let answer: serde_json::Value =
+        serde_json::from_str(lines.last().unwrap()).unwrap_or_else(|error| {
+            panic!(
+                "last line isn't the answer ({error}): {}",
+                lines.last().unwrap()
+            )
+        });
+    assert!(
+        answer.get("progress").is_none(),
+        "progress after answer: {answer}"
+    );
+    assert!(answer.get("result").is_some() && answer.get("code").is_some());
+    let mut progress = Vec::new();
+    for line in &lines[..lines.len() - 1] {
+        assert!(line.len() <= 64 * 1024);
+        let value: serde_json::Value = serde_json::from_str(line)
+            .unwrap_or_else(|error| panic!("line before answer isn't JSON ({error}): {line}"));
+        let p = value
+            .get("progress")
+            .unwrap_or_else(|| panic!("not a progress line: {value}"));
+        assert_eq!(value.as_object().unwrap().len(), 1);
+        assert!(p["done"].as_u64().is_some(), "done is a number: {p}");
+        match p["what"].as_str().unwrap() {
+            "bytes" => assert!(p["total"].as_u64().is_some(), "bytes has a total: {p}"),
+            "checks" => assert!(p["total"].is_null(), "checks leaves total out: {p}"),
+            other => panic!("unexpected what: {other}"),
+        }
+        progress.push(value);
+    }
+    (progress, answer)
+}
+
+#[test]
+fn restore_json_progress_lines_come_before_the_answer_and_never_after() {
+    let binary = staged_harness();
+    let root = tempfile::tempdir().unwrap();
+    let (folder, data) = (root.path().join("backup"), root.path().join("data"));
+    write_baseline_store(&folder.join("thalamus-harness_store/store.db"));
+
+    let run = |args: &[&std::ffi::OsStr]| {
+        Command::new(&binary)
+            .arg("restore")
+            .args(args)
+            .args(["--json".as_ref(), "--into".as_ref(), data.as_os_str()])
+            .output()
+            .unwrap()
+    };
+
+    let checked = run(&[folder.as_ref(), "--check".as_ref()]);
+    assert_eq!(checked.status.code(), Some(0));
+    let (progress, answer) = progress_then_answer(&checked.stdout);
+    assert_eq!(answer["result"], "would_place");
+    assert!(
+        progress.len() >= 2,
+        "copies and checks both report: {progress:?}"
+    );
+
+    let placed = run(&[folder.as_ref()]);
+    assert_eq!(placed.status.code(), Some(0));
+    let (progress, answer) = progress_then_answer(&placed.stdout);
+    assert_eq!(answer["result"], "placed");
+    assert!(!progress.is_empty());
+    let undo = answer["undo"].as_str().unwrap().to_owned();
+
+    let undone = run(&["--undo".as_ref(), undo.as_ref()]);
+    assert_eq!(undone.status.code(), Some(0));
+    let (_, answer) = progress_then_answer(&undone.stdout);
+    assert_eq!(answer["result"], "undone");
+
+    // A refusal with `--json` also ends with its answer object and nothing after it.
+    let missing = root.path().join("missing");
+    let refused = run(&[missing.as_ref()]);
+    assert_eq!(refused.status.code(), Some(1));
+    let (_, answer) = progress_then_answer(&refused.stdout);
+    assert_eq!(answer["result"], "refused");
+
+    // Without `--json` nothing new is printed.
+    let plain = Command::new(&binary)
+        .arg("restore")
+        .arg(&folder)
+        .arg("--into")
+        .arg(&data)
+        .output()
+        .unwrap();
+    assert_eq!(plain.status.code(), Some(0));
+    let plain_out = String::from_utf8(plain.stdout).unwrap();
+    assert!(!plain_out.contains("\"progress\""), "{plain_out}");
+    assert!(
+        plain_out.lines().all(|line| !line.starts_with('{')),
+        "{plain_out}"
+    );
+
+    // `--run <id>` is accepted as an argument and refused with `run_unknown`.
+    let run_id = run(&[folder.as_ref(), "--run".as_ref(), "rr_1".as_ref()]);
+    assert_eq!(run_id.status.code(), Some(1));
+    let (_, answer) = progress_then_answer(&run_id.stdout);
+    assert_eq!(
+        (answer["result"].clone(), answer["code"].clone()),
+        ("refused".into(), "run_unknown".into())
+    );
+
+    // A wrong call with `--json` still has no answer line.
+    let wrong = run(&[]);
+    assert_eq!(wrong.status.code(), Some(2));
+    assert!(wrong.stdout.is_empty(), "{:?}", wrong.stdout);
+    assert!(!wrong.stderr.is_empty());
+}
+
+#[test]
+fn restore_answers_update_required_for_a_newer_backup_and_restore_install_keeps_its_words() {
+    let binary = staged_harness();
+    let root = tempfile::tempdir().unwrap();
+
+    // 1. A newer main store chain.
+    let folder = root.path().join("newer-store");
+    let store = folder.join("thalamus-harness_store/store.db");
+    write_baseline_store(&store);
+    {
+        let conn = rusqlite::Connection::open(&store).unwrap();
+        conn.execute(
+            "INSERT INTO cortexkit_schema_version (namespace, version, applied_at_unix) VALUES ('thalamus', 999, 0)",
+            [],
+        )
+        .unwrap();
+    }
+    for extra in [Vec::<&str>::new(), vec!["--check"]] {
+        let mut args = vec!["restore", folder.to_str().unwrap()];
+        args.extend(extra);
+        let data_str = root.path().join("data").to_string_lossy().into_owned();
+        args.push("--json");
+        args.push("--into");
+        args.push(&data_str);
+        let output = Command::new(&binary).args(&args).output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let (_, answer) = progress_then_answer(&output.stdout);
+        assert_eq!(answer["result"], "refused");
+        assert_eq!(answer["code"], "update_required", "{answer}");
+        assert_eq!(
+            answer["sentence"],
+            "The backup was made by a newer version, so update CortexKit first."
+        );
+    }
+    let installed = Command::new(&binary)
+        .arg("restore-install")
+        .arg(&store)
+        .arg("--into")
+        .arg(root.path().join("install-target"))
+        .arg("--rollback-snapshot")
+        .output()
+        .unwrap();
+    assert_eq!(installed.status.code(), Some(1));
+    let stderr = String::from_utf8(installed.stderr).unwrap();
+    assert!(
+        stderr.contains("restore-install: refused: namespace-ahead:"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("update_required"), "{stderr}");
+
+    // 2. A newer payer store.
+    let folder_payer = root.path().join("newer-payer");
+    write_baseline_store(&folder_payer.join("thalamus-harness_store/store.db"));
+    let payer = folder_payer.join("thalamus-harness_payer/payer.db");
+    std::fs::create_dir_all(payer.parent().unwrap()).unwrap();
+    rusqlite::Connection::open(&payer)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE cortexkit_schema_version (namespace TEXT NOT NULL, version INTEGER NOT NULL, applied_at_unix INTEGER NOT NULL, PRIMARY KEY (namespace, version));
+             INSERT INTO cortexkit_schema_version VALUES ('payer', 999, 0);",
+        )
+        .unwrap();
+    let output = Command::new(&binary)
+        .arg("restore")
+        .arg(&folder_payer)
+        .arg("--json")
+        .arg("--into")
+        .arg(root.path().join("data-payer"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let (_, answer) = progress_then_answer(&output.stdout);
+    assert_eq!(
+        answer["code"], "update_required",
+        "payer store must give update_required: {answer}"
+    );
+
+    // 3. `entries[].formats` with a number higher than what this program reads.
+    let stores: serde_json::Value =
+        serde_json::from_str(include_str!("../../../scripts/release/stores.json")).unwrap();
+    let current = stores["store.db"].as_u64().unwrap();
+    let folder_formats = root.path().join("formats-folder");
+    write_baseline_store(&folder_formats.join("thalamus-harness_store/store.db"));
+    for (number, expected_result, expected_code) in [
+        (current + 1000, "refused", "update_required"),
+        (current, "would_place", "would_place"),
+    ] {
+        let description = serde_json::json!({
+            "format": "engram-restore/v1",
+            "module": "thalamus-harness",
+            "entries": [{"id": "thalamus-harness/store", "path": "thalamus-harness_store",
+                         "formats": {"store.db": number}}]
+        });
+        std::fs::write(folder_formats.join("restore.json"), description.to_string()).unwrap();
+        let output = Command::new(&binary)
+            .arg("restore")
+            .arg(&folder_formats)
+            .arg("--check")
+            .arg("--json")
+            .arg("--into")
+            .arg(root.path().join("data-formats"))
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(if expected_result == "refused" { 1 } else { 0 })
+        );
+        let (_, answer) = progress_then_answer(&output.stdout);
+        assert_eq!(answer["result"], expected_result, "{answer}");
+        assert_eq!(answer["code"], expected_code, "{answer}");
+    }
+}
+
+#[test]
+fn restore_json_caller_undo_folder_and_duplicate_ids() {
+    let binary = staged_harness();
+    let root = tempfile::tempdir().unwrap();
+    let (folder, data, caller_undo) = (
+        root.path().join("backup"),
+        root.path().join("data"),
+        root.path().join("caller-undo"),
+    );
+    write_baseline_store(&folder.join("0/store.db"));
+    // A store of its own already in `data`, marked by a table the backup lacks.
+    let live_before = data.join("store.db");
+    write_baseline_store(&live_before);
+    rusqlite::Connection::open(&live_before)
+        .unwrap()
+        .execute("CREATE TABLE marker_from_here (id INTEGER)", [])
+        .unwrap();
+    std::fs::create_dir(&caller_undo).unwrap();
+
+    let has_marker = |path: &std::path::Path| -> bool {
+        rusqlite::Connection::open(path)
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='marker_from_here'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+            == 1
+    };
+
+    let stores: serde_json::Value =
+        serde_json::from_str(include_str!("../../../scripts/release/stores.json")).unwrap();
+    let store_format = stores["store.db"].as_u64().unwrap();
+    let description = serde_json::json!({
+        "format": "engram-restore/v1",
+        "module": "thalamus-harness",
+        "restore_run": "rr_01JTEST",
+        "undo": caller_undo.to_string_lossy(),
+        "entries": [{"id": "thalamus-harness/store", "path": "0/store.db",
+                     "to": "store.db", "format": "sqlite", "formats": {"store.db": store_format}}]
+    });
+    std::fs::write(folder.join("restore.json"), description.to_string()).unwrap();
+
+    // A repeated id (even of an entry we don't know) is refused as `folder_unreadable`.
+    let mut twice = description.clone();
+    twice["entries"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "id": "some-other-module/entry", "path": "9"
+        }));
+    twice["entries"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "id": "some-other-module/entry", "path": "10"
+        }));
+    let twice_file = folder.join("restore.json");
+    std::fs::write(&twice_file, twice.to_string()).unwrap();
+    let output = Command::new(&binary)
+        .arg("restore")
+        .arg(&folder)
+        .arg("--json")
+        .arg("--into")
+        .arg(&data)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let (_, answer) = progress_then_answer(&output.stdout);
+    assert_eq!(answer["code"], "folder_unreadable", "{answer}");
+    assert!(valid_code(answer["code"].as_str().unwrap()));
+    assert!(
+        has_marker(&live_before),
+        "refusal changed nothing in the data folder"
+    );
+
+    // Restore with the description that carries `restore_run`, `undo`, `to`, `format`.
+    std::fs::write(&twice_file, description.to_string()).unwrap();
+    let output = Command::new(&binary)
+        .arg("restore")
+        .arg(&folder)
+        .arg("--json")
+        .arg("--into")
+        .arg(&data)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let (progress, answer) = progress_then_answer(&output.stdout);
+    assert!(!progress.is_empty());
+    assert_eq!(answer["result"], "placed");
+    assert_eq!(answer["code"], "placed");
+    assert_eq!(answer["undo"], caller_undo.to_string_lossy().as_ref());
+    assert!(
+        !has_marker(&data.join("store.db")),
+        "the backup's store was placed"
+    );
+    assert!(
+        has_marker(&caller_undo.join("store.db")),
+        "the replaced store is in the named folder"
+    );
+
+    // `--undo` on that folder puts it back (`undone`), then answers `nothing`.
+    let mut live_after_undo: Option<Vec<u8>> = None;
+    for expected in [("undone", "undone"), ("nothing", "nothing")] {
+        let output = Command::new(&binary)
+            .arg("restore")
+            .arg("--undo")
+            .arg(&caller_undo)
+            .arg("--json")
+            .arg("--into")
+            .arg(&data)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let (_, answer) = progress_then_answer(&output.stdout);
+        assert_eq!(answer["result"], expected.0, "{answer}");
+        assert_eq!(answer["code"], expected.1, "{answer}");
+        assert!(has_marker(&data.join("store.db")));
+        let now_bytes = std::fs::read(data.join("store.db")).unwrap();
+        if let Some(before) = &live_after_undo {
+            assert_eq!(&now_bytes, before, "the second --undo changes nothing");
+        }
+        live_after_undo = Some(now_bytes);
+    }
+
+    // `--undo` on an empty caller folder answers `nothing` without changing it.
+    let empty = root.path().join("empty-undo");
+    std::fs::create_dir(&empty).unwrap();
+    let output = Command::new(&binary)
+        .arg("restore")
+        .arg("--undo")
+        .arg(&empty)
+        .arg("--json")
+        .arg("--into")
+        .arg(&data)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let (_, answer) = progress_then_answer(&output.stdout);
+    assert_eq!(
+        (answer["result"].clone(), answer["code"].clone()),
+        ("nothing".into(), "nothing".into())
+    );
+    assert_eq!(std::fs::read_dir(&empty).unwrap().count(), 0);
 }
 
 #[test]

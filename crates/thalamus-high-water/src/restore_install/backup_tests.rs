@@ -111,6 +111,7 @@ fn take_over(
         &restored.backup,
         &mut seen,
         fault,
+        &restore_install::progress::silent(),
         |_| Ok(Some(b"{}".to_vec())),
     );
     (done, seen)
@@ -447,7 +448,14 @@ fn a_trial_run_does_every_check_and_leaves_no_trace() {
 }
 
 fn go_back(dir: &Path, folder: &Path, fault: Fault) -> Result<restore_install::Placed, Refusal> {
-    restore_install::undo(&whole_module(dir), dir, folder, &mut Seen::default(), fault)
+    restore_install::undo(&whole_module(dir), dir, folder, &mut Seen::default(), fault).and_then(
+        |outcome| match outcome {
+            restore_install::UndoOutcome::Undone(placed) => Ok(placed),
+            restore_install::UndoOutcome::Nothing => {
+                Err(Refusal::UndoFolderUnknown(folder.to_path_buf()))
+            }
+        },
+    )
 }
 
 /// The files that may change places. The lease files beside them stay, and so do the undo
@@ -602,4 +610,256 @@ fn the_way_back_waits_for_the_module_to_stop() {
     assert_eq!(refusal.code(), "module-running");
     drop(running);
     go_back(&new, &undo, Fault::None).unwrap();
+}
+
+/// `restore.json` named an empty folder `U` outside the data directory: the replaced
+/// files and `incoming` belong there, and the answer's `undo` names `U`.
+#[test]
+fn replaced_files_go_to_the_caller_named_undo_folder_and_nothing_is_left_elsewhere() {
+    let root = tempfile::tempdir().unwrap();
+    let old = computer(root.path(), "old", &["a", "b"]);
+    let mut restored = back_up(&old);
+    let new = computer(root.path(), "new", &["x"]);
+    restored.backup.replace = true;
+    let caller_undo = root.path().join("caller-undo");
+    std::fs::create_dir(&caller_undo).unwrap();
+    restored.backup.undo_dir = Some(caller_undo.clone());
+
+    let placed = take_over(&new, &restored, Fault::None).0.unwrap().unwrap();
+    assert_eq!(placed.undo, caller_undo);
+    assert!(
+        !new.join("restore-undo").exists(),
+        "no undo folder made in the data directory"
+    );
+    assert_eq!(whose(&new), owned(&["a", "b"], "old"));
+    assert_eq!(whose(&caller_undo), owned(&["x"], "new"));
+    assert!(
+        caller_undo.join(SIDECAR_FILE).exists(),
+        "sidecar of the replaced store"
+    );
+    assert!(caller_undo.join("payer/payer.db").is_file());
+    assert!(caller_undo.join("removals/journal").is_file());
+    assert!(caller_undo.join("PLACED").is_file());
+    assert!(!caller_undo.join("incoming").exists());
+    assert!(
+        caller_undo.join("CALLER").is_file(),
+        "readable mark of a caller's folder"
+    );
+    assert!(!new.join(restore_install::EXTERNAL_UNDO_FILE).exists());
+    assert!(!restore_install::is_interrupted(&new));
+}
+
+#[test]
+fn undo_of_an_empty_caller_folder_answers_nothing_and_changes_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = computer(root.path(), "live", &["a"]);
+    let before = exchanged(&dir);
+    let empty = root.path().join("empty-caller-undo");
+    std::fs::create_dir(&empty).unwrap();
+
+    let outcome = restore_install::undo(
+        &whole_module(&dir),
+        &dir,
+        &empty,
+        &mut Seen::default(),
+        Fault::None,
+    )
+    .unwrap();
+    assert!(
+        matches!(outcome, restore_install::UndoOutcome::Nothing),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        std::fs::read_dir(&empty).unwrap().count(),
+        0,
+        "empty folder stays empty"
+    );
+    assert_same(&exchanged(&dir), &before, "data files unchanged");
+    assert!(!dir.join("restore-undo").exists());
+
+    // A folder holding only `incoming` (cut while staging): `incoming` goes, `nothing` again.
+    let partial = root.path().join("partial-caller-undo");
+    std::fs::create_dir_all(partial.join("incoming/deep")).unwrap();
+    std::fs::write(partial.join("incoming/store.db"), b"half copied").unwrap();
+    let outcome = restore_install::undo(
+        &whole_module(&dir),
+        &dir,
+        &partial,
+        &mut Seen::default(),
+        Fault::None,
+    )
+    .unwrap();
+    assert!(matches!(outcome, restore_install::UndoOutcome::Nothing));
+    assert_eq!(
+        std::fs::read_dir(&partial).unwrap().count(),
+        0,
+        "incoming cleaned away"
+    );
+    assert_same(&exchanged(&dir), &before, "unchanged after partial cleanup");
+
+    // For our own undo folders inside `restore-undo/` the refusals of today stay.
+    let own_empty = dir.join("restore-undo/empty-own");
+    std::fs::create_dir_all(&own_empty).unwrap();
+    let refusal = restore_install::undo(
+        &whole_module(&dir),
+        &dir,
+        &own_empty,
+        &mut Seen::default(),
+        Fault::None,
+    )
+    .unwrap_err();
+    assert_eq!(refusal.code(), "undo-folder-unknown");
+}
+
+#[test]
+fn a_caller_undo_folder_works_twice_and_our_own_refuses_the_second_time() {
+    let root = tempfile::tempdir().unwrap();
+    let old = computer(root.path(), "old", &["a", "b"]);
+    let mut restored = back_up(&old);
+    let new = computer(root.path(), "new", &["x"]);
+    let before = exchanged(&new);
+    restored.backup.replace = true;
+    let caller_undo = root.path().join("caller-undo-full");
+    std::fs::create_dir(&caller_undo).unwrap();
+    restored.backup.undo_dir = Some(caller_undo.clone());
+
+    take_over(&new, &restored, Fault::None).0.unwrap().unwrap();
+    let back = go_back(&new, &caller_undo, Fault::None).unwrap();
+    assert_same(&exchanged(&new), &before, "the files from before are back");
+
+    // Second `--undo` on the caller's folder: `nothing`, not a refusal.
+    let again = restore_install::undo(
+        &whole_module(&new),
+        &new,
+        &caller_undo,
+        &mut Seen::default(),
+        Fault::None,
+    )
+    .unwrap();
+    assert!(matches!(again, restore_install::UndoOutcome::Nothing));
+
+    // `back.undo` is one of our own folders: a first undo of it works, a second refuses.
+    go_back(&new, &back.undo, Fault::None).unwrap();
+    let used = go_back(&new, &back.undo, Fault::None).unwrap_err();
+    assert_eq!(used.code(), "undo-folder-used");
+}
+
+/// Cut between renames (and after the last one): `--undo` puts back exactly the file
+/// set from before the cut, and a second `--undo` answers `nothing`.
+#[test]
+fn undo_after_a_cut_between_renames_leaves_the_files_that_were_there_before() {
+    let mut tried = 0;
+    for rename in 1..20 {
+        let root = tempfile::tempdir().unwrap();
+        let old = computer(root.path(), "old", &["a", "b"]);
+        let mut restored = back_up(&old);
+        let new = computer(root.path(), "new", &["x"]);
+        restored.backup.replace = true;
+        let before = exchanged(&new);
+        let caller_undo = root.path().join("caller-undo-cut");
+        std::fs::create_dir(&caller_undo).unwrap();
+        restored.backup.undo_dir = Some(caller_undo.clone());
+
+        let crashed = take_over(&new, &restored, Fault::CrashAfterRename(rename)).0;
+        if crashed.is_ok() {
+            assert!(tried >= 4, "only {tried} cuts happened");
+            return;
+        }
+        tried += 1;
+        assert!(
+            matches!(
+                crashed.unwrap_err(),
+                Refusal::PlaceFailed {
+                    rolled_back: false,
+                    ..
+                }
+            ),
+            "cut must stop like a power loss"
+        );
+        assert!(
+            restore_install::is_interrupted(&new),
+            "cut exchange is unfinished"
+        );
+        assert!(
+            caller_undo.join("PLACING").exists(),
+            "PLACING is in the caller's folder"
+        );
+        assert!(
+            !new.join("restore-undo").exists(),
+            "no staging in the data folder's restore-undo"
+        );
+
+        let outcome = restore_install::undo(
+            &whole_module(&new),
+            &new,
+            &caller_undo,
+            &mut Seen::default(),
+            Fault::None,
+        )
+        .unwrap();
+        assert!(
+            matches!(outcome, restore_install::UndoOutcome::Undone(_)),
+            "{outcome:?}"
+        );
+        assert_same(&exchanged(&new), &before, "cut {rename} followed by --undo");
+        assert!(!restore_install::is_interrupted(&new));
+        assert!(!new.join(restore_install::EXTERNAL_UNDO_FILE).exists());
+
+        let second = restore_install::undo(
+            &whole_module(&new),
+            &new,
+            &caller_undo,
+            &mut Seen::default(),
+            Fault::None,
+        )
+        .unwrap();
+        assert!(matches!(second, restore_install::UndoOutcome::Nothing));
+    }
+    panic!("never ran past the renames of an exchange: tried {tried}");
+}
+
+/// `--undo` never opens the store file in place in `dir`: even bytes that are not
+/// SQLite are only renamed away.
+#[test]
+fn undo_does_not_open_the_files_currently_in_the_data_folder() {
+    for caller in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let old = computer(root.path(), "old", &["a", "b"]);
+        let mut restored = back_up(&old);
+        let new = computer(root.path(), "new", &["x"]);
+        restored.backup.replace = true;
+        let folder = if caller {
+            let u = root.path().join("caller-undo-unopened");
+            std::fs::create_dir(&u).unwrap();
+            restored.backup.undo_dir = Some(u.clone());
+            u
+        } else {
+            // Filled in after the restore for our own undo folder.
+            PathBuf::new()
+        };
+        let placed = take_over(&new, &restored, Fault::None).0.unwrap().unwrap();
+        let undo_folder = if caller { folder } else { placed.undo };
+
+        let garbage = b"not a database; converted by a newer module\0\xff";
+        std::fs::write(new.join("store.db"), garbage).unwrap();
+        std::fs::remove_file(new.join(SIDECAR_FILE)).ok();
+
+        let outcome = restore_install::undo(
+            &whole_module(&new),
+            &new,
+            &undo_folder,
+            &mut Seen::default(),
+            Fault::None,
+        )
+        .unwrap();
+        let restore_install::UndoOutcome::Undone(back) = outcome else {
+            panic!("undo must go through without opening new files");
+        };
+        assert_eq!(std::fs::read(back.undo.join("store.db")).unwrap(), garbage);
+        assert_eq!(
+            sessions(&new.join("store.db")),
+            vec!["x".to_string()],
+            "the files from before the restore (new's own) are back"
+        );
+    }
 }

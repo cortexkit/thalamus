@@ -15,7 +15,7 @@ test-support = []
 # other table in that store. No thalamus crate is a dependency: both the harness module
 # and the gateway open their stores through this crate.
 cortexkit-store = { workspace = true }
-rusqlite = { workspace = true }
+rusqlite = { workspace = true, features = ["hooks"] }
 # Scrub epochs must remain fresh when both the sidecar and clock history are
 # lost. OsRng uses the operating system's entropy source, never a time-seeded PRNG.
 rand = { workspace = true }

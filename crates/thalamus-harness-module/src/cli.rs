@@ -123,7 +123,7 @@ pub const COMMANDS: &[HelpCommand] = &[
             HelpOption { spec: "--check", description: "Only try: say whether it would work, how many chats would come back, and how many are here now. Nothing is changed." },
             HelpOption { spec: "--replace", description: "Go ahead although this computer has chats of its own. They are not mixed with the backup's: they disappear from the app and are kept in an undo folder, which --undo brings back. Without this option the command refuses and leaves them alone." },
             HelpOption { spec: "--undo <undo folder>", description: "Go back: put the chats and files of that undo folder in place again. What is there now moves to an undo folder of its own." },
-            HelpOption { spec: "--json", description: "Print the answer as one JSON object, on the last line." },
+            HelpOption { spec: "--json", description: "Print progress lines while it works, then the answer as one JSON object on the last line." },
             HelpOption { spec: "--into <dir>", description: "The live data directory (defaults to the module's data directory)." },
             HELP_FLAG,
         ],

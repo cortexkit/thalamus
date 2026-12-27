@@ -790,3 +790,110 @@ fn a_chat_that_asked_for_no_backup_does_not_count_as_coming_back() {
         "this computer's own store"
     );
 }
+
+/// Files of `dir` except lease files and internal undo folders, so they can be compared
+/// across an interrupted placement and its `--undo`.
+fn non_undo_files(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+    snapshot(dir)
+        .into_iter()
+        .filter(|(path, _)| {
+            !path.starts_with(thalamus_high_water::restore_install::UNDO_DIR)
+                && !path.extension().is_some_and(|ext| ext == "lease")
+        })
+        .collect()
+}
+
+/// After a power cut during a restore into a caller's undo folder, a module start
+/// holds without opening or creating the store, and `restore --undo <that folder>`
+/// puts the files back whole (and can be called again).
+#[test]
+fn a_module_start_after_a_caller_undo_cut_holds_until_undo_puts_the_files_back() {
+    let rig = rig();
+    let caller_undo = rig._root.path().join("caller-undo");
+    std::fs::create_dir(&caller_undo).unwrap();
+    let before = non_undo_files(&rig.live);
+
+    let backup = thalamus_high_water::restore_install::Backup {
+        undo_dir: Some(caller_undo.clone()),
+        ..Default::default()
+    };
+    let crashed = thalamus_high_water::restore_install::restore(
+        &module(rig.live.clone()),
+        &Request {
+            scratch: rig.restored.clone(),
+            into: rig.live.clone(),
+        },
+        &backup,
+        &mut thalamus_high_water::restore_install::Seen::default(),
+        Fault::CrashAfterRename(1),
+        &thalamus_high_water::restore_install::progress::silent(),
+        |_| Ok(None),
+    );
+    assert!(crashed.is_err(), "the injected cut must stop the restore");
+    assert!(
+        thalamus_high_water::restore_install::is_interrupted(&rig.live),
+        "the cut exchange is interrupted"
+    );
+    assert!(caller_undo.join("PLACING").exists());
+    assert!(
+        caller_undo.join("store.db").exists(),
+        "old store is in the caller folder"
+    );
+    assert!(
+        !rig.live.join("store.db").exists(),
+        "cut is between two renames"
+    );
+    let at_cut = non_undo_files(&rig.live);
+
+    // A module start holds and neither puts files back nor creates an empty store.
+    let error = crate::wire::open_ledger(&ack(&rig.live))
+        .err()
+        .expect("a module start after the cut must not open the store");
+    let said = crate::wire::start_hold::start_sentence(&error);
+    assert!(said.contains("stopped halfway"), "{said}");
+    assert_eq!(non_undo_files(&rig.live), at_cut, "start changed files");
+
+    // `restore --undo <caller folder>` puts the files back whole.
+    let undo_args = [
+        OsString::from("--undo"),
+        caller_undo.as_os_str().to_os_string(),
+        OsString::from("--into"),
+        rig.live.as_os_str().to_os_string(),
+    ];
+    assert_eq!(super::run_restore(undo_args.clone()), 0);
+    assert_eq!(non_undo_files(&rig.live), before, "files are back whole");
+    assert!(!thalamus_high_water::restore_install::is_interrupted(
+        &rig.live
+    ));
+
+    // Calling `--undo` again on the caller's folder answers `nothing` (exit 0) and
+    // changes nothing.
+    assert_eq!(super::run_restore(undo_args), 0);
+    assert_eq!(non_undo_files(&rig.live), before);
+
+    // And now the module starts on the store that was put back.
+    let (store, ledger, _) = crate::wire::open_ledger(&ack(&rig.live)).unwrap();
+    let handle = ledger.lock().unwrap().high_water().unwrap();
+    handle.close().unwrap();
+    drop(store);
+}
+
+/// The `formats` lookup used for `entries[].formats` names the exact numbers of
+/// `stores.json` and `formats.json`.
+#[test]
+fn the_format_numbers_for_restore_match_the_release_manifest_files() {
+    let stores: serde_json::Value =
+        serde_json::from_str(include_str!("../../../scripts/release/stores.json")).unwrap();
+    let formats: serde_json::Value =
+        serde_json::from_str(include_str!("../../../scripts/release/formats.json")).unwrap();
+    for table in [stores, formats] {
+        for (name, number) in table.as_object().unwrap() {
+            assert_eq!(
+                super::readable_format(name),
+                number.as_u64(),
+                "format number of {name}"
+            );
+        }
+    }
+    assert_eq!(super::readable_format("unknown-format"), None);
+}

@@ -133,6 +133,7 @@ class ReleaseAssets(unittest.TestCase):
         cls.revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=assets.ROOT, text=True).strip()
         cls.stores = json.loads(assets.git_bytes("show", f"{cls.revision}:{assets.STORES}"))
         cls.formats = json.loads(assets.git_bytes("show", f"{cls.revision}:{assets.FORMATS}"))
+        cls.restore = json.loads(assets.git_bytes("show", f"{cls.revision}:{assets.RESTORE}"))
 
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
@@ -341,7 +342,7 @@ print({version!r})
             self.assemble()
         self.assertEqual(json.loads((self.output / "release-manifest.json").read_text()),
                          {"binaries": {BINARY: {"reports": self.revision}}, "stores": self.stores,
-                          "formats": self.formats})
+                          "formats": self.formats, "restore": self.restore})
         self.assertEqual(sorted(path.name for path in self.output.glob("*.zip")),
                          sorted(f"{BINARY}-{target}.zip" for target in UNIX_TARGETS))
 
@@ -364,7 +365,7 @@ print({version!r})
             self.assemble(publish_windows=True)
         self.assertEqual(json.loads((self.output / "release-manifest.json").read_text()),
                          {"binaries": {BINARY: {"reports": self.revision}}, "requires_core": "1.2.3",
-                          "stores": self.stores, "formats": self.formats})
+                          "stores": self.stores, "formats": self.formats, "restore": self.restore})
         self.assertEqual(len(list(self.output.glob("*.zip"))), 5)
         for target in WINDOWS_TARGETS:
             with ZipFile(self.output / f"{BINARY}-{target}.zip") as archive:

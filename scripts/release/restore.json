@@ -1,0 +1,5 @@
+{
+  "how": "command",
+  "after": ["entorhinal", "magic-context"],
+  "copies": true
+}

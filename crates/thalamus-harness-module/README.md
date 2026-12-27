@@ -48,7 +48,7 @@ depends on what this computer has:
 |---|---|
 | The store the backup was made of, or no store and no `store.high-water` | Replaces the store and its closed messages, as `restore-install --from-backup` does. If the removals journal is missing, the backup's is put in place first. Without a store, the backup's `payer/` is placed too |
 | Another store without a chat: the module has started on a new computer | Everything of that store goes to the undo folder: `store.db` with its side files, `store.high-water`, `removals/`, `closed-history/` and `payer/`. The backup's files take its place |
-| Another store with chats | Refuses with `live-store-has-chats` and says how many. With `--replace` it does as in the line above |
+| Another store with chats | Refuses with `live_store_has_chats` and says how many. With `--replace` it does as in the line above |
 
 The chats of two computers can't be joined in one store. With `--replace` the chats that
 were on this computer disappear from it, and are kept in the undo folder. A session counts
@@ -62,34 +62,62 @@ next run finishes or undoes a placement that was killed. Then it becomes `PLACED
 `--check` only tries: it does every check, also those on the staged copy, and removes that
 copy again. It may make an empty data directory, and it takes the store's lease, which counts up
 a number in the lease file. It
-refuses with `interrupted-install` while an earlier placement is unfinished, since only a
-real run settles that.
+refuses with `interrupted_install` while an earlier placement is unfinished, since only a
+real run settles that. (Codes in this section are the JSON codes of `restore`.)
+
+`restore.json` may name an `undo` member: an absolute path to an empty folder of the
+service's making on the data folder's disk, not a link. When it is there, what the
+restore replaces goes into that folder and `incoming` is staged inside it instead of
+making a folder under `restore-undo/`; the answer's `undo` names it. If it isn't
+absolute, isn't a folder, isn't empty or is a link, the description is refused
+(`folder_unreadable`). `restore_run`, `to` and other members the command doesn't know
+are passed over, but an `id` or a `path` named twice (also for an entry that isn't
+ours, or one path inside another) refuses the description.
 
 `--undo` puts the files of an undo folder back and moves what is there now into an undo
-folder of its own, for a module that isn't well after a restore. It has the same guards,
-and the same call finishes one that was killed. It refuses a folder that isn't an undo
-folder of this data directory (`undo-folder-unknown`), one whose files went back already
-(`undo-folder-used`), and one that lacks a file (`undo-folder-incomplete`). It also undoes a
-`restore-install`. An undo folder from a build before this command has no record, so its
-files are moved back by hand.
+folder of its own, for a module that isn't well after a restore. It never opens the
+store files that are currently in the data folder (the module may have converted them).
+For our own undo folders it has the guards of before: it refuses a folder that isn't
+an undo folder of this data directory (`undo_folder_unknown`), one whose files went
+back already (`undo_folder_used`), and one that lacks a file (`undo_folder_incomplete`).
+For a caller-named folder it works whatever state a cut left it in: from an empty one,
+or one holding only `incoming` (which it cleans away), it changes nothing and answers
+`nothing`; half exchanged, it puts back what was exchanged and answers `undone`; full,
+it answers `undone` as above. Calling it again on such a folder answers `nothing`.
+It also undoes a `restore-install`. An undo folder from a build before this command
+has no record, so its files are moved back by hand.
 
-With `--json` the last line on stdout is one object:
+With `--json`, `restore` (also `--check` and `--undo`) prints progress lines on stdout
+before the answer, each on one line and flushed at once, and keeps the answer as the
+last line. A phase prints one line when it begins and then at most one every ten
+seconds, only when work went on since the previous line (never on a bare timer, so a
+hung disk stays silent). Copies report `what: "bytes"` with `done` and `total`;
+integrity checks and migrations report `what: "checks"` with `done` counting up and no
+`total`. One example line before the answer:
 
 ```json
-{"result": "placed", "code": "placed_waiting_not_sent", "sentence": "…", "undo": "<folder>",
+{"progress":{"done":1048576,"total":10485760,"what":"bytes"}}
+{"result": "placed", "code": "placed", "sentence": "…", "undo": "<folder>",
  "comes_back": [{"what": "chats", "count": 312}], "here_now": [{"what": "chats", "count": 0}],
  "needs_bytes": 1048576}
 ```
 
-`result` is `placed`, `would_place` (with `--check`) or `refused`. `sentence` is for a
-person, and `code` stands for it, so that an app can use words of its own:
-`placed_waiting_not_sent`, `would_place_waiting_not_sent`, `undone`, or the reason of a
-refusal. `undo` is there only with `placed`. `comes_back` and `here_now` are empty lists
-when the number of chats isn't known. `needs_bytes` is the room that the placement takes
-beside the backup's folder, whose files it copies; `--check` takes it for a moment, too. A
-refusal that came before it was known leaves it out. The exit code is 0 if the backup was or
-would be placed, 1 if it was refused, and 2 for a wrong call. The codes don't change; the
-sentences may.
+`result` is `placed`, `would_place` (with `--check`), `undone` (an undo that put files
+back), `nothing` (an undo of a caller's folder that had nothing to put back) or
+`refused`. For each good result `code` is its own name (`placed`, `would_place`,
+`undone`, `nothing`). `sentence` is for a person, and `code` stands for it (1 to 64
+characters of `a-z`, `0-9` and `_`, starting with a letter), so an app can use words of
+its own. Shared refusal codes are `update_required` (also when `entries[].formats` names
+a format number higher than this program reads), `other_module`, `folder_unreadable`,
+`in_use` and `run_unknown` (`--run <id>` is accepted and refuses with `run_unknown` in
+this build); other refusals keep their meaning with underscores (`hosts_may_be_alive`,
+`live_store_has_chats`, …). `undo` is there with `placed` and `undone`. `comes_back` and
+`here_now` are empty lists when a count can't be read (its row is left out). `needs_bytes`
+is the room that the placement takes beside the backup's folder, whose files it
+copies; `--check` takes it for a moment, too. A refusal that came before it was known
+leaves it out. The exit code is 0 for `placed`, `would_place`, `undone` and `nothing`,
+1 for `refused`, and 2 for a wrong call (which prints its reason on stderr and no answer
+line). The codes don't change; the sentences may.
 
 **Nothing runs a second time.** The backup's computer went on after the copy was made. So
 the next start, before it serves or recovers anything, ends what the copy still had open:

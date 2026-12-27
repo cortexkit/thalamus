@@ -104,7 +104,28 @@ const ENTRIES: command::Entries<'static> = command::Entries {
     removals: "thalamus-harness/removals",
     closed_history: "thalamus-harness/closed-history",
     payer: "thalamus-harness/payer",
+    formats: readable_format,
 };
+
+/// The numbers this program declares under `stores` and `formats` in its release
+/// manifest: the highest format numbers it can read.
+fn readable_format(name: &str) -> Option<u64> {
+    if name == "store.db" {
+        return Some(
+            crate::cli::chain_versions()
+                .iter()
+                .map(|(_, v)| u64::from(*v))
+                .sum(),
+        );
+    }
+    if name == "payer/payer.db" {
+        return Some(u64::from(crate::payer::store::schema_number()));
+    }
+    if name == thalamus_harness_archive::SESSIONS_FORMAT_NAME {
+        return Some(thalamus_harness_archive::SESSIONS_FORMAT);
+    }
+    None
+}
 
 /// The sessions of a store that haven't expired. A session whose starter asked for no backup
 /// is in a backup's copy all the same, but the next start removes it.

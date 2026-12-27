@@ -68,6 +68,7 @@ REQUIRED_HOST_FILES = {
 TRIPLET = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
 STORES = "scripts/release/stores.json"
 FORMATS = "scripts/release/formats.json"
+RESTORE = "scripts/release/restore.json"
 # The documentation site takes each module's page from its newest release, under this
 # asset name, with a SHA-256 sidecar like the archives.
 MODULE_PAGE = "docs/module/thalamus-harness.md"
@@ -312,6 +313,8 @@ def assemble(args):
         "stores": json.loads(git_bytes("show", f"{args.revision}:{STORES}")),
         # Before an undo, `ck upgrade` compares these with what the files on the computer need.
         "formats": json.loads(git_bytes("show", f"{args.revision}:{FORMATS}")),
+        # How the service brings this module's data back, read at the released revision.
+        "restore": json.loads(git_bytes("show", f"{args.revision}:{RESTORE}")),
     }
     if floor:
         manifest["requires_core"] = floor
