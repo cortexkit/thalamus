@@ -47,16 +47,25 @@ fn name_agent(f: &Fixture, name: &str) {
 }
 
 async fn send(f: &Fixture, name: &str, text: &str, id: &str) {
-    let message = json!({"prompt": text, "send_id": id});
-    f.call(&chat(name), "session.send", message).await.unwrap();
-    f.handover_finished(&reference(name)).await;
-    f.observe(&reference(name)).await;
+    send_to(f, &chat(name), json!({"prompt": text, "send_id": id})).await;
 }
 
 async fn answer(f: &Fixture, name: &str) {
-    let host = f.runner.session(&reference(name)).unwrap().unwrap().host;
-    f.host.answer(&host.unwrap().id.0, "done");
-    f.observe(&reference(name)).await;
+    answer_in(f, &chat(name), "done").await;
+}
+
+pub(super) async fn send_to(f: &Fixture, binding: &Binding, message: Value) {
+    f.call(binding, "session.send", message).await.unwrap();
+    let reference = binding.session_ref().unwrap();
+    f.handover_finished(&reference).await;
+    f.observe(&reference).await;
+}
+
+pub(super) async fn answer_in(f: &Fixture, binding: &Binding, text: &str) {
+    let reference = binding.session_ref().unwrap();
+    let host = f.runner.session(&reference).unwrap().unwrap().host;
+    f.host.answer(&host.unwrap().id.0, text);
+    f.observe(&reference).await;
 }
 
 fn runs(f: &Fixture, name: &str) -> Vec<RunRecord> {
@@ -67,7 +76,7 @@ fn runs(f: &Fixture, name: &str) -> Vec<RunRecord> {
 }
 
 /// How often the host was given the message `text`.
-fn handed(f: &Fixture, text: &str) -> usize {
+pub(super) fn handed(f: &Fixture, text: &str) -> usize {
     let sessions = f.host.sessions.lock().unwrap();
     sessions
         .values()
@@ -76,7 +85,7 @@ fn handed(f: &Fixture, text: &str) -> usize {
         .count()
 }
 
-fn copy_database(from: &Path, to: &Path) {
+pub(super) fn copy_database(from: &Path, to: &Path) {
     std::fs::create_dir_all(to.parent().unwrap()).unwrap();
     rusqlite::Connection::open(from)
         .unwrap()

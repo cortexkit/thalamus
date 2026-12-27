@@ -59,6 +59,11 @@ LOCAL_ROLLBACK_PROBES = {
     "thalamus-harness-module runner_tests::head_tools_tests::tool_version_tests::write_store_for_tool_version_downgrade",
 }
 
+# Writes the Linux handoff bundle and checks it against a separately built release binary.
+LOCAL_RESTORE_TRIALS = {
+    "thalamus-harness-module restore_install::trial_tests::record_the_whole_computer_restore_trial",
+}
+
 # Ignored lib tests that drive a real third-party program CI doesn't install. Each reads
 # the program's path from an environment variable and fails when it is absent; they are
 # run by hand on a machine that has the program, and their fake-backed siblings are the
@@ -1734,7 +1739,7 @@ SYSTEM_POLICY = {
 }
 
 REGISTERED = (
-    CORPUS_REPLAYS | LOCAL_ROLLBACK_PROBES | LOCAL_HOST_BINARY | NATIVE_SIGN_IN | LOCAL_BENCHMARKS | LOCAL_CAPACITY | MODULE_PROCESSES | LIVE_CANARIES | LOCAL_STRESS
+    CORPUS_REPLAYS | LOCAL_ROLLBACK_PROBES | LOCAL_RESTORE_TRIALS | LOCAL_HOST_BINARY | NATIVE_SIGN_IN | LOCAL_BENCHMARKS | LOCAL_CAPACITY | MODULE_PROCESSES | LIVE_CANARIES | LOCAL_STRESS
 )
 
 # These tests are compiled only on Linux, so their registered names are absent from
@@ -1744,6 +1749,7 @@ CONFORMANCE_LIVE = "harness-llm-runner-conformance::live "
 LINUX_ONLY_MODULES = (
     CONFORMANCE_LIVE,
     "thalamus-harness-module pi_hosted::tests::identity::",
+    "thalamus-harness-module restore_install::trial_tests::",
     "thalamus-harness-module runner::import::tests_real::opencode2::both_programs::",
     "thalamus-harness-module runner::import::tests_real::opencode2::converted::",
     "thalamus-harness-module runner::tests_claude_code_real::spend_limit::",

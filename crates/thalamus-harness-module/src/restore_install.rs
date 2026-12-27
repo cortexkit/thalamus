@@ -428,3 +428,7 @@ mod tests;
 #[cfg(test)]
 #[path = "restore_install/round_tests.rs"]
 mod round_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "restore_install/trial_tests.rs"]
+mod trial_tests;
