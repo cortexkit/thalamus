@@ -487,6 +487,11 @@ the session-reference backfill at its own cursor. A store upgrading from before 
 `thalamus_agent_data` migration namespace, which tracks the store schema for move
 state, applies its existing version 1. The move-enabled build does not revise that chain.
 
+A chat that switched its harness keeps the closing word of each earlier turn with the other
+display facts of its imported messages. A build from before those words goes on with such a
+chat after a rollback, but can refuse to move it to another computer. Move the chat after
+rolling forward again.
+
 Before reverting to a build without `thalamus_import_deletion`, leave the current module
 running until re-imports and releases of never-started imports finish, then retry the
 check. Completed imports do not prevent rollback.
