@@ -174,7 +174,7 @@ async fn pi_checks_an_explicit_models_image_modality_instead_of_the_current_mode
 
 #[tokio::test]
 async fn pi_refuses_an_image_for_a_text_only_model_when_its_inventory_is_unreadable() {
-    use crate::pi_hosted::rpc::{RpcError, MAX_RECORD_BYTES};
+    use crate::pi_hosted::rpc::{RpcError, MODEL_LIST_BYTES};
 
     let f = fixture();
     {
@@ -188,7 +188,7 @@ async fn pi_refuses_an_image_for_a_text_only_model_when_its_inventory_is_unreada
         current["input"] = json!(["text"]);
         // The current model fits in get_state even when the full inventory does not.
         let mut other = crate::pi_hosted::rpc::tests::model("test", "large-model-record");
-        other["name"] = json!("x".repeat(MAX_RECORD_BYTES));
+        other["name"] = json!("x".repeat(MODEL_LIST_BYTES));
         other["input"] = json!(["text", "image"]);
         state.models.push(other);
     }

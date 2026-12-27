@@ -32,7 +32,7 @@ use tokio::sync::{oneshot, watch};
 pub const MAX_RECORD_BYTES: usize = 1 << 20;
 /// How long Pi's answer with its models may be. Pi writes 260 to 500 bytes for each, so
 /// this is room for more than 16,000.
-const MODEL_LIST_BYTES: usize = 8 << 20;
+pub(crate) const MODEL_LIST_BYTES: usize = 8 << 20;
 
 /// How much is kept of the record that begins with `start`.
 fn record_limit(start: &[u8]) -> usize {

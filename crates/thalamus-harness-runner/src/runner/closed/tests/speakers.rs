@@ -57,8 +57,12 @@ async fn a_message_of_two_sends_names_the_first_ones_agent_and_is_sealed() {
         assert_eq!(json!(message.entry.speaks_for), json!(first), "{harness}");
         assert_eq!(message.facts.get("speaks_for"), first.as_ref(), "{harness}");
         let notice = message.entry.notice.as_ref().unwrap();
-        assert!(!notice.keep, "{harness}");
-        assert_eq!(message.facts.get("keep"), None, "{harness}");
+        // A message is kept when one of its notices is, here the first one. The Antigravity
+        // chat's first notice isn't.
+        let kept = harness != ANTIGRAVITY;
+        assert_eq!(notice.keep, kept, "{harness}");
+        let fact = kept.then_some(json!(true));
+        assert_eq!(message.facts.get("keep"), fact.as_ref(), "{harness}");
         seal(tempfile::tempdir().unwrap().path(), harness, &messages).await;
     }
 }

@@ -171,7 +171,7 @@ async fn a_send_keeps_its_refusal_policy_across_restart_before_handover() {
     body["on_spend_limit"] = json!("refuse");
     let (entered, recorded) = oneshot::channel();
     {
-        let admitting = crate::runner::SEND_RECORDED_BARRIER.scope(
+        let admitting = crate::runner::send::SEND_RECORDED_BARRIER.scope(
             std::cell::RefCell::new(Some(entered)),
             f.call(&owner, "session.send", body),
         );
