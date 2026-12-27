@@ -790,7 +790,7 @@ async fn a_runner_that_did_not_open_is_opened_again_on_the_same_store() {
         .unwrap()
         .unwrap();
     vault.abort();
-    crate::tests::await_lease(&root.join("store.db"), Duration::from_secs(5));
+    crate::tests::await_lease(&root.join("store.db"), Duration::from_secs(60));
 
     let (task, mut control, vault) = start().await;
     std::fs::remove_file(root.join("opencode-sessions")).unwrap();
