@@ -523,6 +523,19 @@ impl Runner {
                     page.newer = Some(cursor(true, to, anchor));
                 }
             }
+            // The page's own places can all belong to replies that were left out of the chat,
+            // with messages beyond them: the reader goes on past those.
+            if from < to {
+                if forward && to < end {
+                    if let Some(anchor) = self.anchor_at(reference, &session, to)? {
+                        page.newer = Some(cursor(true, to, anchor));
+                    }
+                } else if !forward && (from > first || border.is_some()) {
+                    if let Some(anchor) = self.anchor_at(reference, &session, from)? {
+                        page.older = Some(cursor(false, from, anchor));
+                    }
+                }
+            }
             return encode(&page, &no_rows);
         }
         // The page keeps the entries nearest its bound: a forward page its oldest, a
@@ -1919,6 +1932,72 @@ mod tests {
         assert!((2..10).contains(&served), "{page}");
         let done = probe();
         assert!(done.entries < 25, "{served} served: {done:?}");
+    }
+
+    /// A reply that was stopped or cut off is left out of every read but keeps its place. A
+    /// reader is never sent to read on for such replies alone (it would get the same empty
+    /// page again and again), and it isn't stopped by them when messages follow.
+    #[tokio::test]
+    async fn pages_end_or_go_on_past_replies_that_were_left_out() {
+        let f = seeded(8).await;
+        let key = owner().session_ref().unwrap();
+        let mut session = f.runner.session(&key).unwrap().unwrap();
+        session.excluded_message_ids = ["seed-4", "seed-5", "seed-7", "seed-8"]
+            .map(String::from)
+            .into();
+        f.runner
+            .store
+            .write(&key, |tx| tx.put_session(&session, 1))
+            .unwrap();
+
+        let read = async |params: Value| f.call(&owner(), "session.read", params).await.unwrap();
+        for from in [6, 7, 8] {
+            let page = read(json!({"from_ordinal": from})).await;
+            let expected: &[u64] = if from == 6 { &[6] } else { &[] };
+            assert_eq!(ordinals(&page), expected, "from {from}");
+            assert!(page["next_from_ordinal"].is_null(), "from {from}: {page}");
+        }
+        assert!(read(json!({})).await["next_from_ordinal"].is_null());
+        let mut from = 1;
+        let mut seen = Vec::new();
+        loop {
+            let page = read(json!({"from_ordinal": from, "limit": 1})).await;
+            seen.extend(ordinals(&page));
+            match page["next_from_ordinal"].as_u64() {
+                Some(next) if next > from => from = next,
+                Some(next) => panic!("page {from} names {next} as the next one"),
+                None => break,
+            }
+        }
+        assert_eq!(seen, [1, 2, 3, 6]);
+
+        for (mut page, on, expected) in [
+            (
+                history(&f, json!({"from_ordinal": 1, "limit": 1}))
+                    .await
+                    .unwrap(),
+                "newer",
+                [1, 2, 3, 6],
+            ),
+            (
+                history(&f, json!({"limit": 1})).await.unwrap(),
+                "older",
+                [6, 3, 2, 1],
+            ),
+        ] {
+            let mut seen = ordinals(&page);
+            for _ in 0..12 {
+                if page[on].is_null() {
+                    break;
+                }
+                page = history(&f, json!({"cursor": page[on], "limit": 1}))
+                    .await
+                    .unwrap();
+                seen.extend(ordinals(&page));
+            }
+            assert!(page[on].is_null(), "reading {on} never ended");
+            assert_eq!(seen, expected, "reading {on}");
+        }
     }
 
     /// An entry too large for one transport frame ends a page before it, as on

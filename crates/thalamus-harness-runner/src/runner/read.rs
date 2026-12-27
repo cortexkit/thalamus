@@ -2514,11 +2514,13 @@ impl Runner {
         // without the reasoning beside its message.
         let mut with_reasoning = options.display_facts && media != MediaMode::Descriptors;
         loop {
+            // Only a message that a page can serve is a reason to read on: behind the last one,
+            // a reply left out of the chat (stopped, or cut off by a pause) can still have a row.
             let next = picked
                 .last()
                 .map(|(index, _)| index + 1)
                 .or(start)
-                .filter(|next| *next < end as usize);
+                .filter(|next| start.is_some() && ordinals.iter().any(|at| *at >= *next as u64));
             let mut page = format!(
                 "{{\"history_version\":{},\"incarnation\":{},\"messages\":[{}]",
                 session.history_version,
