@@ -136,9 +136,11 @@ impl GatewayHandle {
         let session_ref = session_ref.into();
         let mut sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
         let previous = sessions.remove(&session_ref);
+        // A run that a refusal ended comes here again when it goes on, as after the reset of a
+        // usage limit. It asks for an account anew: the old refusal would end it at once.
         let (account, terminal, unanswered) = if let Some(previous) = previous.filter(|previous| {
             previous.live.send_replace(false);
-            previous.session.run.run_id == run.run_id
+            previous.session.run.run_id == run.run_id && previous.terminal.borrow().is_none()
         }) {
             (
                 previous.account.clone(),

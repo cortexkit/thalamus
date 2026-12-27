@@ -1280,6 +1280,37 @@ async fn a_routing_refusal_ends_the_runs_turn_with_routings_answer_and_sends_not
     assert_eq!(fixture.services.choices.lock().unwrap().len(), 1);
 }
 
+/// The agent stays alive while its run waits for the reset, and the run's next turn then
+/// registers under the same run id.
+#[tokio::test]
+async fn a_run_that_goes_on_after_its_refusal_gets_an_account() {
+    let fixture = Fixture::new(vec![success()], IdentityRender).await;
+    let refusal = Refusal::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "account_unavailable",
+        "routing refused the session an account (account_pool_exhausted)",
+    );
+    let error = RunError::new(
+        "transient",
+        "the account's usage limit is reached; continue the work once it resets",
+        "account_limit_exhausted",
+    );
+    *fixture.services.routing_refusal.lock().unwrap() = Some(refusal.ending_run(error));
+    let (status, _) = fixture.generate(planner()).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(fixture.terminal.borrow().is_some());
+
+    *fixture.services.routing_refusal.lock().unwrap() = None;
+    let terminal = fixture
+        .gateway
+        .register_session("session", KEY.into(), binding("run"));
+    assert!(terminal.borrow().is_none(), "the old refusal ends the turn");
+    let (status, _) = fixture.generate(planner()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(terminal.borrow().is_none());
+    assert_eq!(fixture.upstream.seen.lock().unwrap().len(), 1);
+}
+
 /// Refuses every request for the session's compaction, with the code it holds.
 struct CompactionRefusingRender(&'static str);
 
