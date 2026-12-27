@@ -1285,6 +1285,7 @@ pub(crate) fn retry_event(line: &[u8]) -> Option<RetryEvent> {
                 when: RetryTime::After(value["delayMs"].as_u64()?),
                 attempt: value["attempt"].as_u64()?.try_into().ok()?,
                 reason: RetryScheduled::reason(None, None),
+                status: None,
             }))
         }
         "auto_retry_end" => Some(RetryEvent::Cleared),

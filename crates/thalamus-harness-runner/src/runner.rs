@@ -1615,6 +1615,7 @@ fn host_groups(harness: &str) -> Vec<String> {
             // in the order of their phases.
             groups::ORDERED_HOOK_PHASES,
         ])
+        .chain(causes::enabled().then_some("causes"))
         .map(str::to_owned)
         .collect()
 }
@@ -1895,6 +1896,9 @@ fn describe_contract(
     capabilities.push(cortexkit_role_agent_data::PROVIDES.to_owned());
     capabilities.push(groups::HARNESS_MOVE.to_owned());
     capabilities.push(groups::ORDERED_HOOK_PHASES.to_owned());
+    if causes::enabled() {
+        capabilities.push("causes".to_owned());
+    }
     cortexkit_role_llm_runner::describe::RoleDescribe::new(
         vec![Major::new(
             cortexkit_role_llm_runner::PROVIDES,

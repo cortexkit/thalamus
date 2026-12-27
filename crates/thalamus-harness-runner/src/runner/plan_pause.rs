@@ -28,6 +28,8 @@ pub(super) struct PlanPause {
     since_ms: u64,
     last_try_ms: u64,
     next_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cause_reset_at_ms: Option<u64>,
     tries: u32,
     proved_blocked: bool,
     pub(super) going_on: bool,
@@ -54,12 +56,14 @@ impl PlanPause {
                 since_ms: now,
                 last_try_ms: now,
                 next_ms: None,
+                cause_reset_at_ms: None,
                 tries: 0,
                 proved_blocked: false,
                 going_on: false,
             }
         });
         pause.next_ms = next_ms;
+        pause.cause_reset_at_ms = error["resets_at_ms"].as_u64();
         pause.failed_at_ms = now;
         pause.going_on = false;
         pause
@@ -72,6 +76,16 @@ impl PlanPause {
 
     pub(super) fn resume_floor(&self) -> Option<u64> {
         self.next_ms.map(|next| next.max(self.retry_ms()))
+    }
+
+    pub(super) fn cause_reset(&self) -> Option<u64> {
+        self.cause_reset_at_ms.or_else(|| {
+            if self.proved_blocked {
+                self.next_ms
+            } else {
+                self.error["resets_at_ms"].as_u64()
+            }
+        })
     }
 
     pub(super) fn expiry(&self) -> u64 {
@@ -120,6 +134,7 @@ impl PlanPause {
                 resets_at_ms,
             } => {
                 self.proved_blocked = true;
+                self.cause_reset_at_ms = resets_at_ms;
                 self.next_ms = resets_at_ms.filter(|at| *at > now);
                 return Look::Again(
                     now.saturating_add(
@@ -284,7 +299,15 @@ impl Runner {
         {
             return None;
         }
-        let built = event.run_error();
+        let mut built = event.run_error();
+        if matches!(
+            event,
+            crate::routing::AccountEvent::Selection(_)
+                | crate::routing::AccountEvent::Unreachable { .. }
+        ) {
+            let part = relay.unanswered_cause_part(reference, &run.run_id);
+            super::causes::routing_unanswered_error(&mut built, part.as_deref());
+        }
         tracing::info!(target: "runner", session = reference, run = %run.run_id,
             provider_code = %built.provider_code, routing_code = ?built.routing_code,
             host_error_code = error["provider_code"].as_str().unwrap_or("unknown"),

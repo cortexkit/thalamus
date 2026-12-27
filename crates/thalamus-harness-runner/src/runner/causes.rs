@@ -1,12 +1,13 @@
 //! Facts common to both runners, independent of the host and the English error text.
 use super::Refusal;
 mod classify;
+mod waits;
 pub(super) use classify::{run_cause, send_outcome, send_refusal};
 use cortexkit_causes::{Cause, Causes, Started, MAX_CAUSES};
-mod vocabulary;
+pub use cortexkit_role_llm_runner::causes::{CauseThing as Thing, LlmRunnerCause as RunnerCause};
 use serde::{Serialize, Serializer};
 use serde_json::Value;
-pub use vocabulary::{Content, FileKind, RunnerCause, Thing, Window};
+pub(super) use waits::{of_wait, send_wait, tell_wait};
 
 impl super::Runner {
     pub async fn send(&self, binding: &super::Binding, params: Value) -> Result<Value, Refusal> {
@@ -53,7 +54,7 @@ pub(super) struct Entries {
 
 impl Entries {
     fn new(cause: RunnerCause, started: Option<Started>) -> Self {
-        let mut cause = cause.entry();
+        let mut cause = cause.cause();
         cause.started = started.clone();
         Self {
             own: cause.check().ok().map(|()| cause),
@@ -120,10 +121,30 @@ pub(super) fn set_unstarted_error(
     }
 }
 
+/// A withheld request can end because routing didn't answer, not because it refused an account.
+/// When the ending is stored, `seal_run` fills `started` from what the run sent.
+pub(super) fn routing_unanswered_error(
+    error: &mut cortexkit_role_llm_runner::run::RunError,
+    part: Option<&str>,
+) {
+    if enabled() {
+        // If discovery could not identify the router, the empty list tells `seal_run`
+        // not to infer a refusal from the provider code. It is removed before storage.
+        let list = part
+            .and_then(|id| Thing::new(id).ok())
+            .and_then(|part| Entries::new(RunnerCause::PartNotAnswering { part }, None).json())
+            .unwrap_or_else(|| Value::Array(Vec::new()));
+        error.detail = detail_with(error.detail.as_ref(), list);
+    }
+}
+
 pub(crate) fn finish_run_error(error: &mut Value, cause: RunnerCause, started: Started) {
     let mut entries = Entries::new(cause, Some(started));
     if let Some(origin) = error.pointer("/detail/causes").and_then(Value::as_array) {
         entries.origin = origin.clone();
+    }
+    if let Some(tls) = classify::connection_cause(error) {
+        entries.origin.insert(0, tls.to_json_value());
     }
     if let Some(detail) = entries
         .json()
@@ -171,7 +192,7 @@ pub(super) fn published_error(mut error: Value) -> Value {
 impl Refusal {
     pub fn with_cause(mut self, cause: RunnerCause, started: Option<Started>) -> Self {
         let entries = self.causes.get_or_insert_with(Default::default);
-        let mut cause = cause.entry();
+        let mut cause = cause.cause();
         cause.started = started.or_else(|| entries.proof.clone());
         entries.own = cause.check().ok().map(|()| cause);
         self
@@ -223,10 +244,18 @@ pub(super) fn unrecorded_send(refusal: Refusal) -> Refusal {
 /// Seal causes in the same transaction that stores the terminal run. Delivery is not
 /// proof of a model request; look for provider evidence or a provably unhanded send.
 pub(super) fn seal_run(tx: &super::store::Tx<'_>, id: &str, run: &mut Value) {
-    use super::{SendRecord, SessionRecord};
-    use thalamus_harness::ledger::ReceiptState;
+    use super::SessionRecord;
 
     let error = &run["error"];
+    if error["provider_code"] == "account_selection_refused"
+        && error
+            .pointer("/detail/causes")
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty)
+    {
+        remove_causes(&mut run["error"]);
+        return;
+    }
     if matches!(
         error["provider_code"].as_str(),
         Some("provider_not_signed_in" | "model_unknown")
@@ -256,6 +285,10 @@ pub(super) fn seal_run(tx: &super::store::Tx<'_>, id: &str, run: &mut Value) {
                 let mut present = error.clone();
                 let carried = remove_causes(&mut present);
                 if past == present && (carried.is_none() || carried == earlier) {
+                    // A rewrite is not new evidence when the ending had no cause to tell.
+                    if earlier.is_none() {
+                        return;
+                    }
                     if let Some(detail) =
                         earlier.and_then(|list| detail_with(error.get("detail"), list))
                     {
@@ -294,60 +327,31 @@ pub(super) fn seal_run(tx: &super::store::Tx<'_>, id: &str, run: &mut Value) {
         facts.usage.input_tokens.unwrap_or_default() != 0
             || facts.usage.output_tokens.unwrap_or_default() != 0
     });
-    let never_handed = || -> rusqlite::Result<bool> {
-        if !run["started_at"].is_null()
-            || !run["start_message"].is_null()
-            || !run["first_reply"].is_null()
-        {
-            return Ok(false);
-        }
-        let Some(send_id) = run["send_id"].as_str() else {
-            return Ok(false);
-        };
-        let Some(send) = tx.send::<SendRecord>(send_id)? else {
-            return Ok(false);
-        };
-        // A replay can own a fresh delivery id even though an earlier attempt reached a host.
-        if send.redelivered
-            || send
-                .ordered
-                .as_ref()
-                .is_some_and(|order| order.requeued != 0)
-        {
-            return Ok(false);
-        }
-        let stem = send
-            .delivery_id
-            .strip_suffix(":start")
-            .or_else(|| send.delivery_id.strip_suffix(":join"))
-            .unwrap_or(&send.delivery_id);
-        if stem
-            .rsplit_once(':')
-            .is_some_and(|(_, tail)| tail.starts_with("again"))
-        {
-            return Ok(false);
-        }
-        let retained = tx.deliveries_under(stem)?;
-        let unhanded = |receipt: &thalamus_harness::ledger::Receipt| {
-            receipt.state == ReceiptState::Accepted
-                || (matches!(receipt.state, ReceiptState::NotSent { .. })
-                    && receipt.not_forwarded.is_some())
-        };
-        Ok(send.run_id == id
-            && tx
-                .delivery_receipt(&send.delivery_id)?
-                .as_ref()
-                .is_none_or(unhanded)
-            && retained.iter().all(unhanded))
-    };
     let started = if answered || used {
         Started::YES
-    } else if never_handed().unwrap_or(false) {
+    } else if run["send_id"].as_str().is_some_and(|send_id| {
+        never_handed(
+            tx,
+            id,
+            send_id,
+            ["started_at", "start_message", "first_reply"]
+                .into_iter()
+                .any(|key| !run[key].is_null()),
+        )
+        .unwrap_or(false)
+    }) {
         Started::NO
     } else {
         Started::UNKNOWN
     };
     if error.is_object() {
+        if error.pointer("/detail/causes/0").is_some_and(|first| {
+            first["module"] == "llm-runner" && first["code"] == "part_not_answering"
+        }) && error["provider_code"] == "account_selection_refused"
+        {
+            run["error"]["detail"]["causes"][0]["started"] = started.into();
+            return;
+        }
         if matches!(cause, RunnerCause::MemoryUnavailable) {
             if let Ok(Some(origin)) = tx.compaction_refusal_causes(error["provider"].as_str()) {
                 if let Some(detail) = detail_with(error.get("detail"), origin) {
@@ -359,6 +363,54 @@ pub(super) fn seal_run(tx: &super::store::Tx<'_>, id: &str, run: &mut Value) {
     } else if let Some(causes) = Entries::new(cause, Some(started.into())).json() {
         run["causes"] = causes;
     }
+}
+
+fn never_handed(
+    tx: &super::store::Tx<'_>,
+    id: &str,
+    send_id: &str,
+    admitted: bool,
+) -> rusqlite::Result<bool> {
+    use super::SendRecord;
+    use thalamus_harness::ledger::ReceiptState;
+    if admitted {
+        return Ok(false);
+    }
+    let Some(send) = tx.send::<SendRecord>(send_id)? else {
+        return Ok(false);
+    };
+    // A replay can own a fresh delivery id even though an earlier attempt reached a host.
+    if send.redelivered
+        || send
+            .ordered
+            .as_ref()
+            .is_some_and(|order| order.requeued != 0)
+    {
+        return Ok(false);
+    }
+    let stem = send
+        .delivery_id
+        .strip_suffix(":start")
+        .or_else(|| send.delivery_id.strip_suffix(":join"))
+        .unwrap_or(&send.delivery_id);
+    if stem
+        .rsplit_once(':')
+        .is_some_and(|(_, tail)| tail.starts_with("again"))
+    {
+        return Ok(false);
+    }
+    let retained = tx.deliveries_under(stem)?;
+    let unhanded = |receipt: &thalamus_harness::ledger::Receipt| {
+        receipt.state == ReceiptState::Accepted
+            || (matches!(receipt.state, ReceiptState::NotSent { .. })
+                && receipt.not_forwarded.is_some())
+    };
+    Ok(send.run_id == id
+        && tx
+            .delivery_receipt(&send.delivery_id)?
+            .as_ref()
+            .is_none_or(unhanded)
+        && retained.iter().all(unhanded))
 }
 
 fn remove_causes(error: &mut Value) -> Option<Value> {
@@ -407,4 +459,4 @@ impl Serialize for Refusal {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

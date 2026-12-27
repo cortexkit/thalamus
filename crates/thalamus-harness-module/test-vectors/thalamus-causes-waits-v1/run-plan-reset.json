@@ -1,0 +1,138 @@
+{
+  "run.status": {
+    "awaits": {
+      "next_ms": 2050000,
+      "party": "runner",
+      "reason": "account_limit",
+      "since_ms": 1990000
+    },
+    "error": {
+      "class": "transient",
+      "detail": {
+        "causes": [
+          {
+            "code": "waits_for_plan",
+            "group": "wait",
+            "module": "llm-runner",
+            "started": "yes",
+            "values": {
+              "provider": {
+                "id": "anthropic"
+              },
+              "until": 2000000
+            }
+          }
+        ]
+      },
+      "message": "Synthetic plan limit",
+      "provider": "anthropic",
+      "provider_code": "account_limit_exhausted",
+      "resets_at_ms": 2000000,
+      "status": 429
+    },
+    "reason": "account_limit",
+    "resume_not_before_ms": 2050000,
+    "state": "paused",
+    "usage": {
+      "by_model": [],
+      "steps": 0,
+      "unreported_steps": 0
+    }
+  },
+  "session.head": {
+    "first_ordinal": 1,
+    "head": {
+      "session": "00e01c18b76c0892",
+      "sub_index": 1,
+      "wal_seq": 3
+    },
+    "history_version": 0,
+    "incarnation": "inc_00000000000000000000000000000000",
+    "input": {
+      "attachments": "unknown"
+    },
+    "last_ordinal": 1,
+    "last_run_causes": [
+      {
+        "code": "waits_for_plan",
+        "group": "wait",
+        "module": "llm-runner",
+        "started": "yes",
+        "values": {
+          "provider": {
+            "id": "anthropic"
+          },
+          "until": 2000000
+        }
+      }
+    ],
+    "last_run_state": {
+      "awaits": {
+        "next_ms": 2050000,
+        "party": "runner",
+        "reason": "account_limit",
+        "since_ms": 1990000
+      },
+      "reason": "account_limit",
+      "resume_not_before_ms": 2050000,
+      "run_id": "run_3e23cafd5945de8e60b80dbb",
+      "state": "paused"
+    },
+    "model": {
+      "model": "opus",
+      "provider": "anthropic"
+    },
+    "retention_policy": {
+      "archive_after_days": 0,
+      "backup": false,
+      "keep": "forever",
+      "request_dumps": false
+    },
+    "retention_state": {
+      "source": "runner"
+    },
+    "sender": {
+      "interrupt": true,
+      "modes": [
+        "tool_result",
+        "turn_system_cleared",
+        "steer",
+        "idle_start"
+      ],
+      "owner": true
+    },
+    "service_tier": "standard",
+    "updated_at": 1000000
+  },
+  "session.send_status": {
+    "baseline": {
+      "accepted_generation": 0,
+      "applied_generation": 0,
+      "items": [],
+      "rungs": {
+        "system_text": [
+          "on_prefix_rebuild",
+          "on_system_rebuild",
+          "on_history_rebuild",
+          "on_next_view",
+          "immediately"
+        ],
+        "tools": [
+          "on_prefix_rebuild",
+          "on_system_rebuild",
+          "on_history_rebuild",
+          "on_next_view",
+          "immediately"
+        ]
+      },
+      "tool_names": []
+    },
+    "delivered": {
+      "as": "turn",
+      "ref": "run_3e23cafd5945de8e60b80dbb"
+    },
+    "pause_reason": "restart",
+    "run_id": "run_3e23cafd5945de8e60b80dbb",
+    "state": "paused"
+  }
+}

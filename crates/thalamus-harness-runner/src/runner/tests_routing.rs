@@ -1479,6 +1479,7 @@ async fn routing_capacity_pause_hides_a_host_retry_until_it_clears() {
                 when: RetryTime::After(5_000),
                 attempt: 1,
                 reason: RunReason::ServerBusy,
+                status: Some(503),
             },
         );
         let (status, head) = read_end(&f, &binding, &run).await;

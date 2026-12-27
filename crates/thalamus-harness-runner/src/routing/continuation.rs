@@ -511,6 +511,7 @@ fn refusal(code: String, detail: &Value, now_ms: u64) -> Selection {
         .as_str()
         .filter(|reason| usable_provider_code(reason))
         .map(str::to_owned);
+    selection.keys_withheld = detail["cause"] == KEYS_WITHHELD;
     (selection.retry_after_secs, selection.resets_at_ms) = refusal_timing(detail, now_ms);
     selection.limit_window = detail["limit_window"]
         .as_str()

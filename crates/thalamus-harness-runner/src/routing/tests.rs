@@ -5017,6 +5017,21 @@ async fn account_events_build_a_run_error_only_when_they_explain_its_end() {
             withheld: true,
         })
     );
+    // Routing says that it may not see a group of keys: the run error names that, because
+    // signing in again wouldn't help. The words come from Model Routing's published samples.
+    *fake.answer.lock().unwrap() = Err(json!({"code": "auth_required",
+        "detail": {"cause": "keys_withheld", "categories": ["llm-gateway"]}}));
+    ask(true).await;
+    let error = relay.account_wait("s", "r").unwrap().run_error();
+    assert_eq!(error.provider_code, "auth_required");
+    assert_eq!(error.cause.as_deref(), Some("keys_withheld"));
+    assert!(!error.message.contains("sign"), "{}", error.message);
+    // The word means nothing beside another refusal.
+    *fake.answer.lock().unwrap() = Err(json!({"code": "account_unservable",
+        "detail": {"cause": "keys_withheld"}}));
+    ask(true).await;
+    let error = relay.account_wait("s", "r").unwrap().run_error();
+    assert_eq!(error.cause, None);
     // A `served` report clears the session's runs even when it matches no admission, as
     // when a plugin sent on an account of its own.
     *fake.answer.lock().unwrap() = Err(json!({"code": "account_selection_unavailable"}));

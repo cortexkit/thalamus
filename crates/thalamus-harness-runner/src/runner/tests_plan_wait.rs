@@ -8,6 +8,9 @@ use crate::runner::host::{ModelUnavailable, ANTIGRAVITY, CLAUDE_CODE, OPENCODE2,
 use serde_json::{json, Value};
 use std::sync::{atomic::Ordering::SeqCst, Arc};
 
+#[path = "tests_plan_wait/wait_causes.rs"]
+mod wait_causes;
+
 const RESET: u64 = 2_000_000;
 /// The next look of a waiting chat comes within this time.
 const LOOK: u64 = 60_000;

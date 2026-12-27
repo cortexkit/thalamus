@@ -717,6 +717,7 @@ impl Runner {
                         .snapshot(&session_ref, |tx| super::hold::paused_in(tx, &send.run_id))?
             {
                 reply["send_awaits"] = json!(hold.awaits(send.accepted_at));
+                super::causes::send_wait(&mut reply["send_awaits"], &send, true);
             }
         }
         Ok(reply)
@@ -734,13 +735,17 @@ impl Runner {
         send: &SendRecord,
         run: Option<&RunRecord>,
     ) -> Value {
-        reply_for(
+        let mut answer = reply_for(
             &session.harness,
             &session.baseline,
             send,
             run,
             self.handed(send),
-        )
+        );
+        if let Some(wait) = answer.get_mut("send_awaits") {
+            super::causes::send_wait(wait, send, false);
+        }
+        answer
     }
 
     /// Whether the send's prompt has left the ledger for the host: handed over, landed

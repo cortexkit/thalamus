@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use cortexkit_role_llm_runner::run::{RunError, RunReason};
+use cortexkit_role_llm_runner::run::RunError;
 use hyper::header::{CONTENT_TYPE, RETRY_AFTER};
 use hyper::{Response, StatusCode};
 use serde_json::Value;
@@ -349,7 +349,7 @@ async fn answer(
                     .flatten();
                 match pause {
                     Some(pause) => {
-                        wait(state, registration, &run, pause, RunReason::ProviderRetry).await?;
+                        wait(state, registration, &run, pause, None).await?;
                     }
                     None => return Err(end_run(registration, &mut run, class, refusal)),
                 }
@@ -492,8 +492,14 @@ async fn answer(
                     .ending_run(error);
                     return Err(end_run(registration, &mut run, class, refusal));
                 };
-                let reason = RetryScheduled::reason(Some(status.as_u16().into()), None);
-                wait(state, registration, &run, pause, reason).await?;
+                wait(
+                    state,
+                    registration,
+                    &run,
+                    pause,
+                    Some(status.as_u16().into()),
+                )
+                .await?;
             }
             Outcome::SignedOut { condition, reason } => {
                 let refusal = Refusal::new(
@@ -611,7 +617,7 @@ async fn wait(
     registration: &Registration,
     run: &RunAccount,
     pause: Duration,
-    reason: RunReason,
+    status: Option<u64>,
 ) -> Result<(), Refusal> {
     struct Told<'a>(&'a State, &'a super::Session);
     impl Drop for Told<'_> {
@@ -623,7 +629,8 @@ async fn wait(
     let retry = RetryScheduled {
         when: RetryTime::After(pause.as_millis().try_into().unwrap_or(u64::MAX)),
         attempt: run.tries,
-        reason,
+        reason: RetryScheduled::reason(status, None),
+        status,
     };
     state.deps.routing.waiting(session, Some(retry));
     let _told = Told(state, session);

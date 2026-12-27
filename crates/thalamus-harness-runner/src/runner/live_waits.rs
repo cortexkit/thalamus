@@ -6,6 +6,7 @@
 //! (`store::tool_call_records`), so the list is the same after a restart, and every write
 //! that changes it logs a status event beside the change.
 use super::{read::RunMeta, store, Error, Runner};
+use crate::routing::AccountWaitCauses;
 use cortexkit_role_llm_runner::{
     awaits::{AwaitParty, RunAwaits},
     run::{HeldCall, RunReason, COMPACTION_WAIT_REPORT_AFTER_MS},
@@ -20,11 +21,45 @@ pub(super) struct LiveRun {
     pub reason: Option<RunReason>,
     pub awaits: Option<RunAwaits>,
     pub held_calls: Vec<HeldCall>,
+    /// `awaits` is the chat's hold, not the run's own wait.
+    pub chat_held: bool,
+    pub retry_status: Option<u64>,
+    pub account_causes: AccountWaitCauses,
 }
 
 /// Each run's wait on routing, its host or its compaction provider, and whether the run is
 /// paused for it, by run id.
-pub(super) type Waits = BTreeMap<String, (bool, Option<RunAwaits>)>;
+pub(super) type Waits = BTreeMap<String, VisibleWait>;
+
+#[derive(Clone, Default)]
+pub(super) struct VisibleWait {
+    paused: bool,
+    awaits: Option<RunAwaits>,
+    retry_status: Option<u64>,
+    account_causes: AccountWaitCauses,
+}
+
+impl RunMeta {
+    pub(super) fn plan_pause(&self) -> Option<&super::plan_pause::PlanPause> {
+        self.live_restart()?.plan_pause()
+    }
+
+    pub(super) fn pause_wait(&self) -> Option<RunAwaits> {
+        self.live_restart()?.awaits()
+    }
+
+    pub(super) fn spend_limit(&self) -> Option<&cortexkit_role_budget::SpendLimitReached> {
+        Some(self.spend_pause()?.limit())
+    }
+
+    pub(super) fn spend_pause(&self) -> Option<super::spend_check::SpendPauseRef<'_>> {
+        self.live_restart()?.spend_pause()
+    }
+
+    fn live_restart(&self) -> Option<&super::restart::Restart> {
+        (!self.terminal()).then_some(self.restart.as_ref()?)
+    }
+}
 
 /// The wait of a run whose calls `held` are held: the runner's own, since the first of them.
 /// It has no end that the runner knows.
@@ -39,7 +74,7 @@ impl LiveRun {
     /// `pause` is the wait the run's record itself holds: a restart or a spending limit.
     fn new(
         pause: Option<RunAwaits>,
-        source: Option<&(bool, Option<RunAwaits>)>,
+        source: Option<&VisibleWait>,
         held_calls: Vec<HeldCall>,
     ) -> Self {
         if let Some(wait) = pause {
@@ -48,10 +83,18 @@ impl LiveRun {
                 reason: wait.reason.clone(),
                 awaits: Some(wait),
                 held_calls,
+                chat_held: false,
+                retry_status: None,
+                account_causes: AccountWaitCauses::default(),
             };
         }
-        let (paused, wait) = source.cloned().unwrap_or_default();
-        let awaits = wait.or_else(|| tool_wait(&held_calls));
+        let VisibleWait {
+            paused,
+            awaits,
+            retry_status,
+            account_causes,
+        } = source.cloned().unwrap_or_default();
+        let awaits = awaits.or_else(|| tool_wait(&held_calls));
         let reason = awaits
             .as_ref()
             .and_then(|wait| wait.reason.clone())
@@ -65,6 +108,9 @@ impl LiveRun {
             reason,
             awaits,
             held_calls,
+            chat_held: false,
+            retry_status,
+            account_causes,
         }
     }
 
@@ -115,6 +161,7 @@ impl Runner {
         // it says why the run paused, and it counts again after the hold.
         if let Some(wait) = super::hold::run_wait(tx, run)? {
             live.awaits = Some(wait);
+            live.chat_held = true;
         }
         Ok(live)
     }
@@ -127,7 +174,18 @@ impl Runner {
             .get(session_ref)
             .into_iter()
             .flatten()
-            .map(|(run, sources)| (run.clone(), sources.visible(now)))
+            .map(|(run, sources)| {
+                let (paused, awaits) = sources.visible(now);
+                (
+                    run.clone(),
+                    VisibleWait {
+                        paused,
+                        awaits,
+                        retry_status: sources.visible_retry_status(),
+                        account_causes: sources.account_causes().clone(),
+                    },
+                )
+            })
             .collect()
     }
 

@@ -997,6 +997,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "faf6ccaf72f6c12aa884f233826e0aeac7ba9523df91f47e237ffaca96bd22e5"
 dependencies = [
  "base64 0.22.1",
+ "cortexkit-causes",
  "percent-encoding",
  "rustls",
  "rustls-native-certs",
@@ -3440,6 +3441,7 @@ dependencies = [
  "cortexkit-role-tool-provider",
  "cortexkit-store",
  "cortexkit-store-types",
+ "cortexkit-tls",
  "cortexkit-tokens",
  "cortexkit-usage-steps",
  "fusiform-protocol",

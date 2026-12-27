@@ -1,5 +1,5 @@
 pub use super::Runner;
-use crate::routing::AccountPause;
+use crate::routing::{AccountPause, AccountWaitCauses};
 use cortexkit_role_llm_runner::{
     awaits::{AwaitParty, RunAwaits},
     run::RunReason,
@@ -13,6 +13,8 @@ pub struct RetryScheduled {
     pub when: RetryTime,
     pub attempt: u32,
     pub reason: RunReason,
+    /// The failed attempt's HTTP status when the source reports one.
+    pub status: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -57,7 +59,9 @@ impl RetryScheduled {
 pub(super) struct WaitSources {
     /// A wait on routing: a capacity pause, or a wait for routing to answer at all.
     account: Option<AccountPause>,
+    account_causes: AccountWaitCauses,
     retry: Option<RunAwaits>,
+    retry_status: Option<u64>,
     /// A wait for the compaction provider's view, once it has lasted a second.
     ride: Option<RunAwaits>,
 }
@@ -65,6 +69,16 @@ pub(super) struct WaitSources {
 pub(super) type RunWaits = BTreeMap<String, BTreeMap<String, WaitSources>>;
 
 impl WaitSources {
+    pub(super) fn account_causes(&self) -> &AccountWaitCauses {
+        &self.account_causes
+    }
+
+    pub(super) fn visible_retry_status(&self) -> Option<u64> {
+        (self.account.is_none() && self.retry.is_some())
+            .then_some(self.retry_status)
+            .flatten()
+    }
+
     /// Whether the run reads `paused`, and the wait its status shows. A wait on routing
     /// hides a host retry while it lasts: the held request hasn't gone to the provider.
     pub(super) fn visible(&self, now: u64) -> (bool, Option<RunAwaits>) {
@@ -90,6 +104,7 @@ fn overdue_host_retry_stays_visible_without_a_next_time() {
             when: RetryTime::At(2_000),
             attempt: 2,
             reason: RunReason::ProviderRetry,
+            status: None,
         }
         .awaits(1_000),
         ..WaitSources::default()
@@ -122,10 +137,17 @@ impl Runner {
             .map_or((false, None), |sources| sources.visible(self.now()))
     }
 
-    pub(crate) fn capacity_status(&self, session: &str, run: &str, pause: Option<AccountPause>) {
+    pub(crate) fn capacity_status(
+        &self,
+        session: &str,
+        run: &str,
+        pause: Option<AccountPause>,
+        causes: AccountWaitCauses,
+    ) {
         let mut waits = self.run_waits.lock().unwrap_or_else(|p| p.into_inner());
         self.change_run_wait(&mut waits, session, run, |sources, _| {
             sources.account = pause;
+            sources.account_causes = causes;
         });
     }
 
@@ -137,6 +159,7 @@ impl Runner {
             return;
         };
         self.change_run_wait(&mut waits, session, &run.run_id, |sources, now| {
+            sources.retry_status = retry.status;
             sources.retry = retry.awaits(now);
         });
     }

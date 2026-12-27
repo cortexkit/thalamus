@@ -1,8 +1,11 @@
 //! Classify the structured reasons the runner has already established. Error text and raw
 //! provider responses are not facts that can appear in the cause values.
-use super::{Content, FileKind, RunnerCause as C, Thing, Window};
+use super::{RunnerCause as C, Thing};
 use crate::runner::{Refusal, SendRecord};
 use cortexkit_causes::Started;
+use cortexkit_role_llm_runner::causes::{
+    CauseFolder, ContentPolicy as Content, FileKind, PlanWindow as Window,
+};
 use serde_json::Value;
 
 fn name(value: &Value) -> Option<String> {
@@ -14,7 +17,7 @@ fn name(value: &Value) -> Option<String> {
 }
 
 fn thing(value: &Value) -> Option<Thing> {
-    name(value).map(Thing)
+    Thing::new(value.as_str()?).ok()
 }
 
 fn count(value: &Value) -> Option<u64> {
@@ -38,6 +41,55 @@ fn part(detail: &Value) -> Option<C> {
         C::PartRefused { part }
     } else {
         C::PartNotAnswering { part }
+    })
+}
+
+/// A used-up limit, or nothing: the owner of the budget also refuses for reasons in which the
+/// limit may have room left, and "the limit is used up" would be wrong for those.
+fn spending_limit(reason: Option<&str>, until: Option<u64>) -> Option<C> {
+    let used_up = cortexkit_role_budget::RefuseReason::LimitReached;
+    reason
+        .is_none_or(|reason| reason == used_up.as_str())
+        .then_some(C::SpendingLimit { until })
+}
+
+pub(super) fn wait_cause(wait: &Value, facts: &super::waits::Facts<'_>) -> Option<C> {
+    let provider = || Thing::new(facts.provider?).ok();
+    Some(match wait["reason"].as_str() {
+        _ if facts.held => C::ChatOnHold,
+        Some("agent_asleep" | "session_hold") => C::ChatOnHold,
+        Some("account_limit") if facts.routing_refusal => C::WaitsForAccount,
+        Some("account_limit") => C::WaitsForPlan {
+            provider: provider(),
+            until: facts.reset,
+        },
+        Some("auth_required") if wait["person"]["cause"] == "key_refused" => C::KeyRefused {
+            provider: provider(),
+        },
+        Some("auth_required") => C::WaitsForSignIn {
+            provider: provider(),
+        },
+        Some("concurrency_full") => C::WaitsForPlace,
+        Some("account_selection_unavailable") => C::PartNotAnswering {
+            part: Thing::new(facts.part?).ok()?,
+        },
+        Some("rate_limited" | "server_busy") => C::ProviderBusy {
+            provider: provider(),
+        },
+        Some("provider_retry") => run_cause(facts.attempt_error?, None, None)?,
+        Some("restart" | "runner_restart") => C::Restarting,
+        Some("spend_limit") => {
+            let limit = facts.spending?;
+            if limit.card_id.is_some() {
+                C::SpendingApprovalPending
+            } else {
+                spending_limit(
+                    limit.limit.reason.as_ref().map(|reason| reason.as_str()),
+                    Some(limit.limit.resets_at_ms),
+                )?
+            }
+        }
+        _ => return None,
     })
 }
 
@@ -65,7 +117,30 @@ pub(in crate::runner) fn send_refusal(refusal: Refusal, program: &str) -> Refusa
         .as_ref()
         .and_then(|entries| entries.proof.clone())
         .unwrap_or_else(|| Started::UNKNOWN.into());
-    refusal.with_cause(cause, Some(started))
+    let mut refusal = refusal.with_cause(cause, Some(started));
+    if let Some(tls) = connection_cause(&error) {
+        refusal
+            .causes
+            .as_mut()
+            .unwrap()
+            .origin
+            .insert(0, tls.to_json_value());
+    }
+    refusal
+}
+
+pub(super) fn connection_cause(error: &Value) -> Option<cortexkit_causes::Cause> {
+    use cortexkit_tls::Fault;
+    let fault = match error["provider_code"].as_str()? {
+        "tls_expired" => Fault::Expired,
+        "tls_untrusted" => Fault::Untrusted,
+        "tls_wrong_host" => Fault::WrongHost,
+        "proxy_wants_sign_in" => Fault::ProxyWantsSignIn,
+        "proxy_refused" => Fault::ProxyRefused,
+        "proxy_unreachable" => Fault::ProxyUnreachable,
+        _ => return None,
+    };
+    Some(fault.cause(error["detail"]["host"].as_str()))
 }
 
 pub(in crate::runner) fn run_cause(
@@ -78,8 +153,7 @@ pub(in crate::runner) fn run_cause(
         .or_else(|| thing(&detail["provider"]))
         .or_else(|| thing(&chosen?["provider"]));
     let model = || thing(&detail["model"]).or_else(|| thing(&chosen?["model"]));
-    let program =
-        || thing(&detail["subject"]["harness"]).or_else(|| harness.map(|id| Thing(id.into())));
+    let program = || thing(&detail["subject"]["harness"]).or_else(|| Thing::new(harness?).ok());
     let status = error["status"].as_u64();
     let why = error["cause"].as_str().or_else(|| detail["cause"].as_str());
     let code = error["provider_code"].as_str()?;
@@ -92,6 +166,9 @@ pub(in crate::runner) fn run_cause(
         "auth_required" | "provider.auth" if why == Some("key_refused") => {
             C::KeyRefused { provider }
         }
+        // Not a matter of signing in, and the common list has no word for it yet. Routing's own
+        // entry says it.
+        "auth_required" if why == Some(crate::routing::KEYS_WITHHELD) => return None,
         "auth_required" | "provider.auth" => C::SignInEnded { provider },
         "provider_not_signed_in" => C::NoSignIn {
             provider: provider?,
@@ -113,12 +190,10 @@ pub(in crate::runner) fn run_cause(
         }
         "account_selection_final" | "routing_decision_refused" => C::NoAccountFits { provider },
         "spend_limit_reached" if detail["card_id"].is_string() => C::SpendingApprovalPending,
-        "spend_limit_reached" => C::SpendingLimit {
-            until: detail["limit"]["reason"]
-                .is_null()
-                .then(|| count(&detail["limit"]["resets_at_ms"]))
-                .flatten(),
-        },
+        "spend_limit_reached" => spending_limit(
+            detail["limit"]["reason"].as_str(),
+            count(&detail["limit"]["resets_at_ms"]),
+        )?,
         // A terminal refusal is not a recorded wait, even when a later send can go through.
         "catalog_withdrawn" => C::ModelListChanged,
         "overloaded" | "overloaded_error" => C::ProviderBusy { provider },
@@ -193,17 +268,17 @@ pub(in crate::runner) fn run_cause(
             place: thing(&detail["holder"]),
         },
         "session_restoring" if detail["reason"] == "needs_folder" => C::FolderMissing {
-            folder: name(&detail["folder"])?,
+            folder: CauseFolder::new(detail["folder"].as_str()?).ok()?,
         },
         "session_restoring" if detail["reason"] == "needs_owner" => C::ChatWithoutFonso,
         "invalid_params" if detail["problem"] == "workdir_missing" => C::FolderMissing {
-            folder: name(&detail["path"])?,
+            folder: CauseFolder::new(detail["path"].as_str()?).ok()?,
         },
         "session_left" => C::ChatSwitched { program: None },
-        "expired" | "session_released" => C::ChatDeleted,
+        "expired" => C::ChatDeleted,
         "needs_owner" => C::ChatWithoutFonso,
         "needs_folder" => C::FolderMissing {
-            folder: name(&detail["folder"])?,
+            folder: CauseFolder::new(detail["folder"].as_str()?).ok()?,
         },
         "send_retracted" => C::MessageWithdrawn,
         "send_already_started" | "send_not_retractable" => C::MessageAlreadyStarted,
@@ -293,7 +368,7 @@ pub(in crate::runner) fn send_outcome(
         }
         Some((
             C::MessageNotDelivered {
-                program: Some(Thing(program.into())),
+                program: Thing::new(program).ok(),
             },
             Started::NO,
         ))
@@ -305,14 +380,6 @@ pub(in crate::runner) fn send_outcome(
         .is_some_and(|receipt| receipt.r#as == "unknown")
     {
         Some((C::MessageUncertain, Started::UNKNOWN))
-    } else if send.send_awaits.as_ref().is_some_and(|wait| {
-        wait.reason == Some(cortexkit_role_llm_runner::run::RunReason::AuthRequired)
-    }) {
-        let provider = send
-            .model
-            .as_ref()
-            .map(|model| Thing(model.provider.clone()));
-        Some((C::WaitsForSignIn { provider }, Started::NO))
     } else {
         None
     };

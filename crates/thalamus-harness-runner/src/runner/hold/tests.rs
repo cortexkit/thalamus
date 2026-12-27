@@ -428,7 +428,7 @@ async fn hold_time_does_not_expire_a_cut_run_but_a_senders_deadline_still_passes
         .await
         .unwrap();
     let cut = chat.waits_as(&run).await;
-    assert_eq!(cut["awaits"]["reason"], "runner_restart", "{cut}");
+    assert_eq!(cut["awaits"]["reason"], "restart", "{cut}");
     chat.hold(true, 1).await;
     // The three answers about one run tell the same wait, and none keeps the restart's
     // `deadline_ms`.

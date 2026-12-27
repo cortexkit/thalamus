@@ -815,6 +815,8 @@ pub struct Selection {
     pub side_admission: bool,
     pub refused: Option<String>,
     refusal_reason: Option<String>,
+    /// The refusal is for a missing permission ([`KEYS_WITHHELD`]).
+    keys_withheld: bool,
     refusal_causes: Vec<Value>,
     capacity: Option<CapacityRefusal>,
     /// The capacity wait is for a saved reset that is setting an account's usage limit
@@ -1073,6 +1075,7 @@ impl Selection {
             side_admission: false,
             refused: None,
             refusal_reason: None,
+            keys_withheld: false,
             refusal_causes: Vec::new(),
             capacity: None,
             saved_reset: false,
@@ -1320,6 +1323,11 @@ pub(crate) fn placement_changed(code: &str, reason: Option<&str>) -> Option<&'st
         .then_some(SPENDING_PLACEMENT_CHANGED)
 }
 
+/// Routing's word that it may not list a group of the vault's keys, so it can't tell whether a
+/// fitting one is there. Signing in again doesn't help: the person has to give the permission.
+/// The run error's `cause` has the same word.
+pub(crate) const KEYS_WITHHELD: &str = "keys_withheld";
+
 /// The run-error `provider_code` of a run that ended because the only account routing
 /// would use needs a new sign-in. The llm-runner contract's expected party for it is the
 /// person, who is to sign in (`errors::expected_party`).
@@ -1444,6 +1452,9 @@ impl AccountEvent {
             if !origin_causes.is_empty() {
                 error.detail = Some(json!({"causes": origin_causes}));
             }
+            if *cause == Some(KEYS_WITHHELD) {
+                error.message = "AI Model Routing doesn't have permission to list some types of saved keys, so it can't tell whether one fits; continue the work once the person has allowed it on this computer".into();
+            }
             if *cause == Some(SPENDING_PLACEMENT_CHANGED) {
                 error.message = "the spending limit was checked for another sign-in or a lower cost than this request has now; start the work again to check it anew".into();
             }
@@ -1471,6 +1482,7 @@ type DrainDeadline = Option<tokio::time::Instant>;
 
 pub struct Relay {
     provider: Arc<dyn Provider>,
+    cause_part: Arc<Mutex<Option<String>>>,
     plan_blocks: plan_block::Cache,
     routing_outage: crate::remote_outage::Outage,
     budget_outage: crate::remote_outage::Outage,
@@ -1529,8 +1541,15 @@ type AccountEvents = BTreeMap<(String, String), Noted>;
 
 /// A run's newest account event, and when it happened.
 struct Noted {
+    causes: AccountWaitCauses,
     event: AccountEvent,
     at_ms: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct AccountWaitCauses {
+    pub entries: Vec<Value>,
+    pub part: Option<String>,
 }
 
 impl Relay {
@@ -1604,13 +1623,19 @@ impl Relay {
             deadline,
         ));
         let startup = provider.clone();
+        let cause_part = Arc::new(Mutex::new(None));
+        let discovered_part = cause_part.clone();
         tokio::spawn(async move {
             // Discovery primes capability knowledge before sessions ask for accounts.
             // Missing identity, routing or a connection must never hold up module start.
-            let _ = tokio::time::timeout(TIMEOUT, startup.discover()).await;
+            if let Ok(Ok(module)) = tokio::time::timeout(TIMEOUT, startup.discover()).await {
+                let mut part = discovered_part.lock().unwrap_or_else(|p| p.into_inner());
+                part.get_or_insert(module);
+            }
         });
         let relay = Arc::new(Self {
             provider,
+            cause_part,
             plan_blocks: Default::default(),
             routing_outage: Default::default(),
             budget_outage: Default::default(),
@@ -1649,6 +1674,30 @@ impl Relay {
             relay.release_terminal_questions(&run);
         }
         Ok(relay)
+    }
+
+    fn cause_part(&self) -> Option<String> {
+        self.cause_part
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn unanswered_cause_part(&self, session: &str, run: &str) -> Option<String> {
+        self.account_events
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&(session.to_owned(), run.to_owned()))?
+            .causes
+            .part
+            .clone()
+    }
+
+    fn remember_cause_part(&self, module: &str) {
+        let mut part = self.cause_part.lock().unwrap_or_else(|p| p.into_inner());
+        if part.as_deref() != Some(module) {
+            *part = Some(module.to_owned());
+        }
     }
 
     pub fn snapshot(&self) -> Value {
@@ -2035,7 +2084,9 @@ impl Relay {
                             provider_code
                                 == cortexkit_role_llm_runner::errors::provider_codes::ACCOUNT_LIMIT_EXHAUSTED
                         }),
-                        cause: placement_changed(code, selection.refusal_reason.as_deref()),
+                        cause: placement_changed(code, selection.refusal_reason.as_deref())
+                            .or((selection.keys_withheld && code == AUTH_REQUIRED)
+                                .then_some(KEYS_WITHHELD)),
                         origin_causes: selection.refusal_causes.clone(),
                         withheld,
                     })
@@ -2045,7 +2096,12 @@ impl Relay {
             (Admission::Unavailable(_), _) => Some(AccountEvent::Unreachable { withheld }),
             (Admission::NoRouter | Admission::NoRun, _) => return,
         };
-        self.set_account_event(session, run, event);
+        let origin = if matches!(event, Some(AccountEvent::Capacity(_))) {
+            selection.refusal_causes()
+        } else {
+            &[]
+        };
+        self.set_account_event_with_origin(session, run, event, crate::now().0, origin);
     }
 
     /// The wait for `run`'s next ask after routing again left one unanswered, at `now`:
@@ -2172,6 +2228,28 @@ impl Relay {
         event: Option<AccountEvent>,
         at_ms: u64,
     ) {
+        self.set_account_event_with_origin(session, run, event, at_ms, &[]);
+    }
+
+    fn set_account_event_with_origin(
+        &self,
+        session: &str,
+        run: &str,
+        event: Option<AccountEvent>,
+        at_ms: u64,
+        origin: &[Value],
+    ) {
+        let causes = AccountWaitCauses {
+            entries: origin.to_vec(),
+            part: if matches!(
+                event,
+                Some(AccountEvent::Selection(_) | AccountEvent::Unreachable { .. })
+            ) {
+                self.cause_part()
+            } else {
+                None
+            },
+        };
         let mut events = self
             .account_events
             .lock()
@@ -2179,17 +2257,35 @@ impl Relay {
         let key = (session.to_owned(), run.to_owned());
         let next = event.as_ref().and_then(AccountEvent::pause);
         let previous = match event {
-            Some(event) => events.insert(key, Noted { event, at_ms }),
+            Some(event) => events.insert(
+                key,
+                Noted {
+                    event,
+                    at_ms,
+                    causes: causes.clone(),
+                },
+            ),
             None => events.remove(&key),
         };
-        if next != previous.and_then(|noted| noted.event.pause()) {
-            self.publish_account_status(session, run, next);
+        if next != previous.as_ref().and_then(|noted| noted.event.pause())
+            || (next.is_some()
+                && previous
+                    .as_ref()
+                    .is_some_and(|noted| noted.causes != causes))
+        {
+            self.publish_account_status(session, run, next, causes);
         }
     }
 
-    fn publish_account_status(&self, session: &str, run: &str, pause: Option<AccountPause>) {
+    fn publish_account_status(
+        &self,
+        session: &str,
+        run: &str,
+        pause: Option<AccountPause>,
+        causes: AccountWaitCauses,
+    ) {
         if let Some(runner) = self.runner.get().and_then(std::sync::Weak::upgrade) {
-            runner.capacity_status(session, run, pause);
+            runner.capacity_status(session, run, pause, causes);
         }
     }
 
@@ -2458,6 +2554,7 @@ impl Relay {
                 Undiscovered::NoRouter => AccountForError::NoRouter,
                 Undiscovered::Unavailable => AccountForError::Unavailable,
             })?;
+            self.remember_cause_part(&module);
             let may_release = capabilities
                 .as_ref()
                 .is_none_or(|names| names.contains(account_release::KIND));
@@ -2567,6 +2664,9 @@ impl Relay {
                 .map(str::to_owned),
             _ => None,
         };
+        let keys_withheld = matches!(&result,
+            Ok(Err(AccountForError::Refused(error)))
+                if error["detail"]["cause"] == KEYS_WITHHELD);
         // Carried onto the run error as routing sent it, but only when it passes the same
         // token check as the refusal reason above (`usable_provider_code`: 1-64 lowercase
         // letters, digits, `.`, `_` or `-`); anything else is dropped as malformed.
@@ -2901,6 +3001,7 @@ impl Relay {
             side_admission,
             refused,
             refusal_reason,
+            keys_withheld,
             refusal_causes,
             capacity,
             saved_reset,

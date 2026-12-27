@@ -101,10 +101,12 @@ pub(super) fn waiting(tx: &store::Tx<'_>) -> rusqlite::Result<Option<SendRecord>
 pub(super) fn waiting_head(tx: &store::Tx<'_>) -> rusqlite::Result<Option<Value>> {
     Ok(waiting(tx)?.and_then(|send| {
         let wait = send.send_awaits.as_deref()?;
+        let mut awaits = json!(wait);
+        super::causes::send_wait(&mut awaits, &send, false);
         Some(json!({
             "send_id": super::send_events::wire_id(&send),
             "since_ms": wait.since_ms,
-            "awaits": wait,
+            "awaits": awaits,
         }))
     }))
 }

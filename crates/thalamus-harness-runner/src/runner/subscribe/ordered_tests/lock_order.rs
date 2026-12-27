@@ -174,6 +174,7 @@ async fn a_sealed_window_write_that_ends_a_waiting_run_finishes() {
             when: crate::runner::host_retry::RetryTime::After(60_000),
             attempt: 1,
             reason: cortexkit_role_llm_runner::run::RunReason::ProviderRetry,
+            status: None,
         },
     );
     assert!(

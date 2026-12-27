@@ -51,6 +51,7 @@ async-nats = "=0.50.0"
 futures-util = "0.3"
 base64 = "0.22"
 cortexkit-role-llm-runner = { workspace = true }
+cortexkit-tls = { workspace = true, features = ["causes"] }
 fusiform-protocol = { workspace = true }
 # Derives Pi and Claude Code step hints' `harness_step_ref` (`runner::step_events`).
 cortexkit-usage-steps = { workspace = true }

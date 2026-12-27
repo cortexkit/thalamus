@@ -2454,6 +2454,7 @@ pub(crate) fn observe_retry(runner: &crate::runner::Runner, session: &str, event
                         data["error"]["status"].as_u64(),
                         data["error"]["type"].as_str(),
                     ),
+                    status: data["error"]["status"].as_u64(),
                 },
             );
         }

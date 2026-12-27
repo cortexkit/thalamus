@@ -1227,7 +1227,7 @@ pub(super) struct RunMeta {
     #[serde(default)]
     pub persistent: bool,
     #[serde(default)]
-    restart: Option<super::restart::Restart>,
+    pub(super) restart: Option<super::restart::Restart>,
     pub run_id: String,
     #[serde(default)]
     pub model: Option<thalamus_harness::ledger::RunModel>,
@@ -1288,12 +1288,6 @@ impl RunMeta {
         serde_json::from_value(super::causes::published_error(error.clone())).ok()
     }
 
-    pub(super) fn plan_pause(&self) -> Option<&super::plan_pause::PlanPause> {
-        (!self.terminal())
-            .then_some(self.restart.as_ref()?)?
-            .plan_pause()
-    }
-
     pub(super) fn ending_awaits(
         &self,
         now: u64,
@@ -1312,20 +1306,6 @@ impl RunMeta {
                 .map(|person| person.with_cause(AwaitCause::KeyRefused));
         }
         Some(wait)
-    }
-
-    pub(super) fn pause_wait(&self) -> Option<cortexkit_role_llm_runner::awaits::RunAwaits> {
-        if self.terminal() {
-            return None;
-        }
-        self.restart.as_ref()?.awaits()
-    }
-
-    fn spend_limit(&self) -> Option<&cortexkit_role_budget::SpendLimitReached> {
-        if self.terminal() {
-            return None;
-        }
-        Some(self.restart.as_ref()?.spend_pause()?.limit())
     }
 
     fn include_indeterminate_calls(&self, answer: &mut Value) {
@@ -3793,15 +3773,22 @@ impl Runner {
             } else {
                 run.state.clone()
             };
-            let (paused, reason, wait) = if run.terminal() {
-                (false, run.reason.clone(), run.ending_awaits(self.now()))
+            let (paused, reason, wait, causes) = if run.terminal() {
+                (
+                    false,
+                    run.reason.clone(),
+                    run.ending_awaits(self.now()),
+                    super::causes::told(run.error.as_ref(), run.causes.as_ref()).cloned(),
+                )
             } else {
                 let live = self.live_run(session_ref, &run)?;
+                let causes = super::causes::of_wait(self, session_ref, &run, &live)?;
                 let reason = live.reason.map(String::from);
                 (
                     live.paused,
                     reason.or_else(|| run.reason.clone()),
                     live.awaits,
+                    causes,
                 )
             };
             meta = meta.with_last_run_state(LastRunState {
@@ -3826,8 +3813,8 @@ impl Runner {
             {
                 meta = meta.with_last_run_reply_method(method);
             }
-            if let Some(causes) = super::causes::told(run.error.as_ref(), run.causes.as_ref()) {
-                meta = meta.with_last_run_causes(causes.clone());
+            if let Some(causes) = causes {
+                meta = meta.with_last_run_causes(causes);
             }
             break;
         }
@@ -3994,29 +3981,32 @@ impl Runner {
         if let Some(reason) = &run.reason {
             status = status.with_reason(RunReason::from(reason.clone()));
         }
-        if run.terminal() {
-            if let Some(wait) = run.ending_awaits(self.now()) {
-                status = status.with_awaits(wait);
-            }
+        let live = if run.terminal() {
+            None
         } else {
-            let live = self.live_run(session_ref, run)?;
+            Some(self.live_run(session_ref, run)?)
+        };
+        if let Some(wait) = run.ending_awaits(self.now()) {
+            status = status.with_awaits(wait);
+        }
+        if let Some(live) = &live {
             if live.paused {
                 status.state = "paused".into();
             }
             if let Some(deadline) = live.deadline_ms() {
                 status = status.with_deadline_ms(deadline);
             }
-            if let Some(reason) = live.reason {
+            if let Some(reason) = live.reason.clone() {
                 status = status.with_reason(reason);
             }
-            if let Some(wait) = live.awaits {
+            if let Some(wait) = live.awaits.clone() {
                 status = status.with_awaits(wait);
             }
             if let Some(detail) = run.spend_limit() {
                 status = status.with_spend_limit(detail.clone());
             }
             status.resume_not_before_ms = run.plan_pause().and_then(|plan| plan.resume_floor());
-            status = status.with_held_calls(live.held_calls);
+            status = status.with_held_calls(live.held_calls.clone());
         }
         if let Some(error) = run.run_error() {
             status = status.with_error(error);
@@ -4057,6 +4047,9 @@ impl Runner {
         }
         let mut value = serde_json::to_value(status).expect("run status is JSON");
         super::causes::project_run_causes(run.causes.as_ref(), &mut value);
+        if let Some(live) = &live {
+            super::causes::tell_wait(self, session_ref, run, live, &mut value)?;
+        }
         run.include_indeterminate_calls(&mut value);
         if run.terminal() {
             if let Some(finish) = &facts.final_finish {
@@ -4101,9 +4094,8 @@ impl Runner {
         } else {
             Some(self.live_run(session_ref, run)?)
         };
-        let pause = live.filter(|live| live.paused);
+        let pause = live.as_ref().filter(|live| live.paused);
         let plan_wait = pause
-            .as_ref()
             .filter(|_| run.plan_pause().is_some())
             .and_then(|pause| pause.awaits.clone());
         let state = if pause.is_some() {
@@ -4115,7 +4107,7 @@ impl Runner {
         };
         let mut result = RunResult::new(&run.run_id, state);
         result.context_ceiling = run.context_ceiling.clone();
-        if let Some(reason) = pause.and_then(|pause| pause.reason) {
+        if let Some(reason) = pause.and_then(|pause| pause.reason.clone()) {
             result = result.with_reason(String::from(reason));
             if let Some(detail) = run.spend_limit() {
                 result = result.with_spend_limit(detail.clone());
@@ -4197,6 +4189,9 @@ impl Runner {
         }
         let mut answer = serde_json::to_value(result).expect("run result is JSON");
         super::causes::project_run_causes(run.causes.as_ref(), &mut answer);
+        if let Some(live) = &live {
+            super::causes::tell_wait(self, session_ref, run, live, &mut answer)?;
+        }
         run.include_indeterminate_calls(&mut answer);
         Ok(answer)
     }

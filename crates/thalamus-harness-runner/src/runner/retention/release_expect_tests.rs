@@ -512,13 +512,15 @@ async fn release_expect_refuses_active_paused_and_queued_without_writes() {
             since_ms: f.runner.now(),
             resets_at_ms: f.runner.now() + 10_000,
         })),
+        Default::default(),
     );
     assert_eq!(
         head(&f, &binding).await["last_run_state"]["state"],
         "paused"
     );
     check("paused").await;
-    f.runner.capacity_status(&reference, run_id, None);
+    f.runner
+        .capacity_status(&reference, run_id, None, Default::default());
 
     let mut next = send("queued notice", "second");
     next["delivery"] = json!(["idle_start"]);

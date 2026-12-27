@@ -46,19 +46,19 @@ impl ModelLogin {
 }
 
 impl ModelUnavailable {
-    fn cause(&self, provider: &str, model: &str) -> super::causes::RunnerCause {
+    fn cause(&self, provider: &str, model: &str) -> Option<super::causes::RunnerCause> {
         use super::causes::{RunnerCause, Thing};
-        let provider = Thing(provider.into());
-        match self {
-            Self::NotSignedIn => RunnerCause::NoSignIn { provider },
-            Self::SignInEnded { .. } => RunnerCause::SignInEnded {
-                provider: Some(provider),
+        let provider = Thing::new(provider).ok();
+        Some(match self {
+            Self::NotSignedIn => RunnerCause::NoSignIn {
+                provider: provider?,
             },
+            Self::SignInEnded { .. } => RunnerCause::SignInEnded { provider },
             Self::Unknown => RunnerCause::ModelMissing {
-                model: Thing(model.into()),
-                provider: Some(provider),
+                model: Thing::new(model).ok()?,
+                provider,
             },
-        }
+        })
     }
 
     pub(super) fn code(&self) -> &'static str {
@@ -98,13 +98,11 @@ impl ModelUnavailable {
         let refusal = self.refusal(model);
         if super::causes::enabled() {
             let provider = provider_names::fleet_provider(&model.provider);
-            refusal.with_cause(
-                self.cause(provider, &model.id),
-                Some(cortexkit_causes::Started::NO.into()),
-            )
-        } else {
-            refusal
+            if let Some(cause) = self.cause(provider, &model.id) {
+                return refusal.with_cause(cause, Some(cortexkit_causes::Started::NO.into()));
+            }
         }
+        refusal
     }
 
     /// The end of a run on `model` whose message was accepted and never sent.
@@ -113,7 +111,9 @@ impl ModelUnavailable {
         let words = self.words(provider, &model.id);
         let mut error = RunError::new("permanent", words, self.code()).with_provider(provider);
         error.detail = Some(Self::detail(provider, &model.id));
-        super::causes::set_unstarted_error(&mut error, self.cause(provider, &model.id));
+        if let Some(cause) = self.cause(provider, &model.id) {
+            super::causes::set_unstarted_error(&mut error, cause);
+        }
         error
     }
 }

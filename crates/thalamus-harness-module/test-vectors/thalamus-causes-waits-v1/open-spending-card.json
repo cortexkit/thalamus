@@ -1,0 +1,147 @@
+{
+  "run.status": {
+    "awaits": {
+      "party": "runner",
+      "reason": "spend_limit",
+      "since_ms": 1000000
+    },
+    "causes": [
+      {
+        "code": "spending_approval_pending",
+        "group": "wait",
+        "module": "llm-runner",
+        "started": "unknown"
+      },
+      {
+        "code": "fixture_budget_limit",
+        "future": {
+          "kept": true
+        },
+        "group": "limit",
+        "module": "router"
+      }
+    ],
+    "reason": "spend_limit",
+    "spend_limit": {
+      "card_id": "fixture-approval-card",
+      "limit": {
+        "limit_nanos": 80000,
+        "period": "month",
+        "resets_at_ms": 2000000,
+        "scope": "overall",
+        "spent_nanos": 80000
+      }
+    },
+    "state": "paused",
+    "usage": {
+      "by_model": [],
+      "steps": 0,
+      "unreported_steps": 0
+    }
+  },
+  "session.head": {
+    "first_ordinal": 1,
+    "head": {
+      "session": "00e01c18b76c0892",
+      "sub_index": 0,
+      "wal_seq": 4
+    },
+    "history_version": 0,
+    "incarnation": "inc_00000000000000000000000000000000",
+    "input": {
+      "attachments": "unknown"
+    },
+    "last_ordinal": 1,
+    "last_run_causes": [
+      {
+        "code": "spending_approval_pending",
+        "group": "wait",
+        "module": "llm-runner",
+        "started": "unknown"
+      },
+      {
+        "code": "fixture_budget_limit",
+        "future": {
+          "kept": true
+        },
+        "group": "limit",
+        "module": "router"
+      }
+    ],
+    "last_run_spend_limit": {
+      "card_id": "fixture-approval-card",
+      "limit": {
+        "limit_nanos": 80000,
+        "period": "month",
+        "resets_at_ms": 2000000,
+        "scope": "overall",
+        "spent_nanos": 80000
+      }
+    },
+    "last_run_state": {
+      "awaits": {
+        "party": "runner",
+        "reason": "spend_limit",
+        "since_ms": 1000000
+      },
+      "reason": "spend_limit",
+      "run_id": "run_3e23cafd5945de8e60b80dbb",
+      "state": "paused"
+    },
+    "model": {
+      "model": "opus",
+      "provider": "anthropic"
+    },
+    "retention_policy": {
+      "archive_after_days": 0,
+      "backup": false,
+      "keep": "forever",
+      "request_dumps": false
+    },
+    "retention_state": {
+      "source": "runner"
+    },
+    "sender": {
+      "interrupt": true,
+      "modes": [
+        "tool_result",
+        "turn_system_cleared",
+        "steer",
+        "idle_start"
+      ],
+      "owner": true
+    },
+    "service_tier": "standard",
+    "updated_at": 1000000
+  },
+  "session.send_status": {
+    "baseline": {
+      "accepted_generation": 0,
+      "applied_generation": 0,
+      "items": [],
+      "rungs": {
+        "system_text": [
+          "on_prefix_rebuild",
+          "on_system_rebuild",
+          "on_history_rebuild",
+          "on_next_view",
+          "immediately"
+        ],
+        "tools": [
+          "on_prefix_rebuild",
+          "on_system_rebuild",
+          "on_history_rebuild",
+          "on_next_view",
+          "immediately"
+        ]
+      },
+      "tool_names": []
+    },
+    "delivered": {
+      "as": "turn",
+      "ref": "run_3e23cafd5945de8e60b80dbb"
+    },
+    "run_id": "run_3e23cafd5945de8e60b80dbb",
+    "state": "active"
+  }
+}

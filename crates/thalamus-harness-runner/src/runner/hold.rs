@@ -37,17 +37,13 @@ pub(super) fn run_wait(
     tx: &store::Tx<'_>,
     run: &read::RunMeta,
 ) -> rusqlite::Result<Option<RunAwaits>> {
-    #[derive(serde::Deserialize)]
-    struct Held {
-        hold: Option<State>,
-    }
     let paused = run.pause_wait().is_some();
     if run.terminal() || !(paused || run.state == "pending") {
         return Ok(None);
     }
     let Some(hold) = tx
-        .session_projection::<Held>(&["$.hold", "$.harness"])?
-        .and_then(|session| session.hold)
+        .session_projection::<(Option<State>, serde::de::IgnoredAny)>(&["$.hold", "$.harness"])?
+        .and_then(|(hold, _)| hold)
         .filter(|hold| hold.on)
     else {
         return Ok(None);

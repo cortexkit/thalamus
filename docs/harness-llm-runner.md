@@ -1271,6 +1271,7 @@ there is one, and otherwise places the note according to the provider's message-
   | Routing couldn't be reached, didn't answer in time or answered something unreadable, and the module sent nothing | `account_selection_refused` | `transient` | absent | absent |
   | The same, on a run that held no account yet, while the module held the request to ask again (see "When routing doesn't answer" below) | `account_selection_refused` | `transient` | `account_selection_unavailable` | absent |
   | Routing answered `auth_required` (the only usable account needs a new sign-in) and the module sent nothing | `auth_required` | `auth_required` | `auth_required` | absent |
+  | The same, with `keys_withheld` as the refusal's `detail.cause`: routing has no permission to list some types of saved keys, so it can't tell whether one fits. The error has that word as its `cause`, and its message asks for the permission, not for a sign-in | `auth_required` | `auth_required` | `auth_required` | absent |
   | The account the run was admitted on reached its usage limit: an accepted auth-plugin `exhausted` report for that admission, or a Claude Code gateway 429 with evidence of a usage limit, after which routing named no account to go on with | `account_limit_exhausted` | `transient` | absent | the provider's reset the report or the gateway carried, as `resets_at_ms` |
 
   An ordinary Claude Code gateway 429 is not reported as account exhaustion. If the run

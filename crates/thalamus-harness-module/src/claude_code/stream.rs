@@ -138,6 +138,7 @@ pub(crate) fn record(line: &str) -> Option<(Event, Option<RetryEvent>)> {
                     value["error_status"].as_u64(),
                     value["error"].as_str(),
                 ),
+                status: value["error_status"].as_u64(),
             }))
         })()
     } else {

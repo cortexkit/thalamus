@@ -1,0 +1,125 @@
+{
+  "run.status": {
+    "awaits": {
+      "next_ms": 2000000,
+      "party": "runner",
+      "reason": "concurrency_full",
+      "since_ms": 1000000
+    },
+    "causes": [
+      {
+        "code": "waits_for_place",
+        "group": "wait",
+        "module": "llm-runner",
+        "started": "unknown"
+      },
+      {
+        "code": "places_currently_taken",
+        "extra": true,
+        "group": "wait",
+        "module": "router"
+      }
+    ],
+    "reason": "concurrency_full",
+    "state": "paused",
+    "usage": {
+      "by_model": [],
+      "steps": 0,
+      "unreported_steps": 0
+    }
+  },
+  "session.head": {
+    "first_ordinal": 1,
+    "head": {
+      "session": "00e01c18b76c0892",
+      "sub_index": 1,
+      "wal_seq": 3
+    },
+    "history_version": 0,
+    "incarnation": "inc_00000000000000000000000000000000",
+    "input": {
+      "attachments": "unknown"
+    },
+    "last_ordinal": 1,
+    "last_run_causes": [
+      {
+        "code": "waits_for_place",
+        "group": "wait",
+        "module": "llm-runner",
+        "started": "unknown"
+      },
+      {
+        "code": "places_currently_taken",
+        "extra": true,
+        "group": "wait",
+        "module": "router"
+      }
+    ],
+    "last_run_state": {
+      "awaits": {
+        "next_ms": 2000000,
+        "party": "runner",
+        "reason": "concurrency_full",
+        "since_ms": 1000000
+      },
+      "reason": "concurrency_full",
+      "run_id": "run_3e23cafd5945de8e60b80dbb",
+      "state": "paused"
+    },
+    "model": {
+      "model": "opus",
+      "provider": "anthropic"
+    },
+    "retention_policy": {
+      "archive_after_days": 0,
+      "backup": false,
+      "keep": "forever",
+      "request_dumps": false
+    },
+    "retention_state": {
+      "source": "runner"
+    },
+    "sender": {
+      "interrupt": true,
+      "modes": [
+        "tool_result",
+        "turn_system_cleared",
+        "steer",
+        "idle_start"
+      ],
+      "owner": true
+    },
+    "service_tier": "standard",
+    "updated_at": 1000000
+  },
+  "session.send_status": {
+    "baseline": {
+      "accepted_generation": 0,
+      "applied_generation": 0,
+      "items": [],
+      "rungs": {
+        "system_text": [
+          "on_prefix_rebuild",
+          "on_system_rebuild",
+          "on_history_rebuild",
+          "on_next_view",
+          "immediately"
+        ],
+        "tools": [
+          "on_prefix_rebuild",
+          "on_system_rebuild",
+          "on_history_rebuild",
+          "on_next_view",
+          "immediately"
+        ]
+      },
+      "tool_names": []
+    },
+    "delivered": {
+      "as": "turn",
+      "ref": "run_3e23cafd5945de8e60b80dbb"
+    },
+    "run_id": "run_3e23cafd5945de8e60b80dbb",
+    "state": "active"
+  }
+}
