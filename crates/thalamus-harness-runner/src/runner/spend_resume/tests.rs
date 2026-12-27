@@ -126,7 +126,7 @@ async fn spend_reask_losing_choices_only_finish_and_release_unheld_resources() {
         "scope":"overall", "period":"month", "limit_nanos":80_000,
         "spent_nanos":80_000, "held_nanos":30_000, "resets_at_ms":2_000_000,
         "later_member":1
-    }}}));
+    }, "causes":[{"code":"spending_limit", "group":"limit", "started":"unknown"}]}}));
     let refused = f.runner.route_account_reply(&session, &json!({"op":"account_for",
         "provider":"anthropic","model":"opus","request_id":"first-denied","step":"main","refusals":true})).await;
     assert_eq!(refused["refused"]["routing_code"], "spend_limit");
