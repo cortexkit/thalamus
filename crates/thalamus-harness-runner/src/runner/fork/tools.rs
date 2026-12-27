@@ -42,6 +42,8 @@ use crate::runner::in_force::RunHooks;
 use crate::runner::post_tool::{CallHooks, Called, ResultHooks, ResultKind};
 use crate::runner::pre_tool::{refusal_result, Asked, Checked};
 use crate::runner::store::pre_tool::PreTool;
+use crate::runner::usage::stopped;
+pub use crate::runner::usage::stopped::{Content as ReplyContent, Request as ReplyRequest};
 use cortexkit_role_llm_runner::run::StepUsage;
 use cortexkit_role_tool_provider::{
     catalog::CatalogTool, result::ResultFormat, withdraw::WithdrawArguments,
@@ -54,6 +56,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 pub(crate) const LAST_STEP: u64 = fork_answer::MAX_MODEL_REQUESTS as u64;
+const STOPPED_REPORT_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 pub const FINAL_INSTRUCTION: &str = fork_answer::ANSWER_NOW;
 pub const TOOL_REFUSAL: &str = fork_answer::TOOL_UNAVAILABLE;
 
@@ -73,17 +76,29 @@ impl AskPolicy {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StepReport {
-    pub(super) provider: String,
-    pub(super) model: String,
-    pub(super) usage: StepCounts,
+    pub(in crate::runner) provider: String,
+    pub(in crate::runner) model: String,
+    pub(in crate::runner) usage: StepCounts,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payer: Option<Row>,
+}
+
+/// A stopped request's observations, before filling any missing counters.
+pub struct CutStep<'a> {
+    pub provider: &'a str,
+    pub model: &'a str,
+    pub counts: crate::payer::report::Usage,
+    pub content: ReplyContent<'a>,
+    pub reply_began: bool,
+    pub output_includes_reasoning: bool,
+    pub request: Option<ReplyRequest>,
     pub payer: Option<Row>,
 }
 
 /// The contract's step accumulator input is not a wire type. Keep its counts, including
 /// the distinction between a reported zero and an unknown count, in the flight JSON.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub(super) struct StepCounts {
+pub(in crate::runner) struct StepCounts {
     input_tokens: Option<u64>,
     cached_input_tokens: Option<u64>,
     cache_write_tokens: Option<u64>,
@@ -258,6 +273,7 @@ pub enum RunClose {
 #[derive(Default)]
 pub struct Calls {
     closed: Option<RunClose>,
+    report_deadline: Option<Instant>,
     pub by_key: HashMap<String, CallState>,
 }
 
@@ -335,6 +351,9 @@ impl ToolRun {
             return closed;
         }
         calls.closed = Some(reason);
+        if reason == RunClose::Stopped {
+            calls.report_deadline = Some(Instant::now() + STOPPED_REPORT_GRACE);
+        }
         self.closed.send_replace(Some(reason));
         for state in calls.by_key.values_mut() {
             if let Some(route) = state.dispatched.take() {
@@ -392,6 +411,29 @@ impl ToolRun {
     pub(super) fn while_live<T>(&self, f: impl FnOnce() -> T) -> Option<T> {
         let calls = self.calls();
         (calls.closed.is_none() && Instant::now() < self.deadline).then(f)
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.calls().closed == Some(RunClose::Stopped)
+    }
+
+    pub(super) fn report_deadline(&self) -> Instant {
+        self.calls().report_deadline.unwrap_or_else(Instant::now)
+    }
+
+    pub(super) fn seal_reports(&self) {
+        self.calls().report_deadline = None;
+    }
+
+    pub(super) fn while_reporting<T>(&self, f: impl FnOnce() -> T) -> Option<T> {
+        let calls = self.calls();
+        let now = Instant::now();
+        let accepting = match calls.closed {
+            None => now < self.deadline,
+            Some(RunClose::Stopped) => calls.report_deadline.is_some_and(|until| now < until),
+            Some(RunClose::Finished) => false,
+        };
+        accepting.then(f)
     }
 
     pub fn finish_reply(&self, flight: &Flight, mut reply: ForkReply) -> ForkReply {
@@ -834,7 +876,7 @@ impl Runner {
         })
     }
 
-    /// Remember the first report for a granted step while its run is live. Queue any
+    /// Remember the first report for a granted step while its run accepts reports. Queue any
     /// host-billed row in the same write, so replay or restart never bills it again.
     #[allow(clippy::too_many_arguments)]
     pub fn fork_step_report(
@@ -858,7 +900,7 @@ impl Runner {
         let Some(run) = flight.tool_run.get() else {
             return Ok(false);
         };
-        run.while_live(|| {
+        run.while_reporting(|| {
             self.save_fork_step_report(
                 &flight,
                 step,
@@ -874,34 +916,87 @@ impl Runner {
         .unwrap_or(Ok(false))
     }
 
-    /// Records a stopped run's step from the host's own stored reply. It is for a host whose
-    /// reply carries its token counts only once its calls have run or been interrupted
-    /// (OpenCode 2), so no callback during the run could report them.
-    pub fn reconcile_stopped_step(
+    pub fn fork_cut_report(
+        &self,
+        flight: &Flight,
+        step: u64,
+        cut: CutStep<'_>,
+    ) -> Result<bool, Refusal> {
+        let Some(run) = flight.tool_run.get() else {
+            return Ok(false);
+        };
+        run.while_reporting(|| {
+            let usage = stopped::finalize_fork(
+                cut.model,
+                &cut.content,
+                cut.reply_began,
+                &cut.counts,
+                cut.output_includes_reasoning,
+                || Ok(cut.request),
+            )
+            .map_err(crate::Error::from)?;
+            self.save_fork_cut(flight, step, cut.provider, cut.model, &usage, cut.payer)
+        })
+        .unwrap_or(Ok(false))
+    }
+
+    fn save_fork_cut(
         &self,
         flight: &Flight,
         step: u64,
         provider: &str,
         model: &str,
-        usage: StepUsage,
-        completed: bool,
+        usage: &stopped::Usage,
+        mut payer: Option<Row>,
+    ) -> Result<bool, Refusal> {
+        if let Some(row) = &mut payer {
+            row.outcome = Some(crate::payer::report::names::CUT.to_owned());
+            row.usage_json = Some(usage.payer_json());
+        }
+        let counts = usage.counts();
+        let mut totals = stopped::step_counts(&counts);
+        if counts.reasoning_included_in_output == Some(false) {
+            totals.output_tokens = totals
+                .output_tokens
+                .map(|output| output.saturating_add(counts.reasoning.unwrap_or(0)));
+        }
+        self.save_fork_step_report(
+            flight,
+            step,
+            StepReport {
+                provider: provider.to_owned(),
+                model: model.to_owned(),
+                usage: totals.into(),
+                payer,
+            },
+            false,
+        )
+    }
+
+    /// Account for a stopped turn whose host keeps its replies in a native transcript.
+    pub fn reconcile_stopped_steps(
+        &self,
+        flight: &Flight,
+        fork: &ForkRecord,
+        previous: &[Value],
+        rows: &[Value],
     ) -> Result<(), Refusal> {
         let Some(run) = flight.tool_run.get() else {
             return Ok(());
         };
-        let calls = run.calls();
-        if calls.closed == Some(RunClose::Stopped) {
-            self.save_fork_step_report(
-                flight,
-                step,
-                StepReport {
-                    provider: provider.to_owned(),
-                    model: model.to_owned(),
-                    usage: usage.into(),
-                    payer: None,
-                },
-                completed,
-            )?;
+        if run.is_stopped() {
+            let accepted = run
+                .while_reporting(|| {
+                    self.store.write(&flight.session_ref, |tx| {
+                        tx.update_fork_flight(flight, |tx, record| {
+                            tx.payer_on_stopped_fork_rows(fork, flight, record, previous, rows)
+                        })
+                    })
+                })
+                .unwrap_or(Ok(false))?;
+            if accepted {
+                flight.mark_admission_used();
+            }
         }
         Ok(())
     }

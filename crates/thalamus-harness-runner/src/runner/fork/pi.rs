@@ -290,11 +290,19 @@ impl Runner {
     }
 
     fn pi_tool_flight(&self, reference: &str, value: &Value) -> Option<Arc<Flight>> {
+        self.pi_callback_flight(reference, value).filter(|flight| {
+            flight
+                .tool_run
+                .get()
+                .is_some_and(|run| run.is_live(&flight.fork_id, &flight.run_id))
+        })
+    }
+
+    fn pi_callback_flight(&self, reference: &str, value: &Value) -> Option<Arc<Flight>> {
         let fork_id = value["fork_id"].as_str()?;
         let run_id = value["run_id"].as_str()?;
         let flight = self.fork_run_flight(crate::runner::host::PI, fork_id, run_id)?;
-        let run = flight.tool_run.get()?;
-        (flight.session_ref == reference && run.is_live(fork_id, run_id)).then_some(flight)
+        (flight.session_ref == reference && flight.tool_run.get().is_some()).then_some(flight)
     }
 
     /// The checks an attempt passes once, before the extension makes its model request:
@@ -439,7 +447,7 @@ impl Runner {
     }
 
     pub fn pi_fork_report(&self, reference: &str, value: &Value) -> Value {
-        let Some(flight) = self.pi_tool_flight(reference, value) else {
+        let Some(flight) = self.pi_callback_flight(reference, value) else {
             return json!({"accepted": false});
         };
         let message = &value["message"];
@@ -457,26 +465,65 @@ impl Runner {
         };
         let (provider, model) = message_model(message, &fork.model);
         let payer = self.pi_fork_payer(&fork, &flight, message, provider, model);
-        let recorded = self.fork_step_report(
-            crate::runner::host::PI,
-            &flight.fork_id,
-            &flight.run_id,
-            step,
-            provider,
-            model,
-            step_usage(message),
-            payer,
-            matches!(
-                message["stopReason"].as_str(),
-                Some("stop" | "length" | "toolUse")
-            ),
-        );
+        let run = flight.tool_run.get().expect("tool flight has a tool run");
+        let cut = run.is_stopped() && message["stopReason"] == "aborted";
+        let recorded = if cut {
+            let raw = &message["usage"];
+            let count = |key: &str| raw[key].as_u64().filter(|n| *n != 0);
+            let (five, hour) = count("cacheWrite")
+                .and_then(|write| cache_write_split(message, write))
+                .unzip();
+            let row = json!({"message": message});
+            let content = tools::ReplyContent::new(crate::runner::host::PI, &row, true);
+            let counts = Usage {
+                input: count("input"),
+                cache_read: count("cacheRead"),
+                cache_write: count("cacheWrite"),
+                cache_write_5m: five,
+                cache_write_1h: hour,
+                // Pi cannot distinguish Anthropic's provisional message_start count from
+                // a running output count in an aborted message.
+                output: (message["api"] != "anthropic-messages")
+                    .then(|| count("output"))
+                    .flatten(),
+                ..Usage::default()
+            };
+            self.fork_cut_report(
+                &flight,
+                step,
+                tools::CutStep {
+                    provider,
+                    model,
+                    counts,
+                    content,
+                    reply_began: message["responseId"]
+                        .as_str()
+                        .is_some_and(|id| !id.is_empty()),
+                    output_includes_reasoning: true,
+                    request: pi_stopped_request(model, &value["stopped_request"]),
+                    payer,
+                },
+            )
+        } else {
+            self.fork_step_report(
+                crate::runner::host::PI,
+                &flight.fork_id,
+                &flight.run_id,
+                step,
+                provider,
+                model,
+                step_usage(message),
+                payer,
+                matches!(
+                    message["stopReason"].as_str(),
+                    Some("stop" | "length" | "toolUse")
+                ),
+            )
+        };
         match recorded {
             Ok(accepted) => {
-                if accepted {
-                    if let Some(run) = flight.tool_run.get() {
-                        *run.pi_reply.lock().unwrap() = Some((step, json!({"message": message})));
-                    }
+                if accepted && !run.is_stopped() {
+                    *run.pi_reply.lock().unwrap() = Some((step, json!({"message": message})));
                 }
                 json!({"accepted": accepted})
             }
@@ -592,7 +639,10 @@ impl Runner {
                 stop = %message["stopReason"], %error, "a fork's model request failed");
         }
         let answered = if let Some(run) = flight.tool_run.get() {
-            run.while_live(|| flight.answer(reply)).unwrap_or(false)
+            // While stopping, this only wakes the host turn after its reports. The
+            // ask still stores its own failed answer and the totals from those reports.
+            run.while_reporting(|| flight.answer(reply))
+                .unwrap_or(false)
         } else {
             reply.payer = self.pi_fork_payer(&fork, &flight, message, provider, model);
             flight.answer(reply)
@@ -709,4 +759,31 @@ impl Runner {
             }
         }
     }
+}
+
+fn pi_stopped_request(model: &str, value: &Value) -> Option<tools::ReplyRequest> {
+    let usage = &value["previous"];
+    let read = usage["cacheRead"].as_u64().unwrap_or(0);
+    let previous = usage["input"]
+        .as_u64()
+        .unwrap_or(0)
+        .saturating_add(usage["cacheWrite"].as_u64().unwrap_or(0))
+        .saturating_add(read);
+    let tokenizer = crate::runner::usage::stopped::Tokenizer::new(model);
+    let appended = value["appended"]
+        .as_array()?
+        .iter()
+        .fold(0u64, |total, message| {
+            let row = json!({"message": message});
+            total.saturating_add(
+                tools::ReplyContent::new(crate::runner::host::PI, &row, false)
+                    .count(&tokenizer, false)
+                    .unwrap_or(0),
+            )
+        });
+    Some(tools::ReplyRequest {
+        previous,
+        cache_read: read != 0,
+        appended,
+    })
 }

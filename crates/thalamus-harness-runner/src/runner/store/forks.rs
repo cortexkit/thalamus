@@ -215,6 +215,11 @@ impl Tx<'_> {
     /// Remove fork `fork_id` and every question asked on it.
     pub(crate) fn remove_fork(&self, fork_id: &str) -> rusqlite::Result<()> {
         self.tx.execute(
+            "DELETE FROM harness_runner_stopped_step WHERE session_ref IN
+             (SELECT child FROM harness_runner_fork WHERE fork_id=?1)",
+            [fork_id],
+        )?;
+        self.tx.execute(
             "DELETE FROM harness_runner_held_step WHERE session_ref IN
              (SELECT child FROM harness_runner_fork WHERE fork_id=?1)",
             [fork_id],

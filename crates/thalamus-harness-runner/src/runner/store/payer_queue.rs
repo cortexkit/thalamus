@@ -275,6 +275,19 @@ impl Tx<'_> {
             }
             Class::Primary
                 if harness == OPENCODE
+                    && self.payer_fork()?.is_some()
+                    && report
+                        .provider_response_id
+                        .as_deref()
+                        .is_some_and(|id| !id.is_empty())
+                    && self.billed_fork_cut(
+                        report.provider_response_id.as_deref().unwrap_or_default(),
+                    )? =>
+            {
+                Ok(())
+            }
+            Class::Primary
+                if harness == OPENCODE
                     && report.is_refused_fallback()
                     && self.opencode2_match_late_refusal(report, &session, now)? =>
             {
@@ -498,13 +511,8 @@ impl Tx<'_> {
             Some(OPENCODE) => {
                 let groups = matching::groups(queued);
                 let (decision, _, _, _) = Self::opencode2_decision(&groups, row);
-                match decision {
-                    Decision::Matched { group, report, .. } => groups
-                        .into_iter()
-                        .find(|members| members[0].group == group)
-                        .map(|mut members| members.swap_remove(report).report),
-                    _ => None,
-                }
+                Self::matched_group(&groups, &decision)
+                    .map(|(members, report)| members[report].report.clone())
             }
             Some(PI) => row["message"]["responseId"]
                 .as_str()
@@ -518,6 +526,19 @@ impl Tx<'_> {
             Some(CLAUDE_CODE) => Self::claude_report(queued, step.facts).map(|item| item.report),
             _ => None,
         })
+    }
+
+    fn matched_group<'a>(
+        groups: &'a [Vec<Queued>],
+        decision: &Decision,
+    ) -> Option<(&'a [Queued], usize)> {
+        let Decision::Matched { group, report, .. } = decision else {
+            return None;
+        };
+        groups
+            .iter()
+            .find(|members| members[0].group == *group)
+            .map(|members| (members.as_slice(), *report))
     }
 
     fn claude_report(
@@ -655,6 +676,258 @@ impl Tx<'_> {
             }
         }
         self.payer_flush(None)
+    }
+
+    /// The native fork reader supplies replies only after interrupting the child. Keep
+    /// the provider match, estimated usage and grant accounting in a single transaction.
+    pub(crate) fn payer_on_stopped_fork_rows(
+        &self,
+        fork: &crate::runner::fork::ForkRecord,
+        flight: &crate::runner::fork::Flight,
+        record: &mut crate::runner::fork::FlightRecord,
+        previous: &[Value],
+        rows: &[Value],
+    ) -> rusqlite::Result<bool> {
+        use crate::runner::{fork::tools::StepReport, usage::stopped};
+        let mut child = Tx::detached(self.tx, &fork.child);
+        child.payer = self.payer;
+        let admission = record.budget_hold.as_ref().map(|hold| &hold.admission_id);
+        let mut step = 0;
+        let mut changed = false;
+        for (index, row) in rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row["type"] == "assistant")
+        {
+            step += 1;
+            if step > record.steps {
+                break;
+            }
+            let Some(mid) = row["id"].as_str().filter(|id| !id.is_empty()) else {
+                continue;
+            };
+            let provider = row["model"]["providerID"].as_str().unwrap_or_default();
+            let model = row["model"]["id"].as_str().unwrap_or_default();
+            let completed = row["time"]["completed"].is_number() && row["error"].is_null();
+            let usage = if completed {
+                if let Some(admission_id) = admission {
+                    child.record_fork_held_step(
+                        mid,
+                        &flight.run_id,
+                        step as usize,
+                        row,
+                        admission_id,
+                    )?;
+                }
+                child.payer_on_step(mid, row, None)?;
+                let usage = crate::runner::usage::step(row);
+                if admission.is_some() && usage.is_reported() {
+                    record.settled_steps.insert(step);
+                }
+                usage
+            } else {
+                if record.reports.contains_key(&step) {
+                    continue;
+                }
+                let groups = matching::groups(child.payer_queued()?);
+                let (decision, _, response, _) = Self::opencode2_decision(&groups, row);
+                let matched = response
+                    .and_then(|id| {
+                        groups.iter().find_map(|members| {
+                            let at = members.iter().rposition(|item| {
+                                item.report.provider_response_id.as_deref() == Some(id)
+                            })?;
+                            Some((members.as_slice(), at))
+                        })
+                    })
+                    .or_else(|| Self::matched_group(&groups, &decision));
+                let report = matched.map(|(members, at)| &members[at].report);
+                let mut facts = crate::runner::usage::EntryFacts::none();
+                facts.assistant = true;
+                facts.usage = crate::runner::usage::step(row);
+                facts.model = report
+                    .map_or(model, |report| report.model.as_str())
+                    .to_owned();
+                facts.reply_marker = response.is_some()
+                    || report.is_some_and(|report| {
+                        report
+                            .provider_response_id
+                            .as_deref()
+                            .is_some_and(|id| !id.is_empty())
+                    });
+                let harness = crate::runner::host::OPENCODE2;
+                let usage = stopped::finalize(
+                    harness,
+                    row,
+                    &facts,
+                    report.and_then(Report::total).as_ref(),
+                    || {
+                        self.stopped_fork_request(
+                            fork,
+                            previous.iter().chain(&rows[..index]),
+                            &facts.model,
+                            harness,
+                        )
+                    },
+                )?;
+                if let Some((members, at)) = matched {
+                    let mut bills = matching::group_rows(members, at, End::Matched(mid));
+                    let bill = &mut bills[at];
+                    if bill.provider_response_id.is_none() {
+                        bill.provider_response_id = response.map(str::to_owned);
+                    }
+                    Self::apply_fork_cut(bill, admission, &usage);
+                    child.remember_fork_cut(mid, &flight.run_id, bill, usage.clone())?;
+                    child.payer_out(&bills)?;
+                    child.tx.execute(
+                        "DELETE FROM harness_runner_payer_report WHERE session_ref=?1 AND request_group=?2",
+                        params![child.session_ref, members[0].group],
+                    )?;
+                } else if usage.reply_began {
+                    if let Some(mut bill) = child
+                        .fork_cut_without_report(fork, flight, mid, step, provider, model, response)
+                    {
+                        Self::apply_fork_cut(&mut bill, admission, &usage);
+                        child.remember_fork_cut(mid, &flight.run_id, &bill, usage.clone())?;
+                        child.payer_out(&[bill])?;
+                    }
+                }
+                let counts = usage.counts();
+                if !usage.reply_began && !counts.has_counts() {
+                    continue;
+                }
+                let mut usage = stopped::step_counts(&counts);
+                if counts.reasoning_included_in_output == Some(false) {
+                    usage.output_tokens = usage
+                        .output_tokens
+                        .map(|count| count.saturating_add(counts.reasoning.unwrap_or(0)));
+                }
+                usage
+            };
+            record.reports.entry(step).or_insert_with(|| StepReport {
+                provider: provider.to_owned(),
+                model: model.to_owned(),
+                usage: usage.into(),
+                payer: None,
+            });
+            changed = true;
+        }
+        child.payer_flush(None)?;
+        Ok(changed)
+    }
+
+    fn apply_fork_cut(
+        row: &mut Row,
+        admission: Option<&String>,
+        usage: &crate::runner::usage::stopped::Usage,
+    ) {
+        row.admission_id = admission.cloned();
+        row.outcome = Some(names::CUT.to_owned());
+        row.usage_json = Some(usage.payer_json());
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fork_cut_without_report(
+        &self,
+        fork: &crate::runner::fork::ForkRecord,
+        flight: &crate::runner::fork::Flight,
+        mid: &str,
+        step: u64,
+        provider: &str,
+        model: &str,
+        response: Option<&str>,
+    ) -> Option<Row> {
+        let payer = self.payer?;
+        let identity = flight
+            .admitted()
+            .map(|admitted| (admitted.account.credential_id, admitted.account.account_id))
+            .or_else(|| {
+                fork.account
+                    .as_ref()
+                    .map(|account| (account.credential_id.clone(), account.account_id.clone()))
+            });
+        let account = identity.as_ref().map(|(_, account)| account.as_str());
+        let billed = payer.head_billing(OPENCODE, &fork.head, account);
+        let charge_basis = billed
+            .as_ref()
+            .and_then(|billed| billed.charge_basis.clone());
+        let (auth_selection, account_ref) = match identity {
+            Some((credential, account)) => (credential, Some(account)),
+            None => {
+                let billed = billed?;
+                (billed.auth_selection, billed.account_ref)
+            }
+        };
+        Some(Row {
+            attempt_id: format!("{}/{step}", flight.run_id),
+            harness: OPENCODE.into(),
+            session: fork.child.clone(),
+            request_kind: kinds::MAIN.into(),
+            step_ref: Some(mid.to_owned()),
+            provider: provider.to_owned(),
+            model: model.to_owned(),
+            charge_basis,
+            auth_selection,
+            account_ref,
+            admission_id: None,
+            run_id: None,
+            turn_id: None,
+            outcome: None,
+            provider_request_id: None,
+            provider_response_id: response.map(str::to_owned),
+            usage_json: None,
+        })
+    }
+
+    fn stopped_fork_request<'a>(
+        &self,
+        fork: &crate::runner::fork::ForkRecord,
+        preceding: impl DoubleEndedIterator<Item = &'a Value>,
+        model: &str,
+        harness: &str,
+    ) -> rusqlite::Result<Option<crate::runner::usage::stopped::Request>> {
+        use crate::runner::usage::{
+            self,
+            stopped::{Content, Request, Tokenizer},
+        };
+        let tokenizer = Tokenizer::new(model);
+        let mut appended = 0u64;
+        for row in preceding.rev() {
+            appended = appended.saturating_add(
+                Content::new(harness, row, false)
+                    .count(&tokenizer, false)
+                    .unwrap_or(0),
+            );
+            if row["type"] == "assistant"
+                && row["time"]["completed"].is_number()
+                && row["error"].is_null()
+            {
+                let usage = usage::step(row);
+                let read = usage.cached_input_tokens.unwrap_or(0);
+                return Ok(Some(Request {
+                    previous: usage
+                        .input_tokens
+                        .unwrap_or(0)
+                        .saturating_add(read)
+                        .saturating_add(usage.cache_write_tokens.unwrap_or(0)),
+                    cache_read: read != 0,
+                    appended,
+                }));
+            }
+        }
+        let Some(session) = self.session::<crate::runner::SessionRecord>()? else {
+            return Ok(None);
+        };
+        let Some(ordinal) = self.entry_ordinal(&session.lineage, &fork.at)? else {
+            return Ok(None);
+        };
+        let Some(mut request) =
+            self.stopped_request(harness, &session.lineage, ordinal.saturating_add(1), model)?
+        else {
+            return Ok(None);
+        };
+        request.appended = request.appended.saturating_add(appended);
+        Ok(Some(request))
     }
 
     /// Queue the payer row of a fork's model request that no transcript or billing report

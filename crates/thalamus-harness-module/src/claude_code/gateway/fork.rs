@@ -165,6 +165,15 @@ pub(crate) struct ForkSent {
     pub message_id: Option<String>,
     /// How the provider's answer ended, in payer row terms: `completed`, `cut` or `failed`.
     pub outcome: &'static str,
+    pub stopped: Option<StoppedReply>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct StoppedReply {
+    pub request: Bytes,
+    pub started: bool,
+    pub blocks: Vec<Value>,
+    pub output: Option<u64>,
 }
 
 impl ForkLane {
@@ -399,6 +408,9 @@ impl ForkLane {
                     .as_deref()
                     .and_then(|mid| ToolPosition::find(mid, id, model_calls.clone()));
                 let outcome = run.execute(step, name, id, input, position).await;
+                if *ask.stop.borrow() {
+                    return Ok(failed());
+                }
                 results.push(tool_result(id, outcome));
             }
             if last.is_some() {
@@ -469,6 +481,7 @@ impl ForkLane {
             request_id: None,
             message_id: None,
             outcome: names::FAILED,
+            stopped: None,
         };
         let cleared = forward::clear(&*self.sessions, &base.request.catalog)
             .await
@@ -480,6 +493,7 @@ impl ForkLane {
             streamed: false,
             progress: progress.clone(),
         };
+        let request = Bytes::from(body);
         let response = tokio::select! {
             biased;
             _ = stop.wait_for(|stopped| *stopped) => None,
@@ -487,7 +501,7 @@ impl ForkLane {
                 tracing::warn!(target: "claude_code", "a fork's request had no answer within its limit; it is dropped");
                 None
             }
-            response = self.sender.send(cleared, &lease.upstream, &base.request.path, headers, Bytes::from(body), wait) => match response {
+            response = self.sender.send(cleared, &lease.upstream, &base.request.path, headers, request.clone(), wait) => match response {
                 Ok(response) => Some(response),
                 Err(refusal) => {
                     tracing::warn!(target: "claude_code", reason = %refusal.message,
@@ -498,6 +512,14 @@ impl ForkLane {
         };
         sent.reached = progress.reached() != Reached::Nothing;
         let Some(response) = response else {
+            if sent.reached && *stop.borrow() {
+                sent.stopped = Some(StoppedReply {
+                    request,
+                    started: false,
+                    blocks: Vec::new(),
+                    output: None,
+                });
+            }
             return Ok(sent);
         };
         let status = response.status().as_u16();
@@ -574,6 +596,15 @@ impl ForkLane {
             sent.blocks = assembler.blocks();
             (sent.text, sent.finish) =
                 answer_blocks(&sent.blocks, assembler.stop_reason.as_deref());
+        } else if *stop.borrow() {
+            // Anthropic's first output count is provisional; only a delta supplies the
+            // running output count. Input and cache usage from message_start still stand.
+            sent.stopped = Some(StoppedReply {
+                request,
+                started: assembler.started,
+                blocks: assembler.cut_blocks(),
+                output: assembler.output_delta,
+            });
         }
         Ok(sent)
     }

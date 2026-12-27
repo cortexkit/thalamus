@@ -1,6 +1,7 @@
 //! The fork operations themselves, and what the plugin's calls for a fork's child session
 //! are answered with.
 use super::*;
+
 use crate::runner::program_refusal::Wanted;
 
 impl Runner {
@@ -387,15 +388,24 @@ impl Runner {
             if self.fork_of_caller(binding, &fork.fork_id).is_err() {
                 run.close(tools::RunClose::Stopped);
             }
+            let turn = host.turn(self, &fork, &flight, &request.question);
+            tokio::pin!(turn);
             let outcome = tokio::select! {
                 biased;
                 _ = run.stopped() => {
-                    host.interrupt(self, &fork).await;
+                    // Interrupt first, then let the same turn deliver the usage of the
+                    // request it was already making. The caller that signaled the stop
+                    // does not join this wait.
+                    let _ = tokio::time::timeout_at(run.report_deadline(), async {
+                        host.interrupt(self, &fork).await;
+                        (&mut turn).await
+                    }).await;
                     Ok(ForkReply::failed(RunUsage::new()))
                 }
-                outcome = host.turn(self, &fork, &flight, &request.question) => outcome,
+                outcome = &mut turn => outcome,
             };
             let closed = run.close(tools::RunClose::Finished);
+            run.seal_reports();
             // A spending limit met by a later request comes after requests that were paid for.
             // The ask then answers a failed reply with their usage, never a refusal, which
             // would say that nothing was spent.

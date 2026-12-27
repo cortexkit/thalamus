@@ -13,6 +13,7 @@ fn fork() -> ForkRecord {
 
 fn sent(finish: ReplyFinish, usage: ReplyUsage) -> ForkSent {
     ForkSent {
+        stopped: None,
         effort_applied: None,
         status: Some(200),
         reached: true,

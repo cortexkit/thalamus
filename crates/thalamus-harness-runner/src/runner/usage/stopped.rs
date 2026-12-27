@@ -128,11 +128,24 @@ pub(crate) fn step_counts(counts: &Reported) -> StepUsage {
 }
 
 #[derive(Default)]
-pub(crate) struct Request {
+pub struct Request {
     /// Input in the previous completed request, including all cache input.
     pub(crate) previous: u64,
     pub(crate) cache_read: bool,
     pub(crate) appended: u64,
+}
+
+impl Request {
+    /// Estimate from the rendered request rather than carrying forward the previous input.
+    pub fn from_payload<'a>(
+        model: &str,
+        parts: impl Iterator<Item = &'a str> + Clone,
+    ) -> Option<Self> {
+        Some(Self {
+            appended: Tokenizer::new(model).count(parts)?,
+            ..Self::default()
+        })
+    }
 }
 
 pub(crate) fn finalize(
@@ -166,12 +179,7 @@ pub(crate) fn finalize(
         reasoning: facts.usage.reasoning_tokens.filter(|n| *n != 0),
         reasoning_included_in_output: Some(true),
     };
-    let mut stopped = Usage {
-        reply_began: false,
-        counts: Reported::default(),
-        sources: Vec::new(),
-        estimated: Vec::new(),
-    };
+    let mut stopped = Usage::new();
     if let Some(report) = attempt {
         stopped.fill_reported(report, Source::Attempt);
     }
@@ -184,8 +192,67 @@ pub(crate) fn finalize(
     } else {
         Content::default()
     };
+    let mut stopped = finalize_content(
+        stopped,
+        &facts.model,
+        &content,
+        facts.reply_marker,
+        true,
+        request,
+    )?;
+    if harness == CLAUDE_CODE
+        && stopped.counts.output.is_some()
+        && stopped.counts.reasoning.is_some()
+    {
+        stopped
+            .counts
+            .reasoning_included_in_output
+            .get_or_insert(true);
+    }
+    Ok(stopped)
+}
+
+impl Usage {
+    fn new() -> Self {
+        Self {
+            reply_began: false,
+            counts: Reported::default(),
+            sources: Vec::new(),
+            estimated: Vec::new(),
+        }
+    }
+}
+
+pub(crate) fn finalize_fork(
+    model: &str,
+    content: &Content<'_>,
+    reply_began: bool,
+    counts: &Reported,
+    output_includes_reasoning: bool,
+    request: impl FnOnce() -> rusqlite::Result<Option<Request>>,
+) -> rusqlite::Result<Usage> {
+    let mut stopped = Usage::new();
+    stopped.fill_reported(counts, Source::Gateway);
+    finalize_content(
+        stopped,
+        model,
+        content,
+        reply_began,
+        output_includes_reasoning,
+        request,
+    )
+}
+
+fn finalize_content(
+    mut stopped: Usage,
+    model: &str,
+    content: &Content<'_>,
+    reply_began: bool,
+    output_includes_reasoning: bool,
+    request: impl FnOnce() -> rusqlite::Result<Option<Request>>,
+) -> rusqlite::Result<Usage> {
     let reported = &stopped.counts;
-    stopped.reply_began = facts.reply_marker
+    stopped.reply_began = reply_began
         || content.any()
         || [
             reported.input,
@@ -203,18 +270,29 @@ pub(crate) fn finalize(
         return Ok(stopped);
     }
 
-    let tokenizer = Tokenizer::new(&facts.model);
+    let tokenizer = Tokenizer::new(model);
     let reasoning = content.count(&tokenizer, true).and_then(|count| {
         // The estimated breakdown cannot exceed the provider's inclusive total.
-        let output = reported
-            .output
-            .filter(|_| reported.reasoning_included_in_output != Some(false));
+        let output = reported.output.filter(|_| {
+            reported
+                .reasoning_included_in_output
+                .unwrap_or(output_includes_reasoning)
+        });
         nonzero(output.map_or(count, |total| count.min(total)))
     });
     let mut estimates = Reported {
-        output: content.count(&tokenizer, false),
+        output: if output_includes_reasoning {
+            content.count(&tokenizer, false)
+        } else {
+            tokenizer.count(
+                content
+                    .parts
+                    .iter()
+                    .filter_map(|(thinking, text)| (!thinking).then_some(text.as_ref())),
+            )
+        },
         reasoning,
-        reasoning_included_in_output: Some(true),
+        reasoning_included_in_output: Some(output_includes_reasoning),
         ..Reported::default()
     };
     let request = if reported.input.is_none() || reported.cache_read.is_none() {
@@ -242,15 +320,6 @@ pub(crate) fn finalize(
         }
     }
     stopped.estimate(&estimates);
-    if harness == CLAUDE_CODE
-        && stopped.counts.output.is_some()
-        && stopped.counts.reasoning.is_some()
-    {
-        stopped
-            .counts
-            .reasoning_included_in_output
-            .get_or_insert(true);
-    }
     Ok(stopped)
 }
 
@@ -284,7 +353,7 @@ impl Tokenizer {
 }
 
 #[derive(Default)]
-pub(crate) struct Content<'a> {
+pub struct Content<'a> {
     parts: Vec<(bool, std::borrow::Cow<'a, str>)>,
     tool: bool,
 }
@@ -333,12 +402,18 @@ impl<'a> Content<'a> {
     }
 
     fn text(&mut self, value: &'a Value, reasoning: bool) {
-        if let Some(text) = value.as_str().filter(|text| !text.is_empty()) {
+        if let Some(text) = value.as_str() {
+            self.push_text(text, reasoning);
+        }
+    }
+
+    pub fn push_text(&mut self, text: &'a str, reasoning: bool) {
+        if !text.is_empty() {
             self.parts.push((reasoning, text.into()));
         }
     }
 
-    fn arguments(&mut self, value: &'a Value) {
+    pub fn arguments(&mut self, value: &'a Value) {
         self.tool = true;
         if value.is_string() {
             self.text(value, false);

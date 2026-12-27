@@ -497,6 +497,7 @@ export function registerForks(pi: ExtensionAPI, deps: ForkDeps) {
         signal: stop.signal,
       };
       const suffix: AgentMessage[] = [];
+      let previousRequest = base.messages.findLastIndex((message) => message.role === "assistant");
       for (;;) {
         stop.signal.throwIfAborted();
         const grant = run && await link.forkStep({ ...run, generation: base.generation });
@@ -522,17 +523,25 @@ export function registerForks(pi: ExtensionAPI, deps: ForkDeps) {
           return final;
         }
         const step = grant.step;
-        const report = await link.forkReport({ ...run, step, message });
+        // The provider adapter owns the wire request. If it didn't send input usage,
+        // pass the last known request's counters and only the messages added after it.
+        const previous = messages[previousRequest];
+        const stopped_request = stop.signal.aborted && !message.usage?.input && previous?.role === "assistant"
+          ? { previous: previous.usage, appended: messages.slice(previousRequest) }
+          : undefined;
+        const report = await link.forkReport({ ...run, step, message, ...(stopped_request ? { stopped_request } : {}) });
         if (report.accepted !== true) throw new Error("the fork reply was not recorded");
         // The module owns the committed branch. Drop any native cache from a previous
         // tool-free ask so it cannot hide a newly committed question/answer pair.
         forgetBranch(forkId);
+        if (stop.signal.aborted) return final;
         if (message.stopReason !== "stop" && message.stopReason !== "length" && message.stopReason !== "toolUse") return final;
         const calls = message.content.filter((block) => block.type === "toolCall");
         if (!take.tool_calls || calls.length === 0) return final;
 
         // Keep the native assistant blocks intact; each tool call is paired with one
         // normal tool-result message even when the module refused to dispatch it.
+        previousRequest = prefix.length + suffix.length;
         suffix.push(message);
         for (const call of calls) {
           stop.signal.throwIfAborted();
@@ -541,6 +550,7 @@ export function registerForks(pi: ExtensionAPI, deps: ForkDeps) {
               stop.signal.throwIfAborted();
               return undefined;
             });
+          stop.signal.throwIfAborted();
           suffix.push(toolResult(call, outcome, now()));
         }
         // The module marks its last grant with the answer-now text. It, not the local

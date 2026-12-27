@@ -86,6 +86,157 @@ async fn extension(f: &Fixture, path: &'static str, body: Value) -> Value {
 }
 
 #[tokio::test]
+async fn stopped_fork_pi_reports_during_wind_down_without_admitting_work() {
+    use crate::runner::fork::{AskRecord, ForkRecord};
+    for (completed, reply_began) in [(0, true), (1, true), (0, false)] {
+        let f = tools_fixture();
+        let (_, core) = head(&f, true).await;
+        let fork_id = prepare(&f, &core).await.unwrap();
+        let runner = &f.endpoint.runner;
+        let reference = core.session_ref().unwrap();
+        let fork: ForkRecord = store(&f)
+            .read(&reference, |tx| tx.fork(&fork_id))
+            .unwrap()
+            .unwrap();
+        let payer = crate::payer::Payer::open(f._dir.path(), None).unwrap();
+        runner.enable_payer(payer.clone()).unwrap();
+        let mut head_row = crate::runner::fork::pi::payer_row(
+            &fork,
+            "paid-head",
+            &message("stop", json!([])),
+            "anthropic",
+            "stand-in",
+            None,
+            crate::payer::store::Billed {
+                auth_selection: "paid-key".into(),
+                account_ref: None,
+                charge_basis: None,
+            },
+        );
+        head_row.session.clone_from(&fork.head);
+        payer.insert(&[head_row]).unwrap();
+
+        let pending = start_tool_ask(&f, &core, tool_question(&fork_id, "cut", "Q"));
+        let commands = until_commands(&f, 1).await;
+        let run_id = run_from_command(&commands[0]);
+        let taken = take(&f, &fork_id, 1).await;
+        assert_eq!(taken["fork_tools"], true);
+        let mut report = json!({"fork_id":fork_id,"attempt":1,"run_id":run_id,"step":1,
+            "name":"read","tool_call_id":"call_cut","arguments":{}});
+        assert_eq!(
+            extension(&f, shim_v4::PI_FORK_STEP, report.clone()).await["step"],
+            1
+        );
+        if completed == 1 {
+            report["message"] = message("toolUse", json!([{"type":"text","text":"First."}]));
+            assert_eq!(
+                extension(&f, shim_v4::PI_FORK_REPORT, report.clone()).await["accepted"],
+                true
+            );
+            report["step"] = json!(2);
+            assert_eq!(
+                extension(&f, shim_v4::PI_FORK_STEP, report.clone()).await["step"],
+                2
+            );
+        }
+        store(&f)
+            .write(&reference, |tx| {
+                let mut ask: AskRecord = tx.fork_ask(&fork_id, "cut")?.unwrap();
+                ask.flight.as_mut().unwrap().budget_hold = Some(crate::routing::PlacedHold {
+                    hold_id: "cut-hold".into(),
+                    expires_at_ms: u64::MAX,
+                    admission_id: "cut-admission".into(),
+                });
+                tx.put_fork_ask(&fork_id, "cut", &ask)
+            })
+            .unwrap();
+
+        assert!(runner.fork_tool_cancel("pi", &fork_id, run_id));
+        until_commands(&f, 2).await;
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            call_as(
+                runner,
+                &core,
+                ops::SESSION_FORK_END,
+                json!({"fork_id":fork_id}),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            !pending.is_finished(),
+            "fork_end must not wait for or drop the host's final report"
+        );
+        assert!(extension(&f, shim_v4::PI_FORK_STEP, report.clone())
+            .await
+            .get("step")
+            .is_none());
+        assert_eq!(
+            extension(&f, shim_v4::PI_FORK_TOOL, report.clone()).await["outcome"],
+            "cancelled"
+        );
+        assert!(dispatched(&f).is_empty());
+        report["message"] = if reply_began {
+            message("aborted", json!([{"type":"text","text":"abcdefgh"}]))
+        } else {
+            message("aborted", json!([]))
+        };
+        report["message"]["model"] = json!("stand-in");
+        report["message"]["usage"] = if reply_began {
+            json!({"input":12,"output":0,"cacheRead":0,"cacheWrite":0})
+        } else {
+            json!({"input":0,"output":0,"cacheRead":0,"cacheWrite":0})
+        };
+        assert_eq!(
+            extension(&f, shim_v4::PI_FORK_REPORT, report.clone()).await["accepted"],
+            true
+        );
+        assert_eq!(
+            extension(&f, shim_v4::PI_FORK_REPORT, report.clone()).await["accepted"],
+            false
+        );
+        extension(&f, shim_v4::PI_FORK_ANSWER, report.clone()).await;
+        let reply = tokio::time::timeout(Duration::from_secs(2), pending)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply["finish"], "model_error");
+        assert_eq!(reply["usage"]["steps"], completed + 1);
+        if reply_began {
+            assert_eq!(reply["usage"]["input_tokens"], 12 * (completed + 1));
+            assert!(store(&f).next_budget_release().unwrap().is_none());
+        }
+        assert_eq!(
+            extension(&f, shim_v4::PI_FORK_REPORT, report).await["accepted"],
+            false
+        );
+        store(&f).payer_drain(&payer).unwrap();
+        let bills = payer.store().with_read(|db| {
+            db.prepare("SELECT outcome, admission_id, usage_json FROM payer_record WHERE session=?1 ORDER BY seq")?
+                .query_map([&fork.child], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, String>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()
+        }).unwrap();
+        assert_eq!(bills.len(), (completed + 1) as usize);
+        if completed == 1 {
+            assert_eq!(bills[0].0, "completed");
+        }
+        let (outcome, admission, usage) = bills.last().unwrap();
+        assert_eq!(outcome, "cut");
+        assert_eq!(admission.as_deref(), Some("cut-admission"));
+        let usage: Value = serde_json::from_str(usage).unwrap();
+        if reply_began {
+            assert_eq!(usage["usage"]["input_tokens"], 12);
+            assert_eq!(usage["usage"]["output_tokens"], 2);
+            assert_eq!(usage["estimated"], json!(["output_tokens"]));
+        } else {
+            assert_eq!(usage, json!({"usage":{}}));
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_tool_free_pi_flight_accepts_an_older_extensions_callbacks_without_run_id() {
     let f = fixture();
     let (_, core) = head(&f, true).await;

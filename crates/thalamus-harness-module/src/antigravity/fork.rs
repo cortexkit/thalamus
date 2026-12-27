@@ -281,7 +281,7 @@ impl ForkHost for AntigravityHost {
             trust: self,
         };
         if let Some(run) = tool_run {
-            // The runner owns the deadline for the whole loop and drops it on cancellation.
+            // The runner owns the deadline and gives a stopped send time to report its usage.
             let tools = ToolAsk {
                 host: self,
                 runner,
@@ -381,9 +381,54 @@ impl ToolAsk<'_> {
     }
 
     /// Record what `step`'s request cost, before any of its calls runs.
-    pub(crate) fn report(&self, step: u64, sent: &ForkSent) -> Result<bool, Refusal> {
+    pub(crate) fn report(
+        &self,
+        step: u64,
+        sent: &ForkSent,
+        body: &super::gateway::fork::ForkBody,
+    ) -> Result<bool, Refusal> {
         note_unbought(self.runner, self.flight, step, sent)?;
         tell_routing(self.runner, self.flight, step, sent);
+        let payer = payer_row_of(self.runner, self.fork, self.flight, sent);
+        if *self.flight.stop.borrow()
+            && matches!(sent.status, None | Some(200))
+            && sent.outcome != crate::payer::report::names::COMPLETED
+            && (sent.status.is_some() || sent.progress.reached() != Reached::Nothing)
+        {
+            let counts = reported_usage(sent);
+            let request = counts
+                .input
+                .is_none()
+                .then(|| {
+                    let parts = std::iter::once(body.contents().get()).chain(
+                        ["systemInstruction", "tools"]
+                            .into_iter()
+                            .filter_map(|name| {
+                                body.member(name).map(serde_json::value::RawValue::get)
+                            }),
+                    );
+                    tools::ReplyRequest::from_payload(&sent.model, parts)
+                })
+                .flatten();
+            return self.runner.fork_cut_report(
+                self.flight,
+                step,
+                tools::CutStep {
+                    provider: PROVIDER,
+                    model: &sent.model,
+                    counts,
+                    content: sent.reply.cut_content(),
+                    reply_began: sent
+                        .reply
+                        .response_id
+                        .as_deref()
+                        .is_some_and(|id| !id.is_empty()),
+                    output_includes_reasoning: false,
+                    request,
+                    payer,
+                },
+            );
+        }
         self.runner.fork_step_report(
             ANTIGRAVITY,
             &self.flight.fork_id,
@@ -392,7 +437,7 @@ impl ToolAsk<'_> {
             PROVIDER,
             &sent.model,
             step_usage(sent),
-            payer_row_of(self.runner, self.fork, self.flight, sent),
+            payer,
             sent.outcome == crate::payer::report::names::COMPLETED,
         )
     }
@@ -518,16 +563,21 @@ fn payer_row(fork: &ForkRecord, run_id: &str, sent: &ForkSent) -> Row {
             outcome: sent.outcome,
             provider_request_id: sent.request_id.clone(),
             provider_response_id: sent.reply.response_id.clone(),
-            usage: counts.reported().then(|| Usage {
-                input: counts.uncached(),
-                output: counts.output,
-                cache_read: counts.cached,
-                reasoning: counts.thinking,
-                reasoning_included_in_output: counts.thinking.map(|_| false),
-                ..Usage::default()
-            }),
+            usage: counts.reported().then(|| reported_usage(sent)),
         },
     )
+}
+
+fn reported_usage(sent: &ForkSent) -> Usage {
+    let counts = &sent.reply.usage;
+    Usage {
+        input: counts.uncached(),
+        output: counts.output,
+        cache_read: counts.cached,
+        reasoning: counts.thinking,
+        reasoning_included_in_output: counts.thinking.map(|_| false),
+        ..Usage::default()
+    }
 }
 
 /// The row, when the payer store is open and Google got at least some of the request.

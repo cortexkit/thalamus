@@ -325,6 +325,41 @@ test("a Pi fork pairs a failed tool relay with an unknown result and asks the mo
   } }]);
 });
 
+test("a stopped Pi fork reports its aborted step and the input added since its previous request", async () => {
+  let markSecondRequest!: () => void;
+  let finishSecondRequest!: () => void;
+  const secondRequest = new Promise<void>((resolve) => { markSecondRequest = resolve; });
+  const finish = new Promise<void>((resolve) => { finishSecondRequest = resolve; });
+  const reports: Parameters<HeadConnection["forkReport"]>[0][] = [];
+  const previous = { input: 20, cacheRead: 90, cacheWrite: 10, output: 7 };
+  let steps = 0;
+  const { calls, answers } = await forked({
+    take: { run_id: "run_1", fork_tools: true, tool_calls: true },
+    firstReply: { usage: previous, stopReason: "toolUse", content: [{ type: "toolCall", id: "c1", name: "board", arguments: {} }] },
+    reply: { stopReason: "aborted", content: [{ type: "text", text: "partial" }] },
+    request: async (_model, messages) => {
+      if (messages.at(-1)?.role !== "toolResult") return;
+      markSecondRequest();
+      await finish;
+    },
+    interleave: async (stop) => {
+      await secondRequest;
+      await stop();
+      finishSecondRequest();
+    },
+    relay: {
+      forkStep: async () => ({ step: ++steps }),
+      forkReport: async (report) => { reports.push(report); return { accepted: true }; },
+      forkTool: async () => ({ outcome: "cancelled" }),
+    },
+  });
+  assert.equal(steps, 2);
+  assert.equal(calls.length, 2);
+  assert.deepEqual(reports.map((report) => report.step), [1, 2]);
+  assert.deepEqual(reports[1]!.stopped_request, { previous, appended: calls[1]!.context.messages.slice(-2) });
+  assert.deepEqual(answers[0], { fork_id: "fork_1", attempt: 1, run_id: "run_1", message: reports[1]!.message });
+});
+
 test("a lowered fork effort is asked of the auth plugin, and reported only as the auth plugin says", async () => {
   // The head's request ran at high (`getThinkingLevel`), so low lowers it.
   const applied = await forked({ take: { effort: "low" }, reply: { cortexkitFork: { effortApplied: "low" } } });

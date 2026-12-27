@@ -350,7 +350,11 @@ export type ForkAnswerBody = ForkTakeBody & (
 export type ForkRun = { fork_id: string; run_id: string };
 export type ForkStepBody = ForkRun & { generation?: number };
 export type ForkStepAnswer = { step?: number; append?: string; refused?: string };
-export type ForkReportBody = ForkRun & { step: number; message: unknown };
+export type ForkReportBody = ForkRun & {
+  step: number;
+  message: unknown;
+  stopped_request?: { previous: unknown; appended: unknown[] };
+};
 export type ForkToolBody = ForkRun & { step: number; name: string; tool_call_id: string; arguments: unknown };
 export type RoutingChoice = {
   account_id: string;

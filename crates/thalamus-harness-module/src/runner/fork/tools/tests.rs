@@ -1113,9 +1113,10 @@ async fn step_reports_queue_each_payer_row_once_and_keep_prior_usage_on_timeout(
     }
 
     flight.tool_run.get().unwrap().stopped().await;
+    tokio::time::advance(Duration::from_secs(5)).await;
     assert!(
         !report(3, 999).unwrap(),
-        "timed-out run cannot record a late reply"
+        "a stopped run cannot record a reply past its report window"
     );
     let mut failed = decide_reply("question", ForkReply::failed(RunUsage::new()));
     rig.runner
@@ -1132,6 +1133,94 @@ async fn step_reports_queue_each_payer_row_once_and_keep_prior_usage_on_timeout(
     assert_eq!(failed.reply.usage.input_tokens, Some(34));
     assert_eq!(rig.payer_rows(), rows);
     assert!(rig.runner.store.next_budget_release().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn stopped_fork_opencode2_accounts_for_a_zero_count_native_reply_once() {
+    let rig = Rig::new(false).await;
+    let (claim, flight) = rig.with_tools("native-cut");
+    assert_eq!(rig.step(&flight).await["step"], 1);
+    let payer = crate::payer::Payer::open(rig._fixture._dir.path(), None).unwrap();
+    rig.runner.enable_payer(payer.clone()).unwrap();
+    let mut head = payer_row(&rig.fork, "head-paid", 20);
+    head.session.clone_from(&rig.fork.head);
+    head.harness = "opencode".into();
+    payer.insert(&[head]).unwrap();
+    let bills = || {
+        rig.runner.store.payer_drain(&payer).unwrap();
+        payer.store().with_read(|db| {
+            db.prepare("SELECT attempt_id, outcome, usage_json FROM payer_record WHERE session=?1 ORDER BY seq")?
+                .query_map([&rig.fork.child], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()
+        }).unwrap()
+    };
+
+    let report = |id| {
+        json!({
+            "kind":"billing","attempt_id":id,"request_kind":"primary","provider":"openai","model":"stand-in",
+            "credential_id":"login","provider_response_id":"resp-cut","outcome":"cut","attempt":1,
+            "usage":{"input":35}
+        })
+    };
+    let row = json!({"id":"m-cut","type":"assistant","time":{"completed":1},
+        "model":{"providerID":"openai","id":"stand-in"},
+        "provider_response_id":"resp-cut","error":{"name":"MessageAbortedError"},
+        "content":[{"type":"text","text":"abcdefgh"}],"tokens":{"input":0,"output":0}});
+    assert!(rig
+        .runner
+        .take_billing_report(&rig.fork.child, &report("native-report")));
+    flight.tool_run.get().unwrap().close(RunClose::Stopped);
+    for _ in 0..2 {
+        rig.runner
+            .reconcile_stopped_steps(&flight, &rig.fork, &[], std::slice::from_ref(&row))
+            .unwrap();
+    }
+    let captured = bills();
+    assert_eq!(captured.len(), 1);
+    let (attempt, outcome, usage) = &captured[0];
+    assert_eq!(attempt, "native-report");
+    assert_eq!(outcome, "cut");
+    let usage: Value = serde_json::from_str(usage).unwrap();
+    assert_eq!(usage["usage"]["input_tokens"], 35);
+    assert_eq!(usage["usage"]["output_tokens"], 2);
+    assert_eq!(usage["estimated"], json!(["output_tokens"]));
+
+    // On a later ask a missing plugin report must not stop us from pricing the reply.
+    drop(claim);
+    let (_claim, flight) = rig.with_tools("native-cut-no-plugin");
+    assert_eq!(rig.step(&flight).await["step"], 1);
+    flight.tool_run.get().unwrap().close(RunClose::Stopped);
+    let mut next = row;
+    next["id"] = json!("m-cut-without-report");
+    next["provider_response_id"] = json!("resp-unreported");
+    let previous = [
+        json!({"type":"assistant","time":{"completed":1},"content":[{"type":"text","text":"abcd"}],
+            "tokens":{"input":50,"cache":{"read":100}}}),
+        json!({"type":"user","text":"abcdefgh"}),
+    ];
+    rig.runner
+        .reconcile_stopped_steps(&flight, &rig.fork, &previous, &[next])
+        .unwrap();
+    let mut late = report("late-report");
+    late["provider_response_id"] = json!("resp-unreported");
+    assert!(rig.runner.take_billing_report(&rig.fork.child, &late));
+    assert!(rig
+        .runner
+        .store
+        .read(&rig.fork.child, |tx| tx.payer_queued())
+        .unwrap()
+        .is_empty());
+    let rows = bills();
+    assert_eq!(rows.len(), 2);
+    let (_, outcome, usage) = &rows[1];
+    assert_eq!(outcome, "cut");
+    let usage: Value = serde_json::from_str(usage).unwrap();
+    assert_eq!(usage["usage"]["input_tokens"], 3);
+    assert_eq!(usage["usage"]["cached_input_tokens"], 150);
+    assert_eq!(usage["usage"]["output_tokens"], 2);
+    assert_eq!(
+        usage["estimated"],
+        json!(["input_tokens", "cached_input_tokens", "output_tokens"])
+    );
 }
 
 #[tokio::test]

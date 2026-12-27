@@ -8,6 +8,7 @@ use crate::runner::{
     },
     Refusal, Runner, SessionRecord,
 };
+use cortexkit_role_llm_runner::usage::RunUsage;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -163,6 +164,9 @@ impl ForkHost for Opencode2Host {
         if flight.effort_change.is_some() {
             flight.effort_prompt_sent();
         }
+        if flight.tool_run.get().is_some_and(|run| run.is_stopped()) {
+            return Ok(ForkReply::failed(RunUsage::new()));
+        }
         if let Err(error) = client.prompt(&fork.child, body).await {
             tracing::warn!(target: "runner", fork = %fork.fork_id, %error,
                 "a fork's question had no answer from the OpenCode 2 server");
@@ -182,15 +186,6 @@ impl ForkHost for Opencode2Host {
         };
         if let Some(client) = server.running_client().await {
             let _ = client.interrupt(&fork.child).await;
-            if let Ok((rows, found_question)) =
-                fork_rows_after(&client, &fork.child, question_of(&flight), true).await
-            {
-                if let Err(error) = report_steps(runner, &flight, &rows, true) {
-                    tracing::warn!(target: "runner", fork = %fork.fork_id, code = %error.code,
-                        "could not save the interrupted OpenCode 2 fork's usage");
-                }
-                runner.fork_payer_rows(fork, found_question.then_some(flight.as_ref()), &rows);
-            }
         }
     }
 
@@ -322,12 +317,7 @@ fn assistant_rows(rows: &[Value]) -> impl Iterator<Item = &Value> {
     rows.iter().filter(|row| row["type"] == "assistant")
 }
 
-fn report_steps(
-    runner: &Runner,
-    flight: &Flight,
-    rows: &[Value],
-    stopped: bool,
-) -> Result<(), Refusal> {
+fn report_steps(runner: &Runner, flight: &Flight, rows: &[Value]) -> Result<(), Refusal> {
     for (index, row) in assistant_rows(rows)
         .take(flight.steps() as usize)
         .enumerate()
@@ -342,21 +332,17 @@ fn report_steps(
         let provider = row["model"]["providerID"].as_str().unwrap_or_default();
         let model = row["model"]["id"].as_str().unwrap_or_default();
         let completed = row["time"]["completed"].is_number() && row["error"].is_null();
-        if stopped {
-            runner.reconcile_stopped_step(flight, step, provider, model, usage, completed)?;
-        } else {
-            runner.fork_step_report(
-                crate::runner::host::OPENCODE2,
-                &flight.fork_id,
-                &flight.run_id,
-                step,
-                provider,
-                model,
-                usage,
-                None,
-                completed,
-            )?;
-        }
+        runner.fork_step_report(
+            crate::runner::host::OPENCODE2,
+            &flight.fork_id,
+            &flight.run_id,
+            step,
+            provider,
+            model,
+            usage,
+            None,
+            completed,
+        )?;
     }
     Ok(())
 }
@@ -406,7 +392,7 @@ impl Opencode2Host {
         let (rows, _) = fork_rows_after(&client, &flight.child, question_of(flight), true)
             .await
             .map_err(|_| failed())?;
-        report_steps(runner, flight, &rows, false)
+        report_steps(runner, flight, &rows)
     }
 }
 
@@ -445,6 +431,14 @@ async fn fork_wait(
             Ok(false) => {}
             Err(_) => continue,
         }
+        if flight.tool_run.get().is_some_and(|run| run.is_stopped()) {
+            // The interrupt response alone does not mean the child has stored the final
+            // partial row. Read it once the native turn is no longer active.
+            if reconcile_stopped_fork(runner, client, fork, flight, question_mid).await? {
+                return Ok(ForkReply::failed(RunUsage::new()));
+            }
+            continue;
+        }
         let refused = flight.refusal();
         if let Some(refusal) = &refused {
             if REFUSALS.contains(&refusal.code.as_str()) {
@@ -468,6 +462,9 @@ async fn fork_wait(
         else {
             continue;
         };
+        if flight.tool_run.get().is_some_and(|run| run.is_stopped()) {
+            continue;
+        }
         let settled = rows
             .iter()
             .rfind(|row| row["type"] == "assistant")
@@ -479,7 +476,7 @@ async fn fork_wait(
             runner.fork_payer_rows(fork, found_question.then_some(flight), &rows);
             let mut reply = if tool_aware {
                 let steps = flight.steps();
-                report_steps(runner, flight, &rows, false)?;
+                report_steps(runner, flight, &rows)?;
                 if flight
                     .tool_run
                     .get()
@@ -496,6 +493,37 @@ async fn fork_wait(
             return Ok(reply);
         }
     }
+}
+
+async fn reconcile_stopped_fork(
+    runner: &Runner,
+    client: &thalamus_harness_opencode::v2::Client,
+    fork: &ForkRecord,
+    flight: &Flight,
+    question_mid: &str,
+) -> Result<bool, Refusal> {
+    if flight.steps() == 0 {
+        return Ok(true);
+    }
+    let Ok((mut rows, _)) = client.messages(&fork.child, "desc", None, 50).await else {
+        return Ok(false);
+    };
+    rows.reverse();
+    let Some(at) = rows.iter().position(|row| row["id"] == question_mid) else {
+        return Ok(false);
+    };
+    // Failed earlier asks did not join the branch and are not part of this request.
+    let previous: Vec<_> = rows[..=at]
+        .iter()
+        .filter(|row| {
+            row["id"].as_str().is_some_and(|mid| {
+                mid == question_mid || fork.branch.iter().any(|entry| entry == mid)
+            })
+        })
+        .cloned()
+        .collect();
+    runner.reconcile_stopped_steps(flight, fork, &previous, &rows[at + 1..])?;
+    Ok(true)
 }
 
 /// The refusal of a call on `fork` that needs the shared server while the host can't give

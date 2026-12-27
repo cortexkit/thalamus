@@ -227,6 +227,8 @@ pub(super) struct Assembler {
     /// The stream carried an `error` event.
     pub(super) errored: bool,
     pub(super) usage: ReplyUsage,
+    pub(super) started: bool,
+    pub(super) output_delta: Option<u64>,
 }
 
 impl Assembler {
@@ -235,6 +237,7 @@ impl Assembler {
         let index = || event.get("index").and_then(Value::as_u64);
         match event.get("type").and_then(Value::as_str) {
             Some("message_start") => {
+                self.started = true;
                 if let Some(usage) = event.pointer("/message/usage") {
                     self.usage.update(usage);
                 }
@@ -292,6 +295,7 @@ impl Assembler {
             Some("message_delta") => {
                 if let Some(usage) = event.get("usage") {
                     self.usage.update(usage);
+                    self.output_delta = usage["output_tokens"].as_u64().or(self.output_delta);
                 }
                 if let Some(reason) = event.pointer("/delta/stop_reason").and_then(Value::as_str) {
                     self.stop_reason = Some(reason.to_owned());
@@ -368,6 +372,20 @@ impl Assembler {
                 }
                 if let Some(members) = block.as_object_mut() {
                     members.retain(|_, value| !value.is_null());
+                }
+                block
+            })
+            .collect()
+    }
+
+    /// Count even unfinished JSON arguments, which cannot go back in a later request.
+    pub(super) fn cut_blocks(&self) -> Vec<Value> {
+        self.blocks
+            .iter()
+            .map(|(index, block)| {
+                let mut block = block.clone();
+                if let Some(input) = self.inputs.get(index) {
+                    block["input"] = Value::String(input.clone());
                 }
                 block
             })

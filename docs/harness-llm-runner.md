@@ -2558,6 +2558,17 @@ request prefix so a provider can serve that prefix from its prompt cache.
   its last answered question; after that a new question is `unknown_fork`, and an ended
   fork's is `fork_ended`. An ask in flight at a module restart is stored as
   `model_error` when the fork is next used.
+- **A stopped tool-aware ask.** After a timeout or cancellation, only the ask waits
+  up to five seconds for reports on model requests it already granted. No new request
+  or tool call starts and no tool result goes back to the model. Ending the fork still
+  closes admission without stopping or waiting for the admitted ask. The stored
+  `model_error` answer includes the usage of the requests that went out, but the
+  partial reply never joins the branch. A cut request keeps what the provider reported;
+  once its reply began, missing counts may be estimated from the request and from the
+  text, visible thinking and tool arguments received so far. The `cut` payer row names
+  the filled counters in `usage_json.estimated` and carries the spending admission when
+  there was one. The hold isn't returned as unused after a reply started. Plain asks
+  without tool policy or framing keep their existing behavior, as does module restart.
 - **Effort (`fork_effort`).** An ask may carry `effort` (`low`, `medium` or `high`), a
   hint that the question may run at a lower effort than the head's request it answers
   from. Effort is only ever lowered, never raised, and only on a model whose per-message
@@ -2648,7 +2659,7 @@ request prefix so a provider can serve that prefix from its prompt cache.
   use that hold are checked before they go out. A limit reached there ends the question
   rather than pausing it: the answer is `finish: "model_error"` with the usage of the
   requests that went out, and the log names the limit. An ended question releases its hold
-  unless a granted request may have begun a reply whose usage was not recorded.
+  unless a granted request may have begun a reply that was cut or whose usage was not recorded.
 - **OpenCode 2 billing and cleanup.** A fork's child session is declared to Astrocyte
   in the billing roots file's shared entry before it is created, as its own item:
   `session_ref` is the fork's id and `owner_principal` the head's owner. Once the fork takes no more questions
@@ -2658,6 +2669,10 @@ request prefix so a provider can serve that prefix from its prompt cache.
   the published `done` item is enough to allow deletion. The child's item then leaves
   the file. The fork's records go
   once the child is gone and an hour has passed since the fork finished.
+  The cut bill uses the account of the request even when the sign-in plugin sends no
+  report. A late report with the same provider response id does not create another
+  bill. Without that id, a late report may still be counted separately: the runner
+  cannot tell it from a different request and does not discard it.
 
 ## Moving a head to Broca (`session.export`)
 

@@ -645,6 +645,37 @@ async fn each_request_of_a_fork_has_one_row_under_the_forks_session_and_none_und
 /// What Google says of the account reaches routing once, under the attempt's own admission,
 /// and never as a report of the chat's run.
 #[tokio::test]
+async fn stopped_fork_antigravity_keeps_reported_input_and_prices_partial_text() {
+    let rig = Rig::new().await;
+    rig.turn(says("The head is ready.")).await;
+    let id = rig.prepare().await.unwrap();
+    rig.module
+        .runner
+        .fork_host(crate::runner::host::ANTIGRAVITY)
+        .unwrap()
+        .forks()
+        .set_test_ask_limit(std::time::Duration::from_secs(1));
+    rig.google.will([rig::held_with_input("abcdefgh")]);
+    let reply = rig.ask_with_tools(&id, "cut").await.unwrap();
+    assert_eq!(reply["finish"], "model_error");
+    assert_eq!(reply["usage"]["input_tokens"], 59);
+    let child = rig.fork(&id).child;
+    let rows: Vec<_> = rig
+        .rows(2)
+        .await
+        .into_iter()
+        .filter(|row| row["session"] == child)
+        .collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["outcome"], "cut");
+    let usage = &rows[0]["usage"];
+    assert_eq!(usage["usage"]["input_tokens"], 59);
+    assert_eq!(usage["usage"]["output_tokens"], 2);
+    assert_eq!(reply["usage"]["output_tokens"], 2);
+    assert_eq!(usage["estimated"], json!(["output_tokens"]));
+}
+
+#[tokio::test]
 async fn routing_hears_once_of_an_account_a_forks_request_found_full_or_suspended() {
     for (status, reason, kind) in [
         (429, "QUOTA_EXHAUSTED", "account_limit_exhausted"),

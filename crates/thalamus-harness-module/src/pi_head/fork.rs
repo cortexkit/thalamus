@@ -163,6 +163,10 @@ impl ForkHost for PiHeadHost {
         if session.parked && session.launch.private_host_paths.is_some() {
             runner.awaken(&fork.session_ref).await?;
         }
+        let tool_aware = flight.tool_run.get().is_some();
+        if flight.tool_run.get().is_some_and(|run| run.is_stopped()) {
+            return Ok(ForkReply::failed(RunUsage::new()));
+        }
         let rpc = match self.fork_link(&session.key) {
             Some((_, false)) => return Err(unsupported()),
             Some((Some(rpc), true)) => rpc,
@@ -206,14 +210,14 @@ impl ForkHost for PiHeadHost {
                 return Err(pi_unavailable(fork));
             }
             // Tool-aware runs already have a deadline that starts before the command.
-            if flight.tool_run.get().is_none() && started.elapsed() > limit {
+            if !tool_aware && started.elapsed() > limit {
                 tracing::warn!(target: "runner", fork = %fork.fork_id,
                     "a fork's question took too long; its request is stopped");
                 stop(&rpc, fork, flight).await;
                 return Ok(ForkReply::failed(RunUsage::new()));
             }
             let stopping = tokio::select! {
-                _ = stopped.wait_for(|stopped| *stopped) => true,
+                _ = stopped.wait_for(|stopped| *stopped), if !tool_aware => true,
                 _ = tokio::time::sleep(ANSWER_POLL) => false,
             };
             if stopping {

@@ -337,7 +337,7 @@ impl Tx<'_> {
         facts
     }
 
-    fn stopped_request(
+    pub(super) fn stopped_request(
         &self,
         harness: &str,
         lineage: &str,
@@ -382,6 +382,44 @@ impl Tx<'_> {
             }
         }
         Ok(None)
+    }
+
+    /// Keep the native reply's identity so a later report for the same provider response
+    /// cannot create another bill after the fork's flight has been removed.
+    pub(super) fn remember_fork_cut(
+        &self,
+        mid: &str,
+        run_id: &str,
+        row: &crate::payer::report::Row,
+        usage: stopped::Usage,
+    ) -> rusqlite::Result<()> {
+        let record = Finalized {
+            usage,
+            provider: row.provider.clone(),
+            model: row.model.clone(),
+            timing: None,
+            dropped: None,
+        };
+        self.tx.execute(
+            "INSERT OR IGNORE INTO harness_runner_stopped_step
+             (session_ref,mid,run_id,response_id,step_ref,facts) VALUES (?1,?2,?3,?4,?2,?5)",
+            params![
+                self.session_ref,
+                mid,
+                run_id,
+                row.provider_response_id,
+                super::encode(&record)?
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn billed_fork_cut(&self, response_id: &str) -> rusqlite::Result<bool> {
+        self.tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM harness_runner_stopped_step WHERE session_ref=?1 AND response_id=?2)",
+            params![self.session_ref, response_id],
+            |row| row.get(0),
+        )
     }
 
     pub(super) fn claude_stopped_for_report(

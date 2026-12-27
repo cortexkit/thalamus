@@ -190,7 +190,7 @@ impl ForkHost for ClaudeCodeHost {
             stop: &flight.stop,
         };
         if let Some(run) = tool_run {
-            // The runner owns the deadline for the whole loop and drops it on cancellation.
+            // The runner owns the deadline and gives a stopped send time to report its usage.
             return lane
                 .ask_with_tools(
                     &base,
@@ -300,6 +300,50 @@ impl ToolAsk<'_> {
 
     pub(crate) fn report(&self, step: u64, sent: &ForkSent) -> Result<bool, Refusal> {
         note_unbought(self.runner, self.flight, step, sent)?;
+        let payer = claude_code_fork_payer(self.runner, self.fork, self.flight, sent);
+        if let Some(stopped) = &sent.stopped {
+            let mut content = tools::ReplyContent::default();
+            for block in &stopped.blocks {
+                match block["type"].as_str() {
+                    Some("text") => {
+                        content.push_text(block["text"].as_str().unwrap_or_default(), false)
+                    }
+                    Some("thinking") if block["redacted"] != true => {
+                        content.push_text(block["thinking"].as_str().unwrap_or_default(), true);
+                    }
+                    Some("tool_use" | "server_tool_use") => content.arguments(&block["input"]),
+                    _ => {}
+                }
+            }
+            let request = (sent.usage.input.is_none()
+                && (stopped.started || !stopped.blocks.is_empty()))
+            .then(|| {
+                let body: Value = serde_json::from_slice(&stopped.request).ok()?;
+                let prompt = ["system", "messages", "tools"]
+                    .into_iter()
+                    .filter_map(|member| body.get(member).map(Value::to_string))
+                    .collect::<Vec<_>>();
+                tools::ReplyRequest::from_payload(&sent.model, prompt.iter().map(String::as_str))
+            })
+            .flatten();
+            return self.runner.fork_cut_report(
+                self.flight,
+                step,
+                tools::CutStep {
+                    provider: PROVIDER,
+                    model: &sent.model,
+                    counts: Usage {
+                        output: stopped.output,
+                        ..reported_usage(sent)
+                    },
+                    content,
+                    reply_began: stopped.started,
+                    output_includes_reasoning: true,
+                    request,
+                    payer,
+                },
+            );
+        }
         self.runner.fork_step_report(
             crate::runner::host::CLAUDE_CODE,
             &self.flight.fork_id,
@@ -308,7 +352,7 @@ impl ToolAsk<'_> {
             PROVIDER,
             &sent.model,
             step_usage(sent),
-            claude_code_fork_payer(self.runner, self.fork, self.flight, sent),
+            payer,
             sent.outcome == crate::payer::report::names::COMPLETED,
         )
     }
@@ -397,8 +441,8 @@ fn sent_reply(sent: &ForkSent) -> ForkReply {
 /// The payer row of a fork's request that came to `sent`, attempt `run_id`: under the
 /// fork's own session, with the login the request went out on and the counts its reply
 /// reported, cache writes split by lifetime when the reply split them.
-fn payer_row(fork: &ForkRecord, run_id: &str, sent: &ForkSent) -> Row {
-    let usage = sent.usage.reported().then(|| Usage {
+fn reported_usage(sent: &ForkSent) -> Usage {
+    Usage {
         input: sent.usage.input,
         output: sent.usage.output,
         cache_read: sent.usage.cache_read,
@@ -406,7 +450,11 @@ fn payer_row(fork: &ForkRecord, run_id: &str, sent: &ForkSent) -> Row {
         cache_write_5m: sent.usage.cache_write_5m,
         cache_write_1h: sent.usage.cache_write_1h,
         ..Usage::default()
-    });
+    }
+}
+
+fn payer_row(fork: &ForkRecord, run_id: &str, sent: &ForkSent) -> Row {
+    let usage = sent.usage.reported().then(|| reported_usage(sent));
     fork_answer_row(
         fork,
         ForkBill {

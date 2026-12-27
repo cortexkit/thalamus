@@ -109,6 +109,18 @@ pub(super) fn held(first: &str, rest: &str) -> (Answer, Arc<Notify>) {
     (answer, release)
 }
 
+pub(super) fn held_with_input(first: &str) -> Answer {
+    Answer {
+        status: 200,
+        body: event(
+            &json!({"text": first}),
+            None,
+            Some(json!({"promptTokenCount": 59})),
+        ),
+        later: Some((Arc::new(Notify::new()), String::new())),
+    }
+}
+
 pub(super) fn refused(status: u16, reason: &str) -> Answer {
     Answer {
         status,

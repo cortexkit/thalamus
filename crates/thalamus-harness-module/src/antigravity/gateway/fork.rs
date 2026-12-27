@@ -346,7 +346,10 @@ impl ForkLane {
                     return Ok(failed());
                 }
             };
-            if !run.report(step, &sent)? {
+            if !run.report(step, &sent, &body)? {
+                return Ok(failed());
+            }
+            if *ask.stop.borrow() {
                 return Ok(failed());
             }
             if sent.finish != ReplyFinish::ToolCall || run.policy.allowed_tools.is_none() {
@@ -356,6 +359,9 @@ impl ForkLane {
                 return Ok(failed());
             };
             let results = run_calls(&run, step, &sent.reply, calls).await;
+            if *ask.stop.borrow() {
+                return Ok(failed());
+            }
             if last.is_some() {
                 // The runner decides the finish from its own step count and this tool reply.
                 return Ok(run.reply(&sent).await);

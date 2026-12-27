@@ -180,6 +180,17 @@ impl Reply {
         cortexkit_compaction_view::clean::clean_reply(words).text
     }
 
+    /// What arrived for accounting, including thinking not signed for reuse in a request.
+    pub fn cut_content(&self) -> crate::runner::fork::tools::ReplyContent<'_> {
+        let mut content = crate::runner::fork::tools::ReplyContent::default();
+        content.push_text(&self.text, false);
+        content.push_text(&self.thinking, true);
+        for call in &self.calls {
+            content.arguments(&call["functionCall"]["args"]);
+        }
+        content
+    }
+
     /// The reply as an item of the request after it, thinking and calls included.
     pub fn item(&self) -> Option<Value> {
         let mut parts = self.words(&self.text);

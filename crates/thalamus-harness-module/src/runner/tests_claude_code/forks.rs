@@ -161,6 +161,66 @@ fn assistant(text: &str) -> Value {
 }
 
 #[tokio::test]
+async fn stopped_fork_claude_code_uses_message_start_input_and_estimates_partial_output() {
+    use std::time::Duration;
+    let f = forked().await;
+    let now = now_ms();
+    f.keep(now - 2_000, now - 1_500);
+    let runner = &f.rig.runner;
+    let harness = crate::runner::host::CLAUDE_CODE;
+    runner.set_fork_tools_on(harness, true);
+    runner
+        .fork_host(harness)
+        .unwrap()
+        .forks()
+        .set_test_ask_limit(Duration::from_secs(1));
+    let payer = crate::payer::Payer::open(f.rig._dir.path(), None).unwrap();
+    runner.enable_payer(payer.clone()).unwrap();
+    let id = f.prepare().await.unwrap();
+    let text = "The assistant started writing an answer before the question was stopped.";
+    f.provider
+        .replies
+        .lock()
+        .unwrap()
+        .push_back(plain_reply(text));
+    let [_release] = f.provider.hold_next_stream([3]);
+    let answer = runner
+        .fork_call_for_test(
+            &f.caller,
+            ops::SESSION_FORK_ASK,
+            json!({"fork_id":id,"ask_id":"cut","question":"Q","framing":"Be brief."}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(answer["finish"], "model_error");
+    assert_eq!(answer["usage"]["input_tokens"], 12);
+    runner.store.payer_drain(&payer).unwrap();
+    let rows = payer
+        .store()
+        .with_read(|db| {
+            db.prepare("SELECT outcome, usage_json FROM payer_record WHERE session=?1")?
+                .query_map([f.fork(&id).child], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, "cut");
+    let usage: Value = serde_json::from_str(&rows[0].1).unwrap();
+    assert_eq!(usage["usage"]["input_tokens"], 12);
+    assert!(
+        usage["usage"]["output_tokens"].as_u64().unwrap() > 1,
+        "not the provisional output in message_start"
+    );
+    assert_eq!(
+        answer["usage"]["output_tokens"],
+        usage["usage"]["output_tokens"]
+    );
+    assert_eq!(usage["estimated"], json!(["output_tokens"]));
+}
+
+#[tokio::test]
 async fn move_prepare_is_busy_while_a_fork_ask_waits_for_its_answer() {
     use cortexkit_role_agent_data::{refs::Ref, request::Request};
     use std::time::Duration;
