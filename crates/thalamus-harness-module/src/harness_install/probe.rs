@@ -17,6 +17,9 @@ const DEADLINE: Duration = Duration::from_secs(20);
 /// all of a large one before it lets it start the first time.
 const FIRST_START: Duration = Duration::from_secs(120);
 const STDOUT_LIMIT: u64 = 65_536;
+/// How long a program that some process still has open for writing is tried again.
+#[cfg(unix)]
+const BUSY: Duration = Duration::from_secs(2);
 
 pub(super) async fn verify(
     harness: Harness,
@@ -154,7 +157,8 @@ async fn run(
     use std::process::Stdio;
 
     let started = Instant::now();
-    let mut child = tokio::process::Command::new(executable)
+    let mut command = tokio::process::Command::new(executable);
+    command
         .args(args(entry))
         .current_dir(folder)
         .env_clear()
@@ -166,9 +170,20 @@ async fn run(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
-        .process_group(0)
-        .spawn()
-        .map_err(process_error)?;
+        .process_group(0);
+    let mut child = loop {
+        match command.spawn() {
+            // A program that was written a moment ago: another thread was starting a process then,
+            // and that one holds the file open for writing until its own program runs.
+            Err(why)
+                if why.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && started.elapsed() < BUSY =>
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            spawned => break spawned.map_err(process_error)?,
+        }
+    };
     let mut stdout = child.stdout.take().expect("piped stdout");
     let result = collect(started, limit, &mut stdout, child.wait()).await;
     if result.is_err() {
@@ -344,6 +359,38 @@ mod tests {
             Err(rustix::io::Errno::SRCH),
             "probe {pid} still exists"
         );
+    }
+
+    #[tokio::test]
+    async fn a_program_still_open_for_writing_is_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let executable = script(dir.path(), "echo '2.1.358 (Claude Code)'");
+        let probe = || {
+            within(
+                DEADLINE,
+                ListedHarness::ClaudeCode,
+                &executable,
+                dir.path(),
+                None,
+            )
+        };
+        let writer = || {
+            let file = fs::OpenOptions::new().append(true).open(&executable);
+            file.unwrap()
+        };
+        let brief = writer();
+        let closed = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            drop(brief);
+        });
+        assert_eq!(probe().await.unwrap(), "2.1.358");
+        closed.await.unwrap();
+
+        // Linux 6.11 and 6.12 run such a program all the same.
+        let _kept = writer();
+        if let Err(busy) = probe().await {
+            assert_eq!(busy.cause, FailureCause::TookTooLong, "{busy:?}");
+        }
     }
 
     #[tokio::test]
