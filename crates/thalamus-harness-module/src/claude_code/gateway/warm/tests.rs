@@ -8,6 +8,8 @@ use crate::claude_code::gateway::{
 use async_trait::async_trait;
 use cortexkit_role_llm_runner::cache::{Hours, Ttl};
 
+mod spending;
+
 /// The hour `ttl: long` gives the gateway's cache markers.
 const LONG_MS: u64 = 3_600_000;
 use hyper::HeaderMap;
@@ -89,6 +91,10 @@ struct Sessions {
     unread: Mutex<Option<usize>>,
     /// What happens while a request waits for the check of its model catalog.
     during_check: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// What the spending limits answer, once each time.
+    spend: Mutex<Option<WarmSpend>>,
+    /// What happened to budget holds, in order.
+    spending: Mutex<Vec<String>>,
 }
 
 impl Sessions {
@@ -179,6 +185,37 @@ impl GatewaySessions for Sessions {
         };
         Ok(running.then(|| "tool-run".to_owned()))
     }
+    async fn warm_spend(
+        &self,
+        _session_ref: &str,
+        choice: &crate::routing::Choice,
+        _provider: &str,
+        model: &str,
+        cached_tokens: Option<u64>,
+    ) -> WarmSpend {
+        self.spending.lock().unwrap().push(format!(
+            "asked {} {model} {}",
+            choice.credential_id,
+            cached_tokens.unwrap()
+        ));
+        self.spend.lock().unwrap().take().unwrap()
+    }
+    fn warm_over(&self, _session_ref: &str, hold: &crate::routing::PlacedHold) {
+        let back = format!("gave back {}", hold.hold_id);
+        self.spending.lock().unwrap().push(back);
+    }
+    async fn bill_warm(
+        &self,
+        session_ref: &str,
+        report: Value,
+        run_id: Option<&str>,
+        admission_id: Option<&str>,
+    ) {
+        if let Some(id) = admission_id {
+            self.spending.lock().unwrap().push(format!("billed {id}"));
+        }
+        self.bill_attempt(session_ref, report, run_id).await;
+    }
     fn warm_report(&self, _session_ref: &str, report: Value) {
         self.reports.lock().unwrap().push(report);
     }
@@ -239,6 +276,10 @@ async fn rig(mode: KeepWarm) -> Rig {
 }
 
 fn request() -> Arc<KeptRequest> {
+    request_on(None)
+}
+
+fn request_on(routing: Option<crate::routing::Choice>) -> Arc<KeptRequest> {
     let mut headers = HeaderMap::new();
     headers.insert(
         "anthropic-beta",
@@ -255,7 +296,7 @@ fn request() -> Arc<KeptRequest> {
             account_id: "acct-1".to_owned(),
             // A plan on the record never becomes a charge basis on the warm's payer row.
             plan_tier: Some("max_20x".to_owned()),
-            routing: None,
+            routing,
         },
     ))
 }
@@ -847,6 +888,7 @@ fn a_saved_state_others_can_read_is_refused() {
             expires_at_ms: START_MS + LONG_MS,
             warms: 0,
             retries: 0,
+            cached_tokens: None,
         },
     )
     .unwrap();

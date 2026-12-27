@@ -34,6 +34,8 @@ mod unheld;
 mod unpriced;
 #[path = "tests/unpriced_rollback.rs"]
 mod unpriced_rollback;
+#[path = "tests/warming.rs"]
+mod warming;
 
 #[tokio::test(start_paused = true)]
 async fn budget_check_pi_main_uses_its_own_stored_usage_and_paused_side_answers() {

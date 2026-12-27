@@ -3557,6 +3557,43 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         self.runner().is_some_and(|runner| runner.held(session_ref))
     }
 
+    async fn warm_spend(
+        &self,
+        session_ref: &str,
+        choice: &crate::routing::Choice,
+        provider: &str,
+        model: &str,
+        cached_tokens: Option<u64>,
+    ) -> crate::runner::spend_check::WarmSpend {
+        use crate::runner::spend_check::WarmSpend;
+        match self.runner() {
+            Some(runner) => {
+                runner
+                    .ask_warm_spend(session_ref, choice, provider, model, cached_tokens)
+                    .await
+            }
+            None => WarmSpend::Unknown,
+        }
+    }
+
+    fn warm_over(&self, session_ref: &str, hold: &crate::routing::PlacedHold) {
+        if let Some(runner) = self.runner() {
+            runner.give_back_warm_hold(session_ref, hold);
+        }
+    }
+
+    async fn bill_warm(
+        &self,
+        session_ref: &str,
+        report: Value,
+        run_id: Option<&str>,
+        admission_id: Option<&str>,
+    ) {
+        if let Some(runner) = self.runner() {
+            runner.take_warm_report(session_ref, report, run_id, admission_id);
+        }
+    }
+
     fn warm_report(&self, session_ref: &str, report: Value) {
         if let Some(runner) = self.runner() {
             runner.take_cache_report(session_ref, &report);

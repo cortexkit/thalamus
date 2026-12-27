@@ -594,6 +594,7 @@ impl Row {
             (kinds::FAILED_BEFORE_ROW, NO_COUNTS.to_owned())
         };
         let mut row = Self::from_report(report, harness, session, kind);
+        row.admission_id = report.admission_id.clone();
         row.usage_json = Some(usage);
         row
     }

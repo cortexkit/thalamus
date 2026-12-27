@@ -1470,10 +1470,28 @@ impl Runner {
         report: Value,
         run_id: Option<&str>,
     ) {
-        let (session_ref, run_id) = (session_ref.to_owned(), run_id.map(str::to_owned));
+        self.take_warm_report(session_ref, report, run_id, None);
+    }
+
+    /// [`Self::take_gateway_report`] for a request that kept the chat's cache alive, on the
+    /// budget hold that was placed under `admission_id`.
+    pub fn take_warm_report(
+        self: &Arc<Self>,
+        session_ref: &str,
+        report: Value,
+        run_id: Option<&str>,
+        admission_id: Option<&str>,
+    ) {
+        let session_ref = session_ref.to_owned();
+        let (run_id, admission_id) = (run_id.map(str::to_owned), admission_id.map(str::to_owned));
         self.until_stored(move |runner| {
             runner
-                .take_billing_report_for_run(&session_ref, &report, run_id.as_deref())
+                .store_billing_report(
+                    &session_ref,
+                    &report,
+                    run_id.as_deref(),
+                    admission_id.as_deref(),
+                )
                 .is_ok()
         });
     }
@@ -1517,6 +1535,16 @@ impl Runner {
         report: &Value,
         gateway_run: Option<&str>,
     ) -> Result<bool, &'static str> {
+        self.store_billing_report(session_ref, report, gateway_run, None)
+    }
+
+    fn store_billing_report(
+        &self,
+        session_ref: &str,
+        report: &Value,
+        gateway_run: Option<&str>,
+        admission_id: Option<&str>,
+    ) -> Result<bool, &'static str> {
         // Every billing report taken is logged with its attempt id, also the ones that
         // write no row: when a request ends up without a payer row, these lines say
         // whether its report never arrived or arrived and was set aside.
@@ -1534,7 +1562,10 @@ impl Runner {
                     "a billing report lacks a member its payer row needs, or has it in the wrong type; dropped");
                 return Ok(true);
             }
-            Read::Billing(report) => report,
+            Read::Billing(mut report) => {
+                report.admission_id = admission_id.map(str::to_owned);
+                report
+            }
         };
         // A request of a chat that is moving, or has moved since, was still made here.
         if let Err(error) = self.store.write_past_gate(session_ref, |tx| {

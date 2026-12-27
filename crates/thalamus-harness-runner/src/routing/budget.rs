@@ -5,7 +5,7 @@ use crate::runner::spend_check::Question;
 use cortexkit_role_budget::VerdictRequest;
 use cortexkit_role_budget::{
     self as wire, ReleaseReply, ReleaseRequest, ReplyDecodeError, Verdict,
-    BUDGET_RUN_APPROVAL_CAPABILITY, BUDGET_UNPRICED_EXTEND_CAPABILITY,
+    BUDGET_RUN_APPROVAL_CAPABILITY, BUDGET_UNPRICED_CAPABILITY, BUDGET_UNPRICED_EXTEND_CAPABILITY,
 };
 use tokio::time::Instant;
 
@@ -74,18 +74,33 @@ impl Relay {
         deadline: Instant,
     ) -> Option<Verdict> {
         let deadline = deadline.min(Instant::now() + VERDICT_WAIT);
+        self.ask_budget_owner(scope, Some(run_id), question, refuses_limit, deadline)
+            .await
+    }
+
+    /// [`Self::budget_verdict`] with all the time until `deadline`, also for a request that
+    /// belongs to no run.
+    pub(crate) async fn ask_budget_owner(
+        &self,
+        scope: Option<&SessionScope>,
+        run_id: Option<&str>,
+        question: &Question,
+        refuses_limit: bool,
+        deadline: Instant,
+    ) -> Option<Verdict> {
         if deadline <= Instant::now() {
             return None;
         }
         let reply = tokio::time::timeout_at(deadline, async {
             let module = self.provider.discover_budget().await?;
-            if matches!(question, Question::Unpriced(_))
-                && !self
-                    .provider
-                    .lists_capability(&module, BUDGET_UNPRICED_EXTEND_CAPABILITY)
-                    .await?
-            {
-                return Ok(None);
+            if let Question::Unpriced(question) = question {
+                let needed = match question.hold_id {
+                    Some(_) => BUDGET_UNPRICED_EXTEND_CAPABILITY,
+                    None => BUDGET_UNPRICED_CAPABILITY,
+                };
+                if !self.provider.lists_capability(&module, needed).await? {
+                    return Ok(None);
+                }
             }
             let mut question =
                 serde_json::to_value(question).expect("a verdict question serializes");
@@ -93,8 +108,10 @@ impl Relay {
                 crate::runner::spend_limit::no_card(&mut question);
             }
             // The contract takes a run only beside the login that pays.
-            if question.get("credential_id").is_some() && self.approves_runs(&module).await {
-                question["run_id"] = run_id.into();
+            if let Some(run_id) = run_id.filter(|_| question.get("credential_id").is_some()) {
+                if self.approves_runs(&module).await {
+                    question["run_id"] = run_id.into();
+                }
             }
             call(
                 self.provider.as_ref(),

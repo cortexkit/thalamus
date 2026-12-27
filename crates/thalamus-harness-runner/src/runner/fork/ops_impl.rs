@@ -828,7 +828,7 @@ impl Runner {
                 if matches {
                     record.admission = None;
                     if let Some(hold) = record.budget_hold.take() {
-                        tx.owe_unused_fork_hold(&hold)?;
+                        tx.owe_unused_hold(&hold)?;
                     }
                 }
                 Ok(matches)

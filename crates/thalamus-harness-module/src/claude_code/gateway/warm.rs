@@ -15,7 +15,8 @@
 //!   warm `min(5 min, ttl/2)` before the cache would expire. A warm that fails tries again
 //!   20, 40 and 60 s later. None starts in the last 5 s before expiry.
 //! - **Which account.** The one the last real request went out on: a prompt cache belongs
-//!   to one organization. A warm never asks routing.
+//!   to one organization. A warm never asks routing. On a sign-in that costs money it asks
+//!   the spending limits first, for a hold of its own, and a used-up limit ends the warming.
 //! - **Until when.** As the caller's `keep_warm` mode says: `auto` until the warms since
 //!   the last real request would cost as much as writing the cache again once, `always`
 //!   and `hours` for at most 24 warms (`hours` only inside its window). `tool_waits` as
@@ -35,7 +36,7 @@ use super::{
     stream::Usage,
     GatewaySessions, NotRead,
 };
-use crate::kept_requests::Progress;
+use crate::{kept_requests::Progress, runner::spend_check::WarmSpend};
 use bytes::Bytes;
 use cortexkit_role_llm_runner::cache::{Cache, Hours, KeepWarm};
 use http_body_util::{BodyExt, Limited};
@@ -101,6 +102,10 @@ pub(super) struct Clock {
     pub warms: u32,
     /// The failed attempts since the last warm that kept the cache.
     pub retries: u8,
+    /// What a warm reads from the cache, as the last real answer counted it. Absent in a
+    /// file an older build saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_tokens: Option<u64>,
 }
 
 impl Clock {
@@ -137,6 +142,8 @@ enum Outcome {
     Refused,
     /// The run that the warm was for ended before it went out.
     RunEnded,
+    /// A spending limit for the account is used up.
+    OverLimit,
     /// What had to be done before the send took too long: the cache can be gone.
     Late,
     /// Anything that may pass: a refusal of the request, a network failure, an answer that
@@ -191,9 +198,11 @@ impl Warmer {
     /// When the answer touched the cache and the session asks for warming, warming resends
     /// `request` from now on, its counts started again.
     pub(super) fn real(&self, session_ref: &str, request: Arc<KeptRequest>, usage: &Usage) {
-        let touched = usage.cache_read_input_tokens.unwrap_or(0) > 0
-            || usage.cache_creation_input_tokens.unwrap_or(0) > 0;
-        if !touched {
+        let cached = usage
+            .cache_read_input_tokens
+            .unwrap_or(0)
+            .saturating_add(usage.cache_creation_input_tokens.unwrap_or(0));
+        if cached == 0 {
             return;
         }
         let Ok(policy) = self.sessions.warm_policy(session_ref) else {
@@ -216,6 +225,7 @@ impl Warmer {
             expires_at_ms: (self.now)().saturating_add(ttl_ms),
             warms: 0,
             retries: 0,
+            cached_tokens: Some(cached),
         };
         let generation = self.generations.fetch_add(1, Ordering::Relaxed) + 1;
         self.arm(session_ref, generation, request, clock);
@@ -419,7 +429,9 @@ impl Warmer {
                 self.rearm(&session_ref, generation, clock.due(), clock);
                 self.save(&session_ref);
             }
-            Outcome::Lost | Outcome::Refused => {
+            // A limit that is used up stays so for longer than the cache lives. The contract has
+            // no word of its own for it, and `cost-cap` means the warms' own cost.
+            Outcome::Lost | Outcome::Refused | Outcome::OverLimit => {
                 self.stop(&session_ref, Some(generation), Some(reasons::UNSUPPORTED));
             }
             Outcome::RunEnded => {
@@ -468,8 +480,8 @@ impl Warmer {
         self.rearm(session_ref, generation, at, clock);
     }
 
-    /// Send the warm `body` of `request` on the account `request` went out on, with its
-    /// payer row, and tell how it went. A 401 renews the token once and sends again.
+    /// Send the warm `body` of `request` on the account `request` went out on, if the
+    /// spending limits let it, and tell how it went.
     async fn send(
         &self,
         session_ref: &str,
@@ -479,11 +491,66 @@ impl Warmer {
         clock: &Clock,
         run_id: Option<&str>,
     ) -> Outcome {
-        let mut lease = match self.vault.lease(&request.account, false).await {
+        let lease = match self.vault.lease(&request.account, false).await {
             Ok(lease) => lease,
             Err(refusal) if refusal.retry => return Outcome::Failed,
             Err(_) => return Outcome::Refused,
         };
+        // Without a choice of routing's, the account is one of the vault's subscriptions.
+        let hold = match &request.account.routing {
+            Some(choice) => {
+                match self
+                    .sessions
+                    .warm_spend(
+                        session_ref,
+                        choice,
+                        payer::PROVIDER,
+                        &request.model,
+                        clock.cached_tokens,
+                    )
+                    .await
+                {
+                    WarmSpend::Go(hold) => hold,
+                    WarmSpend::Refused => return Outcome::OverLimit,
+                    WarmSpend::Unknown => return Outcome::Failed,
+                }
+            }
+            None => None,
+        };
+        let admission = hold.as_ref().map(|hold| hold.admission_id.as_str());
+        let outcome = self
+            .send_leased(
+                session_ref,
+                generation,
+                request,
+                body,
+                clock,
+                run_id,
+                lease,
+                admission,
+            )
+            .await;
+        // After the row, so that the budget owner finds what the hold was spent on.
+        if let Some(hold) = &hold {
+            self.sessions.warm_over(session_ref, hold);
+        }
+        outcome
+    }
+
+    /// Send the warm with `lease`, with its payer row, on the budget hold placed under
+    /// `admission`. A 401 renews the token once and sends again on the same hold.
+    #[allow(clippy::too_many_arguments)]
+    async fn send_leased(
+        &self,
+        session_ref: &str,
+        generation: u64,
+        request: &KeptRequest,
+        body: Bytes,
+        clock: &Clock,
+        run_id: Option<&str>,
+        mut lease: super::credential::Lease,
+        admission: Option<&str>,
+    ) -> Outcome {
         for renewed in [false, true] {
             let Ok(mut headers) =
                 forward::upstream_headers(&request.headers, &lease.token, &lease.upstream)
@@ -495,7 +562,7 @@ impl Warmer {
             let Ok(cleared) = forward::clear(&*self.sessions, &request.catalog).await else {
                 return Outcome::Refused;
             };
-            // Leasing and the check above take time. A warm for a run goes out only while that
+            // Leasing and the checks above take time. A warm for a run goes out only while that
             // run still waits, never after it or for its successor, and never beside a real
             // request, which warms the cache itself.
             if let Some(run) = run_id {
@@ -538,7 +605,7 @@ impl Warmer {
                     if refusal.sent {
                         let (model, none) = (&request.model, HeaderMap::new());
                         let row = payer::warm(&lease, model, None, &none, None, clock.ttl_ms);
-                        self.bill(session_ref, run_id, row);
+                        self.bill(session_ref, run_id, row, admission).await;
                     }
                     return Outcome::Failed;
                 }
@@ -563,7 +630,9 @@ impl Warmer {
                     usage.as_ref(),
                     clock.ttl_ms,
                 ),
-            );
+                admission,
+            )
+            .await;
             if status == 401 && !renewed {
                 self.vault.report_auth_failure(&lease, status).await;
                 lease = match self.vault.lease(&request.account, true).await {
@@ -596,18 +665,17 @@ impl Warmer {
         Outcome::Failed
     }
 
-    /// Hand a warm's payer row to the runner, on its own task like a real request's.
-    fn bill(&self, session_ref: &str, run_id: Option<&str>, report: Value) {
-        let (sessions, session_ref, run_id) = (
-            self.sessions.clone(),
-            session_ref.to_owned(),
-            run_id.map(str::to_owned),
-        );
-        tokio::spawn(async move {
-            sessions
-                .bill_attempt(&session_ref, report, run_id.as_deref())
-                .await;
-        });
+    /// Hand a warm's payer row to the runner.
+    async fn bill(
+        &self,
+        session_ref: &str,
+        run_id: Option<&str>,
+        report: Value,
+        admission: Option<&str>,
+    ) {
+        self.sessions
+            .bill_warm(session_ref, report, run_id, admission)
+            .await;
     }
 
     /// Save the session's warming state, at most every [`SAVE_EVERY_MS`]: a later change

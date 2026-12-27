@@ -29,7 +29,7 @@ use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 
 /// The provider the gateway sends to.
-const PROVIDER: &str = "anthropic";
+pub(super) const PROVIDER: &str = "anthropic";
 
 /// One forwarded request, from the provider's answer until its response ends.
 pub(super) struct Attempt {

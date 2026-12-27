@@ -371,6 +371,10 @@ impl Choice {
     pub fn same_login(&self, other: &Self) -> bool {
         self.account_id == other.account_id && self.credential_id == other.credential_id
     }
+
+    pub(crate) fn paid_by_use(&self) -> bool {
+        is_paid_by_use(self.method.as_deref())
+    }
 }
 
 /// Must be present in `cortexkit-role-routing`'s auth-method table. A company

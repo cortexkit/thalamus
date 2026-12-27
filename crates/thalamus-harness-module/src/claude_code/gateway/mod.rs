@@ -659,6 +659,33 @@ pub trait GatewaySessions: Send + Sync {
         Ok(None)
     }
 
+    /// What the spending limits say about a warm that reads `cached_tokens` from the cache of
+    /// `provider`'s `model`, on the sign-in `choice` that its request went out on.
+    async fn warm_spend(
+        &self,
+        _session_ref: &str,
+        _choice: &crate::routing::Choice,
+        _provider: &str,
+        _model: &str,
+        _cached_tokens: Option<u64>,
+    ) -> crate::runner::spend_check::WarmSpend {
+        crate::runner::spend_check::WarmSpend::Go(None)
+    }
+
+    /// The warm that [`Self::warm_spend`] placed `hold` for is billed, or didn't go out.
+    fn warm_over(&self, _session_ref: &str, _hold: &crate::routing::PlacedHold) {}
+
+    /// [`Self::bill_attempt`] for a warm, on the budget hold placed under `admission_id`.
+    async fn bill_warm(
+        &self,
+        session_ref: &str,
+        report: Value,
+        run_id: Option<&str>,
+        _admission_id: Option<&str>,
+    ) {
+        self.bill_attempt(session_ref, report, run_id).await;
+    }
+
     /// A cache report about the session (`cache_touch` from a warm, `cache_warm_stopped`),
     /// in the shape the other hosts' auth plugins send it.
     fn warm_report(&self, _session_ref: &str, _report: Value) {}

@@ -29,22 +29,23 @@ impl crate::runner::store::Tx<'_> {
     ) -> rusqlite::Result<()> {
         if let Some(hold) = &record.budget_hold {
             if answered || !record.has_unsettled_budget_step() {
-                let scope = self.fork_scope()?;
+                let scope = self.chat_scope()?;
                 self.owe_ended_budget_release(hold, scope.as_ref(), &record.run_id)?;
             }
         }
         Ok(())
     }
 
-    pub(in crate::runner) fn owe_unused_fork_hold(
+    /// Give back a hold that was placed beside the chat's runs, for a side question or to keep
+    /// its cache warm, and so under the chat's own scope.
+    pub(in crate::runner) fn owe_unused_hold(
         &self,
         hold: &crate::routing::PlacedHold,
     ) -> rusqlite::Result<()> {
-        self.owe_budget_release(hold, self.fork_scope()?.as_ref())
+        self.owe_budget_release(hold, self.chat_scope()?.as_ref())
     }
 
-    /// The scope that a side question's hold was placed under: its chat's own.
-    fn fork_scope(&self) -> rusqlite::Result<Option<SessionScope>> {
+    fn chat_scope(&self) -> rusqlite::Result<Option<SessionScope>> {
         let session = self.session::<SessionRecord>()?;
         Ok(session.and_then(|session| session.launch.scope))
     }
@@ -129,7 +130,7 @@ impl Runner {
         if let Some(hold) = &admitted.budget_hold {
             if let Err(error) = self
                 .store
-                .write_past_gate(&flight.session_ref, |tx| tx.owe_unused_fork_hold(hold))
+                .write_past_gate(&flight.session_ref, |tx| tx.owe_unused_hold(hold))
             {
                 tracing::warn!(target: "budget", %error, hold_id = %hold.hold_id,
                     "could not queue release of an unused fork budget hold");

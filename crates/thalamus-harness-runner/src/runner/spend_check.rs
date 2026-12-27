@@ -9,6 +9,9 @@ use std::num::NonZeroU64;
 use tokio::time::Instant;
 
 mod unheld;
+mod warming;
+
+pub use warming::WarmSpend;
 
 /// Only `Forward` permits forwarding a request that has a lease.
 #[derive(Debug, PartialEq)]

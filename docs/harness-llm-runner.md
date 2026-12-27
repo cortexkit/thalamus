@@ -1954,10 +1954,15 @@ reports from the plugin or gateway.
   sends a real request after each call, so each wait starts its cost cap afresh. A due
   warm finding the run ended stops warming (`run-ended`). Whatever the mode, a warm that
   finds the run waiting at a spending limit stops warming (`session-ended`), and the next
-  real request starts it again. Each warm is a `keep_warm`
-  payer row and a
-  `warm` cache touch. A warm that reads no cache, or an account the vault no longer
-  serves, stops warming (`unsupported`). Each warming session's last request, account
+  real request starts it again. On a sign-in that is paid by use, each warm first asks the
+  Spending Tracker, for a hold of its own, under a `request_id` that begins with `warm-`.
+  It names no run, sends `card: "never"`, and states what reading the cached tokens costs,
+  or no amount when the price is unknown. A used-up limit stops warming (`unsupported`).
+  Without an answer the warm counts as a failed one and is tried again. Its payer row
+  carries that id as `admission_id`, and the hold goes back once the row is stored or the
+  warm didn't go out. Without a Spending Tracker on the computer nothing is asked. Each
+  warm is a `keep_warm` payer row and a `warm` cache touch. A warm that reads no cache, or
+  an account the vault no longer serves, stops warming (`unsupported`). Each warming session's last request, account
   and counts are saved owner-only in its session folder (`keep-warm-v1`). A module
   start resumes warming from that file while the cache is still alive. The file is
   deleted when warming stops.
