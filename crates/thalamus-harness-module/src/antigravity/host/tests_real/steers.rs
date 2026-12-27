@@ -660,7 +660,7 @@ async fn real_antigravity_a_steer_that_expired_during_the_tool_call_never_goes_i
     send_steer(&module, &binding, send, FIRST).await;
     let mut last = Value::Null;
     tokio::time::timeout(Duration::from_secs(10), async {
-        while last != json!({"state": "expired"}) {
+        while last["state"] != "expired" {
             tokio::time::sleep(Duration::from_millis(50)).await;
             last = receipt(&module, &binding, "seen").await;
         }
@@ -699,7 +699,8 @@ async fn real_antigravity_a_steer_that_expired_during_the_tool_call_never_goes_i
     for id in ["seen", "unseen"] {
         assert_eq!(
             receipt(&module, &binding, id).await,
-            json!({"state": "expired"})
+            json!({"state": "expired", "causes": [{"code": "message_expired",
+                "group": "other", "module": "llm-runner", "started": "no"}]})
         );
     }
     module.stop().await;

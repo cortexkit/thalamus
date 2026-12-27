@@ -73,7 +73,18 @@ async fn real_opencode2_model_facts_path_change_waits_for_the_next_launch() {
     model_control(&rig, "release");
     let result = settle(&rig.runner, &running, &long, 90).await;
     assert_eq!(result["state"], "completed", "{result}");
-    assert_eq!(rig.running.server_pid().await, Some(old.pid));
+    // This server was started without a list of models of its own, so new models can't reach
+    // it: once no turn runs on it, the next message gets a server that has the new files.
+    let next = rig
+        .turn(
+            &running,
+            json!({"prompt":"On the new files", "send_id":"after-models"}),
+        )
+        .await;
+    assert_eq!(next["state"], "completed", "{next}");
+    let replaced = held_record(&rig).host.unwrap().identity;
+    assert_ne!(replaced.pid, old.pid, "the server kept its old models");
+    assert_eq!(rig.running.server_pid().await, Some(replaced.pid));
     rig.running.shutdown().await;
 }
 
@@ -420,7 +431,8 @@ async fn assert_held_for_update(rig: &Rig, binding: &crate::runner::Binding, sen
     assert_eq!(
         reply["send_awaits"],
         json!({
-            "party":"runner", "reason":"runner_restart", "since_ms":since, "deadline_ms":deadline + 60_000
+            "party":"runner", "reason":"runner_restart", "since_ms":since, "deadline_ms":deadline + 60_000,
+            "causes":[{"code":"restarting", "group":"wait", "module":"llm-runner", "started":"no"}]
         })
     );
     assert_eq!(

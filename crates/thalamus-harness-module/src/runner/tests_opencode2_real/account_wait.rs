@@ -356,7 +356,10 @@ async fn real_opencode2_a_refusal_told_to_the_plugin_sends_nothing_and_ends_as_a
         json!({"class": "transient",
             "message": "the account's usage limit is reached; continue the work once it resets",
             "provider_code": "account_limit_exhausted",
-            "routing_code": "account_pool_exhausted", "retry_after_secs": 90.0}),
+            "routing_code": "account_pool_exhausted", "retry_after_secs": 90.0,
+            "detail": {"causes": [{"code": "plan_used_up", "group": "limit",
+                "module": "llm-runner", "started": "unknown",
+                "values": {"provider": {"id": "probe"}}}]}}),
         "{status}"
     );
     let seen = seen(&folder);
@@ -412,7 +415,11 @@ async fn real_opencode2_run_ending_on_a_reported_limit_ends_as_an_account_wait()
         json!({"class": "transient",
             "message": "the account's usage limit is reached; continue the work once it resets",
             "provider_code": "account_limit_exhausted", "resets_at_ms": RESETS_AT,
-            "limit_window": "five_hour"}),
+            "limit_window": "five_hour",
+            "detail": {"causes": [{"code": "plan_used_up", "group": "limit",
+                "module": "llm-runner", "started": "yes",
+                "values": {"provider": {"id": "probe"}, "until": RESETS_AT,
+                    "window": "five_hour"}}]}}),
         "{status}"
     );
     let seen = seen(&folder);
@@ -854,7 +861,9 @@ async fn real_opencode2_a_plugin_that_throws_the_wait_end_text_ends_on_an_accoun
     assert_eq!(
         status["error"],
         json!({"class": "transient", "message": SELECTION_WAIT_ENDED,
-            "provider_code": "account_selection_refused"}),
+            "provider_code": "account_selection_refused",
+            "detail": {"causes": [{"code": "no_account_yet", "group": "other",
+                "module": "llm-runner", "started": "unknown"}]}}),
         "{status}"
     );
     assert!(!rig

@@ -122,7 +122,8 @@ async fn real_hosted_pi_launch_update_replaces_idle_and_busy_heads_independently
     assert_eq!(
         held["send_awaits"],
         json!({
-            "party":"runner", "reason":"runner_restart", "since_ms":since, "deadline_ms":deadline + 60_000
+            "party":"runner", "reason":"runner_restart", "since_ms":since, "deadline_ms":deadline + 60_000,
+            "causes":[{"code":"restarting", "group":"wait", "module":"llm-runner", "started":"no"}]
         })
     );
     let send_status = json!({"send_id":"drain-pi-held"});

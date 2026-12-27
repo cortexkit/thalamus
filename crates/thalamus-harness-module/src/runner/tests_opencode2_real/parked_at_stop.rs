@@ -226,6 +226,9 @@ async fn park_prompt(
         .lock()
         .unwrap()
         .insert(binding.session_ref().unwrap(), pause.clone());
+    // The driver would tell the runner at once that OpenCode knows no such agent, and the
+    // run would end before the hand-over reaches the pause.
+    let driver_pass = rig.running.driver().hold_pass_for_test(&native).await;
     let parked = rig
         .call(
             binding,
@@ -237,6 +240,7 @@ async fn park_prompt(
     tokio::time::timeout(std::time::Duration::from_secs(60), pause.reached.notified())
         .await
         .expect("the parked prompt was never handed over");
+    drop(driver_pass);
     wait_for_inbox(rig, &native, text).await;
     (native, parked, pause)
 }
