@@ -51,6 +51,7 @@ const GROUPS_NOT_DECLARED: &[(&str, &str, &str)] = &[
     ("session_hold", "OPCA", NEXT_VERSION),
     ("turn_end_stamp", "OPCA", NEXT_VERSION),
     ("wait_for_account", "OPCA", NEXT_VERSION),
+    ("causes", "OPCA", NEXT_VERSION),
     (
         "adopt_import",
         "OPCA",
