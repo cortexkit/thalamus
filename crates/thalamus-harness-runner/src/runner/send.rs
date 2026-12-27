@@ -716,7 +716,7 @@ impl Runner {
                         .store
                         .snapshot(&session_ref, |tx| super::hold::paused_in(tx, &send.run_id))?
             {
-                reply["send_awaits"] = hold.awaits(send.accepted_at);
+                reply["send_awaits"] = json!(hold.awaits(send.accepted_at));
             }
         }
         Ok(reply)

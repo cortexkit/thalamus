@@ -1,5 +1,9 @@
 //! A session hold stops the runner from starting work without stopping its current turn.
 use super::*;
+use cortexkit_role_llm_runner::{
+    awaits::{AwaitParty, RunAwaits},
+    run::RunReason,
+};
 use rusqlite::OptionalExtension;
 use thalamus_harness::ledger::Receipt;
 
@@ -18,13 +22,41 @@ pub(crate) struct State {
 }
 
 impl State {
-    pub(super) fn awaits(&self, since_ms: u64) -> Value {
-        json!({
-            "party": "person",
-            "reason": self.reason.as_deref().unwrap_or(REASON),
-            "since_ms": since_ms.max(self.since_ms),
-        })
+    pub(super) fn awaits(&self, since_ms: u64) -> RunAwaits {
+        let mut wait = RunAwaits::new(AwaitParty::Person, since_ms.max(self.since_ms));
+        wait.reason = Some(RunReason::from(
+            self.reason.as_deref().unwrap_or(REASON).to_owned(),
+        ));
+        wait
     }
+}
+
+/// The wait of `run` while its chat is on hold, or `None` when the hold doesn't keep it: a
+/// turn that runs goes on.
+pub(super) fn run_wait(
+    tx: &store::Tx<'_>,
+    run: &read::RunMeta,
+) -> rusqlite::Result<Option<RunAwaits>> {
+    #[derive(serde::Deserialize)]
+    struct Held {
+        hold: Option<State>,
+    }
+    let paused = run.pause_wait().is_some();
+    if run.terminal() || !(paused || run.state == "pending") {
+        return Ok(None);
+    }
+    let Some(hold) = tx
+        .session_projection::<Held>(&["$.hold", "$.harness"])?
+        .and_then(|session| session.hold)
+        .filter(|hold| hold.on)
+    else {
+        return Ok(None);
+    };
+    let Some(send) = tx.send::<SendRecord>(&run.send_id)? else {
+        return Ok(None);
+    };
+    let waits = paused || waiting_send(&send, Some(run), handed_in(tx, &send)?);
+    Ok(waits.then(|| hold.awaits(send.accepted_at)))
 }
 
 pub(super) fn waiting_run(run: &RunRecord) -> bool {
@@ -191,6 +223,7 @@ impl Runner {
             }
         }
         let now = self.now();
+        let waits = self.waits_of(&session_ref);
         let result = self.store.write(&session_ref, |tx| {
             let Some(session) = tx.session::<SessionRecord>()? else {
                 return Ok(Err(not_found()));
@@ -208,6 +241,7 @@ impl Runner {
             {
                 return Ok(Err(not_found()));
             }
+            let was_on = session.hold.as_ref().is_some_and(|hold| hold.on);
             let (state, woke) = match session.hold {
                 Some(held) if held.rev >= request.rev => (held, false),
                 // Revision 0 reads: it never sets a hold, also not on a session without one.
@@ -240,9 +274,17 @@ impl Runner {
                 }
             };
             let waiting = waiting_count(tx, &session.lineage)?;
-            Ok(Ok((state, waiting, woke)))
+            let told = if state.on != was_on {
+                self.log_hold_in(tx, &session_ref, &waits)?
+            } else {
+                None
+            };
+            Ok(Ok((state, waiting, woke, told)))
         })??;
-        let (state, waiting, woke) = result;
+        let (state, waiting, woke, told) = result;
+        if let Some(wait) = told {
+            self.publish_wait_status(&session_ref, wait);
+        }
         drop(guard);
         if woke {
             self.plan_looks.now(&session_ref);

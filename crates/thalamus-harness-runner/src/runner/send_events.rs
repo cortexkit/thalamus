@@ -110,7 +110,7 @@ fn record(tx: &Tx<'_>, id: &str, shared: &mut Shared) -> rusqlite::Result<()> {
                 .as_deref()
                 .is_some_and(super::plan_wait::is_account_wait)
         {
-            reply["send_awaits"] = hold.awaits(send.accepted_at);
+            reply["send_awaits"] = json!(hold.awaits(send.accepted_at));
         }
     }
     // The ledger can change before the runner reconciles delivery into send status.

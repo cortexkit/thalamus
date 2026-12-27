@@ -2,6 +2,7 @@ use super::*;
 use crate::runner::stand_in::{binding_as, fixture_for, owner, Fixture};
 use crate::runner::tests::worker_plan;
 use cortexkit_role_llm_runner::session_hold::MAX_REV;
+use rusqlite::OptionalExtension;
 use std::sync::atomic::Ordering::SeqCst;
 use thalamus_harness::ledger::ReceiptState;
 
@@ -51,6 +52,36 @@ impl Chat {
     async fn status(&self, id: &str) -> Value {
         self.call("session.send_status", json!({"send_id":id}))
             .await
+    }
+
+    /// How the head tells the waiting run `run`, which `run.status` and the session's newest
+    /// logged status must tell alike.
+    async fn waits_as(&self, run: &Value) -> Value {
+        let status = self.call("run.status", json!({"run_id": run})).await;
+        let head = self.call("session.head", json!({})).await["last_run_state"].clone();
+        assert_eq!(head["run_id"], *run);
+        let logged: Option<Value> = self
+            .f
+            .store
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT event FROM harness_runner_event
+                     WHERE session_ref=?1 AND json_extract(event,'$.event')='run_status'
+                     ORDER BY wal_seq DESC, sub_index DESC LIMIT 1",
+                    [&self.key],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+            })
+            .unwrap()
+            .map(|event| serde_json::from_str(&event).unwrap());
+        for member in ["state", "reason", "awaits"] {
+            assert_eq!(status.get(member), head.get(member), "{status}\n{head}");
+            if let Some(logged) = &logged {
+                assert_eq!(logged.get(member), head.get(member), "{logged}\n{head}");
+            }
+        }
+        status
     }
 
     async fn finish(&self, id: &str) {
@@ -396,7 +427,16 @@ async fn hold_time_does_not_expire_a_cut_run_but_a_senders_deadline_still_passes
         .seal_session_restart(&chat.key, "host_exited")
         .await
         .unwrap();
+    let cut = chat.waits_as(&run).await;
+    assert_eq!(cut["awaits"]["reason"], "runner_restart", "{cut}");
     chat.hold(true, 1).await;
+    // The three answers about one run tell the same wait, and none keeps the restart's
+    // `deadline_ms`.
+    let held = chat.waits_as(&run).await;
+    assert_eq!(held["awaits"]["reason"], "agent_asleep", "{held}");
+    assert_eq!(held["awaits"]["party"], "person", "{held}");
+    assert_eq!(held["reason"], cut["reason"]);
+    assert!(held.get("deadline_ms").is_none(), "{held}");
     chat.call("session.send", json!({"send_id":"short","prompt":"short","delivery":["idle_start"],"expires_at_ms":chat.f.runner.now()+60_000})).await;
     chat.call(
         "session.send",

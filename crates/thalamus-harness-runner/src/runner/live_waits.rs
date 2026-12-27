@@ -24,7 +24,7 @@ pub(super) struct LiveRun {
 
 /// Each run's wait on routing, its host or its compaction provider, and whether the run is
 /// paused for it, by run id.
-type Waits = BTreeMap<String, (bool, Option<RunAwaits>)>;
+pub(super) type Waits = BTreeMap<String, (bool, Option<RunAwaits>)>;
 
 /// The wait of a run whose calls `held` are held: the runner's own, since the first of them.
 /// It has no end that the runner knows.
@@ -106,14 +106,20 @@ impl Runner {
         run: &RunMeta,
         waits: &Waits,
     ) -> rusqlite::Result<LiveRun> {
-        Ok(LiveRun::new(
+        let mut live = LiveRun::new(
             run.pause_wait(),
             waits.get(&run.run_id),
             self.held_calls_in(tx, session_ref, &run.run_id)?,
-        ))
+        );
+        // While the chat is on hold, that is what the run waits for. Its own reason stays:
+        // it says why the run paused, and it counts again after the hold.
+        if let Some(wait) = super::hold::run_wait(tx, run)? {
+            live.awaits = Some(wait);
+        }
+        Ok(live)
     }
 
-    fn waits_of(&self, session_ref: &str) -> Waits {
+    pub(super) fn waits_of(&self, session_ref: &str) -> Waits {
         let now = self.now();
         self.run_waits
             .lock()
@@ -196,6 +202,22 @@ impl Runner {
                     "a run's wait was not logged for the session's readers");
                 None
             })
+    }
+
+    /// Log how the session's paused run reads now, in the write that put the chat on hold or
+    /// took the hold off. A run that goes on during a hold isn't logged: nothing changed for it.
+    pub(super) fn log_hold_in(
+        &self,
+        tx: &mut store::Tx<'_>,
+        session_ref: &str,
+        waits: &Waits,
+    ) -> rusqlite::Result<Option<Option<RunAwaits>>> {
+        match self.admitted_run_in(tx)? {
+            Some(run) if super::hold::waiting_run(&run) => {
+                self.log_status_in(tx, session_ref, waits)
+            }
+            _ => Ok(None),
+        }
     }
 
     fn upgrade_holds_changed(&self, session_ref: &str) {

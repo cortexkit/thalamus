@@ -4057,30 +4057,6 @@ impl Runner {
         }
         let mut value = serde_json::to_value(status).expect("run status is JSON");
         super::causes::project_run_causes(run.causes.as_ref(), &mut value);
-        if let Some(hold) = session
-            .hold
-            .as_ref()
-            .filter(|hold| hold.on && !run.terminal())
-        {
-            if let Some(since) = self.store.snapshot(session_ref, |tx| {
-                let send = tx.send::<SendRecord>(&run.send_id)?;
-                Ok(match send {
-                    Some(send)
-                        if super::hold::paused_in(tx, &run.run_id)?
-                            || super::hold::waiting_send(
-                                &send,
-                                Some(run),
-                                super::hold::handed_in(tx, &send)?,
-                            ) =>
-                    {
-                        Some(send.accepted_at)
-                    }
-                    _ => None,
-                })
-            })? {
-                value["awaits"] = hold.awaits(since);
-            }
-        }
         run.include_indeterminate_calls(&mut value);
         if run.terminal() {
             if let Some(finish) = &facts.final_finish {
@@ -4126,6 +4102,10 @@ impl Runner {
             Some(self.live_run(session_ref, run)?)
         };
         let pause = live.filter(|live| live.paused);
+        let plan_wait = pause
+            .as_ref()
+            .filter(|_| run.plan_pause().is_some())
+            .and_then(|pause| pause.awaits.clone());
         let state = if pause.is_some() {
             "paused"
         } else if run.state == "pending" {
@@ -4146,11 +4126,7 @@ impl Runner {
         if let Some(error) = run.run_error() {
             result = result.with_error(error);
         }
-        if let Some(wait) = run
-            .plan_pause()
-            .map(|plan| plan.awaits())
-            .or_else(|| run.ending_awaits(self.now()))
-        {
+        if let Some(wait) = plan_wait.or_else(|| run.ending_awaits(self.now())) {
             result = result.with_awaits(wait);
         }
         let facts = self.run_facts(session_ref, session, &run.run_id)?;
