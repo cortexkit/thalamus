@@ -28,10 +28,10 @@ path = "../../crates/thalamus-harness-module/tests/support/native_fixture.rs"
 thalamus-harness-module = { path = "../../crates/thalamus-harness-module", features = ["test-support", "runner-crash-hooks"] }
 # The probe builds the shipping harness entry point, which installs the TLS provider.
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum"] }
-subc-protocol = "=0.40.17"
+subc-protocol = "=0.40.19"
 subc-transport = "=0.20.4"
-subc-os = "=0.1.95"
-subc-client-rs = "=0.52.34"
+subc-os = "=0.1.96"
+subc-client-rs = "=0.52.36"
 cortexkit-role-tool-provider = "=0.15.45"
 serde_json = "1"
 base64 = "0.22"
@@ -40,8 +40,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-uti
 
 [dev-dependencies]
 cortexkit-role-compaction = "=0.5.7"
-cortexkit-role-llm-runner-conformance = "=0.19.97"
-cortexkit-role-llm-runner = "=0.10.92"
+cortexkit-role-llm-runner-conformance = "=0.19.98"
+cortexkit-role-llm-runner = "=0.10.93"
 cortexkit-role-harness = "=0.1.1"
 cortexkit-usage-steps = "=0.2.13"
 thalamus-harness-opencode = { path = "../../crates/thalamus-harness-opencode" }
@@ -54,7 +54,7 @@ tiny_http = "0.12"
 rusqlite = { version = "0.43", features = ["bundled"] }
 # The live compaction probe's private bus and its observer.
 cortexkit-bus-testkit = "=0.16.6"
-subc-client-rs = "=0.52.34"
+subc-client-rs = "=0.52.36"
 async-nats = "=0.50.0"
 nkeys = "=0.4.5"
 futures-util = "0.3"

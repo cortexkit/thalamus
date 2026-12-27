@@ -123,9 +123,9 @@ pub const COMMANDS: &[HelpCommand] = &[
         name: thalamus_high_water::restore_install::command::RESTORE,
         summary: "Take the chats of a backup into use, or go back to those from before (offline).",
         synopsis: &[
-            "restore --here [--json] [--into <dir>]",
-            "restore <folder> [--check] [--json] [--replace] [--into <dir>]",
-            "restore --undo <undo folder> [--json] [--into <dir>]",
+            "restore --here [--json] [--run <id> | --into <dir>]",
+            "restore <folder> [--check] [--json] [--run <id> | [--replace] [--into <dir>]]",
+            "restore --undo <undo folder> [--json] [--run <id> | --into <dir>]",
         ],
         options: &[
             HelpOption { spec: "<folder>", description: "The folder that Backup and Restore put this module's part of a backup into. Stop the module first." },
@@ -135,6 +135,7 @@ pub const COMMANDS: &[HelpCommand] = &[
             HelpOption { spec: "--undo <undo folder>", description: "Go back: put the chats and files of that undo folder in place again. What is there now moves to an undo folder of its own." },
             HelpOption { spec: "--json", description: "Print progress lines while it works, then the answer as one JSON object on the last line." },
             HelpOption { spec: "--into <dir>", description: "The live data directory (defaults to the module's data directory)." },
+            HelpOption { spec: "--run <id>", description: "The restore run of the CortexKit service that this step belongs to. The service then says which folders count and where the data lies." },
             HELP_FLAG,
         ],
         subcommands: &[],

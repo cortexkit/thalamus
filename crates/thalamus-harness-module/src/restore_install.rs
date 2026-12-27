@@ -94,7 +94,29 @@ pub(crate) fn module(default_dir: PathBuf) -> Module<'static> {
                 .collect(),
         }),
         closed_history_local: CLOSED_HISTORY_LOCAL,
+        ask_run: Some(&ask_run),
     }
+}
+
+/// How long the service may take to answer about a restore run, over all tries.
+const RUN_ANSWER: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Ask the service about a restore run, over a connection of this program's own: the module
+/// is stopped meanwhile.
+fn ask_run(run: &str) -> Result<serde_json::Value, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| error.to_string())?;
+    runtime.block_on(async {
+        let service = subc_client_rs::SubcConsumer::connect_default_local(Default::default())
+            .await
+            .map_err(|error| error.to_string())?;
+        service
+            .restore_run(run, RUN_ANSWER)
+            .await
+            .map_err(|error| error.to_string())
+    })
 }
 
 fn carry_chats(

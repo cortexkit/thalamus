@@ -31,6 +31,9 @@ const POINTER_FORMAT: &str = "restore-external-undo/v1";
 pub(super) const PLACED_FILE: &str = "PLACED";
 /// What an undo folder says once its files went back.
 pub(super) const UNDONE_FILE: &str = "UNDONE";
+/// The folder in a caller's undo folder for the files that an undo takes back: what the
+/// module had after the restore. The caller keeps and deletes both together.
+pub(super) const TAKEN_BACK_DIR: &str = "taken-back";
 const FORMAT: &str = "restore-undo/v1";
 
 /// Everything in the live directory that belongs to the store and may be exchanged.
@@ -351,7 +354,7 @@ struct Pointer {
     path: PathBuf,
 }
 
-fn same_path(a: &Path, b: &Path) -> bool {
+pub(super) fn same_path(a: &Path, b: &Path) -> bool {
     match (a.canonicalize(), b.canonicalize()) {
         (Ok(a), Ok(b)) => a == b,
         _ => std::path::absolute(a).ok() == std::path::absolute(b).ok(),
@@ -414,6 +417,35 @@ pub(super) fn note_lost_external(dir: &Path, named: &Path, detail: &str) {
         },
         dir.display()
     );
+}
+
+/// Whether `name` may be in a caller's undo folder that holds nothing of an exchange any
+/// more: what an earlier placement and its undo leave there.
+pub(super) fn is_left_over(name: &std::ffi::OsStr) -> bool {
+    name == CALLER_FILE
+        || name == UNDONE_FILE
+        || name
+            .to_str()
+            .is_some_and(|name| name.starts_with(TAKEN_BACK_DIR))
+}
+
+/// A `taken-back` folder of `folder` that holds nothing yet. What an earlier undo put there
+/// keeps its files under the next free name, since an undo throws nothing away.
+pub(super) fn taken_back(folder: &Path) -> Result<PathBuf, Refusal> {
+    let place = folder.join(TAKEN_BACK_DIR);
+    if present(&place) {
+        if fs::read_dir(&place)?.next().is_none() {
+            return Ok(place);
+        }
+        let aside = (1u32..)
+            .map(|n| folder.join(format!("{TAKEN_BACK_DIR}-{n}")))
+            .find(|aside| !present(aside))
+            .expect("an unbounded range always yields");
+        fs::rename(&place, aside)?;
+    }
+    super::create_private_dir(&place)?;
+    sync_dir(folder)?;
+    Ok(place)
 }
 
 /// The undo folders of exchanges that stopped part-way, oldest first.

@@ -39,6 +39,13 @@ ck-thalamus-harness restore --here [--json]
 ck-thalamus-harness restore --undo <undo folder> [--json]
 ```
 
+`ck restore` brings a whole computer back and calls each of the three with `--run <id>`. The
+command then asks the service about that run (`restore.run`) and acts only in its own step:
+the phase, the backup's folder with the digest of its `restore.json`, and the undo folder
+have to be the ones the service names, and the data lies where the service says. Any other
+answer, or none, refuses with `run_unknown` and changes nothing. `--into` and `--replace` are
+for a restore by hand.
+
 `<folder>` is where Engram restored this module's entries of the backup. Its
 `restore.json` says where each entry is; without that file each one is in the folder of
 its name: `thalamus-harness_store`, `_removals`, `_closed-history` and `_payer`. The copies
@@ -65,13 +72,14 @@ real run settles that. (Codes in this section are the JSON codes of `restore`.)
 service's making on the data folder's disk, not a link. When it is there, what the
 restore replaces goes into that folder and `incoming` is staged inside it instead of
 making a folder under `restore-undo/`; the answer's `undo` names it. If it isn't
-absolute, isn't a folder, isn't empty or is a link, the description is refused
-(`folder_unreadable`). `restore_run`, `to` and other members the command doesn't know
+absolute, isn't a folder, holds files or is a link, the description is refused
+(`folder_unreadable`). After an undo the same folder can be named again for the next try. `restore_run`, `to` and other members the command doesn't know
 are passed over, but an `id` or a `path` named twice (also for an entry that isn't
 ours, or one path inside another) refuses the description.
 
 `--undo` puts the files of an undo folder back and moves what is there now into an undo
-folder of its own, for a module that isn't well after a restore. It never opens the
+folder of its own, for a module that isn't well after a restore. For a caller-named folder
+that is `taken-back/` inside it; one from an earlier try keeps its files as `taken-back-1`. It never opens the
 store files that are currently in the data folder (the module may have converted them).
 For our own undo folders it has the guards of before: it refuses a folder that isn't
 an undo folder of this data directory (`undo_folder_unknown`), one whose files went

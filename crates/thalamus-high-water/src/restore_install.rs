@@ -56,6 +56,7 @@ use std::sync::Arc;
 pub mod command;
 mod placing;
 pub mod progress;
+mod service_run;
 
 #[cfg(test)]
 #[path = "restore_install/restore_contract_tests.rs"]
@@ -177,6 +178,10 @@ pub struct Module<'a> {
     /// The folders at the top of [`CLOSED_HISTORY`] that belong to the computer they were
     /// written on, and are never taken from a backup.
     pub closed_history_local: &'a [&'a str],
+    /// Ask the service about a restore run (`restore.run`). Answers its reply, or why there
+    /// is none. `None` refuses every call with `--run`.
+    #[allow(clippy::type_complexity)]
+    pub ask_run: Option<&'a dyn Fn(&str) -> Result<serde_json::Value, String>>,
 }
 
 /// Counts the chats in a store opened read-only, also one of an older schema. The second
@@ -314,8 +319,8 @@ pub enum Refusal {
         recorded: u64,
         readable: u64,
     },
-    /// `--run` was passed, which asks the service about a run this build cannot ask yet.
-    RunUnknown,
+    /// `--run` was passed, and the service didn't confirm that this step may act now.
+    RunUnknown(String),
     /// The copy has applied more journaled removals than the live journal holds: it
     /// is newer than the journal beside the live store, so that journal cannot be the
     /// one the copy was written with.
@@ -391,7 +396,7 @@ impl Refusal {
             Self::StoreBeforeSquashPoint(_) => "store_before_squash_point",
             Self::NamespaceAhead { .. } => "namespace-ahead",
             Self::FormatAhead { .. } => "format-ahead",
-            Self::RunUnknown => "run_unknown",
+            Self::RunUnknown(_) => "run_unknown",
             Self::CopyAheadOfRemovals { .. } => "copy-ahead-of-removals",
             Self::RemovalsJournalMissing { .. } => "removals-journal-missing",
             Self::RemovalsJournalUnreadable(_) => "removals-journal-unreadable",
@@ -443,10 +448,9 @@ impl fmt::Display for Refusal {
                 f,
                 "format {name} is at version {recorded}, but this binary reads up to {readable}"
             ),
-            Self::RunUnknown => write!(
-                f,
-                "this program cannot ask the service about a restore run yet"
-            ),
+            Self::RunUnknown(detail) => {
+                write!(f, "the service didn't confirm this restore run: {detail}")
+            }
             Self::CopyAheadOfRemovals { journal_seq, copy_seq } => write!(
                 f,
                 "the restored file has applied removal record {copy_seq}, but the live removals journal ends at record {journal_seq}; the journal beside the live store is older than the copy"
@@ -771,6 +775,7 @@ fn run(
     let undo = match caller_undo {
         Some(folder) => {
             validate_caller_undo(folder)?;
+            validate_unused_undo(folder)?;
             folder.to_path_buf()
         }
         None => create_undo_dir(dir)?,
@@ -879,6 +884,11 @@ fn run(
     plan.kept_for = found.id.map(|(id, _)| id).filter(|_| !scope.whole);
     if let Some(folder) = caller_undo {
         placing::write_caller(folder)?;
+        // From here on the folder holds files again.
+        match fs::remove_file(folder.join(placing::UNDONE_FILE)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+            _ => sync_dir(folder)?,
+        }
         placing::write_pointer(dir, folder)?;
     }
     let exchanged = placing::place(dir, &undo, &plan, fault);
@@ -1092,7 +1102,7 @@ fn undo_external(
 ) -> Result<UndoOutcome, Refusal> {
     // Other interrupted exchanges settle under the lease; `folder` is read below in
     // the exact state the cut left it in.
-    placing::recover(module.binary, dir, Some(folder))?;
+    let completed = placing::recover(module.binary, dir, Some(folder))?;
     let meta =
         fs::symlink_metadata(folder).map_err(|_| Refusal::UndoFolderUnknown(folder.into()))?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -1102,6 +1112,18 @@ fn undo_external(
         true => count_chats(module, open_read_only(path), false),
         false => Some(0),
     };
+    // An undo of this folder was cut off right after its last rename: it is done.
+    let done = completed.into_iter().find(|(_, plan)| {
+        plan.takes_back
+            .as_deref()
+            .is_some_and(|takes| placing::same_path(Path::new(takes), folder))
+    });
+    if let Some((own, plan)) = done {
+        seen.comes_back = count(&dir.join(STORE_FILE));
+        seen.here_now = None;
+        seen.needs_bytes = Some(0);
+        return Ok(UndoOutcome::Undone(placed(dir, own, plan, None)));
+    }
 
     if placing::present(&folder.join(PLACING_FILE)) {
         let plan = placing::read(&folder.join(PLACING_FILE))?;
@@ -1134,15 +1156,34 @@ fn undo_external(
         seen.comes_back = count(&folder.join(STORE_FILE));
         seen.here_now = None;
         seen.needs_bytes = Some(0);
-        let undo = create_undo_dir(dir)?;
+        let own = placing::is_caller_undo(folder);
+        let undo = if own {
+            placing::taken_back(folder)?
+        } else {
+            create_undo_dir(dir)?
+        };
         let leaving: Vec<&str> = earlier.names.iter().map(String::as_str).collect();
         let takes_back = std::path::absolute(folder)
             .map(|path| path.to_string_lossy().into_owned())
             .unwrap_or_else(|_| folder.to_string_lossy().into_owned());
         let mut plan = placing::Plan::new(dir, &leaving, folder, Some(takes_back));
         plan.kept_for = kept_for;
-        placing::place(dir, &undo, &plan, fault)?;
-        placing::clear_pointer_for(dir, folder);
+        if own {
+            // It lies outside the data folder, where a start wouldn't find a cut-off undo.
+            placing::write_pointer(dir, &undo)?;
+        }
+        let exchanged = placing::place(dir, &undo, &plan, fault);
+        match &exchanged {
+            Ok(())
+            | Err(Refusal::PlaceFailed {
+                rolled_back: true, ..
+            }) => {
+                placing::clear_pointer_for(dir, folder);
+                placing::clear_pointer_for(dir, &undo);
+            }
+            Err(_) => {}
+        }
+        exchanged?;
         return Ok(UndoOutcome::Undone(placed(dir, undo, plan, None)));
     }
 
@@ -1150,10 +1191,7 @@ fn undo_external(
     // Only our own marker and staging names may be present.
     for entry in fs::read_dir(folder)? {
         let name = entry?.file_name();
-        if name != OsStr::new(placing::INCOMING_DIR)
-            && name != OsStr::new(placing::CALLER_FILE)
-            && name != OsStr::new(placing::UNDONE_FILE)
-        {
+        if name != OsStr::new(placing::INCOMING_DIR) && !placing::is_left_over(&name) {
             return Err(Refusal::UndoFolderUnknown(folder.into()));
         }
     }
@@ -1165,7 +1203,7 @@ fn undo_external(
     Ok(UndoOutcome::Nothing)
 }
 
-/// A caller's undo folder must be an absolute, empty, real directory (not a link).
+/// A caller's undo folder must be an absolute path of a real directory, not of a link.
 pub(crate) fn validate_caller_undo(path: &Path) -> Result<(), Refusal> {
     let unreadable = |why: String| {
         Refusal::BackupDescriptionUnreadable(format!("the undo folder {} {why}", path.display()))
@@ -1181,14 +1219,24 @@ pub(crate) fn validate_caller_undo(path: &Path) -> Result<(), Refusal> {
     if !meta.is_dir() {
         return Err(unreadable("is not a folder".into()));
     }
-    match fs::read_dir(path)
-        .map_err(|error| unreadable(format!("cannot be read: {error}")))?
-        .next()
-    {
-        None => Ok(()),
-        Some(Ok(_)) => Err(unreadable("is not empty".into())),
-        Some(Err(error)) => Err(unreadable(format!("cannot be read: {error}"))),
+    Ok(())
+}
+
+/// A caller's undo folder must hold no files that a placement replaced. After an undo the
+/// same folder is named again for the next try, so what that undo left there is no reason to
+/// refuse.
+fn validate_unused_undo(path: &Path) -> Result<(), Refusal> {
+    let unreadable = |why: String| {
+        Refusal::BackupDescriptionUnreadable(format!("the undo folder {} {why}", path.display()))
+    };
+    let failed = |error: std::io::Error| unreadable(format!("cannot be read: {error}"));
+    for entry in fs::read_dir(path).map_err(failed)? {
+        let name = entry.map_err(failed)?.file_name();
+        if !placing::is_left_over(&name) {
+            return Err(unreadable("is not empty".into()));
+        }
     }
+    Ok(())
 }
 
 fn descriptor(

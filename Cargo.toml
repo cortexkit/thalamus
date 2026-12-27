@@ -72,19 +72,21 @@ repository = "https://github.com/cortexkit/thalamus"
 # tree hash at the old and new revs rather than the full tree, since the consumed
 # code can be identical while docs differ.
 #
-subc-protocol = "=0.40.17"
+subc-protocol = "=0.40.19"
 subc-transport = "=0.20.4"
-subc-client-rs = "=0.52.34"
-subc-config = "=0.2.18"
+subc-client-rs = "=0.52.36"
+subc-config = "=0.2.19"
 subc-jsonc = "=0.1.8"
-subc-os = "=0.1.95"
+subc-os = "=0.1.96"
 cortexkit-role-tool-provider = "=0.15.45"
+# The documents and answers of `restore`, shared with `ck` and the backup service.
+cortexkit-restore = "=0.1.5"
 cortexkit-role-step-transform-provider = "=0.6.4"
 cortexkit-role-agent-data = "=0.5.4"
 # The Claude Code gateway uses this protocol to serve history reads with message tags
 # it assigns.
 # `saved-output-files`: the writer of the files that keep a cut tool result whole.
-cortexkit-role-llm-runner = { version = "=0.10.92", features = ["saved-output-files", "causes"] }
+cortexkit-role-llm-runner = { version = "=0.10.93", features = ["saved-output-files", "causes"] }
 cortexkit-role-budget = "=0.1.20"
 fusiform-protocol = "=0.110.0"
 # The daemon's own project-root canonicalization: the spelling every route bind presents.
@@ -184,7 +186,7 @@ rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", 
 # where the workflow disagrees with this table, or where the daemon source at this
 # commit lacks a linked subc crate or declares an older version of it than Cargo.lock.
 #
-# The daemon at this commit is subc-daemon 0.76.1. Since 0.41.0 it carries a module's
+# The daemon at this commit is subc-daemon 0.77.2. Since 0.41.0 it carries a module's
 # containment (its process group and the hosted processes in it)
 # across a restart when `subc.jsonc` sets `carry_containment` for it, and sends
 # `module.draining {reason, deadline_ms}` before every stop. The module's own
@@ -202,8 +204,8 @@ rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", 
 # before the containment change is placed.
 [workspace.metadata.subc-test-daemon]
 repository = "cortexkit/subconscious"
-rev = "d6e9ee41efe609c0f31dba075886ba8c8d0d4e84"
-subc-daemon = "0.76.1"
+rev = "18edc02a62d05787d4e51f7cd80899f99e5a3cdc"
+subc-daemon = "0.77.2"
 
 # The production build this line's first card (a staged executable/configuration
 # deployment) rolls back to. Update when production moves; the ancestry boundary,

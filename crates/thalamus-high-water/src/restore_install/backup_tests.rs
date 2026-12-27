@@ -746,9 +746,13 @@ fn a_caller_undo_folder_works_twice_and_our_own_refuses_the_second_time() {
     .unwrap();
     assert!(matches!(again, restore_install::UndoOutcome::Nothing));
 
-    // `back.undo` is one of our own folders: a first undo of it works, a second refuses.
-    go_back(&new, &back.undo, Fault::None).unwrap();
-    let used = go_back(&new, &back.undo, Fault::None).unwrap_err();
+    // What the undo took back lies beside it, and can be put in place once more.
+    assert_eq!(back.undo, caller_undo.join("taken-back"));
+    let own = go_back(&new, &back.undo, Fault::None).unwrap().undo;
+    assert_eq!(whose(&new), owned(&["a", "b", "x"], "old"));
+    // That one made a folder of our own: a first undo of it works, a second refuses.
+    go_back(&new, &own, Fault::None).unwrap();
+    let used = go_back(&new, &own, Fault::None).unwrap_err();
     assert_eq!(used.code(), "undo-folder-used");
 }
 
@@ -871,3 +875,6 @@ fn undo_does_not_open_the_files_currently_in_the_data_folder() {
         );
     }
 }
+
+#[path = "run_tests.rs"]
+mod run;

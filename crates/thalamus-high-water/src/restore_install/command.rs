@@ -65,6 +65,10 @@ struct Computer {
 struct Entry {
     id: String,
     path: String,
+    /// What the entry becomes in the data folder: `file` for a folder with one file of any
+    /// name, `folder` for a folder with everything in it. Older descriptions don't say.
+    #[serde(default)]
+    to_is: Option<String>,
     #[serde(default)]
     formats: Option<BTreeMap<String, u64>>,
     #[serde(default)]
@@ -81,7 +85,7 @@ struct Located {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Asked {
+pub(super) enum Asked {
     TakeOver {
         folder: PathBuf,
         replace: bool,
@@ -95,6 +99,8 @@ enum Asked {
 struct Parsed {
     asked: Asked,
     into: PathBuf,
+    /// The restore run of the service that this call belongs to. Without one it is a
+    /// restore by hand.
     run: Option<String>,
 }
 
@@ -164,6 +170,12 @@ fn parse(args: Vec<OsString>, default_dir: &Path) -> Result<Parsed, Refusal> {
             (None, None) => return usage("the backup's folder is required"),
         }
     };
+    if run.is_some() && into.is_some() {
+        return usage("--into goes only with a restore by hand; a run says where the data lies");
+    }
+    if run.is_some() && matches!(asked, Asked::TakeOver { replace: true, .. }) {
+        return usage("--replace goes only with a restore by hand");
+    }
     Ok(Parsed {
         asked,
         into: into.unwrap_or_else(|| default_dir.to_path_buf()),
@@ -184,7 +196,7 @@ pub fn run(
     let args: Vec<OsString> = args.into_iter().collect();
     let as_json = args.iter().any(|arg| arg == "--json");
     let mut seen = Seen::default();
-    let parsed = match parse(args, &module.default_dir) {
+    let mut parsed = match parse(args, &module.default_dir) {
         Ok(parsed) => parsed,
         Err(refusal) => {
             eprintln!(
@@ -196,11 +208,21 @@ pub fn run(
             return 2;
         }
     };
-    if parsed.run.is_some() {
-        // Asking the service about a run arrives with the shared restore crate.
-        // Until then a call that names a run refuses without touching files.
-        refused(module, &Refusal::RunUnknown, &seen, as_json);
-        return 1;
+    // The undo folder of the service's step, which counts and not the document's.
+    let mut undo_of_run = None;
+    if let Some(run) = &parsed.run {
+        match super::service_run::allowed(module, run, &parsed.asked) {
+            Ok(allowed) => {
+                if let Some(data) = allowed.data {
+                    parsed.into = data;
+                }
+                undo_of_run = allowed.undo;
+            }
+            Err(refusal) => {
+                refused(module, &refusal, &seen, as_json);
+                return 1;
+            }
+        }
     }
     let reporter = if as_json {
         super::progress::json_lines()
@@ -258,6 +280,9 @@ pub fn run(
                 computer = located.computer.take();
                 located.backup.replace = *replace;
                 located.backup.check = *check;
+                if undo_of_run.is_some() {
+                    located.backup.undo_dir = undo_of_run.take();
+                }
                 let request = Request {
                     scratch: located.store,
                     into: parsed.into.clone(),
@@ -482,14 +507,23 @@ fn locate(module: &Module<'_>, entries: &Entries<'_>, folder: &Path) -> Result<L
     let entry = |id: &str| Ok::<_, Refusal>(entry_path(id)?.filter(|path| path.exists()));
     let missing =
         |what: &str| Refusal::BackupWithoutStore(format!("{} has no {what}", folder.display()));
-    let store = entry(entries.store)?.ok_or_else(|| missing(entries.store))?;
-    let store = database(&store, STORE_FILE)?.ok_or_else(|| missing(STORE_FILE))?;
-    let payer = match entry(entries.payer)? {
-        Some(path) => {
-            Some(database(&path, super::PAYER_FILE)?.ok_or_else(|| missing(super::PAYER_FILE))?)
-        }
-        None => None,
+    let is_file = |id: &str| {
+        description.as_ref().is_some_and(|description| {
+            let mut entries = description.entries.iter();
+            entries.any(|entry| entry.id == id && entry.to_is.as_deref() == Some("file"))
+        })
     };
+    let one_database = |id: &str, name: &'static str| -> Result<Option<PathBuf>, Refusal> {
+        let Some(path) = entry(id)? else {
+            return Ok(None);
+        };
+        if is_file(id) && path.is_dir() {
+            return only_file(&path).map(Some);
+        }
+        Ok(Some(database(&path, name)?.ok_or_else(|| missing(name))?))
+    };
+    let store = one_database(entries.store, STORE_FILE)?.ok_or_else(|| missing(entries.store))?;
+    let payer = one_database(entries.payer, super::PAYER_FILE)?;
     let (closed_history, missing_closed_history) = match entry_path(entries.closed_history)? {
         Some(path) => match path.metadata() {
             Ok(metadata) if metadata.is_dir() => (Some(path), None),
@@ -737,6 +771,18 @@ fn hex_of(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// The only file of an entry whose `restore.json` says `to_is: "file"`, whatever its name.
+fn only_file(entry: &Path) -> Result<PathBuf, Refusal> {
+    let mut files = fs::read_dir(entry)?;
+    match (files.next().transpose()?, files.next()) {
+        (Some(file), None) if file.file_type()?.is_file() => Ok(file.path()),
+        _ => Err(Refusal::BackupDescriptionUnreadable(format!(
+            "{} doesn't hold exactly one file",
+            entry.display()
+        ))),
+    }
+}
+
 /// The database file `name` of an entry: the entry itself, or the one below its folder.
 fn database(entry: &Path, name: &str) -> Result<Option<PathBuf>, Refusal> {
     if entry.is_file() {
@@ -788,7 +834,7 @@ impl Refusal {
             Self::NamespaceAhead { .. } | Self::FormatAhead { .. } => {
                 "The backup was made by a newer version, so update CortexKit first."
             }
-            Self::RunUnknown => "The service doesn't know this restore run.",
+            Self::RunUnknown(_) => "The CortexKit service didn't confirm this restore run.",
             Self::CopyAheadOfRemovals { .. } => {
                 "The list of deleted chats is older than the backup's chats, so a deleted one could come back."
             }
@@ -906,6 +952,7 @@ mod tests {
             check_versions: None,
             migrate: &|_| Ok(()),
             check_placement: None,
+            ask_run: None,
             removals: None,
             chats: None,
             carry: None,
@@ -1256,13 +1303,10 @@ mod tests {
         }
 
         // Bad `undo` values.
-        let non_empty = tempfile::tempdir().unwrap();
-        fs::write(non_empty.path().join("x"), b"x").unwrap();
         let file_path = root.path().join("plain-file");
         fs::write(&file_path, b"x").unwrap();
         for bad_undo in [
             json!("relative/undo"),
-            json!(non_empty.path().to_string_lossy()),
             json!(file_path.to_string_lossy()),
             json!(root.path().join("absent-undo").to_string_lossy()),
         ] {
@@ -1295,7 +1339,7 @@ mod tests {
             (Refusal::ModuleRunning("x".into()), "in_use"),
             (Refusal::HostsMayBeAlive("x".into()), "hosts_may_be_alive"),
             (Refusal::HereUnreadable("x".into()), "here_unreadable"),
-            (Refusal::RunUnknown, "run_unknown"),
+            (Refusal::RunUnknown("x".into()), "run_unknown"),
         ] {
             assert_eq!(answer_code(&refusal), expected);
         }
@@ -1355,7 +1399,7 @@ mod tests {
                 recorded: 40,
                 readable: 34,
             },
-            Refusal::RunUnknown,
+            Refusal::RunUnknown("x".into()),
         ] {
             assert!(
                 is_valid_code(&answer_code(&refusal)),

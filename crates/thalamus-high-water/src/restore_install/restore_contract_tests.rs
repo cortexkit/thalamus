@@ -47,6 +47,7 @@ fn module(default_dir: &Path) -> Module<'static> {
         check_versions: None,
         migrate: &|store| crate::restore_install::apply(&store, "demo", DEMO),
         check_placement: None,
+        ask_run: None,
         removals: Some(&REPLAY),
         chats: None,
         carry: None,

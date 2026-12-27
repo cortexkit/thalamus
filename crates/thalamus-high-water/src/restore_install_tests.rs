@@ -47,6 +47,7 @@ fn module(default_dir: &Path) -> Module<'static> {
         chains: vec![("demo".into(), 1), (crate::NAMESPACE.into(), 1)],
         migrate: &migrate,
         check_placement: None,
+        ask_run: None,
         removals: None,
         chats: None,
         carry: None,
