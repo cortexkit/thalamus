@@ -404,54 +404,122 @@ async fn start_with_thaw(
 async fn restored_move_thaw_brings_back_the_missing_harness_file_before_sending() {
     crate::runner_assembly::use_for_stand_in();
     for left in [false, true] {
-        let elsewhere = tempfile::tempdir().unwrap();
-        let file = elsewhere.path().join("streamed.jsonl");
-        let door = Arc::new(StandInDoor::uploading());
-        let old = old_computer(&file, &door).await;
-        name_agent(&old, "streamed");
-        let session = reference("streamed");
-        let cut = "0123456789abcdef0123456789abcdef";
-        let frozen = json!({"through": null, "sealed": null, "exported_to": "broca"});
-        old.store.with_conn_fenced(|tx| {
-            tx.execute("INSERT INTO runner_move_cut VALUES (?1,'[]','none')", [cut])?;
-            tx.execute("INSERT INTO runner_move_reply VALUES (?1,'harness_move.freeze',?2,'{}')",
-                [cut, &json!(session).to_string()])?;
-            if left {
-                tx.execute("INSERT INTO runner_move_freeze VALUES (?1,?2,'streamed','native-streamed')",
-                    [&session, cut])?;
-            }
-            tx.execute("INSERT INTO harness_runner_sealed_move(cut_id,move_id,source,frozen,left_at)
-                        VALUES (?1,'switch',?2,?3,?4)", rusqlite::params![cut, session, frozen.to_string(), left.then_some(1)])?;
-            Ok(())
-        }).unwrap();
-        let folder = elsewhere.path().join("restored");
-        back_up(old._dir.path(), &folder);
-        drop(old);
-        std::fs::remove_file(&file).unwrap();
-        door.keep_only_in_cloud(&session);
-        let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
-        {
-            let (_store, ledger, _) = crate::wire::open_ledger(&retention_ack(dir.path())).unwrap();
-            ledger
-                .lock()
-                .unwrap()
-                .high_water()
-                .unwrap()
-                .close()
-                .unwrap();
-        }
-        payer(dir.path());
-        assert_eq!(restore(&[folder.as_ref()], dir.path()), 0);
+        let (_elsewhere, dir, door) = restore_switch(left).await;
         let new = start_with_thaw(dir, &door, Some(left)).await;
         assert!(new
             ._dir
             .path()
             .join("chats/native-streamed.jsonl")
             .is_file());
-        assert!(!new.runner.restore_waits(&session));
+        assert!(!new.runner.restore_waits(&reference("streamed")));
         send(&new, "streamed", "after the thaw", "next").await;
         assert_eq!(handed(&new, "after the thaw"), 1);
     }
+}
+
+async fn restore_switch(left: bool) -> (tempfile::TempDir, tempfile::TempDir, Arc<StandInDoor>) {
+    let elsewhere = tempfile::tempdir().unwrap();
+    let file = elsewhere.path().join("streamed.jsonl");
+    let door = Arc::new(StandInDoor::uploading());
+    let old = old_computer(&file, &door).await;
+    name_agent(&old, "streamed");
+    let session = reference("streamed");
+    let cut = "0123456789abcdef0123456789abcdef";
+    let frozen = json!({"through": null, "sealed": null, "exported_to": "broca"});
+    old.store
+        .with_conn_fenced(|tx| {
+            tx.execute("INSERT INTO runner_move_cut VALUES (?1,'[]','none')", [cut])?;
+            tx.execute(
+                "INSERT INTO runner_move_reply VALUES (?1,'harness_move.freeze',?2,'{}')",
+                [cut, &json!(session).to_string()],
+            )?;
+            if left {
+                tx.execute(
+                    "INSERT INTO runner_move_freeze VALUES (?1,?2,'streamed','native-streamed')",
+                    [&session, cut],
+                )?;
+            }
+            tx.execute(
+                "INSERT INTO harness_runner_sealed_move(cut_id,move_id,source,frozen,left_at)
+                        VALUES (?1,'switch',?2,?3,?4)",
+                rusqlite::params![cut, session, frozen.to_string(), left.then_some(1)],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let folder = elsewhere.path().join("restored");
+    back_up(old._dir.path(), &folder);
+    drop(old);
+    std::fs::remove_file(&file).unwrap();
+    door.keep_only_in_cloud(&session);
+    let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+    {
+        let (_store, ledger, _) = crate::wire::open_ledger(&retention_ack(dir.path())).unwrap();
+        ledger
+            .lock()
+            .unwrap()
+            .high_water()
+            .unwrap()
+            .close()
+            .unwrap();
+    }
+    payer(dir.path());
+    assert_eq!(restore(&[folder.as_ref()], dir.path()), 0);
+    (elsewhere, dir, door)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restored_move_wire_starts_while_a_file_is_held() {
+    crate::runner_assembly::use_for_stand_in();
+    let (_elsewhere, dir, _door) = restore_switch(true).await;
+    let (store, ledger, root) = crate::wire::open_ledger(&retention_ack(dir.path())).unwrap();
+    let high_water = ledger.lock().unwrap().high_water().unwrap();
+    let restored = crate::agent_streams::restore_reported(high_water.report());
+    assert!(restored);
+    bring_back::prepare(&store, restored).unwrap();
+    let session = reference("streamed");
+    let summaries_owe_work = || {
+        store.with_read(|conn| conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM harness_runner_lineage l
+              JOIN harness_runner_window w USING(session_ref,lineage)
+              WHERE l.session_ref=?1 AND l.entry_count>0 AND l.projection_through IS NOT l.entry_count)",
+            [&session], |row| row.get::<_, bool>(0),
+        )).unwrap()
+    };
+    assert!(
+        summaries_owe_work(),
+        "the fenced chat needs its run summaries rebuilt"
+    );
+    let opened = crate::wire::open_runner(
+        &store,
+        &ledger,
+        &root,
+        high_water,
+        &Arc::new(crate::health::Health::default()),
+        &root.join("subc.json"),
+        None,
+        &Default::default(),
+        &crate::module_secrets::Secrets::stand_in(),
+        &crate::config::tests::at(&root),
+        &crate::harness_programs::Programs::stand_in(&root),
+        Default::default(),
+    )
+    .expect("a restored harness move must not stop the module from starting");
+    assert!(!summaries_owe_work());
+    assert!(opened.runner.has_left(&session));
+    assert!(!opened.runner.is_returning(&session));
+    let refused = store
+        .with_conn_fenced(|tx| {
+            tx.execute(
+                "UPDATE harness_runner_session SET record=record WHERE session_ref=?1",
+                [&session],
+            )
+        })
+        .unwrap_err();
+    assert!(
+        refused.to_string().contains("session_moving"),
+        "{refused:?}"
+    );
 }
 
 #[tokio::test]

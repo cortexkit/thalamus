@@ -446,11 +446,31 @@ async fn restored_move_local_source_uses_a_new_part_and_the_successor_stays_left
     .await
     .unwrap();
     let last = border_of(&fresh);
-    let read = closed_messages(&first.runner, &owner_of(&first), last).await;
-    assert_eq!(
-        read.iter().map(|row| row.1.clone()).collect::<Vec<_>>(),
-        mids(&first)[..last as usize]
-    );
+    // The source still has its native rows from ordinal 1. Unlike a newly adopted
+    // destination, it doesn't have to read those rows from the sealed files.
+    let mut read = Vec::new();
+    let mut from = Some(1);
+    while let Some(at) = from {
+        let page = dispatch(
+            &first.runner,
+            &owner_of(&first),
+            "session.read",
+            json!({"from_ordinal": at, "limit": 7, "include_sealed": true}),
+        )
+        .await
+        .unwrap();
+        for row in page["messages"].as_array().unwrap() {
+            assert_eq!(row["ordinal"], read.len() + 1, "{row}");
+            read.push(row["mid"].as_str().unwrap().to_owned());
+        }
+        from = page["next_from_ordinal"].as_u64();
+        if let Some(next) = from {
+            assert!(next > at, "{page}");
+        }
+    }
+    let expected = mids(&first);
+    assert!(read.len() as u64 >= last);
+    assert_eq!(read, expected,);
     dispatch(
         &first.runner,
         &owner_of(&first),

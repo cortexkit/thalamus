@@ -1905,7 +1905,7 @@ impl Store {
         })?;
         for (session_ref, lineage, count) in stale {
             store.with_conn_fenced(|tx| {
-                Tx {
+                let handle = Tx {
                     launch_commits: None,
                     imported: false,
                     tx,
@@ -1935,8 +1935,12 @@ impl Store {
                     hinted_session: Default::default(),
                     payer: None,
                     payer_observed: Default::default(),
-                }
-                .rebuild_projections(&lineage, count)
+                };
+                // Backup restore can reinstall move fences before the runner opens. Rebuild
+                // derived summaries without changing the saved messages or ending the move.
+                crate::agent_data::fences::lifted(tx, || {
+                    handle.rebuild_projections(&lineage, count)
+                })
             })?;
         }
         media::convert_legacy(&store)?;
