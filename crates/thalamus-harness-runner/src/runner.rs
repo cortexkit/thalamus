@@ -2736,6 +2736,7 @@ pub struct Runner {
     /// Which sessions the watcher's sweep visits on a tick ([`SweepSets`]).
     sweep_sets: Mutex<SweepSets>,
     spend_reasks: spend_resume::Reasks,
+    held_steps: spend_wait::HeldSteps,
     fork_base_reconciliation: Mutex<fork::BaseReconciliation>,
     send_gates: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub observation_errors: Mutex<BTreeMap<String, String>>,
@@ -3262,6 +3263,7 @@ impl Runner {
             sweep_cleanups: Default::default(),
             sweep_sets: Default::default(),
             spend_reasks: Default::default(),
+            held_steps: Default::default(),
             fork_base_reconciliation: Default::default(),
             send_gates: Mutex::new(BTreeMap::new()),
             observation_errors: Mutex::new(BTreeMap::new()),

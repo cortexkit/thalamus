@@ -10,8 +10,11 @@ use std::sync::atomic::Ordering;
 use std::{future::Future, time::Duration};
 use tokio::time::{sleep_until, timeout_at, Instant};
 
+mod held_step;
 #[cfg(test)]
 mod tests;
+
+pub(super) use held_step::HeldSteps;
 
 // cortexkit-role-routing 0.10.18 adds the capability and retryable refusal.
 pub(crate) const ROUTING_CAPABILITY: &str = "spend-check-wait/v1";

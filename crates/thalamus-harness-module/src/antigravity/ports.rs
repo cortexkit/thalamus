@@ -428,6 +428,11 @@ impl SpendGate for RunnerPort {
                 "spend_limit_reached",
                 "the run is waiting for spend capacity".to_owned(),
             )),
+            Answer::Unchecked => Err(Refusal::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "spend_check_unavailable",
+                "the run waits until spending limits can be checked".to_owned(),
+            )),
             Answer::Stop => Err(unavailable("no_live_run", "the Antigravity run ended")),
         }
     }

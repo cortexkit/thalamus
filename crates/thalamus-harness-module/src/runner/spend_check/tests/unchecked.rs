@@ -211,3 +211,104 @@ async fn spend_check_resumed_paid_step_keeps_its_hold_and_payer_row() {
     );
     assert!(rig.f.runner.store.next_budget_release().unwrap().is_none());
 }
+
+/// A run of Claude Code whose second step nobody can check, and that step's digest.
+async fn unchecked_step() -> (Rig, String) {
+    use crate::runner::spend_check::Answer;
+    let rig = claude_rig(true).await;
+    rig.f.runner.set_spend_check_waits(true);
+    let first = digest("first");
+    rig.claude_admit(&first, false).await;
+    let checked = rig
+        .f
+        .runner
+        .check_claude_spend(&rig.session, &rig.run, &first, Some("key-a"))
+        .await;
+    assert!(matches!(checked, Answer::Forward { .. }));
+    rig.gate_predecessor_on(1, "opus");
+    *rig.fake.budget_catalog.lock().unwrap() = BudgetCatalog::Away;
+    *rig.fake.verdict_reply.lock().unwrap() = Err(CallFailure::Unreachable);
+    (rig, digest("later"))
+}
+
+/// The limits can be checked again, and the paused run asks.
+async fn tracker_allows(rig: &Rig) {
+    *rig.fake.verdict_reply.lock().unwrap() = Ok(json!({"decision":"allow","limits":"set"}));
+    rig.f.clock.fetch_add(2_000, SeqCst);
+    rig.f.runner.schedule_spend_reask(&rig.session).unwrap();
+    settle(rig, || !rig.stored().is_spend_paused()).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn spend_check_a_short_outage_does_not_end_a_gateways_request() {
+    use crate::runner::spend_check::Answer;
+    let (rig, later) = unchecked_step().await;
+    let check = rig
+        .f
+        .runner
+        .check_claude_spend(&rig.session, &rig.run, &later, Some("key-a"));
+    let outage = async {
+        settle(&rig, || rig.stored().is_spend_paused()).await;
+        tracker_allows(&rig).await;
+        let run = rig.stored();
+        assert!(!run.is_waiting_for_restart(), "the open request goes on");
+    };
+    let (answer, ()) = tokio::join!(check, outage);
+    assert!(
+        matches!(
+            answer,
+            Answer::Forward {
+                step_token: Some(_)
+            }
+        ),
+        "{answer:?}"
+    );
+    // The program asks for its next step as usual, on the same budget.
+    rig.gate_predecessor_on(2, "opus");
+    let next = rig
+        .f
+        .runner
+        .check_claude_spend(&rig.session, &rig.run, &digest("next"), Some("key-a"))
+        .await;
+    assert!(matches!(next, Answer::Forward { .. }), "{next:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn spend_check_a_long_outage_ends_a_gateways_request() {
+    use crate::runner::spend_check::Answer;
+    let (rig, later) = unchecked_step().await;
+    let begun = tokio::time::Instant::now();
+    let answer = rig
+        .f
+        .runner
+        .check_claude_spend(&rig.session, &rig.run, &later, Some("key-a"))
+        .await;
+    assert_eq!(answer, Answer::Unchecked);
+    assert!(begun.elapsed() >= std::time::Duration::from_secs(20));
+    tracker_allows(&rig).await;
+    assert!(rig.stored().is_waiting_for_restart());
+}
+
+#[tokio::test(start_paused = true)]
+async fn spend_check_a_request_closed_during_an_outage_leaves_the_run_to_its_resume() {
+    let (rig, later) = unchecked_step().await;
+    {
+        let check = rig
+            .f
+            .runner
+            .check_claude_spend(&rig.session, &rig.run, &later, Some("key-a"));
+        let paused = settle(&rig, || rig.stored().is_spend_paused());
+        tokio::pin!(check);
+        tokio::select! {
+            biased;
+            answer = &mut check => panic!("answered during the outage: {answer:?}"),
+            () = async {
+                paused.await;
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            } => {}
+        }
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    tracker_allows(&rig).await;
+    assert!(rig.stored().is_waiting_for_restart());
+}

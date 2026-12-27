@@ -1234,10 +1234,8 @@ async fn spend_stop(
         .spend_gate(&hosted.session_ref, step.run_id, step.messages_digest, None)
         .await
     {
-        answer @ (spend_gate::Answer::Pause { .. } | spend_gate::Answer::Stop) => {
-            Some(spend_stopped(state, hosted, &answer))
-        }
-        _ => None,
+        spend_gate::Answer::Forward { .. } => None,
+        answer => Some(spend_stopped(state, hosted, &answer)),
     }
 }
 
@@ -1245,7 +1243,7 @@ async fn spend_stop(
 /// session's Claude Code, so the run's resume relaunches it on the paused step instead of
 /// leaving the old process waiting.
 fn spend_stopped(state: &State, hosted: &HostedSession, answer: &spend_gate::Answer) -> Refusal {
-    if matches!(answer, spend_gate::Answer::Pause { .. }) {
+    if !matches!(answer, spend_gate::Answer::Stop) {
         state.sessions.spend_paused(&hosted.session_ref);
     }
     Refusal::spend(answer)
@@ -2778,12 +2776,15 @@ impl Refusal {
         )
     }
 
-    /// The spending limits stopped the step: `Pause` pauses the run at a limit, `Stop`
-    /// says the run already ended. Claude Code must not retry it; the runner resumes a
+    /// The spending limits stopped the step: `Pause` pauses the run at a limit, `Unchecked`
+    /// until the limits can be checked again, `Stop` says the run already ended. Claude Code must not retry it; the runner resumes a
     /// paused run itself.
     fn spend(answer: &spend_gate::Answer) -> Self {
         let message = match answer {
             spend_gate::Answer::Stop => "run_ended: the run has ended",
+            spend_gate::Answer::Unchecked => {
+                "spend_check: the run is paused until spending limits can be checked"
+            }
             _ => "spend_limit: the run is paused at a spending limit",
         };
         Self::new(StatusCode::FORBIDDEN, "permission_error", message, false)

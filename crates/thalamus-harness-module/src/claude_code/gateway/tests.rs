@@ -3725,6 +3725,7 @@ async fn a_step_the_spending_limits_stop_is_neither_sent_nor_billed() {
             "spend_limit:",
             1,
         ),
+        (Answer::Unchecked, "spend_check:", 1),
         (Answer::Stop, "run_ended:", 0),
     ] {
         let rig = rig().await;

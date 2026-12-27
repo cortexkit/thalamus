@@ -18,8 +18,14 @@ pub use warming::WarmSpend;
 /// Only `Forward` permits forwarding a request that has a lease.
 #[derive(Debug, PartialEq)]
 pub enum Answer {
-    Forward { step_token: Option<String> },
-    Pause { spend_limit: SpendLimitReached },
+    Forward {
+        step_token: Option<String>,
+    },
+    Pause {
+        spend_limit: SpendLimitReached,
+    },
+    /// A limit may apply, and nobody can check it right now. The run is paused, as at a limit.
+    Unchecked,
     Stop,
 }
 
@@ -552,7 +558,30 @@ impl Runner {
         .map(|_| ())
     }
 
+    /// The answer for a step that a gateway is about to send. While nobody can check the
+    /// limits, the caller's request is kept for a while before the answer is `Unchecked`.
     pub async fn check_claude_spend(
+        &self,
+        session: &str,
+        run_id: &str,
+        messages_digest: &str,
+        credential_id: Option<&str>,
+    ) -> Answer {
+        loop {
+            let answer = self
+                .ask_claude_spend(session, run_id, messages_digest, credential_id)
+                .await;
+            // Without an account there is nothing to send once the limits can be checked.
+            if answer != Answer::Unchecked
+                || credential_id.is_none()
+                || !self.hold_unchecked_step(session, run_id).await
+            {
+                return answer;
+            }
+        }
+    }
+
+    async fn ask_claude_spend(
         &self,
         session: &str,
         run_id: &str,
@@ -616,6 +645,9 @@ impl Runner {
             Ok(Checked { step_token }) => Answer::Forward { step_token },
             Err(Stop::RunEnded) => Answer::Stop,
             Err(Stop::Paused(mut refusal)) => {
+                if refusal["routing_code"] == spend_wait::UNAVAILABLE {
+                    return Answer::Unchecked;
+                }
                 match serde_json::from_value(refusal["spend_limit"].take()) {
                     Ok(spend_limit) => Answer::Pause { spend_limit },
                     Err(_) => Answer::Stop,

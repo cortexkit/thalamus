@@ -282,6 +282,25 @@ impl Restart {
         }
     }
 
+    /// The allowed step's own request is still open and goes on, so the run needs no resume.
+    pub(super) fn go_on_with_held_step(&mut self) {
+        self.arm_spend_grant();
+        self.resumed();
+    }
+
+    /// Undo [`Self::go_on_with_held_step`] when nobody has used the allowance yet.
+    pub(super) fn take_back_held_step(&mut self, now: u64) -> bool {
+        let Some(grant) = self
+            .spend_grant_mut()
+            .filter(|grant| grant.armed && grant.request.is_none())
+        else {
+            return false;
+        };
+        grant.armed = false;
+        self.since_ms = Some(now);
+        true
+    }
+
     fn is_spend(&self) -> bool {
         self.kind == RestartKind::Spend
     }

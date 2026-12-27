@@ -464,31 +464,42 @@ impl Runner {
                 }
                 Ok(())
             })?,
-            Answer::Verdict(question, ordinal, placed) => self.store.write(session, |tx| {
-                if let Some(mut run) = current(tx)? {
-                    if let Some(hold) = &placed {
-                        let old = run.budget_hold.as_ref().map(|old| old.hold_id.clone());
-                        if let Some((checks, old)) = run.spend_checks.as_mut().zip(old) {
-                            checks.replace_hold(&old, &hold.hold_id);
+            Answer::Verdict(question, ordinal, placed) => {
+                let goes_on = self.store.write(session, |tx| {
+                    if let Some(mut run) = current(tx)? {
+                        if let Some(hold) = &placed {
+                            let old = run.budget_hold.as_ref().map(|old| old.hold_id.clone());
+                            if let Some((checks, old)) = run.spend_checks.as_mut().zip(old) {
+                                checks.replace_hold(&old, &hold.hold_id);
+                            }
+                            super::spend_holds::install_selection_hold(
+                                tx,
+                                &mut run,
+                                Some(hold),
+                                question.credential_id().unwrap_or_default(),
+                            )?;
                         }
-                        super::spend_holds::install_selection_hold(
-                            tx,
-                            &mut run,
-                            Some(hold),
-                            question.credential_id().unwrap_or_default(),
-                        )?;
+                        let grant = Grant::Verdict {
+                            ordinal,
+                            question: Box::new(question),
+                        };
+                        allow(&mut run, now, grant)?;
+                        let request_is_open = self.held_steps.holds(&run.run_id);
+                        if request_is_open {
+                            let restart = run.restart.as_mut().expect("allowed pause");
+                            restart.go_on_with_held_step();
+                        }
+                        tx.put_run_state(&run.run_id, &run)?;
+                        return Ok(request_is_open);
+                    } else if let Some(hold) = &placed {
+                        tx.owe_budget_release(hold, asked.scope.as_ref())?;
                     }
-                    let grant = Grant::Verdict {
-                        ordinal,
-                        question: Box::new(question),
-                    };
-                    allow(&mut run, now, grant)?;
-                    tx.put_run_state(&run.run_id, &run)?;
-                } else if let Some(hold) = &placed {
-                    tx.owe_budget_release(hold, asked.scope.as_ref())?;
+                    Ok(false)
+                })?;
+                if goes_on {
+                    self.publish_wait_status(session, None);
                 }
-                Ok(())
-            })?,
+            }
             Answer::Routing(choice) => {
                 relay.commit_reasked_choice(session, &asked.run_id, &choice, || {
                     self.store.write(session, |tx| {
@@ -531,6 +542,7 @@ impl Runner {
                 })?;
             }
         }
+        self.held_steps.wake();
         Ok(())
     }
 
