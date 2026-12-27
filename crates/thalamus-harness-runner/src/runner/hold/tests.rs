@@ -157,6 +157,22 @@ async fn hold_admission_is_owner_only_and_discovery_follows_the_switch() {
     );
 }
 
+/// No later number could wake a chat that the highest one put to sleep.
+#[tokio::test]
+async fn the_highest_revision_only_wakes_and_a_higher_one_is_refused() {
+    let chat = Chat::new(host::PI).await;
+    chat.f.runner.set_session_holds(true);
+    for (on, rev) in [(true, MAX_REV), (true, MAX_REV + 1), (false, MAX_REV + 1)] {
+        let request = json!({"on": on, "rev": rev});
+        let refusal = chat.f.call(&chat.owner, OP, request).await.unwrap_err();
+        assert_eq!(refusal.code, "invalid_params");
+        assert_eq!(refusal.detail.unwrap()["field"], "rev");
+        assert_eq!(chat.hold(true, 0).await["on"], false);
+    }
+    assert_eq!(chat.hold(true, MAX_REV - 1).await["on"], true);
+    assert_eq!(chat.hold(false, MAX_REV).await["on"], false);
+}
+
 /// An owner reads a session's hold with revision 0. Whatever its `on` says, nothing changes.
 #[tokio::test]
 async fn revision_zero_reads_the_hold_and_never_sets_one() {

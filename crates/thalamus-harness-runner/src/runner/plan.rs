@@ -19,10 +19,11 @@
 //! §3). The runner preserves the omission in the request and native-tool selection.
 //! A compaction item requires a nonempty preset. Plan identity is computed from the
 //! received object, not the fetched results.
-use super::Refusal;
-use crate::native_tools::{
-    fetch_plan_catalog as fetch_catalog, All, Allow, OpenSessionError, Provider, Selection,
+use super::{
+    unfetched::{self, Missed},
+    Refusal,
 };
+use crate::native_tools::{fetch_plan_catalog as fetch_catalog, All, Allow, Provider, Selection};
 use cortexkit_role_llm_runner::{
     baseline::{AbsentItem, Baseline, BaselineItem},
     errors,
@@ -341,7 +342,7 @@ async fn preset_less_system_text_checked(
         .map_err(|error| {
             tracing::warn!(target: "runner", ?error, provider = %first.provider,
                 "the module catalog could not be read to check system text defaults");
-            fetch_unavailable(&first.provider, "unknown_module", None)
+            unfetched::unavailable(&first.provider, "unknown_module")
         })?
         .into_iter()
         .collect();
@@ -526,57 +527,6 @@ impl PlanSpec {
     }
 }
 
-pub(super) fn fetch_unavailable(provider: &str, reason: &str, code: Option<&str>) -> Refusal {
-    let mut detail = json!({"provider": provider, "reason": reason});
-    if let Some(code) = code {
-        detail["provider_code"] = json!(code);
-    }
-    if reason == REFUSED {
-        // `fetch_unavailable` alone says that asking again helps. A refusal decides that by its
-        // own code, the provider's or the daemon's for a route that didn't open.
-        let passes = |code: &str| {
-            errors::is_retryable(code) || subc_protocol::error_codes::is_retryable_route_open(code)
-        };
-        detail["op"] = json!(cortexkit_role_tool_provider::ops::TOOL_CATALOG);
-        detail["retryable"] = json!(code.is_some_and(passes));
-    }
-    Refusal::new(
-        errors::FETCH_UNAVAILABLE,
-        "a required plan item could not be fetched",
-        Some(detail),
-    )
-}
-
-/// The reason of a fetch that its provider answered with a refusal.
-pub(super) const REFUSED: &str = "refused";
-
-/// Why one fetch failed, as `(reason, provider_code)` in the fetch-plan vocabulary.
-fn failure(error: OpenSessionError) -> (&'static str, Option<String>, Vec<Value>) {
-    match error {
-        OpenSessionError::NativePresetInvalid { .. } => {
-            (REFUSED, Some("invalid_request".into()), Vec::new())
-        }
-        OpenSessionError::ScopeNotCarrier => {
-            (REFUSED, Some("scope_not_carrier".into()), Vec::new())
-        }
-        OpenSessionError::NativeCatalogRefused { code, causes, .. } => {
-            (REFUSED, Some(code), causes)
-        }
-        // The scoped fetch reports every other failure as unavailable without saying
-        // whether the provider refused or never answered, so it is reported as the
-        // retryable case.
-        _ => ("timeout", None, Vec::new()),
-    }
-}
-
-fn fetch_failure(
-    provider: &str,
-    (reason, code, causes): (&str, Option<String>, Vec<Value>),
-) -> Refusal {
-    fetch_unavailable(provider, reason, code.as_deref())
-        .with_origin_causes(&json!({"causes": causes}), provider)
-}
-
 fn stale(differences: Vec<Value>) -> Refusal {
     Refusal::new(
         errors::PLAN_STALE,
@@ -632,11 +582,11 @@ pub(super) async fn fetch_with_refetch(
                     // The refusal names only the provider and a reason class; the
                     // underlying error goes to the log so a refused start can be traced.
                     tracing::warn!(target: "thalamus-harness.runner", module, scope = %scope.scope_ref, ?error, "a plan item's catalog fetch failed");
-                    failure(error)
+                    Missed::from_catalog(error)
                 }),
                 Err(_) => {
                     tracing::warn!(target: "thalamus-harness.runner", module, scope = %scope.scope_ref, "a plan item's catalog fetch ran past the admission deadline");
-                    Err(("timeout", None, Vec::new()))
+                    Err(Missed::timeout())
                 }
             }
         }
@@ -656,7 +606,7 @@ pub(super) async fn fetch_with_refetch(
     let mut combined = BTreeMap::new();
     for (index, item) in plan.tool_items.iter().enumerate() {
         if !modules.contains(&item.provider) {
-            return Err(fetch_unavailable(&item.provider, "unknown_module", None));
+            return Err(unfetched::unavailable(&item.provider, "unknown_module"));
         }
         let request =
             CatalogRequest::new(item.params.clone()).with_composition(plan.composition.clone());
@@ -691,7 +641,7 @@ pub(super) async fn fetch_with_refetch(
         let asked = std::time::Instant::now();
         let fetched = get(item.provider.clone(), request.clone())
             .await
-            .map_err(|error| fetch_failure(&item.provider, error))?;
+            .map_err(|missed| missed.refusal(&item.provider))?;
         tool_catalogs.push(super::tool_discovery::Catalog {
             provider: item.provider.clone(),
             request,
@@ -841,33 +791,33 @@ pub(super) async fn fetch_with_refetch(
                 let answer = if modules.contains(&item.provider) {
                     get(item.provider.clone(), request).await
                 } else {
-                    Err(("unknown_module", None, Vec::new()))
+                    Err(Missed::because("unknown_module"))
                 };
                 match answer {
                     Ok(answer) => answer.catalog.system_text,
-                    Err((reason, code, _))
-                        if item.optional && !refetch.contains(&item.provider) =>
-                    {
+                    Err(missed) if item.optional && !refetch.contains(&item.provider) => {
                         // Keep the identity but no text digest: an absent answer cannot
                         // prove that its text matches the currently applied answer.
                         rich_ui_answers.push(super::rich_ui::Answer::new(item, None, None));
                         absent.push(AbsentItem {
                             provider: item.provider.clone(),
                             kind: "system_text".into(),
-                            reason: reason.into(),
-                            provider_code: code,
+                            reason: missed.reason.into(),
+                            provider_code: missed.code,
                         });
                         continue;
                     }
-                    Err(error) => return Err(fetch_failure(&item.provider, error)),
+                    Err(missed) => return Err(missed.refusal(&item.provider)),
                 }
             }
         };
         let Some(text) = &system_text else {
-            return Err(fetch_unavailable(
+            return Err(unfetched::refused(
                 &item.provider,
-                REFUSED,
-                Some("system_text_missing"),
+                cortexkit_role_tool_provider::ops::TOOL_CATALOG,
+                "system_text_missing",
+                None,
+                None,
             ));
         };
         stamps.push((

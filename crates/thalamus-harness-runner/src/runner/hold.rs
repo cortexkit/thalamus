@@ -7,6 +7,8 @@ pub use cortexkit_role_llm_runner::ops::SESSION_HOLD as OP;
 const NOT_OWNER: &str = "not_session_owner";
 const NOT_FOUND: &str = "session_not_found";
 const REASON: &str = "session_hold";
+/// The largest whole number that every JSON reader keeps (llm-runner §9.34).
+const MAX_REV: u64 = cortexkit_causes::MAX_SAFE_INTEGER;
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub(crate) struct State {
@@ -172,6 +174,10 @@ impl Runner {
             .ok_or_else(|| "params".to_owned())
             .and_then(cortexkit_role_llm_runner::session_hold::check_request)
             .map_err(|field| Refusal::invalid(&field))?;
+        // A chat that a hold with the highest number put to sleep could never be woken.
+        if request.rev > MAX_REV || (request.on && request.rev == MAX_REV) {
+            return Err(Refusal::invalid("rev"));
+        }
         let session_ref = binding.session_ref()?;
         let guard = self.lock(&session_ref).await;
         let _move_activity =

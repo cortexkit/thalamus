@@ -197,7 +197,7 @@ fn a_refused_fetch_says_whether_asking_again_helps() {
         ("transient", true),
         ("module_reloading", true),
     ] {
-        let refusal = plan::fetch_unavailable("aft", plan::REFUSED, Some(code));
+        let refusal = unfetched::refused("aft", "tool.catalog", code, None, None);
         assert_eq!(
             refusal.detail,
             Some(
@@ -207,10 +207,24 @@ fn a_refused_fetch_says_whether_asking_again_helps() {
         );
     }
     for reason in ["timeout", "unknown_module"] {
-        let refusal = plan::fetch_unavailable("aft", reason, None);
+        let refusal = unfetched::unavailable("aft", reason);
         assert_eq!(
             refusal.detail,
             Some(json!({"provider": "aft", "reason": reason}))
         );
     }
+}
+
+#[test]
+fn a_refused_fetch_repeats_the_providers_words_up_to_a_limit() {
+    let long = "é".repeat(300);
+    let refusal = unfetched::refused("aft", "tool.catalog", "bad", Some(&long), Some("params"));
+    let detail = refusal.detail.unwrap();
+    assert_eq!(detail["message"], json!("é".repeat(256)));
+    assert_eq!(detail["message_truncated"], true);
+    assert_eq!(detail["field"], "params");
+    assert!(detail.get("field_truncated").is_none());
+    assert!(refusal.message.contains("aft") && refusal.message.contains("bad"));
+    let silent = unfetched::refused("aft", "tool.catalog", "bad", Some(""), None);
+    assert!(silent.detail.unwrap().get("message").is_none());
 }

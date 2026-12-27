@@ -3669,7 +3669,7 @@ impl Runner {
         } else {
             cortexkit_role_llm_runner::read::HeadInput::new("unknown")
         };
-        let (head, waiting, causes) = self.project_head(binding, &session_ref, &current, input)?;
+        let (head, waiting) = self.project_head(binding, &session_ref, &current, input)?;
         drop(_guard.take());
         let mut reply = json!(match self.sealed_formats(&session_ref).await {
             Some(formats) => head.with_sealed_formats(formats),
@@ -3677,9 +3677,6 @@ impl Runner {
         });
         if let Some(waiting) = waiting {
             reply[super::plan_wait::WAITING_SEND] = waiting;
-        }
-        if let Some(causes) = causes {
-            reply["last_run_causes"] = causes;
         }
         Ok(reply)
     }
@@ -3692,7 +3689,7 @@ impl Runner {
         session_ref: &str,
         session: &SessionRecord,
         input: cortexkit_role_llm_runner::read::HeadInput,
-    ) -> Result<(HeadMeta, Option<Value>, Option<Value>), Refusal> {
+    ) -> Result<(HeadMeta, Option<Value>), Refusal> {
         // The stored marker alone does not mean work is under way: an intake can be
         // queued, interrupted by a restart, or waiting for the host to be available.
         let intake = session.history_intake_open && self.intake_running(session_ref);
@@ -3782,7 +3779,6 @@ impl Runner {
         // Runs are read one at a time from the newest, so a session's long run history
         // is never loaded; only the runs still queued behind another are passed over.
         let mut before = None;
-        let mut causes = None;
         while let Some((seq, run)) = self.store.read(session_ref, |tx| {
             tx.newest_run_summary::<RunMeta>(&session.lineage, before)
         })? {
@@ -3830,12 +3826,8 @@ impl Runner {
             {
                 meta = meta.with_last_run_reply_method(method);
             }
-            if super::causes::enabled() {
-                causes = match run.error {
-                    Some(error) if error["provider_code"] == "spend_limit_reached" => None,
-                    Some(error) => error.pointer("/detail/causes").cloned(),
-                    None => run.causes,
-                };
+            if let Some(causes) = super::causes::told(run.error.as_ref(), run.causes.as_ref()) {
+                meta = meta.with_last_run_causes(causes.clone());
             }
             break;
         }
@@ -3864,7 +3856,7 @@ impl Runner {
             meta = meta.with_history_intake_running();
         }
         debug_assert!(meta.snapshot_consistent(), "{meta:?}");
-        Ok((meta, waiting, causes))
+        Ok((meta, waiting))
     }
 
     /// The model the session's next turn uses (`session.head.model`). On a harness with

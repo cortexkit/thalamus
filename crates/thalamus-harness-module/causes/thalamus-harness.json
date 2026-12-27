@@ -251,13 +251,7 @@
     {
       "code": "pi_from_npm_needed",
       "group": "not_found",
-      "about": "CortexKit uses the Pi that the person installs with npm, and there is none. The value is the command to type.",
-      "values": [
-        {
-          "name": "command",
-          "type": "name"
-        }
-      ]
+      "about": "CortexKit uses the Pi that the person installs with npm, and there is none. The words name the command to type."
     },
     {
       "code": "program_does_not_start",
@@ -552,7 +546,7 @@
     {
       "code": "version_list_old",
       "group": "connection",
-      "about": "CortexKit's list of tested versions has run out, and no newer one could be fetched. The person tries again later.",
+      "about": "CortexKit's list of tested versions has run out, and no newer one could be fetched. The value is when it ran out. The person tries again later.",
       "values": [
         {
           "name": "since",

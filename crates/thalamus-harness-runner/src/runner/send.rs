@@ -524,10 +524,12 @@ pub(super) fn launch_refusal(reply: Value, offered: &[(String, Vec<String>)]) ->
             "a plan provider's catalog was unavailable at launch",
             Some(json!({"provider": reply["module_id"], "reason": "timeout"})),
         ),
-        "native_preset_invalid" => plan::fetch_unavailable(
+        "native_preset_invalid" => unfetched::refused(
             reply["module_id"].as_str().unwrap_or_default(),
-            plan::REFUSED,
-            Some("invalid_request"),
+            cortexkit_role_tool_provider::ops::TOOL_CATALOG,
+            "invalid_request",
+            None,
+            Some("preset"),
         ),
         "native_tool_name_collision" => {
             let name = reply["name"].as_str().unwrap_or_default();

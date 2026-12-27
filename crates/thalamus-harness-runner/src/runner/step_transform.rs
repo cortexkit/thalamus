@@ -8,7 +8,7 @@
 //!
 //! A plan subscribing any other hook, or a `pre_tool` phase that asks a person, is refused by
 //! name, so a provider never believes a hook runs that this runner doesn't call.
-use super::Refusal;
+use super::{unfetched, Refusal};
 use crate::compaction::client::{self, Client};
 use crate::neutral::provider::Route;
 use cortexkit_role_llm_runner::errors;
@@ -169,7 +169,7 @@ fn declared(
     match answer {
         Ok(answer) => serde_json::from_value(answer).map(Some).map_err(|error| {
             tracing::warn!(target: "runner", %provider, %error, "a step-transform provider's declaration can't be read");
-            refused(provider, "invalid_answer", None, None)
+            unfetched::refused(provider, DECLARE_OP, unfetched::INVALID_ANSWER, None, None)
         }),
         Err(client::Error::Refused {
             code,
@@ -182,42 +182,15 @@ fn declared(
             }
             tracing::warn!(target: "runner", %provider, %code, refusal_message = %message,
                 "a step-transform provider refused its declaration");
-            let refusal = refused(provider, &code, Some(&message), field);
+            let refusal = unfetched::refused(provider, DECLARE_OP, &code, Some(&message), field);
             Err(match detail.as_ref() {
                 Some(detail) => refusal.with_origin_causes(detail, provider),
                 None => refusal,
             })
         }
-        Err(client::Error::Malformed) => Err(refused(provider, "invalid_answer", None, None)),
+        Err(client::Error::Malformed) => Err(unfetched::refused(provider, DECLARE_OP, unfetched::INVALID_ANSWER, None, None)),
         Err(_) => Err(unavailable(provider)),
     }
-}
-
-/// The most bytes of each of a provider's own words that a refusal repeats.
-const PROVIDER_TEXT_BYTES: usize = 512;
-
-/// The provider answered, and not with a declaration. The plan item could not be fetched, so
-/// the code is that of a missed fetch, with Model Runner's detail: `retryable` says whether
-/// asking the same again may help, and the rest is what the provider said.
-fn refused(provider: &str, code: &str, message: Option<&str>, field: Option<&str>) -> Refusal {
-    let mut detail = json!({"provider": provider, "reason": "refused", "op": DECLARE_OP,
-        "retryable": errors::is_retryable(code)});
-    let said = [
-        ("provider_code", Some(code)),
-        ("message", message),
-        ("field", field),
-    ];
-    for (name, text) in said {
-        let Some(text) = text else { continue };
-        let end = text.floor_char_boundary(PROVIDER_TEXT_BYTES);
-        detail[name] = json!(text[..end]);
-        if end < text.len() {
-            detail[format!("{name}_truncated")] = json!(true);
-        }
-    }
-    let code = detail["provider_code"].as_str().unwrap_or_default();
-    let sentence = format!("provider {provider} refused the fetch: {code}");
-    Refusal::new(errors::FETCH_UNAVAILABLE, &sentence, Some(detail))
 }
 
 /// A provider that can't be reached, or doesn't answer `transform.declare` in time: the step

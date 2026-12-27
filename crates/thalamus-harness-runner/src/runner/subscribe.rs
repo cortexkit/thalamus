@@ -757,7 +757,6 @@ impl Runner {
                     }
                     "run_ended" => {
                         let mut finished = json!({"type":"run_finished","run_id":event["run_id"],"reason":event.get("reason").filter(|r| !r.is_null()).unwrap_or(&event["state"])});
-                        super::causes::project_run_causes(event.get("causes"), &mut finished);
                         // A completed run has neither a wait nor a reason of its own.
                         if let Some(run_id) = event["run_id"]
                             .as_str()

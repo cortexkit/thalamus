@@ -59,7 +59,7 @@ pub(in crate::runner) fn not_delivered(
 }
 
 /// Whether `run` is the one that `send` starts, and hasn't begun.
-fn starts(run: &RunRecord, send: &SendRecord) -> bool {
+pub(super) fn starts(run: &RunRecord, send: &SendRecord) -> bool {
     run.run_id == send.run_id && run.send_id == send.send_id && run.state == "pending"
 }
 

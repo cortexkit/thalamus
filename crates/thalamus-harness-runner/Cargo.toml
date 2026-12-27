@@ -23,7 +23,7 @@ test-seams = ["dep:rustix", "dep:tracing-subscriber"]
 
 [dependencies]
 broca-protocol = { git = "https://github.com/cortexkit/broca.git", rev = "6909d6ea35af8fe1bc9afa6f2148c37898540ccb" }
-cortexkit-causes = "=0.1.1"
+cortexkit-causes = "=0.1.2"
 cortexkit-role-agent-data = { workspace = true }
 cortexkit-role-compaction = { workspace = true }
 cortexkit-tokens = { workspace = true }

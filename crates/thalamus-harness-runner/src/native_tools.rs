@@ -226,6 +226,14 @@ pub struct Registration {
     pub names: Vec<String>,
     pub dropped: Vec<String>,
 }
+/// What came with the code when a provider refused its catalog.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct CatalogRefusal {
+    pub message: Option<String>,
+    pub field: Option<String>,
+    pub causes: Vec<Value>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "error", rename_all = "snake_case")]
 pub enum OpenSessionError {
@@ -242,7 +250,7 @@ pub enum OpenSessionError {
     NativeCatalogRefused {
         module_id: String,
         code: String,
-        causes: Vec<Value>,
+        said: Box<CatalogRefusal>,
     },
     ScopeNotCarrier,
 }
@@ -1211,11 +1219,17 @@ pub(crate) async fn fetch_plan_catalog(
     // Plan admission reports the catalog's refusal by name; legacy discovery
     // keeps its existing unavailable/refused distinction.
     let wire: Value = fetch_catalog_inner(provider, module_id, bind, scope, request, true).await?;
-    let invalid = |field: &str| OpenSessionError::NativeCatalogRefused {
-        causes: Vec::new(),
+    // An answer that can't be used is a refusal by this runner. Its code is the runner's own
+    // word for that, and `field` is the member at fault, when one can be named.
+    let unusable = |field: Option<&str>| OpenSessionError::NativeCatalogRefused {
         module_id: module_id.into(),
-        code: field.into(),
+        code: crate::runner::INVALID_ANSWER.into(),
+        said: Box::new(CatalogRefusal {
+            field: field.map(str::to_owned),
+            ..CatalogRefusal::default()
+        }),
     };
+    let invalid = |field: &str| unusable(Some(field));
     // The runner owns these wire types independently of the tool-provider release.
     // Decode the new member before the older catalog type can discard it.
     let user_commands: Vec<cortexkit_role_llm_runner::user_commands::UserCommand> =
@@ -1233,12 +1247,10 @@ pub(crate) async fn fetch_plan_catalog(
         }
     }
     let catalog: CatalogAnswer = serde_json::from_value(wire).map_err(|error| {
-        // serde's message names the member it couldn't read; the refusal itself only
-        // says the catalog was unavailable.
+        // serde's message names the member it couldn't read. The refusal only says that the
+        // answer can't be read.
         tracing::warn!(target: "runner", module = module_id, error = %logged_decode_error(&error), "a tool catalog answer didn't decode");
-        OpenSessionError::NativeCatalogUnavailable {
-            module_id: module_id.into(),
-        }
+        unusable(None)
     })?;
     if catalog
         .tools
@@ -1343,11 +1355,14 @@ async fn fetch_catalog_inner<T: serde::de::DeserializeOwned>(
             Outcome::ProviderError { code, .. } if code == "scope_not_carrier" => {
                 OpenSessionError::ScopeNotCarrier
             }
-            Outcome::ProviderError { code, .. } if preserve_refusal => {
+            Outcome::ProviderError { code, message, .. } if preserve_refusal => {
                 OpenSessionError::NativeCatalogRefused {
                     module_id: module_id.into(),
                     code,
-                    causes: Vec::new(),
+                    said: Box::new(CatalogRefusal {
+                        message: Some(message),
+                        ..CatalogRefusal::default()
+                    }),
                 }
             }
             outcome => {
@@ -1398,13 +1413,17 @@ async fn fetch_catalog_answer<T: serde::de::DeserializeOwned>(
         outcome @ Outcome::ProviderError { .. } if preserve_refusal => {
             tracing::warn!(target: "runner", module = module_id, preset = request.preset.as_deref().unwrap_or("-"),
                 outcome = %logged_outcome(&outcome), "a tool catalog was refused");
-            let Outcome::ProviderError { code, detail, .. } = outcome else {
+            let Outcome::ProviderError { code, message, detail } = outcome else {
                 unreachable!("matched above")
             };
             OpenSessionError::NativeCatalogRefused {
                 module_id: module_id.into(),
                 code,
-                causes: crate::runner::causes::origin_causes(&detail, module_id),
+                said: Box::new(CatalogRefusal {
+                    message: Some(message),
+                    field: detail["field"].as_str().map(str::to_owned),
+                    causes: crate::runner::causes::origin_causes(&detail, module_id),
+                }),
             }
         }
         outcome => {

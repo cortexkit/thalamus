@@ -605,10 +605,10 @@ async fn ask(
                 Some(Reasked::Ended(error)) => Answer::Ended(error),
                 Some(Reasked::Denied(spend_limit, causes)) => {
                     let mut pause = pause.clone();
-                    if !causes.is_empty() || pause.denial.spend_limit != spend_limit {
+                    if !causes.is_empty() || pause.denial.spend_limit != *spend_limit {
                         pause.denial.causes = causes;
                     }
-                    pause.denial.spend_limit = spend_limit;
+                    pause.denial.spend_limit = *spend_limit;
                     Answer::Denied(SpendPause::Routing(pause))
                 }
                 None => Answer::None,

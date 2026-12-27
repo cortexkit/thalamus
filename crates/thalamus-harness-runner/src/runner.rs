@@ -17,6 +17,8 @@ pub mod cache_policy;
 pub use cache_policy::claude_code_marker_ttl_ms;
 pub mod catalog_trust;
 pub mod causes;
+mod unfetched;
+pub(crate) use unfetched::INVALID_ANSWER;
 pub mod connection;
 pub mod effort_catalog;
 pub mod key_providers;

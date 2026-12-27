@@ -130,24 +130,17 @@ pub(super) fn project_run_causes(causes: Option<&Value>, out: &mut Value) {
     }
 }
 
-pub(super) fn project_end_event(tx: &super::store::Tx<'_>, event: &mut Value) {
-    if enabled() {
-        if let Some(id) = event["run_id"].as_str() {
-            if let Ok(Some(run)) = tx.run_state(id) {
-                project_run_causes(run_event_causes(&run), event);
-            }
-        }
-    }
+pub(super) fn run_event_causes(run: &super::RunRecord) -> Option<&Value> {
+    told(run.error.as_ref(), run.causes.as_ref())
 }
 
-pub(super) fn run_event_causes(run: &super::RunRecord) -> Option<&Value> {
-    if !enabled() {
-        return None;
-    }
-    match &run.error {
+/// The causes that a run's answers tell: its error's own, else the ones beside its state.
+pub(super) fn told<'a>(error: Option<&'a Value>, causes: Option<&'a Value>) -> Option<&'a Value> {
+    match error {
+        _ if !enabled() => None,
         Some(error) if error["provider_code"] == "spend_limit_reached" => None,
         Some(error) => error.pointer("/detail/causes"),
-        None => run.causes.as_ref(),
+        None => causes,
     }
 }
 
