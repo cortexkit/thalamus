@@ -18,6 +18,8 @@ struct Metadata {
     route_id: String,
     account_id: String,
     credential_id: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    paid_credits: bool,
     generation: Option<u64>,
     has_provider: bool,
     catalog: Held,
@@ -48,6 +50,7 @@ impl KeptBase {
             route_id: request.route_id.clone(),
             account_id: request.account.account_id.clone(),
             credential_id: request.account.credential_id.clone(),
+            paid_credits: request.account.paid_credits,
             generation: request.generation,
             has_provider: request.has_provider,
             catalog: request.catalog.clone(),
@@ -82,6 +85,7 @@ impl ForkBase {
             account: Account {
                 account_id: saved.account_id,
                 credential_id: saved.credential_id,
+                paid_credits: saved.paid_credits,
             },
             generation: saved.generation,
             has_provider: saved.has_provider,

@@ -179,6 +179,7 @@ async fn a_request_sent_again_on_another_account_takes_that_accounts_limit() {
         .push_back(Account {
             account_id: "next".into(),
             credential_id: "next".into(),
+            paid_credits: false,
         });
     let (status, _) = fixture.generate(request("Go.", "A plan.")).await;
     assert_eq!(status, StatusCode::OK);

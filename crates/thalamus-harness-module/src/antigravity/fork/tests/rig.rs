@@ -280,6 +280,7 @@ impl Routing for Services {
         Ok(Account {
             account_id: ACCOUNT.into(),
             credential_id: CREDENTIAL.into(),
+            paid_credits: false,
         })
     }
 

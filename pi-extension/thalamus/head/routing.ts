@@ -52,7 +52,7 @@ export const MAX_DEADLINE_MS = 2000;
 // `account_selection_refused` (routing code `account_selection_unavailable`) with
 // `retry_after_secs`, and asks again after that long, instead of getting `null` and
 // sending on a login of its own.
-export type AccountRequest = { provider?: string; modelId?: string; hold_wait_max_s?: number; warm_credential?: string; candidates?: unknown; refusals?: boolean; waits_for_capacity?: boolean; waits_for_selection?: boolean; mode?: string; step?: string; request_id?: string; after?: string; exhausted?: unknown };
+export type AccountRequest = { provider?: string; modelId?: string; hold_wait_max_s?: number; warm_credential?: string; candidates?: unknown; refusals?: boolean; waits_for_capacity?: boolean; waits_for_selection?: boolean; mode?: string; step?: string; request_id?: string; after?: string; exhausted?: unknown; paid_credits?: true };
 
 function requestId(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && Buffer.byteLength(value) <= 256;
@@ -60,8 +60,9 @@ function requestId(value: unknown): value is string {
 
 function reportFields(report: unknown): unknown {
   if (!report || typeof report !== "object" || Array.isArray(report)) return report;
-  if (!("request_id" in report || "started_at_ms" in report || "observed_at_ms" in report)) return report;
+  if (!("request_id" in report || "started_at_ms" in report || "observed_at_ms" in report || "paid_credits" in report)) return report;
   const fields: Record<string, unknown> = { ...report };
+  if (fields.paid_credits !== true) delete fields.paid_credits;
   if (!requestId(fields.request_id)) delete fields.request_id;
   for (const key of ["started_at_ms", "observed_at_ms"]) {
     const value = fields[key];
@@ -279,6 +280,7 @@ export function installRouting({ session, turnNotes = () => [], planNotes = () =
                   ? { exhausted: reportFields(request.exhausted) } : {}),
               } : {}),
               ...(request?.waits_for_capacity === true ? { waits_for_capacity: true as const } : {}),
+              ...(request?.paid_credits === true ? { paid_credits: true as const } : {}),
               ...(asks && request?.waits_for_selection === true ? { waits_for_selection: true as const } : {}),
               // A main model step of the run, checked against its spending limits; a plugin
               // marks only those, never summaries or warms. `step` goes only with `refusals`.
@@ -307,7 +309,8 @@ export function installRouting({ session, turnNotes = () => [], planNotes = () =
             if (!forked && hasTiers(request?.provider) && typeof request?.modelId === "string") {
               rememberChosenTier(sessionId, request.modelId, reply!.service_tier_chosen);
             }
-            return reply!.choice!;
+            const { paid_credits, ...choice } = reply!.choice!;
+            return request?.paid_credits === true && paid_credits === true ? { ...choice, paid_credits } : choice;
           }
           return asks ? refusal(reply?.refused) : null;
         } catch {

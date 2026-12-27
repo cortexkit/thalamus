@@ -55,6 +55,9 @@ pub struct Flight {
     refusal: Mutex<Option<crate::runner::Refusal>>,
     /// The account routing admitted for the attempt.
     admission: Mutex<FlightAdmission>,
+    /// Response ids the sign-in plugin actually billed as paid. The fork reply's
+    /// response id joins it to that bill, not to the most recent routing choice.
+    pub(super) paid_billing_responses: Mutex<std::collections::BTreeSet<String>>,
     /// What the attempt's model request came to, when a host hands it in rather than the
     /// module reading it (a Pi head's extension).
     reply: Mutex<Option<super::ForkReply>>,
@@ -137,6 +140,7 @@ impl Flight {
             steps: AtomicU64::new(0),
             refusal: Mutex::new(None),
             admission: Mutex::default(),
+            paid_billing_responses: Mutex::default(),
             reply: Mutex::new(None),
             gate: tokio::sync::OnceCell::new(),
             tool_run: std::sync::OnceLock::new(),
@@ -276,7 +280,7 @@ impl Flight {
     }
 
     /// The account choice and its admission id, or a null choice when none is held.
-    pub fn routing_reply(&self) -> Value {
+    pub fn routing_reply(&self, repeats_paid_credits: bool) -> Value {
         match &self
             .admission
             .lock()
@@ -284,8 +288,7 @@ impl Flight {
             .held
         {
             Some(admitted) => json!({
-                "choice": {"account_id": admitted.account.account_id,
-                    "credential_id": admitted.account.credential_id},
+                "choice": admitted.account.plugin_choice(repeats_paid_credits),
                 "ask": admitted.admission_id,
             }),
             None => json!({"choice": null}),

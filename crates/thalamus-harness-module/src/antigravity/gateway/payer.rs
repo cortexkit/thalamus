@@ -60,6 +60,7 @@ impl Attempt {
             called: false,
             row: Row {
                 attempt_id: uuid::Uuid::new_v4().to_string(),
+                paid_credits: account.paid_credits,
                 harness: "antigravity".into(),
                 session: session.session_ref.clone(),
                 request_kind: kind.into(),

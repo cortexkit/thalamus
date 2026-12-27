@@ -465,6 +465,7 @@ fn payer_row(fork: &ForkRecord, run_id: &str, sent: &ForkSent) -> Row {
             model: &sent.model,
             credential_id: sent.credential_id.clone(),
             account_id: Some(sent.account_id.clone()),
+            paid_credits: sent.paid_credits,
             // `credential_id` is the vault's own credential id, which the Spending Tracker
             // values the call by, so Thalamus states no charge basis of its own.
             charge_basis: None,

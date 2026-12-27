@@ -177,6 +177,7 @@ impl Commit<'_> {
 pub struct Payer {
     store: Arc<SqliteStore>,
     high_water: Arc<HighWater>,
+    write_paid_credits: bool,
     pub sessions: Mutex<HashMap<String, Known>>,
     /// Held while a runner session's declaration is written, so of two writes that change
     /// its owner, the declaration of the later one is the one that stays.
@@ -220,6 +221,18 @@ impl MissingCache {
 
 impl Payer {
     #[cfg(any(test, feature = "test-seams"))]
+    pub fn open_paid_credits_for_test(
+        module_root: &std::path::Path,
+        clock: Box<dyn Fn() -> u64 + Send + Sync>,
+        declare: std::collections::BTreeSet<&'static str>,
+    ) -> Result<Self, crate::Error> {
+        let (store, high_water) = store::open_configured(&store::path(module_root), true)?;
+        let mut payer = Self::with(store, high_water, None, clock, declare);
+        payer.write_paid_credits = true;
+        Ok(payer)
+    }
+
+    #[cfg(any(test, feature = "test-seams"))]
     pub fn open(
         module_root: &std::path::Path,
         astrocyte: Option<Arc<dyn crate::compaction::client::Transport>>,
@@ -254,6 +267,7 @@ impl Payer {
         Self {
             store,
             high_water,
+            write_paid_credits: store::WRITE_PAID_CREDITS,
             sessions: Mutex::default(),
             declaring: Mutex::default(),
             dirty: AtomicBool::new(false),
@@ -545,7 +559,13 @@ impl Payer {
     /// nothing else would show it.
     pub fn insert(&self, rows: &[report::Row]) -> Result<usize, crate::Error> {
         let now = self.now();
-        let inserted = store::insert(&self.store, &self.high_water, rows, now)?;
+        let inserted = store::insert_configured(
+            &self.store,
+            &self.high_water,
+            rows,
+            now,
+            self.write_paid_credits,
+        )?;
         if !inserted.reused.is_empty() {
             let mut reused = self
                 .attempt_ids_reused

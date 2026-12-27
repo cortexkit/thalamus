@@ -2173,6 +2173,7 @@ async fn a_gateway_limit_without_a_reset_builds_the_error_without_one() {
             account: crate::routing::Choice {
                 account_id: "a".into(),
                 credential_id: "c".into(),
+                paid_credits: false,
                 method: None,
                 provider: None,
             },
@@ -2317,6 +2318,7 @@ fn limit(f: &super::super::stand_in::Fixture, session: &str) {
             account: crate::routing::Choice {
                 account_id: "a".into(),
                 credential_id: "c".into(),
+                paid_credits: false,
                 method: None,
                 provider: None,
             },

@@ -389,6 +389,7 @@ impl ToolRun {
         runner: &Runner,
         flight: &Flight,
         checked_hold: Option<&crate::routing::PlacedHold>,
+        checked_admission: Option<&str>,
     ) -> Result<Option<u64>, Refusal> {
         self.while_live(|| {
             let step = flight.steps() + 1;
@@ -396,7 +397,14 @@ impl ToolRun {
                 tx.update_fork_flight(flight, |_, record| {
                     // A host can return an unused admission while its budget check is
                     // in flight. Its allowance no longer permits another send.
-                    if checked_hold.is_some() && checked_hold != record.budget_hold.as_ref() {
+                    if (checked_hold.is_some() && checked_hold != record.budget_hold.as_ref())
+                        || checked_admission.is_some_and(|checked| {
+                            record
+                                .admission
+                                .as_ref()
+                                .is_none_or(|(id, _)| id != checked)
+                        })
+                    {
                         return Ok(false);
                     }
                     record.steps = step;

@@ -15,6 +15,8 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+#[path = "payer_queue_tests/paid_credits_sample.rs"]
+mod paid_credits_sample;
 #[path = "payer_queue_tests/runs_sample.rs"]
 mod runs_sample;
 #[path = "payer_queue_tests/spend_attribution.rs"]

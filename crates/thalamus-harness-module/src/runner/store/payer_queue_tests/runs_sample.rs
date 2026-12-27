@@ -6,7 +6,7 @@ use thalamus_harness::{
     session_events::{Harness, SessionRef},
 };
 
-fn rows(conn: &Connection, sql: &str) -> rusqlite::Result<Vec<Value>> {
+pub(super) fn rows(conn: &Connection, sql: &str) -> rusqlite::Result<Vec<Value>> {
     let mut statement = conn.prepare(sql)?;
     let names: Vec<_> = statement.column_names().map(str::to_owned).collect();
     let rows = statement.query_map([], |row| {

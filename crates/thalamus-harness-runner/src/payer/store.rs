@@ -76,20 +76,38 @@ const PAYER_CHAINS: [(&str, &[Migration], &str); 2] = [
     (RUNS_NAMESPACE, RUNS_MIGRATIONS, "payer runs schema ahead"),
 ];
 
+// Enable only after the Spending Tracker can read the payer-paid-credits-v1 samples.
+pub(super) const WRITE_PAID_CREDITS: bool = false;
+const PAID_CREDITS_CHAIN: (&str, &[Migration], &str) = (
+    "payer_paid_credits",
+    &[Migration {
+        version: 1,
+        statements: "ALTER TABLE payer_record ADD COLUMN paid_credits INTEGER CHECK (paid_credits = 1);
+ALTER TABLE payer_record ADD COLUMN provider_paid_credits INTEGER CHECK (provider_paid_credits IN (0, 1));",
+    }],
+    "payer paid credits schema ahead",
+);
+
+fn payer_chains(
+    paid_credits: bool,
+) -> impl Iterator<Item = (&'static str, &'static [Migration], &'static str)> {
+    PAYER_CHAINS
+        .into_iter()
+        .chain(paid_credits.then_some(PAID_CREDITS_CHAIN))
+}
+
 /// One number for the payer store's schema that grows with every migration: its chains'
 /// versions added up.
 pub fn schema_number() -> u32 {
-    PAYER_CHAINS
-        .iter()
+    payer_chains(WRITE_PAID_CREDITS)
         .filter_map(|(_, chain, _)| Some(chain.last()?.version))
         .sum()
 }
 
 /// Highest supported versions for the chains applied when the payer store opens.
 pub fn chain_versions() -> impl Iterator<Item = (&'static str, u32)> {
-    PAYER_CHAINS
+    payer_chains(WRITE_PAID_CREDITS)
         .map(|(name, chain, _)| (name, chain))
-        .into_iter()
         .chain([
             (
                 crate::fact_events::NAMESPACE,
@@ -130,6 +148,13 @@ pub fn path(module_root: &Path) -> std::path::PathBuf {
 /// A restore of an older copy gives the store a new incarnation, so Astrocyte reads it
 /// again from the lowest `seq` instead of skipping the rows the copy reuses numbers for.
 pub fn open(path: &Path) -> Result<(Arc<SqliteStore>, Arc<HighWater>), crate::Error> {
+    open_configured(path, WRITE_PAID_CREDITS)
+}
+
+pub(super) fn open_configured(
+    path: &Path,
+    paid_credits: bool,
+) -> Result<(Arc<SqliteStore>, Arc<HighWater>), crate::Error> {
     let directory = path.parent().ok_or("payer store path has no parent")?;
     #[cfg(unix)]
     std::fs::create_dir_all(directory)?;
@@ -152,7 +177,7 @@ pub fn open(path: &Path) -> Result<(Arc<SqliteStore>, Arc<HighWater>), crate::Er
         },
     })?);
     crate::removals::flush_checkpoints_fully(&store)?;
-    for (name, chain, refused) in PAYER_CHAINS {
+    for (name, chain, refused) in payer_chains(paid_credits) {
         if store.migrate(name, chain)?.store_ahead() {
             return Err(refused.into());
         }
@@ -282,6 +307,16 @@ pub fn insert(
     rows: &[Row],
     now_ms: u64,
 ) -> Result<Inserted, crate::Error> {
+    insert_configured(store, high_water, rows, now_ms, WRITE_PAID_CREDITS)
+}
+
+pub(super) fn insert_configured(
+    store: &SqliteStore,
+    high_water: &HighWater,
+    rows: &[Row],
+    now_ms: u64,
+    paid_credits: bool,
+) -> Result<Inserted, crate::Error> {
     let mut failure = None;
     let mut reused = Vec::new();
     let written = store.with_conn_fenced(|tx| {
@@ -318,6 +353,11 @@ pub fn insert(
             written += new;
             if new == 0 {
                 reused.extend(other_request(tx, row)?);
+            } else if paid_credits && row.paid_credits {
+                tx.execute(
+                    "UPDATE payer_record SET paid_credits=1 WHERE seq=?1",
+                    [tx.last_insert_rowid()],
+                )?;
             }
         }
         if written > 0 {

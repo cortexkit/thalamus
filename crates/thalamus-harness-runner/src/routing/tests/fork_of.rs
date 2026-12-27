@@ -154,6 +154,7 @@ async fn fork_of_falls_back_to_identical_legacy_bytes_without_a_resolvable_paren
         let account = Choice {
             account_id: "a".into(),
             credential_id: "c".into(),
+            paid_credits: false,
             method: None,
             provider: None,
         };

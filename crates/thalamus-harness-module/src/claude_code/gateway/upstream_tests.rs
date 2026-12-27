@@ -254,6 +254,7 @@ mod gateways {
                     crate::routing::Choice {
                         account_id: "acct-1".into(),
                         credential_id: ONE.into(),
+                        paid_credits: false,
                         method: None,
                         provider: None,
                     }

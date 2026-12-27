@@ -918,14 +918,16 @@ async fn a_forks_files_are_erased_only_in_the_modules_folder() {
 /// After a restart of the module, the account of a head that hasn't run since isn't known.
 /// Routing is asked all the same: without an answer the plugin would take a sign-in of its own.
 #[tokio::test]
-async fn a_fork_without_a_known_account_goes_out_on_the_one_routing_names() {
+async fn a_fork_without_a_known_account_keeps_the_choice_and_paid_credits_routing_names() {
     let f = crate::runner::stand_in::fixture();
     let forks = Arc::new(super::stand_in::StandInForks::default());
     assert!(f.host.forks.set(forks).is_ok());
     let (f, _owner, reference) = forkable_with(f, json!(["prefrontal-core"])).await;
     let fake = crate::routing::tests::Fake::new();
-    *fake.answer.lock().unwrap() =
-        Ok(json!({"account": {"account_id": "a", "credential_id": "c"}}));
+    *fake.answer.lock().unwrap() = Ok(json!({
+        "account": {"account_id": "a", "credential_id": "c"},
+        "paid_credits": true,
+    }));
     f.runner
         .set_routing(crate::routing::Relay::new(fake.clone()));
     let flight = |model: Value| {
@@ -950,7 +952,22 @@ async fn a_fork_without_a_known_account_goes_out_on_the_one_routing_names() {
     };
     let known = flight(json!({"providerID": "anthropic", "id": "opus"}));
     f.runner.fork_admit(&known).await.unwrap();
-    assert_eq!(known.routing_reply()["choice"]["account_id"], "a");
+    assert_eq!(known.routing_reply(false)["choice"]["account_id"], "a");
+    assert!(known.routing_reply(false)["choice"]
+        .get("paid_credits")
+        .is_none());
+    assert_eq!(known.routing_reply(true)["choice"]["paid_credits"], true);
+    let stored_flight = f
+        .runner
+        .store
+        .read(&reference, |tx| {
+            tx.fork_ask::<AskRecord>(&known.fork_id, "ask")
+        })
+        .unwrap()
+        .unwrap()
+        .flight
+        .unwrap();
+    assert!(stored_flight.paid_credits);
     let asked = fake.account_requests().pop().unwrap();
     assert_eq!(asked["provider"], "anthropic");
     assert_eq!(asked["model"], "opus");
@@ -984,7 +1001,7 @@ async fn a_fork_without_a_known_account_goes_out_on_the_one_routing_names() {
     *fake.answer.lock().unwrap() = Err(json!({"code": "account_pool_exhausted"}));
     let refused = flight(json!({"providerID": "anthropic", "id": "opus"}));
     f.runner.fork_admit(&refused).await.unwrap_err();
-    assert_eq!(refused.routing_reply(), json!({"choice": null}));
+    assert_eq!(refused.routing_reply(false), json!({"choice": null}));
 }
 
 #[test]
@@ -1069,7 +1086,7 @@ async fn fork_restart_does_not_queue_an_already_settled_release_again() {
     assert!(f.runner.store.next_budget_release().unwrap().is_none());
 }
 
-async fn later_fork_step(verdict: Value) -> (Value, u64) {
+async fn later_fork_step(verdict: Value, unheld_paid_credits: Option<bool>) -> (Value, u64) {
     let f = crate::runner::stand_in::fixture();
     let host = Arc::new(super::stand_in::StandInForks::default());
     assert!(f.host.forks.set(host.clone()).is_ok());
@@ -1083,7 +1100,13 @@ async fn later_fork_step(verdict: Value) -> (Value, u64) {
     f.runner
         .set_routing(crate::routing::Relay::new(fake.clone()));
     let fork = retired(&reference);
-    let ask = held_fork_ask(1, &[1]);
+    let mut ask = held_fork_ask(1, &[1]);
+    let record = ask.flight.as_mut().unwrap();
+    record.admission = Some(("fork-admission".into(), "router".into()));
+    if let Some(mark) = unheld_paid_credits {
+        record.budget_hold = None;
+        record.paid_credits = mark;
+    }
     f.runner
         .store
         .write(&reference, |tx| {
@@ -1100,7 +1123,8 @@ async fn later_fork_step(verdict: Value) -> (Value, u64) {
         account: crate::routing::Choice {
             account_id: "a".into(),
             credential_id: "fork-credential".into(),
-            method: None,
+            paid_credits: record.paid_credits,
+            method: Some("oauth".into()),
             provider: None,
         },
         budget_hold: record.budget_hold.clone(),
@@ -1121,16 +1145,31 @@ async fn later_fork_step(verdict: Value) -> (Value, u64) {
         .iter()
         .filter(|(_, op, _)| op == "budget.verdict")
         .collect();
+    if unheld_paid_credits == Some(false) {
+        assert!(asked.is_empty(), "the plan covers this step: {asked:?}");
+        return (decision, flight.steps());
+    }
     let [(_, _, question)] = asked.as_slice() else {
         panic!("expected one verdict before the grant, got {asked:?}")
     };
-    assert_eq!(question["hold_id"], "fork-hold");
     assert_eq!(question["credential_id"], "fork-credential");
-    assert_eq!(
-        question["request_id"],
-        crate::runner::spend_check::verdict_id("fork-admission", "side-run", 2, "fork-credential")
-    );
-    assert!(question.get("est_cost_nanos").is_none());
+    if unheld_paid_credits == Some(true) {
+        assert_eq!(question["request_id"], "fork-admission");
+        assert_eq!(question["est_cost_nanos"], 0);
+        assert!(question.get("hold_id").is_none());
+    } else {
+        assert_eq!(question["hold_id"], "fork-hold");
+        assert_eq!(
+            question["request_id"],
+            crate::runner::spend_check::verdict_id(
+                "fork-admission",
+                "side-run",
+                2,
+                "fork-credential"
+            )
+        );
+        assert!(question.get("est_cost_nanos").is_none());
+    }
     assert!(!f.runner.stopped_at_spending_limit(&reference));
     (decision, flight.steps())
 }
@@ -1138,7 +1177,16 @@ async fn later_fork_step(verdict: Value) -> (Value, u64) {
 #[tokio::test]
 async fn second_fork_step_asks_the_budget_owner_on_the_forks_own_hold() {
     for verdict in [json!({"decision":"allow"}), json!({"unreadable":"answer"})] {
-        let (grant, steps) = later_fork_step(verdict).await;
+        let (grant, steps) = later_fork_step(verdict, None).await;
+        assert_eq!(grant["step"], 2);
+        assert_eq!(steps, 2);
+    }
+}
+
+#[tokio::test]
+async fn paid_credits_second_fork_step_without_a_hold_checks_only_a_marked_plan() {
+    for marked in [true, false] {
+        let (grant, steps) = later_fork_step(json!({"decision":"allow"}), Some(marked)).await;
         assert_eq!(grant["step"], 2);
         assert_eq!(steps, 2);
     }

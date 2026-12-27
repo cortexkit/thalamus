@@ -19,6 +19,7 @@ fn an_answer_that_ends_in_the_millisecond_of_the_preparation_does_not_join_later
     let account = Account {
         account_id: "a".into(),
         credential_id: "c".into(),
+        paid_credits: false,
     };
     let answered = || {
         let mut reply = Reply::default();

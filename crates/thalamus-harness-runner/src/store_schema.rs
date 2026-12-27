@@ -13,6 +13,10 @@ const ROUTING_ADMISSION_MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     statements: include_str!("routing/admissions.sql"),
 }];
+const ROUTING_PAID_CREDITS_MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    statements: "ALTER TABLE harness_runner_routing_admissions ADD COLUMN paid_credits INTEGER CHECK (paid_credits = 1);",
+}];
 const STREAM_DISCARD_MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     statements: include_str!("agent_streams/discard.sql"),
@@ -149,7 +153,7 @@ const AGENT_DATA_MIGRATIONS: &[Migration] = &[Migration {
 
 pub const LEGACY_LEDGER: &str = "harness_ledger";
 
-pub const CHAINS: [(&str, &[Migration]); 36] = [
+pub const CHAINS: [(&str, &[Migration]); 37] = [
     (
         thalamus_high_water::NAMESPACE,
         thalamus_high_water::MIGRATIONS,
@@ -207,6 +211,10 @@ pub const CHAINS: [(&str, &[Migration]); 36] = [
     ),
     ("thalamus_restored_sessions", RESTORED_SESSION_MIGRATIONS),
     ("thalamus_budget_release_run", BUDGET_RELEASE_RUN_MIGRATIONS),
+    (
+        "thalamus_routing_paid_credits",
+        ROUTING_PAID_CREDITS_MIGRATIONS,
+    ),
 ];
 
 pub fn migrate(store: &SqliteStore) -> Result<(), VerifyError> {

@@ -195,6 +195,12 @@ pub struct FlightRecord {
     pub admission: Option<(String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget_hold: Option<crate::routing::PlacedHold>,
+    #[serde(
+        default,
+        deserialize_with = "crate::routing::read_paid_credits",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub paid_credits: bool,
     /// A retry of a check must not change its estimate under the same request id.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     budget_questions: BTreeMap<u64, crate::runner::spend_check::Question>,
@@ -226,6 +232,7 @@ impl FlightRecord {
             question_mid,
             admission: None,
             budget_hold: None,
+            paid_credits: false,
             budget_questions: BTreeMap::new(),
             effort_hint: None,
             effort_change: None,
@@ -779,6 +786,7 @@ pub struct ForkBill<'a> {
     pub model: &'a str,
     pub credential_id: String,
     pub account_id: Option<String>,
+    pub paid_credits: bool,
     pub charge_basis: Option<String>,
     /// `completed`, `cut` or `failed`.
     pub outcome: &'a str,
@@ -798,6 +806,7 @@ pub fn fork_answer_row(fork: &ForkRecord, bill: ForkBill<'_>) -> crate::payer::r
         request_kind: kinds::FORK_ANSWER.to_owned(),
         credential_id: bill.credential_id,
         account_id: bill.account_id,
+        paid_credits: bill.paid_credits,
         admission_id: None,
         step_token: None,
         provider: bill.provider.to_owned(),

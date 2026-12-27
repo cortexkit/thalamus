@@ -132,6 +132,7 @@ async fn a_billing_row_that_cannot_be_stored_now_is_stored_later() {
         provider: "google".into(),
         model: session.run.model.clone(),
         charge_basis: None,
+        paid_credits: false,
         auth_selection: "c".into(),
         account_ref: Some("a".into()),
         admission_id: None,

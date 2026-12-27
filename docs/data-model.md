@@ -99,6 +99,7 @@ versions as JSON, without opening a store.
 | `thalamus_high_water` | `thalamus-high-water` | [Restore marker, counters, floors and repair records](../crates/thalamus-high-water/src/schema.sql) |
 | `thalamus` | `thalamus-harness-module` | [Other runner, compaction, event and module state](../crates/thalamus-harness-module/src/store_schema.sql) |
 | `thalamus_routing_admissions` | `thalamus-harness-module` | [Open routing admissions](../crates/thalamus-harness-module/src/routing/admissions.sql) |
+| `thalamus_routing_paid_credits` | `thalamus-harness-runner` | Nullable paid-credits mark on an open routing admission's current choice |
 | `thalamus_agent_data` | `thalamus-harness-module` | Agent moves: [cuts, freezes and first replies](../crates/thalamus-harness-module/src/agent_data/schema.sql), [receiver staging and import intent](../crates/thalamus-harness-module/src/agent_data/receive/schema.sql), [pending runner records with their display facts and media](../crates/thalamus-harness-module/src/runner_snapshot/pending.sql), and [session-ref stream cursors](../crates/thalamus-harness-module/src/agent_streams/session_ref.sql) |
 | `thalamus_stream_discard` | `thalamus-harness-module` | [Head stream discard state](../crates/thalamus-harness-module/src/agent_streams/discard.sql) |
 | `thalamus_media_boundary` | `thalamus-harness-module` | [First entry ordinal whose image descriptors include dimensions](../crates/thalamus-harness-module/src/runner/store/media_boundary.sql). Independent of the typed session record so older writers do not erase it. |
@@ -319,6 +320,11 @@ deletion rule below.
   `store.db` chains. A build that predates the payer store never opens the file;
   a build that knows only schema 1
   refuses a schema-2 store as `payer store schema ahead`.
+  The separate `payer_paid_credits` chain, disabled until the Spending Tracker
+  can read it, adds `paid_credits` (NULL or 1) and `provider_paid_credits`
+  (NULL, 0 or 1). Routing's estimate goes in the first column and no provider
+  supplies the second yet. NULL means unknown, not that the plan covered the
+  request. This chain also leaves `payer_meta.schema_version` at `2`.
 - **Incarnation.** A random id written when the store is created. The store has its
   own `store.high-water` beside it. With the intact sidecar from a terminal stop,
   detected row loss gives the restored payer store a new incarnation. The repair also

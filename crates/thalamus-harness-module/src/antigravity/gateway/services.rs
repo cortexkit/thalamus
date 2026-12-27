@@ -9,6 +9,7 @@ use crate::neutral::antigravity::StepNames;
 pub struct Account {
     pub account_id: String,
     pub credential_id: String,
+    pub paid_credits: bool,
 }
 
 /// Account observations made by the gateway. Only a usage limit lets routing name an account

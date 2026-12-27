@@ -22,6 +22,7 @@ fn choice() -> crate::routing::Choice {
     crate::routing::Choice {
         account_id: KEY.into(),
         credential_id: KEY.into(),
+        paid_credits: false,
         method: Some(crate::routing::GATEWAY_METHOD.into()),
         provider: Some(PROVIDER.into()),
     }

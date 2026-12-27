@@ -64,6 +64,14 @@ pub(super) struct Account {
     pub routing: Option<Choice>,
 }
 
+impl Account {
+    pub(super) fn paid_credits(&self) -> bool {
+        self.routing
+            .as_ref()
+            .is_some_and(|choice| choice.paid_credits)
+    }
+}
+
 /// An access token. Never printed; its bytes are overwritten when it is dropped.
 #[derive(Clone)]
 pub(super) struct Token(Box<[u8]>);
@@ -703,6 +711,7 @@ pub(super) fn rate_limited(
         account: account.routing.clone().unwrap_or_else(|| Choice {
             account_id: account.account_id.clone(),
             credential_id: account.credential_id.clone(),
+            paid_credits: false,
             method: None,
             provider: None,
         }),

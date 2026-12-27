@@ -1889,7 +1889,9 @@ impl Endpoint {
                     .collect();
                 json!({"acks": acks})
             }
-            ROUTING if value["op"] == "account_for" => flight.routing_reply(),
+            ROUTING if value["op"] == "account_for" => {
+                flight.routing_reply(value["paid_credits"] == true)
+            }
             ROUTING if value["op"] == "report" && value["report"]["outcome"] == "served" => {
                 flight.mark_admission_used();
                 json!({})

@@ -298,6 +298,7 @@ async fn transient_vault_replies_are_outages_for_gateway_listing_and_token_reads
     let choice = crate::routing::Choice {
         account_id: "account".into(),
         credential_id: "credential".into(),
+        paid_credits: false,
         method: Some(crate::routing::GATEWAY_METHOD.into()),
         provider: Some("gateway".into()),
     };

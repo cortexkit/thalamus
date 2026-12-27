@@ -383,6 +383,7 @@ async fn bill_like_head(
             provider: provider.into(),
             model: model.into(),
             charge_basis: Some("subscription_included".into()),
+            paid_credits: false,
             auth_selection: "c".into(),
             account_ref: Some("a".into()),
             outcome: Some("completed".into()),

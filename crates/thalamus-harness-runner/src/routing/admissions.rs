@@ -42,7 +42,10 @@ struct StoredChoice {
 
 fn encode_account(admission: &Admitted) -> rusqlite::Result<String> {
     serde_json::to_string(&StoredChoice {
-        choice: admission.account.clone(),
+        choice: Choice {
+            paid_credits: false,
+            ..admission.account.clone()
+        },
         decision_id: admission.decision_id.clone(),
         side: admission.side,
     })
@@ -67,7 +70,7 @@ impl OpenAdmissions {
                          json_extract(r.summary,'$.state') NOT IN ('pending','active'),
                          json_extract(r.summary,'$.restart.plan.going_on') IS 0,
                          json_extract(r.summary,'$.restart.plan.host_error'),
-                         json_extract(r.summary,'$.restart.plan.failed_at_ms')
+                         json_extract(r.summary,'$.restart.plan.failed_at_ms'), a.paid_credits
                  FROM harness_runner_routing_admissions a LEFT JOIN harness_runner_run r
                  ON r.session_ref=a.session_ref AND r.run_id=a.run_id ORDER BY a.seq",
             )?;
@@ -92,7 +95,10 @@ impl OpenAdmissions {
                     module: row.get(3)?,
                     provider: row.get(4)?,
                     model: row.get(5)?,
-                    account: account.choice,
+                    account: Choice {
+                        paid_credits: row.get::<_, Option<i64>>(14)? == Some(1),
+                        ..account.choice
+                    },
                     decision_id: account.decision_id,
                     head_turn: row.get(7)?,
                     origin: row.get(8)?,
@@ -150,12 +156,12 @@ impl Change<'_> {
                     let account = encode_account(admission)?;
                     tx.execute(
                         "INSERT INTO harness_runner_routing_admissions
-                         (seq,session_ref,run_id,admission_id,module,provider,model,account,head_turn,origin)
-                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+                         (seq,session_ref,run_id,admission_id,module,provider,model,account,head_turn,origin,paid_credits)
+                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
                          ON CONFLICT(module,admission_id) DO NOTHING",
                         params![seq, session, admission.run, admission.id, admission.module,
                             admission.provider, admission.model, account, admission.head_turn,
-                            admission.origin],
+                            admission.origin, admission.account.paid_credits.then_some(1)],
                     )?;
                     super::account_release::forget_admitted(
                         tx,
@@ -169,11 +175,12 @@ impl Change<'_> {
                 if let Some(seq) = seq {
                     let changed = tx.execute(
                         "UPDATE harness_runner_routing_admissions
-                         SET seq=?1,account=?2,limited=0
-                         WHERE module=?3 AND admission_id=?4 AND run_id=?5",
+                         SET seq=?1,account=?2,limited=0,paid_credits=?3
+                         WHERE module=?4 AND admission_id=?5 AND run_id=?6",
                         params![
                             seq,
                             encode_account(admission)?,
+                            admission.account.paid_credits.then_some(1),
                             admission.module,
                             admission.id,
                             admission.run

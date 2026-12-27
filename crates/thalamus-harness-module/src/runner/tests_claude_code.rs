@@ -2571,6 +2571,7 @@ async fn a_runs_first_request_is_admitted_for_it_before_its_prompt_lands() {
     let routed = Choice {
         account_id: "a".into(),
         credential_id: "c".into(),
+        paid_credits: false,
         method: None,
         provider: None,
     };

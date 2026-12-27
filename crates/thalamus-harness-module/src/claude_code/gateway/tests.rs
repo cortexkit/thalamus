@@ -234,6 +234,7 @@ fn chosen(account_id: &str, credential_id: &str) -> Admission {
     Admission::Chosen(crate::routing::Choice {
         account_id: account_id.to_owned(),
         credential_id: credential_id.to_owned(),
+        paid_credits: false,
         method: None,
         provider: None,
     })
@@ -1646,6 +1647,7 @@ async fn routing_holds_then_the_gateway_asks_again_and_sends_with_the_account_ad
             account: Some(crate::routing::Choice {
                 account_id: "acct-1".to_owned(),
                 credential_id: ONE.to_owned(),
+                paid_credits: false,
                 method: None,
                 provider: None,
             }),
@@ -1834,6 +1836,7 @@ async fn a_spent_subscription_window_is_reported_to_routing() {
             account: crate::routing::Choice {
                 account_id: "acct-1".into(),
                 credential_id: ONE.into(),
+                paid_credits: false,
                 method: None,
                 provider: None,
             },
@@ -2136,9 +2139,12 @@ fn login(account_id: &str, credential_id: &str) -> crate::routing::Choice {
 /// account routing names: another one, and then the first one again. Claude Code sees only
 /// the answer. Every attempt has its own billing row and its own report id.
 #[tokio::test]
-async fn a_request_that_met_a_usage_limit_goes_out_again_on_the_account_routing_names() {
+async fn a_request_that_met_a_usage_limit_goes_out_again_on_the_account_routing_names_with_its_paid_credits(
+) {
     let rig = rig().await;
-    rig.sessions.answer([chosen("acct-1", ONE)]);
+    let mut first = login("acct-1", ONE);
+    first.paid_credits = true;
+    rig.sessions.answer([Admission::Chosen(first.clone())]);
     rig.sessions
         .continued
         .lock()
@@ -2164,10 +2170,7 @@ async fn a_request_that_met_a_usage_limit_goes_out_again_on_the_account_routing_
     }
     assert_eq!(
         *rig.sessions.after_limit.lock().unwrap(),
-        [
-            vec![login("acct-1", ONE)],
-            vec![login("acct-1", ONE), login("acct-2", TWO)]
-        ]
+        [vec![first.clone()], vec![first, login("acct-2", TWO)]]
     );
     let ids: std::collections::BTreeSet<_> = rig
         .sessions
@@ -2206,6 +2209,13 @@ async fn a_request_that_met_a_usage_limit_goes_out_again_on_the_account_routing_
         (billed.len() == 3).then_some(billed)
     })
     .await;
+    for row in &billed {
+        assert_eq!(
+            row.get("paid_credits"),
+            (row["credential_id"] == ONE && row["outcome"] == "failed")
+                .then_some(&Value::Bool(true))
+        );
+    }
     let mut billed: Vec<_> = billed
         .iter()
         .map(|row| {
@@ -2859,8 +2869,11 @@ async fn a_request_the_provider_never_answered_is_billed_with_unknown_counts() {
 /// A person stops the chat before the provider begins to answer, so Claude Code closes its
 /// connection. The provider has the request all the same.
 #[tokio::test]
-async fn a_request_given_up_before_its_answer_is_billed_with_unknown_counts() {
+async fn a_request_given_up_before_its_answer_is_billed_with_paid_credits_and_unknown_counts() {
     let rig = rig().await;
+    let mut choice = login("acct-1", ONE);
+    choice.paid_credits = true;
+    rig.sessions.answer([Admission::Chosen(choice)]);
     *rig.provider.headers_held.lock().unwrap() = Some(Arc::default());
     let requests = main_requests();
     {
@@ -2873,6 +2886,7 @@ async fn a_request_given_up_before_its_answer_is_billed_with_unknown_counts() {
     }
     let billed = eventually(|| rig.sessions.billing_reports().pop()).await;
     assert_eq!(billed["outcome"], "failed", "{billed}");
+    assert_eq!(billed["paid_credits"], true);
     assert_eq!(billed["usage"], json!({}), "{billed}");
     assert!(billed.get("status").is_none(), "{billed}");
 }

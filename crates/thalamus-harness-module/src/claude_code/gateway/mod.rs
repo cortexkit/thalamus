@@ -2244,6 +2244,7 @@ fn gateway_auth_refusal(
             .unwrap_or_else(|| crate::routing::Choice {
                 account_id: chosen.lease.account.account_id.clone(),
                 credential_id: chosen.lease.account.credential_id.clone(),
+                paid_credits: false,
                 method: None,
                 provider: None,
             }),

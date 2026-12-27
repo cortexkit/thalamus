@@ -30,6 +30,7 @@ async fn a_usage_limit_after_a_sleep_reaches_routing() {
                     account: Choice {
                         account_id: "a".into(),
                         credential_id: "c".into(),
+                        paid_credits: false,
                         method: None,
                         provider: None,
                     },

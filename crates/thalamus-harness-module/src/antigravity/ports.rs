@@ -197,6 +197,7 @@ impl Accounts {
         let account = Account {
             account_id: choice.account_id.clone(),
             credential_id: choice.credential_id.clone(),
+            paid_credits: choice.paid_credits,
         };
         self.choices
             .lock()
@@ -224,6 +225,7 @@ impl Routing for Accounts {
             return Ok(Account {
                 account_id: "antigravity-fixture-account".into(),
                 credential_id: "antigravity-fixture-credential".into(),
+                paid_credits: false,
             });
         }
         let runner = self
@@ -287,6 +289,7 @@ impl Routing for Accounts {
             .map(|account| crate::routing::Choice {
                 account_id: account.account_id.clone(),
                 credential_id: account.credential_id.clone(),
+                paid_credits: account.paid_credits,
                 method: None,
                 provider: None,
             })
@@ -468,6 +471,7 @@ impl Vault for SyntheticProjects {
             account: Account {
                 account_id: account.account_id.clone(),
                 credential_id: account.credential_id.clone(),
+                paid_credits: account.paid_credits,
             },
             project: "synthetic-antigravity-project".into(),
             record_version: 1,

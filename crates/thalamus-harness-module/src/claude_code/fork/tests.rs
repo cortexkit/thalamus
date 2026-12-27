@@ -24,6 +24,7 @@ fn sent(finish: ReplyFinish, usage: ReplyUsage) -> ForkSent {
         model: "claude-haiku-5-5".into(),
         credential_id: "oauth:anthropic:one".into(),
         account_id: "acct-1".into(),
+        paid_credits: false,
         request_id: Some("req_1".into()),
         message_id: Some("msg_1".into()),
         outcome: crate::payer::report::names::COMPLETED,

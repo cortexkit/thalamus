@@ -867,6 +867,7 @@ impl Tx<'_> {
             provider: provider.to_owned(),
             model: model.to_owned(),
             charge_basis,
+            paid_credits: false,
             auth_selection,
             account_ref,
             admission_id: None,

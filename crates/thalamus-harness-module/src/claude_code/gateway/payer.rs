@@ -88,6 +88,9 @@ pub(super) fn warm(
     if answered {
         report[names::CACHE] = json!({"ttl_ms": ttl_ms, "warming": {"on": true}});
     }
+    if lease.account.paid_credits() {
+        report["paid_credits"] = Value::Bool(true);
+    }
     report
 }
 
@@ -207,6 +210,9 @@ fn attempt(
         names::MODEL: model,
         names::ATTEMPT: 1,
     });
+    if chosen.lease.account.paid_credits() {
+        report["paid_credits"] = Value::Bool(true);
+    }
     if let Some(token) = step_token {
         report[names::STEP_TOKEN] = token.into();
     }

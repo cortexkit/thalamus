@@ -32,6 +32,23 @@ test("an account request goes to the module for its session, and a valid choice 
   assert.equal(calls[2]!.body.deadline_ms, 1500, "the module is told a shorter caller deadline");
 });
 
+test("the paid credits capability, choice and billing report pass through without marking an older plugin", async () => {
+  const calls: Recorded[] = [];
+  installRouting(fake<ModuleCall>(async (path: string, body: Record<string, unknown>) => {
+    calls.push({ path, body });
+    return { choice: { account_id: "plan", ...(body.paid_credits === true ? { paid_credits: true } : {}) } };
+  }));
+  const handle = handleFor("ses_a");
+  assert.deepEqual(await handle.accountFor({ paid_credits: true }), { account_id: "plan", paid_credits: true });
+  handle.report({ kind: "billing", paid_credits: true });
+  assert.deepEqual(await handle.accountFor({}), { account_id: "plan" });
+  handle.report({ kind: "billing" });
+  assert.equal(calls[0]!.body.paid_credits, true);
+  assert.deepEqual(calls[1]!.body.report, { kind: "billing", paid_credits: true });
+  assert.equal(Object.hasOwn(calls[2]!.body, "paid_credits"), false);
+  assert.deepEqual(calls[3]!.body.report, { kind: "billing" });
+});
+
 test("an aborted signal answers null at once, and hands back a choice that arrives after or with the abort", async () => {
   let answer!: (reply: unknown) => void;
   const calls: Recorded[] = [];

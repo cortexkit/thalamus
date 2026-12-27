@@ -1032,6 +1032,7 @@ fn payer_row(fork: &ForkRecord, run_id: &str, input: u64) -> Row {
             credential_id: "login".into(),
             account_id: Some("account".into()),
             charge_basis: None,
+            paid_credits: false,
             outcome: "completed",
             provider_request_id: None,
             provider_response_id: None,

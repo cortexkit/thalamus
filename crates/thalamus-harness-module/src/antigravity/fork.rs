@@ -56,6 +56,7 @@ fn account(choice: crate::routing::Choice) -> Account {
     Account {
         account_id: choice.account_id,
         credential_id: choice.credential_id,
+        paid_credits: choice.paid_credits,
     }
 }
 
@@ -559,6 +560,7 @@ fn payer_row(fork: &ForkRecord, run_id: &str, sent: &ForkSent) -> Row {
             model: &sent.model,
             credential_id: sent.account.credential_id.clone(),
             account_id: Some(sent.account.account_id.clone()),
+            paid_credits: sent.account.paid_credits,
             charge_basis: None,
             outcome: sent.outcome,
             provider_request_id: sent.request_id.clone(),

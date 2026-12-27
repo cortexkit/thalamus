@@ -124,6 +124,7 @@ impl Routing for Services {
         Ok(Account {
             account_id: format!("account-{}", choices.len()),
             credential_id: format!("credential-{}", choices.len()),
+            paid_credits: false,
         })
     }
 
@@ -845,6 +846,7 @@ fn antigravity_payer_declares_and_records_a_neon_step() {
     let account = Account {
         account_id: "demo-account".into(),
         credential_id: "demo-credential".into(),
+        paid_credits: false,
     };
     let mut attempt = super::payer::Attempt::new(
         services.clone(),
@@ -997,6 +999,7 @@ fn named(account: &str) -> Account {
     Account {
         account_id: account.into(),
         credential_id: format!("{account}-key"),
+        paid_credits: false,
     }
 }
 
@@ -1005,19 +1008,25 @@ fn named(account: &str) -> Account {
 /// billing row of its own and is reported under an id of its own, and the run's later
 /// requests stay on the last account.
 #[tokio::test]
-async fn a_request_that_met_a_usage_limit_goes_out_again_on_the_account_routing_names() {
+async fn a_request_that_met_a_usage_limit_goes_out_again_on_the_account_routing_names_with_its_paid_credits(
+) {
     let quota = || error(StatusCode::TOO_MANY_REQUESTS, "QUOTA_EXHAUSTED");
     let fixture = Fixture::new(vec![quota(), quota(), success(), success()], IdentityRender).await;
     let first = Account {
         account_id: "account-1".into(),
         credential_id: "credential-1".into(),
+        paid_credits: false,
+    };
+    let marked = Account {
+        paid_credits: true,
+        ..first.clone()
     };
     fixture
         .services
         .continued
         .lock()
         .unwrap()
-        .extend([named("other"), first.clone()]);
+        .extend([named("other"), marked.clone()]);
     for _ in 0..2 {
         assert_eq!(fixture.generate(planner()).await.0, StatusCode::OK);
     }
@@ -1033,8 +1042,8 @@ async fn a_request_that_met_a_usage_limit_goes_out_again_on_the_account_routing_
         [
             (first.clone(), limit),
             (named("other"), limit),
-            (first.clone(), AccountReport::Served),
-            (first, AccountReport::Served),
+            (marked.clone(), AccountReport::Served),
+            (marked, AccountReport::Served),
         ]
     );
     assert_eq!(
@@ -1045,6 +1054,10 @@ async fn a_request_that_met_a_usage_limit_goes_out_again_on_the_account_routing_
     assert_eq!(seen.len(), 4);
     assert_eq!(seen[0].1["request"], seen[2].1["request"]);
     let rows = fixture.services.rows.lock().unwrap();
+    assert_eq!(
+        rows.iter().map(|row| row.paid_credits).collect::<Vec<_>>(),
+        [false, false, true, true]
+    );
     assert_eq!(
         rows.iter()
             .map(|row| (row.auth_selection.as_str(), row.outcome.as_deref().unwrap()))

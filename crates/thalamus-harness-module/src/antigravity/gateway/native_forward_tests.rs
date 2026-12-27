@@ -163,6 +163,7 @@ fn account() -> Account {
     Account {
         account_id: "acct-1".into(),
         credential_id: "oauth:google:one".into(),
+        paid_credits: false,
     }
 }
 

@@ -160,6 +160,7 @@ pub(crate) struct ForkSent {
     /// The login the request went out with.
     pub credential_id: String,
     pub account_id: String,
+    pub paid_credits: bool,
     /// The provider's `request-id` header and the reply's message id.
     pub request_id: Option<String>,
     pub message_id: Option<String>,
@@ -478,6 +479,7 @@ impl ForkLane {
             model: base.request.model.clone(),
             credential_id: account.credential_id.clone(),
             account_id: account.account_id.clone(),
+            paid_credits: lease.account.paid_credits(),
             request_id: None,
             message_id: None,
             outcome: names::FAILED,

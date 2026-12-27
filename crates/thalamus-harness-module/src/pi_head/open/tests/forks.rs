@@ -880,6 +880,7 @@ async fn each_answered_fork_request_is_billed_once_under_the_forks_session() {
             provider: "test".into(),
             model: "pi-model".into(),
             charge_basis: Some("subscription_included".into()),
+            paid_credits: false,
             auth_selection: "cred-head".into(),
             account_ref: Some("acct-head".into()),
             outcome: Some("completed".into()),

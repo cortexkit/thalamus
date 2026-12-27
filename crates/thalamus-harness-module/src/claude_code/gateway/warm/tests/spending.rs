@@ -2,11 +2,13 @@
 use super::*;
 use crate::routing::{Choice, PlacedHold};
 
+/// On a plan whose included use is spent, so that the request is paid beside it.
 fn paid_request() -> Arc<KeptRequest> {
     request_on(Some(Choice {
         account_id: "acct-1".to_owned(),
         credential_id: ONE.to_owned(),
-        method: Some("apikey".to_owned()),
+        paid_credits: true,
+        method: Some("oauth".to_owned()),
         provider: Some("anthropic".to_owned()),
     }))
 }
@@ -60,6 +62,9 @@ async fn a_paid_warm_is_billed_on_its_hold_and_gives_it_back() {
         ]
     );
     assert_eq!(rig.clock_of().unwrap().warms, 1);
+    for row in rig.sessions.billed.lock().unwrap().iter() {
+        assert_eq!(row["paid_credits"], true);
+    }
 }
 
 #[tokio::test]

@@ -6,9 +6,19 @@ use crate::runner::spend_check::WarmSpend;
 use cortexkit_role_budget::{BUDGET_RUN_APPROVAL_CAPABILITY, BUDGET_UNPRICED_CAPABILITY};
 
 async fn ask(rig: &Rig, method: &str, cached_tokens: Option<u64>) -> WarmSpend {
+    ask_on(rig, method, false, cached_tokens).await
+}
+
+async fn ask_on(
+    rig: &Rig,
+    method: &str,
+    paid_credits: bool,
+    cached_tokens: Option<u64>,
+) -> WarmSpend {
     let choice = Choice {
         account_id: "a".into(),
         credential_id: "key-a".into(),
+        paid_credits,
         method: Some(method.into()),
         provider: Some("anthropic".into()),
     };
@@ -79,6 +89,9 @@ async fn a_warm_on_a_subscription_asks_nothing() {
         assert_eq!(ask(&rig, method, Some(40_000)).await, WarmSpend::Go(None));
     }
     assert!(rig.calls("budget.verdict").is_empty());
+    // The plan's included use is spent, and what it covers no more is paid beside it.
+    ask_on(&rig, "oauth", true, Some(40_000)).await;
+    assert_eq!(rig.calls("budget.verdict").len(), 1);
 }
 
 #[tokio::test(start_paused = true)]

@@ -219,6 +219,7 @@ fn report_receipt() -> Receipt {
         account: Account {
             account_id: "selected-account".into(),
             credential_id: "antigravity:google:fixture".into(),
+            paid_credits: false,
         },
         project: "fixture-project".into(),
         record_version: 37,

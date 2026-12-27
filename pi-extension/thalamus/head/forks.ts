@@ -22,6 +22,7 @@ import { lstat, open } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import type { ForkRoute } from "./routing.ts";
+import { reportsTaken } from "./routing.ts";
 import type { HeadConnection } from "./connect.ts";
 import { piResult, TOOL_OUTCOME_UNKNOWN } from "./tools.ts";
 import type { AgentMessage, AssistantMessage, ExtensionAPI, ExtensionContext, PiModel, ToolCallBlock, ToolResultMessage } from "../host.ts";
@@ -516,6 +517,8 @@ export function registerForks(pi: ExtensionAPI, deps: ForkDeps) {
         state.cleanup = undefined;
         keepBase(forkId, held);
         const message: AssistantMessage = await ctx.modelRegistry.streamSimple(model, { messages: llm } as never, sendOptions as never).result();
+        // The module joins the reply's payer row to the sign-in plugin's billing report.
+        await reportsTaken(take.session);
         const applied = effort ? appliedEffort(message) : undefined;
         const final = { message, ...(applied ? { effort_applied: applied } : {}) };
         if (!run || grant?.step === undefined) {

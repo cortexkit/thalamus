@@ -827,6 +827,7 @@ impl Runner {
                 let matches = record.admission.as_ref().is_some_and(|(id, _)| id == ask);
                 if matches {
                     record.admission = None;
+                    record.paid_credits = false;
                     if let Some(hold) = record.budget_hold.take() {
                         tx.owe_unused_hold(&hold)?;
                     }
@@ -941,7 +942,7 @@ impl Runner {
         if flight.steps() >= limit {
             return json!({"managed": true, "refused": STEP_LIMIT});
         }
-        let checked_hold = if flight.steps() == 0 {
+        let (checked_hold, checked_admission) = if flight.steps() == 0 {
             let admission = flight
                 .gate
                 .get_or_init(|| async {
@@ -955,18 +956,25 @@ impl Runner {
                 flight.refuse(refusal.clone());
                 return json!({"managed": true, "refused": refusal.code});
             }
-            None
+            (None, None)
         } else {
-            let hold = flight.admitted().and_then(|admitted| admitted.budget_hold);
-            if let Err(refusal) = self.check_fork_spend(&flight, run.deadline).await {
-                let code = refusal.code.clone();
-                let detail = refusal.detail.clone();
-                flight.refuse(refusal);
-                return json!({"managed": true, "refused": code, "detail": detail});
+            let admission = flight.admitted().map(|admitted| admitted.admission_id);
+            match self.check_fork_spend(&flight, run.deadline).await {
+                Ok(hold) => (hold, admission),
+                Err(refusal) => {
+                    let code = refusal.code.clone();
+                    let detail = refusal.detail.clone();
+                    flight.refuse(refusal);
+                    return json!({"managed": true, "refused": code, "detail": detail});
+                }
             }
-            hold
         };
-        let step = match run.grant_step(self, &flight, checked_hold.as_ref()) {
+        let step = match run.grant_step(
+            self,
+            &flight,
+            checked_hold.as_ref(),
+            checked_admission.as_deref(),
+        ) {
             Ok(Some(step)) => step,
             Ok(None) => return not_asking(),
             Err(refusal) => {
@@ -1132,6 +1140,7 @@ impl Runner {
         let requested = account.map(|account| crate::routing::Choice {
             account_id: account.account_id.clone(),
             credential_id: account.credential_id.clone(),
+            paid_credits: false,
             method: None,
             provider: None,
         });
@@ -1188,6 +1197,8 @@ impl Runner {
                                 .is_none()
                                 .then(|| (admitted.admission_id.clone(), admitted.module.clone()));
                             record.budget_hold.clone_from(&admitted.budget_hold);
+                            record.paid_credits =
+                                mismatch.is_none() && admitted.account.paid_credits;
                             Ok(true)
                         })
                     })?;

@@ -39,6 +39,8 @@ use std::collections::VecDeque;
 mod after_sleep;
 mod fork_of;
 #[cfg(test)]
+mod paid_credits;
+#[cfg(test)]
 mod request_order;
 
 pub type AccountAnswer = Box<dyn FnOnce() -> Result<Value, Value> + Send>;
@@ -716,6 +718,7 @@ async fn account_for_sends_session_and_fresh_admissions_without_a_caller() {
         Admission::Chosen(Choice {
             account_id: "a".into(),
             credential_id: "c".into(),
+            paid_credits: false,
             method: Some(GATEWAY_METHOD.into()),
             provider: Some("anthropic-gw-acme".into()),
         })
@@ -1531,6 +1534,7 @@ async fn a_gateway_rate_limit_reaches_routing_as_account_limit_exhausted() {
     let account = Choice {
         account_id: "a".into(),
         credential_id: "c".into(),
+        paid_credits: false,
         method: None,
         provider: None,
     };
@@ -1564,6 +1568,7 @@ async fn a_gateway_rate_limit_reaches_routing_as_account_limit_exhausted() {
             account: Choice {
                 account_id: "a".into(),
                 credential_id: "other".into(),
+                paid_credits: false,
                 method: None,
                 provider: None,
             },
@@ -1658,6 +1663,7 @@ async fn an_antigravity_weekly_refusal_names_its_pool() {
                 account: Choice {
                     account_id: "a".into(),
                     credential_id: "c".into(),
+                    paid_credits: false,
                     method: None,
                     provider: None,
                 },
@@ -4167,6 +4173,7 @@ async fn a_fork_admission_asks_for_the_heads_account_and_is_released_on_its_own(
     let requested = Choice {
         account_id: "a".into(),
         credential_id: "c".into(),
+        paid_credits: false,
         method: None,
         provider: None,
     };
@@ -4634,6 +4641,7 @@ async fn typed_gateway_credential_refusal_requires_the_matching_live_gateway_adm
             account: Choice {
                 account_id: "a".into(),
                 credential_id: "c".into(),
+                paid_credits: false,
                 method: Some(method.into()),
                 provider: None,
             },
@@ -5081,6 +5089,7 @@ async fn a_usage_limit_builds_the_run_error_with_the_time_it_carried() {
             account: Choice {
                 account_id: "a".into(),
                 credential_id: "c".into(),
+                paid_credits: false,
                 method: None,
                 provider: None,
             },

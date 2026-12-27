@@ -29,6 +29,7 @@ fn choice(account: &str, credential: &str) -> Choice {
     Choice {
         account_id: account.into(),
         credential_id: credential.into(),
+        paid_credits: false,
         method: None,
         provider: None,
     }

@@ -218,7 +218,7 @@ impl Runner {
                         relay.warn_legacy_spend_denial(session);
                     }
                 }
-                let mut reply = json!({"choice": selection.admission.choice()});
+                let mut reply = json!({"choice": selection.admission.plugin_choice(value["paid_credits"] == true)});
                 if let Some(tier) = selection.tier_chosen.and_then(super::service_tier::applied) {
                     reply["service_tier_chosen"] = json!(tier);
                 }

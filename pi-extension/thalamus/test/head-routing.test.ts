@@ -49,6 +49,20 @@ test("an_attached_head_relays_account_for_and_returns_routings_choice", async ()
   assert.equal(r.requests[2].deadline, MAX_DEADLINE_MS, "no call waits past the cap");
 });
 
+test("the_paid_credits_capability_choice_and_bill_pass_through_without_marking_an_older_plugin", async () => {
+  const r = rig((body) => ({ choice: { account_id: "plan",
+    ...(body.op === "account_for" && body.paid_credits === true ? { paid_credits: true } : {}) } }));
+  const handle = routing("attached")!;
+  assert.deepEqual(await handle.accountFor({ paid_credits: true }), { account_id: "plan", paid_credits: true });
+  handle.report({ kind: "billing", paid_credits: true });
+  assert.deepEqual(await handle.accountFor({}), { account_id: "plan" });
+  handle.report({ kind: "billing" });
+  assert.equal(r.requests[0]!.payload.paid_credits, true);
+  assert.deepEqual(r.requests[1]!.payload.report, { kind: "billing", paid_credits: true });
+  assert.equal(Object.hasOwn(r.requests[2]!.payload, "paid_credits"), false);
+  assert.deepEqual(r.requests[3]!.payload.report, { kind: "billing" });
+});
+
 test("the_level_routing_chose_with_the_account_reaches_the_request_of_each_provider_that_has_one", async () => {
   const choice = { account_id: "acct-1", credential_id: "cred-1" };
   rig(() => ({ choice, service_tier_chosen: "fast" }));

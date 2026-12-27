@@ -77,6 +77,38 @@ async fn a_subscription_run_without_a_hold_asks_nothing() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn paid_credits_subscription_checks_before_sending_and_negotiates_the_plugin_mark() {
+    let rig = Rig::start(stand_in::owner(), false, false).await;
+    admit(&rig, "chatgpt");
+    rig.fake.answer.lock().unwrap().as_mut().unwrap()["paid_credits"] = json!(true);
+    let mut capable = request("marked");
+    capable["paid_credits"] = json!(true);
+    let response = rig.ask(&capable).await;
+    assert_eq!(response["choice"]["credential_id"], "key-a");
+    assert_eq!(response["choice"]["paid_credits"], true);
+    let calls = rig.calls("budget.verdict");
+    assert_eq!(calls.len(), 1);
+    assert_asks_for_a_limit(&rig, &calls[0]);
+
+    let mut old = request("old-plugin");
+    let response = rig.ask(&old).await;
+    assert_eq!(response["choice"]["credential_id"], "key-a");
+    assert!(response["choice"].get("paid_credits").is_none());
+    old["paid_credits"] = json!("true");
+    assert!(rig.ask(&old).await["choice"].get("paid_credits").is_none());
+
+    let before = rig.calls("budget.verdict").len();
+    rig.f.runner.set_account_reuse(false);
+    admit(&rig, "chatgpt");
+    let mut next = request("renewed-plan");
+    next["paid_credits"] = json!(true);
+    let response = rig.ask(&next).await;
+    assert_eq!(response["choice"]["credential_id"], "key-a");
+    assert!(response["choice"].get("paid_credits").is_none());
+    assert_eq!(rig.calls("budget.verdict").len(), before);
+}
+
 /// The person sets the first limit while the run is at work.
 #[tokio::test(start_paused = true)]
 async fn a_limit_set_in_the_middle_of_a_run_holds_from_its_next_step() {

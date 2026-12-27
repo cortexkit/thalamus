@@ -359,11 +359,25 @@ pub const UPSTREAM_UNREACHABLE: &str = "thalamus.claude_code.upstream_unreachabl
 pub struct Choice {
     pub account_id: String,
     pub credential_id: String,
+    /// Routing expects this choice to charge beyond the plan. Unmarked is unknown.
+    #[serde(
+        default,
+        deserialize_with = "read_paid_credits",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub paid_credits: bool,
     /// Routing's `auth_method` spelling for how this credential signs in. Absent
     /// means unknown, never a company gateway.
     pub method: Option<String>,
     /// The provider id in routing's answer: a gateway's own id, not what it serves.
     pub provider: Option<String>,
+}
+
+pub(crate) fn read_paid_credits<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<bool, D::Error> {
+    use serde::Deserialize;
+    Ok(Value::deserialize(input)? == true)
 }
 
 impl Choice {
@@ -373,7 +387,15 @@ impl Choice {
     }
 
     pub(crate) fn paid_by_use(&self) -> bool {
-        is_paid_by_use(self.method.as_deref())
+        self.paid_credits || is_paid_by_use(self.method.as_deref())
+    }
+
+    pub(crate) fn plugin_choice(&self, repeats_paid_credits: bool) -> Value {
+        let mut reply = json!({"account_id": self.account_id, "credential_id": self.credential_id});
+        if repeats_paid_credits && self.paid_credits {
+            reply["paid_credits"] = Value::Bool(true);
+        }
+        reply
     }
 }
 
@@ -506,17 +528,20 @@ impl Admission {
     /// plugin given null and nothing else keeps its own choice; a refusal travels beside
     /// it, only to a plugin that asked for one ([`Selection::refusal`]).
     pub(crate) fn choice(&self) -> Value {
+        self.plugin_choice(false)
+    }
+
+    pub(crate) fn plugin_choice(&self, repeats_paid_credits: bool) -> Value {
         match self {
-            Admission::Chosen(account) => {
-                json!({"account_id":account.account_id,"credential_id":account.credential_id})
-            }
+            Admission::Chosen(account) => account.plugin_choice(repeats_paid_credits),
             Admission::Hold {
                 retry_after_ms,
                 account: Some(account),
-            } => json!({
-                "account_id":account.account_id,"credential_id":account.credential_id,
-                "hold":{"retry_after_ms":retry_after_ms},
-            }),
+            } => {
+                let mut reply = account.plugin_choice(repeats_paid_credits);
+                reply["hold"] = json!({"retry_after_ms": retry_after_ms});
+                reply
+            }
             _ => Value::Null,
         }
     }
@@ -1796,7 +1821,8 @@ impl Relay {
             .is_some_and(|method| REFUSABLE_METHODS.contains(&method) || method == GATEWAY_METHOD)
     }
 
-    /// The run's newest admission on `credential_id`, when that sign-in is paid by use.
+    /// The newest choice of the run, if it matches the credential and either pays per
+    /// request or is expected to charge extra on top of a plan.
     pub(crate) fn paid_admission(
         &self,
         session: &str,
@@ -1810,8 +1836,10 @@ impl Relay {
             .held
             .iter()
             .rev()
-            .find(|admitted| !admitted.side && admitted.account.credential_id == credential_id)
-            .filter(|admitted| is_paid_by_use(admitted.account.method.as_deref()))
+            .find(|admitted| !admitted.side)
+            .filter(|admitted| {
+                admitted.account.credential_id == credential_id && admitted.account.paid_by_use()
+            })
             .map(|admitted| admitted.id.clone())
     }
 
@@ -2616,6 +2644,7 @@ impl Relay {
                         let choice = Choice {
                             account_id: account_id.to_owned(),
                             credential_id: credential_id.to_owned(),
+                            paid_credits: answer["paid_credits"] == true,
                             method: account["method"].as_str().map(str::to_owned),
                             provider: account["provider"].as_str().map(str::to_owned),
                         };
@@ -4512,6 +4541,7 @@ impl Relay {
                             account: Choice {
                                 account_id: account_id.to_owned(),
                                 credential_id: credential_id.to_owned(),
+                                paid_credits: answer["paid_credits"] == true,
                                 method: account["method"].as_str().map(str::to_owned),
                                 provider: account["provider"].as_str().map(str::to_owned),
                             },
@@ -4699,6 +4729,7 @@ fn fork_admission(module: &str, admission_id: &str, run_id: &str) -> Admitted {
         account: Choice {
             account_id: String::new(),
             credential_id: String::new(),
+            paid_credits: false,
             method: None,
             provider: None,
         },

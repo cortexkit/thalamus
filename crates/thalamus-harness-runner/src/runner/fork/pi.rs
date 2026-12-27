@@ -224,6 +224,7 @@ pub fn payer_row(
             model,
             credential_id: billed.auth_selection,
             account_id: account.or(billed.account_ref),
+            paid_credits: false,
             charge_basis: billed.charge_basis,
             outcome,
             provider_request_id: None,
@@ -680,7 +681,7 @@ impl Runner {
             }
             return None;
         };
-        Some(payer_row(
+        let mut row = payer_row(
             fork,
             &flight.run_id,
             message,
@@ -688,14 +689,21 @@ impl Runner {
             model,
             account,
             billed,
-        ))
+        );
+        row.paid_credits = row.provider_response_id.as_ref().is_some_and(|id| {
+            flight
+                .paid_billing_responses
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(id)
+        });
+        Some(row)
     }
 
     /// A `/pi/routing` call of session `reference` naming fork session `fork_session`. An
     /// account question is answered from the fork's own admission: the head's account
-    /// frozen at its preparation, or the refusal. A report is not the head's: a billing
-    /// report is logged and dropped (the module bills the fork's answer itself), and any
-    /// other report is dropped too.
+    /// frozen at its preparation, or the refusal. The module bills the fork's answer
+    /// itself, but only the plugin's matching billing report can mark the charge.
     pub async fn pi_fork_routing(
         &self,
         reference: &str,
@@ -714,16 +722,25 @@ impl Runner {
         }
         if value["op"] != "account_for" {
             if value["op"] == "report" && value["report"]["outcome"] == "served" {
-                if let Some(flight) = flight {
+                if let Some(flight) = &flight {
                     flight.mark_admission_used();
                 }
             }
-            if let crate::payer::report::Read::Billing(report) =
-                crate::payer::report::Report::read(&value["report"])
-            {
-                tracing::info!(target: "payer", session = %reference, %fork_session,
-                    attempt_id = %report.attempt_id,
-                    "a billing report for a fork's session was dropped: the fork's answer is billed by the module");
+            if let Some(flight) = flight {
+                use crate::payer::report::{names, Read, Report};
+                if let Read::Billing(report) = Report::read(&value["report"]) {
+                    if report.paid_credits && report.request_kind == names::PRIMARY {
+                        if let Some(id) = report.provider_response_id {
+                            let mut responses = flight
+                                .paid_billing_responses
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner());
+                            if responses.len() < 64 {
+                                responses.insert(id);
+                            }
+                        }
+                    }
+                }
             }
             return json!({"choice": null});
         }
@@ -739,7 +756,7 @@ impl Runner {
             }});
         };
         match self.pi_fork_admit(&flight).await {
-            Ok(()) => flight.routing_reply(),
+            Ok(()) => flight.routing_reply(value["paid_credits"] == true),
             Err(refusal) => {
                 let routing_code = refusal
                     .detail

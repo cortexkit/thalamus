@@ -116,13 +116,17 @@ impl Relay {
                 || matches!(&answer, Ok(Err(CallFailure::Refused(body))) if body["code"].is_string()),
         );
         let selection = match answer {
-            Ok(Ok(answer)) => {
+            Ok(Ok(mut answer)) => {
                 let Ok(budget_hold) =
                     PlacedHold::from_answer(&answer, hold_placement_id(&question))
                 else {
                     counters.malformed.fetch_add(1, Ordering::Relaxed);
                     return Some(Selection::of(Admission::Unavailable("malformed")));
                 };
+                let paid_credits = answer["paid_credits"] == true;
+                if let Some(fields) = answer.as_object_mut() {
+                    fields.remove("paid_credits");
+                }
                 match serde_json::from_value(answer) {
                     Ok(ContinueAnswer::Offer(offer)) => {
                         let run_id = question.run_id.clone();
@@ -132,6 +136,7 @@ impl Relay {
                                 question,
                                 previous,
                                 offer,
+                                paid_credits,
                                 candidates,
                                 now(),
                                 scope,
@@ -289,6 +294,7 @@ impl Relay {
         question: ContinueRequest,
         previous: Admitted,
         offer: ContinueOffer,
+        paid_credits: bool,
         candidates: Option<&Value>,
         now_ms: u64,
         scope: Option<&SessionScope>,
@@ -337,6 +343,7 @@ impl Relay {
                 &question,
                 previous,
                 offer,
+                paid_credits,
                 scope.as_ref(),
                 budget_hold.as_ref(),
                 fence,
@@ -355,6 +362,7 @@ impl Relay {
         question: &ContinueRequest,
         mut previous: Admitted,
         offer: ContinueOffer,
+        paid_credits: bool,
         scope: Option<&SessionScope>,
         budget_hold: Option<&PlacedHold>,
         fence: Option<SelectionFence>,
@@ -399,6 +407,7 @@ impl Relay {
         let reopened = offer.credential_id == question.exhausted.credential_id;
         previous.account.account_id = offer.account;
         previous.account.credential_id = offer.credential_id;
+        previous.account.paid_credits = paid_credits;
         previous.chosen_at = chosen_at;
         // The account changed under the same ID. Only a new plugin choice can offer it.
         previous.model_retirement = Default::default();

@@ -194,7 +194,9 @@ impl Relay {
             Err(_) => return None,
         };
         let (account, decision_id) = if continuation.is_some() {
-            match serde_json::from_value(answer.clone()).ok()? {
+            let mut continuation_answer = answer.clone();
+            continuation_answer.as_object_mut()?.remove("paid_credits");
+            match serde_json::from_value(continuation_answer).ok()? {
                 ContinueAnswer::Hold(hold) => return denied(&hold.routing_code, &hold.detail),
                 ContinueAnswer::Refuse(refused) => {
                     return denied(&refused.routing_code, &refused.detail)
@@ -218,6 +220,7 @@ impl Relay {
                         Choice {
                             account_id: offer.account,
                             credential_id: offer.credential_id,
+                            paid_credits: answer["paid_credits"] == true,
                             method: previous.as_ref().and_then(|choice| choice.method.clone()),
                             provider: previous.and_then(|choice| choice.provider),
                         },
@@ -237,6 +240,7 @@ impl Relay {
                 Choice {
                     account_id: account["account_id"].as_str()?.to_owned(),
                     credential_id: account["credential_id"].as_str()?.to_owned(),
+                    paid_credits: answer["paid_credits"] == true,
                     method: account["method"].as_str().map(str::to_owned),
                     provider: account["provider"].as_str().map(str::to_owned),
                 },

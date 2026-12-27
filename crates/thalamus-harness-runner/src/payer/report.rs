@@ -170,6 +170,12 @@ pub struct Report {
     pub request_kind: String,
     /// The vault record id of the login the request went out on.
     pub credential_id: String,
+    #[serde(
+        default,
+        deserialize_with = "crate::routing::read_paid_credits",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub paid_credits: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_id: Option<String>,
     /// Runner-owned match key. The wire reader never accepts an admission ID from a plugin.
@@ -365,6 +371,7 @@ impl Report {
                 attempt_id,
                 request_kind: text(names::REQUEST_KIND)?,
                 credential_id: text(names::CREDENTIAL_ID)?,
+                paid_credits: report["paid_credits"] == true,
                 account_id: optional(names::ACCOUNT_ID),
                 admission_id: None,
                 step_token: optional(names::STEP_TOKEN),
@@ -476,6 +483,12 @@ impl Report {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Row {
     pub attempt_id: String,
+    #[serde(
+        default,
+        deserialize_with = "crate::routing::read_paid_credits",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub paid_credits: bool,
     /// The step feed's host name: `claude-code`, `opencode` or `pi`.
     pub harness: String,
     /// The host's own session id.
@@ -526,6 +539,7 @@ impl Row {
     fn from_report(report: &Report, harness: &str, session: &str, kind: &str) -> Self {
         Self {
             attempt_id: report.attempt_id.clone(),
+            paid_credits: report.paid_credits,
             harness: harness.to_owned(),
             session: session.to_owned(),
             request_kind: kind.to_owned(),
