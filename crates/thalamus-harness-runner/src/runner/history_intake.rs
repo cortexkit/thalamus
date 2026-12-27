@@ -391,3 +391,44 @@ impl store::Tx<'_> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::runner::stand_in;
+    use serde_json::json;
+
+    /// More than one path closes an intake, and a watching reader must hear of its end once.
+    #[tokio::test]
+    async fn the_end_of_an_intake_is_told_once() {
+        let f = stand_in::fixture();
+        let owner = stand_in::owner();
+        let session = owner.session_ref().unwrap();
+        let send = json!({"send_id": "first", "prompt": "hello",
+            "model": {"provider": "anthropic", "model": "opus"}});
+        f.call(&owner, "session.send", send).await.unwrap();
+        let mut record = f.runner.session(&session).unwrap().unwrap();
+        record.history_intake_open = true;
+        let told = || -> i64 {
+            f.store
+                .with_read(|conn| {
+                    conn.query_row(
+                        "SELECT count(*) FROM harness_runner_event
+                         WHERE instr(event, 'history_intake_ended')",
+                        [],
+                        |row| row.get(0),
+                    )
+                })
+                .unwrap()
+        };
+        let store = &f.runner.store;
+        store
+            .write(&session, |tx| tx.put_session(&record, f.runner.now()))
+            .unwrap();
+        for _ in 0..2 {
+            store
+                .write(&session, |tx| tx.close_history_intake(&record.lineage))
+                .unwrap();
+            assert_eq!(told(), 1);
+        }
+    }
+}

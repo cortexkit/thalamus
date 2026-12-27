@@ -10,7 +10,7 @@ one takes minutes. These are the runner's answers in that time, recorded with a 
 | `3-head-after.json` | `session.head` afterwards, without the member. A message that waited has begun its turn. |
 
 A message sent during the reading is accepted at once and its turn starts after it. A runner
-before 0.1.2 sends no end event, so a reader still asks for the head from time to time.
+before 0.1.3 sends no end event, so a reader still asks for the head from time to time.
 
 To record the bodies again, set `THALAMUS_HISTORY_INTAKE_SAMPLES` to a folder relative to the
 repository root and run
