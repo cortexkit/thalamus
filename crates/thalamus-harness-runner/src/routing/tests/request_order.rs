@@ -77,6 +77,7 @@ async fn runner_causes_routing_preview_preserves_spending_decisions() {
         let pause = crate::runner::spend_check::RoutingPause {
             plugin_request_id: Some("fixture-step".into()),
             denial: new,
+            owner: None,
         };
         let restored: crate::runner::spend_check::RoutingPause =
             serde_json::from_slice(&serde_json::to_vec(&pause).unwrap()).unwrap();

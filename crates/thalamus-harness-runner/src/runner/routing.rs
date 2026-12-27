@@ -797,6 +797,7 @@ impl Runner {
             revision: run.spend_revision(),
             side: matches!(spend_ask, SpendAsk::Side | SpendAsk::GatewaySide),
             held: run.budget_hold.is_some(),
+            preserve_hold: false,
         };
         let protected_side = fence.side && fence.held;
         let ask = |deadline| async move {
@@ -839,6 +840,14 @@ impl Runner {
                 {
                     return selection;
                 }
+            }
+            let mut fence = fence;
+            match self
+                .budget_before_routing(relay, session, run, deadline)
+                .await
+            {
+                Ok(preserve) => fence.preserve_hold = preserve,
+                Err(stop) => return stopped(stop),
             }
             let continuation = if let Some(continuation) = continuation {
                 relay
@@ -945,14 +954,21 @@ impl Runner {
         } else {
             let selection = ask(deadline).await;
             if waits_for_selection && selection.unanswered_by_routing() && !holds_account() {
-                let wait = relay.next_selection_wait(session, &run.run_id, self.now());
+                let wait = relay.next_selection_wait(
+                    session,
+                    &run.run_id,
+                    self.now(),
+                    selection.not_ready_delay_ms,
+                );
                 Selection::unanswered(wait.delay_ms, Some(wait))
             } else {
                 selection
             }
         };
         if selection.refused.as_deref() == Some(cortexkit_role_budget::SPEND_LIMIT_REACHED) {
-            return self.apply_routing_spend_denial(session, run, spend_ask, request_id, selection);
+            return self
+                .apply_routing_spend_denial(relay, session, run, spend_ask, request_id, selection)
+                .await;
         }
         if let Some(question) = selection.spend_unchecked.take() {
             if matches!(spend_ask, SpendAsk::Side | SpendAsk::GatewaySide)
@@ -1094,8 +1110,9 @@ impl Runner {
         }
     }
 
-    fn apply_routing_spend_denial(
+    async fn apply_routing_spend_denial(
         &self,
+        relay: &crate::routing::Relay,
         session: &str,
         run: &RunRecord,
         spend_ask: SpendAsk<'_>,
@@ -1112,6 +1129,20 @@ impl Runner {
         };
         let revision = run.spend_revision();
         let outcome = if matches!(spend_ask, SpendAsk::Main | SpendAsk::Claude { .. }) {
+            let owner = if denial.spend_limit.card_id.is_some() {
+                match run.budget_hold.as_ref().and_then(|hold| hold.owner.clone()) {
+                    Some(owner) => Some(owner),
+                    None => {
+                        relay
+                            .discover_budget_owner(
+                                tokio::time::Instant::now() + crate::routing::VERDICT_WAIT,
+                            )
+                            .await
+                    }
+                }
+            } else {
+                None
+            };
             self.store.write(session, |tx| {
                 let mut current = match self.spend_current(tx, &run.run_id, revision)? {
                     Ok(run) => run,
@@ -1120,6 +1151,7 @@ impl Runner {
                 let pause = SpendPause::Routing(RoutingPause {
                     plugin_request_id: request_id.map(str::to_owned),
                     denial,
+                    owner,
                 });
                 self.record_spend_denial_in(tx, &mut current, pause)
             })
@@ -1211,6 +1243,11 @@ impl Runner {
         let until = spend_wait::unsettled_until(tokio::time::Instant::now() + spend_wait::BOUND);
         let mut retry = unsettled.retry_ms();
         while let Some(at) = spend_wait::after_unsettled(until, retry).await {
+            let mut fence = fence;
+            match self.budget_before_routing(relay, session, run, at).await {
+                Ok(preserve) => fence.preserve_hold = preserve,
+                Err(stop) => return stopped(stop),
+            }
             let mut answer = Box::pin(relay.select_recorded_until(
                 session,
                 &run.run_id,

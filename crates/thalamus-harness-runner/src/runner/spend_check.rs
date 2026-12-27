@@ -162,7 +162,7 @@ impl Question {
         matches!(self, Self::Unpriced(_))
     }
 
-    fn hold_id(&self) -> Option<&str> {
+    pub(crate) fn hold_id(&self) -> Option<&str> {
         match self {
             Self::Priced(question) => question.hold_id.as_deref(),
             Self::Unpriced(question) => question.hold_id.as_deref(),
@@ -285,11 +285,15 @@ pub struct VerdictPause {
     pub question: Question,
     pub spend_limit: SpendLimitReached,
     pub budget_verdict: BudgetDenial,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct RoutingPause {
     pub plugin_request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
     #[serde(flatten)]
     pub denial: RoutingSpendDenial,
 }
@@ -314,6 +318,19 @@ impl SpendPause {
 }
 
 impl<'a> SpendPauseRef<'a> {
+    pub(super) fn approval_owner(&self) -> Option<&'a str> {
+        use crate::routing::LEGACY_BUDGET_OWNER;
+        match self {
+            SpendPause::Verdict(pause) if pause.budget_verdict == BudgetDenial::Pending => {
+                Some(pause.owner.as_deref().unwrap_or(LEGACY_BUDGET_OWNER))
+            }
+            SpendPause::Routing(pause) if pause.denial.spend_limit.card_id.is_some() => {
+                Some(pause.owner.as_deref().unwrap_or(LEGACY_BUDGET_OWNER))
+            }
+            _ => None,
+        }
+    }
+
     pub fn limit(&self) -> Option<&'a SpendLimitReached> {
         match self {
             Self::Routing(pause) => Some(&pause.denial.spend_limit),
@@ -886,6 +903,7 @@ impl Runner {
                         run.scope.as_ref(),
                         &run.run_id,
                         &question,
+                        Some(hold.owner()),
                         run.refuses_limit,
                         deadline,
                     )
@@ -895,22 +913,24 @@ impl Runner {
         };
         let plugin_request_id = plugin_request_id.map(str::to_owned);
         let pause = match answer {
-            BudgetAnswer::Verdict(Verdict::Refuse { limit, .. }) => {
+            BudgetAnswer::Verdict(Verdict::Refuse { limit, .. }, _) => {
                 SpendPause::Verdict(VerdictPause {
                     ordinal,
                     plugin_request_id,
                     question,
                     spend_limit: SpendLimitReached::new(limit),
                     budget_verdict: BudgetDenial::Refuse,
+                    owner: None,
                 })
             }
-            BudgetAnswer::Verdict(Verdict::Pending { limit, card_id, .. }) => {
+            BudgetAnswer::Verdict(Verdict::Pending { limit, card_id, .. }, owner) => {
                 SpendPause::Verdict(VerdictPause {
                     ordinal,
                     plugin_request_id,
                     question,
                     spend_limit: SpendLimitReached::new(limit).with_card_id(card_id),
                     budget_verdict: BudgetDenial::Pending,
+                    owner: Some(owner),
                 })
             }
             BudgetAnswer::Wait | BudgetAnswer::Unsettled { .. } => {
@@ -929,7 +949,10 @@ impl Runner {
                     },
                 })
             }
-            BudgetAnswer::Verdict(_) | BudgetAnswer::GoOn => return checked(),
+            BudgetAnswer::OwnerChanged => {
+                return Err(self.end_changed_budget_owner(session, run_id, revision))
+            }
+            BudgetAnswer::Verdict(..) | BudgetAnswer::GoOn => return checked(),
         };
         self.store
             .write(session, |tx| {

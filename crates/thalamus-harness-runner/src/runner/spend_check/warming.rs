@@ -91,24 +91,29 @@ impl Runner {
             .ask_budget_owner(scope.as_ref(), None, &question, true, deadline)
             .await
         {
-            BudgetAnswer::Verdict(Verdict::Allow {
-                hold_id,
-                hold_expires_at_ms,
-            }) => {
+            BudgetAnswer::Verdict(
+                Verdict::Allow {
+                    hold_id,
+                    hold_expires_at_ms,
+                },
+                owner,
+            ) => {
                 let hold = hold_id.zip(hold_expires_at_ms);
                 WarmSpend::Go(hold.map(|(hold_id, expires_at_ms)| PlacedHold {
                     hold_id,
                     expires_at_ms,
                     admission_id: request_id,
+                    owner: Some(owner),
                 }))
             }
-            BudgetAnswer::Verdict(Verdict::Refuse { .. } | Verdict::Pending { .. }) => {
+            BudgetAnswer::Verdict(Verdict::Refuse { .. } | Verdict::Pending { .. }, _) => {
                 WarmSpend::Refused
             }
             BudgetAnswer::Wait
             | BudgetAnswer::Unsettled { .. }
             | BudgetAnswer::GoOn
-            | BudgetAnswer::Verdict(_) => WarmSpend::Unknown,
+            | BudgetAnswer::OwnerChanged
+            | BudgetAnswer::Verdict(..) => WarmSpend::Unknown,
         }
     }
 

@@ -70,10 +70,20 @@ async fn a_question_counts_as_unanswered_unless_routing_or_the_way_there_said_no
             AccountForError::Refused(json!({"code": "no_route"})),
             false,
         ),
-        (lost, AccountForError::Away(lost.to_owned()), true),
+        (
+            lost,
+            AccountForError::Away {
+                code: lost.to_owned(),
+                retry_ms: None,
+            },
+            true,
+        ),
         (
             "absent",
-            AccountForError::Away("no_provider".to_owned()),
+            AccountForError::Away {
+                code: "no_provider".to_owned(),
+                retry_ms: None,
+            },
             false,
         ),
     ] {

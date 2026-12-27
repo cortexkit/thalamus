@@ -222,17 +222,21 @@ impl Runner {
             request.agent_id = scope.and_then(|_| session.as_ref()?.launch.agent.clone());
             let question = spend_check::Question::Priced(request);
             let answer = self
-                .fork_spend_verdict(&relay, scope, flight, &question, deadline, until)
+                .fork_spend_verdict(&relay, scope, flight, (&question, None), deadline, until)
                 .await?;
-            if let BudgetAnswer::Verdict(Verdict::Allow {
-                hold_id: Some(hold_id),
-                hold_expires_at_ms: Some(expires_at_ms),
-            }) = answer
+            if let BudgetAnswer::Verdict(
+                Verdict::Allow {
+                    hold_id: Some(hold_id),
+                    hold_expires_at_ms: Some(expires_at_ms),
+                },
+                owner,
+            ) = answer
             {
                 let hold = PlacedHold {
                     hold_id,
                     expires_at_ms,
                     admission_id: admitted.admission_id.clone(),
+                    owner: Some(owner),
                 };
                 let saved = self.store.write_past_gate(&flight.session_ref, |tx| {
                     let saved = tx.update_fork_flight(flight, |_, record| {
@@ -298,7 +302,14 @@ impl Runner {
             }
         };
         let answer = self
-            .fork_spend_verdict(&relay, scope, flight, &question, deadline, until)
+            .fork_spend_verdict(
+                &relay,
+                scope,
+                flight,
+                (&question, Some(hold.owner())),
+                deadline,
+                until,
+            )
             .await?;
         fork_verdict(answer, Some(hold))
     }
@@ -308,11 +319,12 @@ impl Runner {
         relay: &crate::routing::Relay,
         scope: Option<&SessionScope>,
         flight: &Flight,
-        question: &spend_check::Question,
+        (question, owner): (&spend_check::Question, Option<&str>),
         first: Instant,
         until: Instant,
     ) -> Result<BudgetAnswer, Refusal> {
-        let ask = |deadline| relay.budget_verdict(scope, &flight.run_id, question, true, deadline);
+        let ask =
+            |deadline| relay.budget_verdict(scope, &flight.run_id, question, owner, true, deadline);
         let mut answer = ask(first).await;
         if matches!(answer, BudgetAnswer::Wait) {
             answer = self
@@ -348,13 +360,13 @@ fn fork_verdict(
     hold: Option<PlacedHold>,
 ) -> Result<Option<PlacedHold>, Refusal> {
     let limit = match answer {
-        BudgetAnswer::Verdict(Verdict::Refuse { limit, .. }) => SpendLimitReached::new(limit),
-        BudgetAnswer::Verdict(Verdict::Pending { limit, card_id, .. }) => {
+        BudgetAnswer::Verdict(Verdict::Refuse { limit, .. }, _) => SpendLimitReached::new(limit),
+        BudgetAnswer::Verdict(Verdict::Pending { limit, card_id, .. }, _) => {
             SpendLimitReached::new(limit).with_card_id(card_id)
         }
-        BudgetAnswer::Wait => return Err(spend_wait::refusal(false)),
+        BudgetAnswer::Wait | BudgetAnswer::OwnerChanged => return Err(spend_wait::refusal(false)),
         BudgetAnswer::Unsettled { .. } => return Err(spend_wait::refusal(true)),
-        BudgetAnswer::Verdict(_) | BudgetAnswer::GoOn => return Ok(hold),
+        BudgetAnswer::Verdict(..) | BudgetAnswer::GoOn => return Ok(hold),
     };
     Err(Refusal::new(
         SPEND_LIMIT_REACHED,

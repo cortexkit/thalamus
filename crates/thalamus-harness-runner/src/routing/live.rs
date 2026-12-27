@@ -204,6 +204,7 @@ impl Connection for DaemonConnection {
             .is_ok_and(|body| body["method"] == "route.account_for");
         #[cfg(feature = "test-support")]
         let budget_trace = trace_budget_question(&target, &body);
+        #[cfg(feature = "test-support")]
         let safe_to_trace = idempotent
             && !options
                 .consumer_capabilities()

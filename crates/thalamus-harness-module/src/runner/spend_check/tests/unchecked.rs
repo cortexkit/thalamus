@@ -81,14 +81,16 @@ async fn spend_check_paid_step_with_no_estimate_or_hold_still_waits() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn spend_check_goes_on_without_a_limit_or_a_supporting_tracker() {
+async fn spend_check_unheld_run_goes_on_without_a_limit_or_a_supporting_tracker() {
     for (catalog, heard_none) in [
         (BudgetCatalog::Away, true),
         (BudgetCatalog::NotOffered, false),
     ] {
-        let rig = Rig::start(stand_in::owner(), false, true).await;
+        let rig = Rig::start_on(stand_in::owner(), false, false, |fake| {
+            fake.answer.lock().unwrap().as_mut().unwrap()["account"]["method"] = json!("apikey");
+        })
+        .await;
         rig.f.runner.set_spend_check_waits(true);
-        rig.first_step().await;
         if heard_none {
             *rig.fake.verdict_reply.lock().unwrap() =
                 Ok(json!({"decision":"allow","limits":"none"}));
@@ -98,6 +100,7 @@ async fn spend_check_goes_on_without_a_limit_or_a_supporting_tracker() {
         *rig.fake.budget_catalog.lock().unwrap() = catalog;
         rig.fake.budget_missing.store(true, SeqCst);
         assert_eq!(rig.main("three").await["choice"]["credential_id"], "key-a");
+        assert_eq!(rig.calls("budget.verdict").len(), usize::from(heard_none));
         assert!(!rig.stored().is_spend_paused());
     }
 }

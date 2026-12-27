@@ -1,6 +1,153 @@
 use super::*;
 use crate::routing::tests::Fake;
 
+fn budget_calls(fake: &Fake) -> Vec<(String, Value)> {
+    fake.calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, method, _)| method == cortexkit_role_budget::VERDICT)
+        .map(|(module, _, body)| (module.clone(), body.clone()))
+        .collect()
+}
+
+async fn spend_owner_fixture() -> (stand_in::Fixture, Binding, Arc<Fake>, Arc<Relay>, String) {
+    let f = stand_in::fixture();
+    let owner = stand_in::owner();
+    let session = owner.session_ref().unwrap();
+    let fake = Fake::new();
+    let relay = Relay::open(fake.clone(), f.store.clone(), None).unwrap();
+    f.runner.set_routing(relay.clone());
+    f.runner.set_spend_check_waits(true);
+    f.call(
+        &owner,
+        "session.send",
+        json!({"send_id":"owner-test", "prompt":"hello",
+        "model":{"provider":"anthropic","model":"opus"}}),
+    )
+    .await
+    .unwrap();
+    f.handover_finished(&session).await;
+    f.observe(&session).await;
+    (f, owner, fake, relay, session)
+}
+
+async fn spend_owner_account(f: &stand_in::Fixture, session: &str) -> Value {
+    f.runner
+        .route_account_reply(
+            session,
+            &json!({"op":"account_for", "provider":"anthropic",
+        "model":"opus", "request_id":"first", "step":"main", "refusals":true}),
+        )
+        .await
+}
+
+#[tokio::test]
+async fn spend_approval_is_reasked_only_at_the_owner_that_opened_it() {
+    let limit = json!({"scope":"overall", "period":"month", "limit_nanos":80_000,
+        "spent_nanos":80_000, "resets_at_ms":2_000_000});
+    for through_routing in [false, true] {
+        let (f, owner, fake, relay, session) = spend_owner_fixture().await;
+        *fake.budget_owner.lock().unwrap() = "new-budget".into();
+        if through_routing {
+            *fake.answer.lock().unwrap() = Err(json!({"code":"spend_limit_reached",
+                "detail":{"limit":limit, "card_id":"card-a"}}));
+        } else {
+            *fake.answer.lock().unwrap() =
+                Ok(json!({"account":{"account_id":"a","credential_id":"a-key","method":"apikey"}}));
+            *fake.verdict_reply.lock().unwrap() =
+                Ok(json!({"decision":"pending", "limit":limit, "card_id":"card-a"}));
+        }
+        let reply = spend_owner_account(&f, &session).await;
+        assert_eq!(reply["refused"]["routing_code"], "spend_limit", "{reply}");
+        let run = f.runner.admitted_run(&session).unwrap().unwrap();
+        let restart = run.restart.as_ref().unwrap();
+        let pause = restart.spend_pause().unwrap().owned();
+        assert_eq!(pause.as_ref().approval_owner(), Some("new-budget"));
+        assert!(run.budget_hold.is_none());
+        let pause_id = &restart.reask.as_ref().unwrap().id;
+        let (routing_count, verdicts) = (fake.account_requests().len(), budget_calls(&fake));
+
+        fake.budget_missing.store(true, Ordering::SeqCst);
+        let answer = ask(&relay, &session, &run, &pause, None, &f.runner.clock).await;
+        assert!(matches!(answer, Answer::Wait));
+        f.runner
+            .apply_spend_reask(&relay, &session, &run, pause_id, answer)
+            .unwrap();
+        assert!(f
+            .runner
+            .admitted_run(&session)
+            .unwrap()
+            .unwrap()
+            .is_spend_paused());
+        assert_eq!(
+            (fake.account_requests().len(), budget_calls(&fake)),
+            (routing_count, verdicts.clone())
+        );
+
+        fake.budget_missing.store(false, Ordering::SeqCst);
+        *fake.budget_owner.lock().unwrap() = "astrocyte".into();
+        let answer = ask(&relay, &session, &run, &pause, None, &f.runner.clock).await;
+        assert!(matches!(answer, Answer::OwnerChanged));
+        f.runner
+            .apply_spend_reask(&relay, &session, &run, pause_id, answer)
+            .unwrap();
+        let status = f
+            .call(&owner, "run.status", json!({"run_id":run.run_id}))
+            .await
+            .unwrap();
+        assert_eq!(status["state"], "error");
+        assert_eq!(status["error"]["provider_code"], "spend_check_unavailable");
+        assert_eq!(
+            (fake.account_requests().len(), budget_calls(&fake)),
+            (routing_count, verdicts)
+        );
+    }
+}
+
+#[tokio::test]
+async fn unanswered_unheld_spend_can_take_the_next_owners_hold() {
+    let (f, _, fake, relay, session) = spend_owner_fixture().await;
+    *fake.answer.lock().unwrap() =
+        Ok(json!({"account":{"account_id":"a","credential_id":"a-key","method":"apikey"}}));
+    *fake.verdict_reply.lock().unwrap() = Err(crate::routing::CallFailure::Unreachable);
+    let reply = spend_owner_account(&f, &session).await;
+    assert_eq!(
+        reply["refused"]["routing_code"], "spend_check_unavailable",
+        "{reply}"
+    );
+    let run = f.runner.admitted_run(&session).unwrap().unwrap();
+    let restart = run.restart.as_ref().unwrap();
+    let pause = restart.spend_pause().unwrap().owned();
+    assert!(matches!(pause, SpendPause::Unchecked(_)));
+    assert!(run.budget_hold.is_none());
+    assert_eq!(pause.as_ref().approval_owner(), None);
+
+    *fake.budget_owner.lock().unwrap() = "new-budget".into();
+    *fake.verdict_reply.lock().unwrap() = Ok(json!({"decision":"allow", "hold_id":"new-hold",
+        "hold_expires_at_ms":2_000_000}));
+    let answer = ask(&relay, &session, &run, &pause, None, &f.runner.clock).await;
+    f.runner
+        .apply_spend_reask(
+            &relay,
+            &session,
+            &run,
+            &restart.reask.as_ref().unwrap().id,
+            answer,
+        )
+        .unwrap();
+    let calls = budget_calls(&fake);
+    assert_eq!(calls.len(), 2);
+    assert_eq!((&*calls[0].0, &*calls[1].0), ("astrocyte", "new-budget"));
+    assert_eq!(calls[0].1, calls[1].1);
+    let resumed = f.runner.admitted_run(&session).unwrap().unwrap();
+    let hold = resumed.budget_hold.unwrap();
+    assert_eq!(
+        (hold.owner(), hold.hold_id.as_str()),
+        ("new-budget", "new-hold")
+    );
+}
+
 #[test]
 fn spend_reask_schedule_coalesces_resets_without_restarting_backoff() {
     let mut schedule = ReaskSchedule {
@@ -294,6 +441,7 @@ async fn ended_after_a_pause(continues: bool) -> (stand_in::Fixture, String) {
                 hold_id: "earlier-hold".into(),
                 expires_at_ms: 9_000_000,
                 admission_id: "earlier-admission".into(),
+                owner: None,
             });
             tx.put_run_state(&run.run_id, &run)
         })

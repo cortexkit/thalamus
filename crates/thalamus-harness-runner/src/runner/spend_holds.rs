@@ -26,6 +26,7 @@ impl Runner {
         credential: Option<&str>,
         limits: Option<run_params::ModelLimits<'_>>,
         fence: Option<SelectionFence>,
+        on_owner_change: impl FnOnce(),
     ) -> Result<Option<u64>, crate::Error> {
         let revision = fence.map(|fence| fence.revision);
         let side = fence.is_some_and(|fence| fence.side);
@@ -53,58 +54,91 @@ impl Runner {
                 return Ok(result);
             }
         }
-        self.store.write(session, |tx| {
-            let current: Option<RunRecord> = tx.run_state(run)?;
-            let live = if let Some(revision) = revision {
-                self.spend_current(tx, run, revision)?.is_ok()
-            } else {
-                let session = tx.session::<SessionRecord>()?;
-                current.as_ref().is_some_and(|current| {
-                    !current.terminal()
-                        && !current.cancel_requested
-                        && !current.is_spend_paused()
-                        && session
-                            .as_ref()
-                            .is_some_and(|session| session.lineage == current.lineage)
-                })
-            };
-            let owns = |hold: &PlacedHold| {
-                current
-                    .as_ref()
-                    .and_then(|current| current.budget_hold.as_ref())
-                    .is_some_and(|owned| owned.hold_id == hold.hold_id)
-            };
-            // Title and summary traffic can use another account. Its reservation is not
-            // the main run's reservation, and its credential must not supersede a main check.
-            if side && live && credential.is_some() {
-                if let Some(incidental) = next.filter(|hold| !owns(hold)) {
-                    tx.owe_budget_release(incidental, scope)?;
-                }
-                // Older plugins can omit the main-step marker even on requests for
-                // the run's model. Freeze the limits only if the models match.
-                if let (Some(mut current), Some(limits)) = (current, limits) {
-                    let limits = limits.for_run(&current);
-                    if current.freeze_routed_limits(limits) {
-                        tx.put_run_state(run, &current)?;
+        self.store.write_then(
+            session,
+            |tx| {
+                let current: Option<RunRecord> = tx.run_state(run)?;
+                let live = if let Some(revision) = revision {
+                    self.spend_current(tx, run, revision)?.is_ok()
+                } else {
+                    let session = tx.session::<SessionRecord>()?;
+                    current.as_ref().is_some_and(|current| {
+                        !current.terminal()
+                            && !current.cancel_requested
+                            && !current.is_spend_paused()
+                            && session
+                                .as_ref()
+                                .is_some_and(|session| session.lineage == current.lineage)
+                    })
+                };
+                let owns = |hold: &PlacedHold| {
+                    current
+                        .as_ref()
+                        .and_then(|current| current.budget_hold.as_ref())
+                        .is_some_and(|owned| owned.same_reservation(hold))
+                };
+                if self.takes_spend_check_waits() && live && credential.is_some() {
+                    if let Some((current, losing)) =
+                        current.as_ref().zip(next).filter(|(current, next)| {
+                            current
+                                .budget_hold
+                                .as_ref()
+                                .is_some_and(|hold| hold.owner() != next.owner())
+                        })
+                    {
+                        let mut current = current.clone();
+                        Self::end_changed_budget_owner_in(tx, &mut current, self.now())?;
+                        tx.owe_budget_release(losing, scope)?;
+                        return Ok((None, true));
                     }
                 }
-                return Ok(revision);
-            }
-            let Some(credential) = credential.filter(|_| live) else {
-                if let Some(losing) = next.filter(|hold| !owns(hold)) {
-                    tx.owe_budget_release(losing, scope)?;
+                // Title and summary traffic can use another account. Its reservation is not
+                // the main run's reservation, and its credential must not supersede a main check.
+                if side && live && credential.is_some() {
+                    if let Some(incidental) = next.filter(|hold| !owns(hold)) {
+                        tx.owe_budget_release(incidental, scope)?;
+                    }
+                    // Older plugins can omit `step: "main"` even on requests for
+                    // the run's model. Freeze the limits only if the models match.
+                    if let (Some(mut current), Some(limits)) = (current, limits) {
+                        let limits = limits.for_run(&current);
+                        if current.freeze_routed_limits(limits) {
+                            tx.put_run_state(run, &current)?;
+                        }
+                    }
+                    return Ok((revision, false));
                 }
-                return Ok(None);
-            };
-            let mut current = current.expect("the live run was read in this transaction");
-            let hold_changed = install_selection_hold(tx, &mut current, next, credential)?;
-            let limits = limits.and_then(|limits| limits.for_run(&current));
-            let limits_changed = current.freeze_routed_limits(limits);
-            if hold_changed || limits_changed {
-                tx.put_run_state(run, &current)?;
-            }
-            Ok(Some(current.spend_revision()))
-        })
+                let Some(credential) = credential.filter(|_| live) else {
+                    if let Some(losing) = next.filter(|hold| !owns(hold)) {
+                        tx.owe_budget_release(losing, scope)?;
+                    }
+                    return Ok((None, false));
+                };
+                let mut current = current.expect("the live run was read in this transaction");
+                let kept = if next.is_none() && fence.is_some_and(|fence| fence.preserve_hold) {
+                    current.budget_hold.clone()
+                } else {
+                    None
+                };
+                let hold_changed =
+                    install_selection_hold(tx, &mut current, next.or(kept.as_ref()), credential)?;
+                let limits = limits.and_then(|limits| limits.for_run(&current));
+                let limits_changed = current.freeze_routed_limits(limits);
+                if hold_changed || limits_changed {
+                    tx.put_run_state(run, &current)?;
+                }
+                Ok((Some(current.spend_revision()), false))
+            },
+            |(revision, owner_changed)| {
+                // Terminal writes release the run's routing admissions after commit. A continuation
+                // must drop its admission-order guard before that release can take the guard again.
+                if owner_changed {
+                    on_owner_change();
+                    self.held_steps.wake();
+                }
+                revision
+            },
+        )
     }
 
     pub fn start_budget_release_worker(&self, relay: Arc<Relay>) {
@@ -145,16 +179,25 @@ pub(super) fn install_selection_hold(
     }
     let keep = next
         .zip(run.budget_hold.as_ref())
-        .is_some_and(|(next, current)| next.hold_id == current.hold_id);
+        .is_some_and(|(next, current)| next.same_reservation(current));
+    let mut learned_owner = false;
     if !keep {
         if let Some(replaced) = &run.budget_hold {
             tx.owe_budget_release(replaced, run.scope.as_ref())?;
         }
         run.budget_hold = next.cloned();
+    } else if let Some((current, owner)) = run
+        .budget_hold
+        .as_mut()
+        .filter(|hold| hold.owner.is_none())
+        .zip(next.and_then(|hold| hold.owner.as_ref()))
+    {
+        current.owner = Some(owner.clone());
+        learned_owner = true;
     }
     let checks = run.spend_checks.get_or_insert_with(Default::default);
     if keep && checks.credential_id.as_deref() == Some(credential) {
-        return Ok(false);
+        return Ok(learned_owner);
     }
     checks.revision = checks
         .revision
@@ -185,6 +228,7 @@ async fn release_once(
         && relay
             .release_budget_hold(
                 work.scope.as_ref(),
+                &work.owner,
                 &work.hold_id,
                 work.ended_run_id.as_deref(),
                 remaining,

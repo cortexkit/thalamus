@@ -53,6 +53,7 @@ impl Runner {
                 run.scope.as_ref(),
                 run_id,
                 &question,
+                None,
                 run.refuses_limit,
                 deadline,
             )
@@ -64,28 +65,34 @@ impl Runner {
             _ => None,
         };
         let denial = match answer {
-            BudgetAnswer::Verdict(Verdict::Allow {
-                hold_id: Some(hold_id),
-                hold_expires_at_ms: Some(expires_at_ms),
-            }) => {
+            BudgetAnswer::Verdict(
+                Verdict::Allow {
+                    hold_id: Some(hold_id),
+                    hold_expires_at_ms: Some(expires_at_ms),
+                },
+                owner,
+            ) => {
                 let hold = PlacedHold {
                     hold_id,
                     expires_at_ms,
                     admission_id,
+                    owner: Some(owner),
                 };
                 return self
                     .take_hold(session, &run, revision, &hold, credential_id)
                     .map(Some);
             }
-            BudgetAnswer::Verdict(Verdict::Refuse { limit, .. }) => {
-                Some((BudgetDenial::Refuse, SpendLimitReached::new(limit)))
+            BudgetAnswer::Verdict(Verdict::Refuse { limit, .. }, _) => {
+                Some((BudgetDenial::Refuse, SpendLimitReached::new(limit), None))
             }
-            BudgetAnswer::Verdict(Verdict::Pending { limit, card_id, .. }) => Some((
+            BudgetAnswer::Verdict(Verdict::Pending { limit, card_id, .. }, owner) => Some((
                 BudgetDenial::Pending,
                 SpendLimitReached::new(limit).with_card_id(card_id),
+                Some(owner),
             )),
             BudgetAnswer::Wait | BudgetAnswer::Unsettled { .. } => None,
-            BudgetAnswer::Verdict(_) | BudgetAnswer::GoOn => {
+            BudgetAnswer::OwnerChanged => unreachable!("an unheld check is not bound to an owner"),
+            BudgetAnswer::Verdict(..) | BudgetAnswer::GoOn => {
                 return self
                     .store
                     .snapshot(session, |tx| {
@@ -120,13 +127,16 @@ impl Runner {
                 checks.steps.insert(step.to_owned(), paused);
                 let plugin_request_id = plugin_request_id.map(str::to_owned);
                 let pause = match denial {
-                    Some((budget_verdict, spend_limit)) => SpendPause::Verdict(VerdictPause {
-                        ordinal,
-                        plugin_request_id,
-                        question,
-                        spend_limit,
-                        budget_verdict,
-                    }),
+                    Some((budget_verdict, spend_limit, owner)) => {
+                        SpendPause::Verdict(VerdictPause {
+                            ordinal,
+                            plugin_request_id,
+                            question,
+                            spend_limit,
+                            budget_verdict,
+                            owner,
+                        })
+                    }
                     None => SpendPause::Unchecked(UncheckedPause {
                         ask: UncheckedAsk::Verdict {
                             ordinal,
@@ -161,7 +171,7 @@ impl Runner {
                         // put the run on it, so it is in use and covers this step, too.
                         let owner = self.admitted_run_in(tx)?.filter(|run| {
                             let owned = run.budget_hold.as_ref();
-                            owned.is_some_and(|owned| owned.hold_id == hold.hold_id)
+                            owned.is_some_and(|owned| owned.same_reservation(hold))
                         });
                         let Some(run) = owner else {
                             tx.owe_budget_release(hold, asked.scope.as_ref())?;

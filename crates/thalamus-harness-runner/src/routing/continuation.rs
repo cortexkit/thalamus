@@ -179,6 +179,7 @@ impl Relay {
                                 None,
                                 None,
                                 None,
+                                || {},
                             );
                         }
                         selection
@@ -368,7 +369,7 @@ impl Relay {
         let started = Instant::now();
         let after = after.map(str::to_owned);
         tokio::task::spawn_blocking(move || {
-            let _order = relay.order();
+            let order = relay.order();
             if started.elapsed() >= Duration::from_millis(valid_for) {
                 return Selection::of(Admission::Unavailable("expired"));
             }
@@ -383,6 +384,7 @@ impl Relay {
                 fence,
                 after.as_deref(),
                 now_ms.saturating_add(started.elapsed().as_millis() as u64),
+                order,
             )
         })
         .await
@@ -402,7 +404,9 @@ impl Relay {
         fence: Option<SelectionFence>,
         after: Option<&str>,
         chosen_at: u64,
+        order: std::sync::MutexGuard<'_, ()>,
     ) -> Selection {
+        let mut order = Some(order);
         let run = &question.run_id;
         let stale = || Selection::of(Admission::Unavailable("stale_continuation"));
         let Some((current, evidence)) =
@@ -434,6 +438,7 @@ impl Relay {
             Some(&offer.credential_id),
             limits,
             fence,
+            || drop(order.take()),
         ) {
             Ok(revision) => revision,
             Err(why) => return Selection::of(Admission::Unavailable(why)),
@@ -537,6 +542,11 @@ fn hold_placement_id(question: &ContinueRequest) -> &str {
 }
 
 fn refusal(code: String, detail: &Value, now_ms: u64) -> Selection {
+    if code == NOT_READY {
+        let mut selection = Selection::of(Admission::Unavailable("routing_away"));
+        selection.not_ready_delay_ms = not_ready_delay(detail);
+        return selection;
+    }
     let mut selection = Selection::of(Admission::Refused(code.clone()));
     selection.refused = Some(code);
     selection.refusal_reason = detail["reason"]

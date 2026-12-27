@@ -17,8 +17,8 @@ mod tests;
 
 pub(super) use held_step::HeldSteps;
 
-// The routing library version in use predates the spending-wait wire members.
-pub(crate) const ROUTING_CAPABILITY: &str = "spend-check-wait/v1";
+pub(crate) use cortexkit_role_routing::SPEND_CHECK_WAIT_CONSUMER as ROUTING_CAPABILITY;
+// Used when editing opaque JSON without changing the saved routing question's other fields.
 pub(crate) const ROUTING_CHOICE: &str = "choice";
 pub(crate) use cortexkit_role_budget::{
     SPENDING_UNSETTLED as UNSETTLED, SPEND_CHECK_UNAVAILABLE as UNAVAILABLE,
@@ -61,13 +61,11 @@ impl Unsettled {
         let mut wait = Self::owner(cortexkit_role_budget::spending_unsettled_retry_pause(
             detail["retry_after_ms"].as_i64(),
         ));
-        wait.choice = detail[ROUTING_CHOICE]
-            .as_str()
-            .filter(|choice| {
-                (1..=256).contains(&choice.len())
-                    && choice.bytes().all(|b| (b' '..=b'~').contains(&b))
-            })
-            .map(str::to_owned);
+        wait.choice = serde_json::from_value::<cortexkit_role_routing::errors::SpendingChoice>(
+            detail[ROUTING_CHOICE].clone(),
+        )
+        .ok()
+        .map(|choice| choice.as_str().to_owned());
         wait
     }
 
@@ -197,6 +195,18 @@ impl RunRecord {
     pub(super) fn preflight_spend(&self) -> Option<&Preflight> {
         self.restart.as_ref()?.preflight_spend.as_deref()
     }
+
+    pub(super) fn rejects_budget_owner(&self, owner: &str) -> bool {
+        self.budget_hold
+            .as_ref()
+            .is_some_and(|hold| hold.owner() != owner)
+            || self
+                .restart
+                .as_ref()
+                .and_then(|restart| restart.spend_pause())
+                .and_then(|pause| pause.approval_owner())
+                .is_some_and(|expected| expected != owner)
+    }
 }
 
 pub(super) fn reason(unsettled: bool) -> &'static str {
@@ -260,6 +270,75 @@ pub(super) fn jitter(key: &str) -> u64 {
 }
 
 impl Runner {
+    pub(super) async fn budget_before_routing(
+        &self,
+        relay: &crate::routing::Relay,
+        session: &str,
+        run: &RunRecord,
+        deadline: Instant,
+    ) -> Result<bool, super::spend_check::Stop> {
+        if !self.takes_spend_check_waits() {
+            return Ok(false);
+        }
+        let hold = run
+            .budget_hold
+            .as_ref()
+            .map(crate::routing::PlacedHold::owner);
+        let approval = run
+            .restart
+            .as_ref()
+            .and_then(|restart| restart.spend_pause())
+            .and_then(|pause| pause.approval_owner());
+        if hold.is_none() && approval.is_none() {
+            return Ok(false);
+        }
+        match relay.discover_budget_owner(deadline).await {
+            Some(owner)
+                if hold
+                    .into_iter()
+                    .chain(approval)
+                    .any(|expected| expected != owner) =>
+            {
+                Err(self.end_changed_budget_owner(session, &run.run_id, run.spend_revision()))
+            }
+            Some(_) => Ok(false),
+            // Routing may still choose an account, but its lack of a reservation cannot
+            // replace the existing hold before the next verdict reaches its owner.
+            None => Ok(hold.is_some()),
+        }
+    }
+
+    pub(super) fn end_changed_budget_owner(
+        &self,
+        session: &str,
+        run_id: &str,
+        revision: u64,
+    ) -> super::spend_check::Stop {
+        use super::spend_check::Stop;
+        if let Err(error) = self.store.write(session, |tx| {
+            if let Some(mut run) = self.admitted_run_in(tx)?.filter(|run| {
+                run.run_id == run_id && !run.cancel_requested && run.spend_revision() == revision
+            }) {
+                Self::end_changed_budget_owner_in(tx, &mut run, self.now())?;
+            }
+            Ok(())
+        }) {
+            tracing::warn!(target: "budget", %error, "could not end the run after the budget owner changed");
+        }
+        self.held_steps.wake();
+        Stop::RunEnded
+    }
+
+    pub(super) fn end_changed_budget_owner_in(
+        tx: &mut super::store::Tx<'_>,
+        run: &mut RunRecord,
+        now: u64,
+    ) -> rusqlite::Result<()> {
+        run.error = Some(serde_json::json!(error(false)));
+        run.restart = None;
+        super::restart::end(tx, run, now, "error", None)
+    }
+
     pub fn set_spend_check_waits(&self, on: bool) {
         self.spend_check_waits.store(on, Ordering::Relaxed);
         if let Some(relay) = self

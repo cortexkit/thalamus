@@ -135,6 +135,10 @@ const BUDGET_RELEASE_RUN_MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     statements: include_str!("runner/store/budget_release_run.sql"),
 }];
+const BUDGET_RELEASE_OWNER_MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    statements: include_str!("runner/store/budget_release_owner.sql"),
+}];
 /// Agent moves: cut, reply and freeze state, the receiver's staging journal and pending
 /// runner records, and the session-ref stream cursors.
 /// They first ship in the same build, so they share one chain.
@@ -153,7 +157,7 @@ const AGENT_DATA_MIGRATIONS: &[Migration] = &[Migration {
 
 pub const LEGACY_LEDGER: &str = "harness_ledger";
 
-pub const CHAINS: [(&str, &[Migration]); 38] = [
+pub const CHAINS: [(&str, &[Migration]); 39] = [
     (
         thalamus_high_water::NAMESPACE,
         thalamus_high_water::MIGRATIONS,
@@ -218,6 +222,10 @@ pub const CHAINS: [(&str, &[Migration]); 38] = [
     (
         "thalamus_limits_word",
         crate::routing::limits_word::MIGRATIONS,
+    ),
+    (
+        "thalamus_budget_release_owner",
+        BUDGET_RELEASE_OWNER_MIGRATIONS,
     ),
 ];
 

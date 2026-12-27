@@ -59,6 +59,286 @@ fn end(runner: &Runner, session: &str, id: &str, state: &str, reason: Option<&st
         .unwrap();
 }
 
+async fn ask_new_account(f: &stand_in::Fixture, session: &str, step: &str) -> Value {
+    f.runner
+        .route_account_reply(
+            session,
+            &json!({"op":"account_for", "provider":"anthropic",
+        "model":"opus", "request_id":step, "refusals":true, "step":"main"}),
+        )
+        .await
+}
+
+#[tokio::test]
+async fn held_spend_ends_before_asking_routing_at_a_different_budget_owner() {
+    let f = stand_in::fixture();
+    let fake = Fake::new();
+    f.runner
+        .set_routing(Relay::open(fake.clone(), f.store.clone(), None).unwrap());
+    f.runner.set_spend_check_waits(true);
+    f.runner.set_account_reuse(false);
+    let owner = stand_in::owner();
+    let session = start(&f, &owner).await;
+    admit_with(&fake, "hold-a");
+    ask(&f.runner, &session, "admit", Some("first")).await;
+    let run = run(&f.runner, &session);
+    assert_eq!(run.budget_hold.as_ref().unwrap().owner(), "astrocyte");
+    let count = fake.account_requests().len();
+    *fake.budget_owner.lock().unwrap() = "new-budget".into();
+
+    let reply = ask_new_account(&f, &session, "next").await;
+    assert!(reply["choice"].is_null(), "{reply}");
+    assert_eq!(fake.account_requests().len(), count);
+    let status = f
+        .call(&owner, "run.status", json!({"run_id": run.run_id}))
+        .await
+        .unwrap();
+    assert_eq!(status["state"], "error");
+    assert_eq!(status["error"]["provider_code"], "spend_check_unavailable");
+    let release = f.runner.store.next_budget_release().unwrap().unwrap();
+    assert_eq!(
+        (release.owner.as_str(), release.hold_id.as_str()),
+        ("astrocyte", "hold-a")
+    );
+}
+
+#[tokio::test]
+async fn budget_owner_away_does_not_clear_a_hold_or_end_the_run() {
+    let f = stand_in::fixture();
+    let fake = Fake::new();
+    f.runner
+        .set_routing(Relay::open(fake.clone(), f.store.clone(), None).unwrap());
+    f.runner.set_spend_check_waits(true);
+    f.runner.set_account_reuse(false);
+    let session = start(&f, &stand_in::owner()).await;
+    admit_with(&fake, "hold-a");
+    ask(&f.runner, &session, "admit", Some("first")).await;
+    let old = run(&f.runner, &session).budget_hold.unwrap();
+    fake.budget_missing.store(true, SeqCst);
+    *fake.answer.lock().unwrap() =
+        Ok(json!({"account":{"account_id":"a","credential_id":"a-key","method":"apikey"}}));
+    let count = fake.account_requests().len();
+    let away = ask_new_account(&f, &session, "while-away").await;
+    assert_eq!(away["refused"]["routing_code"], "spend_check_unavailable");
+    assert_eq!(fake.account_requests().len(), count + 1);
+    let paused = run(&f.runner, &session);
+    assert!(paused.is_spend_paused());
+    assert_eq!(paused.budget_hold.as_ref(), Some(&old));
+    assert!(f.runner.store.next_budget_release().unwrap().is_none());
+
+    fake.budget_missing.store(false, SeqCst);
+    f.clock.fetch_add(10_000, SeqCst);
+    f.runner.schedule_spend_reask(&session).unwrap();
+    let current = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let current = run(&f.runner, &session);
+            if current
+                .restart
+                .as_ref()
+                .and_then(|restart| restart.spend_grant())
+                .is_some()
+            {
+                break current;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the same owner clears the spending wait");
+    assert!(!current.terminal());
+    assert_eq!(current.budget_hold, Some(old));
+}
+
+#[tokio::test]
+async fn routing_cannot_replace_a_hold_with_one_from_a_different_budget_owner() {
+    let f = stand_in::fixture();
+    let fake = Fake::new();
+    let relay = Relay::open(fake.clone(), f.store.clone(), None).unwrap();
+    f.runner.set_routing(relay.clone());
+    f.runner.set_spend_check_waits(true);
+    f.runner.set_account_reuse(false);
+    let owner = stand_in::owner();
+    let session = start(&f, &owner).await;
+    admit_with(&fake, "hold-a");
+    ask(&f.runner, &session, "admit", Some("first")).await;
+    let run = run(&f.runner, &session);
+    *fake.answer.lock().unwrap() = Ok(json!({
+        "account":{"account_id":"a","credential_id":"a-key","method":"apikey"},
+        "budget_hold":{"hold_id":"hold-b","expires_at_ms":EXPIRES,"owner":"new-budget"}
+    }));
+    let reply = ask_new_account(&f, &session, "next").await;
+    assert!(reply["choice"].is_null(), "{reply}");
+    let status = f
+        .call(&owner, "run.status", json!({"run_id": run.run_id}))
+        .await
+        .unwrap();
+    assert_eq!(status["state"], "error");
+    assert_eq!(status["error"]["provider_code"], "spend_check_unavailable");
+    for _ in 0..2 {
+        release_once(&f.runner.store, &relay, &f.runner.clock)
+            .await
+            .unwrap();
+    }
+    let calls = fake.calls.lock().unwrap();
+    let releases: Vec<_> = calls
+        .iter()
+        .filter(|(_, method, _)| method == "budget.release")
+        .map(|(owner, _, body)| (owner.as_str(), &body["hold_id"]))
+        .collect();
+    assert_eq!(
+        releases,
+        [
+            ("astrocyte", &json!("hold-a")),
+            ("new-budget", &json!("hold-b"))
+        ]
+    );
+}
+
+#[test]
+fn legacy_budget_release_migration_preserves_rows_and_backoff() {
+    let dir = crate::tests::module_data_dir();
+    let path = dir.path().join("store.db");
+    let descriptor = serde_json::from_value(crate::tests::ack(&path).storage.unwrap()).unwrap();
+    let old = crate::removals::open(&descriptor).unwrap();
+    for (name, chain) in crate::store_schema::CHAINS {
+        if name != "thalamus_budget_release_owner" {
+            thalamus_high_water::restore_install::apply(&old, name, chain).unwrap();
+        }
+    }
+    old.with_conn_fenced(|tx| tx.execute(
+        "INSERT INTO harness_runner_budget_release(hold_id, expires_at_ms, due_ms, backoff_ms, ended_run_id)
+         VALUES ('legacy-hold', 60000, 7000, 10000, 'legacy-run')", [],
+    )).unwrap();
+    drop(old);
+
+    let (upgraded, _) = crate::tests::open(&path);
+    let row = upgraded
+        .with_read(|conn| {
+            conn.query_row(
+                "SELECT hold_id, expires_at_ms, due_ms, backoff_ms, ended_run_id, owner
+         FROM harness_runner_budget_release",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                    ))
+                },
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        row,
+        (
+            "legacy-hold".into(),
+            60_000,
+            7_000,
+            10_000,
+            "legacy-run".into(),
+            None
+        )
+    );
+}
+
+#[tokio::test]
+async fn budget_owner_change_during_continuation_does_not_install_the_offer() {
+    let f = stand_in::fixture();
+    let fake = Fake::new();
+    f.runner
+        .set_routing(Relay::open(fake.clone(), f.store.clone(), None).unwrap());
+    f.runner.set_spend_check_waits(true);
+    f.runner.set_account_reuse(false);
+    *fake.capabilities.lock().unwrap() =
+        Some([cortexkit_role_routing::capabilities::ACCOUNT_CONTINUE.into()].into());
+    let owner = stand_in::owner();
+    let session = start(&f, &owner).await;
+    admit_with(&fake, "hold-a");
+    ask(&f.runner, &session, "admit", Some("first")).await;
+    let run = run(&f.runner, &session);
+    f.runner
+        .route_account_reply(
+            &session,
+            &json!({"op":"report","sequence":1,"report":{
+                "outcome":"exhausted","account_id":"a","credential_id":"a-key",
+                "window":"5h","pool":"opus","resets_at":EXPIRES,"retry_after_s":60
+            }}),
+        )
+        .await;
+    *fake.answer.lock().unwrap() = Ok(
+        json!({"kind":"offer", "account":"b", "credential_id":"b-key",
+        "decision_id":"decision-b", "valid_until_ms":EXPIRES,
+        "budget_hold":{"hold_id":"hold-b","expires_at_ms":EXPIRES,"owner":"new-budget"}}),
+    );
+    let reply = f.runner.route_account_reply(&session, &json!({"op":"account_for", "provider":"anthropic",
+        "model":"opus", "request_id":"new-login", "mode":"continue", "refusals":true, "step":"main"})).await;
+    assert!(reply["choice"].is_null(), "{reply}");
+    assert_eq!(fake.account_requests().last().unwrap()["mode"], "continue");
+    let status = f
+        .call(&owner, "run.status", json!({"run_id": run.run_id}))
+        .await
+        .unwrap();
+    assert_eq!(status["state"], "error");
+    assert_eq!(status["error"]["provider_code"], "spend_check_unavailable");
+}
+
+#[tokio::test]
+async fn legacy_budget_release_never_retargets_or_takes_another_owners_run_id() {
+    let f = stand_in::fixture();
+    let fake = Fake::new();
+    let relay = Relay::new(fake.clone());
+    *fake.budget_owner.lock().unwrap() = "new-budget".into();
+    fake.budget_lists
+        .lock()
+        .unwrap()
+        .insert(cortexkit_role_budget::BUDGET_RUN_APPROVAL_CAPABILITY.into());
+    let owner = stand_in::owner();
+    let session = start(&f, &owner).await;
+    let legacy: PlacedHold = serde_json::from_value(json!({"hold_id":"repeated-id",
+        "expires_at_ms":EXPIRES,"admission_id":"old-admission"}))
+    .unwrap();
+    assert_eq!(legacy.owner(), "astrocyte");
+    assert!(serde_json::to_value(&legacy)
+        .unwrap()
+        .get("owner")
+        .is_none());
+    let other = PlacedHold {
+        owner: Some("new-budget".into()),
+        ..legacy.clone()
+    };
+    f.runner
+        .store
+        .write(&session, |tx| {
+            tx.owe_ended_budget_release(&legacy, None, "old-run")?;
+            tx.owe_ended_budget_release(&other, None, "new-run")
+        })
+        .unwrap();
+    *fake.budget_release_reply.lock().unwrap() = Err(CallFailure::Unreachable);
+    release_once(&f.runner.store, &relay, &f.runner.clock)
+        .await
+        .unwrap();
+    let work = f.runner.store.next_budget_release().unwrap().unwrap();
+    assert_eq!(work.owner, "astrocyte");
+    assert_eq!(work.ended_run_id.as_deref(), Some("old-run"));
+    assert!(fake
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(module, method, body)| module == "astrocyte"
+            && method == "budget.release"
+            && *body == json!({"hold_id":"repeated-id", "ended_run_id":"old-run"})));
+    f.clock.store(EXPIRES, SeqCst);
+    release_once(&f.runner.store, &relay, &f.runner.clock)
+        .await
+        .unwrap();
+    assert!(f.runner.store.next_budget_release().unwrap().is_none());
+    assert_eq!(fake.budget_discoveries.load(SeqCst), 0);
+}
+
 #[tokio::test]
 async fn budget_hold_survives_loss_between_the_hold_commit_and_routing_observation() {
     let mut f = stand_in::fixture();
@@ -309,7 +589,7 @@ async fn budget_hold_terminal_release_commits_rolls_back_and_retries_after_resta
     release_once(&f.runner.store, &relay, &f.runner.clock)
         .await
         .unwrap();
-    assert_eq!(next.budget_discoveries.load(SeqCst), 1);
+    assert_eq!(next.budget_discoveries.load(SeqCst), 0);
     assert_eq!(
         next.scoped_calls.lock().unwrap().as_slice(),
         &[(

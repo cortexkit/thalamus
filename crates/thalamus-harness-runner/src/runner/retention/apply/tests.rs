@@ -243,6 +243,7 @@ async fn retention_keeps_the_hold_for_a_stopped_reply_that_began() {
                     hold_id: "example-hold".into(),
                     admission_id: "example-admission".into(),
                     expires_at_ms: now + 10_000,
+                    owner: None,
                 });
                 tx.put_run(&run.run_id, &run)?;
                 tx.append_entries(

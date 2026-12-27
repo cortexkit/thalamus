@@ -22,7 +22,7 @@ pub(super) fn unanswered<T>(
         Ok(Err(AccountForError::Refused(body))) => !body["code"].is_string(),
         // These daemon errors can arrive after the question reached routing.
         // Refusing to open the channel in the first place doesn't lose a reply.
-        Ok(Err(AccountForError::Away(code))) => {
+        Ok(Err(AccountForError::Away { code, .. })) => {
             super::live::DAEMON_ROUTE_CODES.contains(&code.as_str())
         }
         _ => false,

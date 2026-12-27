@@ -1,8 +1,12 @@
 use super::*;
-use crate::{management::SessionScope, routing::PlacedHold};
+use crate::{
+    management::SessionScope,
+    routing::{PlacedHold, LEGACY_BUDGET_OWNER},
+};
 
 pub struct Release {
     pub hold_id: String,
+    pub owner: String,
     pub scope: Option<SessionScope>,
     /// The run that this was the last hold of, once that run is over for good.
     pub ended_run_id: Option<String>,
@@ -51,8 +55,9 @@ impl Tx<'_> {
     ) -> rusqlite::Result<()> {
         self.owe_budget_release(hold, scope)?;
         self.tx.execute(
-            "UPDATE harness_runner_budget_release SET ended_run_id=?2 WHERE hold_id=?1",
-            params![hold.hold_id, run_id],
+            "UPDATE harness_runner_budget_release SET ended_run_id=?2
+             WHERE hold_id=?1 AND COALESCE(owner, ?4)=?3",
+            params![hold.hold_id, run_id, hold.owner(), LEGACY_BUDGET_OWNER],
         )?;
         Ok(())
     }
@@ -65,9 +70,9 @@ impl Tx<'_> {
     ) -> rusqlite::Result<()> {
         let scope = scope.map(encode).transpose()?;
         let inserted = self.tx.execute(
-            "INSERT OR IGNORE INTO harness_runner_budget_release(hold_id, scope, expires_at_ms)
-             VALUES (?1, ?2, ?3)",
-            params![hold.hold_id, scope, sqlite_ms(hold.expires_at_ms)],
+            "INSERT OR IGNORE INTO harness_runner_budget_release(hold_id, scope, expires_at_ms, owner)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![hold.hold_id, scope, sqlite_ms(hold.expires_at_ms), hold.owner],
         )?;
         if inserted != 0 {
             self.budget_release_added.set(true);
@@ -80,9 +85,9 @@ impl Store {
     pub fn next_budget_release(&self) -> Result<Option<Release>, Error> {
         Ok(self.db.with_read(|conn| {
             conn.query_row(
-                "SELECT hold_id, scope, expires_at_ms, due_ms, backoff_ms, ended_run_id
+                "SELECT hold_id, scope, expires_at_ms, due_ms, backoff_ms, ended_run_id, COALESCE(owner, ?1)
                  FROM harness_runner_budget_release ORDER BY due_ms, hold_id LIMIT 1",
-                [],
+                [LEGACY_BUDGET_OWNER],
                 |row| {
                     let scope: Option<String> = row.get(1)?;
                     Ok(Release {
@@ -92,6 +97,7 @@ impl Store {
                         due_ms: read_u64(row, 3)?,
                         backoff_ms: read_u64(row, 4)?,
                         ended_run_id: row.get(5)?,
+                        owner: row.get(6)?,
                     })
                 },
             )
@@ -108,15 +114,25 @@ impl Store {
         Ok(self.db.with_conn_fenced(|tx| {
             if answered || now_ms >= work.expires_at_ms {
                 tx.execute(
-                    "DELETE FROM harness_runner_budget_release WHERE hold_id=?1",
-                    [&work.hold_id],
+                    "DELETE FROM harness_runner_budget_release
+                     WHERE hold_id=?1 AND COALESCE(owner, ?3)=?2",
+                    params![work.hold_id, work.owner, LEGACY_BUDGET_OWNER],
                 )?;
             } else {
-                let due = now_ms.saturating_add(work.backoff_ms).min(work.expires_at_ms);
+                let due = now_ms
+                    .saturating_add(work.backoff_ms)
+                    .min(work.expires_at_ms);
                 let backoff = (work.backoff_ms * 2).min(300_000);
                 tx.execute(
-                    "UPDATE harness_runner_budget_release SET due_ms=?2, backoff_ms=?3 WHERE hold_id=?1",
-                    params![work.hold_id, sqlite_ms(due), sqlite_ms(backoff)],
+                    "UPDATE harness_runner_budget_release SET due_ms=?2, backoff_ms=?3
+                     WHERE hold_id=?1 AND COALESCE(owner, ?5)=?4",
+                    params![
+                        work.hold_id,
+                        sqlite_ms(due),
+                        sqlite_ms(backoff),
+                        work.owner,
+                        LEGACY_BUDGET_OWNER
+                    ],
                 )?;
             }
             Ok(())

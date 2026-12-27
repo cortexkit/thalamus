@@ -146,6 +146,7 @@ async fn stopped_fork_pi_reports_during_wind_down_without_admitting_work() {
                     hold_id: "cut-hold".into(),
                     expires_at_ms: u64::MAX,
                     admission_id: "cut-admission".into(),
+                    owner: None,
                 });
                 tx.put_fork_ask(&fork_id, "cut", &ask)
             })

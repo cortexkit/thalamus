@@ -257,6 +257,7 @@ impl HeldRun {
             hold_id: id.into(),
             expires_at_ms: u64::MAX,
             admission_id: format!("admission-{id}"),
+            owner: None,
         });
         self.f
             .runner

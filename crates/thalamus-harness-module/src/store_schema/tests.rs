@@ -45,7 +45,8 @@ fn old_rows(conn: &Connection) -> Vec<(String, u32, i64)> {
                                   'thalamus_bring_back_held_files', 'thalamus_open_turn_notes',
                                   'thalamus_ride_refs', 'thalamus_import_deletion',
                                   'thalamus_restored_sessions', 'thalamus_budget_release_run',
-                                  'thalamus_routing_paid_credits', 'thalamus_limits_word')
+                                  'thalamus_routing_paid_credits', 'thalamus_limits_word',
+                                  'thalamus_budget_release_owner')
          ORDER BY namespace, version",
     )
     .unwrap()
@@ -126,6 +127,7 @@ fn new_chains() -> BTreeMap<String, u32> {
         ("thalamus_budget_release_run".into(), 1),
         ("thalamus_routing_paid_credits".into(), 1),
         ("thalamus_limits_word".into(), 1),
+        ("thalamus_budget_release_owner".into(), 1),
         ("thalamus_tool_result".into(), 1),
         ("thalamus_call_recovery".into(), 1),
         ("thalamus_idle_checks".into(), 1),

@@ -363,13 +363,15 @@ impl CallFailure {
     fn into_account_error(self) -> AccountForError {
         match self {
             // It weighed nothing yet, so this is no refusal of the request.
-            Self::Refused(body) if body["code"] == NOT_READY => {
-                AccountForError::Away(NOT_READY.to_owned())
-            }
+            Self::Refused(body) if body["code"] == NOT_READY => AccountForError::Away {
+                code: NOT_READY.to_owned(),
+                retry_ms: not_ready_delay(&body["detail"]),
+            },
             Self::Refused(body) => AccountForError::Refused(body),
-            Self::Daemon(body) => {
-                AccountForError::Away(body["code"].as_str().unwrap_or("unknown").to_owned())
-            }
+            Self::Daemon(body) => AccountForError::Away {
+                code: body["code"].as_str().unwrap_or("unknown").to_owned(),
+                retry_ms: None,
+            },
             Self::Unreachable | Self::ScopeUnavailable | Self::ScopeEnded | Self::Unreadable => {
                 AccountForError::Refused(Value::Null)
             }
@@ -827,7 +829,10 @@ enum AccountForError {
     Unavailable,
     /// The daemon refused the call before routing saw it, with this code, or routing isn't
     /// ready to answer yet.
-    Away(String),
+    Away {
+        code: String,
+        retry_ms: Option<u64>,
+    },
     /// Routing's own refusal body; null when the call got no readable answer.
     Refused(Value),
 }
@@ -876,6 +881,18 @@ pub struct Selection {
     /// asks again rather than sending on a credential of its own: when to, and since when
     /// the run has waited ([`Relay::next_selection_wait`]).
     selection_wait: Option<SelectionWait>,
+    pub(crate) not_ready_delay_ms: Option<u64>,
+}
+
+fn not_ready_delay(detail: &Value) -> Option<u64> {
+    if let Some(reason) = detail["reason"].as_str() {
+        tracing::debug!(target: "routing", reason, "routing is not ready to select an account");
+    }
+    let ms = detail["retry_after_ms"].as_f64()?;
+    Some(ms.clamp(
+        SELECTION_RETRY_FIRST_MS as f64,
+        SELECTION_RETRY_MAX_MS as f64,
+    ) as u64)
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
@@ -930,6 +947,7 @@ pub(crate) struct SelectionFence {
     pub revision: u64,
     pub side: bool,
     pub held: bool,
+    pub preserve_hold: bool,
 }
 
 /// A routing reservation and the admission that placed it. A continuation can change
@@ -939,21 +957,35 @@ pub struct PlacedHold {
     pub hold_id: String,
     pub expires_at_ms: u64,
     pub admission_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
 }
 
+pub(crate) const LEGACY_BUDGET_OWNER: &str = "astrocyte";
+
 impl PlacedHold {
+    pub fn owner(&self) -> &str {
+        self.owner.as_deref().unwrap_or(LEGACY_BUDGET_OWNER)
+    }
+
+    pub(crate) fn same_reservation(&self, other: &Self) -> bool {
+        self.hold_id == other.hold_id && self.owner() == other.owner()
+    }
+
     fn from_answer(answer: &Value, admission_id: &str) -> Result<Option<Self>, ()> {
         let Some(hold) = answer.get("budget_hold").filter(|hold| !hold.is_null()) else {
             return Ok(None);
         };
-        let hold_id = hold["hold_id"]
-            .as_str()
-            .filter(|id| !id.is_empty())
-            .ok_or(())?;
+        let hold: cortexkit_role_routing::account::BudgetHold =
+            serde_json::from_value(hold.clone()).map_err(|_| ())?;
+        if hold.hold_id.is_empty() {
+            return Err(());
+        }
         Ok(Some(Self {
-            hold_id: hold_id.into(),
-            expires_at_ms: hold["expires_at_ms"].as_u64().ok_or(())?,
+            hold_id: hold.hold_id,
+            expires_at_ms: hold.expires_at_ms,
             admission_id: admission_id.into(),
+            owner: hold.owner,
         }))
     }
 }
@@ -1118,6 +1150,7 @@ impl Selection {
             unknown_provider: false,
             expired: false,
             selection_wait: None,
+            not_ready_delay_ms: None,
         }
     }
 
@@ -1876,7 +1909,8 @@ impl Relay {
                     }
                 }
             } else if selection.unanswered_by_routing() && !holds_account() {
-                let wait = self.next_selection_wait(session, run, now());
+                let wait =
+                    self.next_selection_wait(session, run, now(), selection.not_ready_delay_ms);
                 self.set_account_event(session, run, Some(AccountEvent::Selection(wait)));
                 wait.delay_ms
             } else {
@@ -2181,7 +2215,13 @@ impl Relay {
     /// the first wait is [`SELECTION_RETRY_FIRST_MS`], and each one after it, while routing
     /// keeps silent and nothing else was learned of the run's account, doubles up to
     /// [`SELECTION_RETRY_MAX_MS`]. Any answer from routing ends the streak.
-    pub(crate) fn next_selection_wait(&self, session: &str, run: &str, now: u64) -> SelectionWait {
+    pub(crate) fn next_selection_wait(
+        &self,
+        session: &str,
+        run: &str,
+        now: u64,
+        hint_ms: Option<u64>,
+    ) -> SelectionWait {
         let previous = match self
             .account_events
             .lock()
@@ -2201,6 +2241,7 @@ impl Relay {
             ),
             None => (now, SELECTION_RETRY_FIRST_MS),
         };
+        let delay_ms = hint_ms.unwrap_or(delay_ms);
         SelectionWait {
             since_ms,
             next_ms: now.saturating_add(delay_ms),
@@ -2815,6 +2856,7 @@ impl Relay {
         let mut committed_revision = None;
         let mut side_admission = false;
         let mut tier_chosen = None;
+        let mut not_ready_delay_ms = None;
         let (outcome, counter, admission) = match result {
             // Routing answered an admission id it committed earlier and that expired
             // unstarted: the caller asks again under a new one.
@@ -2877,6 +2919,7 @@ impl Relay {
                             Some(credential_id),
                             limits,
                             fence,
+                            || {},
                         ) {
                             Ok(revision) => revision,
                             Err(why) => {
@@ -3039,7 +3082,8 @@ impl Relay {
                 &counters.unavailable,
                 Admission::Unavailable("unreachable"),
             ),
-            Ok(Err(AccountForError::Away(code))) => {
+            Ok(Err(AccountForError::Away { code, retry_ms })) => {
+                not_ready_delay_ms = retry_ms;
                 tracing::debug!(target: "routing", session_ref = session, run_id = run, provider, model,
                     code = %code,
                     "routing couldn't take the account request yet; no account was weighed, and the plugin is told no refusal");
@@ -3118,6 +3162,7 @@ impl Relay {
             unknown_provider,
             expired,
             selection_wait: None,
+            not_ready_delay_ms,
         }
     }
 

@@ -124,6 +124,7 @@ pub(crate) enum Reasked {
     Ended(Box<cortexkit_role_llm_runner::run::RunError>),
     Chosen(Box<ReaskedChoice>),
     Wait,
+    NotReady(u64),
     Unsettled(crate::runner::spend_wait::Unsettled),
 }
 
@@ -351,6 +352,9 @@ impl Relay {
             || matches!(&answer, Some((_, Err(CallFailure::Refused(body)))) if body["code"].is_string()));
         let (module, answer) = answer?;
         let denied = |code: &str, detail: &Value| {
+            if code == NOT_READY {
+                return not_ready_delay(detail).map(Reasked::NotReady);
+            }
             if let Some(cause) = placement_changed(code, detail["reason"].as_str()) {
                 let refused = AccountEvent::Refused {
                     code: code.to_owned(),

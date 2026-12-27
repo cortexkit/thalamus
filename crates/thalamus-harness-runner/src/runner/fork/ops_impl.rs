@@ -1226,7 +1226,7 @@ impl Runner {
                                 if admitted
                                     .budget_hold
                                     .as_ref()
-                                    .is_none_or(|hold| hold.hold_id != previous.hold_id)
+                                    .is_none_or(|hold| !hold.same_reservation(previous))
                                 {
                                     tx.owe_fork_budget_release(record, false)?;
                                 }

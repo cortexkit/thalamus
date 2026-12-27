@@ -12,9 +12,10 @@ pub const VERDICT_WAIT: Duration = Duration::from_millis(300);
 // Keep the readable reply inline so a successful check needs no new allocation.
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum BudgetAnswer {
-    Verdict(Verdict),
+    Verdict(Verdict, String),
     GoOn,
     Wait,
+    OwnerChanged,
     Unsettled { retry_pause: Duration },
 }
 
@@ -25,6 +26,28 @@ pub(crate) enum Placement {
     /// It has none, or keeps none for a paused run.
     NotKept,
     NoAnswer,
+    OwnerChanged,
+}
+
+enum Exchange {
+    Unsupported,
+    OwnerChanged,
+    Reply(String, Result<Value, CallFailure>),
+}
+
+#[derive(Clone, Copy)]
+enum Binding<'a> {
+    Verdict(Option<&'a str>),
+    Placement(&'a str),
+}
+
+impl<'a> Binding<'a> {
+    fn owner(self) -> Option<&'a str> {
+        match self {
+            Self::Verdict(owner) => owner,
+            Self::Placement(owner) => Some(owner),
+        }
+    }
 }
 
 fn decode_budget_reply<T: serde::de::DeserializeOwned>(
@@ -42,6 +65,10 @@ fn decode_budget_reply<T: serde::de::DeserializeOwned>(
 }
 
 impl Relay {
+    pub(crate) fn takes_spend_check_waits(&self) -> bool {
+        self.spend_check_waits.load(Ordering::Relaxed)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn commit_selection(
         &self,
@@ -52,11 +79,21 @@ impl Relay {
         credential: Option<&str>,
         limits: Option<ModelLimits<'_>>,
         fence: Option<SelectionFence>,
+        on_owner_change: impl FnOnce(),
     ) -> Result<Option<u64>, &'static str> {
         let Some(runner) = self.runner.get().and_then(std::sync::Weak::upgrade) else {
             return Ok(fence.map(|fence| fence.revision));
         };
-        match runner.record_selection(session, run, scope, hold, credential, limits, fence) {
+        match runner.record_selection(
+            session,
+            run,
+            scope,
+            hold,
+            credential,
+            limits,
+            fence,
+            on_owner_change,
+        ) {
             Ok(Some(committed)) => {
                 #[cfg(any(test, feature = "test-seams"))]
                 if credential.is_some()
@@ -86,12 +123,20 @@ impl Relay {
         scope: Option<&SessionScope>,
         run_id: &str,
         question: &Question,
+        owner: Option<&str>,
         refuses_limit: bool,
         deadline: Instant,
     ) -> BudgetAnswer {
         let deadline = deadline.min(Instant::now() + VERDICT_WAIT);
-        self.ask_budget_owner(scope, Some(run_id), question, refuses_limit, deadline)
-            .await
+        self.check_budget(
+            scope,
+            Some(run_id),
+            question,
+            Binding::Verdict(owner),
+            refuses_limit,
+            deadline,
+        )
+        .await
     }
 
     /// [`Self::budget_verdict`] with all the time until `deadline`, also for a request that
@@ -104,7 +149,44 @@ impl Relay {
         refuses_limit: bool,
         deadline: Instant,
     ) -> BudgetAnswer {
+        self.check_budget(
+            scope,
+            run_id,
+            question,
+            Binding::Verdict(None),
+            refuses_limit,
+            deadline,
+        )
+        .await
+    }
+
+    async fn check_budget(
+        &self,
+        scope: Option<&SessionScope>,
+        run_id: Option<&str>,
+        question: &Question,
+        binding: Binding<'_>,
+        refuses_limit: bool,
+        deadline: Instant,
+    ) -> BudgetAnswer {
         let enabled = self.spend_check_waits.load(Ordering::Relaxed);
+        let owner = binding
+            .owner()
+            .or_else(|| question.hold_id().map(|_| LEGACY_BUDGET_OWNER));
+        let away = |placement_supported| async move {
+            if enabled {
+                let answer = self.away().await;
+                if owner.is_some() {
+                    BudgetAnswer::Wait
+                } else {
+                    answer
+                }
+            } else if placement_supported {
+                BudgetAnswer::Wait
+            } else {
+                BudgetAnswer::GoOn
+            }
+        };
         let deadline = if enabled {
             deadline.min(Instant::now() + VERDICT_WAIT)
         } else {
@@ -112,25 +194,43 @@ impl Relay {
         };
         let number = enabled.then(|| self.limits_word.ask());
         if deadline <= Instant::now() {
-            return if enabled {
-                self.away().await
-            } else {
-                BudgetAnswer::GoOn
-            };
+            return away(false).await;
         }
+        let mut placement_supported = false;
         let reply = tokio::time::timeout_at(deadline, async {
             let module = self.provider.discover_budget().await?;
+            let changed = owner.is_some_and(|owner| owner != module);
+            if changed && enabled {
+                return Ok(Exchange::OwnerChanged);
+            }
+            if matches!(binding, Binding::Placement(_))
+                && (changed
+                    || !self
+                        .provider
+                        .lists_capability(&module, BUDGET_RUN_APPROVAL_CAPABILITY)
+                        .await?)
+            {
+                return Ok(Exchange::Unsupported);
+            }
+            placement_supported = matches!(binding, Binding::Placement(_));
             if let Question::Unpriced(question) = question {
-                let needed = match question.hold_id {
-                    Some(_) => BUDGET_UNPRICED_EXTEND_CAPABILITY,
-                    None => BUDGET_UNPRICED_CAPABILITY,
+                let needed = if !changed && question.hold_id.is_some() {
+                    BUDGET_UNPRICED_EXTEND_CAPABILITY
+                } else {
+                    BUDGET_UNPRICED_CAPABILITY
                 };
                 if !self.provider.lists_capability(&module, needed).await? {
-                    return Ok(None);
+                    return Ok(Exchange::Unsupported);
                 }
             }
             let mut question =
                 serde_json::to_value(question).expect("a verdict question serializes");
+            if changed {
+                question
+                    .as_object_mut()
+                    .expect("a verdict question is an object")
+                    .remove("hold_id");
+            }
             if refuses_limit {
                 crate::runner::spend_limit::no_card(&mut question);
             }
@@ -140,35 +240,38 @@ impl Relay {
                     question["run_id"] = run_id.into();
                 }
             }
-            call(
+            let reply = call(
                 self.provider.as_ref(),
                 scope,
                 &module,
                 wire::VERDICT,
                 question,
             )
-            .await
-            .map(Some)
+            .await;
+            Ok::<_, CallFailure>(Exchange::Reply(module, reply))
         })
         .await;
-        let (answer, word) = match reply {
+        let (module, mut reply) = match reply {
             // Nothing was asked, so this says nothing about whether the owner answers.
-            Ok(Ok(None)) => return BudgetAnswer::GoOn,
-            Ok(Ok(Some(mut body))) => {
-                let word = body
-                    .as_object_mut()
-                    .filter(|_| enabled)
-                    .and_then(|object| object.remove(super::limits_word::FIELD));
-                (Some(Ok(body)), word)
+            Ok(Ok(Exchange::Unsupported)) => return BudgetAnswer::GoOn,
+            Ok(Ok(Exchange::OwnerChanged)) => return BudgetAnswer::OwnerChanged,
+            Ok(Ok(Exchange::Reply(module, reply))) => (module, reply),
+            _ => {
+                if !enabled && (placement_supported || !matches!(binding, Binding::Placement(_))) {
+                    self.budget_outage.observe("budget owner", false);
+                }
+                return away(placement_supported).await;
             }
-            Ok(Err(failure)) => (Some(Err(failure)), None),
-            Err(_) => (None, None),
         };
-        let answer = answer
-            .map(|reply| decode_budget_reply(reply, wire::decode_verdict_reply))
-            .filter(|reply| {
-                !matches!(reply, Ok(Verdict::Wait { .. })) || self.takes_spending_unsettled()
-            });
+        let word = reply
+            .as_mut()
+            .ok()
+            .and_then(Value::as_object_mut)
+            .filter(|_| enabled)
+            .and_then(|object| object.remove(super::limits_word::FIELD));
+        let answer = Some(decode_budget_reply(reply, wire::decode_verdict_reply)).filter(|reply| {
+            !matches!(reply, Ok(Verdict::Wait { .. })) || self.takes_spending_unsettled()
+        });
         if !enabled {
             self.budget_outage.observe(
                 "budget owner",
@@ -187,13 +290,21 @@ impl Relay {
                     retry_pause: wire::spending_unsettled_retry_pause(retry_after_ms),
                 }
             } else {
-                BudgetAnswer::Verdict(verdict)
+                BudgetAnswer::Verdict(verdict, module)
             }
-        } else if enabled {
-            self.away().await
         } else {
-            BudgetAnswer::GoOn
+            away(placement_supported).await
         }
+    }
+
+    pub(crate) async fn discover_budget_owner(&self, deadline: Instant) -> Option<String> {
+        tokio::time::timeout_at(
+            deadline.min(Instant::now() + VERDICT_WAIT),
+            self.provider.discover_budget(),
+        )
+        .await
+        .ok()?
+        .ok()
     }
 
     /// The hold of a paused run as the budget owner has it now, found by the id it was placed
@@ -207,44 +318,36 @@ impl Relay {
         &self,
         scope: Option<&SessionScope>,
         admission_id: &str,
+        owner: &str,
         deadline: Instant,
     ) -> Placement {
-        let enabled = self.spend_check_waits.load(Ordering::Relaxed);
-        let keeps = tokio::time::timeout_at(deadline, async {
-            match self.provider.discover_budget().await {
-                Ok(module) => self
-                    .provider
-                    .lists_capability(&module, BUDGET_RUN_APPROVAL_CAPABILITY)
-                    .await
-                    .ok(),
-                Err(_) => None,
-            }
-        });
-        match keeps.await.ok().flatten() {
-            Some(true) => {}
-            None if enabled && matches!(self.away().await, BudgetAnswer::Wait) => {
-                return Placement::NoAnswer
-            }
-            _ => return Placement::NotKept,
-        }
         let question = VerdictRequest::new(admission_id, Kind::Model, 0);
         let answer = self
-            .ask_budget_owner(scope, None, &Question::Priced(question), true, deadline)
+            .check_budget(
+                scope,
+                None,
+                &Question::Priced(question),
+                Binding::Placement(owner),
+                true,
+                deadline,
+            )
             .await;
         match answer {
-            BudgetAnswer::Verdict(Verdict::Allow {
-                hold_id: Some(hold_id),
-                hold_expires_at_ms: Some(expires_at_ms),
-            }) => Placement::Kept(PlacedHold {
+            BudgetAnswer::Verdict(
+                Verdict::Allow {
+                    hold_id: Some(hold_id),
+                    hold_expires_at_ms: Some(expires_at_ms),
+                },
+                owner,
+            ) => Placement::Kept(PlacedHold {
                 hold_id,
                 expires_at_ms,
                 admission_id: admission_id.to_owned(),
+                owner: Some(owner),
             }),
-            BudgetAnswer::Verdict(_) => Placement::NotKept,
-            BudgetAnswer::GoOn if enabled => Placement::NotKept,
-            BudgetAnswer::GoOn | BudgetAnswer::Wait | BudgetAnswer::Unsettled { .. } => {
-                Placement::NoAnswer
-            }
+            BudgetAnswer::Verdict(..) | BudgetAnswer::GoOn => Placement::NotKept,
+            BudgetAnswer::OwnerChanged => Placement::OwnerChanged,
+            BudgetAnswer::Wait | BudgetAnswer::Unsettled { .. } => Placement::NoAnswer,
         }
     }
 
@@ -262,22 +365,22 @@ impl Relay {
     pub async fn release_budget_hold(
         &self,
         scope: Option<&SessionScope>,
+        owner: &str,
         hold_id: &str,
         ended_run_id: Option<&str>,
         remaining: Duration,
     ) -> bool {
         let reply = tokio::time::timeout(remaining.min(VERDICT_WAIT), async {
-            let module = self.provider.discover_budget().await?;
             let mut release = ReleaseRequest::new(hold_id);
             if let Some(run_id) = ended_run_id {
-                if self.approves_runs(&module).await {
+                if self.approves_runs(owner).await {
                     release = release.with_ended_run_id(run_id);
                 }
             }
             call(
                 self.provider.as_ref(),
                 scope,
-                &module,
+                owner,
                 wire::RELEASE,
                 serde_json::to_value(release).expect("release request serializes"),
             )
@@ -359,7 +462,7 @@ mod tests {
                     assert_eq!(decision, "wait");
                     assert_eq!(retry_pause, Duration::from_secs(1));
                 }
-                BudgetAnswer::Verdict(decoded) => {
+                BudgetAnswer::Verdict(decoded, _) => {
                     assert_ne!(decision, "wait");
                     assert_eq!(decoded, verdict);
                 }
@@ -438,20 +541,97 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn budget_release_bounds_discovery_and_the_expiring_hold() {
+    async fn budget_release_bounds_the_owner_call_and_the_expiring_hold() {
         let provider = crate::routing::tests::Fake::new();
         provider
-            .budget_discovery_stalled
+            .budget_release_stalled
             .store(true, Ordering::SeqCst);
         let relay = Relay::new(provider);
         for (remaining_ms, bound_ms) in [(5000, 300), (75, 75)] {
             let start = tokio::time::Instant::now();
             assert!(
                 !relay
-                    .release_budget_hold(None, "held", None, Duration::from_millis(remaining_ms))
+                    .release_budget_hold(
+                        None,
+                        LEGACY_BUDGET_OWNER,
+                        "held",
+                        None,
+                        Duration::from_millis(remaining_ms)
+                    )
                     .await
             );
             assert_eq!(start.elapsed(), Duration::from_millis(bound_ms));
         }
+    }
+    #[tokio::test]
+    async fn spend_hold_is_sent_only_to_its_owner_and_the_legacy_request_stays_identical() {
+        use crate::routing::tests::Fake;
+        let fake = Fake::new();
+        let relay = Relay::new(fake.clone());
+        let question = Question::Priced(
+            VerdictRequest::new("step-key", Kind::Model, 9)
+                .with_credential_id("credential")
+                .with_hold_id("old-reservation"),
+        );
+        let ask = || {
+            relay.budget_verdict(
+                None,
+                "run",
+                &question,
+                Some(LEGACY_BUDGET_OWNER),
+                false,
+                Instant::now() + VERDICT_WAIT,
+            )
+        };
+
+        let legacy_reply = |answer| match answer {
+            BudgetAnswer::Verdict(verdict, _) => serde_json::to_string(&verdict).unwrap(),
+            _ => panic!("the budget owner did not allow the request"),
+        };
+        assert_eq!(legacy_reply(ask().await), r#"{"decision":"allow"}"#);
+        *fake.budget_owner.lock().unwrap() = "new-budget".into();
+        assert_eq!(legacy_reply(ask().await), r#"{"decision":"allow"}"#);
+        relay.set_spend_check_waits(true);
+        assert!(matches!(ask().await, BudgetAnswer::OwnerChanged));
+
+        let calls = fake.calls.lock().unwrap();
+        let calls: Vec<_> = calls
+            .iter()
+            .filter(|(_, method, _)| method == wire::VERDICT)
+            .map(|(owner, _, body)| (owner.as_str(), serde_json::to_string(body).unwrap()))
+            .collect();
+        assert_eq!(calls, [
+            ("astrocyte", r#"{"credential_id":"credential","est_cost_nanos":9,"hold_id":"old-reservation","kind":"model","request_id":"step-key"}"#.to_owned()),
+            ("new-budget", r#"{"credential_id":"credential","est_cost_nanos":9,"kind":"model","request_id":"step-key"}"#.to_owned()),
+        ]);
+    }
+
+    #[tokio::test]
+    async fn spend_hold_waits_while_its_owner_is_away_even_with_no_limits_word() {
+        use crate::routing::tests::Fake;
+        let fake = Fake::new();
+        let relay = Relay::new(fake.clone());
+        relay.set_spend_check_waits(true);
+        // A hold still binds the work even when the catalog shows nobody to ask.
+        *fake.budget_catalog.lock().unwrap() = BudgetCatalog::NotOffered;
+        let question =
+            Question::Priced(VerdictRequest::new("step-key", Kind::Model, 1).with_hold_id("held"));
+        let ask = || {
+            relay.budget_verdict(
+                None,
+                "run",
+                &question,
+                Some(LEGACY_BUDGET_OWNER),
+                false,
+                Instant::now() + VERDICT_WAIT,
+            )
+        };
+        fake.budget_missing.store(true, Ordering::SeqCst);
+        assert!(matches!(ask().await, BudgetAnswer::Wait));
+        assert!(fake.calls.lock().unwrap().is_empty());
+        fake.budget_missing.store(false, Ordering::SeqCst);
+        assert!(
+            matches!(ask().await, BudgetAnswer::Verdict(Verdict::Allow { .. }, owner) if owner == "astrocyte")
+        );
     }
 }

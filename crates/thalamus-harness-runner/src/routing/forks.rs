@@ -16,6 +16,8 @@ pub struct ForkAdmitted {
 
 /// What routing answered a fork attempt's account request.
 #[derive(Clone, Debug, PartialEq, Eq)]
+// The caller takes the admitted record directly, without allocating a box on success.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum ForkAdmission {
     /// Routing admitted an account; the caller still compares it with the head's.
     Admitted(ForkAdmitted),
@@ -207,7 +209,7 @@ impl Relay {
             },
             Ok(Err(AccountForError::NoRouter)) => ForkAdmission::NoRouter,
             Ok(Err(AccountForError::Unavailable)) => ForkAdmission::Unavailable("unreachable"),
-            Ok(Err(AccountForError::Away(_))) => ForkAdmission::Unavailable("routing_away"),
+            Ok(Err(AccountForError::Away { .. })) => ForkAdmission::Unavailable("routing_away"),
             Err(_) => ForkAdmission::Unavailable("timeout"),
         };
         let kind = match &answer {

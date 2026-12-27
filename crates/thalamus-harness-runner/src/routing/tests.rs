@@ -106,6 +106,7 @@ pub struct Fake {
     pub budget_discovery_stalled: std::sync::atomic::AtomicBool,
     pub budget_route_stalled: std::sync::atomic::AtomicBool,
     pub budget_missing: std::sync::atomic::AtomicBool,
+    pub budget_owner: Mutex<String>,
     pub budget_catalog: Mutex<BudgetCatalog>,
     pub budget_catalog_reads: AtomicU64,
     pub budget_generation: tokio::sync::watch::Sender<u64>,
@@ -115,6 +116,7 @@ pub struct Fake {
     pub verdict_reply: Mutex<Result<Value, CallFailure>>,
     pub verdict_gate: Mutex<Option<VerdictGate>>,
     pub budget_release_reply: Mutex<Result<Value, CallFailure>>,
+    pub budget_release_stalled: std::sync::atomic::AtomicBool,
     /// Discovery fails as when the daemon can't be reached.
     pub unreachable: std::sync::atomic::AtomicBool,
     account_pending: std::sync::atomic::AtomicBool,
@@ -146,6 +148,7 @@ impl Fake {
             budget_discovery_stalled: Default::default(),
             budget_route_stalled: Default::default(),
             budget_missing: Default::default(),
+            budget_owner: Mutex::new(LEGACY_BUDGET_OWNER.into()),
             budget_catalog: Mutex::new(BudgetCatalog::Unknown),
             budget_catalog_reads: Default::default(),
             budget_generation: tokio::sync::watch::channel(0).0,
@@ -153,6 +156,7 @@ impl Fake {
             verdict_reply: Mutex::new(Ok(json!({"decision": "allow"}))),
             verdict_gate: Mutex::new(None),
             budget_release_reply: Mutex::new(Ok(json!({"released": false}))),
+            budget_release_stalled: Default::default(),
             unreachable: std::sync::atomic::AtomicBool::new(false),
             account_pending: std::sync::atomic::AtomicBool::new(false),
             account_release: Mutex::new(None),
@@ -256,7 +260,7 @@ impl Provider for Fake {
         if self.budget_missing.load(Ordering::SeqCst) {
             return Err(CallFailure::Unreachable);
         }
-        Ok("spending-tracker".into())
+        Ok(self.budget_owner.lock().unwrap().clone())
     }
 
     async fn budget_catalog(&self) -> BudgetCatalog {
@@ -269,9 +273,14 @@ impl Provider for Fake {
         while updates.send(()).await.is_ok() && changes.changed().await.is_ok() {}
     }
     async fn lists_capability(&self, module: &str, capability: &str) -> Result<bool, CallFailure> {
-        Ok(module == "spending-tracker" && self.budget_lists.lock().unwrap().contains(capability))
+        Ok(module == LEGACY_BUDGET_OWNER && self.budget_lists.lock().unwrap().contains(capability))
     }
     async fn call(&self, module: &str, method: &str, params: Value) -> Result<Value, CallFailure> {
+        if method == cortexkit_role_budget::RELEASE
+            && self.budget_release_stalled.load(Ordering::SeqCst)
+        {
+            return std::future::pending().await;
+        }
         self.calls
             .lock()
             .unwrap()
@@ -965,6 +974,23 @@ async fn a_daemon_refusal_of_the_account_call_is_routing_away_never_a_refusal() 
         .await;
     assert_eq!(selection.refused.as_deref(), Some("account_pool_exhausted"));
     assert!(selection.refusal(false).is_some());
+}
+
+#[tokio::test]
+async fn spend_account_selection_uses_a_bounded_not_ready_retry_hint() {
+    let fake = Fake::new();
+    let relay = Relay::new(fake.clone());
+    for (hint, delay) in [(12, 1000), (7532, 7532), (60_000, 30_000)] {
+        *fake.answer.lock().unwrap() = Err(json!({"code":"routing_not_ready",
+            "detail":{"reason":"project_settings", "retry_after_ms":hint}}));
+        let selection = relay
+            .select("s", "r", "anthropic", "opus", None, None, None, || 100)
+            .await;
+        assert!(selection.unanswered_by_routing());
+        assert!(selection.refusal(false).is_none());
+        let wait = relay.next_selection_wait("s", "r", 100, selection.not_ready_delay_ms);
+        assert_eq!((wait.delay_ms, wait.next_ms), (delay, 100 + delay));
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -4313,6 +4339,7 @@ async fn fork_admission_keeps_its_budget_hold_and_rejects_a_malformed_hold() {
             hold_id: "question-hold".into(),
             expires_at_ms: 1234,
             admission_id: "fork:a".into(),
+            owner: None,
         }),
     );
 

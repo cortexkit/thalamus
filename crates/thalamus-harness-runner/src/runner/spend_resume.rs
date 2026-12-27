@@ -486,6 +486,12 @@ impl Runner {
         };
         match answer {
             Answer::Wait => {}
+            Answer::OwnerChanged => self.store.write(session, |tx| {
+                if let Some(mut run) = current(tx)? {
+                    Self::end_changed_budget_owner_in(tx, &mut run, now)?;
+                }
+                Ok(())
+            })?,
             Answer::Unsettled(unsettled, checked) => self.store.write(session, |tx| {
                 let Some(mut run) = current(tx)? else {
                     return Ok(());
@@ -518,9 +524,19 @@ impl Runner {
                 }
                 Ok(())
             })?,
-            Answer::None => self.store.write(session, |tx| {
+            Answer::None | Answer::RoutingNotReady(_) => self.store.write(session, |tx| {
                 if let Some(mut run) = current(tx)? {
-                    if settle_selection_claim(&mut run) {
+                    let settled = settle_selection_claim(&mut run);
+                    if let Answer::RoutingNotReady(delay) = answer {
+                        if let Some(schedule) = run
+                            .restart
+                            .as_mut()
+                            .and_then(|restart| restart.reask.as_mut())
+                        {
+                            schedule.tick_ms = now.saturating_add(delay);
+                        }
+                    }
+                    if settled || matches!(answer, Answer::RoutingNotReady(_)) {
                         tx.put_run_state(&run.run_id, &run)?;
                     }
                 }
@@ -547,7 +563,9 @@ impl Runner {
                         }
                         restart.update_spend_pause(pause);
                         self.publish_spend_pause_in(tx, &run, detail)?;
-                    } else if pause.as_ref().origin_causes() != previous.origin_causes() {
+                    } else if pause.as_ref().origin_causes() != previous.origin_causes()
+                        || pause.as_ref().approval_owner() != previous.approval_owner()
+                    {
                         restart.update_spend_pause(pause);
                         tx.put_run_state(&run.run_id, &run)?;
                     } else if selection_settled {
@@ -603,6 +621,21 @@ impl Runner {
                 }
             }
             Answer::Routing(choice) => {
+                if let Some(hold) = choice.hold.as_ref().filter(|hold| {
+                    self.takes_spend_check_waits() && asked.rejects_budget_owner(hold.owner())
+                }) {
+                    // Finish before taking the relay's admission-order guard: the terminal
+                    // write takes that guard when it gives back the run's active admissions.
+                    self.store.write(session, |tx| {
+                        if let Some(mut run) =
+                            current(tx)?.filter(|run| run.rejects_budget_owner(hold.owner()))
+                        {
+                            Self::end_changed_budget_owner_in(tx, &mut run, now)?;
+                            tx.owe_budget_release(hold, asked.scope.as_ref())?;
+                        }
+                        Ok(())
+                    })?;
+                }
                 relay.commit_reasked_choice(session, &asked.run_id, &choice, || {
                     self.store.write(session, |tx| {
                         if let Some(mut run) = current(tx)? {
@@ -630,7 +663,7 @@ impl Runner {
                         if let Some(hold) = choice
                             .hold
                             .as_ref()
-                            .filter(|hold| held.is_none_or(|held| held.hold_id != hold.hold_id))
+                            .filter(|hold| held.is_none_or(|held| !held.same_reservation(hold)))
                         {
                             tx.owe_budget_release(hold, asked.scope.as_ref())?;
                         }
@@ -777,6 +810,8 @@ fn allow(run: &mut RunRecord, now: u64, kind: Grant) -> rusqlite::Result<()> {
 enum Answer {
     None,
     Wait,
+    RoutingNotReady(u64),
+    OwnerChanged,
     Unsettled(spend_wait::Unsettled, Option<Box<Question>>),
     Denied(SpendPause),
     Ended(Box<cortexkit_role_llm_runner::run::RunError>),
@@ -794,6 +829,7 @@ async fn ask_owner(
     ordinal: u64,
     plugin_request_id: &Option<String>,
     wait: Option<&super::spend_wait::UncheckedPause>,
+    approval_owner: Option<&str>,
 ) -> Answer {
     let scope = run.scope.as_ref();
     let soon = || tokio::time::Instant::now() + VERDICT_WAIT;
@@ -801,33 +837,67 @@ async fn ask_owner(
     let known_wait = wait.and_then(|wait| wait.unsettled.as_ref());
     let mut other = known_wait.and_then(|wait| wait.replacement_hold.as_deref().cloned());
     let unsettled = known_wait.is_some();
+    let hold_owner = other
+        .as_ref()
+        .or(run.budget_hold.as_ref())
+        .map(PlacedHold::owner);
+    if relay.takes_spend_check_waits()
+        && hold_owner
+            .zip(approval_owner)
+            .is_some_and(|(hold, approval)| hold != approval)
+    {
+        return match relay.discover_budget_owner(soon()).await {
+            Some(_) => Answer::OwnerChanged,
+            None => Answer::Wait,
+        };
+    }
     if let Some(hold) = run.budget_hold.as_ref().filter(|_| !unsettled) {
-        match relay.placed_hold(scope, &hold.admission_id, soon()).await {
+        match relay
+            .placed_hold(scope, &hold.admission_id, hold.owner(), soon())
+            .await
+        {
             Placement::Kept(kept) if kept.hold_id != hold.hold_id => {
                 question = question.on_hold(&kept.hold_id);
                 other = Some(kept);
             }
             Placement::Kept(_) | Placement::NotKept => {}
             Placement::NoAnswer => return Answer::Wait,
+            Placement::OwnerChanged => return Answer::OwnerChanged,
         }
     }
+    let owner = other
+        .as_ref()
+        .or(run.budget_hold.as_ref())
+        .map(PlacedHold::owner)
+        .or(approval_owner);
     let answer = relay
-        .budget_verdict(scope, &run.run_id, &question, run.refuses_limit, soon())
+        .budget_verdict(
+            scope,
+            &run.run_id,
+            &question,
+            owner,
+            run.refuses_limit,
+            soon(),
+        )
         .await;
-    let denied = |spend_limit, budget_verdict| {
+    let denied = |spend_limit, budget_verdict, owner| {
         Answer::Denied(SpendPause::Verdict(VerdictPause {
             spend_limit,
             budget_verdict,
+            owner,
             ordinal,
             question: original.clone(),
             plugin_request_id: plugin_request_id.clone(),
         }))
     };
     match answer {
-        BudgetAnswer::Verdict(Verdict::Allow {
-            hold_id,
-            hold_expires_at_ms,
-        }) => {
+        BudgetAnswer::Verdict(
+            Verdict::Allow {
+                hold_id,
+                hold_expires_at_ms,
+            },
+            owner,
+        ) => {
             let placed = hold_id
                 .zip(hold_expires_at_ms)
                 .filter(|_| run.budget_hold.is_none())
@@ -835,15 +905,17 @@ async fn ask_owner(
                     hold_id,
                     expires_at_ms,
                     admission_id: question.request_id().to_owned(),
+                    owner: Some(owner),
                 });
             Answer::Verdict(question, ordinal, placed.or(other))
         }
-        BudgetAnswer::Verdict(Verdict::Refuse { limit, .. }) => {
-            denied(SpendLimitReached::new(limit), BudgetDenial::Refuse)
+        BudgetAnswer::Verdict(Verdict::Refuse { limit, .. }, _) => {
+            denied(SpendLimitReached::new(limit), BudgetDenial::Refuse, None)
         }
-        BudgetAnswer::Verdict(Verdict::Pending { limit, card_id, .. }) => denied(
+        BudgetAnswer::Verdict(Verdict::Pending { limit, card_id, .. }, owner) => denied(
             SpendLimitReached::new(limit).with_card_id(card_id),
             BudgetDenial::Pending,
+            Some(owner),
         ),
         BudgetAnswer::Unsettled { retry_pause } => {
             let mut wait = spend_wait::Unsettled::owner(retry_pause);
@@ -855,7 +927,8 @@ async fn ask_owner(
         }
         BudgetAnswer::GoOn if unsettled => Answer::Wait,
         BudgetAnswer::Wait => Answer::Wait,
-        BudgetAnswer::GoOn | BudgetAnswer::Verdict(_) => Answer::None,
+        BudgetAnswer::OwnerChanged => Answer::OwnerChanged,
+        BudgetAnswer::GoOn | BudgetAnswer::Verdict(..) => Answer::None,
     }
 }
 
@@ -867,6 +940,7 @@ async fn ask(
     selection_id: Option<&str>,
     clock: &Clock,
 ) -> Answer {
+    let approval_owner = pause.as_ref().approval_owner();
     let (original, mut detail, plugin_request_id, unsettled) = match pause {
         SpendPause::Verdict(pause) => {
             return ask_owner(
@@ -876,6 +950,7 @@ async fn ask(
                 pause.ordinal,
                 &pause.plugin_request_id,
                 None,
+                approval_owner,
             )
             .await
         }
@@ -888,6 +963,7 @@ async fn ask(
                     *ordinal,
                     &pause.plugin_request_id,
                     Some(pause),
+                    approval_owner,
                 )
                 .await
             }
@@ -905,6 +981,22 @@ async fn ask(
             None,
         ),
     };
+    if relay.takes_spend_check_waits() && (approval_owner.is_some() || run.budget_hold.is_some()) {
+        let Some(current) = relay
+            .discover_budget_owner(tokio::time::Instant::now() + VERDICT_WAIT)
+            .await
+        else {
+            return Answer::Wait;
+        };
+        if approval_owner.is_some_and(|owner| owner != current)
+            || run
+                .budget_hold
+                .as_ref()
+                .is_some_and(|hold| hold.owner() != current)
+        {
+            return Answer::OwnerChanged;
+        }
+    }
     let mut question = original.clone();
     if let Some(selection_id) = selection_id {
         question["selection_id"] = json!(selection_id);
@@ -933,6 +1025,19 @@ async fn ask(
         Some(Reasked::Chosen(choice)) => Answer::Routing(choice),
         Some(Reasked::Ended(error)) => Answer::Ended(error),
         Some(Reasked::Denied(spend_limit, causes)) => {
+            let owner = if spend_limit.card_id.is_some() {
+                match run.budget_hold.as_ref().and_then(|hold| hold.owner.clone()) {
+                    Some(owner) => Some(owner),
+                    None if approval_owner.is_some() => approval_owner.map(str::to_owned),
+                    None => {
+                        relay
+                            .discover_budget_owner(tokio::time::Instant::now() + VERDICT_WAIT)
+                            .await
+                    }
+                }
+            } else {
+                None
+            };
             let mut denial = detail.take().unwrap_or_else(|| RoutingSpendDenial {
                 question: original.clone(),
                 account_id: None,
@@ -946,9 +1051,11 @@ async fn ask(
             Answer::Denied(SpendPause::Routing(RoutingPause {
                 denial,
                 plugin_request_id: plugin_request_id.clone(),
+                owner,
             }))
         }
         Some(Reasked::Wait) => Answer::Wait,
+        Some(Reasked::NotReady(delay)) => Answer::RoutingNotReady(delay),
         Some(Reasked::Unsettled(wait)) => match pause {
             SpendPause::Unchecked(_) => Answer::Unsettled(wait, None),
             _ => Answer::Wait,
