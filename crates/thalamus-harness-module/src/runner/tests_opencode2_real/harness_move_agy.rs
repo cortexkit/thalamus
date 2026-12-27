@@ -166,15 +166,23 @@ pub(super) fn antigravity_host(
     rig: &Rig,
     agy_bin: std::ffi::OsString,
 ) -> Arc<crate::antigravity::host::AntigravityHost> {
+    antigravity_at(&rig.root, &rig.ledger, agy_bin)
+}
+
+pub(super) fn antigravity_at(
+    root: &std::path::Path,
+    ledger: &crate::management::SharedLedger,
+    agy_bin: std::ffi::OsString,
+) -> Arc<crate::antigravity::host::AntigravityHost> {
     crate::antigravity::host::AntigravityHost::new(
-        rig.ledger.clone(),
+        ledger.clone(),
         crate::antigravity::Config {
             executable: std::path::PathBuf::from(agy_bin).canonicalize().unwrap(),
             version: std::env::var("THALAMUS_ANTIGRAVITY_VERSION")
                 .unwrap_or_else(|_| crate::antigravity::PINNED_VERSION.into()),
             gateway: true,
         },
-        &rig.root,
+        root,
     )
 }
 
@@ -183,6 +191,15 @@ pub(super) fn antigravity_host(
 pub(super) async fn start_antigravity(
     runner: &Arc<Runner>,
     rig: &Rig,
+    agy: &Arc<crate::antigravity::host::AntigravityHost>,
+    addr: std::net::SocketAddr,
+) -> crate::wire::Antigravity {
+    serve_antigravity(runner, &rig.ledger, agy, addr).await
+}
+
+pub(super) async fn serve_antigravity(
+    runner: &Arc<Runner>,
+    ledger: &crate::management::SharedLedger,
     agy: &Arc<crate::antigravity::host::AntigravityHost>,
     addr: std::net::SocketAddr,
 ) -> crate::wire::Antigravity {
@@ -197,7 +214,7 @@ pub(super) async fn start_antigravity(
         None,
     )
     .unwrap();
-    crate::wire::start_antigravity_with_deps(runner, &rig.ledger, agy.clone(), deps)
+    crate::wire::start_antigravity_with_deps(runner, ledger, agy.clone(), deps)
         .await
         .unwrap()
 }

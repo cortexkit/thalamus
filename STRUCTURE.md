@@ -270,6 +270,19 @@ THALAMUS_OPENCODE2_BIN="$OPENCODE_BIN" cargo test --locked -p thalamus-harness-m
 Tests that inject holder failures also require `THALAMUS_TEST_HOLDER_IMAGE` to name a debug
 `ck-thalamus-harness` built with `--features test-support`.
 
+The two `real_sealed_carry_` cases use OpenCode 2, the module image and either Claude Code
+or Antigravity. With the pinned executables and the module image named as above, run:
+
+```sh
+cargo nextest run --locked -p thalamus-harness-module --features test-support --lib \
+  --run-ignored only -E 'test(real_sealed_carry_)'
+```
+
+Each case uses separate data roots and a loopback model. It switches harnesses on the first
+root, then uses the `agent_data` transfer service to export the session and its sealed history.
+The second root must refuse the import without the storage key before accepting the same cut
+with the key in place.
+
 ### What the probes guard
 
 | Probe | Refuses |

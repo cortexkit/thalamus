@@ -21,6 +21,8 @@ use std::path::{Path, PathBuf};
 
 mod beside;
 #[cfg(unix)]
+mod carried;
+#[cfg(unix)]
 mod packaged;
 #[cfg(unix)]
 mod returned;
@@ -375,7 +377,17 @@ pub(super) async fn read_through(
     binding: &Binding,
     last: u64,
 ) -> (Option<String>, Vec<Value>) {
-    let (mut shape, mut rows, mut from) = (None, Vec::new(), 1);
+    read_span(runner, binding, 1, last).await
+}
+
+/// A range within either the sealed part or the messages still in the host's own format.
+async fn read_span(
+    runner: &Arc<Runner>,
+    binding: &Binding,
+    first: u64,
+    last: u64,
+) -> (Option<String>, Vec<Value>) {
+    let (mut shape, mut rows, mut from) = (None, Vec::new(), first);
     while from <= last {
         let page = ask(
             runner,
@@ -779,15 +791,7 @@ struct Hosts {
 /// Serve OpenCode 2 and Claude Code from `rig`'s store. The stand-in for Anthropic answers the
 /// scripts of `plans`.
 async fn hosts(rig: &mut Rig, mc: &Arc<super::super::test_providers::Mc>, plans: &Value) -> Hosts {
-    let config = claude_code::Config {
-        executable: PathBuf::from(std::env::var_os("THALAMUS_CLAUDE_CODE_BIN").unwrap()),
-        version: super::super::tests_claude_code_real::real_claude_version().into(),
-        plugin: Some(
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../claude-code-plugin/thalamus"),
-        ),
-        fork_tools: false,
-    };
-    let claude = ClaudeCodeHost::new(rig.ledger.clone(), config, &rig.root);
+    let claude = claude_at(&rig.root, &rig.ledger);
     let opencode = Arc::new(crate::opencode2::Opencode2Host::new(
         rig.ledger.clone(),
         rig.config.clone(),
@@ -826,22 +830,44 @@ async fn hosts(rig: &mut Rig, mc: &Arc<super::super::test_providers::Mc>, plans:
         .unwrap();
     opencode.start_server().await.unwrap();
     runner.background_recovery().await;
-    claude.attach_runner(&runner);
     let capture = rig.root.join("claude-live");
     let (upstream, port) = standin(&capture, plans);
-    let gateway = gateway(&runner, &claude, port).await;
+    let services = serve_claude(&runner, &rig.ledger, &claude, port).await;
+    Hosts {
+        runner,
+        capture,
+        _alive: Box::new((upstream, services, claude)),
+    }
+}
+
+fn claude_at(root: &Path, ledger: &crate::management::SharedLedger) -> Arc<ClaudeCodeHost> {
+    let config = claude_code::Config {
+        executable: PathBuf::from(std::env::var_os("THALAMUS_CLAUDE_CODE_BIN").unwrap()),
+        version: super::super::tests_claude_code_real::real_claude_version().into(),
+        plugin: Some(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../claude-code-plugin/thalamus"),
+        ),
+        fork_tools: false,
+    };
+    ClaudeCodeHost::new(ledger.clone(), config, root)
+}
+
+async fn serve_claude(
+    runner: &Arc<Runner>,
+    ledger: &crate::management::SharedLedger,
+    claude: &Arc<ClaudeCodeHost>,
+    port: u16,
+) -> (claude_code::gateway::Gateway, mcp::Listener) {
+    claude.attach_runner(runner);
+    let gateway = gateway(runner, claude, port).await;
     let tools = mcp::Server::new();
     let listener = mcp::listen(tools.clone()).await.unwrap();
     claude.set_tools(Tools {
         server: tools,
         url: listener.url.clone(),
-        lane: mcp::ModuleLane::new(runner.clone(), rig.ledger.clone()),
+        lane: mcp::ModuleLane::new(runner.clone(), ledger.clone()),
     });
-    Hosts {
-        runner,
-        capture,
-        _alive: Box::new((upstream, gateway, listener, claude)),
-    }
+    (gateway, listener)
 }
 
 async fn there_and_back(label: &str, between: bool) {
