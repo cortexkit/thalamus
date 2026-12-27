@@ -26,7 +26,7 @@ mod source;
 pub mod spool;
 pub mod state;
 pub mod transcript;
-mod waiting;
+pub(in crate::runner) mod waiting;
 
 use super::{
     agent_data::{durable_reason_beside, reason},

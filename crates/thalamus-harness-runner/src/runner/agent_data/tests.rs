@@ -1860,6 +1860,43 @@ async fn prepare_refuses_active_run_and_queued_send_without_freezing() {
     assert!(enqueue.await.unwrap_err().is_cancelled());
 }
 
+/// A note of the time of day waits in an idle chat for its next turn. The move drops it, and its
+/// sender hears why. One without a time after which it's worth nothing holds the chat.
+#[tokio::test]
+async fn a_note_that_may_expire_does_not_keep_an_idle_chat_from_moving() {
+    for expires in [true, false] {
+        let (f, binding, reference) = idle_export().await;
+        let _producer = stream(&f, &Arc::new(StandInDoor::new()), &reference).await;
+        let mut note = json!({"prompt": "Now: Sun 14:52", "send_id": "clock", "notice": true,
+            "delivery": ["tool_result"]});
+        if expires {
+            note["expires_at_ms"] = json!(f.runner.now() + 1_800_000);
+        }
+        f.call(&binding, ops::SESSION_SEND, note).await.unwrap();
+        f.observe(&reference.r#ref).await;
+        let status = || {
+            let asked = json!({"send_id": "clock"});
+            f.call(&binding, ops::SESSION_SEND_STATUS, asked)
+        };
+        assert_eq!(status().await.unwrap()["state"], "pending");
+
+        let busy = cut(&f.runner, "busy", &reference).await.unwrap();
+        let prepared = cut(&f.runner, "prepare", &reference).await;
+        if expires {
+            assert_eq!(busy["refs"][0]["state"], "idle", "{busy}");
+            assert_eq!(prepared.unwrap()["items"][0]["frozen"], true);
+            cut(&f.runner, "export", &reference).await.unwrap();
+            let status = status().await.unwrap();
+            assert_eq!(status["state"], "not_delivered", "{status}");
+            assert_eq!(status["reason"], "session_moved", "{status}");
+        } else {
+            assert_eq!(busy["refs"][0]["reason_code"], "send_queued");
+            assert_eq!(prepared.unwrap_err().code.as_str(), "busy");
+            assert_eq!(status().await.unwrap()["state"], "pending");
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_refused_end_check_reopens_but_a_lost_reply_keeps_the_pending_freeze() {
     let (mut f, binding, reference) = idle_export().await;

@@ -102,12 +102,46 @@ fn may_stay(tx: &Tx<'_>, send: &SendRecord) -> rusqlite::Result<bool> {
         .all(|receipt| matches!(receipt.state, ReceiptState::NotSent { .. })))
 }
 
+/// Those of [`staying`] whose sender set a time after which they are worth nothing, such as a
+/// note of the time of day. A move to another computer doesn't wait for them, and drops them. One
+/// without such a time still holds the chat: its sender counts on it, and nobody carries it over.
+fn expiring(tx: &Tx<'_>) -> rusqlite::Result<Vec<SendRecord>> {
+    let mut found = staying(tx)?;
+    found.retain(|send| {
+        let order = send.ordered.as_ref();
+        order.is_some_and(|order| order.expires_at_ms.is_some())
+    });
+    Ok(found)
+}
+
+/// The ids of the chat's messages that a move to another computer drops ([`expiring`]).
+pub(in crate::runner) fn dropped_by_a_move(tx: &Tx<'_>) -> rusqlite::Result<BTreeSet<String>> {
+    let found = expiring(tx)?.into_iter();
+    Ok(found.map(|send| send.send_id).collect())
+}
+
+/// Drop them, in the transaction that freezes the chat, before its rows are fenced.
+pub(in crate::runner) fn drop_for_a_move(
+    tx: &Transaction<'_>,
+    reference: &str,
+    now: u64,
+) -> rusqlite::Result<()> {
+    let tx = Tx::detached(tx, reference);
+    let dropped = expiring(&tx)?;
+    end_all(&tx, dropped, now)
+}
+
 /// End what still waits in `source`, which its chat leaves in this transaction, and queue the
 /// notices to the senders. The caller has lifted the fence that keeps the source's rows.
 pub(super) fn end(tx: &Transaction<'_>, source: &str, now: u64) -> rusqlite::Result<()> {
     let tx = Tx::detached(tx, source);
+    let left = staying(&tx)?;
+    end_all(&tx, left, now)
+}
+
+fn end_all(tx: &Tx<'_>, sends: Vec<SendRecord>, now: u64) -> rusqlite::Result<()> {
     let mut ended = Vec::new();
-    for mut send in staying(&tx)? {
+    for mut send in sends {
         let expired = send
             .ordered
             .as_ref()
@@ -123,7 +157,7 @@ pub(super) fn end(tx: &Transaction<'_>, source: &str, now: u64) -> rusqlite::Res
         tx.put_send(&send.send_id, &send)?;
         ended.push(send.send_id);
     }
-    send_events::record_all(&tx, ended.iter().map(String::as_str))
+    send_events::record_all(tx, ended.iter().map(String::as_str))
 }
 
 impl Runner {

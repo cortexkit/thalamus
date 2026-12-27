@@ -1,4 +1,7 @@
-use super::{ops, Binding, Refusal, Runner, SessionRecord, HOST_START_EXTENSION};
+use super::{
+    harness_move::waiting, ops, store::Tx, Binding, Refusal, Runner, SessionRecord,
+    HOST_START_EXTENSION,
+};
 use crate::{
     agent_data::{
         self as data, cuts,
@@ -543,9 +546,9 @@ impl Runner {
                 false => self.move_session(reference).map(Some),
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let busy = cuts
-            .db
-            .with_read(|conn| {
+        let busy = self
+            .store
+            .snapshot("", |tx| {
                 sessions
                     .iter()
                     .map(|session| {
@@ -557,11 +560,12 @@ impl Runner {
                         // the chat back.
                         // Nor in a restored copy that an arriving cut is allowed to replace.
                         if cuts.gate.closed(key)
-                            || agent_streams::bring_back::replaceable_elsewhere(conn, key)?
+                            || agent_streams::bring_back::replaceable_elsewhere(tx.tx, key)?
                         {
                             return Ok(BusyEntry::new(BusyState::Idle));
                         }
-                        let (durable, run_id) = durable_reason(conn, key)?;
+                        let dropped = waiting::dropped_by_a_move(&Tx::detached(tx.tx, key))?;
+                        let (durable, run_id) = durable_reason_beside(tx.tx, key, &dropped)?;
                         let Some((code, text)) = reason(cuts.gate.blocked(key, None), durable)
                         else {
                             return Ok(BusyEntry::new(BusyState::Idle));
@@ -653,7 +657,10 @@ impl Runner {
                 }
                 let durable: Vec<_> = keys
                     .iter()
-                    .map(|key| durable_reason(tx, key).map(|(reason, _)| reason))
+                    .map(|key| {
+                        let dropped = waiting::dropped_by_a_move(&Tx::detached(tx, key))?;
+                        durable_reason_beside(tx, key, &dropped).map(|(reason, _)| reason)
+                    })
                     .collect::<rusqlite::Result<_>>()?;
                 if durable.iter().any(Option::is_some) {
                     return Ok(Err(busy_reply(
@@ -690,6 +697,9 @@ impl Runner {
                         )))
                     }
                 };
+                for key in &keys {
+                    waiting::drop_for_a_move(tx, key, self.now())?;
+                }
                 cuts::begin(
                     tx,
                     id,
@@ -711,6 +721,8 @@ impl Runner {
             .map_err(cuts::store_error)??;
         reservation.committed();
         held.keep();
+        // The senders of dropped messages are told.
+        self.wake.notify_one();
         Ok(heads)
     }
 
@@ -1213,15 +1225,8 @@ pub(super) fn reason(blocked: Option<Blocked>, durable: Option<BusyReason>) -> O
     }
 }
 
-pub(super) fn durable_reason(
-    conn: &Connection,
-    session: &str,
-) -> rusqlite::Result<(Option<BusyReason>, Option<String>)> {
-    durable_reason_beside(conn, session, &BTreeSet::new())
-}
-
-/// [`durable_reason`] without the sends `beside`, which the caller found in this same
-/// transaction to wait for a turn that the session doesn't start.
+/// What the store says the session is busy with, and the run it concerns. Not counted are the
+/// sends `beside`, which the caller found to wait for a turn that the session doesn't start.
 pub(super) fn durable_reason_beside(
     conn: &Connection,
     session: &str,
