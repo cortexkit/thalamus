@@ -30,8 +30,8 @@ const PROGRAM: &str = "the public release's ck-thalamus-harness";
 const IDLE: &str = "public-update-idle";
 const TREE: &str = "a checkout of the public release's tag";
 
-fn extension_of(rig: &Rig, data: &Path, program: &Path, tree: &Path) {
-    let version = version(program, &rig.root.join("versions/program"));
+fn extension_of(root: &Path, data: &Path, program: &Path, tree: &Path) {
+    let version = version(program, &root.join("versions/program"));
     let commit = version.split("(commit ").nth(1).unwrap_or_default();
     let commit = commit.get(..9).unwrap_or_else(|| panic!("{version}"));
     let folder = data.join(format!("pi-extension-{commit}"));
@@ -90,11 +90,11 @@ async fn update(way: Way) {
     let tree = staged("THALAMUS_TEST_PUBLIC_TREE", TREE);
     let mock = Mock::start();
     // A short root, so that the vault relay can bind its socket below it.
-    let scratch = tempfile::Builder::new()
+    let root = tempfile::Builder::new()
         .prefix("th-public-")
         .tempdir_in("/tmp")
         .unwrap();
-    let old = scratch.path().join("ckdev-thalamus-harness-public");
+    let old = root.path().join("ckdev-thalamus-harness-public");
     let copy = |from: &Path, to: &Path| {
         let from = std::fs::File::open(from).unwrap();
         thalamus_harness::test_support::write_executable(to, from).unwrap();
@@ -103,12 +103,15 @@ async fn update(way: Way) {
     let mut configuration = config(&mock);
     configuration["pi"] = pi_config()["pi"].clone();
     name_plugins(&mut configuration, &tree);
-    let env = json!({});
-    let mut rig = Rig::start_binary_at(scratch.path(), configuration, env, Some(old.clone())).await;
-    let data = rig.module_data().await;
     let new = staged_module_exe();
-    extension_of(&rig, &data, &old, &tree);
-    extension_of(&rig, &data, &new, &repo());
+    // A module looks at its Pi extension once, at its start, so both are there before.
+    let data = root.path().join("data/cortexkit/thalamus-harness");
+    scratch::create_private_dir_all(&data).unwrap();
+    extension_of(root.path(), &data, &old, &tree);
+    extension_of(root.path(), &data, &new, &repo());
+    let env = json!({});
+    let mut rig = Rig::start_binary_at(root.path(), configuration, env, Some(old.clone())).await;
+    assert_eq!(rig.module_data().await, data);
 
     let (_, _, pi) = hosted_pi(&rig, &mock, "demo").await;
     let chats = [("opencode2", "public-update"), ("pi", pi.as_str())];
