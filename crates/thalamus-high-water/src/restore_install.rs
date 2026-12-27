@@ -291,6 +291,8 @@ pub struct Seen {
     pub comes_back: Option<u64>,
     /// The chats that would be lost. `None` also when the live store can't be read.
     pub here_now: Option<u64>,
+    /// The live store can't be read, so nobody can say what a restore would put aside.
+    pub unreadable: bool,
     /// The room that the placement takes beside the backup's own files, which it copies. The
     /// disk may need less, where a copy shares its blocks. `None` until it is known.
     pub needs_bytes: Option<u64>,
@@ -758,6 +760,7 @@ fn run(
         }
         Some(backup) => {
             if let Some(detail) = &found.unreadable {
+                seen.unreadable = true;
                 if !backup.replace {
                     return Err(Refusal::HereUnreadable(detail.clone()));
                 }
@@ -845,6 +848,7 @@ fn run(
                     Err(Refusal::HereUnreadable(detail)) if backup.replace => {
                         found.unreadable = Some(detail);
                         seen.here_now = None;
+                        seen.unreadable = true;
                     }
                     Err(error) => return Err(error),
                 }

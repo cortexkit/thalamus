@@ -56,7 +56,7 @@ depends on what this computer has:
 |---|---|
 | The store the backup was made of, or no store and no `store.high-water` | Places the backup, keeping chats created since it was made. For chats on both sides, the backup wins. If the removals journal is missing, the backup's is put in place first. Without a store, the backup's `payer/` is placed too |
 | Another readable store | Places the backup and carries the chats from this computer into it. If both stores have a chat, the copy here wins unless it was left behind by a move and the backup's was not |
-| An unreadable store | Refuses with `here_unreadable`. For a manual restore, `--replace` puts the unreadable files into the undo folder |
+| An unreadable store | `--here` names it as `{"what": "unreadable"}`. Its files go into the undo folder only with the person's yes: in a run of the service the confirmed plan has to name it (otherwise `plan_changed`), by hand it needs `--replace` (otherwise `would_delete`) |
 
 The new files are staged and checked beside the live ones and placed by renames, all of
 them or none. A file `PLACING` in the undo folder says what was going to move, so that the

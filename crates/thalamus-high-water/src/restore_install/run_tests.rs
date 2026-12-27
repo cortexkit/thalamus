@@ -53,10 +53,13 @@ fn hand_over(restored: &Restored, undo: &Path) -> PathBuf {
     folder
 }
 
+fn digest(plan: &Value) -> String {
+    let plan: cortexkit_restore::plan::Plan = serde_json::from_value(plan.clone()).unwrap();
+    plan.canonical_digest().unwrap()
+}
+
 /// The service's answer while `phase` of this module is open.
 fn answer(phase: &str, data: &Path, folder: Option<&Path>, undo: Option<&Path>) -> Value {
-    use sha2::Digest as _;
-    // One member after the other in the order of their names, as the canonical form has it.
     let plan = json!({
         "backup": {"account_id": "acct", "commit_hash": "c".repeat(64), "device": "lost",
             "made_at_ms": 1_u64, "manifest_id": "man"},
@@ -72,7 +75,6 @@ fn answer(phase: &str, data: &Path, folder: Option<&Path>, undo: Option<&Path>) 
         "space": [],
         "this_computer": false,
     });
-    let digest = format!("{:x}", sha2::Sha256::digest(plan.to_string()));
     let mut step = json!({
         "module": MODULE,
         "phase": phase,
@@ -86,7 +88,7 @@ fn answer(phase: &str, data: &Path, folder: Option<&Path>, undo: Option<&Path>) 
         step["undo"] = json!(undo);
     }
     json!({"op": "restore.run", "run": RUN, "state": "running", "confirmed_at_ms": 1,
-        "plan_sha256": digest, "plan": plan, "step": step})
+        "plan_sha256": digest(&plan), "plan": plan, "step": step})
 }
 
 /// Run the command with `reply` as the service's answer.
@@ -201,6 +203,31 @@ fn without_the_services_yes_nothing_is_touched() {
     let args = ["--undo".as_ref(), undo.as_os_str()];
     assert_eq!(call(&rig.data, Ok(back), &args), 1);
     assert_same(&snapshot(rig.root.path()), &before, "another undo folder");
+}
+
+/// Nobody can say what an unreadable store holds, so the plan names it and the person says yes
+/// to that.
+#[test]
+fn an_unreadable_store_is_put_aside_only_with_the_persons_yes() {
+    let rig = rig();
+    let (folder, undo) = (rig.folder.as_path(), rig.undo.as_path());
+    let damaged = b"this store was damaged";
+    std::fs::write(rig.data.join("store.db"), damaged).unwrap();
+    std::fs::remove_file(rig.data.join("store.db-wal")).ok();
+    let before = exchanged(rig.root.path());
+
+    let here = answer("here", &rig.data, None, None);
+    assert_eq!(call(&rig.data, Ok(here), &["--here".as_ref()]), 0);
+    let place = answer("place", &rig.data, Some(folder), Some(undo));
+    assert_eq!(call(&rig.data, Ok(place), &[folder.as_os_str()]), 1);
+    assert_same(&exchanged(rig.root.path()), &before, "no yes");
+
+    let mut place = answer("place", &rig.data, Some(folder), Some(undo));
+    place["plan"]["modules"][0]["lost_here"] = json!([{"what": "unreadable"}]);
+    place["plan_sha256"] = json!(digest(&place["plan"]));
+    assert_eq!(call(&rig.data, Ok(place), &[folder.as_os_str()]), 0);
+    assert_eq!(whose(&rig.data), owned(&["a"], "old"));
+    assert_eq!(std::fs::read(undo.join("store.db")).unwrap(), damaged);
 }
 
 /// A power cut in the middle of the placement: the service has it undone and then placed once

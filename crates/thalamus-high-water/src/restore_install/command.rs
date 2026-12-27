@@ -210,6 +210,7 @@ pub fn run(
     };
     // The undo folder of the service's step, which counts and not the document's.
     let mut undo_of_run = None;
+    let mut may_replace = false;
     if let Some(run) = &parsed.run {
         match super::service_run::allowed(module, run, &parsed.asked) {
             Ok(allowed) => {
@@ -217,9 +218,10 @@ pub fn run(
                     parsed.into = data;
                 }
                 undo_of_run = allowed.undo;
+                may_replace = allowed.unreadable_confirmed;
             }
             Err(refusal) => {
-                refused(module, &refusal, &seen, as_json);
+                refused(module, &refusal, &seen, true, as_json);
                 return 1;
             }
         }
@@ -238,15 +240,23 @@ pub fn run(
         if matches!(parsed.asked, Asked::Here) {
             let live = parsed.into.join(super::STORE_FILE);
             if super::placing::present(&live) {
-                let unreadable =
-                    |error: rusqlite::Error| Refusal::HereUnreadable(error.to_string());
-                let conn = super::open_read_only(&live).map_err(unreadable)?;
-                super::namespace_versions(&conn).map_err(unreadable)?;
-                if let Some(chats) = module.chats {
-                    chats(&conn, false).map_err(unreadable)?;
+                let read = || -> rusqlite::Result<()> {
+                    let conn = super::open_read_only(&live)?;
+                    super::namespace_versions(&conn)?;
+                    if let Some(chats) = module.chats {
+                        chats(&conn, false)?;
+                    }
+                    Ok(())
+                };
+                if let Err(error) = read() {
+                    eprintln!(
+                        "{} {RESTORE}: the store here can't be read: {error}",
+                        module.binary
+                    );
+                    seen.unreadable = true;
                 }
             }
-            seen.here_now = Some(0);
+            seen.here_now = (!seen.unreadable).then_some(0);
             return Ok(Outcome::Nothing);
         }
         // Before anything is read or opened: a surviving host may write to these files.
@@ -278,7 +288,7 @@ pub fn run(
                     );
                 }
                 computer = located.computer.take();
-                located.backup.replace = *replace;
+                located.backup.replace = *replace || may_replace;
                 located.backup.check = *check;
                 if undo_of_run.is_some() {
                     located.backup.undo_dir = undo_of_run.take();
@@ -310,13 +320,14 @@ pub fn run(
             0
         }
         Err(refusal) => {
-            refused(module, &refusal, &seen, as_json);
+            seen.unreadable |= matches!(refusal, Refusal::HereUnreadable(_));
+            refused(module, &refusal, &seen, parsed.run.is_some(), as_json);
             1
         }
     }
 }
 
-fn refused(module: &Module<'_>, refusal: &Refusal, seen: &Seen, as_json: bool) {
+fn refused(module: &Module<'_>, refusal: &Refusal, seen: &Seen, in_run: bool, as_json: bool) {
     eprintln!(
         "{} {RESTORE}: refused: {}: {refusal}",
         module.binary,
@@ -324,7 +335,7 @@ fn refused(module: &Module<'_>, refusal: &Refusal, seen: &Seen, as_json: bool) {
     );
     if as_json {
         print_json(
-            json!({"result": "refused", "code": answer_code(refusal),
+            json!({"result": "refused", "code": answer_code(refusal, in_run),
             "sentence": refusal.sentence()}),
             seen,
         );
@@ -333,8 +344,12 @@ fn refused(module: &Module<'_>, refusal: &Refusal, seen: &Seen, as_json: bool) {
 
 /// The code of a refusal in `restore`'s JSON answer: underscores, never hyphens, and
 /// the shared names of the contract where one fits. `restore-install` never uses this.
-fn answer_code(refusal: &Refusal) -> String {
+fn answer_code(refusal: &Refusal, in_run: bool) -> String {
     match refusal {
+        // The person said yes to a plan that doesn't name the unreadable store.
+        Refusal::HereUnreadable(_) if in_run => "plan_changed".into(),
+        // By hand, `--replace` is the yes.
+        Refusal::HereUnreadable(_) => "would_delete".into(),
         Refusal::NamespaceAhead { .. } | Refusal::FormatAhead { .. } => "update_required".into(),
         Refusal::ForeignStore(_) => "other_module".into(),
         Refusal::BackupDescriptionUnreadable(_) => "folder_unreadable".into(),
@@ -385,7 +400,9 @@ fn answered(
 }
 
 fn answered_nothing(seen: &Seen, as_json: bool, here: bool) {
-    let sentence = if here {
+    let sentence = if here && seen.unreadable {
+        "The chats on this computer can't be read. A restore would put them aside."
+    } else if here {
         "A restore would not delete any chats here."
     } else {
         "There is nothing from a restore to put back."
@@ -408,7 +425,7 @@ fn print_json(mut answer: serde_json::Value, seen: &Seen) {
         None => json!([]),
     };
     answer["comes_back"] = counted(seen.comes_back);
-    answer["here_now"] = if answer["code"] == "here_unreadable" {
+    answer["here_now"] = if seen.unreadable {
         json!([{"what": "unreadable"}])
     } else {
         counted(seen.here_now.filter(|count| *count > 0))
@@ -1065,6 +1082,7 @@ mod tests {
             comes_back: Some(312),
             here_now: Some(1),
             needs_bytes: None,
+            ..Seen::default()
         };
         assert_eq!(
             sentence(true, false, &seen, Some("Studio")),
@@ -1112,7 +1130,7 @@ mod tests {
             "backup-description-unreadable",
             "{refusal:?}"
         );
-        answer_code(&refusal)
+        answer_code(&refusal, false)
     }
 
     fn is_valid_code(code: &str) -> bool {
@@ -1295,7 +1313,7 @@ mod tests {
             ahead["entries"][0]["formats"] = json!({name: number});
             write_description(root.path(), &ahead);
             let refusal = locate(&module(), &ENTRIES, root.path()).unwrap_err();
-            assert_eq!(answer_code(&refusal), "update_required", "{name}");
+            assert_eq!(answer_code(&refusal, false), "update_required", "{name}");
             assert_eq!(
                 refusal.sentence(),
                 "The backup was made by a newer version, so update CortexKit first."
@@ -1338,11 +1356,13 @@ mod tests {
             (Refusal::ForeignStore("x".into()), "other_module"),
             (Refusal::ModuleRunning("x".into()), "in_use"),
             (Refusal::HostsMayBeAlive("x".into()), "hosts_may_be_alive"),
-            (Refusal::HereUnreadable("x".into()), "here_unreadable"),
+            (Refusal::HereUnreadable("x".into()), "would_delete"),
             (Refusal::RunUnknown("x".into()), "run_unknown"),
         ] {
-            assert_eq!(answer_code(&refusal), expected);
+            assert_eq!(answer_code(&refusal, false), expected);
         }
+        let unreadable = Refusal::HereUnreadable("x".into());
+        assert_eq!(answer_code(&unreadable, true), "plan_changed");
         for refusal in [
             Refusal::Usage("x".into()),
             Refusal::ScratchMissing("/x".into()),
@@ -1402,9 +1422,9 @@ mod tests {
             Refusal::RunUnknown("x".into()),
         ] {
             assert!(
-                is_valid_code(&answer_code(&refusal)),
+                is_valid_code(&answer_code(&refusal, false)),
                 "{refusal:?} -> {}",
-                answer_code(&refusal)
+                answer_code(&refusal, false)
             );
         }
     }

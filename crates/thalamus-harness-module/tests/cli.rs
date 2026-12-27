@@ -454,14 +454,25 @@ fn restore_json_progress_lines_come_before_the_answer_and_never_after() {
         "{plain_out}"
     );
 
-    // `--run <id>` is accepted as an argument and refused with `run_unknown`.
-    let run_id = run(&[folder.as_ref(), "--run".as_ref(), "rr_1".as_ref()]);
-    assert_eq!(run_id.status.code(), Some(1));
-    let (_, answer) = progress_then_answer(&run_id.stdout);
+    // A step of a restore run asks the service whether the run is open, and none answers here.
+    let of_a_run = Command::new(&binary)
+        .arg("restore")
+        .arg(&folder)
+        .args(["--json", "--run", "rr_1"])
+        .env("SUBC_CONNECTION_FILE", root.path().join("no-service.json"))
+        .env("XDG_DATA_HOME", root.path().join("elsewhere"))
+        .output()
+        .unwrap();
+    assert_eq!(of_a_run.status.code(), Some(1));
+    let (_, answer) = progress_then_answer(&of_a_run.stdout);
     assert_eq!(
         (answer["result"].clone(), answer["code"].clone()),
         ("refused".into(), "run_unknown".into())
     );
+    assert!(!root.path().join("elsewhere").exists());
+    // The service says where the data lies, so a run names no folder for it.
+    let named = run(&[folder.as_ref(), "--run".as_ref(), "rr_1".as_ref()]);
+    assert_eq!(named.status.code(), Some(2));
 
     // A wrong call with `--json` still has no answer line.
     let wrong = run(&[]);

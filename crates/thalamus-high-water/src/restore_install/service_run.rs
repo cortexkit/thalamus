@@ -7,6 +7,7 @@
 
 use super::command::Asked;
 use super::{placing, Module, Refusal};
+use cortexkit_restore::answer::HereNow;
 use cortexkit_restore::folder::restore_json_sha256;
 use cortexkit_restore::run::{Phase, RestoreRunReply, Step};
 use std::path::{Path, PathBuf};
@@ -18,6 +19,8 @@ pub(super) struct Allowed {
     pub data: Option<PathBuf>,
     /// The folder for the files that are replaced.
     pub undo: Option<PathBuf>,
+    /// The person confirmed that a store here that can't be read is put aside.
+    pub unreadable_confirmed: bool,
 }
 
 /// Ask about `run` and compare the open step with what this call was asked to do.
@@ -27,7 +30,7 @@ pub(super) fn allowed(module: &Module<'_>, run: &str, asked: &Asked) -> Result<A
         .ok_or_else(|| Refusal::RunUnknown("this program can't ask the service".into()))?;
     let reply = ask(run).map_err(Refusal::RunUnknown)?;
     let reply = RestoreRunReply::from_value(reply).map_err(unknown)?;
-    let (_, step) = reply
+    let (plan, step) = reply
         .verify_step_for(run, module.module_id)
         .map_err(unknown)?;
     let phase = match asked {
@@ -63,6 +66,9 @@ pub(super) fn allowed(module: &Module<'_>, run: &str, asked: &Asked) -> Result<A
     Ok(Allowed {
         data: data_folder(step)?,
         undo: step.undo.clone(),
+        unreadable_confirmed: plan
+            .may_delete(module.module_id, &[HereNow::unreadable_store()])
+            .is_ok(),
     })
 }
 
