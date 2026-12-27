@@ -115,3 +115,105 @@ impl Opencode2Host {
         Ok((directory, settings, listing))
     }
 }
+
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) struct ModelInFolder {
+    directory: String,
+    provider: String,
+    id: String,
+}
+
+impl ModelInFolder {
+    pub(super) fn new(directory: &str, provider: &str, id: &str) -> Self {
+        Self {
+            directory: directory.into(),
+            provider: provider.into(),
+            id: id.into(),
+        }
+    }
+}
+
+pub(crate) const MODEL_POLL: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// The server's list of its plugins, once each of the `configured` ones has loaded or failed.
+async fn settled_plugins(
+    client: &Client,
+    directory: &str,
+    configured: &[Value],
+) -> Result<Option<Value>, thalamus_harness_opencode::http::ClientError> {
+    let listing = client.plugins(directory).await?;
+    let plugins = listing["data"]
+        .as_array()
+        .ok_or(thalamus_harness_opencode::http::ClientError::InvalidResponse)?;
+    // Configured entries are canonical file URIs. Match the inventory by source path:
+    // a plugin that failed to load may not have declared its id.
+    let settled = configured.iter().all(|uri| {
+        plugins.iter().any(|plugin| {
+            matches!(
+                plugin["state"]["status"].as_str(),
+                Some("active" | "failed")
+            ) && plugin["source"]["path"].as_str().is_some_and(|path| {
+                launcher::file_uri(std::path::Path::new(path)).is_ok_and(|path| *uri == path)
+            })
+        })
+    });
+    Ok(settled.then_some(listing))
+}
+
+/// Whether a server started with the launch file `settings` can ever list models of one of
+/// `providers`: OpenCode loads no provider outside `enabled_providers`, whichever plugin
+/// registers it. A launch file without that list rules none out.
+fn can_offer_one_of(settings: &Value, providers: &[&str]) -> bool {
+    let Some(enabled) = settings["enabled_providers"].as_array() else {
+        return true;
+    };
+    enabled
+        .iter()
+        .filter_map(Value::as_str)
+        .any(|enabled| providers.contains(&enabled))
+}
+
+/// The server's models, with the list of the plugins that answered for them.
+async fn read_models(
+    client: &Client,
+    directory: &str,
+    configured: &[Value],
+    providers: &[&str],
+    budget: std::time::Duration,
+) -> Result<(Vec<Value>, Value), String> {
+    let poll = async {
+        let mut first_error = None;
+        loop {
+            let read = async {
+                let Some(plugins) = settled_plugins(client, directory, configured).await? else {
+                    return Ok::<_, thalamus_harness_opencode::http::ClientError>(None);
+                };
+                let models = client.models(directory).await?;
+                // A plugin can finish setup before it registers its provider. Absence
+                // is definitive only once one of the providers has models in the catalog.
+                Ok(models
+                    .iter()
+                    .any(|row| {
+                        row["providerID"]
+                            .as_str()
+                            .is_some_and(|provider| providers.contains(&provider))
+                    })
+                    .then_some((models, plugins)))
+            };
+            match read.await {
+                Ok(Some(models)) => return Ok(models),
+                Ok(None) => first_error = None,
+                Err(error) => {
+                    if let Some(first) = first_error.replace(error.to_string()) {
+                        return Err(format!("{error} (first read: {first})"));
+                    }
+                    continue;
+                }
+            }
+            tokio::time::sleep(MODEL_POLL).await;
+        }
+    };
+    tokio::time::timeout(budget, poll).await.map_err(|_| {
+        "the plugins or provider did not become ready within the model read budget".to_owned()
+    })?
+}
