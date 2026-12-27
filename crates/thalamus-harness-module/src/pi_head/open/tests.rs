@@ -9636,6 +9636,13 @@ async fn a_runs_steps_are_sized_by_the_model_it_runs_on() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a real Pi install (PI_BIN) and python3"]
 async fn real_pi_head_a_large_inventory_does_not_stop_a_non_default_models_step() {
+    // The first list comes through the holder whole, the second is longer than it keeps.
+    for (name, readable) in [("x".repeat(160), true), ("x".repeat(1024), false)] {
+        Box::pin(a_step_beside_a_large_inventory(&name, readable)).await;
+    }
+}
+
+async fn a_step_beside_a_large_inventory(name: &str, readable: bool) {
     use crate::pi_hosted::rpc::RpcError;
     use crate::runner::test_providers::{attach_to_runner, Mc};
 
@@ -9657,13 +9664,16 @@ async fn real_pi_head_a_large_inventory_does_not_stop_a_non_default_models_step(
         let mut extra = chosen.clone();
         for i in 0..4096 {
             extra["id"] = json!(format!("inventory-{i}"));
-            extra["name"] = json!(format!("Inventory model {i}: {}", "x".repeat(160)));
+            extra["name"] = json!(format!("Inventory model {i}: {name}"));
             models.push(extra.clone());
         }
     })
     .await;
     assert_eq!(pi.rpc.get_state().await.unwrap()["model"]["id"], "probe");
-    assert_eq!(pi.rpc.available_models().await, Err(RpcError::Unreadable));
+    match pi.rpc.available_models().await {
+        Ok(models) => assert!(readable && models.len() > 4096, "{} models", models.len()),
+        Err(error) => assert_eq!((readable, error), (false, RpcError::Unreadable)),
+    }
 
     // Let admission use the last known folder route; this doesn't populate the Pi
     // RPC's inventory cache, so the step itself still has to get its model's limits.

@@ -3,7 +3,7 @@
 //! closes them, and Pi never sees its module go.
 //!
 //! Each line Pi writes becomes one event in the holder's buffer, which the attached
-//! instance takes through its subscription. A line longer than [`RECORD_KEEP`] bytes is
+//! instance takes through its subscription. A line longer than [`record_keep`] says is
 //! kept only in part, as the module's own reader would keep it; the rest of it is read and
 //! dropped, so Pi never waits on a full pipe. Each command the instance sends is one
 //! `mutate`, written to Pi's stdin as one line ([`Rpc::write_line`]).
@@ -24,6 +24,24 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 /// How much of one of Pi's lines the holder keeps: one byte more than the module's reader
 /// keeps whole, so a line cut here still reads as a long one there.
 pub const RECORD_KEEP: usize = (1 << 20) + 1;
+
+/// [`RECORD_KEEP`] for Pi's answer with its models, which is one line: a person with keys for
+/// several services can have thousands of them. Pi writes 260 to 500 bytes for each, so this is
+/// room for more than 5,000. A longer limit could pass [`super::protocol::MAX_LINE`] once the
+/// line is written into an event.
+pub const MODEL_LIST_KEEP: usize = (5 << 19) + 1;
+
+/// How much is kept of the line that begins with `start`.
+pub fn record_keep(start: &[u8]) -> usize {
+    // Pi writes an answer's id, type and command first (`modes/rpc/rpc-mode.js` `success`).
+    const LIST: &[u8] = br#""command":"get_available_models""#;
+    let head = &start[..start.len().min(256)];
+    if head.windows(LIST.len()).any(|part| part == LIST) {
+        MODEL_LIST_KEEP
+    } else {
+        RECORD_KEEP
+    }
+}
 
 /// How long a stop waits for Pi to end by itself once its stdin is closed (Pi's orderly
 /// shutdown), before the keeper's ladder ends it.
@@ -270,8 +288,8 @@ impl Rpc {
     }
 }
 
-/// Read the host's stdout to its end, handing each line to `record`, cut to
-/// [`RECORD_KEEP`] bytes.
+/// Read the host's stdout to its end, handing each line to `record`, cut to the length
+/// that [`record_keep`] says.
 pub(crate) async fn follow(stdout: std::process::ChildStdout, mut record: impl FnMut(String)) {
     let Ok(stdout) = tokio::process::ChildStdout::from_std(stdout) else {
         return;
@@ -295,7 +313,12 @@ pub(crate) async fn follow(stdout: std::process::ChildStdout, mut record: impl F
                 None => (available.len(), false),
             };
             if !cut {
-                let room = RECORD_KEEP - line.len();
+                let start = if line.is_empty() {
+                    &available[..take]
+                } else {
+                    &line[..]
+                };
+                let room = record_keep(start).saturating_sub(line.len());
                 line.extend_from_slice(&available[..take.min(room)]);
                 cut = take > room;
             }
@@ -354,16 +377,22 @@ mod tests {
     }
 
     /// A line longer than the holder keeps is cut to [`RECORD_KEEP`] bytes, and the lines
-    /// around it come through whole.
+    /// around it come through whole. Pi's answer with its models has a longer limit.
     #[tokio::test]
     async fn a_long_line_is_cut_and_its_neighbours_kept() {
         let (reader, writer) = std::io::pipe().unwrap();
         let long = "x".repeat(RECORD_KEEP + 5000);
+        let models = |length: usize| {
+            let start = r#"{"id":"m-1","type":"response","command":"get_available_models","#;
+            format!("{start}{}", "y".repeat(length - start.len()))
+        };
+        let listed = [models(2 * RECORD_KEEP), models(MODEL_LIST_KEEP + 5000)];
+        let written = [long.clone(), listed[0].clone(), listed[1].clone()].join("\n");
         let feeder = std::thread::spawn(move || {
             use std::io::Write;
             let mut writer = writer;
             writeln!(writer, "first").unwrap();
-            writeln!(writer, "{long}").unwrap();
+            writeln!(writer, "{written}").unwrap();
             write!(writer, "last").unwrap();
         });
         #[cfg(unix)]
@@ -374,9 +403,11 @@ mod tests {
         let mut lines = Vec::new();
         follow(stdout, |line| lines.push(line)).await;
         feeder.join().unwrap();
-        assert_eq!(lines.len(), 3);
+        assert_eq!(lines.len(), 5);
         assert_eq!(lines[0], "first");
         assert_eq!(lines[1].len(), RECORD_KEEP);
-        assert_eq!(lines[2], "last");
+        assert!(lines[2] == listed[0], "the list came through whole");
+        assert_eq!(lines[3].len(), MODEL_LIST_KEEP);
+        assert_eq!(lines[4], "last");
     }
 }

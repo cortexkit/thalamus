@@ -81,7 +81,7 @@ pub(crate) const ORPHAN_BOUND: Duration = Duration::from_secs(15 * 60);
 /// server-sent events) have no bound of their own, so one larger than this is replaced by a
 /// catch-up notice: the instance reads that session's state when its identity is known,
 /// or the host's state in full otherwise. A line-record host's lines (Pi's) need no such
-/// rule: they reach the holder already cut to [`super::rpc::RECORD_KEEP`] input bytes,
+/// rule: they reach the holder already cut to [`super::rpc::record_keep`] input bytes,
 /// one byte more than the module's reader keeps whole, so an over-long line remains
 /// visible as one. Lossy UTF-8 conversion may triple that prefix's text bytes; even
 /// its worst JSON encoding fits [`protocol::MAX_LINE`].
@@ -182,7 +182,7 @@ pub(crate) const EVENT_BUFFER: usize = 4096;
 /// event always stays, even if it alone exceeds the byte budget (possible in tests).
 /// An encoded control line can be several times longer because of JSON escaping: that
 /// per-line bound is [`protocol::MAX_LINE`]'s, kept by [`EVENT_BYTES`] for control-listener
-/// events and [`super::rpc::RECORD_KEEP`] for line-record hosts.
+/// events and [`super::rpc::MODEL_LIST_KEEP`] for line-record hosts.
 pub(crate) const EVENT_BUFFER_BYTES: usize = 32 << 20;
 
 /// The launch spec the module hands its holder: one JSON line on the holder's stdin.
@@ -215,7 +215,7 @@ pub(crate) struct HolderSpec {
     pub inventory: Option<InventorySpec>,
     /// The host speaks line records on its stdin and stdout (Pi in RPC mode): the holder
     /// owns both pipes ([`super::rpc`]). Each stdout record is cut to
-    /// [`super::rpc::RECORD_KEEP`] input bytes before lossy UTF-8 conversion, then retained
+    /// [`super::rpc::record_keep`] input bytes before lossy UTF-8 conversion, then retained
     /// under both [`EVENT_BUFFER`] and [`EVENT_BUFFER_BYTES`].
     #[serde(default)]
     pub rpc: bool,
@@ -1141,7 +1141,7 @@ impl Holder {
             .close_owner();
     }
 
-    /// One of the host's lines, cut to [`super::rpc::RECORD_KEEP`] input bytes before
+    /// One of the host's lines, cut to [`super::rpc::record_keep`] input bytes before
     /// lossy UTF-8 conversion: an event, and a question the holder answers cancelled itself
     /// while no instance is attached to.
     fn host_line(self: &Arc<Self>, line: String) {
@@ -2733,15 +2733,15 @@ mod tests {
         assert!(line <= MAX_LINE, "{line} bytes against {MAX_LINE}");
     }
 
-    /// A line-record host's longest event, a line cut to `RECORD_KEEP` bytes that each need
-    /// the longest JSON escape there is (`\u0001`, six bytes), stays far inside the control
-    /// line: about six times `RECORD_KEEP`, 6 MiB against 16.
+    /// A line-record host's longest event, a line cut to `MODEL_LIST_KEEP` bytes that each
+    /// need the longest JSON escape there is (`\u0001`, six bytes), fits the control line:
+    /// 15 MiB against 16.
     #[test]
     fn the_longest_line_record_event_fits_a_control_line() {
-        use super::super::{protocol::MAX_LINE, rpc::RECORD_KEEP};
-        let worst = super::event_message(u64::MAX, Some("\u{1}".repeat(RECORD_KEEP).into()));
+        use super::super::{protocol::MAX_LINE, rpc::MODEL_LIST_KEEP};
+        let worst = super::event_message(u64::MAX, Some("\u{1}".repeat(MODEL_LIST_KEEP).into()));
         let line = serde_json::to_vec(&worst).unwrap().len() + 1;
-        assert!(line <= 6 * RECORD_KEEP + 64, "{line}");
+        assert!(line <= 6 * MODEL_LIST_KEEP + 64, "{line}");
         assert!(line <= MAX_LINE, "{line} bytes against {MAX_LINE}");
     }
 

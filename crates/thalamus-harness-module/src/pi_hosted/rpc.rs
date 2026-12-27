@@ -16,8 +16,8 @@
 //! [`MAX_RECORD_BYTES`] is read but kept only in part: the records acted on are short,
 //! but a stored message or an answer can be long, and the count of stored messages and
 //! the settling of a call must not depend on its length, so the fields acted on are read
-//! from the part kept. The one exception is the list of models, one record of up to
-//! [`MODEL_LIST_BYTES`]: a person with keys for several services can have thousands of them.
+//! from the part kept. The one exception is the list of models, which has a longer limit
+//! ([`thalamus_holder::rpc::MODEL_LIST_KEEP`]).
 
 use crate::runner::host_retry::{RetryEvent, RetryScheduled, RetryTime};
 use std::collections::HashMap;
@@ -29,21 +29,15 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWrite
 use tokio::sync::{oneshot, watch};
 
 /// Records longer than this are kept only in part (see the module comment).
-pub const MAX_RECORD_BYTES: usize = 1 << 20;
-/// How long Pi's answer with its models may be. Pi writes 260 to 500 bytes for each, so
-/// this is room for more than 16,000.
-pub(crate) const MODEL_LIST_BYTES: usize = 8 << 20;
+pub const MAX_RECORD_BYTES: usize = thalamus_holder::rpc::RECORD_KEEP - 1;
+/// How long Pi's answer with its models may be.
+#[cfg(test)]
+pub(crate) const MODEL_LIST_BYTES: usize = thalamus_holder::rpc::MODEL_LIST_KEEP - 1;
 
-/// How much is kept of the record that begins with `start`.
+/// How much is kept of the record that begins with `start`: one byte less than the holder
+/// keeps, so that a record cut there is a long one here.
 fn record_limit(start: &[u8]) -> usize {
-    // Pi writes an answer's id, type and command first (`modes/rpc/rpc-mode.js` `success`).
-    const LIST: &[u8] = br#""command":"get_available_models""#;
-    let head = &start[..start.len().min(256)];
-    if head.windows(LIST.len()).any(|part| part == LIST) {
-        MODEL_LIST_BYTES
-    } else {
-        MAX_RECORD_BYTES
-    }
+    thalamus_holder::rpc::record_keep(start) - 1
 }
 
 /// What an extension can ask that Pi waits on an answer for.
@@ -1137,8 +1131,11 @@ impl PiRpc {
                 #[cfg(test)]
                 self.parsed_whole
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if let Ok(answer) = serde_json::from_slice::<Value>(line) {
-                    self.answered(&answer);
+                match serde_json::from_slice::<Value>(line) {
+                    Ok(answer) => self.answered(&answer),
+                    // Cut by a holder of an earlier version, which kept less of the list of
+                    // models. Without an answer the call would wait until its deadline.
+                    Err(_) => self.long_record(record),
                 }
             }
             (Some("agent_start"), _) => {

@@ -789,6 +789,37 @@ async fn a_list_of_thousands_of_models_is_read_whole() {
     assert_eq!(line.len(), MAX_RECORD_BYTES);
 }
 
+/// A holder of an earlier version keeps only the first MiB of the list. The call is answered
+/// at once then, instead of waiting for its deadline.
+#[tokio::test(start_paused = true)]
+async fn a_list_of_models_that_an_older_holder_cut_is_unreadable_at_once() {
+    let (module, pi) = tokio::io::duplex(4 << 20);
+    let (stdout, stdin) = tokio::io::split(module);
+    let rpc = PiRpc::spawn("older-holder", stdout, stdin);
+    let (pi_in, mut pi_out) = tokio::io::split(pi);
+    let asked = tokio::spawn(async move {
+        let began = tokio::time::Instant::now();
+        (rpc.available_models().await, began.elapsed())
+    });
+    let mut command = Vec::new();
+    let mut reader = tokio::io::BufReader::new(pi_in);
+    next_record(&mut reader, &mut command, record_limit)
+        .await
+        .unwrap();
+    let command: Value = serde_json::from_slice(&command).unwrap();
+    let answer = json!({"id": command["id"], "type": "response",
+        "command": "get_available_models", "success": true,
+        "data": {"models": vec![model("gateway", &"m".repeat(500)); 4_000]}});
+    let mut line = pi_order(&answer).into_bytes();
+    assert!(line.len() > thalamus_holder::rpc::RECORD_KEEP);
+    line.truncate(thalamus_holder::rpc::RECORD_KEEP);
+    line.push(b'\n');
+    pi_out.write_all(&line).await.unwrap();
+    let (answer, waited) = asked.await.unwrap();
+    assert_eq!(answer, Err(RpcError::Unreadable));
+    assert!(waited < COMMAND_DEADLINE, "{waited:?}");
+}
+
 /// Pi writes a record for every streamed delta and repeats a reply in several more, so the
 /// pipe reads each record's own fields only, in whatever order the record holds them,
 /// and parses only an answer whole: the stored messages are counted, an aborted turn is
