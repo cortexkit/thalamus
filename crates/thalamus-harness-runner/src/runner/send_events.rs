@@ -158,7 +158,12 @@ fn record(tx: &Tx<'_>, id: &str, shared: &mut Shared) -> rusqlite::Result<()> {
     }
     crate::fact_events::queue(
         tx.tx,
-        &Notice::fact(&kind, format!("{}:{wire_id}:{seq}", tx.session_ref), body),
+        // Two modules may use one send id in a session, so the id names the sender, too.
+        &Notice::fact(
+            &kind,
+            format!("{sender}:{}:{wire_id}:{seq}", tx.session_ref),
+            body,
+        ),
     )
 }
 

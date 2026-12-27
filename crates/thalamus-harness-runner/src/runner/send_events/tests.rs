@@ -146,7 +146,7 @@ async fn send_state_life_publishes_pending_active_finished_in_commit_order() {
         );
         assert_eq!(
             notice.headers()["Nats-Msg-Id"],
-            format!("{}:life:{seq}", s.session)
+            format!("phone-sender:{}:life:{seq}", s.session)
         );
         assert_eq!(notice.headers()["kind"], "send_state");
         assert_eq!(notice.headers()["session_ref"], s.session);
@@ -535,7 +535,7 @@ async fn send_state_republish_after_restart_keeps_the_same_message_id() {
     assert_eq!(rows[0], rows[1]);
     assert_eq!(
         rows[1].headers()["Nats-Msg-Id"],
-        format!("{}:restart:1", s.session)
+        format!("phone-sender:{}:restart:1", s.session)
     );
     drop(rows);
     s.run.state = "active".into();
@@ -659,7 +659,7 @@ async fn send_state_terminal_changes_and_legacy_plain_id_are_notices() {
         );
         assert_eq!(
             rows[i].headers()["Nats-Msg-Id"],
-            format!("{}:plain-legacy:{}", s.session, i + 1)
+            format!("aft:{}:plain-legacy:{}", s.session, i + 1)
         );
     }
     let refusal =
