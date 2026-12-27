@@ -1,0 +1,24 @@
+{
+  "can_install": true,
+  "causes": [
+    {
+      "code": "program_missing",
+      "group": "not_found",
+      "module": "thalamus-harness",
+      "values": {
+        "program": {
+          "id": "claude-code"
+        }
+      }
+    }
+  ],
+  "harness": "claude-code",
+  "path": "/fixture/missing-claude",
+  "reason": "/fixture/missing-claude: No such file or directory (os error 2)",
+  "reason_code": "doesnt_start",
+  "sign_ins": [
+    "oauth:anthropic"
+  ],
+  "source": "config",
+  "state": "failed"
+}

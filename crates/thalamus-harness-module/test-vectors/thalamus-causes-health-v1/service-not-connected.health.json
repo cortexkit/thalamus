@@ -1,0 +1,114 @@
+{
+  "causes": [
+    {
+      "code": "service_not_connected",
+      "group": "connection",
+      "module": "thalamus-harness"
+    }
+  ],
+  "detail": "daemon control disconnected",
+  "metrics": {
+    "bus_unreachable_age_ms": null,
+    "components": {
+      "bridge_handshake": {
+        "ready": true,
+        "reason": null
+      },
+      "bus": {
+        "ready": true,
+        "reason": null
+      },
+      "control": {
+        "ready": false,
+        "reason": "daemon control disconnected"
+      },
+      "daemon_features": {
+        "missing_ops": [],
+        "ready": true,
+        "reason": null
+      },
+      "engram_catalog": {
+        "ready": true,
+        "reason": null
+      },
+      "held_runs": {
+        "ready": true,
+        "reason": null
+      },
+      "held_settings": {
+        "ready": true,
+        "reason": null
+      },
+      "high_water": null,
+      "host_readiness": {
+        "ready": true,
+        "reason": null
+      },
+      "lease": {
+        "ready": true,
+        "reason": null
+      },
+      "migration": {
+        "ready": true,
+        "reason": null
+      },
+      "moved_rows": {
+        "ready": true,
+        "reason": null
+      },
+      "observation_quality": {
+        "ready": true,
+        "reason": null
+      },
+      "opencode_billing": {
+        "ready": true,
+        "reason": null
+      },
+      "opencode_sign_in": {
+        "ready": true,
+        "reason": null
+      },
+      "preflight": {
+        "ready": true,
+        "reason": null
+      },
+      "refusing_steps": {
+        "ready": true,
+        "reason": null
+      },
+      "restore_retention": {
+        "ready": true,
+        "reason": null
+      },
+      "routing_outbox": {
+        "ready": true,
+        "reason": null
+      },
+      "scan_cache": {
+        "ready": true,
+        "reason": null
+      },
+      "settings": {
+        "ready": true,
+        "reason": null,
+        "warnings": []
+      },
+      "store": {
+        "ready": true,
+        "reason": null
+      },
+      "vault_relay": {
+        "ready": true,
+        "reason": null
+      }
+    },
+    "host_errors": {},
+    "observations": 0,
+    "reason": "daemon control disconnected",
+    "sessions": {},
+    "sessions_refusing_steps": 0
+  },
+  "op": "health.check",
+  "status": "degraded",
+  "summary": "The runner isn't connected to the daemon"
+}

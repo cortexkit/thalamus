@@ -1,0 +1,121 @@
+{
+  "causes": [
+    {
+      "code": "program_not_ready",
+      "group": "wait",
+      "module": "thalamus-harness",
+      "values": {
+        "program": {
+          "id": "claude-code"
+        }
+      }
+    }
+  ],
+  "detail": "a fixture program is starting",
+  "metrics": {
+    "bus_unreachable_age_ms": null,
+    "components": {
+      "bridge_handshake": {
+        "ready": true,
+        "reason": null
+      },
+      "bus": {
+        "ready": true,
+        "reason": null
+      },
+      "control": {
+        "ready": true,
+        "reason": null
+      },
+      "daemon_features": {
+        "missing_ops": [],
+        "ready": true,
+        "reason": null
+      },
+      "engram_catalog": {
+        "ready": true,
+        "reason": null
+      },
+      "held_runs": {
+        "ready": true,
+        "reason": null
+      },
+      "held_settings": {
+        "ready": true,
+        "reason": null
+      },
+      "high_water": null,
+      "host_readiness": {
+        "ready": false,
+        "reason": "a fixture program is starting"
+      },
+      "lease": {
+        "ready": true,
+        "reason": null
+      },
+      "migration": {
+        "ready": true,
+        "reason": null
+      },
+      "moved_rows": {
+        "ready": true,
+        "reason": null
+      },
+      "observation_quality": {
+        "ready": true,
+        "reason": null
+      },
+      "opencode_billing": {
+        "ready": true,
+        "reason": null
+      },
+      "opencode_sign_in": {
+        "ready": true,
+        "reason": null
+      },
+      "preflight": {
+        "ready": true,
+        "reason": null
+      },
+      "refusing_steps": {
+        "ready": true,
+        "reason": null
+      },
+      "restore_retention": {
+        "ready": true,
+        "reason": null
+      },
+      "routing_outbox": {
+        "ready": true,
+        "reason": null
+      },
+      "scan_cache": {
+        "ready": true,
+        "reason": null
+      },
+      "settings": {
+        "ready": true,
+        "reason": null,
+        "warnings": []
+      },
+      "store": {
+        "ready": true,
+        "reason": null
+      },
+      "vault_relay": {
+        "ready": true,
+        "reason": null
+      }
+    },
+    "host_errors": {
+      "claude-code:fixture": "a fixture program is starting"
+    },
+    "observations": 0,
+    "reason": "a fixture program is starting",
+    "sessions": {},
+    "sessions_refusing_steps": 0
+  },
+  "op": "health.check",
+  "status": "degraded",
+  "summary": "Claude Code isn't ready"
+}

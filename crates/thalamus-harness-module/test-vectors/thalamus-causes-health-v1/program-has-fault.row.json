@@ -1,0 +1,28 @@
+{
+  "can_install": true,
+  "causes": [
+    {
+      "code": "program_has_fault",
+      "group": "update",
+      "module": "thalamus-harness",
+      "values": {
+        "program": {
+          "id": "claude-code"
+        },
+        "version": "2.1.9"
+      }
+    }
+  ],
+  "harness": "claude-code",
+  "label": "known_broken",
+  "newer_version": "2.1.10",
+  "path": "/fixture/claude.exe",
+  "reason": "Exits while reading café",
+  "sign_ins": [
+    "oauth:anthropic"
+  ],
+  "source": "person",
+  "state": "needs_update",
+  "update_available": true,
+  "version": "2.1.9"
+}

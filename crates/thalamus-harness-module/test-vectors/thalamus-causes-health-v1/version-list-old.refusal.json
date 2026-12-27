@@ -1,0 +1,16 @@
+{
+  "code": "list_expired",
+  "detail": {
+    "causes": [
+      {
+        "code": "version_list_old",
+        "group": "connection",
+        "module": "thalamus-harness",
+        "values": {
+          "since": 2209075200000
+        }
+      }
+    ]
+  },
+  "message": "CortexKit's list of tested versions ran out on 2 January 2040, and no newer one could be fetched. If your internet connection works, it isn't your computer's fault: try again later."
+}

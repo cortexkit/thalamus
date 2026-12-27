@@ -1,0 +1,23 @@
+{
+  "can_install": true,
+  "causes": [
+    {
+      "code": "download_failed",
+      "group": "connection",
+      "module": "thalamus-harness",
+      "values": {
+        "program": {
+          "id": "claude-code"
+        }
+      }
+    }
+  ],
+  "harness": "claude-code",
+  "reason": "artifact request failed: fixture connection closed",
+  "reason_code": "download_failed",
+  "received_bytes": 0,
+  "sign_ins": [
+    "oauth:anthropic"
+  ],
+  "state": "failed"
+}
