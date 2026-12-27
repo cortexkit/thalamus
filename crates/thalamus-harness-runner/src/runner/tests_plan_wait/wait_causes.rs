@@ -93,6 +93,16 @@ async fn runner_causes_waits_send_plan_and_hold_explain_only_the_visible_wait() 
         held["session.send_status"]["send_awaits"]["causes"]
     );
     record_case("chat-on-hold", &held);
+
+    // The reason of a hold is an open word: one that this build doesn't know is a hold, too.
+    rig.call(
+        "session.hold",
+        json!({"on":true,"rev":2,"reason":"a_later_reason"}),
+    )
+    .await;
+    let later = with_causes_for_test(replies(&rig)).await;
+    assert_eq!(later["run.status"]["awaits"]["reason"], "a_later_reason");
+    assert_eq!(later["run.status"]["causes"], held["run.status"]["causes"]);
 }
 
 #[tokio::test]
