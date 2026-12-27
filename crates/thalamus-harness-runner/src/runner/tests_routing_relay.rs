@@ -7,6 +7,8 @@ use tokio::time::Instant;
 
 #[path = "tests_saved_reset.rs"]
 mod saved_reset;
+#[path = "tests_spending_placement.rs"]
+mod spending_placement;
 
 const BACKOFF: &str = cortexkit_role_routing::capabilities::OBSERVE_BACKOFF;
 const LIMIT: &str = "account_limit_exhausted";

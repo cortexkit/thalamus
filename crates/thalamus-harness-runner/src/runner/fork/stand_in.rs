@@ -84,11 +84,12 @@ impl ForkHost for StandInForks {
         let harness = &session.harness;
         let grant = || runner.fork_step_for(harness, &fork.fork_id, &flight.run_id);
         let first = grant().await;
-        if first["refused"]
-            .as_str()
-            .is_some_and(crate::runner::spend_wait::is_wait_error)
-        {
-            return Ok(ForkReply::failed(RunUsage::new()));
+        if let Some(code) = first["refused"].as_str() {
+            // A host may report only a failed turn for a wait; the runner names the reason then.
+            return match flight.refusal() {
+                Some(refusal) if !crate::runner::spend_wait::is_wait_error(code) => Err(refusal),
+                _ => Ok(ForkReply::failed(RunUsage::new())),
+            };
         }
         assert!(self.two_steps.load(std::sync::atomic::Ordering::Relaxed));
         assert_eq!(first["step"], 1);

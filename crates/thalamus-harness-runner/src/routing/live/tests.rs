@@ -185,7 +185,8 @@ fn refused(code: &str) -> Failure {
 #[tokio::test]
 async fn spending_unsettled_capabilities_distinguish_covered_and_legacy_routes() {
     let fake = Fake::new("router");
-    let (live, _) = live(vec![Ok(fake.clone())]);
+    let (mut live, _) = live(vec![Ok(fake.clone())]);
+    Arc::get_mut(&mut live).unwrap().names_final_refusals = true;
     let params = json!({"provider":"anthropic","model":"opus","admission_id":"first"});
     live.set_spending_unsettled(true);
     live.call_account(None, "router", params.clone(), true)
@@ -1328,6 +1329,34 @@ fn a_router_that_restarts_or_has_stopped_is_away_and_not_absent() {
         offering(&two, true, router),
         Err(Failure::Refusal(_))
     ));
+}
+
+/// Routing is told that a run waits for the check of its spending only together with the word for
+/// its final refusals. A wait can outlive the key that was checked, and only that word lets
+/// routing end the run then.
+#[tokio::test]
+async fn a_route_names_the_wait_for_a_spending_check_only_with_final_refusals() {
+    for both in [false, true] {
+        let fake = Fake::new("router");
+        let (mut live, _) = live(vec![Ok(fake.clone())]);
+        Arc::get_mut(&mut live).unwrap().names_final_refusals = both;
+        live.set_spend_check_waits(true);
+        live.set_spending_unsettled(true);
+        live.call_account(None, "router", json!({}), true)
+            .await
+            .unwrap();
+        let named = fake.requests.lock().unwrap()[0]
+            .options
+            .consumer_capabilities()
+            .to_vec();
+        for word in [
+            crate::runner::spend_wait::ROUTING_CAPABILITY,
+            cortexkit_role_budget::SPENDING_UNSETTLED_CONSUMER,
+            ENDS_ON_FINAL_REFUSAL,
+        ] {
+            assert_eq!(named.iter().any(|name| name == word), both, "{word}");
+        }
+    }
 }
 
 /// Routing sends a paused run its final refusal only on a route that names this. It's named only

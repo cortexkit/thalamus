@@ -9,7 +9,7 @@ use subc_protocol::{BindIdentity, RouteTarget};
 
 /// Tells routing that a run which comes back from a pause ends on a refusal that no later answer
 /// can change. Routing sends such a refusal only on a route that names it.
-const ENDS_ON_FINAL_REFUSAL: &str = "account-final-on-resume/v1";
+use cortexkit_role_routing::ACCOUNT_FINAL_ON_RESUME_CONSUMER as ENDS_ON_FINAL_REFUSAL;
 /// Off until those who read how a turn ended treat `spending_placement_changed` right: Agent
 /// Coordination and Magic Context must not ask again by themselves, and Chat Views and the apps
 /// need the words for it.
@@ -727,12 +727,17 @@ impl Live {
                 .with_consumer_capability("causes/v1")
                 .expect("a static capability");
         }
+        let final_refusals = self.names_final_refusals || test_names_final_refusals();
         if self.spend_check_waits.load(Ordering::Relaxed) {
             let capability = match method {
                 cortexkit_role_budget::VERDICT => {
                     Some(cortexkit_role_budget::LIMITS_KNOWN_CONSUMER)
                 }
-                "route.account_for" => Some(crate::runner::spend_wait::ROUTING_CAPABILITY),
+                // While the check of the limits is away, a key can change. Routing can say so
+                // only to a reader of its final refusals, so it hears of the wait only then.
+                "route.account_for" if final_refusals => {
+                    Some(crate::runner::spend_wait::ROUTING_CAPABILITY)
+                }
                 _ => None,
             };
             if let Some(capability) = capability {
@@ -750,7 +755,7 @@ impl Live {
                 }
             }
         }
-        if self.names_final_refusals || test_names_final_refusals() {
+        if final_refusals {
             options = options
                 .with_consumer_capability(ENDS_ON_FINAL_REFUSAL)
                 .expect("a static capability");
