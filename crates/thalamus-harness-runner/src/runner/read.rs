@@ -1298,7 +1298,7 @@ impl RunMeta {
         }
         // Anchor relative delays to the stored end, so polling and replay agree.
         let error = self.run_error()?;
-        if error.provider_code == super::spend_wait::UNAVAILABLE {
+        if super::spend_wait::is_wait_error(&error.provider_code) {
             return Some(cortexkit_role_llm_runner::awaits::RunAwaits::new(
                 cortexkit_role_llm_runner::awaits::AwaitParty::Caller,
                 self.ended_at?,

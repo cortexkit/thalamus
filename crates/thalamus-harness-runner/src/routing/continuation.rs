@@ -103,15 +103,33 @@ impl Relay {
         };
         let answer = tokio::time::timeout_at(
             deadline,
-            call(
+            call_account(
                 self.provider.as_ref(),
                 scope,
                 &module,
-                "route.account_for",
                 params.clone(),
+                fence.is_some_and(|fence| fence.can_wait),
             ),
         )
         .await;
+        let spent_side = self.takes_spending_unsettled()
+            && fence.is_some_and(|fence| fence.side && fence.can_wait);
+        let answer = match answer {
+            Ok(Err(CallFailure::Refused(body)))
+                if spent_side && body["code"] == crate::runner::spend_wait::UNSETTLED =>
+            {
+                Ok(super::spend_reask::retry_unsettled_account(
+                    self.provider.as_ref(),
+                    scope,
+                    &module,
+                    params.clone(),
+                    &body["detail"],
+                    deadline,
+                )
+                .await)
+            }
+            answer => answer,
+        };
         self.routing_outage.observe(
             "routing",
             matches!(&answer, Ok(Ok(_)))
@@ -194,9 +212,15 @@ impl Relay {
                     &body["detail"],
                 );
                 if self.spend_check_waits.load(Ordering::Relaxed)
-                    && body["code"] == crate::runner::spend_wait::UNAVAILABLE
+                    && !(spent_side && body["code"] == crate::runner::spend_wait::UNSETTLED)
                 {
-                    selection.spend_unchecked = Some(params.clone());
+                    selection.spend_unchecked =
+                        crate::runner::spend_wait::RoutingWait::from_refusal(
+                            params.clone(),
+                            &body,
+                            fence.is_some_and(|fence| fence.can_wait)
+                                && self.takes_spending_unsettled(),
+                        );
                 }
                 selection
             }

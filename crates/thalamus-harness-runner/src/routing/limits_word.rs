@@ -9,9 +9,7 @@ use tokio::time::{timeout, Instant};
 #[cfg(test)]
 mod tests;
 
-// cortexkit-role-budget 0.1.21 adds the catalog and consumer capabilities and the verdict word.
-pub(super) const KNOWN: &str = "budget-limits-known/v1";
-pub(super) const CONSUMER: &str = "limits-known/v1";
+pub(super) use cortexkit_role_budget::LIMITS_KNOWN_CAPABILITY as KNOWN;
 pub(super) const FIELD: &str = "limits";
 const NONE: &str = "none";
 const SET: &str = "set";
@@ -212,6 +210,20 @@ impl Relay {
         self.provider.set_spend_check_waits(enabled);
         self.spend_check_waits
             .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_spending_unsettled(&self, enabled: bool) {
+        use std::sync::atomic::Ordering;
+
+        self.provider.set_spending_unsettled(enabled);
+        self.spending_unsettled.store(enabled, Ordering::Relaxed);
+    }
+
+    pub(super) fn takes_spending_unsettled(&self) -> bool {
+        use std::sync::atomic::Ordering;
+
+        self.spend_check_waits.load(Ordering::Relaxed)
+            && self.spending_unsettled.load(Ordering::Relaxed)
     }
 
     pub(super) async fn away(&self) -> BudgetAnswer {

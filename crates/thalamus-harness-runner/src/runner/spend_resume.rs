@@ -66,6 +66,18 @@ impl ReaskSchedule {
         }
     }
 
+    pub(super) fn unsettled(runner: &Runner, now: u64, wait: &spend_wait::Unsettled) -> Self {
+        Self {
+            tick_ms: now.saturating_add(wait.retry_ms()),
+            ..Self::new(runner, now)
+        }
+    }
+
+    pub(super) fn claim_unsettled(&mut self, process: &str, now: u64, retry_ms: u64) {
+        self.process = process.to_owned();
+        self.tick_ms = now.saturating_add(retry_ms);
+    }
+
     fn unfired_reset(&self, reset: Option<u64>) -> Option<u64> {
         reset.filter(|at| !self.resets_seen.contains(at))
     }
@@ -79,6 +91,14 @@ impl ReaskSchedule {
         }
         self.tick_ms
             .min(self.unfired_reset(reset).unwrap_or(u64::MAX))
+    }
+
+    pub(super) fn unchecked_due(&self, process: &str, now: u64, unsettled: bool) -> u64 {
+        if unsettled {
+            self.tick_ms
+        } else {
+            self.due(process, now, None)
+        }
     }
 
     fn claim(&mut self, process: &str, now: u64, reset: Option<u64>) {
@@ -172,6 +192,12 @@ impl ResumeGrant {
                     && grant.credential_id() == question.credential_id())
     }
 
+    pub(super) fn permits_unheld(&self, step: &str, question: &Question) -> bool {
+        self.refusal["routing_code"] == spend_wait::UNSETTLED
+            && self.bound_to(step)
+            && matches!(&self.kind, Grant::Verdict { question: allowed, .. } if allowed.as_ref() == question)
+    }
+
     pub(super) fn is_unpriced(&self) -> bool {
         matches!(&self.kind, Grant::Verdict { question, .. } if question.is_unpriced())
     }
@@ -201,10 +227,12 @@ impl Runner {
             self.expire_spend_check(session, &run.run_id, now)?;
             return Ok(None);
         }
-        let due = restart
-            .reask
-            .as_ref()
-            .map_or(now, |schedule| schedule.due(process, now, reset));
+        let due = restart.reask.as_ref().map_or(now, |schedule| match pause {
+            SpendPause::Unchecked(wait) => {
+                schedule.unchecked_due(process, now, wait.unsettled.is_some())
+            }
+            _ => schedule.due(process, now, reset),
+        });
         let relay = self
             .store
             .routing
@@ -213,16 +241,18 @@ impl Runner {
             .clone();
         if due > now {
             let due = due.min(deadline.unwrap_or(u64::MAX));
-            if let (SpendPause::Unchecked(_), Some(relay), Some(schedule)) =
+            if let (SpendPause::Unchecked(wait), Some(relay), Some(schedule)) =
                 (pause, &relay, &restart.reask)
             {
-                self.wake_spend_reask_on_catalog(
-                    relay,
-                    session,
-                    &run.run_id,
-                    &schedule.id,
-                    due - now,
-                );
+                if wait.unsettled.is_none() {
+                    self.wake_spend_reask_on_catalog(
+                        relay,
+                        session,
+                        &run.run_id,
+                        &schedule.id,
+                        due - now,
+                    );
+                }
             }
             return Ok(Some(due));
         }
@@ -255,7 +285,13 @@ impl Runner {
                 schedule.process.clear();
                 Box::new(schedule)
             });
-            if schedule.due(process, now, reset) > now {
+            let due = match &pause {
+                SpendPause::Unchecked(wait) => {
+                    schedule.unchecked_due(process, now, wait.unsettled.is_some())
+                }
+                _ => schedule.due(process, now, reset),
+            };
+            if due > now {
                 return Ok(None);
             }
             let flights = &self.spend_reasks.in_flight;
@@ -267,8 +303,12 @@ impl Runner {
                 return Ok(None);
             }
             let flight = Flight(flights.clone(), schedule.id.clone());
-            if matches!(pause, SpendPause::Unchecked(_)) {
-                schedule.claim_unchecked(process, now, session);
+            if let SpendPause::Unchecked(wait) = &pause {
+                if let Some(unsettled) = &wait.unsettled {
+                    schedule.claim_unsettled(process, now, unsettled.retry_ms());
+                } else {
+                    schedule.claim_unchecked(process, now, session);
+                }
             } else {
                 schedule.claim(process, now, reset);
             }
@@ -360,12 +400,16 @@ impl Runner {
                         .restart
                         .as_mut()
                         .and_then(|restart| {
-                            if restart.unchecked_spend().is_some() {
+                            if restart
+                                .unchecked_spend()
+                                .is_some_and(|wait| wait.unsettled.is_none())
+                            {
                                 restart.reask.as_deref_mut()
                             } else {
                                 restart
                                     .preflight_spend
                                     .as_mut()
+                                    .filter(|wait| wait.unsettled.is_none())
                                     .map(|wait| &mut wait.schedule)
                             }
                         })
@@ -380,6 +424,29 @@ impl Runner {
                     tracing::warn!(target: "budget", %error, "could not wake a spend check after a catalog change");
                 }
                 drop(flight);
+                runner.wake.notify_one();
+            }
+        });
+    }
+
+    /// A known retry time needs no catalog notification: readiness alone still
+    /// cannot settle the sum the owner is missing.
+    pub(super) fn wake_spend_preflight_at(&self, session: &str, pause_id: &str, delay: u64) {
+        let watching = &self.spend_reasks.watching_catalog;
+        if !watching
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(pause_id.to_owned())
+        {
+            return;
+        }
+        let flight = Flight(watching.clone(), pause_id.to_owned());
+        let (weak, session) = (self.self_ref.clone(), session.to_owned());
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            drop(flight);
+            if let Some(runner) = weak.upgrade() {
+                runner.store.written.mark(&session);
                 runner.wake.notify_one();
             }
         });
@@ -419,6 +486,38 @@ impl Runner {
         };
         match answer {
             Answer::Wait => {}
+            Answer::Unsettled(unsettled, checked) => self.store.write(session, |tx| {
+                let Some(mut run) = current(tx)? else {
+                    return Ok(());
+                };
+                let restart = run.restart.as_mut().expect("current pause");
+                let Some(mut wait) = restart.unchecked_spend().cloned() else {
+                    // A missing sum can't displace a limit or its open card.
+                    return Ok(());
+                };
+                let first = wait.unsettled.is_none();
+                if first {
+                    if let (UncheckedAsk::Verdict { question, .. }, Some(checked)) =
+                        (&mut wait.ask, checked)
+                    {
+                        *question = checked;
+                    }
+                }
+                wait.observe_unsettled(now, unsettled);
+                let retry = wait.unsettled.as_ref().expect("observed wait").retry_ms();
+                restart
+                    .reask
+                    .as_mut()
+                    .expect("claimed pause")
+                    .claim_unsettled(&self.spend_reasks.process, now, retry);
+                restart.update_spend_pause(SpendPause::Unchecked(wait));
+                if first {
+                    self.publish_spend_pause_in(tx, &run, None)?;
+                } else {
+                    tx.put_run_state(&run.run_id, &run)?;
+                }
+                Ok(())
+            })?,
             Answer::None => self.store.write(session, |tx| {
                 if let Some(mut run) = current(tx)? {
                     if settle_selection_claim(&mut run) {
@@ -459,6 +558,9 @@ impl Runner {
             })?,
             Answer::Ended(error) => self.store.write(session, |tx| {
                 if let Some(mut run) = current(tx)? {
+                    if error.provider_code == spend_wait::UNSETTLED {
+                        run.restart = None;
+                    }
                     run.error = Some(json!(error));
                     super::restart::end(tx, &mut run, now, "error", None)?;
                 }
@@ -675,6 +777,7 @@ fn allow(run: &mut RunRecord, now: u64, kind: Grant) -> rusqlite::Result<()> {
 enum Answer {
     None,
     Wait,
+    Unsettled(spend_wait::Unsettled, Option<Box<Question>>),
     Denied(SpendPause),
     Ended(Box<cortexkit_role_llm_runner::run::RunError>),
     /// The allowed question, its step, and the hold that the owner has for the run now, when it
@@ -690,13 +793,15 @@ async fn ask_owner(
     original: &Question,
     ordinal: u64,
     plugin_request_id: &Option<String>,
-    unchecked: bool,
+    wait: Option<&super::spend_wait::UncheckedPause>,
 ) -> Answer {
     let scope = run.scope.as_ref();
     let soon = || tokio::time::Instant::now() + VERDICT_WAIT;
     let mut question = original.clone();
-    let mut other = None;
-    if let Some(hold) = &run.budget_hold {
+    let known_wait = wait.and_then(|wait| wait.unsettled.as_ref());
+    let mut other = known_wait.and_then(|wait| wait.replacement_hold.as_deref().cloned());
+    let unsettled = known_wait.is_some();
+    if let Some(hold) = run.budget_hold.as_ref().filter(|_| !unsettled) {
         match relay.placed_hold(scope, &hold.admission_id, soon()).await {
             Placement::Kept(kept) if kept.hold_id != hold.hold_id => {
                 question = question.on_hold(&kept.hold_id);
@@ -740,7 +845,15 @@ async fn ask_owner(
             SpendLimitReached::new(limit).with_card_id(card_id),
             BudgetDenial::Pending,
         ),
-        BudgetAnswer::GoOn if unchecked => Answer::Verdict(question, ordinal, other),
+        BudgetAnswer::Unsettled { retry_pause } => {
+            let mut wait = spend_wait::Unsettled::owner(retry_pause);
+            wait.replacement_hold = other.map(Box::new);
+            Answer::Unsettled(wait, Some(Box::new(question)))
+        }
+        BudgetAnswer::GoOn if wait.is_some() && !unsettled => {
+            Answer::Verdict(question, ordinal, other)
+        }
+        BudgetAnswer::GoOn if unsettled => Answer::Wait,
         BudgetAnswer::Wait => Answer::Wait,
         BudgetAnswer::GoOn | BudgetAnswer::Verdict(_) => Answer::None,
     }
@@ -754,7 +867,7 @@ async fn ask(
     selection_id: Option<&str>,
     clock: &Clock,
 ) -> Answer {
-    let (original, mut detail, plugin_request_id) = match pause {
+    let (original, mut detail, plugin_request_id, unsettled) = match pause {
         SpendPause::Verdict(pause) => {
             return ask_owner(
                 relay,
@@ -762,7 +875,7 @@ async fn ask(
                 &pause.question,
                 pause.ordinal,
                 &pause.plugin_request_id,
-                false,
+                None,
             )
             .await
         }
@@ -774,16 +887,22 @@ async fn ask(
                     question,
                     *ordinal,
                     &pause.plugin_request_id,
-                    true,
+                    Some(pause),
                 )
                 .await
             }
-            UncheckedAsk::Routing { question } => (question, None, &pause.plugin_request_id),
+            UncheckedAsk::Routing { question } => (
+                question,
+                None,
+                &pause.plugin_request_id,
+                pause.unsettled.as_ref(),
+            ),
         },
         SpendPause::Routing(pause) => (
             &pause.denial.question,
             Some(pause.denial.clone()),
             &pause.plugin_request_id,
+            None,
         ),
     };
     let mut question = original.clone();
@@ -806,6 +925,7 @@ async fn ask(
             run.scope.as_ref(),
             (provider, model),
             question,
+            unsettled,
             || clock(),
         )
         .await
@@ -829,6 +949,10 @@ async fn ask(
             }))
         }
         Some(Reasked::Wait) => Answer::Wait,
+        Some(Reasked::Unsettled(wait)) => match pause {
+            SpendPause::Unchecked(_) => Answer::Unsettled(wait, None),
+            _ => Answer::Wait,
+        },
         None => Answer::None,
     }
 }

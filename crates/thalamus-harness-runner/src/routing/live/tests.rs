@@ -164,6 +164,7 @@ fn live(connections: Vec<Result<Arc<dyn Connection>, Failure>>) -> (Arc<Live>, A
             attested: true,
             names_final_refusals: false,
             spend_check_waits: Default::default(),
+            spending_unsettled: Default::default(),
             connector: Box::new(Connector {
                 calls: calls.clone(),
                 connections: Mutex::new(connections.into()),
@@ -179,6 +180,45 @@ fn live(connections: Vec<Result<Arc<dyn Connection>, Failure>>) -> (Arc<Live>, A
 }
 fn refused(code: &str) -> Failure {
     Failure::Refusal(json!({"code":code,"detail":{"until_ms":5000}}))
+}
+
+#[tokio::test]
+async fn spending_unsettled_capabilities_distinguish_covered_and_legacy_routes() {
+    let fake = Fake::new("router");
+    let (live, _) = live(vec![Ok(fake.clone())]);
+    let params = json!({"provider":"anthropic","model":"opus","admission_id":"first"});
+    live.set_spending_unsettled(true);
+    live.call_account(None, "router", params.clone(), true)
+        .await
+        .unwrap();
+    live.set_spend_check_waits(true);
+    live.call_account(None, "router", params.clone(), true)
+        .await
+        .unwrap();
+    live.call_account(None, "router", params, false)
+        .await
+        .unwrap();
+    live.call("budget", cortexkit_role_budget::VERDICT, json!({}))
+        .await
+        .unwrap();
+    let calls = fake.requests.lock().unwrap();
+    let caps = |index: usize| calls[index].options.consumer_capabilities();
+    let unsettled = cortexkit_role_budget::SPENDING_UNSETTLED_CONSUMER.to_owned();
+    let outage = crate::runner::spend_wait::ROUTING_CAPABILITY.to_owned();
+    let limits = cortexkit_role_budget::LIMITS_KNOWN_CONSUMER.to_owned();
+    assert!(!caps(0).contains(&unsettled));
+    assert!(caps(1).contains(&unsettled));
+    assert!(caps(1).contains(&outage));
+    assert!(!caps(2).contains(&unsettled));
+    assert!(caps(2).contains(&outage));
+    assert!(caps(3).contains(&unsettled));
+    assert!(caps(3).contains(&limits));
+    // The managed client includes these declarations in its route key. The only
+    // difference between the two account calls must be their consumer capabilities.
+    assert_eq!(calls[1].target, calls[2].target);
+    assert_eq!(calls[1].binding, calls[2].binding);
+    assert_eq!(calls[1].body, calls[2].body);
+    assert_ne!(calls[1].options, calls[2].options);
 }
 /// The daemon's refusal `code`, before routing's handler saw the call.
 fn daemon(code: &str) -> Failure {

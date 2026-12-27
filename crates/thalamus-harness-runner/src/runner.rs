@@ -2893,6 +2893,7 @@ pub struct Runner {
     plan_waits: std::sync::atomic::AtomicBool,
     spend_check_waits: std::sync::atomic::AtomicBool,
     follows_folder: std::sync::atomic::AtomicBool,
+    spending_unsettled: std::sync::atomic::AtomicBool,
     turn_end_stamps: std::sync::atomic::AtomicBool,
     session_holds: std::sync::atomic::AtomicBool,
     spend_limit_refusals: std::sync::atomic::AtomicBool,
@@ -3361,6 +3362,7 @@ impl Runner {
             plan_waits: Default::default(),
             spend_check_waits: Default::default(),
             follows_folder: Default::default(),
+            spending_unsettled: Default::default(),
             turn_end_stamps: Default::default(),
             session_holds: Default::default(),
             spend_limit_refusals: Default::default(),
@@ -4331,6 +4333,14 @@ impl Runner {
                         describe_sealed_history(&mut description);
                     }
                     description = self.describe_switched_rules(binding.harness(), description);
+                    if self.takes_spending_unsettled() {
+                        if let Some(capabilities) = description["capabilities"].as_array_mut() {
+                            capabilities.extend([
+                                json!(groups::SPEND_CHECK_WAIT),
+                                json!(groups::SPENDING_UNSETTLED),
+                            ]);
+                        }
+                    }
                     self.serves.describe(&params, &mut description);
                     text(description)
                 };

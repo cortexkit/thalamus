@@ -84,7 +84,10 @@ impl ForkHost for StandInForks {
         let harness = &session.harness;
         let grant = || runner.fork_step_for(harness, &fork.fork_id, &flight.run_id);
         let first = grant().await;
-        if first["refused"] == crate::runner::spend_wait::UNAVAILABLE {
+        if first["refused"]
+            .as_str()
+            .is_some_and(crate::runner::spend_wait::is_wait_error)
+        {
             return Ok(ForkReply::failed(RunUsage::new()));
         }
         assert!(self.two_steps.load(std::sync::atomic::Ordering::Relaxed));

@@ -333,8 +333,8 @@ impl<'a> SpendPauseRef<'a> {
         match self {
             Self::Routing(pause) => pause.denial.refusal(),
             Self::Verdict(pause) => pause.refusal(),
-            Self::Unchecked(_) => {
-                json!({"code": PLUGIN_STOP_CODE, "routing_code": spend_wait::UNAVAILABLE})
+            Self::Unchecked(wait) => {
+                json!({"code": PLUGIN_STOP_CODE, "routing_code": wait.code()})
             }
         }
     }
@@ -434,12 +434,27 @@ impl Runner {
     ) -> rusqlite::Result<Stop> {
         let now = self.now();
         if let SpendPause::Unchecked(wait) = &mut pause {
+            if wait.unsettled.as_ref().is_some_and(|unsettled| {
+                matches!(wait.ask, UncheckedAsk::Routing { .. }) && unsettled.choice().is_none()
+            }) {
+                run.error = Some(json!(spend_wait::error(true)));
+                run.restart = None;
+                super::restart::end(tx, run, now, "error", None)?;
+                return Ok(Stop::RunEnded);
+            }
             if run.refuses_limit
                 || !tx
                     .run_facts(&run.lineage, &run.run_id)?
                     .is_some_and(|facts| facts.completed_steps != 0)
             {
                 wait.deadline_ms = Some(now.saturating_add(spend_wait::BOUND_MS));
+            }
+            if wait.unsettled.is_some() {
+                wait.deadline_ms = Some(cortexkit_role_budget::spending_unsettled_deadline_ms(
+                    now,
+                    None,
+                    wait.deadline_ms,
+                ));
             }
         } else if run.refuses_limit {
             let pause = pause.as_ref();
@@ -448,10 +463,13 @@ impl Runner {
         }
         let detail = pause.as_ref().limit().cloned();
         let stop = Stop::Paused(pause.as_ref().refusal());
-        let schedule = if detail.is_none() {
-            super::spend_resume::ReaskSchedule::unchecked(self, now, tx.session_ref)
-        } else {
-            super::spend_resume::ReaskSchedule::new(self, now)
+        use super::spend_resume::ReaskSchedule;
+        let schedule = match &pause {
+            SpendPause::Unchecked(wait) => match &wait.unsettled {
+                Some(unsettled) => ReaskSchedule::unsettled(self, now, unsettled),
+                None => ReaskSchedule::unchecked(self, now, tx.session_ref),
+            },
+            _ => ReaskSchedule::new(self, now),
         };
         let mut restart = super::restart::Restart::for_spend(tx, run, now, pause)?;
         restart.reask = Some(Box::new(schedule));
@@ -473,7 +491,10 @@ impl Runner {
             if detail.is_some() {
                 live::run_reasons::SPEND_LIMIT
             } else {
-                spend_wait::REASON
+                run.restart
+                    .as_ref()
+                    .and_then(|restart| restart.unchecked_spend())
+                    .map_or(spend_wait::REASON, UncheckedPause::reason)
             },
         );
         if let Some(detail) = detail {
@@ -645,7 +666,10 @@ impl Runner {
             Ok(Checked { step_token }) => Answer::Forward { step_token },
             Err(Stop::RunEnded) => Answer::Stop,
             Err(Stop::Paused(mut refusal)) => {
-                if refusal["routing_code"] == spend_wait::UNAVAILABLE {
+                if matches!(
+                    refusal["routing_code"].as_str(),
+                    Some(spend_wait::UNAVAILABLE | spend_wait::UNSETTLED)
+                ) {
                     return Answer::Unchecked;
                 }
                 match serde_json::from_value(refusal["spend_limit"].take()) {
@@ -889,14 +913,22 @@ impl Runner {
                     budget_verdict: BudgetDenial::Pending,
                 })
             }
-            BudgetAnswer::Wait => SpendPause::Unchecked(UncheckedPause {
-                ask: UncheckedAsk::Verdict {
-                    ordinal,
-                    question: Box::new(question),
-                },
-                plugin_request_id,
-                deadline_ms: None,
-            }),
+            BudgetAnswer::Wait | BudgetAnswer::Unsettled { .. } => {
+                SpendPause::Unchecked(UncheckedPause {
+                    ask: UncheckedAsk::Verdict {
+                        ordinal,
+                        question: Box::new(question),
+                    },
+                    plugin_request_id,
+                    deadline_ms: None,
+                    unsettled: match answer {
+                        BudgetAnswer::Unsettled { retry_pause } => {
+                            Some(spend_wait::Unsettled::owner(retry_pause))
+                        }
+                        _ => None,
+                    },
+                })
+            }
             BudgetAnswer::Verdict(_) | BudgetAnswer::GoOn => return checked(),
         };
         self.store

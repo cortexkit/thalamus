@@ -355,7 +355,7 @@ impl Restart {
         }
         let mut wait = RunAwaits::new(AwaitParty::Runner, self.since_ms?);
         if let Some(unchecked) = self.unchecked_spend() {
-            wait.reason = Some(spend_wait::REASON.to_owned().into());
+            wait.reason = Some(unchecked.reason().to_owned().into());
             wait.deadline_ms = unchecked.deadline_ms;
             return Some(wait);
         }

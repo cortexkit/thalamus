@@ -48,8 +48,8 @@ const GROUPS_NOT_DECLARED: &[(&str, &str, &str)] = &[
          effort would miss the chat's cached prefix, which the group must keep",
     ),
     ("follows_folder", "OPCA", BEING_BUILT),
-    ("spend_check_wait", "OPCA", BEING_BUILT),
-    ("spending_unsettled", "OPCA", BEING_BUILT),
+    (capabilities::SPEND_CHECK_WAIT, "OPCA", NEXT_VERSION),
+    (capabilities::SPENDING_UNSETTLED, "OPCA", NEXT_VERSION),
     (
         "adopt_import",
         "OPCA",

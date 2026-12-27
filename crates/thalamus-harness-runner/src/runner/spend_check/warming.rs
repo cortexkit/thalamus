@@ -105,9 +105,10 @@ impl Runner {
             BudgetAnswer::Verdict(Verdict::Refuse { .. } | Verdict::Pending { .. }) => {
                 WarmSpend::Refused
             }
-            BudgetAnswer::Wait | BudgetAnswer::GoOn | BudgetAnswer::Verdict(_) => {
-                WarmSpend::Unknown
-            }
+            BudgetAnswer::Wait
+            | BudgetAnswer::Unsettled { .. }
+            | BudgetAnswer::GoOn
+            | BudgetAnswer::Verdict(_) => WarmSpend::Unknown,
         }
     }
 

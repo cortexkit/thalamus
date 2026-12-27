@@ -228,7 +228,7 @@ impl Flight {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .used;
-        if (self.steps() <= 1 && !sent) || refusal.code == crate::runner::spend_wait::UNAVAILABLE {
+        if (self.steps() <= 1 && !sent) || crate::runner::spend_wait::is_wait_error(&refusal.code) {
             self.refusal
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())

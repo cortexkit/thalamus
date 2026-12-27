@@ -15,6 +15,7 @@ pub(crate) enum BudgetAnswer {
     Verdict(Verdict),
     GoOn,
     Wait,
+    Unsettled { retry_pause: Duration },
 }
 
 /// What the budget owner says about a hold that it placed earlier.
@@ -154,7 +155,6 @@ impl Relay {
             // Nothing was asked, so this says nothing about whether the owner answers.
             Ok(Ok(None)) => return BudgetAnswer::GoOn,
             Ok(Ok(Some(mut body))) => {
-                // Our budget decoder predates the optional limits word.
                 let word = body
                     .as_object_mut()
                     .filter(|_| enabled)
@@ -164,7 +164,11 @@ impl Relay {
             Ok(Err(failure)) => (Some(Err(failure)), None),
             Err(_) => (None, None),
         };
-        let answer = answer.map(|reply| decode_budget_reply(reply, wire::decode_verdict_reply));
+        let answer = answer
+            .map(|reply| decode_budget_reply(reply, wire::decode_verdict_reply))
+            .filter(|reply| {
+                !matches!(reply, Ok(Verdict::Wait { .. })) || self.takes_spending_unsettled()
+            });
         if !enabled {
             self.budget_outage.observe(
                 "budget owner",
@@ -178,7 +182,13 @@ impl Relay {
                     .flatten();
                 self.limits_word.heard(number, word);
             }
-            BudgetAnswer::Verdict(verdict)
+            if let Verdict::Wait { retry_after_ms, .. } = verdict {
+                BudgetAnswer::Unsettled {
+                    retry_pause: wire::spending_unsettled_retry_pause(retry_after_ms),
+                }
+            } else {
+                BudgetAnswer::Verdict(verdict)
+            }
         } else if enabled {
             self.away().await
         } else {
@@ -232,7 +242,9 @@ impl Relay {
             }),
             BudgetAnswer::Verdict(_) => Placement::NotKept,
             BudgetAnswer::GoOn if enabled => Placement::NotKept,
-            BudgetAnswer::GoOn | BudgetAnswer::Wait => Placement::NoAnswer,
+            BudgetAnswer::GoOn | BudgetAnswer::Wait | BudgetAnswer::Unsettled { .. } => {
+                Placement::NoAnswer
+            }
         }
     }
 
@@ -288,6 +300,73 @@ impl Relay {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn spending_unsettled_replays_all_twelve_astrocyte_bodies() {
+        use sha2::{Digest, Sha256};
+        let recording = include_str!(concat!(env!("CARGO_MANIFEST_DIR"),
+            "/../thalamus-harness-module/test-vectors/astro-spending-unsettled-v1-pretag/routing-pair.json"));
+        assert_eq!(
+            format!("{:x}", Sha256::digest(recording)),
+            "67f0750e8aeb1097e3c768c0d484e3ca459787602f4a11226bf9b232dbb66b23"
+        );
+        let pairs: Vec<Value> = serde_json::from_str(recording).unwrap();
+        let provider = crate::routing::tests::Fake::new();
+        let relay = Relay::new(provider.clone());
+        relay.set_spend_check_waits(true);
+        let expected = [
+            "wait",
+            "refuse",
+            "wait",
+            "refuse",
+            "wait",
+            "allow",
+            "allow",
+            "placement_mismatch",
+            "placement_mismatch",
+            "refuse",
+            "refuse",
+            "allow",
+        ];
+        assert_eq!(pairs.len(), expected.len());
+        for (pair, decision) in pairs.into_iter().zip(expected) {
+            let request: Value = serde_json::from_str(pair["request"].as_str().unwrap()).unwrap();
+            assert_eq!(request["method"], wire::VERDICT);
+            let question = serde_json::from_value::<Question>(request["params"].clone()).unwrap();
+            assert_eq!(serde_json::to_value(&question).unwrap(), request["params"]);
+            let body = pair["reply"].as_str().unwrap();
+            let verdict = wire::decode_verdict_reply(body.as_bytes()).unwrap();
+            assert_eq!(
+                serde_json::to_value(&verdict).unwrap()["decision"],
+                decision,
+                "{}",
+                pair["case"]
+            );
+            let envelope: Value = serde_json::from_str(body).unwrap();
+            *provider.verdict_reply.lock().unwrap() = Ok(envelope["result"].clone());
+            relay.set_spending_unsettled(
+                pair["consumer_capabilities"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|capability| capability == wire::SPENDING_UNSETTLED_CONSUMER),
+            );
+            match relay
+                .ask_budget_owner(None, None, &question, false, Instant::now() + VERDICT_WAIT)
+                .await
+            {
+                BudgetAnswer::Unsettled { retry_pause } => {
+                    assert_eq!(decision, "wait");
+                    assert_eq!(retry_pause, Duration::from_secs(1));
+                }
+                BudgetAnswer::Verdict(decoded) => {
+                    assert_ne!(decision, "wait");
+                    assert_eq!(decoded, verdict);
+                }
+                _ => panic!("lost a readable reply: {}", pair["case"]),
+            }
+        }
+    }
 
     #[test]
     fn budget_check_reads_pinned_verdicts_requests_releases_and_owner_refusals() {

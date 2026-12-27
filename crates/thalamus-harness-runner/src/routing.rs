@@ -38,6 +38,7 @@ mod plan_block;
 pub(crate) mod request_reports;
 mod runless;
 mod spend_reask;
+use spend_reask::call_account;
 pub(crate) use spend_reask::{Reasked, ReaskedChoice};
 #[cfg(any(test, feature = "test-seams"))]
 pub mod tests;
@@ -237,6 +238,23 @@ pub trait Provider: Send + Sync {
     }
     async fn watch_budget_catalog(&self, _updates: &tokio::sync::mpsc::Sender<()>) {}
     fn set_spend_check_waits(&self, _enabled: bool) {}
+    fn set_spending_unsettled(&self, _enabled: bool) {}
+    /// Ask about an account on a route that may tell the caller not to spend yet.
+    async fn call_account(
+        &self,
+        scope: Option<&SessionScope>,
+        module: &str,
+        params: Value,
+        _can_wait: bool,
+    ) -> Result<Value, CallFailure> {
+        match scope {
+            Some(scope) => {
+                self.call_scoped(scope, module, "route.account_for", params)
+                    .await
+            }
+            None => self.call(module, "route.account_for", params).await,
+        }
+    }
     /// Whether the running module `module` lists `capability` now. The budget owner lists
     /// its optional capabilities beside `budget/v1` in the daemon's catalog, so they are
     /// looked up there, as the owner is, before every question that needs one.
@@ -823,7 +841,7 @@ pub struct Selection {
     pub spend_revision: Option<u64>,
     pub spend_stop: Option<Value>,
     pub spend_denial: Option<RoutingSpendDenial>,
-    pub(crate) spend_unchecked: Option<Value>,
+    pub(crate) spend_unchecked: Option<crate::runner::spend_wait::RoutingWait>,
     pub side_admission: bool,
     pub refused: Option<String>,
     refusal_reason: Option<String>,
@@ -908,6 +926,7 @@ fn spend_limit_detail(
 
 #[derive(Clone, Copy)]
 pub(crate) struct SelectionFence {
+    pub(crate) can_wait: bool,
     pub revision: u64,
     pub side: bool,
     pub held: bool,
@@ -1501,6 +1520,7 @@ pub struct Relay {
     budget_outage: crate::remote_outage::Outage,
     limits_word: Arc<limits_word::LimitsWord>,
     spend_check_waits: AtomicBool,
+    spending_unsettled: AtomicBool,
     #[cfg(any(test, feature = "test-seams"))]
     pub(crate) stop_after_hold_commit: AtomicBool,
     runner: std::sync::OnceLock<std::sync::Weak<crate::runner::Runner>>,
@@ -1657,6 +1677,7 @@ impl Relay {
             budget_outage: Default::default(),
             limits_word,
             spend_check_waits: Default::default(),
+            spending_unsettled: Default::default(),
             #[cfg(any(test, feature = "test-seams"))]
             stop_after_hold_commit: AtomicBool::new(false),
             runner: Default::default(),
@@ -2554,50 +2575,6 @@ impl Relay {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn select_with_fence_until(
-        self: &Arc<Self>,
-        session: &str,
-        run: &str,
-        provider: &str,
-        model: &str,
-        hold_wait_max_s: Option<u64>,
-        warm_credential: Option<&str>,
-        candidates: Option<&Value>,
-        decision_id: Option<&str>,
-        admission_id: Option<String>,
-        head_scope: bool,
-        scope: Option<&SessionScope>,
-        fence: Option<SelectionFence>,
-        requested_tier: cortexkit_role_llm_runner::service_tier::ServiceTier,
-        refuses_limit: bool,
-        extras: Option<Extras>,
-        deadline: tokio::time::Instant,
-        now: impl Fn() -> u64,
-    ) -> Selection {
-        Box::pin(self.select_recorded_until(
-            session,
-            run,
-            provider,
-            model,
-            hold_wait_max_s,
-            warm_credential,
-            candidates,
-            decision_id,
-            admission_id,
-            head_scope,
-            scope,
-            fence,
-            requested_tier,
-            refuses_limit,
-            extras,
-            None,
-            deadline,
-            now,
-        ))
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn select_recorded_until(
         self: &Arc<Self>,
         session: &str,
@@ -2616,6 +2593,7 @@ impl Relay {
         refuses_limit: bool,
         extras: Option<Extras>,
         recorded: Option<&Value>,
+        can_wait: bool,
         deadline: tokio::time::Instant,
         now: impl Fn() -> u64,
     ) -> Selection {
@@ -2719,12 +2697,12 @@ impl Relay {
                     false,
                 );
             }
-            let answer = call(
+            let answer = call_account(
                 self.provider.as_ref(),
                 scope,
                 &module,
-                "route.account_for",
                 params.clone(),
+                can_wait,
             )
             .await
             .map_err(CallFailure::into_account_error);
@@ -2735,10 +2713,12 @@ impl Relay {
             }
             if let Err(AccountForError::Refused(body)) = &answer {
                 refusal_causes = crate::runner::causes::origin_causes(&body["detail"], &module);
-                if self.spend_check_waits.load(Ordering::Relaxed)
-                    && body["code"] == crate::runner::spend_wait::UNAVAILABLE
-                {
-                    spend_unchecked = Some(params.clone());
+                if self.spend_check_waits.load(Ordering::Relaxed) {
+                    spend_unchecked = crate::runner::spend_wait::RoutingWait::from_refusal(
+                        params.clone(),
+                        body,
+                        can_wait && self.takes_spending_unsettled(),
+                    );
                 }
                 if body["code"] == cortexkit_role_budget::SPEND_LIMIT_REACHED {
                     spend_card = body["detail"]["card_id"].is_string();
@@ -2747,7 +2727,13 @@ impl Relay {
                         .map(|(choice, _)| choice.account_id);
                     spend_denial = RoutingSpendDenial::from_refusal(
                         &body["detail"],
-                        params,
+                        {
+                            params
+                                .as_object_mut()
+                                .expect("an account question")
+                                .remove(crate::runner::spend_wait::ROUTING_CHOICE);
+                            params
+                        },
                         account_id,
                         &module,
                     );
@@ -2796,7 +2782,15 @@ impl Relay {
                 if error["code"] == "invalid_request" && error["detail"]["field"] == "provider");
         if unknown_provider {
             let said = match &result {
-                Ok(Err(AccountForError::Refused(error))) => error["message"].as_str(),
+                Ok(Err(AccountForError::Refused(error)))
+                    if recorded.is_none_or(|question| {
+                        question
+                            .get(crate::runner::spend_wait::ROUTING_CHOICE)
+                            .is_none()
+                    }) =>
+                {
+                    error["message"].as_str()
+                }
                 _ => None,
             };
             tracing::warn!(target: "routing", session_ref = session, run_id = run, provider, model,

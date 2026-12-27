@@ -4547,6 +4547,17 @@ impl Runner {
         run_model: Option<&thalamus_harness::ledger::RunModel>,
         decision: Option<&str>,
     ) -> Result<bool, Refusal> {
+        let waiting = run.preflight_spend();
+        let unsettled = waiting.is_some_and(|wait| wait.unsettled.is_some());
+        if unsettled && waiting.is_some_and(|wait| self.now() >= wait.deadline()) {
+            self.end_run_before_delivery(
+                session_ref,
+                &run.run_id,
+                super::spend_wait::UNSETTLED,
+                super::spend_wait::error(true),
+            )?;
+            return Ok(true);
+        }
         let relay = self
             .store
             .routing
@@ -4555,13 +4566,25 @@ impl Runner {
             .clone();
         let model = asked_model(session, run_model);
         let (Some(relay), Some((mut provider, model))) = (relay, model) else {
-            return Ok(false);
+            return Ok(unsettled);
         };
         if decision.is_none() {
             super::provider_names::normalize_provider(&mut provider);
         }
-        let waiting = run.preflight_spend();
         if waiting.is_some() && !self.claim_spend_preflight(&relay, session_ref, run, self.now())? {
+            return Ok(true);
+        }
+        let recorded = waiting.map(|wait| match &wait.unsettled {
+            Some(unsettled) => unsettled.repeat(wait.question.clone()),
+            None => Some(wait.question.clone()),
+        });
+        if recorded.as_ref().is_some_and(Option::is_none) {
+            self.end_run_before_delivery(
+                session_ref,
+                &run.run_id,
+                super::spend_wait::UNSETTLED,
+                super::spend_wait::error(true),
+            )?;
             return Ok(true);
         }
         // The session lock is released while routing answers (module calls never run
@@ -4588,7 +4611,8 @@ impl Runner {
                     run.requested_tier,
                     run.refuses_limit,
                     None,
-                    waiting.map(|wait| &wait.question),
+                    recorded.as_ref().and_then(Option::as_ref),
+                    true,
                     tokio::time::Instant::now()
                         + waiting.map_or(crate::routing::TIMEOUT, |wait| {
                             std::time::Duration::from_millis(
@@ -4601,25 +4625,29 @@ impl Runner {
             )
             .await?;
         if waiting.is_some_and(|wait| self.now() >= wait.deadline()) {
+            let unsettled = waiting.is_some_and(|wait| wait.unsettled.is_some());
             self.end_run_before_delivery(
                 session_ref,
                 &run.run_id,
-                super::spend_wait::UNAVAILABLE,
-                super::spend_wait::error(),
+                super::spend_wait::code(unsettled),
+                super::spend_wait::error(unsettled),
             )?;
             if let Some(id) = selection.admission_id.as_deref() {
                 relay.unused(session_ref, id);
             }
             return Ok(true);
         }
-        if let Some(question) = selection.spend_unchecked.take() {
-            if waiting.is_none() {
-                self.pause_spend_preflight(session_ref, run, question)?;
+        if let Some(answer) = selection.spend_unchecked.take() {
+            if waiting.is_none() || answer.unsettled.is_some() {
+                self.pause_spend_preflight(session_ref, run, answer)?;
             }
             return Ok(true);
         }
         if waiting.is_some() {
-            if selection.unanswered_by_routing() {
+            if selection.unanswered_by_routing()
+                || (waiting.is_some_and(|wait| wait.unsettled.is_some())
+                    && matches!(selection.admission, crate::routing::Admission::NoRouter))
+            {
                 return Ok(true);
             }
             self.clear_spend_preflight(session_ref, &run.run_id)?;
@@ -4685,7 +4713,10 @@ impl Runner {
             run.state = "error".into();
             run.error = Some(error.clone());
             run.ended_at = Some(now);
-            if reason == super::spend_wait::UNAVAILABLE {
+            if matches!(
+                reason,
+                super::spend_wait::UNAVAILABLE | super::spend_wait::UNSETTLED
+            ) {
                 run.restart = None;
                 tx.set_send_awaits(&run.send_id, None)?;
             }
@@ -4817,7 +4848,7 @@ pub(super) fn reply_for(
         }
         // The sender can match a never-delivered refusal to the pending submission.
         if (not_delivered.reason == cortexkit_role_llm_runner::send::REASON_CATALOG_WITHDRAWN
-            || not_delivered.reason == super::spend_wait::UNAVAILABLE)
+            || super::spend_wait::is_wait_error(&not_delivered.reason))
             && names_submission(harness)
         {
             reply = reply.with_submission_id(Runner::submission_id(send));

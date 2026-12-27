@@ -204,6 +204,16 @@ impl Connection for DaemonConnection {
             .is_ok_and(|body| body["method"] == "route.account_for");
         #[cfg(feature = "test-support")]
         let budget_trace = trace_budget_question(&target, &body);
+        let safe_to_trace = idempotent
+            && !options
+                .consumer_capabilities()
+                .iter()
+                .any(|name| name == cortexkit_role_budget::SPENDING_UNSETTLED_CONSUMER)
+            && serde_json::from_slice::<Value>(&body).is_ok_and(|body| {
+                body["params"]
+                    .get(crate::runner::spend_wait::ROUTING_CHOICE)
+                    .is_none()
+            });
         let result = self
             .upgrade
             .replay(Budget::Attempt(options.timeout), idempotent, |remaining| {
@@ -214,7 +224,7 @@ impl Connection for DaemonConnection {
             })
             .await;
         #[cfg(feature = "test-support")]
-        if idempotent {
+        if safe_to_trace {
             trace_account_question(&body, &result);
         }
         #[cfg(feature = "test-support")]
@@ -241,10 +251,17 @@ fn trace_account_question(body: &[u8], result: &Result<Vec<u8>, CallError>) {
     let Some(path) = std::env::var_os("THALAMUS_TEST_ROUTING_TRACE") else {
         return;
     };
+    let reply = test_trace_reply(result);
+    // Routing's `choice` in this refusal stays between it and the runner.
+    if reply
+        .to_string()
+        .contains(crate::runner::spend_wait::UNSETTLED)
+    {
+        return;
+    }
     append_test_trace(
         path.as_ref(),
-        json!({"request":String::from_utf8_lossy(body),
-        "reply":test_trace_reply(result)}),
+        json!({"request":String::from_utf8_lossy(body), "reply":reply}),
     );
 }
 
@@ -344,6 +361,7 @@ pub(super) struct Live {
     /// Whether routes name [`ENDS_ON_FINAL_REFUSAL`].
     names_final_refusals: bool,
     spend_check_waits: AtomicBool,
+    spending_unsettled: AtomicBool,
     connector: Box<dyn Connect>,
     cached: Arc<Mutex<Cached>>,
     connecting: tokio::sync::Mutex<()>,
@@ -379,6 +397,7 @@ impl Live {
             attested: nonce.is_some() || subc_os::registration_channel::supervised(),
             names_final_refusals: NAMES_FINAL_REFUSALS,
             spend_check_waits: Default::default(),
+            spending_unsettled: Default::default(),
             scopes: upgrade.scopes.clone(),
             connector: Box::new(DaemonConnector(connection, upgrade)),
             cached: Arc::new(Mutex::new(Cached::default())),
@@ -532,6 +551,10 @@ impl Provider for Live {
         self.spend_check_waits.store(enabled, Ordering::Relaxed);
     }
 
+    fn set_spending_unsettled(&self, enabled: bool) {
+        self.spending_unsettled.store(enabled, Ordering::Relaxed);
+    }
+
     async fn lists_capability(&self, module: &str, capability: &str) -> Result<bool, CallFailure> {
         if capability == super::account_release::KIND {
             return self
@@ -570,6 +593,50 @@ impl Provider for Live {
     }
 
     async fn call(&self, module: &str, method: &str, params: Value) -> Result<Value, CallFailure> {
+        self.call_unscoped_request(module, method, params, false)
+            .await
+    }
+
+    async fn call_scoped(
+        &self,
+        scope: &SessionScope,
+        module: &str,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, CallFailure> {
+        self.call_scoped_request(scope, module, method, params, false)
+            .await
+    }
+
+    async fn call_account(
+        &self,
+        scope: Option<&SessionScope>,
+        module: &str,
+        params: Value,
+        can_wait: bool,
+    ) -> Result<Value, CallFailure> {
+        let method = "route.account_for";
+        match scope {
+            Some(scope) => {
+                self.call_scoped_request(scope, module, method, params, can_wait)
+                    .await
+            }
+            None => {
+                self.call_unscoped_request(module, method, params, can_wait)
+                    .await
+            }
+        }
+    }
+}
+
+impl Live {
+    async fn call_unscoped_request(
+        &self,
+        module: &str,
+        method: &str,
+        params: Value,
+        can_wait: bool,
+    ) -> Result<Value, CallFailure> {
         if !self.attested {
             return Err(CallFailure::Unreachable);
         }
@@ -583,18 +650,19 @@ impl Provider for Live {
             armed: true,
         };
         let result = self
-            .request(connection.as_ref(), None, module, method, params)
+            .request(connection.as_ref(), None, module, method, params, can_wait)
             .await;
         flight.armed = matches!(&result, Err(Failure::Transport));
         self.answer(None, module, result)
     }
 
-    async fn call_scoped(
+    async fn call_scoped_request(
         &self,
         scope: &SessionScope,
         module: &str,
         method: &str,
         params: Value,
+        can_wait: bool,
     ) -> Result<Value, CallFailure> {
         if !self.attested {
             return Err(CallFailure::Unreachable);
@@ -606,7 +674,14 @@ impl Provider for Live {
                 .await
                 .map_err(|_| CallFailure::ScopeUnavailable)?;
             let result = self
-                .request(lease.connection(), Some(scope), module, method, params)
+                .request(
+                    lease.connection(),
+                    Some(scope),
+                    module,
+                    method,
+                    params,
+                    can_wait,
+                )
                 .await;
             if !matches!(&result, Err(Failure::Transport)) {
                 lease.keep();
@@ -616,9 +691,6 @@ impl Provider for Live {
         .await
         .unwrap_or(Err(CallFailure::Unreachable))
     }
-}
-
-impl Live {
     /// The one running module that lists `capability`, from the daemon's current catalog.
     async fn resolve(&self, capability: &str) -> Result<String, Failure> {
         if !self.attested {
@@ -642,6 +714,7 @@ impl Live {
         module: &str,
         method: &str,
         params: Value,
+        can_wait: bool,
     ) -> Result<Vec<u8>, Failure> {
         let mut options = CallOptions {
             scope: scope.map(SessionScope::selector),
@@ -655,7 +728,9 @@ impl Live {
         }
         if self.spend_check_waits.load(Ordering::Relaxed) {
             let capability = match method {
-                cortexkit_role_budget::VERDICT => Some(limits_word::CONSUMER),
+                cortexkit_role_budget::VERDICT => {
+                    Some(cortexkit_role_budget::LIMITS_KNOWN_CONSUMER)
+                }
                 "route.account_for" => Some(crate::runner::spend_wait::ROUTING_CAPABILITY),
                 _ => None,
             };
@@ -663,6 +738,15 @@ impl Live {
                 options = options
                     .with_consumer_capability(capability)
                     .expect("a static capability");
+                if self.spending_unsettled.load(Ordering::Relaxed)
+                    && (method == cortexkit_role_budget::VERDICT || can_wait)
+                {
+                    options = options
+                        .with_consumer_capability(
+                            cortexkit_role_budget::SPENDING_UNSETTLED_CONSUMER,
+                        )
+                        .expect("a static capability");
+                }
             }
         }
         if self.names_final_refusals || test_names_final_refusals() {

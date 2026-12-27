@@ -6,6 +6,7 @@ use thalamus_harness::ledger::ReceiptState;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SpendAsk<'a> {
     Legacy,
+    GatewaySide,
     Side,
     Main,
     Claude {
@@ -78,6 +79,10 @@ impl Runner {
             .write()
             .unwrap_or_else(|p| p.into_inner());
         relay.set_spend_check_waits(self.takes_spend_check_waits());
+        relay.set_spending_unsettled(
+            self.spending_unsettled
+                .load(std::sync::atomic::Ordering::Relaxed),
+        );
         *routing = Some(relay);
     }
 
@@ -447,7 +452,11 @@ impl Runner {
             },
             true,
             false,
-            SpendAsk::Legacy,
+            if self.takes_spending_unsettled() {
+                SpendAsk::GatewaySide
+            } else {
+                SpendAsk::Legacy
+            },
             crate::routing::TIMEOUT,
             Some(abort),
             |_| true,
@@ -506,6 +515,7 @@ impl Runner {
                         run_id,
                         messages_digest,
                     },
+                    None if self.takes_spending_unsettled() => SpendAsk::GatewaySide,
                     None => SpendAsk::Legacy,
                 },
                 crate::routing::TIMEOUT,
@@ -783,8 +793,9 @@ impl Runner {
         };
         let (relay, run, decision_choice, grant) = (&relay, &run, &decision_choice, &grant);
         let fence = SelectionFence {
+            can_wait: spend_ask != SpendAsk::Legacy,
             revision: run.spend_revision(),
-            side: spend_ask == SpendAsk::Side,
+            side: matches!(spend_ask, SpendAsk::Side | SpendAsk::GatewaySide),
             held: run.budget_hold.is_some(),
         };
         let protected_side = fence.side && fence.held;
@@ -899,7 +910,13 @@ impl Runner {
                         .await
                 }
             };
-            if spend_ask == SpendAsk::Legacy {
+            if spend_ask == SpendAsk::Legacy
+                && !run
+                    .restart
+                    .as_ref()
+                    .and_then(|restart| restart.unchecked_spend())
+                    .is_some_and(|wait| wait.unsettled.is_some())
+            {
                 relay.remember_selection(
                     session,
                     &run.run_id,
@@ -938,6 +955,22 @@ impl Runner {
             return self.apply_routing_spend_denial(session, run, spend_ask, request_id, selection);
         }
         if let Some(question) = selection.spend_unchecked.take() {
+            if matches!(spend_ask, SpendAsk::Side | SpendAsk::GatewaySide)
+                && question.unsettled.is_some()
+            {
+                return self
+                    .repeat_side_routing(
+                        relay,
+                        session,
+                        run,
+                        provider,
+                        model,
+                        fence,
+                        requested_tier,
+                        question,
+                    )
+                    .await;
+            }
             return self.apply_routing_spend_wait(
                 session, run, spend_ask, request_id, question, selection,
             );
@@ -1111,7 +1144,7 @@ impl Runner {
         run: &RunRecord,
         spend_ask: SpendAsk<'_>,
         request_id: Option<&str>,
-        question: Value,
+        wait: super::spend_wait::RoutingWait,
         selection: crate::routing::Selection,
     ) -> crate::routing::Selection {
         use super::spend_check::{SpendPause, Stop};
@@ -1120,9 +1153,12 @@ impl Runner {
             return selection;
         }
         let pause = SpendPause::Unchecked(UncheckedPause {
-            ask: UncheckedAsk::Routing { question },
+            ask: UncheckedAsk::Routing {
+                question: wait.question,
+            },
             plugin_request_id: request_id.map(str::to_owned),
             deadline_ms: None,
+            unsettled: wait.unsettled,
         });
         let revision = run.spend_revision();
         let outcome = if matches!(spend_ask, SpendAsk::Main | SpendAsk::Claude { .. }) {
@@ -1145,6 +1181,78 @@ impl Runner {
             tracing::warn!(target: "routing", session_ref = session, %error, "could not record the run's unchecked spending limits");
             Stop::RunEnded
         }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn repeat_side_routing(
+        &self,
+        relay: &Arc<crate::routing::Relay>,
+        session: &str,
+        run: &RunRecord,
+        provider: &str,
+        model: &str,
+        fence: SelectionFence,
+        requested_tier: cortexkit_role_llm_runner::service_tier::ServiceTier,
+        wait: super::spend_wait::RoutingWait,
+    ) -> crate::routing::Selection {
+        use super::spend_wait;
+        let refuse = || {
+            let mut answer =
+                crate::routing::Selection::of(Admission::Refused(spend_wait::UNSETTLED.into()));
+            answer.refused = Some(spend_wait::UNSETTLED.into());
+            answer
+        };
+        let Some(unsettled) = wait.unsettled else {
+            return refuse();
+        };
+        let Some(question) = unsettled.repeat(wait.question) else {
+            return refuse();
+        };
+        let until = spend_wait::unsettled_until(tokio::time::Instant::now() + spend_wait::BOUND);
+        let mut retry = unsettled.retry_ms();
+        while let Some(at) = spend_wait::after_unsettled(until, retry).await {
+            let mut answer = Box::pin(relay.select_recorded_until(
+                session,
+                &run.run_id,
+                provider,
+                model,
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+                run.scope.as_ref(),
+                Some(fence),
+                requested_tier,
+                run.refuses_limit,
+                None,
+                Some(&question),
+                true,
+                at,
+                || self.now(),
+            ))
+            .await;
+            if tokio::time::Instant::now() >= until {
+                if let Some(id) = &answer.admission_id {
+                    relay.unused(session, id);
+                }
+                break;
+            }
+            if let Some(repeated) = answer.spend_unchecked.take() {
+                if repeated.invalid() {
+                    break;
+                }
+                if let Some(wait) = repeated.unsettled {
+                    retry = wait.retry_ms();
+                }
+            } else if !answer.unanswered_by_routing()
+                && !matches!(answer.admission, Admission::NoRouter)
+            {
+                return answer;
+            }
+        }
+        refuse()
     }
 
     /// Routing's answer for plugin request `request_id`, asked under the admission id

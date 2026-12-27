@@ -3,12 +3,128 @@ use crate::runner::run_params::RoutedLimits;
 use cortexkit_role_routing::account_continue::ContinueAnswer;
 use rusqlite::{params, Connection};
 
+pub(super) async fn call_account(
+    provider: &dyn Provider,
+    scope: Option<&SessionScope>,
+    module: &str,
+    params: Value,
+    can_wait: bool,
+) -> Result<Value, CallFailure> {
+    if let Some((scope, epochs)) = scope.zip(provider.scope_epochs()) {
+        epochs
+            .open(
+                Some(scope),
+                |failure| *failure == CallFailure::ScopeEnded,
+                |live| {
+                    let params = params.clone();
+                    async move {
+                        provider
+                            .call_account(live.as_ref().or(Some(scope)), module, params, can_wait)
+                            .await
+                    }
+                },
+            )
+            .await
+    } else {
+        provider.call_account(scope, module, params, can_wait).await
+    }
+}
+
+pub(super) async fn retry_unsettled_account(
+    provider: &dyn Provider,
+    scope: Option<&SessionScope>,
+    module: &str,
+    params: Value,
+    first: &Value,
+    until: tokio::time::Instant,
+) -> Result<Value, CallFailure> {
+    use crate::runner::spend_wait;
+    let wait = spend_wait::Unsettled::routing(first);
+    let until = spend_wait::unsettled_until(until);
+    if let Some(question) = wait.repeat(params) {
+        let mut retry = wait.retry_ms();
+        while let Some(at) = spend_wait::after_unsettled(until, retry).await {
+            let reply = tokio::time::timeout_at(
+                at,
+                call_account(provider, scope, module, question.clone(), true),
+            )
+            .await;
+            match reply {
+                Ok(Err(CallFailure::Refused(body))) if spend_wait::invalid_choice(&body) => break,
+                Ok(Err(CallFailure::Refused(body))) if body["code"] == spend_wait::UNSETTLED => {
+                    let wait = spend_wait::Unsettled::routing(&body["detail"]);
+                    if wait.choice().is_none() {
+                        break;
+                    }
+                    retry = wait.retry_ms();
+                }
+                Ok(Err(CallFailure::Refused(body))) if body["code"] == spend_wait::UNAVAILABLE => {}
+                Ok(answer @ (Ok(_) | Err(CallFailure::Refused(_))))
+                    if tokio::time::Instant::now() < until =>
+                {
+                    return answer
+                }
+                _ => {}
+            }
+        }
+    }
+    Err(CallFailure::Refused(json!({"code": spend_wait::UNSETTLED})))
+}
+
+impl Relay {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn select_with_fence_until(
+        self: &Arc<Self>,
+        session: &str,
+        run: &str,
+        provider: &str,
+        model: &str,
+        hold_wait_max_s: Option<u64>,
+        warm_credential: Option<&str>,
+        candidates: Option<&Value>,
+        decision_id: Option<&str>,
+        admission_id: Option<String>,
+        head_scope: bool,
+        scope: Option<&SessionScope>,
+        fence: Option<SelectionFence>,
+        requested_tier: cortexkit_role_llm_runner::service_tier::ServiceTier,
+        refuses_limit: bool,
+        extras: Option<Extras>,
+        deadline: tokio::time::Instant,
+        now: impl Fn() -> u64,
+    ) -> Selection {
+        Box::pin(self.select_recorded_until(
+            session,
+            run,
+            provider,
+            model,
+            hold_wait_max_s,
+            warm_credential,
+            candidates,
+            decision_id,
+            admission_id,
+            head_scope,
+            scope,
+            fence,
+            requested_tier,
+            refuses_limit,
+            extras,
+            None,
+            fence.is_some_and(|fence| fence.can_wait),
+            deadline,
+            now,
+        ))
+        .await
+    }
+}
+
 pub(crate) enum Reasked {
     Denied(Box<cortexkit_role_budget::SpendLimitReached>, Vec<Value>),
     /// Asking again would bring the same answer, so the paused run ends with this error.
     Ended(Box<cortexkit_role_llm_runner::run::RunError>),
     Chosen(Box<ReaskedChoice>),
     Wait,
+    Unsettled(crate::runner::spend_wait::Unsettled),
 }
 
 pub(crate) struct ReaskedChoice {
@@ -131,14 +247,14 @@ impl Relay {
         deadline: tokio::time::Instant,
         until: Option<tokio::time::Instant>,
     ) -> Result<Result<Value, CallFailure>, tokio::time::error::Elapsed> {
-        let ask = |at| {
+        use crate::runner::spend_wait;
+        let ask = |at, question: Value| {
             tokio::time::timeout_at(
                 at,
-                self.provider
-                    .call(module, "route.account_for", params.clone()),
+                call_account(self.provider.as_ref(), None, module, question, true),
             )
         };
-        let first = ask(deadline).await?;
+        let mut first = ask(deadline, params.clone()).await?;
         let unchecked = |answer: &Result<Value, CallFailure>| {
             matches!(answer,
             Err(CallFailure::Refused(body)) if body["code"] == crate::runner::spend_wait::UNAVAILABLE)
@@ -148,21 +264,38 @@ impl Relay {
                 (until, self.runner.get().and_then(std::sync::Weak::upgrade))
             {
                 if let Some(answer) = runner
-                    .retry_spend_check(session, until, |at| async move {
-                        let answer = ask(at).await.ok()?;
-                        (matches!(&answer, Ok(_) | Err(CallFailure::Refused(_)))
-                            && !unchecked(&answer))
-                        .then_some(answer)
+                    .retry_spend_check(session, until, |at| {
+                        let question = params.clone();
+                        async move {
+                            let answer = ask(at, question).await.ok()?;
+                            (matches!(&answer, Ok(_) | Err(CallFailure::Refused(_)))
+                                && !unchecked(&answer))
+                            .then_some(answer)
+                        }
                     })
                     .await
                 {
-                    return Ok(answer);
+                    first = answer;
                 }
+            }
+        }
+        if let (Some(until), Err(CallFailure::Refused(body))) = (until, &first) {
+            if self.takes_spending_unsettled() && body["code"] == spend_wait::UNSETTLED {
+                return Ok(retry_unsettled_account(
+                    self.provider.as_ref(),
+                    None,
+                    module,
+                    params,
+                    &body["detail"],
+                    until,
+                )
+                .await);
             }
         }
         Ok(first)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn reask_spend_routing(
         self: &Arc<Self>,
         session: &str,
@@ -170,8 +303,17 @@ impl Relay {
         scope: Option<&SessionScope>,
         (provider, model): (&str, &str),
         question: Value,
+        unsettled: Option<&crate::runner::spend_wait::Unsettled>,
         now: impl Fn() -> u64,
     ) -> Option<Reasked> {
+        use crate::runner::spend_wait;
+        let repeated = match unsettled {
+            Some(wait) => match wait.repeat(question.clone()) {
+                Some(repeated) => repeated,
+                None => return Some(Reasked::Ended(Box::new(spend_wait::error(true)))),
+            },
+            None => question.clone(),
+        };
         let continuation = if question["mode"] == "continue" {
             Some(question["selection_id"].as_str()?.to_owned())
         } else {
@@ -192,14 +334,7 @@ impl Relay {
                     false,
                 );
             }
-            let answer = call(
-                self.provider.as_ref(),
-                scope,
-                &module,
-                "route.account_for",
-                question.clone(),
-            )
-            .await;
+            let answer = call_account(self.provider.as_ref(), scope, &module, repeated, true).await;
             if answer.is_ok()
                 || matches!(&answer, Err(CallFailure::Refused(body)) if body["code"].is_string())
             {
@@ -238,6 +373,18 @@ impl Relay {
         let answer = match answer {
             Ok(answer) => answer,
             Err(CallFailure::Refused(body)) => {
+                let new = (body["code"] == spend_wait::UNSETTLED
+                    && (unsettled.is_some() || self.takes_spending_unsettled()))
+                .then(|| spend_wait::Unsettled::routing(&body["detail"]));
+                if new.is_some() || (unsettled.is_some() && spend_wait::invalid_choice(&body)) {
+                    if let Some(pending) = pending.take() {
+                        pending.finish(true, false).await;
+                    }
+                    return Some(match new.filter(|wait| wait.choice().is_some()) {
+                        Some(wait) => Reasked::Unsettled(wait),
+                        None => Reasked::Ended(Box::new(spend_wait::error(true))),
+                    });
+                }
                 if self.spend_check_waits.load(Ordering::Relaxed)
                     && body["code"] == crate::runner::spend_wait::UNAVAILABLE
                 {
@@ -370,5 +517,44 @@ impl Relay {
                 .remove(&admitted.id);
         }
         Ok(installed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn spending_unsettled_continuation_repeats_its_selection_id_and_first_choice() {
+        use crate::runner::spend_wait::{Unsettled, UNSETTLED};
+        let provider = crate::routing::tests::Fake::new();
+        let relay = Relay::new(provider.clone());
+        relay.set_spend_check_waits(true);
+        relay.set_spending_unsettled(true);
+        let first = Unsettled::routing(&json!({"choice":"first-pin","retry_after_ms":250}));
+        let original = json!({"mode":"continue", "admission_id":"admission",
+            "selection_id":"selection", "exhausted":{"account":"a", "credential_id":"c"}});
+        *provider.answer.lock().unwrap() = Err(json!({"code":UNSETTLED,
+            "detail":{"choice":"different-pin","retry_after_ms":250}}));
+        for _ in 0..2 {
+            let result = relay
+                .reask_spend_routing(
+                    "session",
+                    "run",
+                    None,
+                    ("anthropic", "opus"),
+                    original.clone(),
+                    Some(&first),
+                    || 0,
+                )
+                .await;
+            assert!(matches!(result, Some(Reasked::Unsettled(_))));
+        }
+        let mut repeated = original;
+        repeated["choice"] = json!("first-pin");
+        assert_eq!(
+            provider.account_requests(),
+            vec![repeated.clone(), repeated]
+        );
     }
 }

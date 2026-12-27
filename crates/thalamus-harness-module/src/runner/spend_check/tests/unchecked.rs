@@ -290,6 +290,64 @@ async fn spend_check_a_long_outage_ends_a_gateways_request() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn spending_unsettled_a_kept_step_needs_a_new_allow_before_its_deadline() {
+    use crate::runner::spend_check::Answer;
+
+    for (catalog, deadline_passes) in [
+        (BudgetCatalog::Away, false),
+        (BudgetCatalog::NotOffered, false),
+        (BudgetCatalog::NotOffered, true),
+    ] {
+        let (rig, later) = unchecked_step().await;
+        rig.f.runner.set_spending_unsettled(true);
+        *rig.fake.verdict_reply.lock().unwrap() =
+            Ok(json!({"decision":"wait", "retry_after_ms":250}));
+        let check = rig
+            .f
+            .runner
+            .check_claude_spend(&rig.session, &rig.run, &later, Some("key-a"));
+        let advance = async {
+            settle(&rig, || rig.stored().is_spend_paused()).await;
+            *rig.fake.budget_catalog.lock().unwrap() = catalog;
+            *rig.fake.verdict_reply.lock().unwrap() = Err(CallFailure::Unreachable);
+            rig.f.clock.fetch_add(250, SeqCst);
+            rig.f.runner.schedule_spend_reask(&rig.session).unwrap();
+            // Let the re-ask finish before returning an allow. A premature grant would
+            // have removed the pause and woken the gateway while the owner was absent.
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            assert!(
+                rig.stored().is_spend_paused(),
+                "silence cannot grant the step: {catalog:?}"
+            );
+            *rig.fake.verdict_reply.lock().unwrap() =
+                Ok(json!({"decision":"allow","limits":"set"}));
+            if deadline_passes {
+                rig.f.clock.fetch_add(29_750, SeqCst);
+                rig.f.runner.schedule_spend_reask(&rig.session).unwrap();
+                assert_eq!(
+                    rig.stored().error.as_ref().unwrap()["provider_code"],
+                    "spending_unsettled"
+                );
+            } else {
+                tracker_allows(&rig).await;
+            }
+        };
+        let (answer, ()) = tokio::join!(check, advance);
+        if deadline_passes {
+            assert!(
+                !matches!(answer, Answer::Forward { .. }),
+                "expired request forwarded"
+            );
+        } else {
+            assert!(
+                matches!(answer, Answer::Forward { .. }),
+                "fresh allowance was not used"
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn spend_check_a_request_closed_during_an_outage_leaves_the_run_to_its_resume() {
     let (rig, later) = unchecked_step().await;
     {

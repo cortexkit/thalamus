@@ -40,6 +40,14 @@ impl Runner {
             VerdictRequest::new(&admission_id, Kind::Model, 0).with_credential_id(credential_id);
         question.agent_id = run.scope.as_ref().and(run.agent_id.clone());
         let question = Question::Priced(question);
+        if run
+            .restart
+            .as_ref()
+            .and_then(|restart| restart.spend_grant())
+            .is_some_and(|grant| grant.permits_unheld(step, &question))
+        {
+            return Ok(None);
+        }
         let answer = relay
             .budget_verdict(
                 run.scope.as_ref(),
@@ -49,6 +57,12 @@ impl Runner {
                 deadline,
             )
             .await;
+        let unsettled = match &answer {
+            BudgetAnswer::Unsettled { retry_pause } => {
+                Some(spend_wait::Unsettled::owner(*retry_pause))
+            }
+            _ => None,
+        };
         let denial = match answer {
             BudgetAnswer::Verdict(Verdict::Allow {
                 hold_id: Some(hold_id),
@@ -70,7 +84,7 @@ impl Runner {
                 BudgetDenial::Pending,
                 SpendLimitReached::new(limit).with_card_id(card_id),
             )),
-            BudgetAnswer::Wait => None,
+            BudgetAnswer::Wait | BudgetAnswer::Unsettled { .. } => None,
             BudgetAnswer::Verdict(_) | BudgetAnswer::GoOn => {
                 return self
                     .store
@@ -120,6 +134,7 @@ impl Runner {
                         },
                         plugin_request_id,
                         deadline_ms: None,
+                        unsettled,
                     }),
                 };
                 Ok(Err(self.record_spend_denial_in(tx, &mut run, pause)?))

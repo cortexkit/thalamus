@@ -313,16 +313,33 @@ impl Runner {
         until: Instant,
     ) -> Result<BudgetAnswer, Refusal> {
         let ask = |deadline| relay.budget_verdict(scope, &flight.run_id, question, true, deadline);
-        let answer = ask(first).await;
-        if !matches!(answer, BudgetAnswer::Wait) {
-            return Ok(answer);
+        let mut answer = ask(first).await;
+        if matches!(answer, BudgetAnswer::Wait) {
+            answer = self
+                .retry_spend_check(&flight.session_ref, until, |deadline| async move {
+                    let answer = ask(deadline).await;
+                    (!matches!(answer, BudgetAnswer::Wait)).then_some(answer)
+                })
+                .await
+                .ok_or_else(|| spend_wait::refusal(false))?;
         }
-        self.retry_spend_check(&flight.session_ref, until, |deadline| async move {
-            let answer = ask(deadline).await;
-            (!matches!(answer, BudgetAnswer::Wait)).then_some(answer)
-        })
-        .await
-        .ok_or_else(spend_wait::refusal)
+        let BudgetAnswer::Unsettled { retry_pause } = answer else {
+            return Ok(answer);
+        };
+        let until = spend_wait::unsettled_until(until);
+        let mut retry_ms = retry_pause.as_millis() as u64;
+        while let Some(deadline) = spend_wait::after_unsettled(until, retry_ms).await {
+            let answer = tokio::time::timeout_at(until, ask(deadline)).await;
+            match answer {
+                Ok(BudgetAnswer::Unsettled { retry_pause }) => {
+                    retry_ms = retry_pause.as_millis() as u64
+                }
+                Ok(BudgetAnswer::Wait | BudgetAnswer::GoOn) => {}
+                Ok(answer) if Instant::now() < until => return Ok(answer),
+                _ => break,
+            }
+        }
+        Err(spend_wait::refusal(true))
     }
 }
 
@@ -335,7 +352,8 @@ fn fork_verdict(
         BudgetAnswer::Verdict(Verdict::Pending { limit, card_id, .. }) => {
             SpendLimitReached::new(limit).with_card_id(card_id)
         }
-        BudgetAnswer::Wait => return Err(spend_wait::refusal()),
+        BudgetAnswer::Wait => return Err(spend_wait::refusal(false)),
+        BudgetAnswer::Unsettled { .. } => return Err(spend_wait::refusal(true)),
         BudgetAnswer::Verdict(_) | BudgetAnswer::GoOn => return Ok(hold),
     };
     Err(Refusal::new(

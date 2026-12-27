@@ -473,7 +473,7 @@ impl Runner {
         }
         let unchecked = flight
             .refusal()
-            .filter(|refusal| refusal.code == crate::runner::spend_wait::UNAVAILABLE);
+            .filter(|refusal| crate::runner::spend_wait::is_wait_error(&refusal.code));
         let outcome = match unchecked {
             // A host may only report a failed turn. If nothing was sent, answer
             // with the refusal so the caller can retry the same question.
@@ -965,7 +965,7 @@ impl Runner {
         }
         if let Some(refusal) = flight.refusal().filter(|refusal| {
             spending::is_budget_refusal(refusal)
-                || refusal.code == crate::runner::spend_wait::UNAVAILABLE
+                || crate::runner::spend_wait::is_wait_error(&refusal.code)
         }) {
             return json!({"managed": true, "refused": refusal.code, "detail": refusal.detail});
         }
@@ -1272,9 +1272,11 @@ impl Runner {
             }
             crate::routing::ForkAdmission::Refused(error) => {
                 let code = error["code"].as_str().unwrap_or_default();
-                if self.takes_spend_check_waits() && code == crate::runner::spend_wait::UNAVAILABLE
+                if self.takes_spend_check_waits() && crate::runner::spend_wait::is_wait_error(code)
                 {
-                    return Err(crate::runner::spend_wait::refusal());
+                    return Err(crate::runner::spend_wait::refusal(
+                        code == crate::runner::spend_wait::UNSETTLED,
+                    ));
                 }
                 tracing::warn!(target: "runner", fork = %flight.fork_id, routing_code = %code,
                     account = %account_id, "routing refused the head's account to a fork");

@@ -1,0 +1,114 @@
+[
+  {
+    "case": "cold",
+    "consumer_capabilities": [
+      "spending-unsettled/v1",
+      "limits-known/v1",
+      "open-spend-limit/v1"
+    ],
+    "reply": "{\"result\":{\"decision\":\"wait\",\"retry_after_ms\":1000}}",
+    "request": "{\"method\":\"budget.verdict\",\"params\":{\"credential_id\":\"key-a\",\"est_cost_nanos\":805120000,\"kind\":\"model\",\"request_id\":\"placement\",\"strict_placement\":true}}"
+  },
+  {
+    "case": "legacy-cold",
+    "consumer_capabilities": [
+      "limits-known/v1",
+      "open-spend-limit/v1"
+    ],
+    "reply": "{\"result\":{\"decision\":\"refuse\",\"limit\":{\"limit_nanos\":5000000000,\"period\":\"day\",\"resets_at_ms\":1798416000000,\"scope\":\"overall\",\"spent_nanos\":0}}}",
+    "request": "{\"method\":\"budget.verdict\",\"params\":{\"credential_id\":\"key-a\",\"est_cost_nanos\":805120000,\"kind\":\"model\",\"request_id\":\"placement\",\"strict_placement\":true}}"
+  },
+  {
+    "case": "wait-only-cold",
+    "consumer_capabilities": [
+      "spending-unsettled/v1"
+    ],
+    "reply": "{\"result\":{\"decision\":\"wait\",\"retry_after_ms\":1000}}",
+    "request": "{\"method\":\"budget.verdict\",\"params\":{\"credential_id\":\"key-a\",\"est_cost_nanos\":805120000,\"kind\":\"model\",\"request_id\":\"placement\",\"strict_placement\":true}}"
+  },
+  {
+    "case": "future-cold",
+    "consumer_capabilities": [
+      "spending-unsettled/v10"
+    ],
+    "reply": "{\"result\":{\"decision\":\"refuse\",\"limit\":{\"limit_nanos\":5000000000,\"period\":\"day\",\"resets_at_ms\":1798416000000,\"scope\":\"overall\",\"spent_nanos\":0}}}",
+    "request": "{\"method\":\"budget.verdict\",\"params\":{\"credential_id\":\"key-a\",\"est_cost_nanos\":805120000,\"kind\":\"model\",\"request_id\":\"placement\",\"strict_placement\":true}}"
+  },
+  {
+    "case": "repeat-cold",
+    "consumer_capabilities": [
+      "spending-unsettled/v1",
+      "limits-known/v1",
+      "open-spend-limit/v1"
+    ],
+    "reply": "{\"result\":{\"decision\":\"wait\",\"retry_after_ms\":1000}}",
+    "request": "{\"method\":\"budget.verdict\",\"params\":{\"credential_id\":\"key-a\",\"est_cost_nanos\":805120000,\"kind\":\"model\",\"request_id\":\"placement\",\"strict_placement\":true}}"
+  },
+  {
+    "case": "settled",
+    "consumer_capabilities": [
+      "spending-unsettled/v1",
+      "limits-known/v1",
+      "open-spend-limit/v1"
+    ],
+    "reply": "{\"result\":{\"decision\":\"allow\",\"hold_expires_at_ms\":1798387954981,\"hold_id\":\"hold-1a2b82afde5-0\",\"limits\":\"set\"}}",
+    "request": "{\"method\":\"budget.verdict\",\"params\":{\"credential_id\":\"key-a\",\"est_cost_nanos\":805120000,\"kind\":\"model\",\"request_id\":\"placement\",\"strict_placement\":true}}"
+  },
+  {
+    "case": "wait-only-replay",
+    "consumer_capabilities": [
+      "spending-unsettled/v1"
+    ],
+    "reply": "{\"result\":{\"decision\":\"allow\",\"hold_expires_at_ms\":1798387954981,\"hold_id\":\"hold-1a2b82afde5-0\"}}",
+    "request": "{\"method\":\"budget.verdict\",\"params\":{\"credential_id\":\"key-a\",\"est_cost_nanos\":805120000,\"kind\":\"model\",\"request_id\":\"placement\",\"strict_placement\":true}}"
+  },
+  {
+    "case": "changed-key",
+    "consumer_capabilities": [
+      "spending-unsettled/v1",
+      "limits-known/v1",
+      "open-spend-limit/v1"
+    ],
+    "reply": "{\"result\":{\"decision\":\"placement_mismatch\"}}",
+    "request": "{\"method\":\"budget.verdict\",\"params\":{\"credential_id\":\"key-b\",\"est_cost_nanos\":805120000,\"kind\":\"model\",\"request_id\":\"placement\",\"strict_placement\":true}}"
+  },
+  {
+    "case": "changed-amount",
+    "consumer_capabilities": [
+      "spending-unsettled/v1",
+      "limits-known/v1",
+      "open-spend-limit/v1"
+    ],
+    "reply": "{\"result\":{\"decision\":\"placement_mismatch\"}}",
+    "request": "{\"method\":\"budget.verdict\",\"params\":{\"credential_id\":\"key-a\",\"est_cost_nanos\":805120001,\"kind\":\"model\",\"request_id\":\"placement\",\"strict_placement\":true}}"
+  },
+  {
+    "case": "true-limit",
+    "consumer_capabilities": [
+      "spending-unsettled/v1",
+      "limits-known/v1",
+      "open-spend-limit/v1"
+    ],
+    "reply": "{\"result\":{\"decision\":\"refuse\",\"limit\":{\"held_nanos\":805120000,\"limit_nanos\":5000000000,\"period\":\"day\",\"resets_at_ms\":1798416000000,\"scope\":\"overall\",\"spent_nanos\":805120000}}}",
+    "request": "{\"method\":\"budget.verdict\",\"params\":{\"credential_id\":\"key-a\",\"est_cost_nanos\":4194880001,\"kind\":\"model\",\"request_id\":\"second\",\"strict_placement\":true}}"
+  },
+  {
+    "case": "legacy-limit",
+    "consumer_capabilities": [
+      "limits-known/v1",
+      "open-spend-limit/v1"
+    ],
+    "reply": "{\"result\":{\"decision\":\"refuse\",\"limit\":{\"held_nanos\":805120000,\"limit_nanos\":5000000000,\"period\":\"day\",\"resets_at_ms\":1798416000000,\"scope\":\"overall\",\"spent_nanos\":805120000}}}",
+    "request": "{\"method\":\"budget.verdict\",\"params\":{\"credential_id\":\"key-a\",\"est_cost_nanos\":4194880001,\"kind\":\"model\",\"request_id\":\"second\",\"strict_placement\":true}}"
+  },
+  {
+    "case": "repeat-settled",
+    "consumer_capabilities": [
+      "spending-unsettled/v1",
+      "limits-known/v1",
+      "open-spend-limit/v1"
+    ],
+    "reply": "{\"result\":{\"decision\":\"allow\",\"hold_expires_at_ms\":1798387954981,\"hold_id\":\"hold-1a2b82afde5-0\",\"limits\":\"set\"}}",
+    "request": "{\"method\":\"budget.verdict\",\"params\":{\"credential_id\":\"key-a\",\"est_cost_nanos\":805120000,\"kind\":\"model\",\"request_id\":\"placement\",\"strict_placement\":true}}"
+  }
+]
