@@ -6,7 +6,7 @@ use crate::{
         fork::ForkRecord,
         stand_in::owner,
         test_fakes::{FakeProvider, ProviderHandle},
-        Binding, RunRecord, SendRecord, SessionRecord,
+        Binding, RunRecord, SessionRecord,
     },
 };
 use subc_protocol::scope::ScopeKind;
@@ -295,7 +295,7 @@ async fn opencode2_existing_send_is_recorded_and_its_run_names_machine_configura
     // The existing host-unavailable wait still applies to already accepted sends. This one
     // is the chat's first, so what the host can't start for is the read of its history.
     let waits = || {
-        let send: SendRecord = rig
+        let send: crate::runner::SendRecord = rig
             .runner
             .store_for_test()
             .read(&reference, |tx| tx.send(&send_id))

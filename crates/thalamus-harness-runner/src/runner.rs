@@ -3819,7 +3819,7 @@ impl Runner {
         drop(self.send_gate(reference).await);
     }
 
-    #[cfg(all(any(test, feature = "test-seams"), unix))]
+    #[cfg(any(test, feature = "test-seams"))]
     pub async fn observe_for_test(&self, reference: &str) {
         self.observe(reference).await;
     }
