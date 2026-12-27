@@ -796,6 +796,25 @@ impl Runner {
                 selection.admission_id = Some(admission_id.clone());
                 return selection;
             }
+            if let (
+                Some(super::spend_resume::Grant::Verdict { question, .. }),
+                Some(hold),
+                None,
+                true,
+            ) = (grant, &run.budget_hold, continuation, reuse_enabled)
+            {
+                if let Some(selection) = question.credential_id().and_then(|credential| {
+                    relay.allowed_choice(
+                        session,
+                        &run.run_id,
+                        &hold.admission_id,
+                        credential,
+                        candidates,
+                    )
+                }) {
+                    return selection;
+                }
+            }
             if let Some((choice, id)) = decision_choice {
                 let mut selection = Selection::of(Admission::Chosen(choice.clone()));
                 selection.admission_id = Some(id.clone());

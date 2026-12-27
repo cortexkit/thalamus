@@ -1943,6 +1943,40 @@ impl Relay {
             .reusable
             .get(&(provider.to_owned(), model.to_owned()))?;
         let admitted = record.held.iter_mut().find(|a| a.id == *id)?;
+        self.hand_out(session, admitted, candidates)
+    }
+
+    /// The admission that `hold_admission` names, for a step that the person allowed on the hold
+    /// placed for it. [`Self::reuse_choice`] forgets the run's choice with a restart of the
+    /// runner. A new question would place another hold, and the person would be asked again
+    /// for the step they have just allowed.
+    pub(crate) fn allowed_choice(
+        &self,
+        session: &str,
+        run: &str,
+        hold_admission: &str,
+        credential_id: &str,
+        candidates: Option<&Value>,
+    ) -> Option<Selection> {
+        let mut admissions = self.admissions.lock().unwrap_or_else(|p| p.into_inner());
+        let record = admissions.get_mut(&(session.to_owned(), run.to_owned()))?;
+        let admitted = record.held.iter_mut().find(|a| {
+            !a.side && a.id == hold_admission && a.account.credential_id == credential_id
+        })?;
+        if admitted.chosen_at == 0 {
+            // Read back after a restart. What the provider says from here on is about a
+            // request that goes out now.
+            admitted.chosen_at = crate::now().0;
+        }
+        self.hand_out(session, admitted, candidates)
+    }
+
+    fn hand_out(
+        &self,
+        session: &str,
+        admitted: &mut Admitted,
+        candidates: Option<&Value>,
+    ) -> Option<Selection> {
         if candidates.is_some_and(|view| {
             !view["accounts"].as_array().is_some_and(|accounts| {
                 accounts.iter().any(|account| {
@@ -1961,7 +1995,7 @@ impl Relay {
             .unwrap_or_else(|p| p.into_inner())
             .insert(session.to_owned(), admitted.clone());
         let mut selection = Selection::of(Admission::Chosen(admitted.account.clone()));
-        selection.admission_id = Some(id.clone());
+        selection.admission_id = Some(admitted.id.clone());
         Some(selection)
     }
 

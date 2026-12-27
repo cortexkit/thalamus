@@ -150,6 +150,52 @@ async fn spend_reask_verdict_is_single_flight_and_grant_keeps_the_ordinal() {
     assert!(rig.f.runner.store.next_budget_release().unwrap().is_none());
 }
 
+/// The person allowed the step for the account that the run's hold is for. After a restart of the
+/// runner, routing isn't asked for one again: its answer would need another hold and, at a
+/// limit, another yes.
+#[tokio::test(start_paused = true)]
+async fn spend_reask_an_allowed_step_keeps_its_account_over_a_restart() {
+    for harness in [host::OPENCODE2, host::PI] {
+        let mut owner = stand_in::owner();
+        owner.identity.harness = harness.into();
+        let mut rig = Rig::start(owner, false, true).await;
+        rig.f.host.restart_waits_for_step.store(true, SeqCst);
+        durable_relay(&rig, true);
+        rig.pause().await;
+        let asked = rig.fake.account_requests().len();
+
+        rig.restart(true);
+        durable_relay(&rig, true);
+        // Whatever routing would say now, it says about a new placement.
+        select(&rig.fake, "b", Some("hold-b"));
+        *rig.fake.verdict_reply.lock().unwrap() = Ok(json!({"decision":"allow"}));
+        rig.f.clock.fetch_add(30_000, SeqCst);
+        wake(&rig);
+        settle(&rig, || !rig.stored().is_spend_paused()).await;
+        trigger(&rig).await;
+        rig.f
+            .runner
+            .confirm_restart_step(&rig.session, &[&trigger_id(&rig)])
+            .await
+            .unwrap();
+        let resumed = rig.main("replay").await;
+        assert_eq!(
+            resumed["choice"]["credential_id"], "key-a",
+            "{harness}: {resumed}"
+        );
+        assert_eq!(rig.fake.account_requests().len(), asked, "{harness}");
+        assert_eq!(rig.stored().budget_hold.unwrap().hold_id, "hold-a");
+        // The turn's next step is on the same account, too.
+        rig.counted("step-two");
+        let next = rig.main("three").await;
+        assert_eq!(
+            next["choice"]["credential_id"], "key-a",
+            "{harness}: {next}"
+        );
+        assert_eq!(rig.fake.account_requests().len(), asked, "{harness}");
+    }
+}
+
 /// The owner keeps the hold that an open card names, also past its time. Another hold would
 /// leave the card without its target, so the paused step looks first and asks on what it finds.
 #[tokio::test(start_paused = true)]
