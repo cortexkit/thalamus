@@ -850,21 +850,58 @@ async fn renewed_sign_in_does_not_start_a_turn_while_stop_all_runs() {
     assert_eq!(rig.given(), ["first", "second"]);
 }
 
+/// The rules that are served only once they are switched on: each harness's description names
+/// them exactly then. `thalamus-new-rules-describe-v1` holds the descriptions with all of them.
 #[tokio::test]
-async fn the_switch_controls_discovery_for_every_host() {
+async fn the_switches_control_discovery_for_every_host() {
+    const NEW: [&str; 4] = [
+        "wait_for_account",
+        "session_hold",
+        "on_spend_limit",
+        "turn_end_stamp",
+    ];
+    let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../thalamus-harness-module/test-vectors/thalamus-new-rules-describe-v1");
     for (harness, held) in EVERY {
         let rig = Rig::new(harness, held).await;
-        rig.f.runner.set_plan_waits(false);
+        let runner = &rig.f.runner;
+        runner.set_plan_waits(false);
         let before = rig.call("role.describe", json!({})).await;
-        rig.f.runner.set_plan_waits(true);
-        let mut switched = rig.call("role.describe", json!({})).await;
-        let groups = switched["capabilities"].as_array_mut().unwrap();
-        let at = groups
-            .iter()
-            .position(|group| group == "wait_for_account")
-            .expect(harness);
-        groups.remove(at);
-        assert_eq!(switched, before, "{harness} {held}");
+        for name in NEW {
+            assert!(!before.to_string().contains(name), "{harness} {name}");
+        }
+        runner.set_plan_waits(true);
+        runner.set_session_holds(true);
+        runner.set_spend_limit_refusals(true);
+        runner.set_turn_end_stamps(true);
+        let switched = rig.call("role.describe", json!({})).await;
+        cortexkit_role_llm_runner::describe::check_describe(&switched).unwrap();
+        let mut rest = switched.clone();
+        let take = |list: &mut Value, name: &str| {
+            let list = list.as_array_mut().unwrap();
+            let at = list.iter().position(|item| item == name).expect(name);
+            list.remove(at);
+        };
+        for name in NEW {
+            take(&mut rest["capabilities"], name);
+        }
+        take(&mut rest["majors"][0]["ops"], "session.hold");
+        assert_eq!(rest, before, "{harness} {held}");
+        if (harness, held) == (OPENCODE2, true) {
+            continue; // The same description as without a holder.
+        }
+        let recorded = serde_json::to_string_pretty(&switched).unwrap() + "\n";
+        let file = folder.join(format!("{harness}.json"));
+        if std::env::var_os("THALAMUS_RECORD_NEW_RULES").is_some() {
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(file, recorded).unwrap();
+        } else {
+            assert_eq!(
+                recorded,
+                std::fs::read_to_string(file).unwrap(),
+                "{harness}"
+            );
+        }
     }
 }
 

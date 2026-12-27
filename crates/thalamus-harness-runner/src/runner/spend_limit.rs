@@ -29,14 +29,15 @@ pub(super) fn requested(send: &Map<String, Value>) -> Result<bool, Refusal> {
 
 impl Runner {
     pub(super) fn check_on_spend_limit(&self, send: &Map<String, Value>) -> Result<(), Refusal> {
-        if send.contains_key(FIELD)
-            && !self
-                .spend_limit_refusals
-                .load(std::sync::atomic::Ordering::Relaxed)
-        {
+        if send.contains_key(FIELD) && !self.takes_spend_limit_refusals() {
             return Err(Refusal::invalid(FIELD));
         }
         requested(send).map(|_| ())
+    }
+
+    pub(super) fn takes_spend_limit_refusals(&self) -> bool {
+        self.spend_limit_refusals
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn set_spend_limit_refusals(&self, on: bool) {

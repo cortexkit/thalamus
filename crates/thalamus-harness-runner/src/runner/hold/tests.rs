@@ -89,9 +89,20 @@ fn stored_id(id: &str) -> String {
 }
 
 #[tokio::test]
-async fn hold_admission_is_owner_only_and_discovery_is_unchanged() {
+async fn hold_admission_is_owner_only_and_discovery_follows_the_switch() {
     let chat = Chat::new(host::PI).await;
-    let before = chat.call("role.describe", json!({})).await;
+    let named = |describe: Value| {
+        let has = |list: &Value, name: &str| {
+            let list = list.as_array().unwrap();
+            list.iter().any(|entry| entry == name)
+        };
+        (
+            has(&describe["capabilities"], "session_hold"),
+            has(&describe["majors"][0]["ops"], OP),
+        )
+    };
+    let describe = chat.call("role.describe", json!({})).await;
+    assert_eq!(named(describe), (false, false));
     let request = json!({"on":true,"rev":1});
     let refused = chat
         .f
@@ -100,7 +111,8 @@ async fn hold_admission_is_owner_only_and_discovery_is_unchanged() {
         .unwrap_err();
     assert_eq!(refused.detail, Some(json!({"field":"method"})));
     chat.f.runner.set_session_holds(true);
-    assert_eq!(chat.call("role.describe", json!({})).await, before);
+    let describe = chat.call("role.describe", json!({})).await;
+    assert_eq!(named(describe), (true, true));
 
     let mut other = binding_as("other");
     other.identity = chat.owner.identity.clone();

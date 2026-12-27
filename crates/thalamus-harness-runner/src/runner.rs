@@ -3443,6 +3443,31 @@ impl Runner {
         self.read_retries.health()
     }
 
+    /// Rules that a build serves only once they are switched on are named only then, so an
+    /// owner never sends a member that would be refused.
+    fn describe_switched_rules(&self, harness: &str, mut description: Value) -> Value {
+        if !self.hosts.contains_key(harness) {
+            return description;
+        }
+        for (served, group) in [
+            (self.takes_plan_waits(), groups::WAIT_FOR_ACCOUNT),
+            (self.takes_session_holds(), groups::SESSION_HOLD),
+            (self.takes_spend_limit_refusals(), groups::ON_SPEND_LIMIT),
+            (self.serves_turn_end_stamps(), groups::TURN_END_STAMP),
+        ] {
+            if served {
+                description = with_group(description, group);
+            }
+        }
+        if self.takes_session_holds() {
+            description["majors"][0]["ops"]
+                .as_array_mut()
+                .expect("describe ops")
+                .push(json!(hold::OP));
+        }
+        description
+    }
+
     fn describe_restart_survival(&self, binding: &Binding, description: Value) -> Value {
         let description = self.describe_fork_effort(binding.harness(), description);
         // The module's setting must mirror the daemon's: holders cannot keep hosts
@@ -4350,9 +4375,7 @@ impl Runner {
                     if self.serves_sealed_history() {
                         describe_sealed_history(&mut description);
                     }
-                    if self.takes_plan_waits() && self.hosts.contains_key(binding.harness()) {
-                        description = with_group(description, plan_wait::FIELD);
-                    }
+                    description = self.describe_switched_rules(binding.harness(), description);
                     self.serves.describe(&params, &mut description);
                     text(description)
                 };

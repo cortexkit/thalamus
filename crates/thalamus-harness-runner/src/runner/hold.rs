@@ -3,7 +3,6 @@ use super::*;
 use rusqlite::OptionalExtension;
 use thalamus_harness::ledger::Receipt;
 
-// `role.describe` doesn't list the group until its readers take it.
 pub use cortexkit_role_llm_runner::ops::SESSION_HOLD as OP;
 const NOT_OWNER: &str = "not_session_owner";
 const NOT_FOUND: &str = "session_not_found";
