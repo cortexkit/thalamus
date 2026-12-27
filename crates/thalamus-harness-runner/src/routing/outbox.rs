@@ -1,5 +1,5 @@
-//! The routing observation outbox. Every `route.account_observe` the relay sends is
-//! stored here first, keyed by its event id, in one short transaction of its own, and is
+//! The routing outbox. Every `route.account_observe` and `route.account_release`
+//! the relay sends is stored here first, keyed by its event id, and is
 //! deleted after an eligible bus publication is acknowledged or a direct call gets a
 //! definitive answer from routing, including a duplicate answer or refusal. A daemon
 //! refusal does not delete the row. Rows survive a stop or crash; on the next start
@@ -8,7 +8,7 @@
 //! The relay holds only the outbox's oldest rows in memory, at most [`QUEUE_CAPACITY`]
 //! of them, in the order they were stored. Rows stored while that many are held stay in
 //! the store alone and are read back, in order, once the ones held are sent.
-use super::{admissions::Change, Queued, SessionScope, QUEUE_CAPACITY};
+use super::{account_release, admissions::Change, Queued, SessionScope, QUEUE_CAPACITY};
 #[cfg(any(test, feature = "test-seams"))]
 use crate::sqlite_integer::read_u64;
 use crate::Error;
@@ -32,6 +32,10 @@ const REPLY_RETRY_PREFIX: &str = "unreadable_answer_retry:";
 const REPLY_RETRY_FIRST: u64 = 60_000;
 const REPLY_RETRY_MAX: u64 = 60 * REPLY_RETRY_FIRST;
 const REPLY_RETRY_LIFETIME: u64 = 24 * REPLY_RETRY_MAX;
+
+fn retry_pattern() -> String {
+    format!("{REPLY_RETRY_PREFIX}*")
+}
 
 /// Hears the outbox's parked rows for the module's health: a reason naming how many
 /// rows are parked and the event id of the oldest, or `None` once none is.
@@ -214,6 +218,10 @@ pub(super) struct Outbox {
 }
 
 impl Outbox {
+    pub(super) fn store(&self) -> &SqliteStore {
+        &self.store
+    }
+
     /// SQLite operations may block on another store user. The async sender and its
     /// shutdown deadline must remain pollable while that happens.
     pub(super) async fn storage<T: Send + 'static>(
@@ -232,11 +240,12 @@ impl Outbox {
         parked_sink: Option<ParkedSink>,
     ) -> Result<Self, Error> {
         crate::store_schema::migrate_main(&store)?;
-        let (held, parked): (i64, i64) = store.with_read(|connection| {
+        let (held, parked, delayed): (i64, i64, i64) = store.with_read(|connection| {
             connection.query_row(
-                "SELECT count(*), count(parked) FROM harness_runner_routing_outbox",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                "SELECT count(*), count(parked) FILTER (WHERE NOT (kind=?1 AND parked GLOB ?2)),
+                        count(parked) FILTER (WHERE parked GLOB ?2) FROM harness_runner_routing_outbox",
+                params![account_release::KIND, retry_pattern()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
         })?;
         let held = held as u64;
@@ -256,7 +265,7 @@ impl Outbox {
                 stream_ranges: Vec::new(),
                 stream_range_open: false,
                 stream_mode: None,
-                reply_retry_at: (parked > 0).then_some(0),
+                reply_retry_at: (delayed > 0).then_some(0),
             }),
             held: AtomicU64::new(held),
             parked: AtomicU64::new(parked as u64),
@@ -417,7 +426,7 @@ impl Outbox {
                         "SELECT seq,event_id,module,kind,params,parked,stored_at_ms
                      FROM harness_runner_routing_outbox WHERE parked GLOB ?1
                      ORDER BY parked,seq LIMIT 1",
-                        [format!("{REPLY_RETRY_PREFIX}*")],
+                        [retry_pattern()],
                         Row::read,
                     )
                     .optional()
@@ -440,7 +449,8 @@ impl Outbox {
         } else {
             None
         };
-        if delayed.is_none() && pending.rows.is_empty() && pending.spilled {
+        let is_release = |row: &Row| row.observation.kind == account_release::KIND;
+        if delayed.as_ref().is_none_or(is_release) && pending.rows.is_empty() && pending.spilled {
             let after = pending.last_seq;
             let rows: Vec<Row> = self.store.with_read(|connection| {
                 connection
@@ -449,7 +459,7 @@ impl Outbox {
                          WHERE seq>?1 AND (parked IS NULL OR parked NOT GLOB ?3)
                          ORDER BY seq LIMIT ?2",
                     )?
-                    .query_map(params![after, QUEUE_CAPACITY as i64, format!("{REPLY_RETRY_PREFIX}*")], Row::read)?
+                    .query_map(params![after, QUEUE_CAPACITY as i64, retry_pattern()], Row::read)?
                     .collect()
             })?;
             pending.spilled = rows.len() == QUEUE_CAPACITY;
@@ -458,7 +468,12 @@ impl Outbox {
             }
             pending.rows.extend(rows);
         }
-        let Some(mut row) = delayed.or_else(|| pending.rows.front().cloned()) else {
+        // A scheduled release may become due during a restart with older rows
+        // still in the FIFO. Unlike observation retries, it cannot pass them.
+        let front = pending.rows.front();
+        let delayed =
+            delayed.filter(|row| !is_release(row) || front.is_none_or(|first| first.seq > row.seq));
+        let Some(mut row) = delayed.or_else(|| front.cloned()) else {
             return Ok(if pending.closed {
                 Next::Done
             } else {
@@ -469,7 +484,7 @@ impl Outbox {
             });
         };
         drop(pending);
-        if !row.unreadable && row.observation.params["run_id"].is_string() {
+        if !row.unreadable && !is_release(&row) && row.observation.params["run_id"].is_string() {
             row.scope = self
                 .store
                 .with_read(|conn| run_scope(conn, &row.observation))?
@@ -485,10 +500,12 @@ impl Outbox {
     pub(super) fn remove(&self, row: &Row) -> Result<(), Error> {
         let deleted = self.store.with_conn_fenced(|tx| {
             tx.query_row(
-                "DELETE FROM harness_runner_routing_outbox WHERE seq=?1 RETURNING parked IS NOT NULL",
-                [row.seq],
+                "DELETE FROM harness_runner_routing_outbox WHERE seq=?1
+                 RETURNING parked IS NOT NULL AND NOT (kind=?2 AND parked GLOB ?3)",
+                params![row.seq, account_release::KIND, retry_pattern()],
                 |row| row.get::<_, bool>(0),
-            ).optional()
+            )
+            .optional()
         });
         self.pop(row);
         if let Ok(Some(parked)) = deleted {
@@ -523,23 +540,69 @@ impl Outbox {
         );
         let due = (now + delay).min(expires);
         // The fixed-width deadline lets SQLite pick the earliest retry without decoding rows.
+        self.defer(row, due, expires, delay)
+    }
+
+    /// Once the first release has an answer, keep the same row for the one
+    /// release sent after the account question's deadline. A planned delay
+    /// is not an observation delivery failure.
+    pub(super) fn defer_release(
+        &self,
+        row: &Row,
+        due: u64,
+        acknowledged: bool,
+    ) -> Result<(), Error> {
+        let marker = format!("{REPLY_RETRY_PREFIX}{due:020}:{}:0", u64::MAX);
+        self.store.with_conn_fenced(|tx| {
+            tx.execute("UPDATE harness_runner_routing_outbox SET parked=?2,
+                     params=CASE WHEN ?3 THEN json_remove(params,'$.repeat_after_ms') ELSE params END
+                     WHERE seq=?1", params![row.seq, marker, acknowledged])
+        })?;
+        self.track_retry(row, due);
+        Ok(())
+    }
+
+    /// An earlier observation for this run might have been taken out of the
+    /// FIFO because its reply was unreadable. Let that observation retry first.
+    pub(super) fn earlier_reply_retry(&self, row: &Row) -> Result<Option<u64>, Error> {
+        let Some(run) = row.observation.params["run_id"].as_str() else {
+            return Ok(None);
+        };
+        Ok(self.store.with_read(|tx| {
+            tx.query_row("SELECT parked FROM harness_runner_routing_outbox WHERE seq<?1 AND kind<>?2
+                          AND parked GLOB ?3 AND CASE WHEN json_valid(params) THEN json_extract(params,'$.run_id') END=?4
+                          ORDER BY parked,seq LIMIT 1",
+                params![row.seq, account_release::KIND, retry_pattern(), run], |row| row.get::<_, String>(0))
+                .optional().map(|marker| marker.and_then(|marker| {
+                    let (due, _) = marker.strip_prefix(REPLY_RETRY_PREFIX)?.split_once(':')?;
+                    due.parse().ok()
+                }))
+        })?)
+    }
+
+    fn defer(&self, row: &Row, due: u64, expires: u64, delay: u64) -> Result<(), Error> {
         let marker = format!("{REPLY_RETRY_PREFIX}{due:020}:{expires}:{delay}");
         self.mark_parked(row, &marker)?;
+        self.track_retry(row, due);
+        self.report_parked();
+        Ok(())
+    }
+
+    fn track_retry(&self, row: &Row, due: u64) {
         {
             let mut pending = self.lock();
             pending.reply_retry_at = Some(pending.reply_retry_at.map_or(due, |old| old.min(due)));
         }
         self.pop(row);
-        self.report_parked();
-        Ok(())
     }
 
     fn mark_parked(&self, row: &Row, reason: &str) -> Result<(), Error> {
         let marked = self.store.with_conn_fenced(|tx| {
             let was_parked = tx
                 .query_row(
-                    "SELECT parked IS NOT NULL FROM harness_runner_routing_outbox WHERE seq=?1",
-                    [row.seq],
+                    "SELECT parked IS NOT NULL AND NOT (kind=?2 AND parked GLOB ?3)
+                     FROM harness_runner_routing_outbox WHERE seq=?1",
+                    params![row.seq, account_release::KIND, retry_pattern()],
                     |row| row.get::<_, bool>(0),
                 )
                 .optional()?;
@@ -608,10 +671,11 @@ impl Outbox {
                     )?;
                     let advanced = outbox.advanced.load(Ordering::Acquire);
                     for (start, end) in ranges.iter() {
-                        if query.query_row(
-                            params![start, end, advanced, format!("{REPLY_RETRY_PREFIX}*")],
-                            |row| row.get::<_, bool>(0),
-                        )? {
+                        if query
+                            .query_row(params![start, end, advanced, retry_pattern()], |row| {
+                                row.get::<_, bool>(0)
+                            })?
+                        {
                             return Ok(true);
                         }
                     }
@@ -704,8 +768,8 @@ impl Outbox {
             let oldest = connection
                 .query_row(
                     "SELECT event_id, parked FROM harness_runner_routing_outbox \
-                     WHERE parked IS NOT NULL ORDER BY seq LIMIT 1",
-                    [],
+                     WHERE parked IS NOT NULL AND NOT (kind=?1 AND parked GLOB ?2) ORDER BY seq LIMIT 1",
+                    params![account_release::KIND, retry_pattern()],
                     |row| Ok((text(row, 0)?, text(row, 1)?)),
                 )
                 .optional()?;

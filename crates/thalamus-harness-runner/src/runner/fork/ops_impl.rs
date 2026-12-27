@@ -1118,6 +1118,7 @@ impl Runner {
         let answer = relay
             .fork_account_for(crate::routing::ForkAccountRequest {
                 fork_id: &flight.fork_id,
+                run_id: &flight.run_id,
                 head_session: &flight.session_ref,
                 provider: &provider,
                 model: &model,

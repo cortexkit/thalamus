@@ -12,6 +12,7 @@ pub(crate) enum Reasked {
 
 pub(crate) struct ReaskedChoice {
     admitted: Admitted,
+    question: std::cell::Cell<Option<account_release::Question>>,
     continuation: Option<String>,
     pub(crate) hold: Option<PlacedHold>,
     pub(crate) limits: Option<RoutedLimits>,
@@ -60,6 +61,12 @@ impl ReaskedChoice {
         now: u64,
         pause_id: &str,
     ) -> rusqlite::Result<usize> {
+        account_release::forget_admitted(
+            tx,
+            self.admitted.session.as_deref().expect("run has a session"),
+            &self.admitted.run,
+            self.id(),
+        )?;
         self.store_observation(
             tx,
             now,
@@ -102,7 +109,7 @@ impl ReaskedChoice {
 
 impl Relay {
     pub(crate) async fn reask_spend_routing(
-        &self,
+        self: &Arc<Self>,
         session: &str,
         run: &str,
         scope: Option<&SessionScope>,
@@ -115,8 +122,21 @@ impl Relay {
         } else {
             None
         };
-        let answer = tokio::time::timeout(TIMEOUT, async {
+        let id = question["admission_id"].as_str()?;
+        let mut pending = None;
+        let deadline = tokio::time::Instant::now() + TIMEOUT;
+        let answer = tokio::time::timeout_at(deadline, async {
             let module = self.provider.discover().await.ok()?;
+            if continuation.is_none() {
+                pending = account_release::Question::sent(
+                    self,
+                    (session, run),
+                    id,
+                    &module,
+                    deadline,
+                    false,
+                );
+            }
             let answer = call(
                 self.provider.as_ref(),
                 scope,
@@ -125,6 +145,13 @@ impl Relay {
                 question.clone(),
             )
             .await;
+            if answer.is_ok()
+                || matches!(&answer, Err(CallFailure::Refused(body)) if body["code"].is_string())
+            {
+                if let Some(question) = &mut pending {
+                    question.mark_answered();
+                }
+            }
             Some((module, answer))
         })
         .await
@@ -156,11 +183,16 @@ impl Relay {
         let answer = match answer {
             Ok(answer) => answer,
             Err(CallFailure::Refused(body)) => {
-                return denied(body["code"].as_str()?, &body["detail"])
+                if let Some(pending) = pending.take() {
+                    let unanswered = !body["code"].is_string();
+                    let has_card = body["code"] == cortexkit_role_budget::SPEND_LIMIT_REACHED
+                        && body["detail"]["card_id"].is_string();
+                    pending.finish(unanswered || has_card, unanswered).await;
+                }
+                return denied(body["code"].as_str()?, &body["detail"]);
             }
             Err(_) => return None,
         };
-        let id = question["admission_id"].as_str()?;
         let (account, decision_id) = if continuation.is_some() {
             match serde_json::from_value(answer.clone()).ok()? {
                 ContinueAnswer::Hold(hold) => return denied(&hold.routing_code, &hold.detail),
@@ -213,6 +245,7 @@ impl Relay {
         };
         let hold = PlacedHold::from_answer(&answer, id).ok()?;
         Some(Reasked::Chosen(Box::new(ReaskedChoice {
+            question: std::cell::Cell::new(pending),
             admitted: Admitted {
                 id: id.into(),
                 chosen_at: crate::now().0,
@@ -248,6 +281,9 @@ impl Relay {
         let _order = self.order();
         self.store_starts();
         let installed = self.outbox.commit_external(commit)?;
+        if let Some(question) = choice.question.take() {
+            question.admitted();
+        }
         if installed {
             let admitted = &choice.admitted;
             let mut admissions = self.admissions.lock().unwrap_or_else(|p| p.into_inner());

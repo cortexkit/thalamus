@@ -18,6 +18,7 @@ use std::{
     time::Duration,
 };
 
+pub(crate) mod account_release;
 mod admissions;
 mod budget;
 pub use budget::VERDICT_WAIT;
@@ -1417,11 +1418,13 @@ pub struct Relay {
     /// Since when a session's host asks for a step whose run the module doesn't know.
     runless: Mutex<BTreeMap<String, u64>>,
     admissions: Mutex<admissions::ByRun>,
+    in_flight_questions: Mutex<account_release::InFlight>,
     request_reports: Mutex<request_reports::RequestReports>,
     account_reuse: AtomicBool,
     /// Held across every outbox push, so observations are stored in the order they
-    /// were decided. Ordinary selections never take it; continuation offers commit
-    /// their switch under it before replying. Lock order is `order`, then
+    /// were decided. Handing out a fresh admission never takes it; a continuation
+    /// commits its switch under it, and an unresolved question is stored under it.
+    /// Lock order is `order`, then
     /// `admissions`, then `request_reports`/`starts`/`limited`/outbox internals,
     /// never the reverse. Served reports lock `account_events` before reading the
     /// matched admission and drop it before storing the attempt.
@@ -1554,6 +1557,7 @@ impl Relay {
             latest: Mutex::new(open.latest),
             runless: Default::default(),
             admissions: Mutex::new(open.by_run),
+            in_flight_questions: Default::default(),
             request_reports: Default::default(),
             account_reuse: AtomicBool::new(ACCOUNT_REUSE),
             order: Mutex::new(()),
@@ -1576,6 +1580,10 @@ impl Relay {
         }
         for ((session, run), failure) in open.paused {
             relay.run_ended(&session, &run, &failure);
+        }
+        for run in account_release::terminal_runs(&store)? {
+            let _order = relay.order();
+            relay.release_terminal_questions(&run);
         }
         Ok(relay)
     }
@@ -2374,12 +2382,17 @@ impl Relay {
         self.wait_for_prior_observations(session, run, deadline)
             .await;
         let mut spend_denial = None;
+        let mut spend_card = false;
         let mut tier_sent = false;
+        let mut question = None;
         let result = tokio::time::timeout_at(deadline, async {
             let (module, capabilities) = self.provider.target().await.map_err(|why| match why {
                 Undiscovered::NoRouter => AccountForError::NoRouter,
                 Undiscovered::Unavailable => AccountForError::Unavailable,
             })?;
+            let may_release = capabilities
+                .as_ref()
+                .is_none_or(|names| names.contains(account_release::KIND));
             let mut params = json!({
                 "provider":provider,"model":model,"conversation_key":session,"admission_id":id
             });
@@ -2426,6 +2439,16 @@ impl Relay {
                 params["decision_id"] = json!(decision);
             }
             let head_turn = params["head_turn"] == true;
+            if may_release {
+                question = account_release::Question::sent(
+                    self,
+                    (session, run),
+                    &id,
+                    &module,
+                    deadline,
+                    false,
+                );
+            }
             let answer = call(
                 self.provider.as_ref(),
                 scope,
@@ -2435,8 +2458,14 @@ impl Relay {
             )
             .await
             .map_err(CallFailure::into_account_error);
+            if answer.is_ok() {
+                if let Some(question) = &mut question {
+                    question.mark_answered();
+                }
+            }
             if let Err(AccountForError::Refused(body)) = &answer {
                 if body["code"] == cortexkit_role_budget::SPEND_LIMIT_REACHED {
+                    spend_card = body["detail"]["card_id"].is_string();
                     let account_id = self
                         .recorded_choice(session, run, provider, model)
                         .map(|(choice, _)| choice.account_id);
@@ -2457,6 +2486,7 @@ impl Relay {
             Ok(Err(AccountForError::Refused(error))) => error["code"].as_str().map(str::to_owned),
             _ => None,
         };
+        let unanswered = account_release::unanswered(&result);
         let refusal_reason = match &result {
             Ok(Err(AccountForError::Refused(error))) => error["detail"]["reason"]
                 .as_str()
@@ -2647,6 +2677,9 @@ impl Relay {
                         if !list.iter().any(|a| a.id == id) {
                             list.push(admitted);
                         }
+                        if let Some(question) = question.take() {
+                            question.admitted();
+                        }
                         recorded_id = Some(id.clone());
                         ("chosen", &counters.chosen, Admission::Chosen(choice))
                     }
@@ -2744,6 +2777,26 @@ impl Relay {
                 Admission::Unavailable("timeout"),
             ),
         };
+        if let Some(question) = question {
+            if expired || refused.as_deref() == Some("admission_conflict") {
+                question.expired().await;
+            } else {
+                let at_limit = refused.as_deref().is_some_and(|code| {
+                    run_error_code(code)
+                    == cortexkit_role_llm_runner::errors::provider_codes::ACCOUNT_LIMIT_EXHAUSTED
+                });
+                question
+                    .finish(
+                        unanswered
+                            || spend_card
+                            || capacity.is_some()
+                            || at_limit
+                            || outcome == "malformed",
+                        unanswered,
+                    )
+                    .await;
+            }
+        }
         counter.fetch_add(1, Ordering::Relaxed);
         // One line per answer, so a session's moves between accounts can be read back
         // from the log: which account routing gave each request, or why it gave none.
@@ -3696,8 +3749,8 @@ impl Relay {
     /// provider failure or an ordinary rate limit can send `transient_backoff`. A run whose API
     /// key the provider refused sends `credential_refused`, so routing stops handing that
     /// key out to anyone. Then the run's admissions are released as
-    /// [`Relay::run_finished`] does. A run routing admitted nothing for, such as one
-    /// whose host chose its own account, holds no admission and sends nothing.
+    /// [`Relay::run_finished`] does. Separately, a committed terminal run takes back
+    /// its unresolved account questions; a plan pause leaves them open.
     pub(crate) fn run_ended(&self, session: &str, run: &str, end: &RunEnd) {
         self.release(session, run, Some(end));
     }
@@ -3833,6 +3886,7 @@ impl Relay {
                 .unwrap_or_else(|p| p.into_inner())
                 .remove(&admission.id);
         }
+        self.release_terminal_questions(&run_key);
     }
 
     /// Forget a retired session's fork-account pin. Keep last choices for sessions
@@ -4056,6 +4110,20 @@ async fn send_observations(
                 .await
             {
                 tracing::warn!(target: "routing", seq, %error, "could not park an unreadable account observation; the next start reads it again");
+            }
+            continue;
+        }
+        if observation.kind == account_release::KIND {
+            if !account_release::deliver(
+                transport.as_ref(),
+                &outbox,
+                row,
+                &mut backoff,
+                &mut stopping,
+            )
+            .await
+            {
+                return;
             }
             continue;
         }
@@ -4311,6 +4379,7 @@ pub(crate) enum ForkAdmission {
 /// own conversation key and admission id (llm-runner `fork_answer.routing_keys`).
 pub(crate) struct ForkAccountRequest<'a> {
     pub fork_id: &'a str,
+    pub run_id: &'a str,
     pub head_session: &'a str,
     pub provider: &'a str,
     pub model: &'a str,
@@ -4344,11 +4413,17 @@ impl Relay {
     /// known in memory. Otherwise the unchanged `requested_account` hint is sent, and
     /// routing may answer another account: the caller compares before any model call.
     /// `hold_wait_max_s` is 0, since a fork never waits out a held
-    /// account, and no decision or parent conversation is named. Nothing is kept here: a
-    /// fork's admission is released with [`Relay::fork_release`], never by a head's run.
-    pub(crate) async fn fork_account_for(&self, request: ForkAccountRequest<'_>) -> ForkAdmission {
+    /// account, and no decision or parent conversation is named. A fork's admission is
+    /// released with [`Relay::fork_release`], never by a head's run. A refused attempt
+    /// does not wait for selection; it takes back its own unresolved question.
+    pub(crate) async fn fork_account_for(
+        self: &Arc<Self>,
+        request: ForkAccountRequest<'_>,
+    ) -> ForkAdmission {
         let mut fork_of = false;
-        let result = tokio::time::timeout(TIMEOUT, async {
+        let mut question = None;
+        let deadline = tokio::time::Instant::now() + TIMEOUT;
+        let result = tokio::time::timeout_at(deadline, async {
             let (module, mut capabilities) =
                 self.provider.target().await.map_err(|why| match why {
                     Undiscovered::NoRouter => AccountForError::NoRouter,
@@ -4393,6 +4468,19 @@ impl Relay {
                 }
                 fork_of = true;
             }
+            if capabilities
+                .as_ref()
+                .is_none_or(|names| names.contains(account_release::KIND))
+            {
+                question = account_release::Question::sent(
+                    self,
+                    (request.head_session, request.run_id),
+                    request.admission_id,
+                    &module,
+                    deadline,
+                    true,
+                );
+            }
             let answer = self
                 .provider
                 .call(&module, "route.account_for", params)
@@ -4401,6 +4489,7 @@ impl Relay {
             Ok::<_, AccountForError>((module, answer))
         })
         .await;
+        let unanswered = account_release::unanswered(&result);
         let answer = match result {
             Ok(Ok((_, answer))) if !matches_account_answer(&answer, request.admission_id, None) => {
                 ForkAdmission::Unavailable("malformed")
@@ -4449,6 +4538,26 @@ impl Relay {
             ForkAdmission::Unavailable(reason) => reason,
             ForkAdmission::NoRouter => "no_router",
         };
+        if let Some(question) = question {
+            if matches!(answer, ForkAdmission::Admitted(_)) {
+                question.admitted();
+            } else {
+                let refused_with_card = matches!(&answer, ForkAdmission::Refused(body)
+                    if body["code"] == cortexkit_role_budget::SPEND_LIMIT_REACHED
+                        && body["detail"]["card_id"].is_string());
+                question
+                    .finish(
+                        unanswered
+                            || refused_with_card
+                            || matches!(
+                                kind,
+                                "malformed" | "account_hold" | "account_limit_exhausted"
+                            ),
+                        unanswered,
+                    )
+                    .await;
+            }
+        }
         if matches!(&answer, ForkAdmission::Refused(error)
             if error["code"] == "invalid_request" && error["detail"]["field"] == "fork_of")
         {

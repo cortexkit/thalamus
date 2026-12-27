@@ -117,7 +117,7 @@ pub struct Fake {
     /// The daemon refuses the next account calls itself with this code, as it does while
     /// routing restarts: routing's handler never sees them.
     pub(crate) account_daemon: Mutex<Option<String>>,
-    observation_pending: std::sync::atomic::AtomicBool,
+    pub observation_pending: std::sync::atomic::AtomicBool,
     /// How the next observations are answered, one each, before `observation_answer`.
     observation_replies: Mutex<VecDeque<Result<Value, CallFailure>>>,
     observation_answer: Mutex<Result<Value, CallFailure>>,
@@ -279,6 +279,9 @@ impl Provider for Fake {
                 return reply;
             }
             self.observation_answer.lock().unwrap().clone()
+        } else if method == "route.account_release" {
+            Ok(json!({"release": {"admission_id": params["admission_id"],
+                "state": null, "released": false, "lease_ended": false}}))
         } else {
             let release = self.account_release.lock().unwrap().take();
             if let Some(release) = release {
@@ -4170,6 +4173,7 @@ async fn a_fork_admission_asks_for_the_heads_account_and_is_released_on_its_own(
     let admitted = relay
         .fork_account_for(ForkAccountRequest {
             fork_id: "fork",
+            run_id: "fork-run",
             head_session: "head",
             provider: "anthropic",
             model: "opus",
@@ -4224,6 +4228,7 @@ async fn a_fork_admission_asks_for_the_heads_account_and_is_released_on_its_own(
         relay
             .fork_account_for(ForkAccountRequest {
                 fork_id: "fork",
+                run_id: "fork-run-b",
                 head_session: "head",
                 provider: "anthropic",
                 model: "opus",
@@ -4239,6 +4244,7 @@ async fn a_fork_admission_asks_for_the_heads_account_and_is_released_on_its_own(
     let ForkAdmission::Admitted(fast) = relay
         .fork_account_for(ForkAccountRequest {
             fork_id: "fork",
+            run_id: "fork-run-c",
             head_session: "head",
             provider: "anthropic",
             model: "opus",
@@ -4259,6 +4265,7 @@ async fn fork_admission_keeps_its_budget_hold_and_rejects_a_malformed_hold() {
     let relay = Relay::new(fake.clone());
     let request = || ForkAccountRequest {
         fork_id: "fork",
+        run_id: "fork-run",
         head_session: "head",
         provider: "anthropic",
         model: "opus",

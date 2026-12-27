@@ -525,7 +525,7 @@ enum Answer {
 }
 
 async fn ask(
-    relay: &Relay,
+    relay: &Arc<Relay>,
     session: &str,
     run: &RunRecord,
     pause: &SpendPause,

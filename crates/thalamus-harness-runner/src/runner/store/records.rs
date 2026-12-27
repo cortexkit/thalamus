@@ -635,6 +635,11 @@ impl Tx<'_> {
                 .is_none_or(|state| matches!(state, "pending" | "active"))
             {
                 self.owe_terminal_budget_release(id, &value)?;
+                crate::routing::account_release::keep_terminal_pause(
+                    self.tx,
+                    self.session_ref,
+                    id,
+                )?;
                 let mut endings = self.new_endings.borrow_mut();
                 if !endings.iter().any(|ended| ended == id) {
                     endings.push(id.to_owned());
@@ -660,8 +665,10 @@ impl Tx<'_> {
              ON CONFLICT(session_ref,run_id) DO UPDATE SET
                record=CASE WHEN json_extract(record,'$.first_reply') IS NULL THEN excluded.record
                  ELSE json_set(excluded.record,'$.first_reply',json_extract(record,'$.first_reply')) END,
-               summary=CASE WHEN json_extract(summary,'$.first_reply') IS NULL THEN excluded.summary
-                 ELSE json_set(excluded.summary,'$.first_reply',json_extract(summary,'$.first_reply')) END")?
+                summary=json_patch(
+                  CASE WHEN json_extract(summary,'$.first_reply') IS NULL THEN excluded.summary
+                    ELSE json_set(excluded.summary,'$.first_reply',json_extract(summary,'$.first_reply')) END,
+                  json_object('open_account_questions',json_extract(summary,'$.open_account_questions')))")?
                      .execute(params![self.session_ref, id, raw],
         )?;
         written(Kind::Run);

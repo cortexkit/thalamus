@@ -157,6 +157,12 @@ impl Change<'_> {
                             admission.provider, admission.model, account, admission.head_turn,
                             admission.origin],
                     )?;
+                    super::account_release::forget_admitted(
+                        tx,
+                        session,
+                        &admission.run,
+                        &admission.id,
+                    )?;
                 }
             }
             Self::Continue(admission) => {

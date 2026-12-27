@@ -31,7 +31,7 @@ enum Failure {
 /// stale, the target is draining for a reload, the target's reply was too large to
 /// deliver, or the daemon's own backend failed. This client classifies these codes
 /// as daemon errors even if the frame doesn't mark their source.
-const DAEMON_ROUTE_CODES: &[&str] = &[
+pub(super) const DAEMON_ROUTE_CODES: &[&str] = &[
     "unknown_channel",
     "stale_route_epoch",
     "module_reloading",
@@ -390,6 +390,13 @@ impl Provider for Live {
     }
 
     async fn lists_capability(&self, module: &str, capability: &str) -> Result<bool, CallFailure> {
+        if capability == super::account_release::KIND {
+            return self
+                .capabilities(module)
+                .or(advertisement::wait(self, module).await)
+                .map(|listed| listed.contains(capability))
+                .ok_or(CallFailure::Unreachable);
+        }
         match self.resolve(capability).await {
             Ok(provider) => Ok(provider == module),
             // No module lists it, or several do: not `module` alone either way.

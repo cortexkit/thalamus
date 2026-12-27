@@ -14,6 +14,8 @@ use std::{sync::atomic::Ordering::SeqCst, time::Duration};
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
+#[path = "tests/account_release.rs"]
+mod account_release;
 #[path = "tests/claude_gate.rs"]
 mod claude_gate;
 #[path = "tests/refuse_limit.rs"]

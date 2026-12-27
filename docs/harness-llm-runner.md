@@ -1675,6 +1675,19 @@ itself, gives no answer; only one that is missing or switched off means that the
 If the run ends while it waits, its error is `account_selection_refused` with
 `routing_code: "account_selection_unavailable"`.
 
+When a run ends for good, the runner takes back account questions that did not
+yield an admission it could start. It uses `route.account_release` to withdraw
+any spending approval card for the question and return any unstarted reservation
+and its hold. A question with no answer is released again after the runner's
+deadline for that question: a release can reach routing before the original
+question does. This also covers a refusal while waiting for account capacity,
+and the separate questions for forks, titles and summaries. A pause or a restart
+that leaves the run open does not take anything back. A question that was later
+answered with an admission instead follows the normal `run_finished` path.
+Releases wait in the routing outbox and are sent only to a router that advertises
+`account_release`. Releasing or expiring a chat queues what is still owed before
+its runs are erased.
+
 ### Waiting for capacity or a saved reset
 
 Routing can answer "ask again at this time" instead of an account:

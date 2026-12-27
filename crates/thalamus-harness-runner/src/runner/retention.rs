@@ -838,28 +838,45 @@ impl Runner {
         self.dispatched_calls.forget(session_ref);
         self.forget_cache_facts(session_ref);
         // A restored copy with the lifetime still in it replays the journaled removal.
-        self.store.remove(
-            session_ref,
-            crate::removals::RUNNER_SESSION,
-            removal_ids(session_ref, &session.lineage, expired_at, journal_reason),
-            |tx| {
-                if tx.cleanup_started(&session.lineage)? {
-                    return Ok(());
-                }
-                let conn = tx.tx;
-                let mut retire = || {
-                    tx.retire_late_results(calls, now)?;
-                    retire_lifetime(tx, session, expired_at, reason, now)
-                };
-                if closed {
-                    crate::agent_data::cuts::retiring_held(conn, session_ref, retire)
-                } else if harness_release {
-                    super::harness_move::retiring_source(conn, session_ref, retire)
-                } else {
-                    retire()
-                }
-            },
-        )?;
+        let relay = self
+            .store
+            .routing
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let remove = |retirement: Option<&crate::routing::account_release::Retirement>| {
+            self.store.remove(
+                session_ref,
+                crate::removals::RUNNER_SESSION,
+                removal_ids(session_ref, &session.lineage, expired_at, journal_reason),
+                move |tx| {
+                    if tx.cleanup_started(&session.lineage)? {
+                        return Ok(0);
+                    }
+                    let conn = tx.tx;
+                    let mut releases = 0;
+                    let mut retire = || {
+                        tx.retire_late_results(calls, now)?;
+                        releases =
+                            retire_lifetime(tx, session, expired_at, reason, now, retirement)?;
+                        Ok(())
+                    };
+                    if closed {
+                        crate::agent_data::cuts::retiring_held(conn, session_ref, retire)
+                    } else if harness_release {
+                        super::harness_move::retiring_source(conn, session_ref, retire)
+                    } else {
+                        retire()
+                    }?;
+                    Ok(releases)
+                },
+            )
+        };
+        if let Some(relay) = relay {
+            relay.commit_account_retirement(session_ref, remove)?;
+        } else {
+            remove(None)?;
+        }
         crate::routing::Relay::session_retired(&self.store, session_ref);
         Ok(())
     }
@@ -1201,7 +1218,8 @@ pub(crate) fn retire_lifetime(
     expired_at: u64,
     reason: &str,
     now: u64,
-) -> rusqlite::Result<()> {
+    retirement: Option<&crate::routing::account_release::Retirement>,
+) -> rusqlite::Result<usize> {
     let owes_discard = crate::agent_streams::ends_with_its_session(session)
         && !lives_elsewhere(tx.tx, tx.session_ref)?;
     // A tombstone written before cleanup receipts existed may already record that the
@@ -1232,6 +1250,12 @@ pub(crate) fn retire_lifetime(
             tx.owe_budget_release(hold, run.scope.as_ref())?;
         }
     }
+    let releases = crate::routing::account_release::retire_questions(
+        tx.tx,
+        tx.session_ref,
+        &session.lineage,
+        retirement,
+    )?;
     // The tombstone comes after the scrubbed sends are written: once any session has
     // retired, triggers refuse every write to a tombstoned lineage's rows, sends
     // included, so a tombstone written first aborted every expiry after the first.
@@ -1258,7 +1282,7 @@ pub(crate) fn retire_lifetime(
         // copy, from before the chat went to another computer.
         crate::agent_streams::discard::owe(tx.tx, tx.session_ref, false, now)?;
     }
-    Ok(())
+    Ok(releases)
 }
 
 /// Whether the session went on on another computer, which now writes its stream.
@@ -1355,7 +1379,7 @@ fn replay_removal_with_scope(
         if closed || harness_release {
             session.released = Some(Released::new(expired_at, expired_at));
         }
-        retire_lifetime(&mut handle, &mut session, expired_at, reason, at_ms)?;
+        retire_lifetime(&mut handle, &mut session, expired_at, reason, at_ms, None)?;
         if session.lineage != *lineage {
             handle.tombstone(lineage, expired_at)?;
         }

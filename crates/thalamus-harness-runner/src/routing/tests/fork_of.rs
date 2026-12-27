@@ -3,6 +3,7 @@ use super::*;
 fn request(account: &Choice) -> ForkAccountRequest<'_> {
     ForkAccountRequest {
         fork_id: "synthetic-fork",
+        run_id: "synthetic-fork-run",
         head_session: "synthetic-head",
         provider: "anthropic",
         model: "synthetic-model",
