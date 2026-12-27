@@ -1192,13 +1192,14 @@ impl Runner {
         }
         // A recovered interrupt must finish stopping the previous turn before its prompt
         // is delivered. A send with tools to install at run start also holds the send
-        // gate so no other prompt reaches the old process. Neither path waits for the gate.
+        // gate so no other prompt reaches the old process. Neither path waits for the gate,
+        // and neither takes it when the caller holds it already.
         let tool_boundary = self.tool_change_at_run_start(&session).is_some()
             && sends
                 .iter()
                 .any(|send| send.state == SendState::Accepted && send.delivered.is_none());
         let needs_gate = sends.iter().any(|send| send.interrupt_target.is_some()) || tool_boundary;
-        let _send_gate = if needs_gate && !(holds_send_gate && tool_boundary) {
+        let _send_gate = if needs_gate && !holds_send_gate {
             match self.send_mutex(session_ref).try_lock_owned() {
                 Ok(gate) => Some(gate),
                 Err(_) => return Ok(state),
