@@ -628,6 +628,23 @@ impl HeadTools {
         if op != ToolOp::Wait {
             self.runner.check_move_write_code(reference)?;
         }
+        let canonical = if let (ToolOp::Execute, Some(name)) = (op, value["tool"].as_str()) {
+            if name.len() > 256 {
+                return Err("invalid_request");
+            }
+            let plan = self
+                .runner
+                .plan_call_name(reference, name, value["call_key"].as_str())
+                .map_err(|_| "shim_unavailable")?;
+            (plan != name).then(|| {
+                let mut call = value.clone();
+                call["tool"] = Value::String(plan);
+                call
+            })
+        } else {
+            None
+        };
+        let value = canonical.as_ref().unwrap_or(value);
         let target = self.notice_target(reference);
         let call = value["call_id"]
             .as_str()
@@ -974,7 +991,7 @@ impl HeadTools {
         };
         let tool = value["tool"]
             .as_str()
-            .filter(|tool| !tool.is_empty() && tool.len() <= 256)
+            .filter(|tool| !tool.is_empty())
             .ok_or("invalid_request")?
             .to_owned();
         if !value["args"].is_object() {

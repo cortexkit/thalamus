@@ -1180,7 +1180,7 @@ impl Host for AntigravityHost {
     }
 
     fn model_tool_name<'a>(&self, name: &'a str) -> std::borrow::Cow<'a, str> {
-        tools::model_tool_name(name).into()
+        gateway::tools::model_name(name)
     }
 
     fn failed_results(&self) -> Option<HostFailedResults> {

@@ -736,6 +736,53 @@ async fn sse_relay_unwraps_fragmented_events_and_stops_before_the_upstream_close
 }
 
 #[tokio::test]
+async fn antigravity_tool_alias_round_trips_through_the_gateway() {
+    const LONG: &str = "probe_search_code_with_a_really_long_name_for_a_gemini_request";
+    let native = format!("mcp_thalamus_{LONG}");
+    let fixture = Fixture::new(vec![Reply::Stream { stays_open: false, chunks: vec![concat!(
+        "data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":",
+        "\"probe_search_code_with_a_really_long_name_for_a_gemini_request\",\"args\":{}}}]},",
+        "\"finishReason\":\"STOP\"}]}}\n\n",
+    )] }], IdentityRender).await;
+    let mut incoming = planner();
+    incoming["tools"] =
+        json!([{"functionDeclarations":[{"name":native},{"name":"mcp_thalamus_read"}]}]);
+    incoming["contents"].as_array_mut().unwrap().extend([
+        json!({"role":"model", "parts":[{"functionCall":{"name":native,"args":{}}}]}),
+        json!({"role":"user", "parts":[{"functionResponse":{"name":native,"response":{"ok":true}}}]}),
+    ]);
+    let (status, body) = fixture.generate(incoming).await;
+    assert_eq!(status, StatusCode::OK);
+    let text = std::str::from_utf8(&body).unwrap();
+    let event: Value = serde_json::from_str(
+        text.lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        event["candidates"][0]["content"]["parts"][0]["functionCall"]["name"],
+        native
+    );
+
+    let seen = fixture.upstream.seen.lock().unwrap();
+    let wire = &seen[0].1["input"];
+    assert_eq!(wire["tools"][0]["functionDeclarations"][0]["name"], LONG);
+    assert_eq!(
+        wire["tools"][0]["functionDeclarations"][1]["name"],
+        "mcp_thalamus_read"
+    );
+    assert_eq!(
+        wire["contents"][1]["parts"][0]["functionCall"]["name"],
+        LONG
+    );
+    assert_eq!(
+        wire["contents"][2]["parts"][0]["functionResponse"]["name"],
+        LONG
+    );
+}
+
+#[tokio::test]
 async fn malformed_sse_after_usage_records_one_cut_attempt() {
     let fixture = Fixture::new(
         vec![Reply::Stream {

@@ -241,6 +241,11 @@ class Mock(BaseHTTPRequestHandler):
                 "index": 0, "id": "call_no_properties", "type": "function",
                 "function": {"name": "probe_no_properties", "arguments": "{}"}}]}
             finish = "tool_calls"
+        if "DOTTED_TOOL_PROBE" in newest_user and messages and messages[-1].get("role") == "user":
+            delta = {"role": "assistant", "content": None, "tool_calls": [{
+                "index": 0, "id": "call_dotted", "type": "function",
+                "function": {"name": "probe_search_code_HuyCFG", "arguments": "{}"}}]}
+            finish = "tool_calls"
         if "EDIT_TURN" in newest_user and messages and messages[-1].get("role") == "user":
             arguments = {"path": "notes.txt", "oldText": "draft", "newText": "final"}
             delta = {"role": "assistant", "content": None, "tool_calls": [{

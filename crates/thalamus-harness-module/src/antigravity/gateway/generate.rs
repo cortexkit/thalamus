@@ -263,8 +263,9 @@ async fn answer(
         if class == RequestClass::Planner {
             keeping.sending(state, session, started_at_ms);
         }
+        let wire = super::tools::provider_request(&body);
         let warmed = temperature.map(|temperature| {
-            let mut body = Value::clone(&body);
+            let mut body = Value::clone(&wire);
             run_limits::set_temperature(&mut body, temperature);
             body
         });
@@ -272,7 +273,7 @@ async fn answer(
             session_ref: &session.session_ref,
             project: &receipt.project,
             route_id: &rendered.model,
-            body: warmed.as_ref().unwrap_or(&body),
+            body: warmed.as_ref().unwrap_or(&wire),
             account: &account,
             record_version: receipt.record_version,
             user_agent,

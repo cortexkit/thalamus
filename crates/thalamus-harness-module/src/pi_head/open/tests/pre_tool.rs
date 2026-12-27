@@ -1,6 +1,61 @@
 use super::*;
 use crate::runner::test_providers::{attach_to_runner, Mc};
 
+#[tokio::test]
+async fn pi_tool_alias_runs_under_the_plan_name() {
+    let f = fixture();
+    let mc = Arc::new(Mc::default());
+    attach_to_runner(&runner(&f), &sqlite(&f), &mc);
+    let name = "probe.search_code";
+    let alias = "probe_search_code_HuyCFG";
+    let mut plan = head_plan(false, false, false);
+    f.provider.probe_tools(&mut plan, "aft", &[name]);
+    f.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), name.into()),
+        json!({"content":[{"type":"text","text":"RAN"}]}),
+    );
+    let hooks = json!([{"hook":"pre_tool","phase":"validate","ops":[],"tools":[name],
+        "on_unavailable":"refuse","budget_ms":20_000}]);
+    *mc.declaration.lock().unwrap() = Some(json!({"subscriptions":hooks}));
+    *mc.hook_answer.lock().unwrap() = Some(json!({"answer":"pass"}));
+    plan["step_transform_items"] = json!([{"provider":"rules","params":{},"subscriptions":hooks}]);
+    set_attach_plan(&f, plan);
+    let surface = open(&f, "pi-one").await;
+    assert!(
+        surface["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == alias),
+        "{surface}"
+    );
+    let call = json!({"protocol_version":4,"session_id":"pi-one","request_id":uuid::Uuid::new_v4(),
+        "call_id":"dotted","call_key":"message/dotted","tool":alias,"args":{}});
+    let (status, answer) = f
+        .endpoint
+        .exchange(
+            surface["session_token"].as_str().unwrap(),
+            shim_v4::PI_TOOLS_EXECUTE,
+            call,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["result"]["outcome"], "completed", "{answer}");
+    assert_eq!(mc.calls_to("transform.hook").len(), 1);
+    assert!(f
+        .provider
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(module, body)| module == "aft" && body["name"] == name));
+    let record = runner(&f)
+        .tool_call_record(&reference("pi-one"), "message/dotted")
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.tool, name);
+}
+
 /// The tools Pi gets when it attaches, under a plan that names a guard of `bash` when `checked`.
 async fn attached_tools(checked: bool) -> Value {
     let f = fixture();

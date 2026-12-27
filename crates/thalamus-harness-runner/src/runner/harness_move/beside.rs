@@ -270,7 +270,9 @@ fn piece(harness: &str, row: &Value, share: &Share, told: &Told) -> EntryFacts {
         let names = row["parts"].as_array().into_iter().flatten();
         let names = names.filter_map(|part| part["functionCall"]["name"].as_str());
         for (time, name) in facts.tool_times.iter_mut().zip(names) {
-            time.name = crate::neutral::antigravity::plan_tool_name(name).map(str::to_owned);
+            if time.name.is_none() {
+                time.name = crate::neutral::antigravity::plan_tool_name(name).map(str::to_owned);
+            }
         }
     }
     facts

@@ -624,6 +624,10 @@ impl Runner {
         };
         let session_harness = session.as_ref().map(|session| session.harness.clone());
         let changed_messages = session.as_ref().is_some_and(|s| s.changed_messages);
+        let names = session
+            .as_ref()
+            .map(|session| super::model_names::ModelNames::from_names(&session.baseline.tool_names))
+            .unwrap_or_default();
         let keys = session.as_ref().map_or_else(Default::default, |session| {
             super::call_identity::CallKeys::new(
                 session.session.clone(),
@@ -642,6 +646,7 @@ impl Runner {
             harness: session_harness.unwrap_or_default(),
             keys,
             changed_messages,
+            names,
         }))
     }
 
@@ -677,6 +682,7 @@ impl Runner {
             harness,
             keys,
             changed_messages,
+            names,
         } = page;
         let mut result = Vec::new();
         let tool_versions = self.tool_versions_on(&harness);
@@ -793,6 +799,7 @@ impl Runner {
             event["kind"] = json!(kinds::CONTROL);
             event["cursor"] = Value::Object(cursor.to_head());
             let mut tool_source = None;
+            let mut recorded_name = None;
             if matches!(
                 event["event"]["type"].as_str(),
                 Some("tool_started" | "tool_finished")
@@ -848,6 +855,11 @@ impl Runner {
                     };
                     let dispatched =
                         super::call_identity::dispatch_or_refusal_of(tx, &keyed, &call, pi)?;
+                    let record = if claude_code || event["event"]["type"] == "tool_started" {
+                        keyed.recorded(|key| tx.tool_call_record(key))?
+                    } else {
+                        None
+                    };
                     let pin = match dispatched {
                         Some(Dispatched::To(_, pin)) => Some(pin),
                         // A refused call ran under no definition. Its record still names the
@@ -856,15 +868,16 @@ impl Runner {
                         // A Claude Code call's pin is the one its MCP gate dispatched it
                         // under, kept on the gate's record of the call while that is kept,
                         // as its display row serves it.
-                        None if claude_code => tx
-                            .tool_call_record(&keyed.key)?
-                            .map(|record| record.schema_pin)
+                        None if claude_code => record
+                            .as_ref()
+                            .map(|record| record.schema_pin.clone())
                             .filter(|pin| !pin.is_empty()),
                         None => None,
                     };
-                    Ok(Some((keyed, pin)))
+                    Ok(Some((keyed, pin, record.map(|record| record.tool))))
                 })?;
-                if let Some((keyed, pin)) = served {
+                if let Some((keyed, pin, name)) = served {
+                    recorded_name = name;
                     event["event"]["call_key"] = json!(keyed.key);
                     match keyed.carrier {
                         Some(carrier) => event["event"]["call_carrier"] = json!(carrier),
@@ -880,6 +893,7 @@ impl Runner {
                 }
                 if let Some(kept) = kept {
                     super::read::kept::announce(&mut event["event"], &kept);
+                    recorded_name = kept.time.and_then(|time| time.name);
                 }
             }
             if event["event"]["type"] == "tool_started" {
@@ -889,6 +903,14 @@ impl Runner {
                         .push(json!({"kind":"display","event":{"type":"display_gap","dropped":1}}));
                     break;
                 };
+                let name = recorded_name.unwrap_or_else(|| {
+                    let name = if harness == crate::runner::host::CLAUDE_CODE {
+                        super::output_refs::claude_code_tool_name(&name)
+                    } else {
+                        &name
+                    };
+                    names.plan_name(name).to_owned()
+                });
                 if subscription.block_order {
                     let mid = event["event"]["mid"]
                         .as_str()
@@ -1132,6 +1154,18 @@ impl Runner {
         result.extend(displays.map(|(_, event)| event));
         let stored = |mid: &str| self.holds_message(&subscription.session_ref, mid);
         let mut result = subscription.shown.withdraw_before_ends(result, stored)?;
+        for frame in &mut result {
+            if frame["event"]["type"] == "tool_input_delta" {
+                if let Some(name) = frame["event"]["tool_name"].as_str() {
+                    let name = if harness == crate::runner::host::CLAUDE_CODE {
+                        super::output_refs::claude_code_tool_name(name)
+                    } else {
+                        name
+                    };
+                    frame["event"]["tool_name"] = json!(names.plan_name(name));
+                }
+            }
+        }
         // Every frame of this page was read before this check: a frame made after a plan
         // change that dropped the caller is read after the change too, so the check sees
         // the change and nothing of the page goes out.
@@ -1872,6 +1906,14 @@ struct SessionGlance {
     #[serde(default)]
     changed_messages: bool,
     content: Option<store::harness_content::ContentLocator>,
+    #[serde(default)]
+    baseline: ToolNameBasis,
+}
+
+#[derive(Default, serde::Deserialize)]
+struct ToolNameBasis {
+    #[serde(default)]
+    tool_names: Vec<String>,
 }
 
 /// A tool start needs the lineage and the applied definitions, not the full session record.
@@ -1946,6 +1988,7 @@ struct EventPage {
     harness: String,
     keys: super::call_identity::CallKeys,
     changed_messages: bool,
+    names: super::model_names::ModelNames,
 }
 
 /// The first half of reading the calls of the tool events in `events` ([`tool_sources`]),
@@ -2226,16 +2269,26 @@ fn record_canonical(
                         .as_str()
                         .and_then(|text| serde_json::from_str(text).ok())
                         .unwrap_or_else(|| event["arguments"].clone());
-                    let lineage = if opencode2 {
+                    let (lineage, name) = if opencode2 {
                         let session = tx
                             .session::<OpenCodeToolSession>()?
                             .ok_or(rusqlite::Error::InvalidQuery)?;
+                        let definitions = session
+                            .frozen
+                            .get(super::session_change::HOST_TOOLS)
+                            .unwrap_or(&Value::Null);
+                        let names = super::model_names::ModelNames::from_tools(definitions);
+                        let name = names.plan_name(name);
                         plan_tool = session.offers(name);
-                        session.lineage
+                        (session.lineage, name.to_owned())
                     } else {
-                        tx.session::<SessionGlance>()?
-                            .ok_or(rusqlite::Error::InvalidQuery)?
-                            .lineage
+                        let session = tx
+                            .session::<SessionGlance>()?
+                            .ok_or(rusqlite::Error::InvalidQuery)?;
+                        let names = super::model_names::ModelNames::from_names(
+                            &session.baseline.tool_names,
+                        );
+                        (session.lineage, names.plan_name(name).to_owned())
                     };
                     let ordinal = tx.entry_catalog(&lineage)?.end;
                     let mut source = cortexkit_role_llm_runner::tool_calls::RunToolCall::new(
@@ -2583,6 +2636,11 @@ pub(super) fn record_anthropic(
             } else {
                 None
             };
+            let definitions = plan
+                .as_ref()
+                .and_then(|frozen| frozen.get(super::session_change::HOST_TOOLS))
+                .unwrap_or(&Value::Null);
+            let names = super::model_names::ModelNames::from_tools(definitions);
             for block in blocks.iter().filter(|block| block["type"] == "tool_use") {
                 let Some(id) = block["id"].as_str() else {
                     continue;
@@ -2590,13 +2648,13 @@ pub(super) fn record_anthropic(
                 let key = format!("{mid}/{id}");
                 let started = json!({"type": "tool_started", "mid": mid,
                     "tool_call_id": id, "call_key": key});
-                let lane_tool = plan.as_ref().is_some_and(|frozen| {
-                    frozen
-                        .get(super::session_change::HOST_TOOLS)
-                        .and_then(Value::as_array)
+                let lane_tool = block["name"].as_str().is_some_and(|name| {
+                    let name = names.plan_name(super::output_refs::claude_code_tool_name(name));
+                    definitions
+                        .as_array()
                         .into_iter()
                         .flatten()
-                        .any(|tool| tool["name"] == block["name"])
+                        .any(|tool| tool["name"] == name)
                 });
                 call_times::start(
                     tx,

@@ -41,9 +41,8 @@ async fn real_opencode2_program_only_data_never_reaches_the_model() {
     rig.running.shutdown().await;
 }
 
-/// OpenCode keeps a tool under a name of letters, digits, `_` and `-` only. A plan's tool with
-/// another character in its name still reaches the model under its own name and runs, beside
-/// one whose name differs only there.
+/// A tool with a dot reaches the model under its alias and still runs at its provider,
+/// beside a tool whose ordinary name differs only in the punctuation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.6.7 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_runs_a_tool_with_a_dot_in_its_name() {
@@ -82,7 +81,7 @@ async fn real_opencode2_runs_a_tool_with_a_dot_in_its_name() {
         .filter_map(|tool| tool["function"]["name"].as_str())
         .filter(|name| name.starts_with("probe"))
         .collect();
-    assert_eq!(offered, ["probe.search_code", "probe_search_code"]);
+    assert_eq!(offered, ["probe_search_code_HuyCFG", "probe_search_code"]);
     let results = model_tool_results(requests.last().unwrap(), false);
     assert_eq!(results.len(), 1, "{results:?}");
     assert_eq!(results[0]["content"], "THE_DOTTED_TOOL_RAN");

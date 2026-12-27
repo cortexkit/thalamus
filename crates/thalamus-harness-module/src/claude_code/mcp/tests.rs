@@ -1592,15 +1592,15 @@ fn a_lane_reply_sends_only_model_facing_tool_content() {
 /// the way a person's own Pi process attaches to the module (a "Pi head",
 /// `Runner::open_pi_head`): what the server serves (the record's plan tools, the lane its
 /// calls run in) is the same for every host that serves the plan's tools from the module.
-pub(super) struct Hosted {
+pub(crate) struct Hosted {
     _dir: tempfile::TempDir,
-    pub(super) runner: Arc<crate::runner::Runner>,
-    pub(super) provider: Arc<crate::runner::test_fakes::FakeProvider>,
-    pub(super) lane: Arc<ModuleLane>,
-    pub(super) host: Arc<dyn crate::runner::host::Host>,
+    pub(crate) runner: Arc<crate::runner::Runner>,
+    pub(crate) provider: Arc<crate::runner::test_fakes::FakeProvider>,
+    pub(crate) lane: Arc<ModuleLane>,
+    pub(crate) host: Arc<dyn crate::runner::host::Host>,
     pi: Arc<crate::pi_head::PiHeadHost>,
-    pub(super) reference: String,
-    pub(super) session: String,
+    pub(crate) reference: String,
+    pub(crate) session: String,
     ledger: crate::management::SharedLedger,
 }
 
@@ -1655,6 +1655,22 @@ async fn hosted_serving(
         crate::runner::test_fakes::ProviderHandle,
     ) -> Arc<dyn crate::native_tools::Provider>,
 ) -> Hosted {
+    hosted_configured(session, plan, serve, |_, _, _, _| {}).await
+}
+
+async fn hosted_configured(
+    session: &str,
+    mut plan: Value,
+    serve: impl FnOnce(
+        crate::runner::test_fakes::ProviderHandle,
+    ) -> Arc<dyn crate::native_tools::Provider>,
+    configure: impl FnOnce(
+        &Arc<crate::runner::Runner>,
+        &Arc<cortexkit_store::SqliteStore>,
+        &crate::runner::test_fakes::FakeProvider,
+        &mut Value,
+    ),
+) -> Hosted {
     use crate::runner::test_fakes::{FakeProvider, ProviderHandle};
     let dir = tempfile::tempdir().unwrap();
     let (store, ledger) = crate::tests::open(&dir.path().join("store.db"));
@@ -1668,6 +1684,7 @@ async fn hosted_serving(
         Some(serve(ProviderHandle(provider.clone()))),
     )
     .unwrap();
+    configure(&runner, &store, &provider, &mut plan);
     let (reference, _) = runner
         .open_pi_head(&host, &Source(plan), &open_request(session))
         .await
@@ -1684,6 +1701,89 @@ async fn hosted_serving(
         session: session.to_owned(),
         ledger,
     }
+}
+
+pub(crate) async fn hosted_with_tool_alias(
+    session: &str,
+) -> (Hosted, Arc<crate::runner::test_providers::Mc>) {
+    use crate::runner::test_providers::{attach_to_runner, Mc};
+    let name = "probe.search_code";
+    let mc = Arc::new(Mc::default());
+    let hosted = hosted_configured(
+        session,
+        crate::pi_head::open::tests::head_plan(false, false, false),
+        |provider| Arc::new(provider),
+        |runner, store, provider, plan| {
+            provider.probe_tools(plan, "aft", &[name]);
+            provider.tool_replies.lock().unwrap().insert(
+                ("aft".into(), name.into()),
+                json!({"content":[{"type":"text","text":"THE_DOTTED_TOOL_RAN"}]}),
+            );
+            let hooks = json!([{"hook":"pre_tool","phase":"validate","ops":[],"tools":[name],
+                "on_unavailable":"refuse","budget_ms":20_000}]);
+            *mc.declaration.lock().unwrap() = Some(json!({"subscriptions":hooks}));
+            *mc.hook_answer.lock().unwrap() = Some(json!({"answer":"pass"}));
+            plan["step_transform_items"] =
+                json!([{"provider":"rules","params":{},"subscriptions":hooks}]);
+            attach_to_runner(runner, store, &mc);
+        },
+    )
+    .await;
+    (hosted, mc)
+}
+
+#[tokio::test]
+async fn claude_code_tool_alias_runs_under_the_plan_name() {
+    let name = "probe.search_code";
+    let alias = "probe_search_code_HuyCFG";
+    let (hosted, mc) = hosted_with_tool_alias("cc-dotted").await;
+    let served = serve().await;
+    let token = served.server.admit(
+        &hosted.session,
+        hosted.lane.session(
+            &hosted.reference,
+            &hosted.session,
+            hosted.host.clone(),
+            "dotted",
+            Arc::new(Keys::default()),
+        ),
+    );
+    let url = &served.listener.url;
+    let listed = rpc(url, &token, "tools/list", json!({})).await;
+    assert!(
+        listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == alias),
+        "{listed}"
+    );
+    let (_, _, body) = exchange(
+        url,
+        request(
+            Method::POST,
+            Some(&token),
+            &message(
+                "tools/call",
+                json!(1),
+                json!({"name":alias,"arguments":{},"_meta":{TOOL_USE_ID:"toolu_dotted"}}),
+            ),
+        ),
+    )
+    .await;
+    assert_eq!(
+        events(&body).last().unwrap()["result"]["content"][0]["text"],
+        "THE_DOTTED_TOOL_RAN",
+        "{body}"
+    );
+    assert_eq!(mc.calls_to("transform.hook").len(), 1);
+    assert!(hosted
+        .provider
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(module, body)| module == "aft" && body["name"] == name));
 }
 
 /// The head plan with only `prefrontal-core`'s tools: no `aft` tool such as `bash`.

@@ -12,6 +12,62 @@ use crate::claude_code::host::{FAILED_RELAUNCHES, STALE_LISTS, SUPPRESSED_RELIST
 use cortexkit_role_llm_runner::errors::run_error_classes::HOST_RELAUNCH_FAILED;
 use serde_json::{json, value::RawValue, Value};
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_runs_a_tool_with_a_dot_in_its_name() {
+    let rig = Rig::start_with(
+        "cc-dotted-tool",
+        None,
+        &json!({"cc-dotted":[
+            {"tools":[{"name":"mcp__thalamus__probe_search_code_HuyCFG","input":{}}]},
+            {"text":"Done."}
+        ]}),
+    )
+    .await;
+    let _gateway = rig.through_gateway().await;
+    let binding = rig.binding("cc-dotted-tool");
+    let mut plan = plan();
+    rig.provider.probe_tools(
+        &mut plan,
+        "prefrontal-core",
+        &["probe.search_code", "probe_search_code"],
+    );
+    rig.provider.tool_replies.lock().unwrap().insert(
+        ("prefrontal-core".into(), "probe.search_code".into()),
+        json!({"content":[{"type":"text","text":"THE_DOTTED_TOOL_RAN"}]}),
+    );
+    let run = rig
+        .start_run(
+            &binding,
+            json!({"prompt":"[[script:cc-dotted]] DOTTED_TOOL_PROBE",
+        "send_id":"dotted","plan":plan,"model":model()}),
+        )
+        .await;
+    let status = settle(&rig.runner, &binding, &run, 90).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let requests = carrying(&rig, "DOTTED_TOOL_PROBE");
+    for name in ["probe_search_code_HuyCFG", "probe_search_code"] {
+        assert!(
+            requests.iter().any(|request| request["tools"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|tool| tool["name"] == name)),
+            "{requests:?}"
+        );
+    }
+    assert!(
+        requests.iter().any(|request| result_texts(request)
+            .iter()
+            .any(|text| text == "THE_DOTTED_TOOL_RAN")),
+        "{requests:?}"
+    );
+    let calls = rig
+        .call(&binding, "run.tool_calls", json!({"run_id": run}))
+        .await;
+    assert_eq!(calls["calls"][0]["name"], "probe.search_code", "{calls}");
+}
+
 /// A provider's program-only data must not change, or appear in, any request to the model.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.354 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]

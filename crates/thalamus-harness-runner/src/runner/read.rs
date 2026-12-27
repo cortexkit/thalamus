@@ -3103,6 +3103,7 @@ impl Runner {
         }
         // The calls that the plan's checks refused, with the reason.
         let refused = std::cell::RefCell::new(BTreeMap::new());
+        let names = super::model_names::ModelNames::for_session(session);
         if session.harness == super::host::ANTIGRAVITY {
             // Each call has the same key as its attribution and display row,
             // and carries the tool definition version and the times the lane recorded
@@ -3129,7 +3130,11 @@ impl Runner {
                         if let Some(plan) =
                             name.and_then(crate::neutral::antigravity::plan_tool_name)
                         {
-                            call = call.with_name(plan);
+                            let record = keyed.recorded(|key| tx.tool_call_record(key))?;
+                            call = call.with_name(record.map_or_else(
+                                || names.plan_name(plan).to_owned(),
+                                |record| record.tool,
+                            ));
                         }
                         match super::call_identity::dispatch_or_refusal_of(tx, &keyed, id, false)? {
                             Some(Dispatched::To(_, pin)) => call = call.with_schema_pin(pin),
@@ -3174,6 +3179,25 @@ impl Runner {
                         })?
                     };
                     let mut time = cortexkit_role_llm_runner::read::ToolTime::new(&call.call_id);
+                    if let Some(name) = message["content"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .find(|block| block["type"] == "tool_use" && block["id"] == call.call_id)
+                        .and_then(|block| block["name"].as_str())
+                    {
+                        let record = self
+                            .store
+                            .snapshot(session_ref, |tx| tx.tool_call_record(&own))?;
+                        time = time.with_name(record.map_or_else(
+                            || {
+                                names
+                                    .plan_name(super::output_refs::claude_code_tool_name(name))
+                                    .to_owned()
+                            },
+                            |record| record.tool,
+                        ));
+                    }
                     let pin = match self.claude_call_pin(session_ref, &keyed.key)? {
                         None if keyed.key != own => self.claude_call_pin(session_ref, &own)?,
                         pin => pin,
@@ -3234,6 +3258,39 @@ impl Runner {
             },
             &|keyed| Ok(self.store.snapshot(session_ref, |tx| keyed.times(tx))?),
         )?;
+        let in_message: BTreeMap<_, _> = if pi {
+            super::call_identity::pi_calls(message)
+                .filter_map(|call| Some((call["id"].as_str()?, call["name"].as_str()?)))
+                .collect()
+        } else {
+            message["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|item| item["type"] == "tool")
+                .filter_map(|item| Some((item["id"].as_str()?, item["name"].as_str()?)))
+                .collect()
+        };
+        if !in_message.is_empty() {
+            self.store.snapshot(session_ref, |tx| {
+                for time in &mut beside.tool_times {
+                    let Some(&name) = in_message.get(time.tool_call_id.as_str()) else {
+                        continue;
+                    };
+                    let record = time
+                        .call_key
+                        .as_deref()
+                        .map(|key| tx.tool_call_record(key))
+                        .transpose()?
+                        .flatten();
+                    time.name = Some(
+                        record
+                            .map_or_else(|| names.plan_name(name).to_owned(), |record| record.tool),
+                    );
+                }
+                Ok(())
+            })?;
+        }
         beside.cut_calls.append(&mut refused.into_inner());
         if session.harness == crate::runner::host::OPENCODE2 {
             self.mark_stopped(session_ref, run_id, &mut beside.tool_times)?;

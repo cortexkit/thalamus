@@ -5,18 +5,36 @@ use crate::runner::test_providers::{attach_to_runner, Mc};
 
 /// A session with a running turn, whose plan names a guard of every tool call when `checked`.
 async fn guarded(checked: bool) -> (Fixture, Arc<Mc>) {
+    guarded_tool(checked, "bash").await
+}
+
+async fn guarded_tool(checked: bool, name: &str) -> (Fixture, Arc<Mc>) {
     let f = fixture();
     let mc = Arc::new(Mc::default());
-    let guard = json!({"hook": "pre_tool", "phase": "validate", "ops": [],
+    let mut guard = json!({"hook": "pre_tool", "phase": "validate", "ops": [],
         "on_unavailable": "refuse", "budget_ms": 20_000});
+    if name != "bash" {
+        guard["tools"] = json!([name]);
+        f.host
+            .serves_admitted
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        f.provider
+            .tool_reply_max_ms
+            .lock()
+            .unwrap()
+            .insert(("aft".into(), name.into()), 5_000);
+    }
     *mc.declaration.lock().unwrap() = Some(json!({"subscriptions": [guard]}));
     *mc.hook_answer.lock().unwrap() = Some(json!({"answer": "pass"}));
     attach_to_runner(&f.runner, &f.store, &mc);
     f.provider.tool_replies.lock().unwrap().insert(
-        ("aft".into(), "bash".into()),
+        ("aft".into(), name.into()),
         json!({"content":[{"type":"text","text":"RAN"}]}),
     );
     let mut plan = crate::pi_head::open::tests::head_plan(false, false, false);
+    if name != "bash" {
+        f.provider.probe_tools(&mut plan, "aft", &[name]);
+    }
     if checked {
         plan["step_transform_items"] = json!([{"provider": "rules", "params": {},
             "subscriptions": [guard]}]);
@@ -47,6 +65,10 @@ async fn surface(f: &Fixture) -> Value {
     );
     let write = |tx: &mut crate::runner::store::Tx<'_>| tx.put_session(&session, 1_000_000);
     f.runner.store.write(&reference, write).unwrap();
+    request_surface(f).await
+}
+
+async fn request_surface(f: &Fixture) -> Value {
     let endpoint = endpoint_for(f);
     let request = json!({"session_id":f.host.only(),"request_id":uuid::Uuid::new_v4(),
         "step":true,"provider":"anthropic","model":"claude-opus-5"});
@@ -54,6 +76,44 @@ async fn surface(f: &Fixture) -> Value {
     assert_eq!(status, StatusCode::OK, "{answer}");
     assert!(answer.get("refused").is_none(), "{answer}");
     answer
+}
+
+#[tokio::test]
+async fn opencode2_tool_alias_runs_under_the_plan_name() {
+    let name = "probe.search_code";
+    let alias = "probe_search_code_HuyCFG";
+    let (f, mc) = guarded_tool(true, name).await;
+    let tools = request_surface(&f).await;
+    let offered = tools["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == alias)
+        .unwrap_or_else(|| panic!("the alias is missing: {tools}"));
+    assert_eq!(offered["reply"]["max_ms"], 25_000);
+
+    let endpoint = endpoint_for(&f);
+    let call = json!({"session_id":f.host.only(),"request_id":uuid::Uuid::new_v4(),
+        "call_id":"dotted","call_key":"message/dotted","tool":alias,"args":{}});
+    let (status, answer) = endpoint
+        .exchange(endpoint.token(), TOOLS_EXECUTE, call)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["result"]["outcome"], "completed", "{answer}");
+    assert_eq!(mc.calls_to("transform.hook").len(), 1);
+    assert!(f
+        .provider
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(module, body)| module == "aft" && body["name"] == name));
+    let record = f
+        .runner
+        .tool_call_record(&owner().session_ref().unwrap(), "message/dotted")
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.tool, name);
 }
 
 /// The plugin ends a call at the tool's own limit, counted from its first request, so the

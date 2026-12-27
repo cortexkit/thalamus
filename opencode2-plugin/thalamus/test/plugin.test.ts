@@ -254,8 +254,8 @@ test("each request carries exactly the plan's system text and its own tool defin
   assert.equal(event.tools.board, copy);
 });
 
-test("tools whose names OpenCode keeps in another form reach the model under the plan's names", async () => {
-  const names = ["board", "github.search_code", "github_search_code", "github/search_code", "github.search.code", "a_2e_b.c", "a.b.c", "suche.größe"];
+test("a tool alias and the ordinary name it resembles reach the model as separate tools", async () => {
+  const names = ["github_search_code_iFrJ6h", "github_search_code"];
   const tools = names.map((name) => ({ name, description: `The tool ${name}.`, input_schema: schema }));
   const ctx = context();
   const thalamus = createThalamus({ call: module({ "/oc2/surface": { ...plan, tools } }).call });
@@ -267,11 +267,6 @@ test("tools whose names OpenCode keeps in another form reach the model under the
   await thalamus.context(ctx, event);
   assert.deepEqual(Object.entries(event.tools).map(([name, tool]) => [name, tool.description]),
     names.map((name) => [name, `The tool ${name}.`]));
-
-  const [key] = [...ctx.registered].find(([, tool]) => tool.description === "The tool github.search_code.")!;
-  const error = new Error(`Invalid arguments for tool "${key}":\n- path: Missing key`);
-  thalamus.namePlanTool(fake({ sessionID: "ses_1", tool: key, status: "error", error }));
-  assert.equal(error.message, 'Invalid arguments for tool "github.search_code":\n- path: Missing key');
 });
 
 test("the direct after hook renames only the heading of a plan tool's argument error", async () => {

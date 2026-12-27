@@ -837,6 +837,22 @@ impl Runner {
             })?;
         }
         self.store.snapshot(reference, |tx| {
+            let names = super::model_names::ModelNames::for_session(session);
+            for call in row.tool_calls_mut() {
+                let record = call
+                    .call_key
+                    .as_deref()
+                    .map(|key| tx.tool_call_record(key))
+                    .transpose()?
+                    .flatten();
+                let bare = if profile == crate::compaction::ANTHROPIC_SERIALIZER_PROFILE {
+                    super::output_refs::claude_code_tool_name(&call.name)
+                } else {
+                    &call.name
+                };
+                call.name =
+                    record.map_or_else(|| names.plan_name(bare).to_owned(), |record| record.tool);
+            }
             // The sets of a reply's calls are placed by the calls' keys, which are set by now.
             if super::declares_group(&session.harness, groups::OUTPUT_REFS) {
                 super::output_refs::display(tx, &entry.mid, &entry.message, &mut row)?;

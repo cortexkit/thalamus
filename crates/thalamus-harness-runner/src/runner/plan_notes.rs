@@ -655,7 +655,11 @@ pub(crate) fn check_refresh_policy(
 
 /// The changes to announce: a system note if needed, new or corrected removals,
 /// then restorations of still-offered tools previously announced as removed.
-fn note_texts(change: &ChangeState, pending: &PendingPlan) -> Vec<String> {
+fn note_texts(
+    change: &ChangeState,
+    pending: &PendingPlan,
+    model_name: impl Fn(&str) -> String,
+) -> Vec<String> {
     let mut texts = Vec::new();
     if pending_system_differs(change, pending) {
         texts.extend(pending.system_note.clone());
@@ -682,7 +686,7 @@ fn note_texts(change: &ChangeState, pending: &PendingPlan) -> Vec<String> {
         removed
             .iter()
             .filter(|name| !pending.removed.contains(name))
-            .map(|name| tool_addition(name)),
+            .map(|name| tool_addition(&model_name(name))),
     );
     texts
 }
@@ -1388,7 +1392,18 @@ impl Runner {
                 .iter()
                 .any(|note| note.generation == pending.generation)
         {
-            texts.extend(note_texts(change, pending));
+            let session = self.session(session_ref).ok().flatten();
+            let names = session
+                .as_ref()
+                .map(super::model_names::ModelNames::for_session)
+                .unwrap_or_default();
+            texts.extend(note_texts(change, pending, |name| {
+                let name = names.model_name(name);
+                session.as_ref().map_or_else(
+                    || name.to_owned(),
+                    |session| self.host_tool_name(session, name).into_owned(),
+                )
+            }));
         }
         texts
     }

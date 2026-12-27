@@ -37,6 +37,10 @@ pub(super) struct Call<'a> {
 /// What Claude Code puts before the names of the plan's tools.
 const CLAUDE_CODE_PREFIX: &str = "mcp__thalamus__";
 
+pub(super) fn claude_code_tool_name(name: &str) -> &str {
+    name.strip_prefix(CLAUDE_CODE_PREFIX).unwrap_or(name)
+}
+
 impl<'a> Reply<'a> {
     /// The finished reply that `message`, a body as the runner serves it, is. `None` for any
     /// other message.
@@ -131,7 +135,7 @@ impl<'a> Reply<'a> {
                 let name = text(&block["name"]);
                 Call {
                     id: text(&block["id"]),
-                    name: name.strip_prefix(CLAUDE_CODE_PREFIX).unwrap_or(name),
+                    name: claude_code_tool_name(name),
                     arguments: &block["input"],
                 }
             })
@@ -159,10 +163,11 @@ impl<'a> Reply<'a> {
         keys: &[Option<String>],
         catalog: &Catalog,
         targets: &BTreeMap<u64, wire::Target>,
+        names: &super::model_names::ModelNames,
     ) -> Sets {
         let mut sets = Vec::new();
         for (call, key) in self.calls.iter().zip(keys) {
-            let (Some(key), Some(slots)) = (key, catalog.get(call.name)) else {
+            let (Some(key), Some(slots)) = (key, catalog.get(names.plan_name(call.name))) else {
                 continue;
             };
             let mut resolution = wire::Resolution::new();
@@ -252,7 +257,11 @@ pub(super) fn record(
     if session.harness != host::OPENCODE2 {
         let catalog = tx.output_ref_catalog(&plan_id)?;
         let keys = call_keys(tx, session, mid, message, &reply)?;
-        if reply.sets(&keys, &catalog, &BTreeMap::new()).is_empty() {
+        let names = super::model_names::ModelNames::for_session(session);
+        if reply
+            .sets(&keys, &catalog, &BTreeMap::new(), &names)
+            .is_empty()
+        {
             return Ok(());
         }
     }
@@ -887,7 +896,8 @@ impl Runner {
         })?;
         // Most replies name no number. Their sets don't depend on the request that wrote
         // them, so it isn't looked up.
-        let unresolved = reply.sets(&keys, catalog, &BTreeMap::new());
+        let names = super::model_names::ModelNames::for_session(session);
+        let unresolved = reply.sets(&keys, catalog, &BTreeMap::new(), &names);
         if unresolved
             .iter()
             .all(|(_, resolution)| resolution.records.iter().all(|record| record.tag.is_none()))
@@ -998,7 +1008,7 @@ impl Runner {
                 targets.extend(found.into_iter().flatten());
             }
         }
-        Ok(Some(reply.sets(&keys, catalog, &targets)))
+        Ok(Some(reply.sets(&keys, catalog, &targets, &names)))
     }
 
     /// Reply `mid` as its host's row, or `None` when the host no longer has it.
@@ -1054,6 +1064,8 @@ impl Runner {
         }
         let name = reply.calls.iter().find(|call| call.id == part);
         let name = name.map_or(tool.name.as_str(), |call| call.name);
+        let names = super::model_names::ModelNames::for_session(session);
+        let name = names.plan_name(name);
         let output = tool.output.as_deref().unwrap_or_default();
         let mut target = wire::Target::text(at.to_string(), output.as_bytes().to_vec());
         target.tool = Some(name.to_owned());

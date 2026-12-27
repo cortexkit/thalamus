@@ -34,7 +34,7 @@ const SCHEMA_ERRORS_SHOWN: usize = 2_000;
 /// because of the hooks before and after it. It is a member beside the tools: everything that compares tools or
 /// takes their digest reads the tools as the plan offers them. [`serve_waits`] takes it out.
 /// It is named for the first of the two hooks, because stored launches carry the name.
-const WAITS: &str = "pre_tool_wait_ms";
+pub(in crate::runner) const WAITS: &str = "pre_tool_wait_ms";
 
 /// Note on `surface` how long the hooks of `items` may take for each of its tools. A plan
 /// without such hooks leaves it as it is.

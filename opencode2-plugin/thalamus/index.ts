@@ -153,38 +153,29 @@ const SUBMIT_RESULT = "submit_result";
 // Where the runner marks a message it delivered, in the prompt's metadata.
 export const DELIVERY_KEY = "cortexkit_delivery";
 // OpenCode 2 wraps plugin tools into its code-mode `execute` tool unless they opt out;
-// plan tools are offered top level, as the plan names them.
+// plan tools are offered top level, under the runner's model-facing names.
 const TOOL_OPTIONS = Object.freeze({ codemode: false });
 // OpenCode hides tools registered under certain names before any hook runs, matching
 // the registry key alone. For model ids containing `gpt-`, unless either id contains
 // `oss` or `gpt-4`, it hides `edit` and `write`; otherwise it hides `patch`
 // (`packages/core/src/tool/model-policy.ts` in 2.4.1 and 2.4.2). Plan tools are registered
 // under `registryKey(name)`, which no policy names, and every request offers them under
-// the plan's names: OpenCode hands the `context` hook a fresh copy of each registered
+// the runner's model-facing names: OpenCode hands `context` a fresh copy of each registered
 // definition keyed by its registry key, matches the hook's tools to registrations by
 // object identity before key, offers each under the hook's key and dispatches it to its
-// registration (`session/model-request.ts`, the same in 2.3.2, 2.4.1 and 2.4.2). The plan name
+// registration (`session/model-request.ts`, the same in 2.3.2, 2.4.1 and 2.4.2). The request name
 // is what the model, `execute.before` and the stored call see; only `execute.after`
 // sees the registry key.
-//
-// OpenCode keeps a tool under its name with `_` for every character outside
-// `[a-zA-Z0-9_-]` (`normalizedName`, `packages/core/src/tool/runtime.ts` in 2.6.7). A name
-// with such a character is written out in the characters it keeps, `_` as `__` and any
-// other as its code between two `_`, under a prefix of its own: so the plugin finds the tool
-// again, and `a.b`, `a_b` and `a/b` stay three tools.
 const REGISTRY_PREFIX = "thalamus_";
-const ESCAPED_REGISTRY_PREFIX = "thalamus-";
 export function registryKey(name: string) {
-  if (/^[a-zA-Z0-9_-]*$/.test(name)) return REGISTRY_PREFIX + name;
-  return ESCAPED_REGISTRY_PREFIX + name.replace(/[^a-zA-Z0-9-]/gu, (character) =>
-    character === "_" ? "__" : `_${character.codePointAt(0)!.toString(16)}_`);
+  return REGISTRY_PREFIX + name;
 }
 
 // A tool's definition as the provider is offered it.
 type OfferedTool = SessionContext["tools"][string];
 
-// The request's tools: each of `definitions` (by plan name, in plan order) as OpenCode's
-// copy of its registration, moved to the plan name and given that definition, so the
+// The request's tools: each definition, in plan order, as OpenCode's copy of its
+// registration, moved to the model-facing name and given that definition, so the
 // request carries this session's description and schema, never another session's
 // registration of the same name. The copies are the request's own, so setting them
 // changes nothing else. Null when one of them isn't registered.

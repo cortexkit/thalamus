@@ -63,6 +63,7 @@ pub(super) fn calls(
     message: &Value,
     ordinal: u64,
     registrations: &[Registration],
+    names: &model_names::ModelNames,
 ) -> rusqlite::Result<Vec<RunToolCall>> {
     codec
         .tool_calls(message)
@@ -95,13 +96,23 @@ pub(super) fn calls(
                 CallState::Writing | CallState::Running => ("pending", None),
             };
             let mut call = call(stored, outcome, ordinal).with_position(position as u32);
+            let record = stored
+                .call_key
+                .as_deref()
+                .map(|key| tx.tool_call_record(key))
+                .transpose()?
+                .flatten();
+            call.name = record.map_or_else(
+                || names.plan_name(&stored.name).to_owned(),
+                |record| record.tool,
+            );
             call.result_bytes =
                 result.map(|v| serde_json::to_vec(v).expect("stored result is JSON").len() as u64);
             if result.is_some() {
                 call.result_ordinal = Some(ordinal);
             }
             if !refused && dispatched(stored) {
-                call.dispatched_to = dispatched_to(&stored.name, registrations);
+                call.dispatched_to = dispatched_to(&call.name, registrations);
             }
             Ok(call)
         })
@@ -579,7 +590,12 @@ impl Runner {
             Ok((facts, records, open, end))
         })?;
         let mut calls = Vec::with_capacity(uses.len() + open.len());
+        let names = model_names::ModelNames::for_session(session);
         for (call, record) in uses.iter().zip(&records) {
+            let bare = super::output_refs::claude_code_tool_name(&call.name);
+            let name = record
+                .as_ref()
+                .map_or_else(|| names.plan_name(bare), |record| &record.tool);
             let permission = facts
                 .get(&call.mid)
                 .and_then(|facts| {
@@ -611,7 +627,7 @@ impl Runner {
             };
             let mut listed = RunToolCall::new(
                 call.id.as_str(),
-                call.name.as_str(),
+                name,
                 call.input.clone(),
                 outcome,
                 call.ordinal,
@@ -697,6 +713,7 @@ impl Runner {
         let held = self.run_window(session_ref, session, run, guard).await?;
         let keys = super::call_identity::CallKeys::of(session);
         let running = !run.terminal();
+        let names = model_names::ModelNames::for_session(session);
         Ok(self.store.snapshot(session_ref, |tx| {
             let mut calls = Vec::new();
             for (index, entry) in held.iter().enumerate() {
@@ -718,6 +735,9 @@ impl Runner {
                     let name = crate::neutral::antigravity::reader_tool_name(stored_name);
                     let keyed = keys.step_call(tx, &entry.mid, id)?;
                     let record = keyed.recorded(|key| tx.tool_call_record(key))?;
+                    let plan_name = record
+                        .as_ref()
+                        .map_or_else(|| names.plan_name(name), |record| &record.tool);
                     // Model ids can repeat, so only a step before the next reply counts.
                     let stored = held[index + 1..]
                         .iter()
@@ -741,7 +761,7 @@ impl Runner {
                     };
                     let mut call = RunToolCall::new(
                         id,
-                        name,
+                        plan_name,
                         made.get("args").cloned().unwrap_or_else(|| json!({})),
                         outcome,
                         entry.ordinal,
@@ -761,7 +781,7 @@ impl Runner {
                             .is_some()
                             && matches!(outcome, outcomes::SUCCEEDED | outcomes::FAILED) =>
                         {
-                            dispatched_to(name, &session.registrations)
+                            dispatched_to(plan_name, &session.registrations)
                         }
                         None => None,
                     };
@@ -822,6 +842,7 @@ impl Runner {
             }
         }
         let keys = super::call_identity::CallKeys::of(session);
+        let names = model_names::ModelNames::for_session(session);
         Ok(self.store.snapshot(session_ref, |tx| {
             let index = super::call_identity::index_of(tx);
             let mut calls = Vec::with_capacity(stored.len());
@@ -829,6 +850,14 @@ impl Runner {
                 let id = block["id"].as_str().unwrap_or_default();
                 let name = block["name"].as_str().unwrap_or_default();
                 let keyed = keys.pi(&index, message, id)?;
+                let record = keyed
+                    .as_ref()
+                    .map(|keyed| keyed.recorded(|key| tx.tool_call_record(key)))
+                    .transpose()?
+                    .flatten();
+                let plan_name = record
+                    .as_ref()
+                    .map_or_else(|| names.plan_name(name), |record| &record.tool);
                 let RecordedDispatch { route, pre_tool } = keyed
                     .as_ref()
                     .map(|keyed| keyed.recorded(|key| tx.recorded_dispatch(key)))
@@ -853,7 +882,7 @@ impl Runner {
                 };
                 let mut call = RunToolCall::new(
                     id,
-                    name,
+                    plan_name,
                     block.get("arguments").cloned().unwrap_or_else(|| json!({})),
                     outcome,
                     *ordinal,
@@ -1352,7 +1381,14 @@ mod tests {
                 .runner
                 .store
                 .read("test", |tx| {
-                    calls(tx, codec, message, ordinal, &registrations)
+                    calls(
+                        tx,
+                        codec,
+                        message,
+                        ordinal,
+                        &registrations,
+                        &model_names::ModelNames::default(),
+                    )
                 })
                 .unwrap()
         };

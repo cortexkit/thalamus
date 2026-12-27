@@ -258,6 +258,11 @@ fn plan_tools(
         .map(Vec::as_slice)
         .unwrap_or_default();
     let definitions: Vec<_> = if let Some(order) = observed_order {
+        let names = super::model_names::ModelNames::for_session(session);
+        let order: Vec<_> = order
+            .iter()
+            .map(|name| names.plan_name(name).to_owned())
+            .collect();
         let synthetic = cortexkit_role_llm_runner::structured_output::SUBMIT_RESULT_TOOL;
         if session.launch.private_host_paths.is_some()
             && order.iter().any(|name| name == synthetic)
@@ -271,7 +276,7 @@ fn plan_tools(
                 .collect();
             ordered_definitions(definitions, &plan)?
         } else {
-            ordered_definitions(definitions, order)?
+            ordered_definitions(definitions, &order)?
         }
     } else {
         definitions.iter().collect()

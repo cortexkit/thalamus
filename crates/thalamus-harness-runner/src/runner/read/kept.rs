@@ -102,8 +102,8 @@ pub(in crate::runner) fn refer(
 }
 
 impl Beside {
-    /// Take the times of brought calls from `kept`. Only the tool's name is this harness's
-    /// matter: it is there where the stored message names the tool otherwise.
+    /// Keep the plan name and times of calls imported from another harness. Older facts
+    /// without a name fall back to what this session can read from the message.
     pub(super) fn keep_times(&mut self, kept: KeptCalls) {
         if kept.is_empty() {
             return;
@@ -114,7 +114,7 @@ impl Beside {
             let at = own.iter().position(|time| time.tool_call_id == *id);
             let name = at.and_then(|at| own.remove(at).name);
             if let Some(mut time) = kept.time {
-                time.name = name;
+                time.name = time.name.or(name);
                 self.tool_times.push(time);
             }
             if let Some(reason) = kept.reason {

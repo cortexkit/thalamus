@@ -78,6 +78,7 @@ pub mod lineage;
 mod live_waits;
 pub mod media;
 pub mod media_limits;
+mod model_names;
 mod model_unavailable;
 pub mod move_hosts;
 mod notices;

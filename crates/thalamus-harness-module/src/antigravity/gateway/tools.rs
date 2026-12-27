@@ -8,8 +8,135 @@
 //! what it would have read had the agent loaded the tools in full.
 
 use serde_json::{json, Map, Value};
+use std::borrow::Cow;
 
-use crate::neutral::antigravity::plan_tool_name;
+use crate::neutral::antigravity::{plan_tool_name, PLAN_TOOL_PREFIX};
+
+const MAX_FUNCTION_NAME_BYTES: usize = 64;
+
+pub(in crate::antigravity) fn model_name(name: &str) -> Cow<'_, str> {
+    if name.len() + PLAN_TOOL_PREFIX.len() > MAX_FUNCTION_NAME_BYTES {
+        Cow::Borrowed(name)
+    } else {
+        Cow::Owned(format!("{PLAN_TOOL_PREFIX}{name}"))
+    }
+}
+
+fn unprefixed(name: &str) -> Option<&str> {
+    plan_tool_name(name).filter(|_| name.len() > MAX_FUNCTION_NAME_BYTES)
+}
+
+fn provider_name(declaration: &mut Value) -> bool {
+    let Some(name) = declaration["name"].as_str() else {
+        return false;
+    };
+    let Some(bare) = unprefixed(name) else {
+        return false;
+    };
+    declaration["name"] = Value::String(bare.to_owned());
+    true
+}
+
+pub(super) fn provider_request(request: &Value) -> Cow<'_, Value> {
+    fn children(value: &Value) -> &[Value] {
+        value.as_array().map_or(&[], Vec::as_slice)
+    }
+    let declarations = children(&request["tools"])
+        .iter()
+        .flat_map(|group| children(&group["functionDeclarations"]));
+    let history = children(&request["contents"])
+        .iter()
+        .flat_map(|content| children(&content["parts"]))
+        .flat_map(|part| {
+            [part.get("functionCall"), part.get("functionResponse")]
+                .into_iter()
+                .flatten()
+        });
+    if declarations
+        .chain(history)
+        .any(|tool| tool["name"].as_str().and_then(unprefixed).is_some())
+    {
+        let mut wire = request.clone();
+        provider_names(&mut wire);
+        Cow::Owned(wire)
+    } else {
+        Cow::Borrowed(request)
+    }
+}
+
+/// Keep the agent's MCP prefix where Gemini has room for it. On longer names, drop it
+/// consistently from the declarations and from both halves of each call in the history.
+fn provider_names(request: &mut Value) -> bool {
+    let mut changed = false;
+    for group in request
+        .get_mut("tools")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        for declaration in group
+            .get_mut("functionDeclarations")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            changed |= provider_name(declaration);
+        }
+    }
+    for content in request
+        .get_mut("contents")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        for part in content
+            .get_mut("parts")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            for kind in ["functionCall", "functionResponse"] {
+                if let Some(function) = part.get_mut(kind) {
+                    changed |= provider_name(function);
+                }
+            }
+        }
+    }
+    changed
+}
+
+/// Translate long plan-tool names back to the agent's namespace before it records or runs
+/// them. The agent's native tools are shorter than the names for which removing the prefix
+/// is necessary, so the response needs no declaration lookup or per-request state.
+pub(super) fn native_names(response: &mut Value) -> bool {
+    let mut changed = false;
+    for candidate in response
+        .get_mut("candidates")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(parts) = candidate
+            .pointer_mut("/content/parts")
+            .and_then(Value::as_array_mut)
+        {
+            for part in parts {
+                let Some(name) = part.pointer_mut("/functionCall/name") else {
+                    continue;
+                };
+                if let Some(bare) = name.as_str().filter(|bare| {
+                    !bare.starts_with(PLAN_TOOL_PREFIX)
+                        && bare.len() <= MAX_FUNCTION_NAME_BYTES
+                        && bare.len() + PLAN_TOOL_PREFIX.len() > MAX_FUNCTION_NAME_BYTES
+                }) {
+                    *name = Value::String(format!("{PLAN_TOOL_PREFIX}{bare}"));
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
+}
 
 /// Stands for the tool's description in the list the agent gets. The agent puts its own
 /// words before it.
@@ -128,6 +255,63 @@ fn insert_sorted(fields: &mut Map<String, Value>, key: &str, value: Value) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn antigravity_tool_alias_prefix_round_trips_at_the_provider_length_limit() {
+        use super::{native_names, provider_request, PLAN_TOOL_PREFIX};
+        use serde_json::json;
+
+        let alias = format!("{}_HuyCFG", "search".repeat(9));
+        let native = format!("{PLAN_TOOL_PREFIX}{alias}");
+        let fitting = format!(
+            "{PLAN_TOOL_PREFIX}{}",
+            "t".repeat(64 - PLAN_TOOL_PREFIX.len())
+        );
+        let native_request = json!({"tools":[{"functionDeclarations":[{"name":native},{"name":fitting}]}],
+            "contents":[{"role":"model","parts":[{"functionCall":{"name":native,"args":{}}}]},
+                {"role":"user","parts":[{"functionResponse":{"name":native,"response":{"ok":true}}}]}]});
+        let request = provider_request(&native_request);
+        assert_eq!(
+            request["tools"][0]["functionDeclarations"][0]["name"],
+            alias
+        );
+        assert_eq!(
+            request["tools"][0]["functionDeclarations"][1]["name"],
+            fitting
+        );
+        assert_eq!(
+            request["contents"][0]["parts"][0]["functionCall"]["name"],
+            alias
+        );
+        assert_eq!(
+            request["contents"][1]["parts"][0]["functionResponse"]["name"],
+            alias
+        );
+        assert!(matches!(
+            provider_request(&request),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert_eq!(
+            native_request["tools"][0]["functionDeclarations"][0]["name"],
+            native
+        );
+
+        let mut response = json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":alias,"args":{}}},
+            {"functionCall":{"name":fitting,"args":{}}},{"functionCall":{"name":"manage_task","args":{}}}]}}]});
+        assert!(native_names(&mut response));
+        assert_eq!(
+            response["candidates"][0]["content"]["parts"][0]["functionCall"]["name"],
+            native
+        );
+        assert_eq!(
+            response["candidates"][0]["content"]["parts"][1]["functionCall"]["name"],
+            fitting
+        );
+        assert_eq!(
+            response["candidates"][0]["content"]["parts"][2]["functionCall"]["name"],
+            "manage_task"
+        );
+    }
+
     use super::*;
 
     fn tool() -> Value {

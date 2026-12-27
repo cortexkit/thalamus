@@ -1115,6 +1115,7 @@ impl Runner {
                         &message.message,
                         assigned.ordinal,
                         &session.registrations,
+                        &super::model_names::ModelNames::for_session(&session),
                     )? {
                         closed_result |= tx.upsert_call(owner, &message.mid, &call)?;
                     }
@@ -1433,6 +1434,7 @@ impl Runner {
                             &message,
                             entry.ordinal,
                             &session.registrations,
+                            &super::model_names::ModelNames::for_session(&session),
                         )? {
                             tx.upsert_call(&owner, &entry.mid, &call)?;
                         }

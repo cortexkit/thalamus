@@ -18,10 +18,6 @@ use crate::neutral::antigravity::{
     call_key, call_segment, plan_tool_name, PLAN_TOOL_PREFIX as MCP_PREFIX,
 };
 
-pub(super) fn model_tool_name(name: &str) -> String {
-    format!("{MCP_PREFIX}{name}")
-}
-
 /// Whether the agent's tool name `name` is one of the plan's tools, which the agent calls
 /// through the module's MCP server, rather than one of the agent's own tools.
 pub(super) fn is_plan_tool(name: &str) -> bool {
@@ -377,6 +373,66 @@ impl Drop for Registration {
     fn drop(&mut self) {
         self.server.revoke(&self.reference, &self.token);
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn antigravity_tool_alias_runs_under_the_plan_name() {
+    use serde_json::json;
+
+    let (hosted, mc) = mcp::tests::hosted_with_tool_alias("antigravity-dotted").await;
+    let surface = hosted.runner.surface_on_record(&hosted.reference).unwrap();
+    let gate = Arc::new(Gate::new(surface["tools"].as_array().unwrap().clone()));
+    let lane = hosted.lane.session(
+        &hosted.reference,
+        &hosted.session,
+        hosted.host.clone(),
+        "dotted",
+        Arc::new(Keys(Arc::downgrade(&gate))),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let journal = Arc::new(Journal::new(
+        dir.path().join("steps.db"),
+        Arc::new(super::descriptor::synthetic_decoder()),
+        crate::neutral::antigravity::StepNames::plain(),
+    ));
+    assert!(gate
+        .ready
+        .set(Ready {
+            native: hosted.session.clone(),
+            root: hosted.session.clone(),
+            journal,
+            lane,
+            host: std::sync::Weak::new(),
+            reference: hosted.reference.clone(),
+        })
+        .is_ok());
+
+    let alias = "probe_search_code_HuyCFG";
+    let tools = gate.list().await.unwrap();
+    assert!(tools.iter().any(|tool| tool["name"] == alias), "{tools:?}");
+    let reply = gate
+        .step(
+            CallStep::Start,
+            &json!({"call_id":"dotted","call_key":"message/dotted","tool":alias,"args":{}}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply["result"]["outcome"], "completed", "{reply}");
+    assert_eq!(mc.calls_to("transform.hook").len(), 1);
+    assert!(hosted
+        .provider
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(module, body)| module == "aft" && body["name"] == "probe.search_code"));
+    let record = hosted
+        .runner
+        .tool_call_record(&hosted.reference, "message/dotted")
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.tool, "probe.search_code");
 }
 
 #[cfg(test)]

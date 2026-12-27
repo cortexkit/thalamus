@@ -201,6 +201,7 @@ pub(super) fn relay(
                     return Some((Err(error), None));
                 }
             };
+            super::tools::native_names(&mut response);
             let finish = finishes(&response);
             let (sends, cut) = text.pass(&mut response, finish);
             observe(&response, finish || cut);

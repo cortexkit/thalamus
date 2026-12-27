@@ -95,6 +95,9 @@ impl KeptCall {
     /// Put the call's facts on its display entry `part`.
     pub fn show(&self, part: &mut ToolCallPart) {
         let shown = self.shown();
+        if let Some(name) = self.time.as_ref().and_then(|time| time.name.as_ref()) {
+            part.name.clone_from(name);
+        }
         part.call_key.clone_from(&self.call.call_key);
         part.call_carrier.clone_from(&self.call.call_carrier);
         part.schema_pin = shown.schema_pin;

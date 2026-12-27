@@ -2238,6 +2238,7 @@ impl Runner {
                 surface = super::structured::apply_surface(surface, frozen);
             }
             super::pre_tool::note_waits(&step_items, &mut surface);
+            super::model_names::ModelNames::render_surface(&mut surface);
             serde_json::from_value(surface).expect("admission constructs a launch surface")
         });
         let records_billing_owner = selected_host.records_billing_owner();

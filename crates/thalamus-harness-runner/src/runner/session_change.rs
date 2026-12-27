@@ -476,6 +476,7 @@ fn tools_not_listed(definitions: &Value, answer: &Value) -> Option<Value> {
 fn as_served(tools: Value, items: &[super::step_transform::StepItem]) -> Value {
     let mut surface = json!({ "tools": tools });
     super::pre_tool::note_waits(items, &mut surface);
+    super::model_names::ModelNames::render_surface(&mut surface);
     super::pre_tool::serve_waits(&mut surface);
     surface["tools"].take()
 }
@@ -537,6 +538,7 @@ pub(crate) fn surface(session: &SessionRecord) -> Value {
         "tools": tools,
     });
     session.note_hook_waits(&mut surface);
+    super::model_names::ModelNames::render_surface(&mut surface);
     surface
 }
 
@@ -1289,9 +1291,10 @@ impl Runner {
             .filter(|name| !offered.contains(name))
             .cloned()
             .collect();
+        let names = super::model_names::ModelNames::for_session(&session);
         let codemode = (!session.launch.no_tools
             && offered.iter().any(|name| name.as_str() == "codemode"))
-        .then(|| self.model_tool_name(&session, "codemode"));
+        .then(|| self.host_tool_name(&session, names.model_name("codemode")));
         let removal_texts = removed
             .iter()
             .filter_map(|name| {
@@ -1307,7 +1310,7 @@ impl Runner {
                 });
                 let text = removal_text(
                     name,
-                    &self.model_tool_name(&session, name),
+                    &self.host_tool_name(&session, names.model_name(name)),
                     codemode.as_deref(),
                     item.map(|item| (item.module_id.as_str(), &item.preset)),
                     &admitted.selections,
@@ -2516,6 +2519,12 @@ impl Runner {
         };
         let mut value = due.map_or_else(|| surface(&session), |plan| install_offer(&session, plan));
         value["tools"] = catalog.tools;
+        value
+            .as_object_mut()
+            .expect("surface is an object")
+            .remove(super::pre_tool::WAITS);
+        session.note_hook_waits(&mut value);
+        super::model_names::ModelNames::render_surface(&mut value);
         value["install"] = json!(true);
         self.run_surface_for_start(session_ref, &session, value, true)
             .map(Some)
@@ -2608,9 +2617,11 @@ impl Runner {
         let Some(pending) = session.change.pending.as_ref() else {
             return Ok(None);
         };
-        let definitions = pending.tool_definitions.as_deref();
-        let added = definitions.and_then(|all| tools_not_listed(all, answer));
-        Ok(added.map(|added| as_served(added, &pending.step_items)))
+        let added = pending
+            .tool_definitions
+            .as_deref()
+            .and_then(|all| tools_not_listed(&as_served(all.clone(), &pending.step_items), answer));
+        Ok(added)
     }
 
     /// [`Self::surface_in_effect`] read from the session's record without taking its lock:
@@ -2637,7 +2648,11 @@ impl Runner {
         {
             let removed = self.mid_run_removed_tools(session_ref)?;
             if !removed.is_empty() {
-                answer["mid_run_removed_tools"] = json!(removed);
+                let names = super::model_names::ModelNames::including_removed(session, &removed);
+                answer["mid_run_removed_tools"] = json!(removed
+                    .iter()
+                    .map(|name| names.model_name(name))
+                    .collect::<Vec<_>>());
             }
         }
         Ok(answer)
@@ -2653,7 +2668,7 @@ impl Runner {
             .unwrap_or_default())
     }
 
-    fn model_tool_name<'a>(
+    pub(super) fn host_tool_name<'a>(
         &self,
         session: &SessionRecord,
         name: &'a str,
@@ -2663,6 +2678,14 @@ impl Runner {
     }
 
     pub(crate) fn applied_removal_text(&self, session: &SessionRecord, name: &str) -> String {
+        let names = super::model_names::ModelNames::including_removed(
+            session,
+            session
+                .change
+                .mid_run
+                .as_ref()
+                .map_or(&[], |last| last.removed.as_slice()),
+        );
         let item = session
             .change
             .mid_run
@@ -2674,10 +2697,10 @@ impl Runner {
                 .tool_names
                 .iter()
                 .any(|name| name == "codemode"))
-        .then(|| self.model_tool_name(session, "codemode"));
+        .then(|| self.host_tool_name(session, names.model_name("codemode")));
         removal_text(
             name,
-            &self.model_tool_name(session, name),
+            &self.host_tool_name(session, names.model_name(name)),
             codemode.as_deref(),
             item.map(|(provider, preset)| (provider.as_str(), preset)),
             &session.launch.selections,
@@ -2696,19 +2719,20 @@ impl Runner {
         session_ref: &str,
         name: &str,
     ) -> Result<Option<String>, Refusal> {
-        let session = self.store.snapshot(session_ref, |tx| {
-            if tx
-                .lifetime()?
-                .is_some_and(|lifetime| lifetime.mid_run_removed.iter().any(|tool| tool == name))
-            {
-                tx.session()
-            } else {
-                Ok(None)
-            }
-        })?;
-        Ok(session
-            .as_ref()
-            .map(|session| self.applied_removal_text(session, name)))
+        let (session, lifetime) = self
+            .store
+            .snapshot(session_ref, |tx| Ok((tx.session()?, tx.lifetime()?)))?;
+        let (Some(session), Some(lifetime)) = (session, lifetime) else {
+            return Ok(None);
+        };
+        let names =
+            super::model_names::ModelNames::including_removed(&session, &lifetime.mid_run_removed);
+        let name = names.plan_name(name);
+        Ok(lifetime
+            .mid_run_removed
+            .iter()
+            .any(|tool| tool == name)
+            .then(|| self.applied_removal_text(&session, name)))
     }
 
     /// The run a host is starting: the one pending run whose starting prompt the host

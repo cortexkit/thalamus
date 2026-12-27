@@ -1407,6 +1407,61 @@ async fn real_pi_send_started_call_joins_its_journal_dispatch() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
+async fn real_pi_runs_a_tool_with_a_dot_in_its_name() {
+    let rig = rig_with_commit("012345678".into()).await;
+    let (hosted, owner) = start_sessions(&rig);
+    let runner = open_tests::runner(&rig.f);
+    let provider = open_tests::provider(&rig.f);
+    let mut plan = open_tests::head_plan(false, false, false);
+    provider.probe_tools(
+        &mut plan,
+        "aft",
+        &["probe.search_code", "probe_search_code"],
+    );
+    provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "probe.search_code".into()),
+        json!({"content":[{"type":"text","text":"THE_DOTTED_TOOL_RAN"}]}),
+    );
+    let sent = open_tests::went_out(
+        &runner,
+        &owner,
+        &json!({
+            "send_id":"dotted", "prompt":"DOTTED_TOOL_PROBE", "plan":plan,
+            "model":{"provider":"probe", "model":"probe"}
+        }),
+    )
+    .await;
+    let run = &sent["run_id"];
+    let status = ended(&runner, &owner, run, 30).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let captures = open_tests::captures(rig.mock.1);
+    let request = &captures
+        .iter()
+        .find(|r| {
+            r["body"]["messages"]
+                .to_string()
+                .contains("DOTTED_TOOL_PROBE")
+        })
+        .unwrap()["body"];
+    let tools = request["tools"].as_array().unwrap();
+    for name in ["probe_search_code_HuyCFG", "probe_search_code"] {
+        assert!(
+            tools.iter().any(|tool| tool["function"]["name"] == name),
+            "{tools:?}"
+        );
+    }
+    assert!(captures.iter().any(|request| request["body"]["messages"]
+        .to_string()
+        .contains("THE_DOTTED_TOOL_RAN")));
+    let calls = open_tests::call_as(&runner, &owner, "run.tool_calls", json!({"run_id": run}))
+        .await
+        .unwrap();
+    assert_eq!(calls["calls"][0]["name"], "probe.search_code", "{calls}");
+    hosted.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
 async fn real_pi_session_starts_from_a_worker_plan() {
     let rig = rig_with_commit("012345678".into()).await;
     let (hosted, owner) = start_sessions(&rig);

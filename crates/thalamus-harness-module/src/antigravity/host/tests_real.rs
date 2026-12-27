@@ -805,6 +805,61 @@ async fn check_terminal_refusal(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+async fn real_antigravity_runs_a_tool_with_a_dot_in_its_name() {
+    let rig = Rig::new();
+    let mut plan = plan();
+    rig.provider.probe_tools(
+        &mut plan,
+        "prefrontal-core",
+        &["probe.search_code", "probe_search_code"],
+    );
+    rig.provider.tool_replies.lock().unwrap().insert(
+        ("prefrontal-core".into(), "probe.search_code".into()),
+        json!({"content":[{"type":"text","text":"THE_DOTTED_TOOL_RAN"}]}),
+    );
+    let module = rig.start().await;
+    let binding = rig.binding();
+    let run = module
+        .start_run_planned(&binding, "dotted", "DOTTED_TOOL_PROBE", plan)
+        .await;
+    let status = settle(&module.runner, &binding, &run, 45).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let requests = planners_from(&rig, 0);
+    let declarations = requests[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|group| {
+            group["functionDeclarations"]
+                .as_array()
+                .into_iter()
+                .flatten()
+        })
+        .collect::<Vec<_>>();
+    for name in [
+        "mcp_thalamus_probe_search_code_HuyCFG",
+        "mcp_thalamus_probe_search_code",
+    ] {
+        assert!(
+            declarations.iter().any(|tool| tool["name"] == name),
+            "{declarations:?}"
+        );
+    }
+    assert!(
+        requests.iter().any(|request| request["contents"]
+            .to_string()
+            .contains("THE_DOTTED_TOOL_RAN")),
+        "{requests:?}"
+    );
+    let calls = module
+        .call(&binding, "run.tool_calls", json!({"run_id":run}))
+        .await;
+    assert_eq!(calls["calls"][0]["name"], "probe.search_code", "{calls}");
+    module.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
 async fn real_antigravity_offers_an_object_without_properties_as_a_no_argument_tool() {
     let rig = Rig::new();
     let mut plan = plan();

@@ -633,6 +633,24 @@ The frozen tools are the session's whole tool surface: the host's built-in tools
 removed (OpenCode 2) or switched off (Pi). A later send that repeats the plan is a no-op;
 a different plan is `plan_drift`.
 
+### Tool names at the model boundary
+
+Tool names belong to the plan. A name of up to 64 ASCII letters, digits,
+underscores or hyphens, starting with a letter or underscore, goes to the model
+unchanged. Other names get distinct aliases in the same grammar. Tool definitions
+and runner-generated instructions use those aliases when addressing the model.
+
+Calls are translated back before dispatch and hook matching. The tool provider,
+run records, live tool events and display rows use the plan name; the served
+`message` bytes and `session.entries` retain the host's spelling. The runner
+derives aliases from the plan rather than storing them, including after a move
+or backup restore.
+
+Antigravity keeps its `mcp_thalamus_` prefix in native history, but leaves it off
+in Gemini requests when the prefixed name would exceed 64 bytes. A long plan
+name that itself starts with `mcp_thalamus_` is an exception: the returning name
+is indistinguishable from an already-prefixed one.
+
 ### Remote tool calls (`tool_routes`)
 
 OpenCode 2, Pi and Claude Code declare `tool_routes`. The owner enables routing
