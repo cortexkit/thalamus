@@ -227,15 +227,15 @@ Some company networks let programs reach the internet only through a proxy. The 
 
 **Backup.** If CortexKit's backup is on, it covers your Fonsos' chats in all four programs, and every quick session whose starter asked for a backup. It doesn't cover the chats of a Fonso's helpers unless their starter asked for it, or the programs themselves, which you install again. When you delete a quick session, its backup goes too. If you have switched its program off, CortexKit deletes its own records and the backup at once, and the program's copy of the chat as soon as you switch the program on again.
 
-**After you restore the backup on a new computer**, the chats come back by themselves, one after the other, the most recently used first. CortexKit keeps trying until each one is back.
+**On a new computer**, CortexKit can't put your chats back into the app yet. Restoring the backup there gives you the files. Keep the backup: an update brings the rest.
+
+**After you restored the backup on the same computer**, chats whose files are missing come back by themselves, one after the other, the most recently used first. CortexKit keeps trying until each one is back.
 
 - **If you open a chat that isn't back yet**, it goes ahead of the others. Try again a little later.
-- **The chat's folder:** a chat works in a folder. CortexKit takes the old one if it is there and belongs to the chat's project, else another folder of the project, one with the same name first. If there is none on this computer, the chat says so, and you choose one; for a project chat, one that is approved for the project.
-- **A Fonso's chat** waits until you have brought the Fonso over: remove the lost computer from your account first, then run `ck agents take <name>` on the new one.
+- **The chat's folder:** a chat works in a folder. CortexKit takes the old one if it is there and belongs to the chat's project, else another folder of the project, one with the same name first. If there is none, the chat says so, and you choose one; for a project chat, one that is approved for the project.
 - **A chat that you use on another computer** isn't brought back a second time. The backup may be older than the move, so CortexKit asks where each Fonso lives, also when the chat's files are here already. If the Fonso lives elsewhere, its chat waits here until the Fonso comes back.
 - **Newest messages:** what was said in a chat after the last backup of the chat list is there too, as far as the chat itself was backed up.
 - **What you write here after restoring** is never overwritten, and a copy that is here is never replaced by a backup that can't be read or lacks part of the chat.
-- **Old messages of a chat that changed its program** are in the backup too, encrypted. Their key lies in your vault, and the vault can't come back from CortexKit's backup yet. Until an update brings that, only the newer messages of such a chat can be read on the new computer.
 
 **When you uninstall CortexKit or a program.** The chats stay in CortexKit's data folder: `~/.local/share/cortexkit` on macOS and Linux, `%LOCALAPPDATA%\cortexkit` on Windows. `ck harness remove` leaves them, too. If you give the computer away, delete that folder after you have uninstalled CortexKit.
 
