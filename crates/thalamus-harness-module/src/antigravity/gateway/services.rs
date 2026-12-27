@@ -80,6 +80,8 @@ pub struct Receipt {
 }
 
 pub(in crate::antigravity) const CREDENTIAL_ROTATED: &str = "credential_rotated";
+/// The vault gives the run's login out no more ([`crate::runner::lost_login`]).
+pub(in crate::antigravity) const LOGIN_LOST: &str = "login_lost";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReceiptRead {

@@ -11,7 +11,7 @@ use super::super::{prompt_text, resume};
 use super::kept::Keeping;
 use super::payer::Attempt;
 use super::provider_error::{self, NoAnswer, Outcome};
-use super::services::{AttemptTimes, CREDENTIAL_ROTATED};
+use super::services::{AttemptTimes, CREDENTIAL_ROTATED, LOGIN_LOST};
 use super::stream::{EarlyEnd, Told};
 use super::{
     intake, request, run_limits, stream, upload, Account, AccountReport, Body, ForwardCall,
@@ -242,7 +242,9 @@ async fn answer(
     } else {
         None
     };
-    let mut receipt = receipt(state, &account, ReceiptRead::Current).await?;
+    let mut receipt = receipt(state, &account, ReceiptRead::Current)
+        .await
+        .map_err(|refusal| end_lost(registration, &mut run, class, refusal))?;
     let mut refreshed = false;
     // Whether the request took its step in the chat, and whether the host knows it went out.
     let mut tried = false;
@@ -307,7 +309,9 @@ async fn answer(
                     return Err(refusal);
                 }
                 check_live(registration)?;
-                receipt = self::receipt(state, &account, ReceiptRead::Fresh).await?;
+                receipt = self::receipt(state, &account, ReceiptRead::Fresh)
+                    .await
+                    .map_err(|refusal| end_lost(registration, &mut run, class, refusal))?;
                 reread_receipt = true;
                 continue;
             }
@@ -323,9 +327,9 @@ async fn answer(
                 }
                 return Err(refusal);
             }
-            Err(refusal) if refusal.code == upload::NO_WAY => {
-                // Google got nothing of it, and another try would meet the same certificate or
-                // the same answer of the proxy.
+            Err(refusal) if [upload::NO_WAY, LOGIN_LOST].contains(&refusal.code) => {
+                // Google got nothing of it, and another try would meet the same certificate, the
+                // same answer of the proxy or the same vault without the login.
                 attempt.not_sent();
                 return Err(end_run(registration, &mut run, class, refusal));
             }
@@ -455,7 +459,9 @@ async fn answer(
                 if class == RequestClass::Planner {
                     limit_output(state, session, &mut body).await?;
                 }
-                receipt = self::receipt(state, &account, ReceiptRead::Current).await?;
+                receipt = self::receipt(state, &account, ReceiptRead::Current)
+                    .await
+                    .map_err(|refusal| end_lost(registration, &mut run, class, refusal))?;
                 refreshed = false;
                 run.tries = 0;
             }
@@ -533,7 +539,9 @@ async fn answer(
             }
             Outcome::Unauthorized if !refreshed => {
                 check_live(registration)?;
-                receipt = self::receipt(state, &account, ReceiptRead::Fresh).await?;
+                receipt = self::receipt(state, &account, ReceiptRead::Fresh)
+                    .await
+                    .map_err(|refusal| end_lost(registration, &mut run, class, refusal))?;
                 refreshed = true;
             }
             Outcome::Unauthorized => {
@@ -589,6 +597,21 @@ fn end_run(
         registration.terminal.send_replace(Some(error));
     }
     refusal
+}
+
+/// `refusal`, which ends the run if the vault gives its login out no more: the agent would ask
+/// again and again, and the vault would always say the same.
+fn end_lost(
+    registration: &Registration,
+    run: &mut RunAccount,
+    class: RequestClass,
+    refusal: Refusal,
+) -> Refusal {
+    if refusal.code == LOGIN_LOST {
+        end_run(registration, run, class, refusal)
+    } else {
+        refusal
+    }
 }
 
 impl RunAccount {

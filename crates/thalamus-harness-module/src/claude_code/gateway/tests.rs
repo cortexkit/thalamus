@@ -165,6 +165,7 @@ struct Sessions {
     step_accounts: Mutex<Vec<Option<String>>>,
     held_reasons: Mutex<Vec<String>>,
     credential_refusals: Mutex<Vec<(String, u64, crate::routing::GatewayCredentialRefused)>>,
+    lost_logins: Mutex<Vec<(String, LostLogin)>>,
     /// Every media ask the gateway made, and what the runner answers them with, in turn.
     media_asks: Mutex<Vec<Value>>,
     media_answers: Mutex<VecDeque<Value>>,
@@ -295,6 +296,12 @@ impl GatewaySessions for Sessions {
             .lock()
             .unwrap()
             .push((session_ref.into(), sequence, refusal));
+    }
+    fn login_lost(&self, session_ref: &str, lost: LostLogin) {
+        self.lost_logins
+            .lock()
+            .unwrap()
+            .push((session_ref.to_owned(), lost));
     }
     async fn held(&self, _session_ref: &str, reason: &str) {
         self.held_reasons.lock().unwrap().push(reason.to_owned());
@@ -2846,9 +2853,17 @@ async fn an_account_signed_in_to_after_the_listing_was_read_is_used_at_once() {
     assert_eq!(send(chosen("acct-2", TWO)).await, StatusCode::OK);
     assert_eq!(rig.vault.listings.load(Ordering::SeqCst), 2);
 
+    assert!(rig.sessions.lost_logins.lock().unwrap().is_empty());
     let unknown = send(chosen("acct-3", "oauth:anthropic:three")).await;
     assert_eq!(unknown, StatusCode::BAD_REQUEST);
+    // Removed while a run goes on: the kept listing still has it, and only its read says so.
+    rig.vault.rows.lock().unwrap().retain(|row| row.id != TWO);
+    let removed = send(chosen("acct-2", TWO)).await;
+    assert_eq!(removed, StatusCode::BAD_REQUEST);
     assert_eq!(rig.received(), 2);
+    let lost = rig.sessions.lost_logins.lock().unwrap();
+    let lost: Vec<_> = lost.iter().map(|(_, lost)| *lost).collect();
+    assert_eq!(lost, [LostLogin::Removed; 2]);
 }
 
 /// The provider read the whole request and closed the connection. What it did with it isn't

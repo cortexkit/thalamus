@@ -619,6 +619,7 @@ impl gateway::GatewaySessions for ClaudeCodeHost {
             let mut state = session.state.lock().unwrap_or_else(|p| p.into_inner());
             state.refusal = (!(200..300).contains(&status)).then_some((status, retry_after_secs));
             state.unreached = None;
+            state.lost_login = None;
         }
         if let Some(runner) = self.runner() {
             use crate::routing::GatewayAttempt;
@@ -640,6 +641,16 @@ impl gateway::GatewaySessions for ClaudeCodeHost {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .unreached = unreached;
+        }
+    }
+
+    fn login_lost(&self, session_ref: &str, lost: crate::runner::lost_login::LostLogin) {
+        if let Some(session) = self.by_reference(session_ref) {
+            session
+                .state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .lost_login = Some(lost);
         }
     }
 

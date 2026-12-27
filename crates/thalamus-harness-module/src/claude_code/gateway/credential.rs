@@ -17,6 +17,7 @@
 
 use super::{GatewaySessions, Refusal, Upstream};
 use crate::routing::{Admission, Choice, RateLimited, ResetSource};
+use crate::runner::lost_login::LostLogin;
 use cortexkit_claustrum_client::{
     CredentialErrorClass, CredentialResolver, CredentialResolverError, ListedCredential,
 };
@@ -220,7 +221,7 @@ impl Vault {
             .credentials
             .into_iter()
             .find(|row| row.id == choice.credential_id)
-            .ok_or_else(|| Refusal::credential("gateway_credential_unavailable"))?;
+            .ok_or_else(|| Refusal::lost_login(LostLogin::Removed))?;
         let provider = choice
             .provider
             .as_deref()
@@ -382,20 +383,23 @@ fn subscription(row: ListedCredential) -> Option<Account> {
 }
 
 fn vault_refusal(error: &CredentialResolverError, doing: &str) -> Refusal {
+    if let Some(lost) = LostLogin::told_by(error.class) {
+        return Refusal::lost_login(lost);
+    }
     match error.class {
         CredentialErrorClass::Transport
         | CredentialErrorClass::Transient
         | CredentialErrorClass::Unavailable => {
             Refusal::vault_unavailable(&format!("{doing} failed: {}", error.code()))
         }
-        CredentialErrorClass::AuthRequired => {
-            Refusal::credential("the account must be signed in again before it can be used")
-        }
         _ => Refusal::credential(&format!("the vault refused {doing}: {}", error.code())),
     }
 }
 
 fn gateway_vault_refusal(error: &CredentialResolverError, decode_refusal: &str) -> Refusal {
+    if let Some(lost) = LostLogin::told_by(error.class) {
+        return Refusal::lost_login(lost);
+    }
     match error.class {
         // An unavailable connection or a busy vault says nothing about the key's
         // validity. Claude may retry the request rather than asking for new auth.
@@ -578,11 +582,7 @@ pub(super) async fn routed_account(vault: &Vault, choice: Choice) -> Result<Acco
         vault.forget_roster();
         found = chosen(vault.roster().await?);
     }
-    let mut account = found.ok_or_else(|| {
-        Refusal::credential(
-            "routing chose an account that isn't a Claude subscription the module can read",
-        )
-    })?;
+    let mut account = found.ok_or_else(|| Refusal::lost_login(LostLogin::Removed))?;
     // While one side still has the bare form, keep the id that names the organization, so
     // the token read is checked against it as well.
     if !account.account_id.contains(':') {

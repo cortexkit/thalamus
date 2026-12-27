@@ -1,5 +1,7 @@
 use super::*;
+use crate::runner::lost_login::LostLogin;
 use crate::RunnerAssembly;
+use cortexkit_role_llm_runner::run::RunError;
 
 const STDOUT: &str = include_str!("../fixtures/stdout-2.1.318.jsonl");
 
@@ -58,6 +60,45 @@ fn the_captured_events_end_each_prompts_turn_as_it_ended() {
     let before = state.turns;
     apply(&mut state, 0, Event::TurnEnded(TurnEnding::Completed));
     assert_eq!(state.turns, before);
+}
+
+/// Claude Code ends the turn with the gateway's sentence and the status 400, which reads like a
+/// refusal by the provider.
+#[test]
+fn a_turn_whose_login_is_gone_ends_for_that_and_not_with_the_providers_refusal() {
+    let refused = |status| {
+        let mut error = RunError::new("permanent", "API Error: 400", "provider_error");
+        error.status = Some(status);
+        Event::TurnEnded(TurnEnding::Failed(error.into()))
+    };
+    let code = |state: &mut State, status| {
+        state
+            .prompts
+            .insert("turn".into(), prompt(Progress::Started));
+        apply(state, 1, Event::TurnStarted);
+        apply(state, 1, refused(status));
+        let Some((_, TurnEnding::Failed(error))) = state.prompts["turn"].ending.clone() else {
+            panic!("the turn failed");
+        };
+        (error.provider_code.clone(), error.status)
+    };
+    let mut state = State {
+        generation: 1,
+        alive: true,
+        ..State::default()
+    };
+    for (lost, expected) in [
+        (LostLogin::Removed, "account_selection_refused"),
+        (LostLogin::Ended, "auth_required"),
+    ] {
+        state.lost_login = Some(lost);
+        assert_eq!(code(&mut state, 400), (expected.into(), None));
+        // The next turn's refusal is the provider's own again.
+        assert_eq!(code(&mut state, 400), ("provider_error".into(), Some(400)));
+    }
+    // A request that got a login later and that the provider then refused.
+    state.lost_login = Some(LostLogin::Removed);
+    assert_eq!(code(&mut state, 529), ("provider_error".into(), Some(529)));
 }
 
 #[test]

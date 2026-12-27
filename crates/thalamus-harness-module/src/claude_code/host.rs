@@ -310,6 +310,8 @@ struct State {
     provider_400: RunRefusals,
     /// Why the latest 502 found no connection to the provider, if that's what it was.
     unreached: Option<crate::claude_code::gateway::Unreached>,
+    /// Why the vault gave out no login for the latest request, if it refused one for good.
+    lost_login: Option<crate::runner::lost_login::LostLogin>,
     /// The provider's own text of its last refusal of one of the session's requests as too
     /// long, as the gateway read it. Claude Code ends such a turn with only "Prompt is too
     /// long", so a turn ending on a provider's context overflow takes the provider's words

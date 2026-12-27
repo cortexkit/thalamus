@@ -71,6 +71,7 @@ pub(crate) use fork::{ForkAsk, ForkBase, ForkLane, ForkSent, NotSent};
 pub(crate) use kept::ReplyUsage;
 mod vault_upstream;
 mod warm;
+use crate::runner::lost_login::LostLogin;
 pub use crate::runner::media_limits::MediaNote;
 use crate::runner::routing::LimitedRequest;
 pub use forward::{AuthScheme, GatewayAuth, GatewayUpstream, Upstream};
@@ -549,6 +550,10 @@ pub trait GatewaySessions: Send + Sync {
     /// different from a provider that actually answered with 502, even though Claude Code sees
     /// the same status.
     fn gateway_bad_gateway(&self, _session_ref: &str, _unreached: Option<Unreached>) {}
+
+    /// The vault gives out no more the login of a request of `session_ref`, and the gateway
+    /// refused the request for it.
+    fn login_lost(&self, _session_ref: &str, _lost: LostLogin) {}
 
     /// The provider refused one of the session's requests as too long (HTTP 400), saying
     /// so in `message`, its own text, which states the request's size when the provider
@@ -1068,6 +1073,9 @@ async fn handle(
             state
                 .sessions
                 .gateway_bad_gateway(&hosted.session_ref, refusal.unreached);
+        }
+        if let Some(lost) = refusal.lost_login {
+            state.sessions.login_lost(&hosted.session_ref, lost);
         }
         tracing::info!(target: "claude_code", session = %hosted.session_ref,
             status = refusal.status.as_u16(), reason = %refusal.message, "the gateway refused a request");
@@ -2680,6 +2688,7 @@ struct Refusal {
     /// Claude Code 2.1.332 can still resend some requests, including refused HTTP 400s.
     retry: bool,
     unreached: Option<Unreached>,
+    lost_login: Option<LostLogin>,
     /// The provider got some of the request, or all of it, and may have worked on it.
     sent: bool,
 }
@@ -2700,6 +2709,7 @@ impl Refusal {
             message: message.to_owned(),
             retry,
             unreached: None,
+            lost_login: None,
             sent: false,
         }
     }
@@ -2787,6 +2797,14 @@ impl Refusal {
             message,
             false,
         )
+    }
+
+    /// The vault gives the request's login out no more.
+    fn lost_login(lost: LostLogin) -> Self {
+        Self {
+            lost_login: Some(lost),
+            ..Self::credential(&lost.run_error().message)
+        }
     }
 
     /// The vault couldn't be reached; Claude Code may try again after its backoff.

@@ -210,6 +210,13 @@ pub(super) fn apply(state: &mut State, generation: u64, event: Event) {
                     }
                 }
             }
+            if let (TurnEnding::Failed(error), Some(lost)) = (&mut ending, state.lost_login.take())
+            {
+                // The gateway's own refusal: the run's error has no status of a provider.
+                if error.status == Some(400) {
+                    *error = lost.run_error().into();
+                }
+            }
             if let (TurnEnding::Failed(error), Some(message)) = (&mut ending, state.too_long.take())
             {
                 if error.status == Some(400)

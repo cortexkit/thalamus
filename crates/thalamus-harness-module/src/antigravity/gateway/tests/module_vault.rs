@@ -1,5 +1,6 @@
 use cortexkit_claustrum_client::{
-    CredentialResolver, CredentialResolverError, CredentialResolverFuture, ResolvedCredential,
+    CredentialErrorClass, CredentialResolver, CredentialResolverError, CredentialResolverFuture,
+    ResolvedCredential,
 };
 use hyper::header::AUTHORIZATION;
 
@@ -9,6 +10,8 @@ use crate::antigravity::{gateway::native_forward::NativeForward, ports::vault::M
 #[derive(Default)]
 pub(in crate::antigravity) struct FakeResolver {
     results: Mutex<VecDeque<ResolvedCredential>>,
+    /// What every read after the last result ends with.
+    pub(in crate::antigravity) refuses: Option<CredentialErrorClass>,
     pub(in crate::antigravity) reads: Mutex<Vec<(String, u64)>>,
     reports: Mutex<Vec<(String, u64, u16)>>,
     pub(in crate::antigravity) conditions: Mutex<Vec<(String, u64, String, u16)>>,
@@ -57,12 +60,11 @@ impl CredentialResolver for FakeResolver {
     ) -> CredentialResolverFuture<'a, Result<ResolvedCredential, CredentialResolverError>> {
         Box::pin(async move {
             self.reads.lock().unwrap().push((id.into(), min_ttl_ms));
-            Ok(self
-                .results
-                .lock()
-                .unwrap()
-                .pop_front()
-                .expect("unexpected scoped read"))
+            let result = self.results.lock().unwrap().pop_front();
+            result.ok_or_else(|| {
+                let class = self.refuses.expect("unexpected scoped read");
+                CredentialResolverError::new(class, "refused")
+            })
         })
     }
 
@@ -172,6 +174,39 @@ async fn vault_refuses_a_login_without_a_project_before_forwarding() {
     );
     resolver.assert_reads(1);
     assert!(fixture.upstream.seen.lock().unwrap().is_empty());
+}
+
+/// The agent asks again after a refusal and would never end its turn.
+#[tokio::test]
+async fn a_run_whose_login_is_gone_ends_at_once() {
+    use CredentialErrorClass::{AuthRequired, CredentialAbsent, Transport};
+    // Before the first read of the request, or between that and the read for sending.
+    for read in [0, 1] {
+        for (class, ends) in [
+            (CredentialAbsent, Some("account_selection_refused")),
+            (AuthRequired, Some("auth_required")),
+            (Transport, None),
+        ] {
+            let results = (0..read).map(|_| credential(11, Some("project"), "fixture-token"));
+            let resolver = Arc::new(FakeResolver {
+                results: Mutex::new(results.collect()),
+                refuses: Some(class),
+                ..FakeResolver::default()
+            });
+            let fixture = fixture(resolver.clone(), vec![]).await;
+            let (status, _) = fixture.generate(planner()).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            let ended = fixture.terminal.borrow().clone();
+            let code = ended.as_ref().map(|error| error.provider_code.as_str());
+            assert_eq!(code, ends, "{class:?} after {read}");
+            assert!(fixture.upstream.seen.lock().unwrap().is_empty());
+            // What the agent sends next gets the same answer without another look.
+            let reads = resolver.reads.lock().unwrap().len();
+            fixture.generate(planner()).await;
+            let asked_again = resolver.reads.lock().unwrap().len() > reads;
+            assert_eq!(asked_again, ends.is_none(), "{class:?} after {read}");
+        }
+    }
 }
 
 #[tokio::test]

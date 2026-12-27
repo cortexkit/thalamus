@@ -22,6 +22,7 @@ pub(crate) use unfetched::INVALID_ANSWER;
 pub mod connection;
 pub mod effort_catalog;
 pub mod key_providers;
+pub mod lost_login;
 pub use crate::neutral::rides::ThinkingMode;
 pub mod answer_notes;
 pub mod closed;

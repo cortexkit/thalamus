@@ -2,9 +2,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cortexkit_claustrum_client::{CredentialResolver, ResolvedCredential};
+use hyper::StatusCode;
 
-use super::super::gateway::services::CREDENTIAL_ROTATED;
+use super::super::gateway::services::{CREDENTIAL_ROTATED, LOGIN_LOST};
 use super::VaultReport;
+use crate::runner::lost_login::LostLogin;
+
 use super::{unavailable, AccessToken, Account, Receipt, ReceiptRead, Refusal, TokenVault, Vault};
 
 const MIN_TTL_MS: u64 = 10 * 60 * 1000;
@@ -25,9 +28,19 @@ impl ModuleVault {
             .get_scoped_with_min_ttl(&account.credential_id, MIN_TTL_MS);
         match tokio::time::timeout(VAULT_BUDGET, read).await {
             Ok(Ok(credential)) => Ok(credential),
-            Ok(Err(_)) => Err(unavailable(
-                "vault_unavailable",
-                "the vault refused the selected credential",
+            Ok(Err(error)) => Err(LostLogin::told_by(error.class).map_or_else(
+                || {
+                    unavailable(
+                        "vault_unavailable",
+                        "the vault refused the selected credential",
+                    )
+                },
+                |lost| {
+                    let error = lost.run_error();
+                    let message = error.message.clone();
+                    Refusal::new(StatusCode::SERVICE_UNAVAILABLE, LOGIN_LOST, message)
+                        .ending_run(error)
+                },
             )),
             Err(_) => Err(unavailable(
                 "vault_unavailable",
