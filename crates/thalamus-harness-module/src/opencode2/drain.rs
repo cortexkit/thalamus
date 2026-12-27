@@ -82,7 +82,7 @@ impl Opencode2Host {
         let mut quietly = proxy.is_some().then(|| proxy_change::REASON.to_owned());
         if runner.host_drain_deadline(holder_id).is_none() {
             let updated = self.drain_if_outdated();
-            quietly = quietly.or(updated);
+            quietly = quietly.or(updated).or_else(|| self.keeps_an_old_list());
             if proxy == Some(Change::Now) {
                 self.begin_drain_with_reason(proxy_change::REASON.into());
             }
@@ -104,7 +104,8 @@ impl Opencode2Host {
                 current.held.attachment(),
             )
         };
-        // With no drain yet, only the proxy settings changed, or a newer version came by itself.
+        // With no drain yet, only the proxy settings changed, a newer version came by itself, or
+        // the server can't take new models.
         // The server still serves its chats, so the drain that holds them back begins only when
         // none has a turn running.
         let begun = runner.host_drain_deadline(holder_id).is_some()
@@ -153,6 +154,8 @@ impl Opencode2Host {
         };
         self.stop_server(&mut server);
         drop(attachment);
+        self.replaced_for_models
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         if let Err(error) = self.record_ending(&holder, reason) {
             tracing::warn!(target: "opencode2", %error, "could not record the drained server's end");
         }

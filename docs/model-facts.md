@@ -106,9 +106,9 @@ A new model reaches the pickers without a restart, within about ten minutes on O
   which Thalamus replaces when they change. A sign-in plugin that looks at the file again
   follows it; the others take it at the next launch. Pi's models come from Pi's own list,
   not from this file.
-- A copy that can't be written is logged, and the program keeps the files it has. A server
-  that an older version of Thalamus started keeps its files until its next launch, and so
-  does one from an earlier period of trust.
+- A copy that can't be written is logged, and the program keeps the files it has. An OpenCode
+  server that Thalamus 0.1.0 or an earlier version started can't take a newer list. It goes on
+  serving its chats, and is started anew at the first moment when no turn runs on it.
 
 ## Trust
 

@@ -1,5 +1,5 @@
-//! A running server whose proxy settings changed, through the real watcher, on a stand-in server
-//! that a real holder keeps.
+//! A running server that is worth a fresh start (its proxy settings changed, or new models
+//! can't reach it), through the real watcher, on a stand-in server that a real holder keeps.
 
 use super::*;
 use crate::{
@@ -290,4 +290,36 @@ async fn an_update_that_came_by_itself_waits_until_no_turn_runs() {
     let changing = Changing::new(ServerRole::Heads, true).await;
     supersede(&changing, false);
     until("the drain begins", || changing.drains()).await;
+}
+
+/// A server has a model list of its own unless an earlier version launched it. Such a server
+/// goes once no turn runs on it; one with a list stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_that_new_models_cant_reach_is_replaced_once_no_turn_runs_on_it() {
+    for role in [ServerRole::Heads, ServerRole::Workers] {
+        let changing = Changing::new(role, true).await;
+        let host = changing.host();
+        std::fs::create_dir_all(&host.state_dir).unwrap();
+        let list = host.state_dir.join("models.json");
+        std::fs::write(&list, "{}").unwrap();
+        host.compat().update_model_paths(
+            &changing.rig.root,
+            Default::default(),
+            crate::model_facts::publish_test_version(&changing.rig.root, 42, true),
+        );
+        for chat in 0..2 {
+            changing.set_run(chat, "completed", None);
+        }
+        changing.some_passes().await;
+        assert!(!proven_gone(&changing.process), "{}", role.holder_id());
+
+        changing.set_run(0, "active", None);
+        std::fs::remove_file(&list).unwrap();
+        changing.some_passes().await;
+        assert!(!changing.drains(), "a turn runs on {}", role.holder_id());
+        assert!(!proven_gone(&changing.process));
+        changing.set_run(0, "completed", None);
+        changing.is_replaced().await;
+        assert_eq!(host.keeps_an_old_list(), None, "it would be replaced again");
+    }
 }

@@ -1006,6 +1006,8 @@ pub struct Opencode2Host {
     /// The catalog's files that this server's own were last written from, and the digest of
     /// the models it listed last ([`live_models`]).
     own_models: Mutex<Option<crate::model_facts::Paths>>,
+    /// See [`Opencode2Host::keeps_an_old_list`].
+    replaced_for_models: std::sync::atomic::AtomicBool,
     listed_digest: Mutex<Option<[u8; 32]>>,
     /// The configured executable and the version it reported, asked for while no server
     /// ran to say its own ([`Self::serving_version`]).
@@ -1578,6 +1580,7 @@ impl Opencode2Host {
             inputs: Mutex::new(BTreeMap::new()),
             listed: Mutex::new(std::collections::BTreeSet::new()),
             own_models: Default::default(),
+            replaced_for_models: Default::default(),
             listed_digest: Default::default(),
             probed: Mutex::new(None),
             runner: OnceLock::new(),

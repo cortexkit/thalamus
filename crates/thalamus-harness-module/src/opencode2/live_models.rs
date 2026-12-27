@@ -82,6 +82,24 @@ impl Opencode2Host {
             || self.write_own_models(latest).await.is_some()
     }
 
+    /// Why the running server is worth a fresh start although it serves its chats: a version
+    /// without live lists launched it, so it would show the models of that day for as long as
+    /// it runs. Asked once in this process, so that a file which can't be written doesn't
+    /// replace a server again and again.
+    pub(super) fn keeps_an_old_list(&self) -> Option<String> {
+        self.compat().model_paths()?.models?;
+        let has_none = matches!(self.state_dir.join(server::MODELS).try_exists(), Ok(false));
+        let tried = self
+            .replaced_for_models
+            .load(std::sync::atomic::Ordering::Relaxed);
+        (has_none && !tried).then(|| {
+            format!(
+                "{}: an earlier version started it, and new models can't reach it",
+                self.role.holder_id()
+            )
+        })
+    }
+
     /// The files that a server started from the shared `latest` is given.
     #[cfg(test)]
     pub(crate) fn own_paths(&self, latest: &Paths) -> Paths {
