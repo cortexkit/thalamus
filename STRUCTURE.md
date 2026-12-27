@@ -234,6 +234,26 @@ stand-in model. Each needs its pinned version:
   routing requests and answers and the fixture calls; no installed account or
   daemon is used. Setting up these cases does not require OpenCode 2 or Pi.
 
+- **Private Spending Tracker approval trial** (Linux x64): stage the same Routing,
+  Claude Code, and daemon as above. Verify the private Tracker bundle with its
+  `SHA256SUMS`, and point `THALAMUS_TRACKER_BIN` at its `ckdev-approval`, with
+  the bundle's manifest, configuration, and SQL files beside it. Do not commit the bundle.
+  Build `harness-native-fixture` with `--features test-support,real-routing` and
+  set `THALAMUS_APPROVALS_BIN` to that binary. This controlled Approvals fixture waits
+  for the test to answer its card, unlike the stand-in that answers yes on the first read.
+
+  ```sh
+  cargo nextest run --locked -p thalamus-harness-module --features test-support,real-routing \
+    --test restart_survival_real --run-ignored only --no-fail-fast --no-capture \
+    -E 'test(=real_approval::one_verified_yes_covers_two_priced_steps_of_the_turn)'
+  ```
+
+  The run-approval cases reserve $0.84 in an unrelated job, leaving $0.16 for
+  Routing's placement. The placement admits the loopback warm-up; its usage prices
+  the next step. A separate case starts with a full $1 hold and the original catalog
+  facts to observe the placement card and subsequent cards. The tests count sends
+  before and after pauses and read the private Tracker's rows without writing its database.
+
 - **Antigravity 1.6.1:** `probes/antigravity-linux/fetch.sh <folder>` or
   `probes/antigravity-windows/fetch.sh <folder>`, then unpack the archive in that folder.
   Set `THALAMUS_ANTIGRAVITY_BIN` to the unpacked program and `THALAMUS_TEST_HOLDER_IMAGE`

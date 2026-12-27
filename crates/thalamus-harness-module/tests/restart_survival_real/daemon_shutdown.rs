@@ -33,7 +33,7 @@ impl Rig {
                 Err(error) => panic!("remove stale {path}: {error}"),
             }
         }
-        self.daemon = Some(Self::spawn_daemon(&self.root, &pinned_daemon_exe()));
+        self.daemon = Some(Self::spawn_daemon(&self.root, &pinned_daemon_exe(), None));
         self.wait_for_module_hello().await;
     }
 }

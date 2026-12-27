@@ -4,6 +4,8 @@ use std::{io::Write, path::PathBuf};
 use subc_protocol::{Flags, Frame, FrameType, Priority};
 use subc_transport::{authenticate_client, connection_file, read_frame, write_frame};
 
+#[cfg(all(target_os = "linux", feature = "real-routing"))]
+mod approval_fixture;
 mod module_secrets_fixture;
 #[cfg(all(target_os = "linux", feature = "real-routing"))]
 mod routing_fixture;
@@ -29,6 +31,10 @@ fn core_scope_sync() -> Value {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let id = std::env::var("SUBC_MODULE_ID")?;
+    #[cfg(all(target_os = "linux", feature = "real-routing"))]
+    if let Some(root) = std::env::var_os("FIXTURE_APPROVAL_TRIAL") {
+        return approval_fixture::run(&id, PathBuf::from(root)).await;
+    }
     let thalamus_harness_module::cli::Command::Run(path) =
         thalamus_harness_module::cli::parse(std::env::args_os().skip(1))?
     else {
@@ -302,6 +308,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         } else if body["name"] == "tool.catalog" {
             json!({"generation":"fixture","catalog_digest":"fixture","tools":[{"name":"read","description":"Fixture file reader","input_schema":{"type":"object","properties":{"filePath":{"type":"string"}}},"schema_digest":"a".repeat(64),"semantics":1,"capabilities":["code.read/v1"]}]})
         } else if body["name"] == "read" {
+            #[cfg(all(target_os = "linux", feature = "real-routing"))]
+            if let Some(root) = std::env::var_os("FIXTURE_APPROVAL_TOOL_GATE") {
+                approval_fixture::wait_for_held_step(PathBuf::from(root), &body).await;
+            }
             json!({"content":[{"type":"text","text":"SCOPED_OWNER_EXECUTED"}],"isError":false})
         } else if body["op"] == "health.check" {
             json!({"status":"ok","reason":null,"metrics":{}})

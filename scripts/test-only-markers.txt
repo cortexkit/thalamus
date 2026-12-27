@@ -20,4 +20,5 @@ THALAMUS_TEST_MCP_ANSWERS|Claude Code tool answer recorder
 THALAMUS_TEST_STEP_DURABILITY|step event publish durability recorder
 THALAMUS_TEST_ROUTING_FINAL_REFUSALS|Routing final-refusal capability switch
 THALAMUS_TEST_ROUTING_TRACE|Routing account question and answer recorder
+THALAMUS_TEST_BUDGET_TRACE|Budget question and answer recorder
 THALAMUS_TEST_CLAUDE_ROUTING_UPSTREAM|Claude Code loopback transport with fixture vault

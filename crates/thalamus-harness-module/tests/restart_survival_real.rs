@@ -79,6 +79,14 @@ mod real_engram;
 #[path = "restart_survival_real/real_routing.rs"]
 mod real_routing;
 
+#[cfg(all(target_os = "linux", feature = "real-routing"))]
+#[path = "restart_survival_real/routing_rig.rs"]
+mod routing_rig;
+
+#[cfg(all(target_os = "linux", feature = "real-routing"))]
+#[path = "restart_survival_real/real_approval.rs"]
+mod real_approval;
+
 #[cfg(target_os = "macos")]
 #[path = "restart_survival_real/fleet.rs"]
 mod staging_fleet;
@@ -261,6 +269,27 @@ impl Rig {
         hosts: Option<Hosts>,
         configure: impl FnOnce(&mut Value, &Path),
     ) -> Self {
+        Self::start_configured_with_store(
+            root,
+            module_config,
+            module_env,
+            binary,
+            hosts,
+            None,
+            configure,
+        )
+        .await
+    }
+
+    async fn start_configured_with_store(
+        root: &Path,
+        module_config: Value,
+        module_env: Value,
+        binary: Option<PathBuf>,
+        hosts: Option<Hosts>,
+        config_store: Option<&Path>,
+        configure: impl FnOnce(&mut Value, &Path),
+    ) -> Self {
         let root = std::fs::canonicalize(root).unwrap();
         let daemon_exe = pinned_daemon_exe();
         let staged = binary.unwrap_or_else(staged_module_exe);
@@ -367,7 +396,7 @@ impl Rig {
         )
         .unwrap();
         let rig = Self {
-            daemon: Some(Self::spawn_daemon(&root, &daemon_exe)),
+            daemon: Some(Self::spawn_daemon(&root, &daemon_exe, config_store)),
             root,
             module_exe,
             hosts,
@@ -377,8 +406,11 @@ impl Rig {
         rig
     }
 
-    fn spawn_daemon(root: &Path, daemon_exe: &Path) -> Child {
+    fn spawn_daemon(root: &Path, daemon_exe: &Path, config_store: Option<&Path>) -> Child {
         let mut command = Command::new(daemon_exe);
+        if let Some(config_store) = config_store {
+            command.arg("--config-store-root").arg(config_store);
+        }
         command
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())

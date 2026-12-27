@@ -32,9 +32,32 @@ class Handler(standin.Handler):
         text = json.dumps(messages)
         main = "routing-case-prompt" in text
         new_turn = "routing-next-turn" in text
-        seq = self.st.recorder.record({"key": key, "main": main, "next": new_turn, "tool_result": tool_result})
+        tool_steps = self.st.out / "tool-steps"
+        results = None
+        entry = {"key": key, "main": main, "next": new_turn, "tool_result": tool_result}
+        if tool_steps.exists() and (main or new_turn):
+            # Count results for this turn only: a second turn sees the first one's history.
+            prompt = "routing-next-turn" if new_turn else "routing-case-prompt"
+            results = 0
+            for message in messages:
+                content = message["content"]
+                if message["role"] == "user" and prompt in json.dumps(content):
+                    results = 0
+                if isinstance(content, list):
+                    results += sum(isinstance(block, dict) and block.get("type") == "tool_result"
+                                   for block in content)
+            entry["turn_tool_results"] = results
+        seq = self.st.recorder.record(entry)
         if key == "unexpected":
             return self._send_json(401, {"error": "synthetic API key required"})
+        if key == "approved" and (self.st.out / "hold-exchange-open").exists():
+            # Keep the new placement active until the runner releases the old one.
+            ready = self.st.out / "exchange-observed"
+            deadline = time.monotonic() + 15
+            while not ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.025)
+            if not ready.exists():
+                return self._send_json(500, {"error": "test did not observe the hold exchange"})
         if main and not new_turn and tool_result and key == "initial" and (self.st.out / "exhaust-initial").exists():
             payload = json.dumps({"type": "error", "error": {"type": "rate_limit_error", "message": "Fixture quota exhausted"}}).encode()
             self.send_response(429)
@@ -48,7 +71,11 @@ class Handler(standin.Handler):
             self.wfile.write(payload)
             return
         step = {"text": "The synthetic model finished."}
-        if main and not new_turn and not tool_result and (self.st.out / "use-tool").exists():
+        if results is not None:
+            if results < int(tool_steps.read_text()):
+                turn = "next" if new_turn else "case"
+                step = {"tools": [{"name": "read", "input": {"filePath": f"synthetic-{turn}-{results}.txt"}}]}
+        elif main and not new_turn and not tool_result and (self.st.out / "use-tool").exists():
             step = {"tools": [{"name": "read", "input": {"filePath": "synthetic.txt"}}]}
         blocks = self.blocks_for(step, body, seq)
         stop = "tool_use" if "tools" in step else "end_turn"

@@ -169,6 +169,8 @@ impl Connection for DaemonConnection {
     ) -> Result<Vec<u8>, Failure> {
         let idempotent = serde_json::from_slice::<Value>(&body)
             .is_ok_and(|body| body["method"] == "route.account_for");
+        #[cfg(feature = "test-support")]
+        let budget_trace = trace_budget_question(&target, &body);
         let result = self
             .upgrade
             .replay(Budget::Attempt(options.timeout), idempotent, |remaining| {
@@ -181,6 +183,14 @@ impl Connection for DaemonConnection {
         #[cfg(feature = "test-support")]
         if idempotent {
             trace_account_question(&body, &result);
+        }
+        #[cfg(feature = "test-support")]
+        if let Some((path, seq)) = budget_trace {
+            append_test_trace(
+                &path,
+                json!({"pid":std::process::id(), "seq":seq,
+                "reply":test_trace_reply(&result)}),
+            );
         }
         result.map_err(failure)
     }
@@ -195,16 +205,55 @@ trait Connect: Send + Sync {
 /// private integration test can distinguish an unanswered question from a new wire shape.
 #[cfg(feature = "test-support")]
 fn trace_account_question(body: &[u8], result: &Result<Vec<u8>, CallError>) {
-    use std::io::Write;
     let Some(path) = std::env::var_os("THALAMUS_TEST_ROUTING_TRACE") else {
         return;
     };
-    let reply = match result {
+    append_test_trace(
+        path.as_ref(),
+        json!({"request":String::from_utf8_lossy(body),
+        "reply":test_trace_reply(result)}),
+    );
+}
+
+/// Record the ask before it can finish, so concurrent calls and restarts can be
+/// compared in send order. A reply is paired by process and sequence number.
+#[cfg(feature = "test-support")]
+fn trace_budget_question(target: &RouteTarget, body: &[u8]) -> Option<(PathBuf, u64)> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    let path = PathBuf::from(std::env::var_os("THALAMUS_TEST_BUDGET_TRACE")?);
+    let RouteTarget::ManagementSurface { module_id } = target else {
+        return None;
+    };
+    let request = serde_json::from_slice::<Value>(body).ok()?;
+    if !matches!(
+        request["method"].as_str(),
+        Some("budget.verdict" | "budget.release")
+    ) {
+        return None;
+    }
+    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+    append_test_trace(
+        &path,
+        json!({"pid":std::process::id(), "seq":seq, "module_id":module_id,
+        "request":request}),
+    );
+    Some((path, seq))
+}
+
+#[cfg(feature = "test-support")]
+fn test_trace_reply(result: &Result<Vec<u8>, CallError>) -> Value {
+    match result {
         Ok(bytes) => json!({"response": String::from_utf8_lossy(bytes)}),
         Err(CallError::Module(error)) => json!({"error": error}),
         Err(error) => json!({"call_error": error.to_string()}),
-    };
-    let line = json!({"request": String::from_utf8_lossy(body), "reply": reply});
+    }
+}
+
+#[cfg(feature = "test-support")]
+fn append_test_trace(path: &std::path::Path, line: Value) {
+    use std::io::Write;
     let written = std::fs::OpenOptions::new()
         .create(true)
         .append(true)

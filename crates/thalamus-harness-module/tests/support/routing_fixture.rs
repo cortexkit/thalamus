@@ -93,7 +93,12 @@ impl Fixture {
             "budget.withdraw" => (FrameType::Response, json!({"withdrawn":true})),
             _ => return None,
         };
-        let answer = if ty == FrameType::Response {
+        // The runner's catalog client reads the tool response directly. Routing's
+        // existing probe uses the result envelope and does not rely on this shape.
+        let bare_catalog = self.id == "fusiform"
+            && caller["module_id"] == thalamus_harness_module::MODULE_ID
+            && self.root.join("stated-rates").exists();
+        let answer = if ty == FrameType::Response && !bare_catalog {
             json!({"result":answer})
         } else {
             answer
@@ -151,7 +156,13 @@ impl Fixture {
 
     fn catalog(&self, name: &str, args: &Value) -> (FrameType, Value) {
         let price = self.read("price.json").as_i64().unwrap();
-        let rate = |units: i64| json!({"state":"priced","currency":"USD","units":units * 1_000_000_000,"exponent":9});
+        let rate = |units: i64| {
+            let mut fact = json!({"state":"priced","currency":"USD","units":units * 1_000_000_000,"exponent":9});
+            if self.root.join("stated-rates").exists() {
+                fact["unit_provenance"] = json!({"kind":"stated"});
+            }
+            fact
+        };
         let page = json!({"catalog_version":price,"resolved_at_ms":1_800_000_000_000_i64 + price,
             "source":"models.dev","models": {MODEL: {"existence":"present",
                 "model.family":"claude","limit.context":200_000,"limit.output":32_000,
@@ -164,7 +175,8 @@ impl Fixture {
                 )
             }
             "catalog.get" => page,
-            "catalog.status" => json!({"catalog_version":price}),
+            "catalog.status" => json!({"catalog_version":price,"source":"models.dev",
+                "model_count":1,"era_count":1,"recent_polls":[]}),
             "plan.prices" => json!({"catalog_version":price,"plans":[],"models":{}}),
             "quality.grades" => json!({"grades":[]}),
             _ => unreachable!(),
