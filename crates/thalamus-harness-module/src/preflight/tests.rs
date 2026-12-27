@@ -2,6 +2,25 @@
 //! sleeping stand-in.
 
 use super::*;
+
+#[test]
+fn preflight_health_cause_distinguishes_store_age_and_unknown_holder_state() {
+    use crate::causes::HarnessCause as Cause;
+    for (store, incompatible_holder, expected) in [
+        (Some(StoreProblem::Older), true, Cause::DataFromMuchOlder),
+        (Some(StoreProblem::Newer), true, Cause::DataNotOpen),
+        (Some(StoreProblem::Unreadable), false, Cause::DataNotOpen),
+        (None, false, Cause::StartUnclear),
+        (None, true, Cause::OlderProgramsRunning),
+    ] {
+        let refusal = Refusal {
+            problems: vec!["an unrelated string".into()],
+            store,
+            incompatible_holder,
+        };
+        assert_eq!(refusal.health_cause(), expected);
+    }
+}
 use crate::holder_launch::compat::Compat;
 use cortexkit_store::{Migration, SqliteStore};
 use cortexkit_store_types::{Isolation, StorageBackend};
@@ -561,6 +580,10 @@ async fn a_refused_start_opens_no_store_until_a_later_preflight_passes() {
         health.health_report().summary.as_deref(),
         Some(crate::wire::start_hold::RUNNING_HOSTS)
     );
+    assert_eq!(
+        health.report_with_cause().1,
+        Some(crate::causes::HarnessCause::OlderProgramsRunning)
+    );
     // A few re-asks, none of which opens the store, takes its lease or attaches the holder.
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(
@@ -636,7 +659,8 @@ async fn a_store_that_did_not_open_is_opened_once_its_cause_is_gone() {
                 .expect("messages aren't told the cause")
                 .unwrap(),
         );
-        let report = health.health_report();
+        let (report, cause) = health.report_with_cause();
+        assert_eq!(cause, Some(crate::causes::HarnessCause::DataNotOpen));
         assert_eq!(
             report.status,
             subc_protocol::session::HealthStatus::Degraded

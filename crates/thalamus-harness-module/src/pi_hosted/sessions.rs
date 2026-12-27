@@ -203,6 +203,9 @@ fn report_agent(health: Option<&crate::health::Health>, error: Option<&str>) {
         health.host_for(
             AGENT,
             error.map(|error| format!("{AGENT_INVALID}: {error}")),
+            crate::causes::HarnessCause::ProgramNotReady {
+                program: Some(crate::causes::Thing("pi")),
+            },
         );
     }
 }

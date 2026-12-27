@@ -20,6 +20,7 @@ use tokio::sync::watch;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::{
+    causes::{HarnessCause, Thing},
     harness_discovery::{DiscoverableHarness, PrivateCandidate, SelectionMode},
     harness_versions::{Artifact, ListClient},
     runner::connection::Fault,
@@ -70,6 +71,17 @@ pub enum FailureCause {
 }
 
 impl FailureCause {
+    pub(crate) fn program_cause(self, program: Thing) -> Option<HarnessCause> {
+        use HarnessCause as Cause;
+        Some(match self {
+            Self::DownloadFailed => Cause::DownloadFailed { program },
+            Self::ChecksumMismatch => Cause::DownloadDamaged { program },
+            Self::DoesntStart => Cause::ProgramDoesNotStart { program },
+            Self::TookTooLong => Cause::InstallTookTooLong { program },
+            Self::DiskFull | Self::UnsafePath | Self::Internal | Self::PersonsOwn => return None,
+        })
+    }
+
     /// The cause as a row of `harness.status` names it.
     pub(crate) fn named(self) -> Option<Self> {
         (self != Self::PersonsOwn).then_some(self)
@@ -93,6 +105,7 @@ pub struct InstallError {
     pub reason: String,
     /// Why a download found no connection, when it was the server's certificate or the proxy.
     pub connection: Option<Fault>,
+    pub(crate) fact: Option<HarnessCause>,
 }
 
 impl InstallError {
@@ -120,6 +133,8 @@ impl InstallError {
             },
             reason: reason.into(),
             connection: None,
+            fact: (kind == ErrorCode::InstallStateDamaged)
+                .then_some(HarnessCause::InstallRecordsDamaged),
         }
     }
 
@@ -139,12 +154,30 @@ impl InstallError {
         Self::new(kind, format!("{}: {reason}", path.display()))
     }
 
-    fn copied(&self) -> Self {
+    pub(crate) fn with_fact(mut self, fact: HarnessCause) -> Self {
+        self.fact = Some(fact);
+        self
+    }
+
+    pub(crate) fn in_use(harness: Harness) -> Self {
+        Self::busy().with_fact(HarnessCause::ProgramInUse {
+            program: program(harness),
+        })
+    }
+
+    fn installing(harness: Harness) -> Self {
+        Self::busy().with_fact(HarnessCause::InstallAlreadyRunning {
+            program: program(harness),
+        })
+    }
+
+    pub(crate) fn copied(&self) -> Self {
         Self {
             kind: self.kind,
             cause: self.cause,
             reason: self.reason.clone(),
             connection: self.connection,
+            fact: self.fact.clone(),
         }
     }
 
@@ -269,12 +302,13 @@ struct Activity {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum JobState {
+pub(crate) enum JobState {
     Running(DownloadProgress),
     Failed {
         reason: String,
         cause: FailureCause,
         connection: Option<Fault>,
+        fact: Option<HarnessCause>,
         progress: DownloadProgress,
     },
 }
@@ -285,6 +319,7 @@ impl JobState {
             reason: error.reason,
             cause: error.cause,
             connection: error.connection,
+            fact: error.fact,
             progress,
         }
     }
@@ -459,7 +494,15 @@ impl InstallStore {
             };
             (version, record, None)
         };
-        layout.agree(&version, &record)?;
+        layout.agree(&version, &record).map_err(|why| {
+            if why.kind == ErrorCode::Conflict {
+                why.with_fact(HarnessCause::ProgramIncomplete {
+                    program: program(harness),
+                })
+            } else {
+                why
+            }
+        })?;
         let sign_ins = record.sign_ins_in(&layout.child(&version));
         Ok(Some(PrivateCandidate {
             version,
@@ -469,7 +512,7 @@ impl InstallStore {
         }))
     }
 
-    pub fn job_state(&self, harness: Harness) -> Result<Option<JobState>> {
+    pub(crate) fn job_state(&self, harness: Harness) -> Result<Option<JobState>> {
         Ok(self.jobs(harness)?.clone())
     }
 
@@ -543,7 +586,7 @@ impl InstallStore {
     /// Fast check before operator confirmation. `remove` must check again after it.
     pub fn check_remove_busy(&self, harness: Harness) -> Result<()> {
         self.check_no_job(harness)?;
-        not_busy(&*self.try_lock(harness)?)
+        not_busy(&*self.try_lock(harness)?, harness)
     }
 
     /// Refuse a removal while an install runs, unless it stops for the removal.
@@ -572,7 +615,7 @@ impl InstallStore {
             return Ok(());
         };
         if active.pins.contains_key(version) {
-            return Err(InstallError::busy());
+            return Err(InstallError::in_use(harness));
         }
         tracing::warn!(
             ?harness,
@@ -593,7 +636,7 @@ impl InstallStore {
     pub fn remove(&self, harness: Harness) -> Result<()> {
         let mut jobs = self.idle(harness)?;
         let active = self.try_lock(harness)?;
-        not_busy(&active)?;
+        not_busy(&active, harness)?;
         let layout = self.layout(harness);
         let mut state = layout.read()?;
         // Check all siblings before deleting any: an unsafe path is a refusal, not
@@ -660,7 +703,7 @@ impl InstallStore {
                 TryLockError::Poisoned(_) => lock_damaged(),
             })?;
         if matches!(*jobs, Some(JobState::Running(_))) {
-            return Err(InstallError::busy());
+            return Err(InstallError::installing(harness));
         }
         Ok(jobs)
     }
@@ -705,12 +748,16 @@ fn lock_damaged() -> InstallError {
     )
 }
 
-fn not_busy(active: &Activity) -> Result<()> {
+fn not_busy(active: &Activity, harness: Harness) -> Result<()> {
     if !active.pins.is_empty() {
-        Err(InstallError::busy())
+        Err(InstallError::in_use(harness))
     } else {
         Ok(())
     }
+}
+
+pub(crate) fn program(harness: Harness) -> Thing {
+    Thing(crate::harness_versions::Harness::from(harness).as_str())
 }
 
 fn prune(layout: &Layout<'_>, mut state: State, active: &Activity) -> Result<()> {

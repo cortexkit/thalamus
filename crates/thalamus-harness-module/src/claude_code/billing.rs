@@ -426,12 +426,19 @@ impl Billing {
     /// Why Claude Code billing puts the module's health in Degraded, if it does: the done
     /// sessions Astrocyte still hasn't acknowledged more than [`OVERDUE_MS`] after they
     /// became done, each by its id, or a roots file that can't be read.
+    #[cfg(test)]
     pub fn health_reason(&self, now: u64, tracker_absent: bool) -> Option<String> {
+        self.health_facts(now, tracker_absent)
+            .map(|(detail, _)| detail)
+    }
+
+    /// The health detail and whether the billing records couldn't be read.
+    pub(super) fn health_facts(&self, now: u64, tracker_absent: bool) -> Option<(String, bool)> {
         let acknowledged = (!tracker_absent).then(|| self.acknowledged());
         let mut document = self.lock();
         let current = match self.loaded(&mut document) {
             Ok(current) => current,
-            Err(error) => return Some(error),
+            Err(error) => return Some((error, true)),
         };
         let acknowledged = acknowledged?;
         let overdue: Vec<&str> = current
@@ -447,10 +454,11 @@ impl Billing {
             .map(|root| root.session.as_str())
             .collect();
         (!overdue.is_empty()).then(|| {
-            format!(
+            let detail = format!(
                 "Astrocyte hasn't acknowledged reading Claude Code session(s) {} more than 24 hours after they ended; their folders are kept",
                 overdue.join(", ")
-            )
+            );
+            (detail, false)
         })
     }
 

@@ -408,6 +408,18 @@ async fn mutation_install_joins_polls_retries_and_downloads_a_strictly_newer_def
     rig.config(json!({"format":2}));
     assert_eq!(rig.reader.check_remove(CLAUDE).unwrap_err().code, "busy");
     assert_eq!(remove(&rig, CLAUDE).await.unwrap_err().code, "busy");
+    crate::runner::causes::with_causes_for_test(async {
+        let refused = rig.reader.check_remove(CLAUDE).unwrap_err();
+        assert_eq!(refused.code, "busy");
+        assert_eq!(
+            refused.detail.unwrap()["causes"],
+            json!([{
+                "code":"install_already_running", "group":"wait", "module":"thalamus-harness",
+                "values":{"program":{"id":"claude-code"}}
+            }])
+        );
+    })
+    .await;
 
     let mut damaged = archive.clone();
     damaged[0] ^= 1;
@@ -415,6 +427,14 @@ async fn mutation_install_joins_polls_retries_and_downloads_a_strictly_newer_def
     until(|| matches!(job(&rig), Some(JobState::Failed { .. }))).await;
     let failed = &rig.rows(&config).await[0];
     assert_eq!(failed["state"], "failed");
+    let caused = crate::runner::causes::with_causes_for_test(rig.rows(&config)).await;
+    assert_eq!(
+        caused[0]["causes"],
+        json!([{
+            "code":"download_damaged", "group":"connection", "module":"thalamus-harness",
+            "values":{"program":{"id":"claude-code"}}
+        }])
+    );
     assert!(
         failed["reason"].as_str().unwrap().contains("SHA-256"),
         "{failed}"

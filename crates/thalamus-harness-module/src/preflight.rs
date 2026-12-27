@@ -42,6 +42,7 @@ pub struct Refusal {
     pub problems: Vec<String>,
     /// What the store has to do with it, which decides what a person is told.
     pub store: Option<StoreProblem>,
+    incompatible_holder: bool,
 }
 
 /// Why this build can't serve the store it found.
@@ -56,6 +57,16 @@ pub enum StoreProblem {
 }
 
 impl Refusal {
+    pub(crate) fn health_cause(&self) -> crate::causes::HarnessCause {
+        use crate::causes::HarnessCause as Cause;
+        match self.store {
+            Some(StoreProblem::Older) => Cause::DataFromMuchOlder,
+            Some(StoreProblem::Newer | StoreProblem::Unreadable) => Cause::DataNotOpen,
+            None if self.incompatible_holder => Cause::OlderProgramsRunning,
+            None => Cause::StartUnclear,
+        }
+    }
+
     /// The sentence a person reads on health, and in the refusal of a message.
     pub(crate) fn sentence(&self) -> String {
         use crate::wire::start_hold as say;
@@ -102,8 +113,8 @@ pub async fn check(
     secrets: &crate::module_secrets::Snapshot,
     wait: Duration,
 ) -> Result<StoreVersions, Refusal> {
-    let mut problems =
-        check_holders(&thalamus_holder::holders_dir(data), compat, secrets, wait).await;
+    let (mut problems, incompatible_holder) =
+        holder_problems(&thalamus_holder::holders_dir(data), compat, secrets, wait).await;
     let descriptor = descriptor.clone();
     let store = tokio::task::spawn_blocking(move || check_store(&descriptor))
         .await
@@ -111,6 +122,7 @@ pub async fn check(
             Err(Refusal {
                 problems: vec![format!("the store check didn't finish: {error}")],
                 store: Some(StoreProblem::Unreadable),
+                incompatible_holder: false,
             })
         });
     match store {
@@ -118,6 +130,7 @@ pub async fn check(
         Ok(_) => Err(Refusal {
             problems,
             store: None,
+            incompatible_holder,
         }),
         Err(store) => {
             problems.extend(store.problems);
@@ -135,11 +148,25 @@ pub async fn check_holders(
     secrets: &crate::module_secrets::Snapshot,
     wait: Duration,
 ) -> Vec<String> {
+    holder_problems(dir, compat, secrets, wait).await.0
+}
+
+async fn holder_problems(
+    dir: &Path,
+    compat: &Compat,
+    secrets: &crate::module_secrets::Snapshot,
+    wait: Duration,
+) -> (Vec<String>, bool) {
     let mut problems = Vec::new();
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return problems,
-        Err(error) => return vec![format!("the holders folder can't be read: {error}")],
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return (problems, false),
+        Err(error) => {
+            return (
+                vec![format!("the holders folder can't be read: {error}")],
+                false,
+            )
+        }
     };
     let mut judged = Vec::new();
     for entry in entries {
@@ -174,8 +201,9 @@ pub async fn check_holders(
             .map(|found| judge(found, compat, secrets, wait)),
     )
     .await;
+    let incompatible_holder = answers.iter().any(|answer| !answer.is_empty());
     problems.extend(answers.into_iter().flatten());
-    problems
+    (problems, incompatible_holder)
 }
 
 /// What this build can't serve of the holder `found` names: of the record it describes when
@@ -276,6 +304,7 @@ pub fn recheck_store(store: &cortexkit_store::SqliteStore) -> Result<(), Refusal
     let versions = read.map_err(|err| Refusal {
         problems: vec![format!("cannot read store chain versions: {err}")],
         store: Some(StoreProblem::Unreadable),
+        incompatible_holder: false,
     })?;
     check_versions(&versions)
 }
@@ -285,6 +314,7 @@ fn check_versions(versions: &BTreeMap<String, u64>) -> Result<(), Refusal> {
         return Err(Refusal {
             problems: vec![format!("store_before_squash_point: {detail}")],
             store: Some(StoreProblem::Older),
+            incompatible_holder: false,
         });
     }
     let problems: Vec<_> = crate::cli::chain_versions()
@@ -304,6 +334,7 @@ fn check_versions(versions: &BTreeMap<String, u64>) -> Result<(), Refusal> {
         Err(Refusal {
             problems,
             store: Some(StoreProblem::Newer),
+            incompatible_holder: false,
         })
     }
 }

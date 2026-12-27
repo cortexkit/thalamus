@@ -1810,7 +1810,13 @@ async fn launch_head(
 fn unknown(settings: &Settings, name: &str, reason: Option<String>) {
     if let Some(health) = &settings.health {
         let reason = reason.map(|reason| format!("hosted Pi head {name} is unknown: {reason}"));
-        health.host_for(&format!("pi-head:{name}"), reason);
+        health.host_for(
+            &format!("pi-head:{name}"),
+            reason,
+            crate::causes::HarnessCause::ProgramNotReady {
+                program: Some(crate::causes::Thing("pi")),
+            },
+        );
     }
 }
 

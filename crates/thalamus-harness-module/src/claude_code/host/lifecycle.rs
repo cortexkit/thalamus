@@ -62,13 +62,25 @@ impl ClaudeCodeHost {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner()) = None;
                 if let Some(health) = self.health.get() {
-                    health.host_for(&health_key, None);
+                    health.host_for(
+                        &health_key,
+                        None,
+                        crate::causes::HarnessCause::ProgramNotReady {
+                            program: Some(crate::causes::Thing("claude-code")),
+                        },
+                    );
                 }
                 return true;
             };
             if since.elapsed() >= bound {
                 if let Some(health) = self.health.get() {
-                    health.host_for(&health_key, Some(waiting));
+                    health.host_for(
+                        &health_key,
+                        Some(waiting),
+                        crate::causes::HarnessCause::ProgramNotReady {
+                            program: Some(crate::causes::Thing("claude-code")),
+                        },
+                    );
                 }
             }
             if Instant::now() >= inline_until {
@@ -121,7 +133,14 @@ impl ClaudeCodeHost {
 
     fn note_managed_settings(&self, result: Result<(), String>) -> Result<(), String> {
         if let Some(health) = self.health.get() {
-            health.host_for("claude-code-managed-policy", result.clone().err());
+            health.host_for(
+                "claude-code-managed-policy",
+                result.clone().err(),
+                crate::causes::HarnessCause::CompanyForbids {
+                    program: crate::causes::Thing("claude-code"),
+                    rule: None,
+                },
+            );
         }
         result.map_err(|why| format!("host_policy_refused: {why}"))
     }

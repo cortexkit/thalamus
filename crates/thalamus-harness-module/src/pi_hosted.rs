@@ -475,6 +475,9 @@ pub(crate) fn report_reserved(
                 .collect::<Vec<_>>()
                 .join("; ")
         }),
+        crate::causes::HarnessCause::ProgramNotReady {
+            program: Some(crate::causes::Thing("pi")),
+        },
     );
 }
 
@@ -809,7 +812,13 @@ pub(crate) fn start(
     _sessions_max: u32,
     _idle_stop_minutes: u32,
 ) -> Result<std::convert::Infallible, crate::Error> {
-    health.host_for(crate::pi_head::HARNESS, Some(UNSUPPORTED.into()));
+    health.host_for(
+        crate::pi_head::HARNESS,
+        Some(UNSUPPORTED.into()),
+        crate::causes::HarnessCause::ProgramNotForSystem {
+            program: crate::causes::Thing("pi"),
+        },
+    );
     Err(std::io::Error::new(std::io::ErrorKind::Unsupported, UNSUPPORTED).into())
 }
 

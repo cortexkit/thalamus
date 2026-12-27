@@ -379,7 +379,13 @@ impl Module {
             (heads, None) => heads.clone(),
             (None, workers) => workers.clone(),
         };
-        health.host_for(HARNESS, reason);
+        health.host_for(
+            HARNESS,
+            reason,
+            crate::causes::HarnessCause::ProgramNotReady {
+                program: Some(crate::causes::Thing("opencode")),
+            },
+        );
     }
 }
 

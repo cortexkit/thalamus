@@ -228,7 +228,14 @@ impl Kept {
 
 impl From<Kept> for InstallError {
     fn from(kept: Kept) -> Self {
-        Self::busy_because(kept.reason())
+        use crate::causes::{HarnessCause, Thing};
+        let program = Thing("pi");
+        let error = Self::busy_because(kept.reason());
+        match kept {
+            Kept::Working => error.with_fact(HarnessCause::ProgramInUse { program }),
+            Kept::SettingUp => error.with_fact(HarnessCause::InstallAlreadyRunning { program }),
+            Kept::Running => error,
+        }
     }
 }
 

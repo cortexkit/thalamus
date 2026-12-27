@@ -779,7 +779,7 @@ impl Billing {
         false
     }
 
-    fn health(&self, now: u64) -> Option<(String, &'static str)> {
+    fn health(&self, now: u64) -> Option<(String, &'static str, BillingHealth)> {
         let published = self.published.lock().unwrap_or_else(|p| p.into_inner());
         if published.missing_worker_store {
             return Some((
@@ -788,6 +788,7 @@ impl Billing {
                     self.workers.path.display()
                 ),
                 "The OpenCode workers' billing store is unavailable",
+                BillingHealth::WorkersStoreClosed,
             ));
         }
         let document = &published.document;
@@ -801,6 +802,7 @@ impl Billing {
             (
                 "OpenCode billing erasure has waited over 24 hours for Astrocyte".into(),
                 "OpenCode billing data is overdue for cleanup",
+                BillingHealth::OpenCodeCleanup,
             )
         })
     }
@@ -815,6 +817,13 @@ mod tracker_catalog;
 pub(super) use tracker_catalog::TrackerCatalog;
 #[cfg(any(test, feature = "test-seams"))]
 pub use tracker_catalog::TrackerInstallation;
+
+/// The observation that selected the billing health detail and summary.
+pub enum BillingHealth {
+    WorkersStoreClosed,
+    HostCleanup,
+    OpenCodeCleanup,
+}
 
 impl Runner {
     /// Keep a daemon catalog watch even when no session is asking for tool discovery.
@@ -1042,6 +1051,11 @@ impl Runner {
     }
 
     pub fn billing_health(&self) -> Option<(String, &'static str)> {
+        self.billing_health_facts()
+            .map(|(detail, summary, _)| (detail, summary))
+    }
+
+    pub fn billing_health_facts(&self) -> Option<(String, &'static str, BillingHealth)> {
         let now = self.now();
         if self
             .store
@@ -1051,6 +1065,7 @@ impl Runner {
             return Some((
                 "a retired session's host copy has waited over 24 hours for cleanup".into(),
                 "A retired session is overdue for cleanup on its host",
+                BillingHealth::HostCleanup,
             ));
         }
         self.billing

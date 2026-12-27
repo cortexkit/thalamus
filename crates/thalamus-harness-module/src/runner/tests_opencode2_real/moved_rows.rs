@@ -532,7 +532,7 @@ fn listed_no_further_than_the_newest_page(
 async fn refused(rig: &Rig, id: &str) -> String {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {
-        if let Some(reason) = rig.running.host().moved_rows_health_reason() {
+        if let Some((reason, _)) = rig.running.host().moved_rows_health() {
             if reason.contains(id) {
                 return reason;
             }

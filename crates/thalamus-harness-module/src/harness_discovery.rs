@@ -309,6 +309,7 @@ pub struct Selected<'list, G> {
 pub struct Unusable {
     pub reason: String,
     pub cause: FailureCause,
+    pub(crate) fact: Option<Box<crate::causes::HarnessCause>>,
 }
 
 impl Unusable {
@@ -316,13 +317,18 @@ impl Unusable {
         Self {
             reason: reason.into(),
             cause,
+            fact: None,
         }
     }
 }
 
 impl From<InstallError> for Unusable {
     fn from(error: InstallError) -> Self {
-        Self::new(error.cause, error.reason)
+        Self {
+            reason: error.reason,
+            cause: error.cause,
+            fact: error.fact.map(Box::new),
+        }
     }
 }
 
@@ -333,6 +339,7 @@ pub enum FailureKind<'list> {
     KnownBroken {
         version: String,
         reason: Cow<'list, str>,
+        listed: bool,
     },
 }
 
@@ -383,7 +390,7 @@ pub async fn select<'list, G, P: Future<Output = Result<String, Unusable>>>(
     let managed = ManagedPaths::new(request.data_root);
     if let Some(path) = request.explicit {
         let source = Source::Config;
-        let result = match external_file(&managed, source, path) {
+        let result = match external_file(&managed, source, path, Some(harness)) {
             Ok(true) => {
                 probe_path(source, path.into(), None, probe(path), harness, &mut label).await
             }
@@ -410,7 +417,7 @@ pub async fn select<'list, G, P: Future<Output = Result<String, Unusable>>>(
         {
             continue;
         }
-        let result = match external_file(&managed, source, &path) {
+        let result = match external_file(&managed, source, &path, None) {
             Ok(true) => {
                 let probing = probe(&path);
                 probe_path(source, path, None, probing, harness, &mut label).await
@@ -490,22 +497,28 @@ async fn probe_path<'list, G>(
     let label = label(harness, &version);
     let broken = match label {
         // The same sentence for each of them, whatever the list says.
-        _ if harness == Harness::Pi && harness.unsupported(&version).is_some() => {
-            harness.unsupported(&version).map(Cow::Owned)
-        }
-        Label::KnownBroken { reason } => Some(Cow::Borrowed(reason)),
-        Label::NotVerifiedYet => harness.unsupported(&version).map(Cow::Owned),
+        _ if harness == Harness::Pi && harness.unsupported(&version).is_some() => harness
+            .unsupported(&version)
+            .map(|why| (Cow::Owned(why), false)),
+        Label::KnownBroken { reason } => Some((Cow::Borrowed(reason), true)),
+        Label::NotVerifiedYet => harness
+            .unsupported(&version)
+            .map(|why| (Cow::Owned(why), false)),
         // A later list can verify versions that this build's launcher doesn't start.
-        Label::Verified if harness == Harness::OpenCode => {
-            harness.unsupported(&version).map(Cow::Owned)
-        }
+        Label::Verified if harness == Harness::OpenCode => harness
+            .unsupported(&version)
+            .map(|why| (Cow::Owned(why), false)),
         Label::Verified => None,
     };
-    if let Some(reason) = broken {
+    if let Some((reason, listed)) = broken {
         return Err(Failure {
             source,
             path: Some(path),
-            kind: FailureKind::KnownBroken { version, reason },
+            kind: FailureKind::KnownBroken {
+                listed,
+                version,
+                reason,
+            },
         });
     }
     Ok(Selected {
@@ -527,11 +540,20 @@ fn failed(source: Source, path: Option<PathBuf>, why: Unusable) -> Failure<'stat
     }
 }
 
-pub(crate) fn check_explicit(data_root: &Path, path: &Path) -> Result<(), Unusable> {
-    external_file(&ManagedPaths::new(data_root), Source::Config, path).map(|_| ())
+pub(crate) fn check_explicit(
+    data_root: &Path,
+    path: &Path,
+    harness: Option<Harness>,
+) -> Result<(), Unusable> {
+    external_file(&ManagedPaths::new(data_root), Source::Config, path, harness).map(|_| ())
 }
 
-fn external_file(managed: &ManagedPaths, source: Source, path: &Path) -> Result<bool, Unusable> {
+fn external_file(
+    managed: &ManagedPaths,
+    source: Source,
+    path: &Path,
+    harness: Option<Harness>,
+) -> Result<bool, Unusable> {
     let doesnt_start = |reason: String| Unusable::new(FailureCause::DoesntStart, reason);
     let config = source == Source::Config;
     if !path.is_absolute() {
@@ -570,7 +592,20 @@ fn external_file(managed: &ManagedPaths, source: Source, path: &Path) -> Result<
                 fs::metadata(path)
             }
         })
-        .map_err(|error| doesnt_start(format!("{}: {error}", path.display())))?;
+        .map_err(|error| {
+            let mut failed = doesnt_start(format!("{}: {error}", path.display()));
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) {
+                failed.fact = harness.map(|harness| {
+                    Box::new(crate::causes::HarnessCause::ProgramMissing {
+                        program: crate::causes::Thing(harness.as_str()),
+                    })
+                });
+            }
+            failed
+        })?;
     if file.is_file() {
         Ok(true)
     } else if !config && file.is_dir() {
@@ -1269,6 +1304,7 @@ mod tests {
                 kind: FailureKind::KnownBroken {
                     version: "1".into(),
                     reason: "version 1 cannot resume".into(),
+                    listed: true,
                 },
             })
         );

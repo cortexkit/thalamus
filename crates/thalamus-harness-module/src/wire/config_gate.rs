@@ -24,7 +24,7 @@ pub(super) struct Loaded {
     /// Why the start runs on the built-in defaults instead of approved settings, if it
     /// does, and the sentence a person reads for it. Health shows it as a degraded reason
     /// while the hosts run.
-    pub unapproved: Option<(String, String)>,
+    pub unapproved: Option<(String, String, crate::causes::HarnessCause)>,
 }
 
 pub(super) fn enabled(ack: &ModuleHelloAckBody) -> bool {
@@ -211,10 +211,12 @@ impl Replies {
                     Some(reason) => (
                         format!("NoApprovedConfig: the approved settings can't be used: {reason}; running on the built-in defaults"),
                         start_hold::approved_sentence(&reason),
+                        crate::causes::HarnessCause::SettingUnusable { setting: None, effect: crate::causes::SettingEffect::Defaults },
                     ),
                     None => (
                         "NoApprovedConfig: no approved settings on this computer; running on the built-in defaults until they are approved".into(),
                         "Settings aren't approved; the runner is using defaults".into(),
+                        crate::causes::HarnessCause::SettingsNotApproved,
                     ),
                 }),
             });
@@ -226,6 +228,7 @@ impl Replies {
                 (
                     format!("the approved settings can't be used as a whole: {reason}; what this version doesn't know gets its default"),
                     start_hold::partly_approved_sentence(&reason),
+                    crate::causes::HarnessCause::SettingUnusable { setting: None, effect: crate::causes::SettingEffect::PartLeftOut },
                 )
             }),
         })

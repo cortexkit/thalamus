@@ -226,10 +226,18 @@ async fn refusal_health_recognizes_pre_request_errors_and_preserves_other_reason
             .unwrap();
         f.restart();
         let health = health(&f);
+        assert_eq!(
+            health.report_with_cause().1,
+            Some(crate::causes::HarnessCause::StepsRefused { chats: Some(1) })
+        );
         health.observation(Some("another degraded component".into()));
         let (status, detail, metrics) = health.report();
         assert_eq!(status, HealthStatus::Degraded);
         assert_eq!(detail.as_deref(), Some("another degraded component"));
+        assert_eq!(
+            health.report_with_cause().1,
+            Some(crate::causes::HarnessCause::EventsNotKept)
+        );
         assert_eq!(metrics["sessions_refusing_steps"], 1);
         assert_eq!(
             metrics["components"]["refusing_steps"]["reason"],

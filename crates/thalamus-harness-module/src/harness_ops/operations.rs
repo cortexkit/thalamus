@@ -4,11 +4,12 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use super::{Ask, CurrentList, State, StatusReader, StatusRow, StatusRows, PERSON};
 use crate::{
+    causes::{self, HarnessCause},
     config::HarnessPaths,
     harness_discovery::{DiscoverableHarness, SearchPaths, SelectionMode, Unusable},
     harness_install::{
-        ArtifactPlatform, DownloadProgress, ErrorCode, FailureCause, InstallError, InstallTarget,
-        JobState,
+        program, ArtifactPlatform, DownloadProgress, ErrorCode, FailureCause, InstallError,
+        InstallTarget, JobState,
     },
     harness_versions::{compare_versions, DefaultRefusal, Document, ListError},
     opencode2::installed::{follow::STORES, own::SIGN_INS},
@@ -88,7 +89,9 @@ impl StatusReader {
     ) -> Result<Reply<StatusRow>, Refusal> {
         let harness = decode_mutation(params)?;
         for store in stores(harness) {
-            self.store.clear_failure(*store).map_err(store_refusal)?;
+            self.store
+                .clear_failure(*store)
+                .map_err(|why| store_refusal(harness, why))?;
         }
         if harness == DiscoverableHarness::Pi {
             return self.set_up_pi(paths).await;
@@ -127,14 +130,13 @@ impl StatusReader {
                         .selected(harness, SelectionMode::Status)
                         .inspect(|copy| folder = copy.as_ref().map(|copy| copy.version.clone()))
                         .map_err(|why| {
-                            let unusable = Unusable::new(why.cause, why.reason.clone());
                             if matches!(
                                 why.kind,
                                 ErrorCode::UnsafePath | ErrorCode::InstallStateDamaged
                             ) {
-                                private_refusal = Some(store_refusal(why));
+                                private_refusal = Some(store_refusal(harness, why.copied()));
                             }
-                            unusable
+                            Unusable::from(why)
                         })
                 })
                 .await;
@@ -149,11 +151,14 @@ impl StatusReader {
             }
 
             if explicit.is_some() && row.state != State::Ready {
-                return Err(refusal(
-                    cortexkit_role_llm_runner::errors::HARNESS_BROKEN,
-                    row.reason
-                        .as_deref()
-                        .expect("broken explicit path has a reason"),
+                return Err(with_causes(
+                    refusal(
+                        cortexkit_role_llm_runner::errors::HARNESS_BROKEN,
+                        row.reason
+                            .as_deref()
+                            .expect("broken explicit path has a reason"),
+                    ),
+                    row.causes,
                 ));
             }
             if explicit.is_none()
@@ -167,7 +172,11 @@ impl StatusReader {
                 return Ok(Reply { result: row });
             }
             if let Err(why @ ListError::Damaged(_)) = latest {
-                return Err(refusal("list_damaged", &why.to_string()));
+                return Err(caused_refusal(
+                    "list_damaged",
+                    &why.to_string(),
+                    Some(HarnessCause::VersionListDamaged),
+                ));
             }
             if let Some(why) = private_refusal {
                 return Err(why);
@@ -206,13 +215,14 @@ impl StatusReader {
                     return Ok(Reply { result: row });
                 }
             }
-            let target = InstallTarget::from(&default.map_err(default_refusal)?);
+            let target =
+                InstallTarget::from(&default.map_err(|why| default_refusal(harness, why))?);
             self.clear_damaged(harness, harness, &target).await?;
             self.installs_by_hand(harness);
             let progress = self
                 .store
                 .start_or_join(harness, target, self.list.clone())
-                .map_err(store_refusal)?;
+                .map_err(|why| store_refusal(harness, why))?;
             if harness == DiscoverableHarness::OpenCode {
                 self.own_opencode.need();
             }
@@ -230,17 +240,19 @@ impl StatusReader {
         let usable = row.source == Some("person")
             && matches!(row.state, State::NotInstalled | State::Installing);
         if !usable {
+            let causes = row.refusal_causes();
             return Err(match row.reason {
-                Some(why) => refusal(
+                Some(why) => with_causes(refusal(
                     cortexkit_role_llm_runner::errors::HARNESS_BROKEN,
                     &why,
-                ),
-                None => refusal(
+                ), causes),
+                None => caused_refusal(
                     cortexkit_role_llm_runner::errors::HARNESS_NOT_INSTALLED,
                     &format!(
                         "Pi isn't installed on this computer. CortexKit uses the one you install: npm install -g {}",
                         crate::pi_program::find::PACKAGE
                     ),
+                    Some(HarnessCause::PiFromNpmNeeded),
                 ),
             });
         }
@@ -248,7 +260,8 @@ impl StatusReader {
             .pi_set_up()
             .ok_or_else(|| refusal("unavailable", "Pi can't be set up here"))?;
         let started = !pi.asking();
-        pi.install().map_err(store_refusal)?;
+        pi.install()
+            .map_err(|why| store_refusal(DiscoverableHarness::Pi, why))?;
         let mut row = row;
         if started {
             // As the row stood, so the reply doesn't depend on how far the work already is.
@@ -277,7 +290,7 @@ impl StatusReader {
                 }
                 None
             }
-            plugins => plugins.map_err(store_refusal)?,
+            plugins => plugins.map_err(|why| store_refusal(DiscoverableHarness::OpenCode, why))?,
         };
         let progress = match plugins {
             Some(_) => {
@@ -312,15 +325,15 @@ impl StatusReader {
         let cleared = self.store.clear_damaged(store, target);
         let in_use = matches!(&cleared, Err(why) if why.kind == ErrorCode::Busy);
         let Some(host) = self.servers(harness).filter(|_| in_use) else {
-            return cleared.map_err(store_refusal);
+            return cleared.map_err(|why| store_refusal(harness, why));
         };
         let _let_go = host
             .let_go()
             .await
-            .map_err(|_| store_refusal(InstallError::busy()))?;
+            .map_err(|_| store_refusal(harness, InstallError::in_use(harness)))?;
         self.store
             .clear_damaged(store, target)
-            .map_err(store_refusal)
+            .map_err(|why| store_refusal(harness, why))
     }
 
     async fn pi_now(&self, paths: &SearchPaths<'_>) -> Result<StatusRow, Refusal> {
@@ -342,14 +355,16 @@ impl StatusReader {
         if self.wants_newer_list() {
             self.list.fetch_now(LIST_WAIT).await;
         }
-        let target = self.listed_sign_ins(version).map_err(default_refusal)?;
+        let target = self
+            .listed_sign_ins(version)
+            .map_err(|why| default_refusal(DiscoverableHarness::OpenCode, why))?;
         self.store
             .clear_damaged(SIGN_INS, &target)
             .and_then(|()| {
                 self.store
                     .start_or_join(SIGN_INS, target, self.list.clone())
             })
-            .map_err(store_refusal)
+            .map_err(|why| store_refusal(DiscoverableHarness::OpenCode, why))
     }
 
     /// Why nothing can be installed while no list is held.
@@ -412,10 +427,10 @@ impl StatusReader {
             .filter(|_| harness == DiscoverableHarness::Pi)
         {
             // Idle Pis stop for a removal, too.
-            return pi.check_unused().map_err(store_refusal);
+            return pi.check_unused().map_err(|why| store_refusal(harness, why));
         }
         match self.servers(harness) {
-            Some(host) if host.in_use() => Err(InstallError::busy()),
+            Some(host) if host.in_use() => Err(InstallError::in_use(harness)),
             // Idle servers stop for a removal, so what they hold doesn't count.
             Some(_) => stores(harness)
                 .iter()
@@ -424,7 +439,7 @@ impl StatusReader {
                 .iter()
                 .try_for_each(|store| self.store.check_remove_busy(*store)),
         }
-        .map_err(store_refusal)
+        .map_err(|why| store_refusal(harness, why))
     }
 
     /// The host whose servers run `harness`'s program on between turns.
@@ -465,7 +480,9 @@ impl StatusReader {
     ) -> Result<Reply<StatusRow>, Refusal> {
         if harness == DiscoverableHarness::Pi {
             if let Some(pi) = self.pi_set_up() {
-                pi.remove().await.map_err(store_refusal)?;
+                pi.remove()
+                    .await
+                    .map_err(|why| store_refusal(harness, why))?;
             }
             return Ok(Reply {
                 result: self.pi_now(paths).await?,
@@ -482,7 +499,7 @@ impl StatusReader {
             Some(host) => Some(
                 host.let_go()
                     .await
-                    .map_err(|_| store_refusal(InstallError::busy()))?,
+                    .map_err(|_| store_refusal(harness, InstallError::in_use(harness)))?,
             ),
             None => None,
         };
@@ -493,7 +510,9 @@ impl StatusReader {
                 .map_err(|why| refusal("install_failed", &why.to_string()))?;
         }
         for store in stores(harness) {
-            self.store.remove(*store).map_err(store_refusal)?;
+            self.store
+                .remove(*store)
+                .map_err(|why| store_refusal(harness, why))?;
         }
         let result = self
             .baseline(harness, explicit_path(&config, harness), paths)
@@ -504,7 +523,11 @@ impl StatusReader {
     /// The job that a person's install of `harness` joins.
     fn running(&self, harness: DiscoverableHarness) -> Result<Option<DownloadProgress>, Refusal> {
         Ok(
-            match self.store.job_state(harness).map_err(store_refusal)? {
+            match self
+                .store
+                .job_state(harness)
+                .map_err(|why| store_refusal(harness, why))?
+            {
                 Some(JobState::Running(progress)) => {
                     self.store.asked_for(harness);
                     self.installs_by_hand(harness);
@@ -517,9 +540,15 @@ impl StatusReader {
 
     fn check_install_paths(&self, harness: DiscoverableHarness) -> Result<(), Refusal> {
         if let Err(why @ ListError::Damaged(_)) = self.revalidate() {
-            return Err(refusal("list_damaged", &why.to_string()));
+            return Err(caused_refusal(
+                "list_damaged",
+                &why.to_string(),
+                Some(HarnessCause::VersionListDamaged),
+            ));
         }
-        self.store.check_paths(harness).map_err(store_refusal)
+        self.store
+            .check_paths(harness)
+            .map_err(|why| store_refusal(harness, why))
     }
 
     async fn baseline(
@@ -585,10 +614,37 @@ fn refusal(code: &str, message: &str) -> Refusal {
     Refusal::new(code, message, None)
 }
 
-fn default_refusal(why: DefaultRefusal) -> Refusal {
-    refusal(why.code(), &why.to_string())
+fn with_causes(mut refusal: Refusal, causes: Option<serde_json::Value>) -> Refusal {
+    if let Some(causes) = causes {
+        let detail = refusal.detail.get_or_insert_with(|| serde_json::json!({}));
+        if let Some(detail) = detail.as_object_mut() {
+            detail.insert("causes".into(), causes);
+        }
+    }
+    refusal
 }
 
-fn store_refusal(why: InstallError) -> Refusal {
-    refusal(why.code(), &why.reason)
+fn caused_refusal(code: &str, message: &str, cause: Option<HarnessCause>) -> Refusal {
+    let causes = if causes::program_enabled() {
+        cause.and_then(HarnessCause::list)
+    } else {
+        None
+    };
+    with_causes(refusal(code, message), causes)
+}
+
+fn default_refusal(harness: DiscoverableHarness, why: DefaultRefusal) -> Refusal {
+    caused_refusal(
+        why.code(),
+        &why.to_string(),
+        why.harness_cause(program(harness)),
+    )
+}
+
+fn store_refusal(harness: DiscoverableHarness, why: InstallError) -> Refusal {
+    let code = why.code();
+    let cause = why
+        .fact
+        .or_else(|| why.cause.program_cause(program(harness)));
+    caused_refusal(code, &why.reason, cause)
 }

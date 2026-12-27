@@ -986,11 +986,26 @@ impl ClaudeCodeHost {
     /// Tell the module's health what Claude Code billing is waiting for, if anything.
     fn report_billing(&self) {
         if let Some(health) = self.health.get() {
-            health.host_for(
-                BILLING_HEALTH,
-                self.billing
-                    .health_reason(self.now_ms(), self.tracker_absent()),
-            );
+            use crate::causes::{HarnessCause, Thing};
+            let program = Some(Thing("claude-code"));
+            match self
+                .billing
+                .health_facts(self.now_ms(), self.tracker_absent())
+            {
+                Some((reason, true)) => health.host_for(
+                    BILLING_HEALTH,
+                    Some(reason),
+                    HarnessCause::UsageRecordsClosed { program },
+                ),
+                Some((reason, false)) => health.host_for(
+                    BILLING_HEALTH,
+                    Some(reason),
+                    HarnessCause::CleanupWaits { program },
+                ),
+                None => {
+                    health.host_for(BILLING_HEALTH, None, HarnessCause::CleanupWaits { program })
+                }
+            }
         }
     }
 
@@ -1600,6 +1615,10 @@ impl ClaudeCodeHost {
             health.host_for(
                 "claude-code-managed-policy",
                 Some(format!("host_policy_refused: {why}")),
+                crate::causes::HarnessCause::CompanyForbids {
+                    program: crate::causes::Thing("claude-code"),
+                    rule: None,
+                },
             );
         }
     }

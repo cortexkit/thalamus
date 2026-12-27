@@ -15,7 +15,7 @@ use std::{
 };
 use subc_protocol::{
     manifest::*,
-    session::{HealthReport, HealthStatus, ModuleControlRequest, ModuleControlResponse},
+    session::{ModuleControlRequest, ModuleControlResponse},
     ErrorBody, Flags, Frame, FrameType, ModuleHelloAckBody, ModuleHelloBody, Priority,
     PROTOCOL_VERSION,
 };
@@ -29,6 +29,10 @@ use tokio::{
 
 mod agent_data;
 mod diagnostics_findings;
+mod health_check;
+use health_check::current_health;
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+pub(crate) use health_check::{health_answer_for_test, settings_health_for_test};
 #[cfg(test)]
 pub(crate) mod move_samples;
 mod operator_confirm;
@@ -1220,7 +1224,11 @@ pub(crate) async fn open_compatible_within(
         };
         tracing::warn!(target: "lifecycle", reason = "preflight_refused", %refusal,
             "this build can't serve what an earlier instance left; serving nothing until it can");
-        health.held(refusal.to_string(), refusal.sentence());
+        health.held(
+            refusal.to_string(),
+            refusal.sentence(),
+            refusal.health_cause(),
+        );
         serving.send_replace(Serving::Refused(refusal.sentence()));
         if !hold.wait(reask).await {
             return None;
@@ -1474,8 +1482,11 @@ async fn run_inner(
         tracing::warn!(target: "settings", pointer = %warning.pointer, reason = warning.reason, "settings warning");
         format!("{}: {}", warning.pointer, warning.reason)
     }).collect();
-    let (unapproved, summary) = loaded.unapproved.unzip();
-    health.settings(unapproved, summary.unwrap_or_default(), warnings);
+    let (unapproved, summary, cause) = loaded
+        .unapproved
+        .map(|(detail, summary, cause)| (Some(detail), summary, Some(cause)))
+        .unwrap_or_default();
+    health.settings(unapproved, summary, warnings, cause);
     hold.over();
     let opening = async {
         let mut hold = start_hold::Hold::new(&health, &serving, &drain);
@@ -3843,12 +3854,6 @@ fn blocking_control(frame: &Frame) -> Option<BlockingControl> {
     }
 }
 
-/// The report `health.check` answers with.
-async fn current_health(health: Arc<Health>) -> Result<HealthReport, Error> {
-    health.check_lease().await;
-    Ok(tokio::task::spawn_blocking(move || health.health_report()).await?)
-}
-
 async fn control(frame: &Frame, health: &Arc<Health>) -> Result<Frame, Error> {
     let mut body: serde_json::Value = serde_json::from_slice(&frame.body)?;
     match body["op"].as_str() {
@@ -3881,19 +3886,11 @@ async fn control(frame: &Frame, health: &Arc<Health>) -> Result<Frame, Error> {
     let response = match request {
         ModuleControlRequest::RouteBind { .. } => ModuleControlResponse::RouteBindAck {},
         ModuleControlRequest::HealthCheck {} => {
-            let HealthReport {
-                status,
-                detail,
-                metrics,
-                summary,
-            } = current_health(health.clone()).await?;
-            debug_assert!(status != HealthStatus::Failing);
-            ModuleControlResponse::HealthCheck {
-                status,
-                detail,
-                metrics,
-                summary,
-            }
+            return reply(
+                frame,
+                FrameType::Response,
+                health_check::body(health.clone()).await?,
+            );
         }
     };
     reply(frame, FrameType::Response, serde_json::to_value(response)?)

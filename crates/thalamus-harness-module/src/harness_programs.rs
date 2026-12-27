@@ -216,7 +216,9 @@ impl Programs {
                 }),
                 Selection::NotInstalled => Err(NotStarted::Missing(NoProgram::NotInstalled)),
                 Selection::Broken(failure) => Err(match failure.kind {
-                    FailureKind::KnownBroken { reason, version } => {
+                    FailureKind::KnownBroken {
+                        reason, version, ..
+                    } => {
                         let reason = reason.into_owned();
                         let outdated_generation = harness == DiscoverableHarness::OpenCode
                             && thalamus_harness_opencode::host::is_opencode_1(&version);

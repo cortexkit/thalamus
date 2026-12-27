@@ -556,6 +556,28 @@ pub enum DefaultRefusal {
 }
 
 impl DefaultRefusal {
+    pub(crate) fn harness_cause(
+        self,
+        program: crate::causes::Thing,
+    ) -> Option<crate::causes::HarnessCause> {
+        use crate::causes::{HarnessCause as Cause, Time};
+        Some(match self {
+            Self::UnsupportedHarness | Self::NotListed => Cause::ProgramNotOffered { program },
+            Self::NoList => Cause::VersionListMissing,
+            Self::ListExpired(end) => Cause::VersionListOld {
+                since: Time(end.as_millisecond().try_into().ok()?),
+            },
+            Self::ClockWrong(now) => Cause::ClockWrong {
+                shown: Time(now.as_millisecond().try_into().ok()?),
+            },
+            Self::ListDamaged => Cause::VersionListDamaged,
+            Self::UpdateRequired => Cause::NewerCortexkitNeeded {
+                program: Some(program),
+            },
+            Self::UnsupportedPlatform => Cause::ProgramNotForSystem { program },
+        })
+    }
+
     pub fn code(self) -> &'static str {
         match self {
             Self::UnsupportedHarness => "unsupported_harness",

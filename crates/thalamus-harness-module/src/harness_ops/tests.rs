@@ -20,6 +20,8 @@ use crate::{
     harness_versions::{list_tests as fixture, Artifact, EligibleDefault, ListState},
 };
 
+#[path = "cause_tests.rs"]
+mod cause_tests;
 #[path = "decision_tests.rs"]
 mod decisions;
 pub(crate) use decisions::{archive, listed, receive as receive_download, respond};

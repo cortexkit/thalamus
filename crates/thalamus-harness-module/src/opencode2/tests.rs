@@ -47,16 +47,26 @@ fn failed_sign_ins_degrade_health_until_an_all_good_start() {
     let expected = "auth plugin antigravity-auth failed to sign in (google, antigravity-vault) on the OpenCode 2 server; auth plugin openai-auth failed to sign in (openai, vault) on the OpenCode 2 server; auth plugin (unspecified) failed to sign in (custom, headless) on the OpenCode 2 server";
     assert_eq!(reason.as_deref(), Some(expected));
     assert_eq!(
+        health.report_with_cause().1,
+        Some(crate::causes::HarnessCause::LoginPartFailed {
+            program: crate::causes::Thing("opencode"),
+            provider: None,
+        })
+    );
+    assert_eq!(
         metrics["components"]["opencode_sign_in"],
         json!({"ready":false,"reason":expected})
     );
-    health.host(Some("server restarting".into()));
+    health.host(
+        Some("server restarting".into()),
+        Some(crate::causes::HarnessCause::ProgramNotReady { program: None }),
+    );
     assert_eq!(health.report().1.as_deref(), Some("server restarting"));
     assert_eq!(
         health.report().2["components"]["opencode_sign_in"]["reason"],
         expected
     );
-    health.host(None);
+    health.host(None, None);
     *host.login_outcomes.lock().unwrap() = Arc::from([
         outcome(
             Some("antigravity-auth"),

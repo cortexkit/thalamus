@@ -1,3 +1,4 @@
+use crate::causes::{HarnessCause, Thing};
 use cortexkit_store::SqliteStore;
 use serde_json::{json, Value};
 use std::{
@@ -30,6 +31,7 @@ struct Readiness {
     catalog: Option<String>,
     lease: Option<String>,
     settings: Option<String>,
+    settings_cause: Option<HarnessCause>,
     settings_summary: String,
     settings_warnings: Vec<String>,
     missing_daemon_ops: Vec<&'static str>,
@@ -37,11 +39,13 @@ struct Readiness {
     vault_relay_recovered: bool,
     migration: Option<String>,
     host: Option<String>,
+    host_cause: Option<HarnessCause>,
     host_summary: &'static str,
     observation: Option<String>,
     /// Why the start can't go on yet, while it can't: its compatibility preflight refused
     /// (`crate::preflight`), the vault is away, or a step failed (`crate::wire::start_hold`).
     preflight: Option<String>,
+    preflight_cause: Option<HarnessCause>,
     /// The sentence a person reads for `preflight`, one for each kind of reason.
     preflight_summary: String,
     restore_retention: Option<String>,
@@ -54,7 +58,7 @@ struct Readiness {
     /// beside the other components but kept out of the aggregate verdict: each host is
     /// served, and a degraded report could drive a restart that cuts its turns.
     held_settings: Option<String>,
-    host_errors: std::collections::BTreeMap<String, String>,
+    host_errors: std::collections::BTreeMap<String, (String, HarnessCause)>,
     pi_billing_kept_folders: Option<usize>,
     released_pi_heads: Option<Vec<String>>,
     sessions: std::collections::BTreeMap<String, Value>,
@@ -89,6 +93,7 @@ impl Default for Health {
                 catalog: None,
                 lease: Some("writer lease not acquired".into()),
                 settings: None,
+                settings_cause: None,
                 settings_summary: String::new(),
                 settings_warnings: Vec::new(),
                 missing_daemon_ops: Vec::new(),
@@ -96,9 +101,11 @@ impl Default for Health {
                 vault_relay_recovered: false,
                 migration: Some("ledger migrations not ready".into()),
                 host: None,
+                host_cause: None,
                 host_summary: HOST_NOT_READY,
                 observation: None,
                 preflight: None,
+                preflight_cause: None,
                 preflight_summary: String::new(),
                 restore_retention: None,
                 routing_outbox: None,
@@ -244,25 +251,31 @@ impl Health {
         log_error_change("engram_catalog", &r.catalog, &error);
         r.catalog = error;
     }
-    pub fn host(&self, error: Option<String>) {
+    pub(crate) fn host(&self, error: Option<String>, cause: Option<HarnessCause>) {
         let mut r = self.readiness.write().unwrap_or_else(|p| p.into_inner());
         log_error_change("host_readiness", &r.host, &error);
+        r.host_cause = error.as_ref().and(cause);
         r.host = error;
         r.host_summary = HOST_NOT_READY;
     }
-    pub fn host_for(&self, caller: &str, error: Option<String>) {
+    pub(crate) fn host_for(&self, caller: &str, error: Option<String>, cause: HarnessCause) {
         let mut r = self.readiness.write().unwrap_or_else(|p| p.into_inner());
         log_error_change(
             "host_readiness",
-            &r.host_errors.get(caller).cloned(),
+            &r.host_errors.get(caller).map(|(reason, _)| reason.clone()),
             &error,
         );
         if let Some(error) = error {
-            r.host_errors.insert(caller.to_owned(), error);
+            r.host_errors.insert(caller.to_owned(), (error, cause));
         } else {
             r.host_errors.remove(caller);
         }
-        r.host = r.host_errors.values().next().cloned();
+        (r.host, r.host_cause) = r
+            .host_errors
+            .values()
+            .next()
+            .map(|(reason, cause)| (Some(reason.clone()), Some(cause.clone())))
+            .unwrap_or_default();
         r.host_summary = match r.host_errors.keys().next().map(String::as_str) {
             Some(crate::opencode2::HARNESS) => "An OpenCode server isn't ready",
             Some(caller) if caller.starts_with("pi") => "A Pi host isn't ready",
@@ -282,12 +295,12 @@ impl Health {
         changed
     }
     #[cfg(any(unix, windows))]
-    pub(crate) fn pi_billing(&self, kept: usize, error: Option<String>) {
+    pub(crate) fn pi_billing(&self, kept: usize, error: Option<String>, cause: HarnessCause) {
         self.readiness
             .write()
             .unwrap_or_else(|p| p.into_inner())
             .pi_billing_kept_folders = Some(kept);
-        self.host_for("pi_billing", error);
+        self.host_for("pi_billing", error, cause);
     }
     /// What [`Self::host_for`] names wrong with host `caller` now.
     #[cfg(test)]
@@ -297,7 +310,7 @@ impl Health {
             .unwrap_or_else(|p| p.into_inner())
             .host_errors
             .get(caller)
-            .cloned()
+            .map(|(reason, _)| reason.clone())
     }
     pub fn observation(&self, error: Option<String>) {
         // Loss is cumulative for a launch; later successful delivery cannot repair missing events.
@@ -309,26 +322,28 @@ impl Health {
     }
     /// Record why the start can't go on, `reason` for operators and `summary` for a person.
     /// A held start serves nothing, so this leads the reported reasons.
-    pub(crate) fn held(&self, reason: String, summary: String) {
-        self.set_preflight(Some(reason), summary);
+    pub(crate) fn held(&self, reason: String, summary: String, cause: HarnessCause) {
+        self.set_preflight(Some(reason), summary, Some(cause));
     }
     /// The start goes on: its preflight passed, or the step that failed worked.
     pub(crate) fn preflight_passed(&self) {
-        self.set_preflight(None, String::new());
+        self.set_preflight(None, String::new(), None);
     }
-    fn set_preflight(&self, reason: Option<String>, summary: String) {
+    fn set_preflight(&self, reason: Option<String>, summary: String, cause: Option<HarnessCause>) {
         let mut r = self.readiness.write().unwrap_or_else(|p| p.into_inner());
         log_error_change("preflight", &r.preflight, &reason);
         r.preflight = reason;
+        r.preflight_cause = cause;
         r.preflight_summary = summary;
     }
     /// Hold the start's preflight until its module secrets are read. Every start passes
     /// through this for a few milliseconds, so it changes readiness without the failure
     /// warning; the secrets reader warns on its own when the wait lasts.
-    pub(crate) fn preflight_waiting(&self, sentence: &str) {
+    pub(crate) fn preflight_waiting(&self, sentence: &str, cause: HarnessCause) {
         let mut r = self.readiness.write().unwrap_or_else(|p| p.into_inner());
         crate::logging::transition("preflight", r.preflight.is_none(), false);
         r.preflight = Some(sentence.to_owned());
+        r.preflight_cause = Some(cause);
         r.preflight_summary = sentence.to_owned();
     }
     pub fn restore_retention(&self, reason: Option<String>) {
@@ -348,10 +363,12 @@ impl Health {
         error: Option<String>,
         summary: impl Into<String>,
         warnings: Vec<String>,
+        cause: Option<HarnessCause>,
     ) {
         let mut r = self.readiness.write().unwrap_or_else(|p| p.into_inner());
         log_error_change("settings", &r.settings, &error);
         r.settings = error;
+        r.settings_cause = cause;
         r.settings_summary = summary.into();
         r.settings_warnings = warnings;
     }
@@ -385,6 +402,10 @@ impl Health {
     }
 
     pub(crate) fn health_report(&self) -> HealthReport {
+        self.report_with_cause().0
+    }
+
+    pub(crate) fn report_with_cause(&self) -> (HealthReport, Option<HarnessCause>) {
         let loaders: Vec<_> = self
             .loaders
             .read()
@@ -412,29 +433,33 @@ impl Health {
             .then_some("daemon control disconnected".to_string());
         let daemon_features = (!r.missing_daemon_ops.is_empty())
             .then(|| format!("missing daemon ops: {}", r.missing_daemon_ops.join(", ")));
-        let (billing, billing_summary) = self
+        let (billing, billing_summary, billing_cause) = self
             .runner
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .upgrade()
-            .and_then(|runner| runner.billing_health())
-            .map(|(detail, summary)| (Some(detail), summary))
+            .and_then(|runner| runner.billing_health_facts())
+            .map(|(detail, summary, fact)| (Some(detail), summary, Some(billing_cause(fact))))
             .unwrap_or_default();
         // Runs a held host has gone quiet on: kept open for the host to end, so named here.
-        let held_runs = self
+        let (held_runs, held_chats) = self
             .runner
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .upgrade()
-            .and_then(|runner| runner.held_stall_reason());
+            .and_then(|runner| runner.held_stall_health())
+            .map(|(detail, chats)| (Some(detail), chats))
+            .unwrap_or_default();
         // Sessions of a restored store still gated because their held host's history
         // couldn't be read.
-        let restored = self
+        let (restored, restored_chats) = self
             .runner
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .upgrade()
-            .and_then(|runner| runner.restore_unreadable_reason());
+            .and_then(|runner| runner.restore_unreadable_health())
+            .map(|(detail, chats)| (Some(detail), Some(chats as u64)))
+            .unwrap_or_default();
         let (sessions_refusing_steps, refusing_steps) = self
             .runner
             .read()
@@ -450,70 +475,124 @@ impl Health {
             .and_then(|host| host.sign_in_health_reason());
         // Moved sessions whose rows file disagrees with the server: each stays un-taken
         // until an operator replaces or removes the file.
-        let moved_rows = self
+        let (moved_rows, moved_chats) = self
             .opencode2
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .upgrade()
-            .and_then(|host| host.moved_rows_health_reason());
+            .and_then(|host| host.moved_rows_health())
+            .map(|(detail, chats)| (Some(detail), Some(chats as u64)))
+            .unwrap_or_default();
         let bus_unreachable_age_ms = self.bus.age_ms();
         let bus = bus_unreachable_age_ms
             .filter(|age| *age >= bus::UNREACHABLE_AFTER_MS)
             .map(|_| "bus_unreachable".to_owned());
-        let (detail, summary) = [
+        use HarnessCause as Cause;
+        let (detail, summary, cause) = [
             // The store and lease stay unopened when settings are refused.
-            (&r.settings, r.settings_summary.as_str()),
-            (&r.preflight, r.preflight_summary.as_str()),
+            (
+                &r.settings,
+                r.settings_summary.as_str(),
+                r.settings_cause.clone(),
+            ),
+            (
+                &r.preflight,
+                r.preflight_summary.as_str(),
+                r.preflight_cause.clone(),
+            ),
             (
                 &r.restore_retention,
                 "The runner couldn't check what to keep after restoring its data",
+                None,
             ),
-            (&r.store, "The runner's session store isn't ready"),
-            (&r.lease, "The runner can't write to its session store"),
+            (
+                &r.store,
+                "The runner's session store isn't ready",
+                Some(Cause::DataNotOpen),
+            ),
+            (
+                &r.lease,
+                "The runner can't write to its session store",
+                Some(Cause::DataNotOpen),
+            ),
             (
                 &r.migration,
                 "The runner's session store upgrade hasn't finished",
+                Some(Cause::DataNotOpen),
             ),
-            (&control, "The runner isn't connected to the daemon"),
+            (
+                &control,
+                "The runner isn't connected to the daemon",
+                Some(Cause::ServiceNotConnected),
+            ),
             (
                 &daemon_features,
                 "The daemon doesn't support all the operations the runner needs",
+                Some(Cause::ServiceTooOld),
             ),
-            (&r.host, r.host_summary),
+            (&r.host, r.host_summary, r.host_cause.clone()),
             (
                 &r.observation,
                 "Some activity from the harness wasn't recorded",
+                Some(Cause::EventsNotKept),
             ),
-            (&billing, billing_summary),
+            (&billing, billing_summary, billing_cause),
             (
                 &held_runs,
                 "A host stopped reporting progress on one or more runs",
+                (held_chats > 0).then_some(Cause::ProgramSilent {
+                    program: None,
+                    chats: held_chats as u64,
+                }),
             ),
             (
                 &restored,
                 "Some restored sessions are blocked because their history couldn't be read",
+                Some(Cause::RestoredChatsUnread {
+                    chats: restored_chats,
+                }),
             ),
             (
                 &moved_rows,
                 "Some moved OpenCode sessions couldn't be opened because their histories disagree",
+                Some(Cause::MovedChatsDiffer { chats: moved_chats }),
             ),
-            (&sign_in, "OpenCode couldn't sign in to a provider"),
-            (&loader_failure, "A harness plugin couldn't be loaded"),
+            (
+                &sign_in,
+                "OpenCode couldn't sign in to a provider",
+                Some(Cause::LoginPartFailed {
+                    program: Thing("opencode"),
+                    provider: None,
+                }),
+            ),
+            (
+                &loader_failure,
+                "A harness plugin couldn't be loaded",
+                Some(Cause::ExtensionNotLoaded { program: None }),
+            ),
             (
                 &r.routing_outbox,
                 "Some account updates are waiting for the routing service",
+                Some(Cause::UsageReportsWait),
             ),
-            (&bus, "The runner can't reach the event bus"),
+            (
+                &bus,
+                "The runner can't reach the event bus",
+                Some(Cause::BusNotReachable),
+            ),
             (
                 &refusing_steps,
                 "Some sessions have repeatedly refused new steps",
+                Some(Cause::StepsRefused {
+                    chats: Some(sessions_refusing_steps as u64),
+                }),
             ),
         ]
         .into_iter()
-        .find_map(|(reason, summary)| {
+        .find_map(|(reason, summary, cause)| {
             reason
                 .as_ref()
-                .map(|reason| (Some(reason.clone()), Some(summary.to_owned())))
+                .map(|reason| (Some(reason.clone()), Some(summary.to_owned()), cause))
         })
         .unwrap_or_default();
         let status = if detail.is_some() {
@@ -575,7 +654,11 @@ impl Health {
         metrics["sessions_refusing_steps"] = json!(sessions_refusing_steps);
         metrics["host_orphans"] = json!(thalamus_harness::process_identity::recovery_snapshot());
         // Every host named degraded, by its name: the reason above names only the first.
-        metrics["host_errors"] = json!(r.host_errors);
+        metrics["host_errors"] = json!(r
+            .host_errors
+            .iter()
+            .map(|(caller, (reason, _))| (caller, reason))
+            .collect::<std::collections::BTreeMap<_, _>>());
         if let Some(kept) = r.pi_billing_kept_folders {
             metrics["pi_billing_kept_folders"] = json!(kept);
         }
@@ -632,13 +715,27 @@ impl Health {
         for publisher in &r.fact_events {
             metrics["components"][publisher.kind()] = publisher.snapshot();
         }
-        HealthReport {
+        let report = HealthReport {
             status,
             detail,
             metrics: Some(metrics),
             ..HealthReport::ok()
         }
-        .with_summary(summary)
+        .with_summary(summary);
+        (report, cause)
+    }
+}
+
+fn billing_cause(fact: crate::runner::billing::BillingHealth) -> HarnessCause {
+    use crate::runner::billing::BillingHealth;
+    match fact {
+        BillingHealth::WorkersStoreClosed => HarnessCause::UsageRecordsClosed {
+            program: Some(Thing("opencode")),
+        },
+        BillingHealth::HostCleanup => HarnessCause::CleanupWaits { program: None },
+        BillingHealth::OpenCodeCleanup => HarnessCause::CleanupWaits {
+            program: Some(Thing("opencode")),
+        },
     }
 }
 
@@ -710,6 +807,10 @@ mod tests {
         assert_eq!(status, HealthStatus::Degraded);
         assert_eq!(detail.as_deref(), Some("bus_unreachable"));
         assert_eq!(metrics["bus_unreachable_age_ms"], 60_000);
+        assert_eq!(
+            health.report_with_cause().1,
+            Some(HarnessCause::BusNotReachable)
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -995,11 +1096,18 @@ mod tests {
         health.connected(true);
         assert_eq!(health.report().0, HealthStatus::Ok);
         assert_eq!(health.health_report().summary, None);
-        health.host(Some("host 4: not ready".into()));
+        health.host(
+            Some("host 4: not ready".into()),
+            Some(HarnessCause::ProgramNotReady { program: None }),
+        );
         assert_eq!(health.report().0, HealthStatus::Degraded);
         assert!(health.report().1.unwrap().starts_with("host 4"));
         health.lease(Some("writer lease lost".into()));
         assert_eq!(health.report().1.as_deref(), Some("writer lease lost"));
+        assert_eq!(
+            health.report_with_cause().1,
+            Some(HarnessCause::DataNotOpen)
+        );
         assert_eq!(
             health.health_report().summary.as_deref(),
             Some("The runner can't write to its session store")
@@ -1007,12 +1115,16 @@ mod tests {
         assert_eq!(health.report().2["components"]["store"]["ready"], true);
         assert_eq!(health.report().2["components"]["lease"]["ready"], false);
         health.lease(None);
-        health.host(None);
+        health.host(None, None);
         health.connected(false);
         assert_eq!(health.report().0, HealthStatus::Degraded);
         assert_eq!(
             health.report().1.as_deref(),
             Some("daemon control disconnected")
+        );
+        assert_eq!(
+            health.report_with_cause().1,
+            Some(HarnessCause::ServiceNotConnected)
         );
         health.storage(Some("schema ahead".into()));
         assert_eq!(health.report().1.as_deref(), Some("schema ahead"));
@@ -1035,6 +1147,10 @@ mod tests {
         assert_eq!(status, HealthStatus::Degraded);
         assert_eq!(reason.as_deref(), Some(parked));
         assert_eq!(
+            health.report_with_cause().1,
+            Some(HarnessCause::UsageReportsWait)
+        );
+        assert_eq!(
             metrics["components"]["routing_outbox"],
             json!({"ready":false,"reason":parked})
         );
@@ -1051,6 +1167,7 @@ mod tests {
             None,
             "Settings aren't approved; the runner is using defaults",
             vec!["/pi/env/SHARED_DIR: user variable unused".into()],
+            None,
         );
         health.vault_relay_unavailable("the folder's path is too long".into());
         let (status, _, metrics) = health.report();

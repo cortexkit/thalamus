@@ -109,6 +109,49 @@ fn any_other_cause_is_shown_and_fits_the_daemons_rule_for_a_summary() {
 }
 
 #[test]
+fn a_held_start_sends_facts_without_reading_the_error_text() {
+    use HarnessCause as Cause;
+    let health = Health::default();
+    let serving = watch::Sender::new(Serving::Starting);
+    let drain = Drain::default();
+    let mut hold = Hold::new(&health, &serving, &drain);
+    for (error, expected) in [
+        (RestoreCutOff.into(), Cause::RestoreUnfinished),
+        (
+            "a restore from the backup stopped halfway".into(),
+            Cause::StartFailed,
+        ),
+        (
+            StoreNotOpened {
+                error: StoreError::Io(io::Error::from(io::ErrorKind::PermissionDenied)),
+                folder: "/fixture/private".into(),
+            }
+            .into(),
+            Cause::FolderClosed {
+                folder: "/fixture/private".into(),
+            },
+        ),
+        (
+            StoreNotOpened {
+                error: StoreError::StorageFull("synthetic failure".into()),
+                folder: "/fixture/private".into(),
+            }
+            .into(),
+            Cause::DataNotOpen,
+        ),
+    ] {
+        hold.start(&error);
+        let (report, actual) = health.report_with_cause();
+        assert_eq!(report.detail.as_deref(), Some(error.to_string().as_str()));
+        assert_eq!(
+            report.summary.as_deref(),
+            Some(start_sentence(&error).as_str())
+        );
+        assert_eq!(actual, Some(expected));
+    }
+}
+
+#[test]
 fn a_settings_problem_names_the_setting_first_and_never_a_value() {
     let problem = || {
         FileProblem::new(

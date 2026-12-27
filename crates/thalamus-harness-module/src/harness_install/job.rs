@@ -20,8 +20,8 @@ use crate::publish_new::publish_new;
 use super::{
     archive,
     disk::{self, DirectoryId, Layout, Record, SignInFolder, State},
-    download, name_key, probe, prune, ArtifactId, ArtifactPlatform, DownloadProgress, ErrorCode,
-    FailureCause, Harness, InstallError, InstallStore, JobState, Phase, Result,
+    download, name_key, probe, program, prune, ArtifactId, ArtifactPlatform, DownloadProgress,
+    ErrorCode, FailureCause, Harness, InstallError, InstallStore, JobState, Phase, Result,
 };
 
 /// Identity of a job's initial default or of a freshly revalidated eligible default.
@@ -459,12 +459,16 @@ impl Authorization<'_> {
     ) -> Result<T> {
         match self {
             Self::List(list) => {
+                use crate::causes::HarnessCause as Cause;
+                use crate::harness_versions::ListError;
                 let harness = job.harness.into();
+                let program = || program(job.harness);
                 let platform = ArtifactPlatform::native().ok_or_else(|| {
                     InstallError::new(
                         ErrorCode::InstallFailed,
                         "unsupported native artifact platform",
                     )
+                    .with_fact(Cause::ProgramNotForSystem { program: program() })
                 })?;
                 // Keep refresh from advancing the list between the check and the state
                 // write. No download, probe or inventory scan runs under the list lock.
@@ -473,10 +477,23 @@ impl Authorization<'_> {
                         let failed = |why: String| InstallError::new(ErrorCode::InstallFailed, why);
                         if state
                             .revalidate(trust)
-                            .map_err(|why| failed(why.to_string()))?
+                            .map_err(|why| {
+                                let error = failed(why.to_string());
+                                if matches!(why, ListError::Damaged(_)) {
+                                    error.with_fact(Cause::VersionListDamaged)
+                                } else {
+                                    error
+                                }
+                            })?
                             .is_none()
                         {
-                            return Err(failed("no current verified harness version list".into()));
+                            let mut error =
+                                failed("no current verified harness version list".into());
+                            error.fact = state
+                                .offers(trust, now)
+                                .err()
+                                .and_then(|why| why.harness_cause(program()));
+                            return Err(error);
                         }
                         if let Label::KnownBroken { reason } =
                             state.label(harness, &job.target.version, trust)
@@ -484,7 +501,11 @@ impl Authorization<'_> {
                             return Err(failed(format!(
                                 "{} is known broken: {reason}",
                                 job.target.version
-                            )));
+                            ))
+                            .with_fact(Cause::ProgramHasFault {
+                                program: program(),
+                                version: job.target.version.clone(),
+                            }));
                         }
                         let current = if job.has_program() {
                             state
@@ -495,7 +516,11 @@ impl Authorization<'_> {
                                 .sign_ins_for(&job.target.version, trust, now)
                                 .map(|listed| InstallTarget::from(&listed))
                         };
-                        job.check_target(&current.map_err(|why| failed(why.to_string()))?)?;
+                        job.check_target(&current.map_err(|why| {
+                            let mut error = failed(why.to_string());
+                            error.fact = why.harness_cause(program());
+                            error
+                        })?)?;
                         let previous_allowed = previous.is_some_and(|version| {
                             !matches!(
                                 state.label(harness, version, trust),

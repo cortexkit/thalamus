@@ -584,11 +584,13 @@ fn is_stage_id(id: &str) -> bool {
 fn directory_metadata(path: &Path) -> Result<Option<Metadata>> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if private_fs::directory(&metadata) => Ok(Some(metadata)),
-        Ok(_) => Err(InstallError::at(
-            ErrorCode::UnsafePath,
-            path,
-            "not a real directory",
-        )),
+        Ok(_) => Err(
+            InstallError::at(ErrorCode::UnsafePath, path, "not a real directory").with_fact(
+                crate::causes::HarnessCause::InstallFolderUnsafe {
+                    folder: path.display().to_string(),
+                },
+            ),
+        ),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(InstallError::at(ErrorCode::UnsafePath, path, error)),
     }
@@ -751,7 +753,10 @@ fn walk(root: &Path) -> Result<(Files, Vec<PathBuf>)> {
                     ErrorCode::UnsafePath,
                     &path,
                     "not a real directory or regular file",
-                ));
+                )
+                .with_fact(crate::causes::HarnessCause::InstallFolderUnsafe {
+                    folder: root.display().to_string(),
+                }));
             }
         }
         visited.push(path);

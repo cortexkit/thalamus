@@ -519,7 +519,13 @@ impl Billing {
             Ok(current) => current,
             Err(error) => {
                 if let Some(health) = health {
-                    health.host_for(HEALTH, Some(error));
+                    health.host_for(
+                        HEALTH,
+                        Some(error),
+                        crate::causes::HarnessCause::UsageRecordsClosed {
+                            program: Some(crate::causes::Thing("pi")),
+                        },
+                    );
                 }
                 return;
             }
@@ -550,7 +556,13 @@ impl Billing {
                 .iter()
                 .filter(|root| root.state == State::Done)
                 .count();
-            health.pi_billing(kept, (!failures.is_empty()).then(|| failures.join("; ")));
+            health.pi_billing(
+                kept,
+                (!failures.is_empty()).then(|| failures.join("; ")),
+                crate::causes::HarnessCause::CleanupWaits {
+                    program: Some(crate::causes::Thing("pi")),
+                },
+            );
         }
     }
 

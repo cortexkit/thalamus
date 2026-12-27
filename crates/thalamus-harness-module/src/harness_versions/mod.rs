@@ -79,6 +79,22 @@ impl Harness {
             .then(|| "It is too old for CortexKit.".into())
     }
 
+    pub(crate) fn unsupported_cause(self, version: &str) -> Option<crate::causes::HarnessCause> {
+        use crate::causes::{HarnessCause, Thing};
+        let needed = match self {
+            Self::ClaudeCode => Some("2.1.330"),
+            Self::Antigravity => Some("1.5.29"),
+            Self::OpenCode => None,
+            Self::Pi if pi::below_floor(version) == Some(true) => Some(pi::OLDEST_PI),
+            Self::Pi => return None,
+        };
+        Some(HarnessCause::ProgramTooOld {
+            program: Thing(self.as_str()),
+            version: safe_version_component(version).then(|| version.to_owned()),
+            needed: needed.map(str::to_owned),
+        })
+    }
+
     fn managed(self) -> bool {
         !matches!(self, Self::Pi)
     }

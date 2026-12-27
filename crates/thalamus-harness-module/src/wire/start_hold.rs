@@ -5,7 +5,13 @@
 //! the daemon allows and leave the module down after the repair.
 
 use super::Serving;
-use crate::{drain::Drain, health::Health, settings::FileProblem, Error};
+use crate::{
+    causes::{HarnessCause, SettingEffect},
+    drain::Drain,
+    health::Health,
+    settings::FileProblem,
+    Error,
+};
 use cortexkit_store::StoreError;
 use std::{
     error::Error as StdError,
@@ -120,15 +126,35 @@ impl<'a> Hold<'a> {
     /// The settings can't be used.
     pub(super) fn settings(&mut self, error: &Error) {
         let sentence = settings_sentence(error);
-        self.health
-            .settings(Some(error.to_string()), sentence.clone(), Vec::new());
+        let setting = settings_file_problem(error)
+            .map(|file| &file.problem.pointer)
+            .filter(|pointer| {
+                // JSON Pointer escapes slashes in keys. Don't send escaped keys or arbitrary
+                // names that could contain a personal path instead of a setting name.
+                !pointer.is_empty()
+                    && pointer.len() <= 400
+                    && pointer
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"/_.-".contains(&c))
+            })
+            .cloned();
+        self.health.settings(
+            Some(error.to_string()),
+            sentence.clone(),
+            Vec::new(),
+            Some(HarnessCause::SettingUnusable {
+                setting,
+                effect: SettingEffect::NotStarted,
+            }),
+        );
         self.show(error, sentence);
     }
 
     /// The start failed after its settings were read.
     pub(crate) fn start(&mut self, error: &Error) {
         let sentence = start_sentence(error);
-        self.health.held(error.to_string(), sentence.clone());
+        self.health
+            .held(error.to_string(), sentence.clone(), start_cause(error));
         self.show(error, sentence);
     }
 
@@ -195,7 +221,7 @@ pub(crate) struct VaultWait<'a> {
 
 impl<'a> VaultWait<'a> {
     pub(crate) fn new(health: &'a Health, serving: &'a watch::Sender<Serving>) -> Self {
-        health.preflight_waiting(WAITING_FOR_VAULT);
+        health.preflight_waiting(WAITING_FOR_VAULT, HarnessCause::VaultNotAnswering);
         Self {
             health,
             serving,
@@ -222,7 +248,8 @@ impl<'a> VaultWait<'a> {
                 _ = tokio::time::sleep_until(self.since + VAULT_PATIENCE) => {}
             }
             tracing::warn!(target: "lifecycle", "waiting for claustrum module secrets");
-            self.health.preflight_waiting(WAITING_FOR_VAULT);
+            self.health
+                .preflight_waiting(WAITING_FOR_VAULT, HarnessCause::VaultNotAnswering);
             self.serving
                 .send_replace(Serving::Refused(WAITING_FOR_VAULT.into()));
             self.told = true;
@@ -260,13 +287,16 @@ fn sentence(before: &str, cause: &str, after: &str) -> String {
 }
 
 /// What a person reads while the settings can't be used, for `error`.
-fn settings_sentence(error: &Error) -> String {
-    let file = error.downcast_ref::<FileProblem>().or_else(|| {
+fn settings_file_problem(error: &Error) -> Option<&FileProblem> {
+    error.downcast_ref::<FileProblem>().or_else(|| {
         error
             .downcast_ref::<SettingsRefused>()
             .and_then(|refused| refused.file.as_ref())
-    });
-    let cause = match file {
+    })
+}
+
+fn settings_sentence(error: &Error) -> String {
+    let cause = match settings_file_problem(error) {
         // The setting first: it is what the person looks for, and what must not be cut off.
         Some(FileProblem { path, problem }) => {
             let name = path.file_name().unwrap_or(path.as_os_str());
@@ -284,6 +314,26 @@ fn settings_sentence(error: &Error) -> String {
         &cause,
         ". It starts by itself once this is corrected.",
     )
+}
+
+fn start_cause(error: &Error) -> HarnessCause {
+    if error.is::<RestoreCutOff>() {
+        return HarnessCause::RestoreUnfinished;
+    }
+    if let Some(store) = error.downcast_ref::<StoreNotOpened>() {
+        return match &store.error {
+            StoreError::Io(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                HarnessCause::FolderClosed {
+                    folder: store.folder.display().to_string(),
+                }
+            }
+            _ => HarnessCause::DataNotOpen,
+        };
+    }
+    if error.is::<StoreError>() || error.is::<thalamus_high_water::Error>() {
+        return HarnessCause::DataNotOpen;
+    }
+    HarnessCause::StartFailed
 }
 
 /// What a person reads while the module runs on its defaults, since its own rules refuse the

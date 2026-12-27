@@ -24,6 +24,7 @@ use serde::Serialize;
 use tokio::sync::watch;
 
 use crate::{
+    causes::{self, HarnessCause, Thing},
     config::{self, HarnessPaths},
     harness_discovery::{
         self, DiscoverableHarness, FailureKind, PrivateCandidate, SearchPaths, SearchPlatform,
@@ -74,6 +75,8 @@ pub struct StatusRow {
     pub can_install: bool,
     pub state: State,
     #[serde(skip_serializing_if = "Option::is_none")]
+    causes: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
@@ -121,6 +124,7 @@ impl StatusRow {
             sign_ins: harness.sign_ins(),
             can_install: false,
             state: State::NotInstalled,
+            causes: None,
             source: None,
             path: None,
             version: None,
@@ -159,7 +163,49 @@ impl StatusRow {
         }
     }
 
+    fn set_cause(&mut self, cause: Option<HarnessCause>) {
+        self.causes = if causes::program_enabled() {
+            cause.and_then(HarnessCause::list)
+        } else {
+            None
+        };
+    }
+
+    fn refusal_causes(&self) -> Option<serde_json::Value> {
+        let switched_off = HarnessCause::ProgramSwitchedOff {
+            program: Thing(self.harness),
+        }
+        .entry()
+        .to_json_value();
+        let causes: Vec<_> = self
+            .causes
+            .as_ref()?
+            .as_array()?
+            .iter()
+            .filter(|cause| **cause != switched_off)
+            .cloned()
+            .collect();
+        (!causes.is_empty()).then_some(serde_json::Value::Array(causes))
+    }
+
+    fn broken_version(&mut self, harness: Harness, version: String, reason: &str, listed: bool) {
+        self.set_cause(if listed {
+            Some(HarnessCause::ProgramHasFault {
+                program: Thing(self.harness),
+                version: version.clone(),
+            })
+        } else {
+            harness.unsupported_cause(&version)
+        });
+        self.probed(version, Label::KnownBroken { reason });
+    }
+
     fn fail(&mut self, why: Unusable) {
+        self.set_cause(
+            why.fact
+                .map(|fact| *fact)
+                .or_else(|| why.cause.program_cause(Thing(self.harness))),
+        );
         self.state = State::Failed;
         self.reason = Some(why.reason);
         self.reason_code = why.cause.named();
@@ -175,22 +221,28 @@ impl StatusRow {
         self.source == Some(PERSON) && self.state == State::NotInstalled
     }
 
-    pub fn apply_job(&mut self, job: JobState) {
+    pub(crate) fn apply_job(&mut self, job: JobState) {
         self.connection = None;
         let progress = match job {
             JobState::Running(progress) => {
                 self.state = State::Installing;
                 self.reason = None;
                 self.reason_code = None;
+                self.causes = None;
                 progress
             }
             JobState::Failed {
                 reason,
                 cause,
                 connection,
+                fact,
                 progress,
             } => {
-                self.fail(Unusable::new(cause, reason));
+                self.fail(Unusable {
+                    cause,
+                    reason,
+                    fact: fact.map(Box::new),
+                });
                 self.connection = connection.map(Fault::code);
                 progress
             }
@@ -413,6 +465,21 @@ impl StatusReader {
     fn mark_switched_off(&self, row: &mut StatusRow) {
         row.switched_off = (self.switched_off.get())
             .is_some_and(|off| off.iter().any(|harness| harness.as_str() == row.harness));
+        if row.switched_off && causes::program_enabled() {
+            let cause = HarnessCause::ProgramSwitchedOff {
+                program: Thing(row.harness),
+            }
+            .entry()
+            .to_json_value();
+            match &mut row.causes {
+                Some(serde_json::Value::Array(entries)) => {
+                    if entries.first() != Some(&cause) {
+                        entries.insert(0, cause);
+                    }
+                }
+                _ => row.causes = Some(serde_json::Value::Array(vec![cause])),
+            }
+        }
     }
 
     fn pi_set_up(&self) -> Option<Arc<crate::pi_program::PersonsPi>> {
@@ -730,8 +797,12 @@ impl StatusReader {
             Selection::Broken(failure) => {
                 row.candidate(failure.source, failure.path);
                 match failure.kind {
-                    FailureKind::KnownBroken { version, reason } => {
-                        row.probed(version, Label::KnownBroken { reason: &reason })
+                    FailureKind::KnownBroken {
+                        version,
+                        reason,
+                        listed,
+                    } => {
+                        row.broken_version(harness.into(), version, &reason, listed);
                     }
                     FailureKind::Failed(why) => row.fail(why),
                 }
@@ -917,11 +988,12 @@ impl StatusReader {
         let mut row = StatusRow::new(harness);
         if let Some(path) = path {
             row.candidate(Source::Config, Some(path.to_owned()));
-            let checked = harness_discovery::check_explicit(&self.root, path).and_then(|()| {
-                node.map_or(Ok(()), |node| {
-                    harness_discovery::check_explicit(&self.root, node)
-                })
-            });
+            let checked = harness_discovery::check_explicit(&self.root, path, Some(harness))
+                .and_then(|()| {
+                    node.map_or(Ok(()), |node| {
+                        harness_discovery::check_explicit(&self.root, node, None)
+                    })
+                });
             let result = match checked {
                 Ok(()) => {
                     self.probes
@@ -932,10 +1004,15 @@ impl StatusReader {
             };
             match result {
                 Ok(version) => match harness.unsupported(&version) {
-                    Some(reason) => row.probed(version, Label::KnownBroken { reason: &reason }),
+                    Some(reason) => row.broken_version(harness, version, &reason, false),
                     None => {
                         let label = list.label(harness, &version);
-                        row.probed(version, label);
+                        match label {
+                            Label::KnownBroken { reason } => {
+                                row.broken_version(harness, version, reason, true)
+                            }
+                            _ => row.probed(version, label),
+                        }
                     }
                 },
                 Err(why) => row.fail(why),

@@ -48,6 +48,7 @@ pub mod agent_streams;
 pub mod antigravity;
 pub mod archive_key;
 mod billing_roots;
+mod causes;
 pub use thalamus_harness_runner::bridge;
 pub mod claude_code;
 pub mod cli;

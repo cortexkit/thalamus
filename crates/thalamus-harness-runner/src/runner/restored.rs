@@ -264,6 +264,11 @@ impl Runner {
     /// be read yet: each stays gated until it can be, and is named here meanwhile. `None`
     /// while there is none.
     pub fn restore_unreadable_reason(&self) -> Option<String> {
+        self.restore_unreadable_health().map(|(detail, _)| detail)
+    }
+
+    /// The detail and the number of affected chats from the same observation.
+    pub fn restore_unreadable_health(&self) -> Option<(String, usize)> {
         let named: Vec<String> = self
             .restore_pending
             .lock()
@@ -274,10 +279,11 @@ impl Runner {
             })
             .collect();
         (!named.is_empty()).then(|| {
-            format!(
+            let detail = format!(
                 "sessions of the restored store wait until their held host's history can be read: {}",
                 named.join("; ")
-            )
+            );
+            (detail, named.len())
         })
     }
 

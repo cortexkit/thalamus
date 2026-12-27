@@ -76,7 +76,7 @@ pub(crate) async fn stop(
     futures_util::future::join_all(disabled.into_iter().map(|(id, path, host)| async move {
         if let Err(error) = stop_one(path, host, compat, generation, secrets, runner).await {
             tracing::warn!(target: "lifecycle", host = %id, %error, "a disabled held host could not be retired");
-            health.host(Some(format!("{id}: disabled held host could not be retired")));
+            health.host(Some(format!("{id}: disabled held host could not be retired")), None);
         }
     })).await;
     #[cfg(any(unix, windows))]

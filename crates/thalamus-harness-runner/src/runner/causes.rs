@@ -27,11 +27,20 @@ pub async fn with_causes_for_test<F: std::future::Future>(test: F) -> F::Output 
 }
 
 pub(crate) fn enabled() -> bool {
+    EMIT_CAUSES || enabled_for_test()
+}
+
+/// Share the task-local test override without tying other producers to the runner's switch.
+#[doc(hidden)]
+pub fn enabled_for_test() -> bool {
     #[cfg(any(test, feature = "test-seams"))]
-    if CAUSES_FOR_TEST.try_with(|_| ()).is_ok() {
-        return true;
+    {
+        CAUSES_FOR_TEST.try_with(|_| ()).is_ok()
     }
-    EMIT_CAUSES
+    #[cfg(not(any(test, feature = "test-seams")))]
+    {
+        false
+    }
 }
 
 /// Keep the producer's typed cause separate from the untouched wire objects we forward.

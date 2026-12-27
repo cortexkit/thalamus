@@ -114,7 +114,13 @@ impl Supervisor {
                 .collect();
             if let Err(error) = self.billing.reconcile(&keep, runner.now()) {
                 self.settings.health.as_deref().inspect(|health| {
-                    health.host_for(crate::pi_hosted::billing::HEALTH, Some(error.clone()));
+                    health.host_for(
+                        crate::pi_hosted::billing::HEALTH,
+                        Some(error.clone()),
+                        crate::causes::HarnessCause::UsageRecordsClosed {
+                            program: Some(crate::causes::Thing("pi")),
+                        },
+                    );
                 });
                 tracing::warn!(target: "pi_hosted", %error, "could not reconcile Pi billing declarations at startup");
                 return false;

@@ -376,6 +376,7 @@ impl<'a> Control<'a> {
                         Some(error.to_string()),
                         "The runner couldn't report its settings status to the daemon",
                         Vec::new(),
+                        None,
                     );
                 }
                 return Ok(());
@@ -445,7 +446,7 @@ impl<'a> Control<'a> {
                 let warnings = loaded.config.warnings.iter();
                 let warnings =
                     warnings.map(|warning| format!("{}: {}", warning.pointer, warning.reason));
-                self.health.settings(None, "", warnings.collect());
+                self.health.settings(None, "", warnings.collect(), None);
             }
             Ok(()) => {}
             Err(error) => {

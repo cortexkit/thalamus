@@ -271,6 +271,11 @@ impl Runner {
     /// Why health is degraded by runs on held hosts gone quiet: each such run is left open
     /// for its host to end, and named here meanwhile. `None` while there is none.
     pub fn held_stall_reason(&self) -> Option<String> {
+        self.held_stall_health().map(|(detail, _)| detail)
+    }
+
+    /// The health detail and the number of chats with silent hosts, excluding missing starts.
+    pub fn held_stall_health(&self) -> Option<(String, usize)> {
         let names: Vec<String> = self
             .held_stalls
             .lock()
@@ -292,7 +297,7 @@ impl Runner {
                 "held start blocks later starts: {session} (send {}, run {}) is missing from host history and queue",
                 head.send_id, head.run_id,
             )));
-        (!reasons.is_empty()).then(|| reasons.join("; "))
+        (!reasons.is_empty()).then(|| (reasons.join("; "), names.len()))
     }
 
     pub(super) fn defer_recovery(&self, session_ref: &str, error: &Error) {
