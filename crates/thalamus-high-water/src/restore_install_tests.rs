@@ -185,7 +185,8 @@ fn request(rig: &Rig) -> Request {
 
 /// Every file and directory under `dir`, with each file's bytes. A lease file is
 /// listed by name only: taking the lease raises the epoch written in it, which is
-/// the lease's own bookkeeping and the one change a refusal after the lease makes.
+/// the lease's own bookkeeping and the one change a refusal after the lease makes. So is a
+/// `-shm`, SQLite's index of the `-wal` beside it: whoever reads the store may write it.
 fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
     let mut out = BTreeMap::new();
     let mut pending = vec![dir.to_path_buf()];
@@ -196,7 +197,9 @@ fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
             if path.is_dir() {
                 out.insert(relative, None);
                 pending.push(path);
-            } else if path.extension().is_some_and(|ext| ext == "lease") {
+            } else if path.extension().is_some_and(|ext| ext == "lease")
+                || path.to_string_lossy().ends_with("-shm")
+            {
                 out.insert(relative, Some(Vec::new()));
             } else {
                 out.insert(relative, Some(std::fs::read(&path).unwrap()));
