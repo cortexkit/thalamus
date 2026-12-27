@@ -1,13 +1,14 @@
-//! What Claude Code and Pi themselves make of an empty tool answer. Both put words of their
-//! own in its place, so the kit compares the model's text with a control: the same host
-//! with no module, whose tool answers the same content. Claude Code's control starts with
-//! the arguments, environment and plugin the module starts it with. For a session of the
-//! module, the kit also asks for the content the module handed over: the module's tool
-//! server records what it answers Claude Code (`THALAMUS_TEST_MCP_ANSWERS`), and the
-//! adapter's extension in the hosted Pi records what Pi's `tool_result` event carries.
+//! What each native host makes of an empty tool answer. The kit compares the text the model
+//! receives with a control: the same host with no module, whose tool answers the same content.
+//! For a managed session, the module's tool server records the handoff to Claude Code, the hosted
+//! Pi extension records Pi's `tool_result` event, and a rig plugin observes OpenCode's
+//! `execute.after` hook.
 use super::*;
 use thalamus_harness_module::claude_code::{mcp, process, stream, tool_names};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+#[path = "native_empty_opencode.rs"]
+pub(super) mod opencode;
 
 /// The file, in an instance's root, where the module's tool server records its answers.
 pub(super) const ANSWERS_FILE: &str = "mcp-answers.jsonl";

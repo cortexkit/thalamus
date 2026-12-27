@@ -397,6 +397,8 @@ pub fn small_publisher(store: Arc<cortexkit_store::SqliteStore>, capacity: usize
         notify: tokio::sync::Notify::new(),
         capacity,
         failure_reporter: Arc::new(TracingFailureReporter),
+        #[cfg(any(test, feature = "test-support"))]
+        step_durability_log: None,
     }
 }
 

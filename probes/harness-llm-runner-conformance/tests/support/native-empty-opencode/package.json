@@ -1,0 +1,6 @@
+{
+  "name": "conformance-native-empty-opencode",
+  "private": true,
+  "type": "module",
+  "main": "./index.mjs"
+}

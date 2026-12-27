@@ -751,6 +751,15 @@ fn case_progress(
         match event {
             SuiteProgress::CaseStarted { case, .. } => {
                 *current_case.lock().unwrap() = case.to_string();
+                if *case == "tool_result_cut_program_data_empty"
+                    && Host::selected() == Host::OpenCode2
+                {
+                    // The initial daemon may predate case selection. Relaunch it with
+                    // the handoff recorder before opening the first managed route.
+                    for instance in instances.lock().unwrap().iter().filter_map(Weak::upgrade) {
+                        instance.stop(true);
+                    }
+                }
                 eprintln!("KIT_CASE_START {case}");
             }
             SuiteProgress::CaseFinished {
@@ -1146,7 +1155,13 @@ impl Subject {
         start_fork_clock(root)?;
         std::fs::write(root.join(READER_WATERMARK_FILE), u64::MAX.to_string()).map_err(error)?;
         let harness_config = root.join("harness.json");
-        json_file(&harness_config, &self.harness_config())?;
+        let mut config = self.harness_config();
+        if self.host == Host::OpenCode2
+            && self.current_case.lock().unwrap().as_str() == "tool_result_cut_program_data_empty"
+        {
+            native_empty::opencode::configure_capture(self, root, &mut config);
+        }
+        json_file(&harness_config, &config)?;
         json_file(
             &root.join("config/cortexkit/thalamus-harness.jsonc"),
             &self.harness_settings(),
@@ -1213,6 +1228,8 @@ impl Subject {
             harness_env["CK_LOG"] = json!(filter);
         }
         let bus = if events {
+            harness_env["THALAMUS_TEST_STEP_DURABILITY"] =
+                json!(root.join(step_events::DURABILITY_LOG));
             Some(step_events::Bus::start(root).await?)
         } else {
             None
@@ -3218,7 +3235,9 @@ impl LlmRunnerSubject for Subject {
         content: &Value,
     ) -> Result<Option<String>, HarnessError> {
         match self.host {
-            Host::OpenCode2 => Ok(None),
+            Host::OpenCode2 => native_empty::opencode::control(self, tool, content)
+                .await
+                .map(Some),
             Host::ClaudeCode => native_empty::control(self, tool, content).await.map(Some),
             Host::Pi => native_empty::pi_control(self, tool, content)
                 .await
@@ -3232,8 +3251,9 @@ impl LlmRunnerSubject for Subject {
     ) -> Result<Value, HarnessError> {
         let root = self.captures.lock().unwrap().root_for(session)?;
         match self.host {
+            Host::OpenCode2 => native_empty::opencode::handed_over(&root, session, tool_call_id),
             Host::Pi => super::pi::tool_answer(&root, session, tool_call_id),
-            _ => native_empty::handed_over(&root, session, tool_call_id),
+            Host::ClaudeCode => native_empty::handed_over(&root, session, tool_call_id),
         }
     }
     fn host_error_limit(
@@ -3559,9 +3579,6 @@ impl LlmRunnerSubject for Subject {
         cortexkit_role_llm_runner_conformance::step_events::StepEventObservation,
         HarnessError,
     > {
-        if self.current_case.lock().unwrap().as_str() == "step_events_after_durability" {
-            return Err(error("the real-process adapter observes publication only after it leaves the module; durability at that moment is not observable"));
-        }
         let bus = handle.state.events.lock().unwrap().clone().ok_or_else(|| {
             error("the step-event subscriber was not started before the first send")
         })?;

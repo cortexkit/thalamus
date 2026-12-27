@@ -1,12 +1,13 @@
 //! Live bus capture and an independent read of the runner's durable step index.
 use super::*;
 use cortexkit_bus_testkit::{signer::HarnessSigner, trust, BusOptions, BusServer};
-use cortexkit_role_llm_runner::step_events::StepRef;
+use cortexkit_role_llm_runner::step_events::{StepFinished, StepRef};
 use cortexkit_role_llm_runner_conformance::step_events::{
     PublishedStep, RecordedStep, StepEventObservation,
 };
 use futures_util::StreamExt;
 use rusqlite::{Connection, OpenFlags};
+use std::collections::BTreeMap;
 use subc_client_rs::{BindDecision, HandlerOutcome, ModuleHandler, RequestCtx, RouteBindRequest};
 use subc_protocol::manifest::{
     CapabilityDeclarations, ManagementOperation, ManagementOperationKind, ModuleManifest,
@@ -15,6 +16,8 @@ use subc_protocol::manifest::{
 
 #[path = "../../../../crates/thalamus-harness-module/tests/support/module_secrets_fixture.rs"]
 mod module_secrets_fixture;
+
+pub(super) const DURABILITY_LOG: &str = "step-publish-durability.log";
 
 // ckbus asks Claustrum to sign, and the runner asks Claustrum for module
 // secrets. One registration serves both because those routes name the same module.
@@ -267,20 +270,26 @@ impl Bus {
                 Ok(Some(message)) => {
                     let body: Value = serde_json::from_slice(&message.payload).map_err(error)?;
                     if body["session"] == native::bound_name(session) {
-                        // A subscriber cannot observe durability at the publisher's instant.
-                        // These observations support count/position checks only. The adapter
-                        // refuses step_events_after_durability rather than inventing a true flag.
-                        published.push(PublishedStep::new(
-                            message.subject.to_string(),
-                            body,
-                            false,
-                        ));
+                        published.push((message.subject.to_string(), body));
                     }
                 }
                 Ok(None) => return Err(error("step-event subscription closed before settling")),
                 Err(_) => break,
             }
         }
+        let published = if published.is_empty() {
+            Vec::new()
+        } else {
+            let log = std::fs::read_to_string(root.join(DURABILITY_LOG)).map_err(error)?;
+            let durability = durability_by_event(&log)?;
+            published
+                .into_iter()
+                .map(|(subject, body)| {
+                    let durable = durability_at_publish(&durability, &body)?;
+                    Ok(PublishedStep::new(subject, body, durable))
+                })
+                .collect::<Result<Vec<_>, HarnessError>>()?
+        };
         let recorded = recorded(root, session, Host::selected())?;
         use std::io::Write;
         let mut log = std::fs::OpenOptions::new()
@@ -295,6 +304,41 @@ impl Bus {
         .map_err(error)?;
         Ok(StepEventObservation::new(recorded, published))
     }
+}
+
+fn durability_by_event(log: &str) -> Result<BTreeMap<String, bool>, HarnessError> {
+    let mut by_event = BTreeMap::new();
+    for line in log.lines() {
+        let row: Value = serde_json::from_str(line).map_err(error)?;
+        let key = row["event_key"]
+            .as_str()
+            .ok_or_else(|| error("step durability sample has no event key"))?;
+        let durable = row["durable"]
+            .as_bool()
+            .ok_or_else(|| error("step durability sample has no verdict"))?;
+        // A retry can reuse a key. The live body does not distinguish attempts, so
+        // a later successful check cannot erase an earlier missing commit.
+        by_event
+            .entry(key.to_owned())
+            .and_modify(|previous| *previous &= durable)
+            .or_insert(durable);
+    }
+    Ok(by_event)
+}
+
+fn durability_at_publish(
+    by_event: &BTreeMap<String, bool>,
+    body: &Value,
+) -> Result<bool, HarnessError> {
+    let step: StepFinished = serde_json::from_value(body.clone()).map_err(error)?;
+    let key = format!(
+        "{}:step.finished:{}:{}",
+        step.session_ref, step.log_incarnation, step.seq
+    );
+    by_event
+        .get(&key)
+        .copied()
+        .ok_or_else(|| error(format!("no durability sample at publish for {key}")))
 }
 
 fn recorded(root: &Path, session: &str, host: Host) -> Result<Vec<RecordedStep>, HarnessError> {
@@ -352,6 +396,37 @@ fn recorded(root: &Path, session: &str, host: Host) -> Result<Vec<RecordedStep>,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn step_events_require_a_witness_for_the_published_position() {
+        let body = serde_json::to_value(
+            StepFinished::new(
+                StepRef::new("thalamus-harness", "session-ref", "lineage", 2),
+                "run-id",
+                "step-id",
+                std::num::NonZeroU64::MIN,
+                "completed",
+                "opencode2",
+                "session",
+                "provider",
+                "model",
+                1,
+                2,
+            )
+            .with_harness_step_ref("step-id"),
+        )
+        .unwrap();
+        let other = r#"{"event_key":"session-ref:step.finished:lineage:1","durable":true}"#;
+        let wrong_position = durability_by_event(other).unwrap();
+        assert!(durability_at_publish(&wrong_position, &body).is_err());
+
+        let log = concat!(
+            r#"{"event_key":"session-ref:step.finished:lineage:2","durable":false}"#,
+            "\n",
+            r#"{"event_key":"session-ref:step.finished:lineage:2","durable":true}"#,
+        );
+        assert!(!durability_at_publish(&durability_by_event(log).unwrap(), &body).unwrap());
+    }
 
     #[test]
     fn step_events_positions_come_from_counted_native_entries_not_events_or_read_ordinals() {

@@ -1,5 +1,7 @@
 //! Best-effort session notices and authorized retrieval of their canonical bodies.
 pub mod live;
+#[cfg(any(test, feature = "test-support"))]
+mod step_durability;
 pub mod store;
 
 use crate::Error;
@@ -293,6 +295,8 @@ pub struct Publisher {
     notify: tokio::sync::Notify,
     capacity: usize,
     failure_reporter: Arc<dyn FailureReporter>,
+    #[cfg(any(test, feature = "test-support"))]
+    step_durability_log: Option<std::path::PathBuf>,
 }
 impl Publisher {
     #[cfg(any(test, feature = "test-seams"))]
@@ -364,6 +368,8 @@ impl Publisher {
             notify: tokio::sync::Notify::new(),
             capacity: BUFFER_CAPACITY,
             failure_reporter,
+            #[cfg(any(test, feature = "test-support"))]
+            step_durability_log: std::env::var_os("THALAMUS_TEST_STEP_DURABILITY").map(Into::into),
         });
         health.session_events(&publisher);
         Ok(publisher)
@@ -581,10 +587,7 @@ impl Publisher {
             let Some(notice) = notice else {
                 return Ok(false);
             };
-            match tokio::time::timeout(BUS_TIMEOUT, bus.publish(&notice)).await {
-                Ok(result) => result?,
-                Err(_) => return Err("publish_timeout"),
-            }
+            self.publish_on_bus(bus, &notice).await?;
             if let Some(position) = &position {
                 let mut buffer = self.buffer.lock().unwrap_or_else(|p| p.into_inner());
                 buffer.step_positions.retain(|last| {
@@ -647,6 +650,20 @@ impl Publisher {
             }
         }
     }
+    async fn publish_on_bus(&self, bus: &dyn Bus, notice: &Notice) -> Result<(), &'static str> {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(path) = self.step_durability_log.as_deref() {
+            if notice.event_name == STEP_FINISHED {
+                if let Err(error) = step_durability::record(self.bodies.store(), path, notice) {
+                    tracing::warn!(target: "session_events", %error, "could not record step durability at publish");
+                }
+            }
+        }
+        tokio::time::timeout(BUS_TIMEOUT, bus.publish(notice))
+            .await
+            .unwrap_or(Err("publish_timeout"))
+    }
+
     pub fn snapshot(&self) -> Value {
         let reason = *self
             .snapshot

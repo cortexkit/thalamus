@@ -144,6 +144,12 @@ KIT_CASES=saved_output_whole_text,saved_output_text_after_hooks,saved_output_sam
 
 ## Output bounds and cut tool arguments
 
+In `tool_result_cut_program_data_empty`, OpenCode 2's native control starts the same
+executable without the Thalamus plugin. A fixture tool returns the requested content
+unchanged, and the adapter reads the text from the model's next request. In managed
+trials the fixture records the real tool result before the host renders it; this lets
+the kit run a second control when the handoff represents an empty list as empty text.
+
 To check that cut tool arguments never run and output caps end the step
 (llm-runner §§9.3.1 and 14.7), run the selected host with:
 
@@ -178,9 +184,10 @@ The count and position cases compare those publications with the module's counte
 index joined to its immutable transcript positions, read directly from SQLite.
 No publication is reconstructed from retained event bodies or runner read replies.
 
-`step_events_after_durability` remains a named adapter gap: a subscriber sees a
-publication only after it has left the module, not the store's state at that instant.
-The adapter refuses that observation rather than claiming the record was durable.
+For `step_events_after_durability`, the test build reads the counted step and outbox
+rows through a separate read-only SQLite connection immediately before handing the
+notice to the bus. The adapter joins that verdict to the captured live body by event
+key. A published event without a verdict is an error.
 
 For `stop_all*`, the session plan includes both `conformance-tools` and
 `conformance-compaction` as tool providers. Both declare `stop-session/v1` and handle
