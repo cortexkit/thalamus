@@ -125,7 +125,7 @@ fn a_plan_item_the_host_could_not_fetch_or_combine_keeps_its_admission_code() {
         preset.detail,
         Some(
             json!({"provider": "aft", "reason": "refused", "provider_code": "invalid_request",
-            "op": "tool.catalog", "retryable": false})
+            "op": "tool.catalog", "field": "preset", "retryable": false})
         )
     );
     let collision = launch_refusal(

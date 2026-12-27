@@ -419,7 +419,7 @@ async fn only_open_work_is_looked_for() {
         .store
         .with_read(|conn| {
             conn.prepare(&format!("EXPLAIN QUERY PLAN {WITH_OPEN_WORK}"))?
-                .query_map([], |row| row.get(3))?
+                .query_map(["[]"], |row| row.get(3))?
                 .collect()
         })
         .unwrap();
