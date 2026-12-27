@@ -2848,17 +2848,21 @@ async fn an_account_signed_in_to_after_the_listing_was_read_is_used_at_once() {
     assert_eq!(send(chosen("acct-1", ONE)).await, StatusCode::OK);
     assert_eq!(rig.vault.listings.load(Ordering::SeqCst), 1);
 
-    let added = row(TWO, "acct-2", true);
-    rig.vault.rows.lock().unwrap().push(added);
+    let short_lived = "oauth:anthropic:four";
+    let added = [row(TWO, "acct-2", true), row(short_lived, "acct-4", true)];
+    rig.vault.rows.lock().unwrap().extend(added);
     assert_eq!(send(chosen("acct-2", TWO)).await, StatusCode::OK);
     assert_eq!(rig.vault.listings.load(Ordering::SeqCst), 2);
 
     assert!(rig.sessions.lost_logins.lock().unwrap().is_empty());
     let unknown = send(chosen("acct-3", "oauth:anthropic:three")).await;
     assert_eq!(unknown, StatusCode::BAD_REQUEST);
-    // Removed while a run goes on: the kept listing still has it, and only its read says so.
-    rig.vault.rows.lock().unwrap().retain(|row| row.id != TWO);
-    let removed = send(chosen("acct-2", TWO)).await;
+    // Removed since: the kept listing still has it, and only its read says so.
+    {
+        let mut rows = rig.vault.rows.lock().unwrap();
+        rows.retain(|row| row.id != short_lived);
+    }
+    let removed = send(chosen("acct-4", short_lived)).await;
     assert_eq!(removed, StatusCode::BAD_REQUEST);
     assert_eq!(rig.received(), 2);
     let lost = rig.sessions.lost_logins.lock().unwrap();
