@@ -72,6 +72,8 @@ impl PlanPause {
         pause.cause_reset_at_ms = error["resets_at_ms"].as_u64();
         pause.failed_at_ms = now;
         pause.going_on = false;
+        // A block that lifted before this try says nothing about the new refusal.
+        pause.proved_blocked = false;
         pause
     }
 
@@ -81,7 +83,26 @@ impl PlanPause {
     }
 
     pub(super) fn resume_floor(&self) -> Option<u64> {
-        self.next_ms.map(|next| next.max(self.retry_ms()))
+        // A fresh time from this attempt replaces the fallback delay. An old
+        // reset repeated by the provider must not start a tight retry loop.
+        self.next_ms.map(|next| {
+            if next > self.failed_at_ms.max(self.last_try_ms) {
+                next
+            } else {
+                self.retry_ms()
+            }
+        })
+    }
+
+    pub(super) fn spread_early_retry(&mut self, run_id: &str) {
+        if let Some(at) = self.next_ms {
+            if at > self.failed_at_ms && at < self.retry_ms() {
+                // Many runs can share a reset. Keep the scheduling margin in
+                // the saved wake time, never in the provider's limit evidence.
+                let margin = 1 + super::spend_wait::jitter(run_id) * 15;
+                self.next_ms = Some(at.saturating_add(margin).min(self.retry_ms()));
+            }
+        }
     }
 
     pub(super) fn cause_reset(&self) -> Option<u64> {
@@ -155,13 +176,9 @@ impl PlanPause {
             }
             PlanBlock::Open => {
                 if self.proved_blocked {
-                    self.next_ms = None;
-                    // Routing said that no account was free and now that one is. The minute's
-                    // wait is for a pause that nobody has proved to be over, and later tries
-                    // keep their distance, so that a wrong answer can't make a tight loop.
-                    if self.tries == 0 {
-                        return Look::Resume;
-                    }
+                    // This is a transition, not just another inconclusive open
+                    // reading. The next step still has to get an account.
+                    return Look::Resume;
                 }
                 if now >= self.resume_floor().unwrap_or_else(|| self.retry_ms()) {
                     return Look::Resume;

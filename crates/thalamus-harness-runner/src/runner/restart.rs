@@ -184,11 +184,9 @@ impl Restart {
         let mut restart = Self::cut(previous, through, now);
         // A provider refusal is not another interruption of the host.
         restart.cuts = previous.map_or(0, |previous| previous.cuts);
-        restart.plan = Some(Box::new(PlanPause::new(
-            error,
-            now,
-            restart.plan.as_deref(),
-        )));
+        let mut pause = PlanPause::new(error, now, restart.plan.as_deref());
+        pause.spread_early_retry(&run.run_id);
+        restart.plan = Some(Box::new(pause));
         restart.spend_grant = None;
         restart.unpriced_spend_grant = None;
         restart

@@ -383,6 +383,92 @@ async fn plan_pause_with_an_unreadable_router_waits_for_the_known_reset() {
 }
 
 #[tokio::test]
+async fn plan_pause_uses_a_fresh_recheck_instead_of_waiting_out_an_hour() {
+    let mut rig = Rig::new(true).await;
+    rig.says(json!({"blocked":false}));
+    rig.fail("failure-0", None).await;
+    let mut now = START;
+    for (n, delay) in [1, 5, 15, 30].into_iter().enumerate() {
+        now += delay * MINUTE;
+        rig.at(now).await;
+        assert_eq!(rig.offers(), n + 1);
+        if n < 3 {
+            rig.fail(&format!("untimed-{n}"), None).await;
+        }
+    }
+    let reset = now + 11 * MINUTE;
+    rig.fail("timed", Some(reset)).await;
+    let due = rig.status().await["awaits"]["next_ms"].as_u64().unwrap();
+    assert!((reset..=reset + 3000).contains(&due), "{due}");
+    rig.restart();
+    assert_eq!(rig.status().await["resume_not_before_ms"], due);
+    let before = rig.offers();
+    rig.at(due - 1).await;
+    assert_eq!(rig.offers(), before);
+    rig.at(due).await;
+    assert_eq!(rig.offers(), before + 1);
+    let head = rig.call("session.head", json!({})).await;
+    assert_eq!(head["last_run_state"]["run_id"], rig.run, "{head}");
+}
+
+#[test]
+fn a_nearby_reset_has_a_small_per_run_margin_and_keeps_its_original_time() {
+    let mut due = std::collections::BTreeSet::new();
+    for run in ["run-a", "run-b", "run-c"] {
+        let mut pause = PlanPause::new(&json!({"resets_at_ms":RESET}), RESET - 10_000, None);
+        pause.spread_early_retry(run);
+        let wake = pause.resume_floor().unwrap();
+        assert!((RESET + 1..=RESET + 3000).contains(&wake));
+        assert_eq!(pause.cause_reset(), Some(RESET));
+        assert_eq!(pause.awaits().next_ms, Some(wake));
+        due.insert(wake);
+    }
+    assert_eq!(due.len(), 3);
+}
+
+#[test]
+fn a_routing_delay_can_beat_backoff_but_a_stale_reset_cannot_loop() {
+    let mut pause = PlanPause::new(&json!({}), START, None);
+    pause.tries = 4;
+    let mut timed = PlanPause::new(&json!({"retry_after_secs":660}), START, Some(&pause));
+    let when = START + 11 * MINUTE;
+    assert_eq!(timed.resume_floor(), Some(when));
+    assert!(matches!(timed.look(PlanBlock::Open, when - 1), Look::Again(next) if next == when));
+    assert!(matches!(timed.look(PlanBlock::Open, when), Look::Resume));
+    timed.go_on(when);
+    for error in [
+        json!({"resets_at_ms":when}),
+        json!({"retry_after_secs":0}),
+        json!({}),
+    ] {
+        let mut stale = PlanPause::new(&error, when, Some(&timed));
+        assert!(matches!(
+            stale.look(PlanBlock::Open, when + MINUTE),
+            Look::Again(_)
+        ));
+    }
+}
+
+#[test]
+fn a_block_that_lifts_can_advance_one_late_retry_but_not_the_next_refusal() {
+    let mut pause = PlanPause::new(&json!({}), START, None);
+    pause.tries = 4;
+    let blocked = PlanBlock::Blocked {
+        retry_after_ms: None,
+        resets_at_ms: Some(RESET),
+    };
+    assert!(matches!(pause.look(blocked, START), Look::Again(_)));
+    let now = START + 2 * MINUTE;
+    assert!(matches!(pause.look(PlanBlock::Open, now), Look::Resume));
+    pause.go_on(now);
+    let mut again = PlanPause::new(&json!({}), now, Some(&pause));
+    assert!(matches!(
+        again.look(PlanBlock::Open, now + MINUTE),
+        Look::Again(_)
+    ));
+}
+
+#[tokio::test]
 async fn plan_pause_repeated_without_a_reset_backs_off_and_keeps_its_beginning_and_error() {
     let rig = Rig::new(true).await;
     rig.says(json!({"blocked":false}));

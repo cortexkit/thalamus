@@ -1428,9 +1428,11 @@ part of the run; the program's failed reply is not an answer to the chat.
   wait and time. If routing changes the time, the stream sends a durable
   `run_status` control with the updated wait. The time is not a promise that an
   account will be available then.
-- The run resumes on its own at the reset, or earlier when routing had proved the
-  limit and no longer finds it. A run that meets the limit again waits longer
-  between attempts. Restarting the module does not clear the wait.
+- The run asks again at the time Routing gives it or at the provider's reset.
+  The runner can spread retries over three seconds. If Routing had proved a block
+  and no longer finds it, the run can try earlier. Without a fresh time or a
+  lifted block, repeated attempts wait 1, 5, 15, 30 and then 60 minutes.
+  Restarting the module does not clear the wait.
 - An ordinary message waits behind the run. A send naming another model ends the
   wait with the original account error and can start its own turn. The person can
   cancel the waiting run. After 14 days without progress the run ends with the

@@ -138,12 +138,17 @@ async fn runner_causes_waits_use_the_plan_reset_not_the_resume_floor() {
         let error = json!({"provider_code":"account_limit_exhausted", "class":"transient",
             "message":"Synthetic plan limit", "status":429,"resets_at_ms":RESET,
             "provider":"anthropic"});
-        run.restart = Some(restart::Restart::for_plan(
+        // The run-plan-reset.json example has a separate retry time 50 seconds after
+        // the provider reset. Read that saved schedule rather than scheduling
+        // a new attempt with this build's shorter margin.
+        let mut stored = json!(restart::Restart::for_plan(
             run,
             None,
             RESET - 10_000,
-            &error,
+            &error
         ));
+        stored["plan"]["next_ms"] = json!(RESET + 50_000);
+        run.restart = Some(serde_json::from_value(stored).unwrap());
     });
     let before = without_causes_for_test(rig.read()).await;
     assert_ne!(before["run.status"]["resume_not_before_ms"], RESET);
