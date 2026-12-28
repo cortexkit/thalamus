@@ -39,7 +39,7 @@ const MODULE_BOUND: Duration = Duration::from_secs(60);
 /// the module is that daemon's only direct child with the harness executable, in the
 /// test's user and session, leading a group of its own that is neither the test's nor
 /// the daemon's.
-fn module_of(
+pub(super) fn module_of(
     subject: &Subject,
     root: &Path,
     daemon: &ProcessIdentity,
@@ -217,7 +217,7 @@ async fn wait_for<T>(
 }
 
 /// The identity of the instance's daemon, the rig's own unreaped child.
-fn daemon_identity(instance: &Instance) -> Result<ProcessIdentity, HarnessError> {
+pub(super) fn daemon_identity(instance: &Instance) -> Result<ProcessIdentity, HarnessError> {
     let mut daemon = instance.state.daemon.lock().unwrap();
     let daemon = daemon
         .as_mut()

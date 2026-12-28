@@ -252,6 +252,7 @@ async fn real_runner_conformance() {
         }
     };
     let mut params = subject.send_fields("preflight", true);
+    subject.check_selected_turn_opt_in(&route).await.unwrap();
     params.insert(
         "prompt".into(),
         serde_json::json!("Exercise the scripted model and echo provider."),

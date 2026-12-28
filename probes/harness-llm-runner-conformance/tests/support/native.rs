@@ -31,7 +31,12 @@ fn harness() -> &'static str {
 /// those native session IDs to start with `ses`. Name the route consistently even
 /// before the case chooses whether to create the session by start or by send.
 pub fn bound_name(session: &str) -> String {
-    if ["cf-adopt-", "cf-host-start-", "cf-session-retention-"]
+    if [
+        "cf-adopt-",
+        "cf-host-start-",
+        "cf-session-retention-",
+        "cf-selected_turn_",
+    ]
         .iter()
         .any(|prefix| session.starts_with(prefix))
     {

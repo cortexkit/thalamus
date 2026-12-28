@@ -1,12 +1,12 @@
 use cortexkit_role_harness::HarnessError;
 use cortexkit_role_llm_runner_conformance::{Reply, RouteFailure, RunnerRoute, SubscribeOutcome};
 use serde_json::{json, Value};
-use std::{path::Path, time::Duration};
+use std::{path::Path, sync::Arc, time::Duration};
 use subc_protocol::{Flags, Frame, FrameType, Priority};
 use subc_transport::{authenticate_client, connection_file, read_frame, write_frame};
 use tokio::{
     net::TcpStream,
-    sync::Mutex,
+    sync::{Mutex, RwLock},
     time::{timeout, Instant},
 };
 
@@ -127,7 +127,7 @@ fn models_unread(reply: &Reply) -> bool {
 }
 
 pub struct Route {
-    pub stream: Mutex<TcpStream>,
+    pub stream: Arc<Mutex<TcpStream>>,
     pub channel: u16,
     pub epoch: u32,
     /// The daemon's connection file and the `route.open` request this route was opened
@@ -137,7 +137,61 @@ pub struct Route {
     open: Value,
     cut_reads: Option<tool_result_cut::Capture>,
     pub(super) model_run_observer: Option<(super::model::Shared, String)>,
+    replacement: Option<Arc<RwLock<Replacement>>>,
 }
+
+enum Replacement {
+    Original(Arc<Mutex<TcpStream>>, Value),
+    Detached(Value),
+    Rebound(Box<Route>),
+}
+
+/// A selected-turn case may stop its private daemon before issuing any case send.
+/// A request never reconnects after a transport failure.
+#[derive(Clone)]
+pub(super) struct Rebind(Arc<RwLock<Replacement>>);
+
+impl Rebind {
+    pub(super) async fn detach(&self) -> Result<(), HarnessError> {
+        use std::os::fd::AsRawFd;
+        let mut state = self.0.write().await;
+        let Replacement::Original(stream, open) = &*state else {
+            return Err(HarnessError::new(
+                "expected the original selected-turn route",
+            ));
+        };
+        let socket = stream.lock().await;
+        // SAFETY: the live guard owns the socket while shutdown closes both directions.
+        if unsafe { libc::shutdown(socket.as_raw_fd(), libc::SHUT_RDWR) } != 0 {
+            return Err(HarnessError::new(
+                std::io::Error::last_os_error().to_string(),
+            ));
+        }
+        let open = open.clone();
+        drop(socket);
+        *state = Replacement::Detached(open);
+        Ok(())
+    }
+
+    pub(super) async fn replace(&self, route: Route) -> Result<(), HarnessError> {
+        let mut state = self.0.write().await;
+        let Replacement::Detached(original) = &*state else {
+            return Err(HarnessError::new("selected-turn route was not detached"));
+        };
+        // The daemon provides a fresh consumer identity after restart. The binding and
+        // authorized scope must remain the same.
+        let mut original = original.clone();
+        original["consumer_identity"] = route.open["consumer_identity"].clone();
+        if original != route.open {
+            return Err(HarnessError::new(
+                "replacement changed the selected-turn route binding",
+            ));
+        }
+        *state = Replacement::Rebound(Box::new(route));
+        Ok(())
+    }
+}
+
 impl Route {
     pub async fn open(path: &Path, request: Value) -> Result<Self, HarnessError> {
         let mut stream = connect(path).await?;
@@ -154,7 +208,8 @@ impl Route {
                         open: request,
                         cut_reads: None,
                         model_run_observer: None,
-                        stream: Mutex::new(stream),
+                        stream: Arc::new(Mutex::new(stream)),
+                        replacement: None,
                         channel: value["route_channel"]
                             .as_u64()
                             .ok_or_else(|| HarnessError::new(format!("bad route.open: {value}")))?
@@ -177,6 +232,15 @@ impl Route {
         }
     }
 
+    pub(super) fn rebind_handle(&mut self) -> Rebind {
+        let replacement = Arc::new(RwLock::new(Replacement::Original(
+            self.stream.clone(),
+            self.open.clone(),
+        )));
+        self.replacement = Some(replacement.clone());
+        Rebind(replacement)
+    }
+
     pub(super) fn observe_cut_reads(&mut self, capture: tool_result_cut::Capture) {
         self.cut_reads = Some(capture);
     }
@@ -197,7 +261,9 @@ impl Route {
     /// Read complete transport frames in the task; a timed wait for the next event
     /// must not cancel a partially read frame.
     pub async fn record(self, params: Value) -> Result<Recording, HarnessError> {
-        let mut stream = self.stream.into_inner();
+        let mut stream = Arc::try_unwrap(self.stream)
+            .map_err(|_| HarnessError::new("cannot record on a replaceable selected-turn route"))?
+            .into_inner();
         send(
             &mut stream,
             FrameType::Request,
@@ -275,12 +341,30 @@ impl RunnerRoute for Route {
             }
         }
         let deadline = Instant::now() + Duration::from_secs(60);
+        let replacement = match &self.replacement {
+            Some(route) => Some(route.read().await),
+            None => None,
+        };
+        let transport: &Self = match replacement.as_deref() {
+            Some(Replacement::Rebound(route)) => route,
+            Some(Replacement::Detached(_)) => {
+                return Err(failure("selected-turn route is detached"))
+            }
+            _ => self,
+        };
         let reply = loop {
-            let reply = match self.stream.try_lock() {
+            let reply = match transport.stream.try_lock() {
                 Ok(mut stream) => {
-                    rpc(&mut stream, self.channel, self.epoch, 1000, body.clone()).await?
+                    rpc(
+                        &mut stream,
+                        transport.channel,
+                        transport.epoch,
+                        1000,
+                        body.clone(),
+                    )
+                    .await?
                 }
-                Err(_) => self.overlapping(body.clone()).await?,
+                Err(_) => transport.overlapping(body.clone()).await?,
             };
             if !(models_unread(&reply) && Instant::now() < deadline) {
                 break reply;

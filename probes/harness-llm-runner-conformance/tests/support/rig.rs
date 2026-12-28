@@ -23,6 +23,8 @@ mod native_empty;
 mod output_ref_fixtures;
 #[path = "restart.rs"]
 mod restart;
+#[path = "selected_turn.rs"]
+pub(super) mod selected_turn;
 #[path = "step_events.rs"]
 mod step_events;
 use cortexkit_role_llm_runner_conformance::{
@@ -554,6 +556,7 @@ pub struct Subject {
     held_restarts: held_restart::HeldRestarts,
     shutdown_failures: Arc<Mutex<Vec<String>>>,
     current_case: Arc<Mutex<String>>,
+    selected_turn: selected_turn::Fixtures,
     cut_reads: Arc<Mutex<tool_result_cut::Reads>>,
     step_hooks: step_hooks::StepHooks,
     /// The folder the cleared-note auth stand-in reads its routes from
@@ -799,6 +802,10 @@ fn case_progress(
 }
 
 impl Subject {
+    pub async fn check_selected_turn_opt_in(&self, route: &route::Route) -> Result<(), HarnessError> {
+        selected_turn::check_opt_in(self, route).await
+    }
+
     pub fn case_progress(
         &self,
     ) -> impl FnMut(&cortexkit_role_llm_runner_conformance::SuiteProgress) + Send + 'static {
@@ -894,6 +901,7 @@ impl Subject {
             held_restarts: Default::default(),
             shutdown_failures: Default::default(),
             current_case: Default::default(),
+            selected_turn: Default::default(),
             cut_reads: Default::default(),
             step_hooks: Default::default(),
             cleared_routes,
@@ -1391,25 +1399,42 @@ impl Subject {
         // durable state rather than retaining the preceding case's idle hosts.
         // Cases that observe step events need the bus subscriber started before their
         // first send: the step-event cases and the cache step report.
-        let (events, catalog, routing) = {
+        let (events, catalog, routing, selected_turn) = {
             let case = self.current_case.lock().unwrap();
             (
                 case.starts_with("step_events_") || case.as_str() == "cache_policy_step_report",
                 model_catalog_case(&case),
                 routing_fixture::case_needs_routing(&case),
+                self.selected_turn.enabled() && selected_turn::case_enabled(&case),
             )
         };
         let catalog_runs = || {
             let identity = format!("{MODEL_CATALOG}.json");
             instance.root.join(identity).exists()
         };
+        let needs_audit = selected_turn && !selected_turn::audit_installed(&instance.root)?;
         if (events && instance.state.events.lock().unwrap().is_none())
             || (catalog && !catalog_runs())
             || (routing && !instance.root.join(routing_fixture::READY_FILE).exists())
+            || needs_audit
         {
-            instance.state.stop(true);
+            let running = instance.state.daemon.lock().unwrap().is_some();
+            if selected_turn && running {
+                if needs_audit {
+                    // Spawn returns after the daemon is ready, not after its runner
+                    // has opened the store. Wait for the runner before stopping it.
+                    let warm = self.bound_root(&instance.root, session, stamp).await?;
+                    self.check_selected_turn_opt_in(&warm).await?;
+                }
+                selected_turn::stop_writer(self, instance).await?;
+            } else {
+                instance.state.stop(true);
+            }
         }
         if instance.state.daemon.lock().unwrap().is_none() {
+            if selected_turn {
+                selected_turn::install_audit(&instance.root)?;
+            }
             let replacement = self.launch_with_events(&instance.root, events).await?;
             *instance.state.daemon.lock().unwrap() =
                 replacement.state.daemon.lock().unwrap().take();
@@ -1813,6 +1838,9 @@ impl LlmRunnerSubject for Subject {
     }
     fn capabilities(&self) -> BTreeSet<Capability> {
         let mut declared = advertised_host(self.host);
+        if self.selected_turn.enabled() {
+            declared.insert(Capability::SelectedTurn);
+        }
         if tool_result_cut::enabled() {
             declared.insert(Capability::ToolResultCut);
             declared.insert(Capability::ToolResultHooksFirst);
@@ -2219,6 +2247,9 @@ impl LlmRunnerSubject for Subject {
         stamp: &RouteStamp,
     ) -> Result<route::Route, HarnessError> {
         let mut route = self.bound(handle, session, stamp).await?;
+        if self.selected_turn.enabled() && selected_turn::session_enabled(session) {
+            self.selected_turn.attach(session, stamp, &mut route);
+        }
         if mid_run_model::session_enabled(session) {
             route.model_run_observer = Some((self.model.shared.clone(), session.to_owned()));
         }
@@ -2226,6 +2257,32 @@ impl LlmRunnerSubject for Subject {
             super::pi::keep_photo_models(&handle.root, &self.model(session))?;
         }
         Ok(route)
+    }
+
+    async fn selected_turn_fixture(
+        &self,
+        session: &str,
+        old_send_id: &str,
+        old_send: cortexkit_role_llm_runner_conformance::SelectedTurnOldSend,
+    ) -> Result<Option<cortexkit_role_llm_runner_conformance::SelectedTurnFixture>, HarnessError>
+    {
+        selected_turn::fixture(self, session, old_send_id, old_send).await
+    }
+
+    async fn stage_selected_turn(
+        &self,
+        session: &str,
+        stage: cortexkit_role_llm_runner_conformance::SelectedTurnStage,
+    ) -> Result<(), HarnessError> {
+        selected_turn::stage(self, session, stage).await
+    }
+
+    async fn selected_turn_wrote_send(
+        &self,
+        session: &str,
+        send_id: &str,
+    ) -> Result<bool, HarnessError> {
+        selected_turn::wrote_send(self, session, send_id)
     }
     /// A head's plan is the plan a first send carries. The alternate plan asks the tool
     /// provider for its tools with other params, which makes it a different plan from

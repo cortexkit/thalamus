@@ -11,12 +11,14 @@ use std::{
 };
 
 pub(super) const READY_FILE: &str = "conformance-routing.json";
+pub(super) const EXPIRED_SELECTED_TURN_DECISION: &str = "conformance-expired-selection";
 
 #[derive(Default)]
 pub(super) struct Routing {
     pub refusal_sessions: BTreeSet<String>,
     pub account_limits: BTreeMap<String, Option<u64>>,
     pub budgets: BTreeMap<String, Budget>,
+    pub final_refusals: BTreeMap<(String, String), bool>,
     model_stages: BTreeMap<String, Stage>,
     observed_events: BTreeSet<String>,
 }
@@ -32,6 +34,8 @@ pub(super) fn case_needs_routing(case: &str) -> bool {
     case.starts_with("wait_for_account_")
         || case.starts_with("on_spend_limit_")
         || mid_run_model::case_enabled(case)
+        || (super::rig::selected_turn::case_enabled(case)
+            && std::env::var_os("KIT_SELECTED_TURN_WRITER").is_some())
 }
 
 pub(super) fn stage_mid_run_model(
@@ -75,6 +79,23 @@ pub(super) fn answer(shared: &Shared, body: &Value) -> Result<Value, Value> {
             None => Ok(json!({"blocked":false})),
         },
         Some("route.account_for") => {
+            if params["decision_id"] == EXPIRED_SELECTED_TURN_DECISION {
+                return Err(
+                    json!({"code":"unknown_decision","message":"the fixture's decision expired"}),
+                );
+            }
+            let provider = params["provider"].as_str().unwrap_or_default();
+            if let Some(observed) = state
+                .routing
+                .final_refusals
+                .get_mut(&(provider.into(), model.into()))
+            {
+                *observed = true;
+                // This model has no authorized account, not a temporarily exhausted pool.
+                return Err(
+                    json!({"code":"account_not_authorized","message":"no account for the selected scripted model"}),
+                );
+            }
             state
                 .mid_run_models
                 .account_question(params)

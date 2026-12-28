@@ -480,6 +480,40 @@ The daemon source defaults to a checkout of subconscious beside
 this one (override with `KIT_SUBCONSCIOUS_SOURCE`). `KIT_KEEP_LOGS=1` keeps the cases'
 logs and each Claude Code session's launch prompt and session files under the evidence folder.
 
+### Private selected-turn trial (OpenCode 2.6.7)
+
+On networked Linux, place the pinned daemon's source archive and commit proof
+at `kit-inputs/sub.tar.gz` and `kit-inputs/sub.commit`, then run:
+
+```sh
+cargo fmt --all -- --check
+cargo check --locked --manifest-path probes/harness-llm-runner-conformance/Cargo.toml --tests
+LINUX_FILTERED_EVIDENCE="$PWD/target/selected-turn-evidence" \
+  bash probes/harness-llm-runner-conformance/selected-turn-kit.sh
+```
+
+The trial runs only the 21 `selected_turn_` cases from the published kit
+0.19.108. The launcher adds the writer opt-in to a disposable copy of the
+module and removes the copy at exit. The adapter only lists the capability if
+the private OpenCode 2.6.7 build actually declares it in `role.describe`. Do
+not enable this writer in an installed runner: the previous public version
+must be able to read a queued retry without sending it first.
+
+The fixture adopts real sessions, uses `session.refresh` to change the durable
+choice, and refuses an expired routing decision to establish a genuine old
+`not_delivered` receipt. The two legacy variants alter only the stopped private
+store, then reopen the same attested route before the first case request. A
+real queue send in a separate adopted session supplies the ledger record
+shape for the synthetic legacy refusal. Test-only SQL
+triggers remember committed send, run, ledger and history writes even if a
+later transaction removes the row. The cases still make real runner calls,
+and the model requests and held responses come from the loopback server.
+
+Read `kit-report.txt` and the individual `FILTERED_KIT_CASE_RESULT` lines for
+passes, failures, skips and inapplicable cases. The kit's full-suite verdict
+can say no process was killed: this selection contains no crash case and does
+not establish whole-suite conformance.
+
 ## Resource watchdog
 
 Both scripts run under `probes/linux_resource_watchdog.py`, builds included. It logs the

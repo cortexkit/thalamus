@@ -281,7 +281,7 @@ async fn stop_before_request(subject: &Subject, stage: Stage) -> Result<bool, Ha
 }
 
 impl Boundary {
-    fn register(&mut self, session: &str, fixture: MidRunModelFixture) {
+    pub(super) fn register(&mut self, session: &str, fixture: MidRunModelFixture) {
         for selection in [&fixture.initial, &fixture.selected, &fixture.alternate] {
             self.by_model
                 .insert(selection.model.clone(), session.to_owned());
