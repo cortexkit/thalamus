@@ -34,6 +34,7 @@ pub(super) fn forget_session_content(session: &mut SessionRecord) {
         owner: _,
         head_scope: _,
         billing_owner: _,
+        billing_owner_changed: _,
         key: _,
         launch_commit: _,
         host: _,

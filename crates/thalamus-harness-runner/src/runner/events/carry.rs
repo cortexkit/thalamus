@@ -45,6 +45,7 @@ pub(crate) fn carry_concurrent_writes(
         head_selection: _,
         head_scope: _,
         billing_owner: _,
+        billing_owner_changed: _,
         live_folder: _,
         retention: _,
         retention_policy: _,
@@ -130,6 +131,7 @@ pub(crate) fn carry_concurrent_writes(
     carry!(head_selection);
     carry!(head_scope);
     carry!(billing_owner);
+    carry!(billing_owner_changed);
     carry!(live_folder);
     carry!(hold);
     carry!(retention);

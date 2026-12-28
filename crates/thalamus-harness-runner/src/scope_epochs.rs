@@ -53,7 +53,10 @@ const RECORD_WAIT: Duration = Duration::from_secs(2);
 
 /// Whether the daemon refused a route with `code` because the epoch named isn't live.
 pub fn refused_for_epoch(code: &str) -> bool {
-    code == SCOPE_ENDED || code == SCOPE_NOT_LIVE
+    matches!(
+        code,
+        SCOPE_ENDED | SCOPE_NOT_LIVE | "scope_parent_pending" | "scope_parent_ended"
+    )
 }
 
 /// Whether `error` says so of a route's open, which proves that nothing was sent on it.
@@ -110,6 +113,14 @@ pub(crate) trait Sessions: Send + Sync {
     fn live_runs(&self, refused: &SessionScope) -> Vec<LiveRun>;
     /// End `run`, whose scope has ended.
     async fn end_run(&self, refused: &SessionScope, run: &LiveRun);
+    /// A parent that has not been verified is a temporary failure, not a closed scope.
+    async fn parent_timed_out(&self, refused: &SessionScope, run: &LiveRun) {
+        self.end_run(refused, run).await;
+    }
+    /// Do not reopen an account or spending route until the effective payer matches.
+    async fn same_payer(&self, _scope: &SessionScope, _stamp: &ScopeStamp) -> bool {
+        true
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -436,8 +447,25 @@ impl ScopeEpochs {
         }
         let described = answer.as_ref().ok();
         let owner_synced = described.is_some_and(|described| described.owner_synced);
-        let live = described.and_then(|described| described.live.as_ref());
         let sessions = self.sessions();
+        let stamp = described.and_then(|described| described.live.as_ref());
+        let pending = stamp.is_some_and(|s| {
+            s.billed_to_parent
+                && matches!(
+                    s.parent_state,
+                    None | Some(subc_protocol::scope::ParentState::Pending)
+                )
+        });
+        let live = match (stamp, sessions.as_ref()) {
+            (Some(s), _)
+                if s.billed_to_parent
+                    && s.parent_state != Some(subc_protocol::scope::ParentState::Linked) =>
+            {
+                None
+            }
+            (Some(s), Some(sessions)) if !sessions.same_payer(scope, s).await => None,
+            _ => stamp,
+        };
         let later = live
             .zip(sessions.as_ref())
             .and_then(|(stamp, sessions)| sessions.later(scope, stamp));
@@ -460,7 +488,13 @@ impl ScopeEpochs {
         if let Some(sessions) = sessions.filter(|_| !same) {
             let live = sessions.live_runs(scope);
             let over = self.without_scope(key, live, owner_synced);
-            let ends = over.iter().map(|run| sessions.end_run(scope, run));
+            let ends = over.iter().map(|run| {
+                if pending {
+                    sessions.parent_timed_out(scope, run)
+                } else {
+                    sessions.end_run(scope, run)
+                }
+            });
             futures_util::future::join_all(ends).await;
         }
         true
@@ -481,7 +515,14 @@ impl ScopeEpochs {
         }
         state.later = later;
         state.asking = false;
-        state.next = Instant::now() + state.wait;
+        let next = Instant::now() + state.wait;
+        state.next = state
+            .without
+            .values()
+            .map(|since| *since + ENDED_AFTER)
+            .filter(|deadline| *deadline > Instant::now())
+            .min()
+            .map_or(next, |deadline| deadline.min(next));
         state.wait = (state.wait * 2).min(LAST_WAIT);
         state.answered.send_replace(());
     }

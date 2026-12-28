@@ -391,6 +391,7 @@ impl Runner {
                     hold: None,
                     head_scope: false,
                     billing_owner: None,
+                    billing_owner_changed: false,
                     owner: Owner {
                         principal: Principal::Reserved {
                             module_id: crate::MODULE_ID.into(),

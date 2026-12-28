@@ -83,7 +83,10 @@ impl Sessions for Runner {
     }
 
     async fn end_run(&self, refused: &SessionScope, run: &LiveRun) {
-        match self.end_run_without_scope(refused, run).await {
+        match self
+            .end_run_without_scope(refused, run, error(), REASON_START_REFUSED)
+            .await
+        {
             Ok(true) => {
                 tracing::info!(target: "runner", session = %run.session, run_id = %run.run,
                     epoch = refused.epoch, "a run ended because its scope has ended");
@@ -96,6 +99,25 @@ impl Sessions for Runner {
             }
         }
     }
+    async fn parent_timed_out(&self, refused: &SessionScope, run: &LiveRun) {
+        let failure = super::billing_owner::Problem::Pending;
+        if let Err(refusal) = self
+            .end_run_without_scope(
+                refused,
+                run,
+                failure.run_error(),
+                cortexkit_role_llm_runner::send::REASON_SCOPE_PARENT_PENDING,
+            )
+            .await
+        {
+            tracing::warn!(target: "runner", session = %run.session, run_id = %run.run,
+                code = %refusal.code, "could not end a run after the parent wait");
+        }
+    }
+
+    async fn same_payer(&self, scope: &SessionScope, stamp: &ScopeStamp) -> bool {
+        self.check_scope_payer(scope, stamp).await.unwrap_or(false)
+    }
 }
 
 impl Runner {
@@ -105,6 +127,8 @@ impl Runner {
         &self,
         refused: &SessionScope,
         run: &LiveRun,
+        failure: RunError,
+        reason: &str,
     ) -> Result<bool, super::Refusal> {
         let (reference, run_id) = (run.session.as_str(), run.run.as_str());
         let mut guard = Some(self.lock(reference).await);
@@ -134,7 +158,7 @@ impl Runner {
             && !waits
             && !self.pending_run_handed_over(reference, &record)?
         {
-            self.end_run_before_delivery(reference, run_id, REASON_START_REFUSED, error())?;
+            self.end_run_before_delivery(reference, run_id, reason, failure)?;
             self.wake.notify_one();
             return Ok(true);
         }
@@ -157,7 +181,7 @@ impl Runner {
             }
             run.state = "error".into();
             run.reason = None;
-            run.error = Some(json!(error()));
+            run.error = Some(json!(failure));
             run.ended_at = Some(now);
             if let Some(restart) = &mut run.restart {
                 restart.resumed();

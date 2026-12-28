@@ -691,15 +691,28 @@ impl Runner {
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        if relay.is_none() && spend_ask == SpendAsk::Legacy {
-            return Selection::of(Admission::NoRouter);
-        }
+        let mut abort = std::pin::pin!(abort);
+        let mut abort = abort.as_mut().as_pin_mut();
         let run = match self.admitted_run(session) {
             Ok(Some(run)) if run.is_plan_paused() => {
                 return stopped(super::plan_pause::PlanPause::stop_request())
             }
             Ok(Some(run)) => run,
             Ok(None) => {
+                // Without a router or a run, an ordinary legacy host may select
+                // locally. A session billed to a parent or one whose billing owner
+                // changed must never take that path.
+                if relay.is_none() && spend_ask == SpendAsk::Legacy {
+                    return match self.session(session) {
+                        Ok(Some(record))
+                            if record.needs_parent() || record.billing_owner_changed =>
+                        {
+                            stopped(super::spend_check::Stop::RunEnded)
+                        }
+                        Ok(_) => Selection::of(Admission::NoRouter),
+                        Err(_) => unreadable(),
+                    };
+                }
                 let main = spend_ask == SpendAsk::Main && waits_for_selection;
                 return match relay {
                     Some(relay) if main => relay.asked_without_run(session, crate::now().0),
@@ -708,6 +721,40 @@ impl Runner {
             }
             Err(error) => {
                 tracing::warn!(target: "routing", session_ref = session, %error, "account_for could not read the session's runs");
+                return unreadable();
+            }
+        };
+        // Check before claiming a saved grant or handing out a cached account. Neither
+        // of those paths needs to open a route that would reveal a missing parent.
+        let (head_scope, linked) = match self.session(session).map(|s| s.map(Box::new)) {
+            Ok(Some(record)) => {
+                if record.needs_parent() || record.billing_owner_changed {
+                    if let Some(cancelled) = abort.as_mut() {
+                        let ready = tokio::select! {
+                            biased;
+                            () = cancelled => false,
+                            ready = Box::pin(self.gateway_parent_ready(session, &record, &run.run_id)) => ready,
+                        };
+                        if !ready {
+                            return stopped(super::spend_check::Stop::RunEnded);
+                        }
+                    } else if let Err(failure) = Box::pin(self.check_parent(session, &record)).await
+                    {
+                        if failure.code == cortexkit_role_llm_runner::errors::BILLING_OWNER_CHANGED
+                        {
+                            return stopped(super::spend_check::Stop::RunEnded);
+                        }
+                        return Selection::unanswered(
+                            crate::routing::SELECTION_RETRY_FIRST_MS,
+                            None,
+                        );
+                    }
+                }
+                (record.head_scope, record.needs_parent())
+            }
+            Ok(None) => return Selection::of(Admission::NoRun),
+            Err(error) => {
+                tracing::warn!(target: "routing", session_ref = session, code = %error.code, error = %error.message, "account_for could not read the session");
                 return unreadable();
             }
         };
@@ -743,21 +790,15 @@ impl Runner {
             None
         };
         let Some(relay) = relay else {
+            if linked {
+                return Selection::unanswered(crate::routing::SELECTION_RETRY_FIRST_MS, None);
+            }
             return Selection::of(Admission::NoRouter);
         };
         relay.run_known(session);
         if provider.is_empty() || model.is_empty() {
             return Selection::of(Admission::Refused("invalid_request".into()));
         }
-        // Whether the session is a head, which the router is told (`head_turn`).
-        let head_scope = match self.session(session) {
-            Ok(Some(record)) => record.head_scope,
-            Ok(None) => return Selection::of(Admission::NoRun),
-            Err(error) => {
-                tracing::warn!(target: "routing", session_ref = session, code = %error.code, error = %error.message, "account_for could not read the session");
-                return unreadable();
-            }
-        };
         // A harness-local provider name ([`super::provider_names`]) means its fleet
         // provider to routing.
         let routing_provider = super::provider_names::fleet_provider;
@@ -994,6 +1035,9 @@ impl Runner {
                 selection
             }
         };
+        if linked && matches!(selection.admission, Admission::NoRouter) {
+            return Selection::unanswered(crate::routing::SELECTION_RETRY_FIRST_MS, None);
+        }
         if trial.is_some() && !matches!(selection.admission, Admission::Chosen(_)) {
             if let Some(chosen) = super::model_change_costs::run_selection(run) {
                 let causes = super::model_change::selection_causes(&selection, &chosen);

@@ -210,7 +210,7 @@ pub(super) fn install_selection_hold(
 }
 
 /// No session lock or store writer is held across owner discovery, route opening or the reply.
-async fn release_once(
+pub(super) async fn release_once(
     store: &Store,
     relay: &Relay,
     clock: &Clock,

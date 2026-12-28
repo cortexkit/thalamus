@@ -1177,6 +1177,11 @@ impl Runner {
                 return Ok(reply);
             }
         }
+        if let Some(session) = &record {
+            session
+                .check_billing_start()
+                .map_err(super::causes::unrecorded_send)?;
+        }
         if super::recovery_reads::local_only() {
             // A program stopped because its catalog can't be used starts again only once a
             // new one is trusted. Say that, not that the program is on its way back.
@@ -2641,6 +2646,7 @@ impl Runner {
             history_version: self.history_floor(session_ref),
             owner,
             billing_owner: super::billing_owner::from_route(launch.scope.as_ref(), binding),
+            billing_owner_changed: false,
             head_scope: binding
                 .stamp
                 .as_ref()
@@ -3057,7 +3063,7 @@ impl Runner {
             );
         }
         self.follow_scope(session_ref, &mut session, binding);
-        session.learn_billing_owner(binding);
+        session.check_billing_start()?;
         let structured = self.structured_admit(binding, &object, Some(&session))?;
         let own = super::temperature::OwnTerms::parse(&object)?;
         // The run keeps the model that was checked for it, also when it starts later.
@@ -4534,6 +4540,9 @@ impl Runner {
             return Ok(false);
         }
         if self.expire_account_send(session_ref, send)? {
+            return Ok(false);
+        }
+        if !Box::pin(self.parent_allows_start(session_ref, session, guard)).await? {
             return Ok(false);
         }
         if !folder_checked

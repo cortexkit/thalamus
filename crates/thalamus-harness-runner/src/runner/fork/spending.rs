@@ -212,6 +212,7 @@ impl Runner {
             deadline.min(Instant::now() + std::time::Duration::from_millis(spend_wait::BOUND_MS));
         let deadline = deadline.min(Instant::now() + VERDICT_WAIT);
         let session = session.as_ref().ok_or_else(stopped)?;
+        Box::pin(self.check_parent(&flight.session_ref, session)).await?;
         let scope = session.launch.scope.as_ref();
         let hold = if let Some(hold) = hold {
             hold

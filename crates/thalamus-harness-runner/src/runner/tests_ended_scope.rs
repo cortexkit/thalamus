@@ -82,8 +82,11 @@ struct Chat {
 
 /// A chat with a turn under way under epoch 1, which is live.
 async fn chat() -> Chat {
+    chat_on(super::super::super::tests::owner()).await
+}
+
+async fn chat_on(owner: Binding) -> Chat {
     let f = super::super::super::tests::fixture();
-    let owner = super::super::super::tests::owner();
     let session = owner.session_ref().unwrap();
     let epochs = f.runner.daemon_upgrade.scopes.clone();
     let daemon = Arc::new(Daemon {
@@ -162,6 +165,58 @@ impl Chat {
 }
 
 #[tokio::test]
+async fn a_cached_account_cannot_pay_for_a_different_parent_after_a_scope_renewal() {
+    use subc_protocol::scope::ParentState;
+    let mut owner = super::super::super::tests::owner();
+    let stamp = owner.stamp.as_mut().unwrap();
+    stamp.billed_to_parent = true;
+    stamp.parent_state = Some(ParentState::Linked);
+    stamp.attributes.on_behalf_of_agent = Some("first-agent".into());
+    let chat = chat_on(owner).await;
+    chat.f.runner.set_account_reuse(true);
+    assert!(chat.ask().await);
+    let original = chat.run().run_id;
+    assert_eq!(chat.asked_under(), [1]);
+    let before = chat.questions();
+    assert!(chat.ask().await);
+    assert!(
+        chat.questions() > before,
+        "no fresh evidence for the cached account"
+    );
+    assert_eq!(
+        chat.asked_under(),
+        [1],
+        "the second account should be cached"
+    );
+    chat.daemon.live.store(2, SeqCst);
+    assert!(chat.ask().await);
+    assert_eq!(chat.recorded(), [2, 2]);
+    assert_eq!(chat.run().run_id, original);
+    {
+        let mut stamp = chat.daemon.stamp.lock().unwrap();
+        stamp.parent_state = Some(ParentState::Pending);
+        stamp.attributes.on_behalf_of_agent = None;
+    }
+    assert!(!chat.ask().await);
+    assert!(!chat.run().terminal());
+    {
+        let mut stamp = chat.daemon.stamp.lock().unwrap();
+        stamp.parent_state = Some(ParentState::Linked);
+        stamp.attributes.on_behalf_of_agent = Some("another-agent".into());
+    }
+    let requests = chat.asked_under();
+    assert!(!chat.ask().await);
+    assert_eq!(chat.asked_under(), requests);
+    let ended = chat.run();
+    assert_eq!(ended.state, "error");
+    assert_eq!(
+        ended.error.unwrap()["provider_code"],
+        "billing_owner_changed"
+    );
+    assert!(!chat.daemon.asked_with_the_lock_held.load(SeqCst));
+}
+
+#[tokio::test]
 async fn an_ordinary_turn_asks_the_daemon_nothing() {
     let chat = chat().await;
     assert!(chat.ask().await && chat.ask().await);
@@ -171,6 +226,35 @@ async fn an_ordinary_turn_asks_the_daemon_nothing() {
     assert_eq!(
         (chat.questions(), chat.daemon.refusals.load(SeqCst)),
         (0, 0)
+    );
+}
+
+#[tokio::test]
+async fn a_refused_route_never_replays_an_unlinked_account_question_under_a_new_parent() {
+    let chat = chat().await;
+    {
+        let mut stamp = chat.daemon.stamp.lock().unwrap();
+        stamp.billed_to_parent = true;
+        stamp.parent_state = Some(subc_protocol::scope::ParentState::Linked);
+        stamp.attributes.on_behalf_of_agent = Some("new-parent".into());
+    }
+    chat.daemon.live.store(2, SeqCst);
+    assert!(!chat.ask().await);
+    assert_eq!(chat.daemon.refusals.load(SeqCst), 1);
+    assert!(chat.asked_under().is_empty());
+    let ended = chat.run();
+    assert_eq!(ended.state, "error");
+    assert_eq!(
+        ended.error.unwrap()["provider_code"],
+        "billing_owner_changed"
+    );
+    assert!(
+        chat.f
+            .runner
+            .session(&chat.session)
+            .unwrap()
+            .unwrap()
+            .billing_owner_changed
     );
 }
 

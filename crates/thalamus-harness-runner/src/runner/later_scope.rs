@@ -123,6 +123,10 @@ impl Runner {
                 })
         };
         if let Some(read) = self.session(reference)?.map(Box::new) {
+            if read.billing_owner_changed {
+                self.later_scopes().remove(reference);
+                return Ok(());
+            }
             let mut session = read.clone();
             if is_later(session.launch.scope.as_ref()) {
                 session.launch.scope.clone_from(&noted.scope);

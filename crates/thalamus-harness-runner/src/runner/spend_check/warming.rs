@@ -39,8 +39,19 @@ impl Runner {
         model: &str,
         cached_tokens: Option<u64>,
     ) -> WarmSpend {
-        // Without a Spending Tracker on this computer there are no limits.
-        if !choice.paid_by_use() || self.tracker_absent() {
+        if !choice.paid_by_use() {
+            return WarmSpend::Go(None);
+        }
+        let Ok(Some(session)) = self.session(session_ref) else {
+            return WarmSpend::Unknown;
+        };
+        if Box::pin(self.check_parent(session_ref, &session))
+            .await
+            .is_err()
+        {
+            return WarmSpend::Unknown;
+        }
+        if self.tracker_absent() {
             return WarmSpend::Go(None);
         }
         let relay = self
@@ -49,7 +60,7 @@ impl Runner {
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        let (Some(relay), Ok(Some(session))) = (relay, self.session(session_ref)) else {
+        let Some(relay) = relay else {
             return WarmSpend::Unknown;
         };
         let deadline = Instant::now() + WAIT;

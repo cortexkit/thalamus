@@ -1,0 +1,69 @@
+{
+  "bind_linked_agent_and_project": {
+    "attributes": {
+      "on_behalf_of_agent": "agent-1"
+    },
+    "billed_to_parent": true,
+    "kind": "ephemeral",
+    "owner": {
+      "kind": "reserved",
+      "module_id": "summary-owner"
+    },
+    "owner_authorized": false,
+    "parent": {
+      "owner": {
+        "kind": "reserved",
+        "module_id": "session-owner"
+      },
+      "ref": "chat",
+      "scope_epoch": 1
+    },
+    "parent_state": "linked",
+    "project_id": "project-1",
+    "ref": "summary",
+    "scope_epoch": 1
+  },
+  "bind_linked_unnamed_parent": {
+    "billed_to_parent": true,
+    "kind": "ephemeral",
+    "owner": {
+      "kind": "reserved",
+      "module_id": "summary-owner"
+    },
+    "owner_authorized": false,
+    "parent": {
+      "owner": {
+        "kind": "reserved",
+        "module_id": "session-owner"
+      },
+      "ref": "quick",
+      "scope_epoch": 1
+    },
+    "parent_state": "linked",
+    "ref": "quick-summary",
+    "scope_epoch": 1
+  },
+  "bind_linked_worker_parent": {
+    "attributes": {
+      "on_behalf_of_agent": "agent-2"
+    },
+    "billed_to_parent": true,
+    "kind": "ephemeral",
+    "owner": {
+      "kind": "reserved",
+      "module_id": "summary-owner"
+    },
+    "owner_authorized": false,
+    "parent": {
+      "owner": {
+        "kind": "reserved",
+        "module_id": "session-owner"
+      },
+      "ref": "worker",
+      "scope_epoch": 1
+    },
+    "parent_state": "linked",
+    "ref": "worker-summary",
+    "scope_epoch": 1
+  }
+}

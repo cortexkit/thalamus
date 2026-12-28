@@ -72,12 +72,12 @@ repository = "https://github.com/cortexkit/thalamus"
 # tree hash at the old and new revs rather than the full tree, since the consumed
 # code can be identical while docs differ.
 #
-subc-protocol = "=0.40.19"
+subc-protocol = "=0.40.25"
 subc-transport = "=0.20.4"
-subc-client-rs = "=0.52.36"
+subc-client-rs = "=0.52.43"
 subc-config = "=0.2.19"
 subc-jsonc = "=0.1.8"
-subc-os = "=0.1.96"
+subc-os = "=0.1.100"
 cortexkit-role-tool-provider = "=0.15.47"
 # The documents and answers of `restore`, shared with `ck` and the backup service.
 cortexkit-restore = "=0.1.8"
@@ -187,7 +187,7 @@ rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", 
 # where the workflow disagrees with this table, or where the daemon source at this
 # commit lacks a linked subc crate or declares an older version of it than Cargo.lock.
 #
-# The daemon at this commit is subc-daemon 0.77.2. Since 0.41.0 it carries a module's
+# The daemon at this commit is subc-daemon 0.82.0. Since 0.41.0 it carries a module's
 # containment (its process group and the hosted processes in it)
 # across a restart when `subc.jsonc` sets `carry_containment` for it, and sends
 # `module.draining {reason, deadline_ms}` before every stop. The module's own
@@ -205,8 +205,8 @@ rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", 
 # before the containment change is placed.
 [workspace.metadata.subc-test-daemon]
 repository = "cortexkit/subconscious"
-rev = "18edc02a62d05787d4e51f7cd80899f99e5a3cdc"
-subc-daemon = "0.77.2"
+rev = "07bca28a586e4c661d7577992eefa93d25366127"
+subc-daemon = "0.82.0"
 
 # The production build this line's first card (a staged executable/configuration
 # deployment) rolls back to. Update when production moves; the ancestry boundary,

@@ -298,6 +298,12 @@ impl Runner {
         }
         // A move must not freeze the head between the attempt write and the answer
         // write, even while the fork is waiting on its host or a model.
+        let owner_session = self
+            .session(&fork.session_ref)?
+            .map(Box::new)
+            .ok_or_else(unknown_fork)?;
+        Box::pin(self.check_parent(&fork.session_ref, &owner_session)).await?;
+        drop(owner_session);
         let _activity =
             self.move_activity(&fork.session_ref, crate::agent_data::freeze::Work::Write)?;
         self.fork_recover(host, &fork).await?;

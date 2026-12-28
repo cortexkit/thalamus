@@ -659,6 +659,8 @@ fn ledger_error(error: thalamus_harness::LedgerError) -> rusqlite::Error {
 }
 
 pub struct Admission {
+    pub billing_owner: Option<cortexkit_role_llm_runner::BillingOwner>,
+    pub billing_owner_changed: bool,
     pub scope: Option<crate::management::SessionScope>,
     pub owner: super::Owner,
     pub senders: session_parts::Shared<Vec<cortexkit_role_llm_runner::delivery_order::PlanSender>>,
@@ -755,6 +757,8 @@ impl Tx<'_> {
             Option<String>,
             Option<String>,
             Option<bool>,
+            Option<String>,
+            Option<bool>,
         );
         let row: Option<Row> = self
             .tx
@@ -764,7 +768,9 @@ impl Tx<'_> {
                         json_extract(record, '$.launch.scope'),
                         json_extract(record, '$.readers'),
                         json_extract(record, '$.compaction.provider'),
-                        json_extract(record, '$.awaiting_adopt')
+                        json_extract(record, '$.awaiting_adopt'),
+                        json_extract(record, '$.billing_owner'),
+                        json_extract(record, '$.billing_owner_changed')
                  FROM harness_runner_session WHERE session_ref=?1",
                 [self.session_ref],
                 |r| {
@@ -775,14 +781,20 @@ impl Tx<'_> {
                         r.get(3)?,
                         r.get(4)?,
                         r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((owner, senders, scope, readers, provider, awaiting_adopt)) = row else {
+        let Some((owner, senders, scope, readers, provider, awaiting_adopt, billing, changed)) =
+            row
+        else {
             return Ok(None);
         };
         Ok(Some(Admission {
+            billing_owner: billing.as_deref().map(decode).transpose()?,
+            billing_owner_changed: changed.unwrap_or(false),
             scope: scope.as_deref().map(decode).transpose()?,
             owner: decode(&owner)?,
             // The senders are a part of the record, which the row names by digest.

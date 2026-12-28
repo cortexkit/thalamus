@@ -133,7 +133,7 @@ impl Runner {
     /// Modules named as senders in the frozen plan may send, upload, read their own
     /// send.status and read the session head.
     pub(super) fn admit_session(&self, binding: &Binding, method: &str) -> Result<(), Refusal> {
-        self.admit_session_call(binding, method, None)
+        self.admit_session_call(binding, method, None, &mut None)
     }
 
     pub(super) fn admit_session_call(
@@ -141,6 +141,7 @@ impl Runner {
         binding: &Binding,
         method: &str,
         params: Option<&Value>,
+        changed: &mut Option<super::billing_owner::Renewal>,
     ) -> Result<(), Refusal> {
         if method == ops::ROLE_DESCRIBE {
             return Ok(());
@@ -162,6 +163,7 @@ impl Runner {
         let reference = binding.session_ref()?;
         let session = self.store.snapshot(&reference, |tx| tx.admission())?;
         let Some(session) = session else {
+            super::billing_owner::check_first_route(binding)?;
             return Ok(());
         };
         let window = || -> Result<(), Refusal> {
@@ -178,7 +180,19 @@ impl Runner {
             Ok(())
         };
         if session.owner.admits(binding) {
-            self.note_later_scope(&reference, session.scope.as_ref(), binding);
+            *changed = super::billing_owner::renewal(&session, binding)?;
+            // A mismatched scope must never replace the one used for late bills.
+            if !session.billing_owner_changed
+                && changed.as_ref().is_none_or(|(_, now)| {
+                    cortexkit_role_llm_runner::BillingOwner::stays(
+                        session.billing_owner.as_ref(),
+                        now,
+                        true,
+                    )
+                })
+            {
+                self.note_later_scope(&reference, session.scope.as_ref(), binding);
+            }
             return window();
         }
         // A retract is authorized by the sender of this submission, not by the session's

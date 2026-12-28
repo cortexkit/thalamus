@@ -2242,6 +2242,8 @@ pub struct SessionRecord {
     pub head_scope: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     billing_owner: Option<cortexkit_role_llm_runner::BillingOwner>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    billing_owner_changed: bool,
     /// The manager caller key the private host is launched under.
     pub key: String,
     pub launch: host::Launch,
@@ -4066,6 +4068,13 @@ impl Runner {
         if !self.serves_route_method(binding.harness(), &binding.identity.session, method) {
             return Err(self.unserved_method(binding, method)?);
         }
+        if method == model_change_costs::OP
+            || method == hold::OP
+            || method == ops::SESSION_RELEASE
+            || fork::OPS.contains(&method)
+        {
+            Box::pin(self.check_billing_route(binding)).await?;
+        }
         if method == model_change_costs::OP {
             return self
                 .model_change_costs(binding, members)
@@ -4113,13 +4122,19 @@ impl Runner {
                 .dispatch_method_boxed(binding, method, params, deadline, provider_notice)
                 .await;
         }
+        let mut renewal = None;
         self.admit_session_call(
             binding,
             method,
             admission::NAMES_ITS_SUBJECT
                 .contains(&method)
                 .then_some(&params),
+            &mut renewal,
         )?;
+        if let Some((scope, candidate)) = renewal {
+            Box::pin(self.observe_billing_owner(&binding.session_ref()?, &scope, &candidate))
+                .await?;
+        }
         if method != ops::ROLE_DESCRIBE {
             self.follow_later_scope(&binding.session_ref()?).await?;
         }

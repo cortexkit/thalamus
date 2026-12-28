@@ -329,6 +329,20 @@ impl Runner {
             let weak = Arc::downgrade(&runner);
             let clock = runner.clock.clone();
             tokio::spawn(async move {
+                let Some(check) = weak.upgrade() else {
+                    return;
+                };
+                let Ok(Some(record)) = check.session(&session) else {
+                    return;
+                };
+                if Box::pin(check.check_parent(&session, &record))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                drop(record);
+                drop(check);
                 let result = ask(
                     &relay,
                     &session,

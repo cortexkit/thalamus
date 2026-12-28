@@ -915,6 +915,9 @@ impl Runner {
         let Some(native) = &session.host else {
             return Ok(true);
         };
+        if !Box::pin(self.parent_allows_start(reference, &session, guard)).await? {
+            return Ok(true);
+        }
         let host = match self.host_for(&session) {
             Ok(host) => host,
             Err(_) => {
