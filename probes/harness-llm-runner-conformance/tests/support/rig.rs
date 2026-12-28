@@ -15,6 +15,8 @@ use cortexkit_role_harness::{
 };
 #[path = "evidence.rs"]
 mod evidence;
+#[path = "mid_run_model.rs"]
+pub(super) mod mid_run_model;
 #[path = "native_empty.rs"]
 mod native_empty;
 #[path = "output_ref_fixtures.rs"]
@@ -234,9 +236,9 @@ const MODEL_CATALOG: &str = "fusiform";
 
 /// Whether kit case `case` runs with the stand-in model catalog. The temperature cases ask
 /// for 2, which the runner sends only to a model whose catalog facts say it takes that much.
-/// Every other case runs without a catalog.
+/// A separate model-change case needs the catalog to say that changing effort keeps the cache.
 fn model_catalog_case(case: &str) -> bool {
-    case.starts_with("temperature_")
+    case.starts_with("temperature_") || mid_run_model::effort_case(case)
 }
 
 pub(super) fn speed_fixture() -> bool {
@@ -1037,6 +1039,9 @@ impl Subject {
             );
         }
         let mut opencode2 = json!({"executable":self.executable,"plugin":self.repo.join("opencode2-plugin/thalamus"),"providers":{"provider":{"conformance":{"npm":"@ai-sdk/openai-compatible","name":"Conformance loopback","options":{"baseURL":format!("http://{}/v1",self.model.address),"apiKey":"unused"},"models":models},ANTHROPIC_PROVIDER:{"npm":"@ai-sdk/anthropic","name":"Conformance loopback (Anthropic protocol)","options":{"baseURL":format!("http://{}/v1",self.model.address),"apiKey":"unused"},"models":anthropic_models}}}});
+        if mid_run_model::effort_case(&self.current_case.lock().unwrap()) {
+            mid_run_model::opencode_efforts(&mut opencode2);
+        }
         // A run opted into the cleared-ride cases loads the cleared-note auth stand-in
         // into the server, reading its routes from the rig's folder.
         if let Some(folder) = &self.cleared_routes {
@@ -1209,7 +1214,13 @@ impl Subject {
         }
         if self.host == Host::Pi {
             let sessions = self.model.shared.0.lock().unwrap().sessions.len();
-            super::pi::stage(root, &self.repo, &self.model.address, sessions)?;
+            super::pi::stage(
+                root,
+                &self.repo,
+                &self.model.address,
+                sessions,
+                &self.current_case.lock().unwrap(),
+            )?;
             harness_env["HOME"] = json!(root.join("home"));
         }
         harness_env[thalamus_harness_module::runner::test_queue::HOLD_DIRECTORY_ENV] =
@@ -1265,11 +1276,16 @@ impl Subject {
             }},
             "thalamus-harness":{"program":self.harness,"reserved":true,"registration_channel":true,"args":[],"carry_containment":self.host_survives_restart(),"env":harness_env}
         }});
-        let catalog = model_catalog_case(&self.current_case.lock().unwrap());
+        let case = self.current_case.lock().unwrap().clone();
+        let catalog = model_catalog_case(&case);
         if catalog {
             daemon_config["modules"][MODEL_CATALOG] = json!({"program":self.provider,
                 "reserved":true, "args":[],
                 "env":{"CONFORMANCE_IDENTITY":root.join(format!("{MODEL_CATALOG}.json"))}});
+            if mid_run_model::effort_case(&case) {
+                daemon_config["modules"][MODEL_CATALOG]["env"]["CONFORMANCE_EFFORT_CACHE"] =
+                    json!("1");
+            }
         }
         if self.host == Host::Pi {
             let plans = super::pi::head_plans(root);
@@ -1287,6 +1303,10 @@ impl Subject {
         if routing {
             daemon_config["modules"]["conformance-routing"] = json!({"program":self.provider,"reserved":true,"args":[],
                 "env":{"CONFORMANCE_MODEL_ADDRESS":self.model.address, "CONFORMANCE_IDENTITY":root.join(routing_fixture::READY_FILE)}});
+            if mid_run_model::case_enabled(&self.current_case.lock().unwrap()) {
+                daemon_config["modules"]["conformance-routing"]["env"]
+                    ["CONFORMANCE_MID_RUN_MODEL"] = json!("1");
+            }
         }
         json_file(&root.join("config/cortexkit/subc.jsonc"), &daemon_config)?;
         if let Some(bus) = &bus {
@@ -1592,6 +1612,31 @@ impl Harness for Subject {
 
 #[async_trait::async_trait]
 impl LlmRunnerSubject for Subject {
+    async fn mid_run_model_fixture(
+        &self,
+        session: &str,
+    ) -> Result<Option<cortexkit_role_llm_runner_conformance::MidRunModelFixture>, HarnessError>
+    {
+        mid_run_model::fixture(self, session)
+    }
+
+    async fn stage_mid_run_model(
+        &self,
+        session: &str,
+        model: &cortexkit_role_llm_runner::head_selection::PlanModel,
+        stage: cortexkit_role_llm_runner_conformance::MidRunModelStage,
+    ) -> Result<bool, HarnessError> {
+        mid_run_model::stage(self, session, model, stage)
+    }
+
+    async fn mid_run_model_ingress(
+        &self,
+        session: &str,
+    ) -> Result<Option<Vec<cortexkit_role_llm_runner_conformance::MidRunModelIngress>>, HarnessError>
+    {
+        mid_run_model::ingress(self, session)
+    }
+
     async fn configure_service_tier(
         &self,
         session: &str,
@@ -2169,7 +2214,10 @@ impl LlmRunnerSubject for Subject {
         session: &str,
         stamp: &RouteStamp,
     ) -> Result<route::Route, HarnessError> {
-        let route = self.bound(handle, session, stamp).await?;
+        let mut route = self.bound(handle, session, stamp).await?;
+        if mid_run_model::session_enabled(session) {
+            route.model_run_observer = Some((self.model.shared.clone(), session.to_owned()));
+        }
         if self.pi_tag_photo(session) {
             super::pi::keep_photo_models(&handle.root, &self.model(session))?;
         }
@@ -2487,6 +2535,9 @@ impl LlmRunnerSubject for Subject {
                 model
             };
             let mut fields = json!({"model":{"provider":provider,"model":model},"plan":plan});
+            if mid_run_model::session_enabled(session) {
+                fields.as_object_mut().unwrap().remove("model");
+            }
             if session.contains("stop_all_") {
                 let plan = &mut fields["plan"];
                 plan["tool_items"].as_array_mut().unwrap().push(

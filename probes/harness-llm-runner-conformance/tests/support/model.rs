@@ -30,6 +30,7 @@ pub mod stop_all;
 pub struct State {
     pub service_tier_sessions: std::collections::BTreeSet<String>,
     pub(super) routing: super::routing_fixture::Routing,
+    pub(super) mid_run_models: super::rig::mid_run_model::Boundary,
     /// Start of each configured case's provider observations. The kit runs one case at a time.
     pub fork_tools_sessions: BTreeMap<String, usize>,
     pub fork_tool_calls: Vec<Value>,
@@ -712,7 +713,11 @@ pub fn observations(state: &State, session: &str) -> Vec<ModelRequestObservation
     state
         .requests
         .iter()
-        .filter(|request| request["model"].as_str() == Some(model.as_str()))
+        .filter(|request| {
+            request["model"]
+                .as_str()
+                .is_some_and(|id| state.mid_run_models.script_model(id) == model)
+        })
         .map(|request| {
             let tools = request["tools"]
                 .as_array()
@@ -747,6 +752,7 @@ pub fn observations(state: &State, session: &str) -> Vec<ModelRequestObservation
             texts(&request["system"], &mut rendered);
             texts(&request["messages"], &mut rendered);
             let mut observation = ModelRequestObservation::new(tools).with_rendered(rendered);
+            observation.model = state.mid_run_models.request_selection(request);
             observation.tool_results = model_tool_results(request);
             observation.temperature = request["temperature"].as_f64();
             // The texts the request carried with system authority: Anthropic's `system`,
@@ -1126,7 +1132,17 @@ pub struct Model {
 impl Model {
     pub fn start() -> Self {
         let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
-        let address = server.server_addr().to_ip().unwrap().to_string();
+        let listening = server.server_addr().to_ip().unwrap();
+        let (sockets, address) = if std::env::var("KIT_CASES").ok().is_none_or(|cases| {
+            cases
+                .split(',')
+                .any(|case| case == "mid_run_model_unknown_outcome_never_retries_on_the_old_model")
+        }) {
+            let (sockets, address) = super::rig::mid_run_model::ModelSockets::listen(listening);
+            (Some(Arc::new(sockets)), address)
+        } else {
+            (None, listening.to_string())
+        };
         assert_ne!(address.rsplit(':').next().unwrap(), "9999");
         let shared: Shared = Default::default();
         let (copy, state) = (server.clone(), shared.clone());
@@ -1136,7 +1152,8 @@ impl Model {
             while !done.load(std::sync::atomic::Ordering::SeqCst) {
                 if let Ok(Some(request)) = copy.recv_timeout(Duration::from_millis(100)) {
                     let state = state.clone();
-                    std::thread::spawn(move || serve(request, state));
+                    let sockets = sockets.clone();
+                    std::thread::spawn(move || serve(request, state, sockets.as_deref()));
                 }
             }
         });
@@ -1187,7 +1204,11 @@ fn catalog_capabilities(shared: &Shared, body: &Value) -> Result<(String, &'stat
     ))
 }
 
-fn serve(mut request: tiny_http::Request, shared: Shared) {
+fn serve(
+    mut request: tiny_http::Request,
+    shared: Shared,
+    sockets: Option<&super::rig::mid_run_model::ModelSockets>,
+) {
     let host = super::host::Host::selected();
     let claude_code = host == super::host::Host::ClaudeCode;
     let mut bytes = Vec::new();
@@ -1197,7 +1218,7 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
     let mut stopped_part = None;
     let mut prefix_end = None;
     let answer = if request.url() == "/routing" {
-        let answer = super::routing_fixture::answer(&shared.0.lock().unwrap(), &body);
+        let answer = super::routing_fixture::answer(&shared, &body);
         let (status, body) = match answer {
             Ok(body) => (200, body),
             Err(body) => (409, body),
@@ -1416,16 +1437,23 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
         state.requests.push(body.clone());
         let model = body["model"].as_str().unwrap_or("").to_owned();
         let fork_id = fork_of(request.headers());
-        let index = turn_index(&state, &model, fork_id.is_some(), &body);
-        if let Some(index) = index {
-            let last = state.answered.entry(model.clone()).or_insert(index);
-            *last = (*last).max(index);
-        }
+        let is_fork = fork_id.is_some();
         state.raw.push(RawRequest {
             model: model.clone(),
             fork_id,
             body: bytes.clone(),
         });
+        if let Some(fault) = state.mid_run_models.model_request(&model) {
+            drop(state);
+            super::rig::mid_run_model::fault(fault, request, sockets);
+            return;
+        }
+        let script_model = state.mid_run_models.script_model(&model).to_owned();
+        let index = turn_index(&state, &script_model, is_fork, &body);
+        if let Some(index) = index {
+            let last = state.answered.entry(script_model.clone()).or_insert(index);
+            *last = (*last).max(index);
+        }
         // A held step: the request counts as received at once, and its answer waits
         // for the kit's release (cancellation must reach the runner during the step).
         let mut timed_out = false;
@@ -1449,7 +1477,7 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
                 timed_out = state.model_holds.expire(&model, ticket);
             }
         }
-        let turn = match state.scripts.get(&model) {
+        let turn = match state.scripts.get(&script_model) {
             _ if timed_out => Err("held model step timed out without release".into()),
             None => Err(format!("unknown scripted model: {}", body["model"])),
             Some(_) if index.is_none() => Err("model request lacks messages".into()),

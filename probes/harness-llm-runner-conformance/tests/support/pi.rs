@@ -519,7 +519,14 @@ fn listed_scripts(sessions: usize) -> usize {
     ((sessions / 128 + 2) * 128).min(1024)
 }
 
-pub fn stage(root: &Path, repo: &Path, address: &str, sessions: usize) -> Result<(), HarnessError> {
+pub fn stage(
+    root: &Path,
+    repo: &Path,
+    address: &str,
+    sessions: usize,
+    case: &str,
+) -> Result<(), HarnessError> {
+    use super::rig::mid_run_model;
     let identity = thalamus_harness_module::supervisor_build_identity();
     let mut parts = identity.rsplit(':');
     let state = parts.next();
@@ -529,13 +536,22 @@ pub fn stage(root: &Path, repo: &Path, address: &str, sessions: usize) -> Result
             "hosted Pi needs a clean build to select its staged extension",
         ));
     };
-    stage_build(
-        root,
-        repo,
-        address,
-        &revision[..9],
-        listed_scripts(sessions),
-    )
+    let scripts = listed_scripts(sessions);
+    stage_build(root, repo, address, &revision[..9], scripts)?;
+    if mid_run_model::needs_pi_routing(case) {
+        mid_run_model::stage_pi_auth(&root.join(AUTH_FIXTURE), repo, address, scripts)?;
+    }
+    let agent = root.join("data/cortexkit/thalamus-harness/pi-sessions-agent");
+    if mid_run_model::needs_pi_retry(case) {
+        // Pi's own retry resumes the refused step on the original model.
+        let mut settings = loopback_settings("script-0");
+        settings.as_object_mut().unwrap().remove("retry");
+        json_file(&agent.join("settings.json"), &settings)?;
+    }
+    if mid_run_model::effort_case(case) {
+        mid_run_model::stage_pi_efforts(&agent.join("models.json"))?;
+    }
+    Ok(())
 }
 
 fn stage_build(

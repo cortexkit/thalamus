@@ -224,10 +224,8 @@ fn compaction_answer(body: &Value, ty: &mut FrameType) -> Value {
 /// The module id of the model catalog the runner asks for a model's facts.
 const MODEL_CATALOG: &str = "fusiform";
 
-/// The model catalog's answer to one request: whichever model the runner asks about takes a
-/// temperature from 0 to 2, and nothing else is known of it. Without those facts the runner
-/// lowers a temperature above 1 to 1, the range every provider takes. A read that names no
-/// model is refused, as this stand-in holds no list of models.
+/// The stand-in catalog answers for the named model. Temperature tests need the wider
+/// range, and the effort-only case declares efforts that preserve the cache.
 fn catalog_answer(body: &Value, ty: &mut FrameType) -> Value {
     let asked = &body["arguments"];
     match (
@@ -240,12 +238,15 @@ fn catalog_answer(body: &Value, ty: &mut FrameType) -> Value {
                 "era_count": 1, "recent_polls": []})
         }
         (Some("catalog.get"), Some(provider), Some(model)) => {
+            let mut facts = json!({"capability.temperature": true,
+                "limit.temperature_min": 0.0, "limit.temperature_max": 2.0});
+            if std::env::var("CONFORMANCE_EFFORT_CACHE").as_deref() == Ok("1") {
+                facts["capability.effort_change_cache"] = json!(true);
+                facts["capability.reasoning_options"] =
+                    json!([{"type":"effort","values":["medium","high"]}]);
+            }
             json!({"source": "conformance", "resolved_at_ms": 1, "catalog_version": 1,
-            "models": {format!("{provider}/{model}"): {
-                "capability.temperature": true,
-                "limit.temperature_min": 0.0,
-                "limit.temperature_max": 2.0,
-            }}})
+            "models": {format!("{provider}/{model}"): facts}})
         }
         (name, ..) => {
             *ty = FrameType::Error;
@@ -314,6 +315,7 @@ fn native_pi_head_plan(session: &Value) -> Result<Value, Box<dyn std::error::Err
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let nonce = subc_os::launch_nonce()?.ok_or("provider must be supervised")?;
     let id = std::env::var("SUBC_MODULE_ID")?;
+    let mid_run_model = std::env::var("CONFORMANCE_MID_RUN_MODEL").as_deref() == Ok("1");
     let thalamus_harness_module::cli::Command::Run(path) =
         thalamus_harness_module::cli::parse(std::env::args_os().skip(1))?
     else {
@@ -326,8 +328,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     authenticate_client(&mut stream, &config, Duration::from_secs(3)).await?;
     let flags = Flags::new(false, Priority::Interactive, false);
     let provides = if id == "conformance-routing" {
-        json!([{"role":"management_surface","operations":[{"name":"role.describe","kind":"query"},{"name":"route.pool_block","kind":"query"},{"name":"route.account_for","kind":"mutate"},{"name":"route.account_observe","kind":"mutate"},{"name":"budget.verdict","kind":"mutate"},{"name":"budget.release","kind":"mutate"}],
-            "config_schema":{"type":"object"},"observability":[],"identity_scope":[],"concurrency":"module_managed"}])
+        let mut provides = json!([{"role":"management_surface","operations":[{"name":"role.describe","kind":"query"},{"name":"route.pool_block","kind":"query"},{"name":"route.account_for","kind":"mutate"},{"name":"route.account_observe","kind":"mutate"},{"name":"budget.verdict","kind":"mutate"},{"name":"budget.release","kind":"mutate"}],
+            "config_schema":{"type":"object"},"observability":[],"identity_scope":[],"concurrency":"module_managed"}]);
+        if mid_run_model {
+            provides[0]["operations"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"name":"route.account_release","kind":"mutate"}));
+        }
+        provides
     } else if matches!(
         id.as_str(),
         "conformance-compaction" | "conformance-stop-outsider" | MODEL_CATALOG
@@ -522,7 +531,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 let params = &body["params"];
                 match body["method"].as_str() {
                     Some("role.describe") => {
-                        json!({"result":{"role":"routing","version":1,"capabilities":["service_tier","pool_block_runner","account_for_card"],"ops":["role.describe","route.pool_block","route.account_for","route.account_observe"],"consumers":[],"requirement_fields":[],"detail_supported":false}})
+                        let mut reply = json!({"result":{"role":"routing","version":1,"capabilities":["service_tier","pool_block_runner","account_for_card"],"ops":["role.describe","route.pool_block","route.account_for","route.account_observe"],"consumers":[],"requirement_fields":[],"detail_supported":false}});
+                        if mid_run_model {
+                            reply["result"]["capabilities"]
+                                .as_array_mut()
+                                .unwrap()
+                                .push(json!("account_release"));
+                            reply["result"]["ops"]
+                                .as_array_mut()
+                                .unwrap()
+                                .push(json!("route.account_release"));
+                        }
+                        reply
+                    }
+                    Some(method @ ("route.account_observe" | "route.account_release"))
+                        if mid_run_model =>
+                    {
+                        match post("/routing", &json!({"method":method,"params":params})).await {
+                            Ok((true, result)) => json!({"result":result}),
+                            Ok((false, refusal)) => {
+                                ty = FrameType::Error;
+                                refusal
+                            }
+                            Err(error) => {
+                                ty = FrameType::Error;
+                                json!({"code":"fixture_failed","message":error.to_string()})
+                            }
+                        }
                     }
                     Some(
                         method @ ("route.pool_block" | "route.account_for" | "budget.verdict"),

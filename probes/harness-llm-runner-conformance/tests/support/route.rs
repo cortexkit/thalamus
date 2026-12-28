@@ -136,6 +136,7 @@ pub struct Route {
     connection: std::path::PathBuf,
     open: Value,
     cut_reads: Option<tool_result_cut::Capture>,
+    pub(super) model_run_observer: Option<(super::model::Shared, String)>,
 }
 impl Route {
     pub async fn open(path: &Path, request: Value) -> Result<Self, HarnessError> {
@@ -152,6 +153,7 @@ impl Route {
                         connection: path.to_path_buf(),
                         open: request,
                         cut_reads: None,
+                        model_run_observer: None,
                         stream: Mutex::new(stream),
                         channel: value["route_channel"]
                             .as_u64()
@@ -259,6 +261,19 @@ impl RunnerRoute for Route {
                 .is_some_and(|id| id.starts_with("cf-queued-"))
             && std::env::var_os("KIT_TRACE_PROMOTED_SEND").is_some();
         let body = json!({"method":method,"params":params});
+        if let Some((shared, session)) = &self.model_run_observer {
+            if let Some(id) = body["params"]["send_id"]
+                .as_str()
+                .filter(|_| method == "session.send")
+            {
+                shared
+                    .0
+                    .lock()
+                    .unwrap()
+                    .mid_run_models
+                    .starting_send(session, id);
+            }
+        }
         let deadline = Instant::now() + Duration::from_secs(60);
         let reply = loop {
             let reply = match self.stream.try_lock() {
@@ -278,6 +293,14 @@ impl RunnerRoute for Route {
         match reply {
             Reply::Response(body) => {
                 let answer = role_answer(method, body)?;
+                if let Some((shared, session)) = &self.model_run_observer {
+                    shared
+                        .0
+                        .lock()
+                        .unwrap()
+                        .mid_run_models
+                        .route_reply(session, method, &params, &answer);
+                }
                 if method == cortexkit_role_llm_runner::ops::SESSION_READ {
                     if let Some(capture) = &self.cut_reads {
                         capture.read_page(&answer);
