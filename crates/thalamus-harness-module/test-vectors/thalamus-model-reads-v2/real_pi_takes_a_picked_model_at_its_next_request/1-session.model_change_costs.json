@@ -1,0 +1,23 @@
+{
+  "ask": true,
+  "basis": "b044d8cafeaf3714b2e7ddab55f84dc217ffe2a73653d14ffe3a741b1ed26344",
+  "current": {
+    "model": "probe",
+    "provider": "probe"
+  },
+  "model": {
+    "model": "probe-alt",
+    "provider": "probe"
+  },
+  "next_run": [
+    {
+      "code": "cache_lost"
+    }
+  ],
+  "next_step": [
+    {
+      "code": "cache_lost"
+    }
+  ],
+  "run_id": "run_1ade00b39749f3fdce544fd5"
+}

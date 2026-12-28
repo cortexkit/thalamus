@@ -1,0 +1,295 @@
+[
+  {
+    "cursor": {
+      "session": "79c3117e8c6899d6",
+      "sub_index": 0,
+      "wal_seq": 8
+    },
+    "kind": "control",
+    "run_id": "run_c32256a65cd2c3cb2fb69e81",
+    "runner_event": "run_status",
+    "seq": 1,
+    "state": "active"
+  },
+  {
+    "event": {
+      "type": "run_status"
+    },
+    "kind": "display",
+    "seq": 2
+  },
+  {
+    "cursor": {
+      "session": "79c3117e8c6899d6",
+      "sub_index": 0,
+      "wal_seq": 9
+    },
+    "event": {
+      "mid": "ed77fddb",
+      "type": "message_started"
+    },
+    "kind": "control",
+    "seq": 3
+  },
+  {
+    "cursor": {
+      "session": "79c3117e8c6899d6",
+      "sub_index": 1,
+      "wal_seq": 9
+    },
+    "event": {
+      "mid": "ed77fddb",
+      "type": "message_finished"
+    },
+    "kind": "control",
+    "mid": "ed77fddb",
+    "ordinal": 5,
+    "runner_event": "message",
+    "seq": 4
+  },
+  {
+    "cursor": {
+      "session": "79c3117e8c6899d6",
+      "sub_index": 0,
+      "wal_seq": 10
+    },
+    "event": {
+      "mid": "249b60b0",
+      "type": "message_started"
+    },
+    "kind": "control",
+    "seq": 5
+  },
+  {
+    "event": {
+      "delta": "{\"command\": \"printf PROBE_TOOL\"}",
+      "mid": "249b60b0",
+      "part": "0",
+      "tool_call_id": "call_probe_2",
+      "tool_name": "bash",
+      "type": "tool_input_delta"
+    },
+    "kind": "display",
+    "seq": 6
+  },
+  {
+    "cursor": {
+      "session": "79c3117e8c6899d6",
+      "sub_index": 1,
+      "wal_seq": 10
+    },
+    "event": {
+      "mid": "249b60b0",
+      "type": "message_finished"
+    },
+    "kind": "control",
+    "mid": "249b60b0",
+    "ordinal": 6,
+    "runner_event": "message",
+    "seq": 7
+  },
+  {
+    "cursor": {
+      "session": "79c3117e8c6899d6",
+      "sub_index": 2,
+      "wal_seq": 10
+    },
+    "event": {
+      "arguments": "{\"command\":\"printf PROBE_TOOL\"}",
+      "arguments_truncated": false,
+      "call_key": "01a2be31-37ba-77cc-83b5-70546cab0762/249b60b0/call_probe_2",
+      "mid": "249b60b0",
+      "name": "bash",
+      "schema_pin": "tp1:bash:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1",
+      "started_at": 1798487232547,
+      "tool_call_id": "call_probe_2",
+      "type": "tool_started"
+    },
+    "kind": "control",
+    "seq": 8
+  },
+  {
+    "cursor": {
+      "session": "79c3117e8c6899d6",
+      "sub_index": 3,
+      "wal_seq": 10
+    },
+    "event": {
+      "call_key": "01a2be31-37ba-77cc-83b5-70546cab0762/249b60b0/call_probe_2",
+      "finished_at": 1798487232550,
+      "mid": "249b60b0",
+      "outcome": "ok",
+      "output_bytes": 13,
+      "schema_pin": "tp1:bash:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1",
+      "tool_call_id": "call_probe_2",
+      "type": "tool_finished"
+    },
+    "kind": "control",
+    "seq": 9
+  },
+  {
+    "cursor": {
+      "session": "79c3117e8c6899d6",
+      "sub_index": 0,
+      "wal_seq": 11
+    },
+    "event": {
+      "mid": "4b5ab5d7",
+      "type": "message_started"
+    },
+    "kind": "control",
+    "seq": 10
+  },
+  {
+    "cursor": {
+      "session": "79c3117e8c6899d6",
+      "sub_index": 1,
+      "wal_seq": 11
+    },
+    "event": {
+      "mid": "4b5ab5d7",
+      "type": "message_finished"
+    },
+    "kind": "control",
+    "mid": "4b5ab5d7",
+    "ordinal": 7,
+    "runner_event": "message",
+    "seq": 11
+  },
+  {
+    "cursor": {
+      "session": "79c3117e8c6899d6",
+      "sub_index": 0,
+      "wal_seq": 12
+    },
+    "event": {
+      "causes": [
+        {
+          "code": "provider_busy",
+          "group": "provider",
+          "module": "llm-runner",
+          "values": {
+            "provider": {
+              "id": "probe"
+            }
+          }
+        }
+      ],
+      "model": {
+        "model": "probe-alt",
+        "provider": "probe"
+      },
+      "run_id": "run_c32256a65cd2c3cb2fb69e81",
+      "type": "model_change_failed"
+    },
+    "kind": "control",
+    "seq": 12
+  },
+  {
+    "event": {
+      "awaits": {
+        "attempt": 1,
+        "next_ms": 1798487234672,
+        "party": "runner",
+        "reason": "provider_retry",
+        "since_ms": 1798487232672
+      },
+      "type": "run_status"
+    },
+    "kind": "display",
+    "seq": 13
+  },
+  {
+    "cursor": {
+      "session": "79c3117e8c6899d6",
+      "sub_index": 0,
+      "wal_seq": 13
+    },
+    "event": {
+      "mid": "b458e216",
+      "type": "message_started"
+    },
+    "kind": "control",
+    "seq": 14
+  },
+  {
+    "cursor": {
+      "session": "79c3117e8c6899d6",
+      "sub_index": 1,
+      "wal_seq": 13
+    },
+    "event": {
+      "mid": "b458e216",
+      "type": "message_finished"
+    },
+    "kind": "control",
+    "mid": "b458e216",
+    "ordinal": 8,
+    "runner_event": "message",
+    "seq": 15
+  },
+  {
+    "event": {
+      "type": "run_status"
+    },
+    "kind": "display",
+    "seq": 16
+  },
+  {
+    "cursor": {
+      "session": "79c3117e8c6899d6",
+      "sub_index": 0,
+      "wal_seq": 14
+    },
+    "event": {
+      "mid": "e9e0b7cd",
+      "type": "message_started"
+    },
+    "kind": "control",
+    "seq": 17
+  },
+  {
+    "event": {
+      "delta": "PROBE_DONE",
+      "message_id": "",
+      "mid": "e9e0b7cd",
+      "part": "0",
+      "type": "text_delta"
+    },
+    "kind": "display",
+    "seq": 18
+  },
+  {
+    "cursor": {
+      "session": "79c3117e8c6899d6",
+      "sub_index": 1,
+      "wal_seq": 14
+    },
+    "event": {
+      "mid": "e9e0b7cd",
+      "type": "message_finished"
+    },
+    "kind": "control",
+    "mid": "e9e0b7cd",
+    "ordinal": 10,
+    "runner_event": "message",
+    "seq": 19
+  },
+  {
+    "cursor": {
+      "session": "79c3117e8c6899d6",
+      "sub_index": 0,
+      "wal_seq": 15
+    },
+    "event": {
+      "reason": "completed",
+      "run_id": "run_c32256a65cd2c3cb2fb69e81",
+      "type": "run_finished"
+    },
+    "kind": "control",
+    "run_id": "run_c32256a65cd2c3cb2fb69e81",
+    "runner_event": "run_ended",
+    "seq": 20,
+    "state": "completed"
+  }
+]

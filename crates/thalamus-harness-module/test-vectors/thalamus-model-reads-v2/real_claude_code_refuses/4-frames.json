@@ -1,0 +1,29 @@
+[
+  {
+    "cursor": {
+      "session": "b59501e60be5991c",
+      "sub_index": 0,
+      "wal_seq": 4
+    },
+    "kind": "control",
+    "run_id": "run_01f520bd8c1cd6151c699e9f",
+    "runner_event": "run_status",
+    "seq": 1,
+    "state": "active"
+  },
+  {
+    "event": {
+      "type": "run_status"
+    },
+    "kind": "display",
+    "seq": 2
+  },
+  {
+    "event": {
+      "dropped": 1,
+      "type": "display_gap"
+    },
+    "kind": "display",
+    "seq": 3
+  }
+]

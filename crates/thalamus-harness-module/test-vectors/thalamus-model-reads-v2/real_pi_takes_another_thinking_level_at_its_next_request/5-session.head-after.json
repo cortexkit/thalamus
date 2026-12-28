@@ -1,0 +1,71 @@
+{
+  "first_ordinal": 1,
+  "head": {
+    "session": "bbdca882757f7bd8",
+    "sub_index": 0,
+    "wal_seq": 14
+  },
+  "history_version": 0,
+  "incarnation": "inc_fb419a038e004cd3b5ee6d6c21f6b4d9",
+  "input": {
+    "attachments": "no",
+    "mime_types": [],
+    "modalities": [
+      "text"
+    ]
+  },
+  "last_ordinal": 8,
+  "last_run_state": {
+    "run_id": "run_14412a519101a65894b13012",
+    "state": "completed"
+  },
+  "model": {
+    "model": "probe-think",
+    "provider": "probe",
+    "variant": "high"
+  },
+  "retention_policy": {
+    "archive_after_days": 0,
+    "backup": false,
+    "keep": "forever",
+    "request_dumps": false
+  },
+  "retention_state": {
+    "source": "runner"
+  },
+  "sender": {
+    "interrupt": true,
+    "modes": [
+      "tool_result",
+      "turn_system_cleared",
+      "steer",
+      "idle_start"
+    ],
+    "owner": true
+  },
+  "service_tier": "standard",
+  "updated_at": 1798487232573,
+  "usage": {
+    "by_model": [
+      {
+        "cache_write_tokens": 0,
+        "cached_input_tokens": 0,
+        "input_tokens": 22,
+        "model": "probe-think",
+        "output_tokens": 4,
+        "provider": "probe",
+        "reasoning_tokens": 0,
+        "steps": 2,
+        "unreported_steps": 0
+      }
+    ],
+    "cache_write_tokens": 0,
+    "cached_input_tokens": 0,
+    "input_tokens": 22,
+    "output_tokens": 4,
+    "reasoning_tokens": 0,
+    "since": "run_14412a519101a65894b13012",
+    "steps": 2,
+    "unreported_steps": 0
+  }
+}

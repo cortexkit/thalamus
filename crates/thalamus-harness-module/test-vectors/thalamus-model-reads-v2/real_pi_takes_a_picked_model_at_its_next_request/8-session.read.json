@@ -1,0 +1,460 @@
+{
+  "head": {
+    "session": "c8a94c32dc492f39",
+    "sub_index": 0,
+    "wal_seq": 15
+  },
+  "history_version": 0,
+  "incarnation": "inc_69c90dcbf39842bd8145003fe89d9bdd",
+  "messages": [
+    {
+      "created_at": 1798487226351,
+      "message": {
+        "id": "5bd798f9",
+        "message": {
+          "content": [
+            {
+              "text": "FIRST_CONTACT",
+              "type": "text"
+            }
+          ],
+          "role": "user",
+          "timestamp": 1798487226351
+        },
+        "parentId": "2bd0a5c3",
+        "timestamp": "2026-12-28T19:47:06.354Z",
+        "type": "message"
+      },
+      "mid": "5bd798f9",
+      "ordinal": 2,
+      "role": "user",
+      "time": {
+        "created": 1798487226354
+      },
+      "tool_calls": [],
+      "written_at": 1798487226354
+    },
+    {
+      "completed_at": 1798487226420,
+      "created_at": 1798487226382,
+      "message": {
+        "id": "9e9ebf07",
+        "message": {
+          "api": "openai-completions",
+          "content": [
+            {
+              "text": "PROBE_DONE",
+              "type": "text"
+            }
+          ],
+          "durationMs": 37,
+          "model": "probe",
+          "provider": "probe",
+          "rawStopReason": "stop",
+          "responseId": "chatcmpl-a316764e659044b9b3c6b364c42703fa",
+          "role": "assistant",
+          "stopReason": "stop",
+          "thinkingLevel": "off",
+          "timestamp": 1798487226382,
+          "usage": {
+            "cacheRead": 0,
+            "cacheWrite": 0,
+            "cost": {
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "input": 0,
+              "output": 0,
+              "total": 0,
+              "totalFromProvider": false
+            },
+            "input": 11,
+            "output": 2,
+            "reasoning": 0,
+            "totalTokens": 13
+          }
+        },
+        "parentId": "5bd798f9",
+        "timestamp": "2026-12-28T19:47:06.420Z",
+        "type": "message"
+      },
+      "mid": "9e9ebf07",
+      "ordinal": 3,
+      "reply_model": {
+        "model": "probe",
+        "provider": "probe"
+      },
+      "role": "assistant",
+      "time": {
+        "created": 1798487226420
+      },
+      "tool_calls": [],
+      "written_at": 1798487226420
+    },
+    {
+      "created_at": 1798487232260,
+      "message": {
+        "id": "da730517",
+        "message": {
+          "content": "",
+          "role": "system",
+          "sections": {
+            "rules": "<rules>\n- Use bash for file operations like ls, rg, find\n- Be concise in your responses\n- Show file paths clearly when working with files\n</rules>",
+            "tools": "<tools>\n(none)\n\nAdditional tools may be available.\n</tools>"
+          },
+          "timestamp": 1798487232260,
+          "toolsAdded": [
+            {
+              "description": "read from aft",
+              "name": "read",
+              "parameters": {
+                "properties": {},
+                "type": "object"
+              }
+            },
+            {
+              "description": "bash from aft",
+              "name": "bash",
+              "parameters": {
+                "properties": {},
+                "type": "object"
+              }
+            },
+            {
+              "description": "edit from aft",
+              "name": "edit",
+              "parameters": {
+                "properties": {},
+                "type": "object"
+              }
+            },
+            {
+              "description": "ask from prefrontal-core",
+              "name": "ask",
+              "parameters": {
+                "properties": {},
+                "type": "object"
+              }
+            },
+            {
+              "description": "browser_use from prefrontal-core",
+              "name": "browser_use",
+              "parameters": {
+                "properties": {},
+                "type": "object"
+              }
+            },
+            {
+              "description": "computer_use from prefrontal-core",
+              "name": "computer_use",
+              "parameters": {
+                "properties": {},
+                "type": "object"
+              }
+            },
+            {
+              "description": "knowhow from prefrontal-core",
+              "name": "knowhow",
+              "parameters": {
+                "properties": {},
+                "type": "object"
+              }
+            },
+            {
+              "description": "sidekick from prefrontal-core",
+              "name": "sidekick",
+              "parameters": {
+                "properties": {},
+                "type": "object"
+              }
+            }
+          ],
+          "toolsRemoved": [
+            {
+              "name": "read"
+            },
+            {
+              "name": "bash"
+            },
+            {
+              "name": "edit"
+            },
+            {
+              "name": "write"
+            }
+          ]
+        },
+        "parentId": "9feeaeab",
+        "timestamp": "2026-12-28T19:47:12.264Z",
+        "type": "message"
+      },
+      "mid": "da730517",
+      "ordinal": 4,
+      "role": "system",
+      "time": {
+        "created": 1798487232264
+      },
+      "tool_calls": [],
+      "written_at": 1798487232264
+    },
+    {
+      "created_at": 1798487232259,
+      "delivered_as": {
+        "mode": "idle_start"
+      },
+      "message": {
+        "id": "6074da3e",
+        "message": {
+          "content": [
+            {
+              "text": "PICKED TOOL_TURN HOLD_FIRST_REPLY",
+              "type": "text"
+            }
+          ],
+          "role": "user",
+          "timestamp": 1798487232259
+        },
+        "parentId": "da730517",
+        "timestamp": "2026-12-28T19:47:12.265Z",
+        "type": "message"
+      },
+      "mid": "6074da3e",
+      "ordinal": 5,
+      "role": "user",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_1ade00b39749f3fdce544fd5"
+      },
+      "send_id": "turn",
+      "sender": "prefrontal-core",
+      "time": {
+        "created": 1798487232265
+      },
+      "tool_calls": [],
+      "written_at": 1798487232265
+    },
+    {
+      "completed_at": 1798487232465,
+      "created_at": 1798487232365,
+      "live_id": "live-97008051-39bf-456f-bbdb-c0dfb86593c7",
+      "message": {
+        "id": "ba763da6",
+        "message": {
+          "api": "openai-completions",
+          "content": [
+            {
+              "arguments": {
+                "command": "printf PROBE_TOOL"
+              },
+              "id": "call_probe_2",
+              "name": "bash",
+              "type": "toolCall"
+            }
+          ],
+          "durationMs": 99,
+          "model": "probe",
+          "provider": "probe",
+          "rawStopReason": "tool_calls",
+          "responseId": "chatcmpl-c65c4431a9b34330a1d65e16b2608ce4",
+          "role": "assistant",
+          "stopReason": "toolUse",
+          "thinkingLevel": "off",
+          "timestamp": 1798487232365,
+          "usage": {
+            "cacheRead": 0,
+            "cacheWrite": 0,
+            "cost": {
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "input": 0,
+              "output": 0,
+              "total": 0,
+              "totalFromProvider": false
+            },
+            "input": 11,
+            "output": 2,
+            "reasoning": 0,
+            "totalTokens": 13
+          }
+        },
+        "parentId": "d7173690",
+        "timestamp": "2026-12-28T19:47:12.465Z",
+        "type": "message"
+      },
+      "mid": "ba763da6",
+      "ordinal": 6,
+      "part_orders": [
+        {
+          "order": 0,
+          "part": "0"
+        }
+      ],
+      "reply_model": {
+        "model": "probe",
+        "provider": "probe"
+      },
+      "role": "assistant",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_1ade00b39749f3fdce544fd5"
+      },
+      "time": {
+        "created": 1798487232465
+      },
+      "tool_calls": [
+        {
+          "call_key": "01a2be31-37aa-75eb-a50c-2ddd347b43e4/ba763da6/call_probe_2",
+          "dispatched_to": "aft",
+          "indeterminate": false,
+          "tool_call_id": "call_probe_2"
+        }
+      ],
+      "tool_times": [
+        {
+          "call_key": "01a2be31-37aa-75eb-a50c-2ddd347b43e4/ba763da6/call_probe_2",
+          "finished_at": 1798487232488,
+          "schema_pin": "tp1:bash:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1",
+          "started_at": 1798487232482,
+          "tool_call_id": "call_probe_2"
+        }
+      ],
+      "written_at": 1798487232465
+    },
+    {
+      "created_at": 1798487232495,
+      "message": {
+        "id": "b08cfe0c",
+        "message": {
+          "content": [
+            {
+              "text": "FAKE_TOOL_RAN",
+              "type": "text"
+            }
+          ],
+          "durationMs": 25,
+          "isError": false,
+          "role": "toolResult",
+          "timestamp": 1798487232495,
+          "toolCallId": "call_probe_2",
+          "toolName": "bash"
+        },
+        "parentId": "ba763da6",
+        "timestamp": "2026-12-28T19:47:12.496Z",
+        "type": "message"
+      },
+      "mid": "b08cfe0c",
+      "ordinal": 7,
+      "role": "tool",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_1ade00b39749f3fdce544fd5"
+      },
+      "time": {
+        "created": 1798487232496
+      },
+      "tool_calls": [],
+      "written_at": 1798487232496
+    },
+    {
+      "created_at": 1798487232499,
+      "message": {
+        "id": "cb3e8f62",
+        "message": {
+          "content": "",
+          "role": "system",
+          "sections": {
+            "model": "<model>\nYou are powered by the model probe-alt (provider: probe).\n</model>"
+          },
+          "timestamp": 1798487232499
+        },
+        "parentId": "b08cfe0c",
+        "timestamp": "2026-12-28T19:47:12.500Z",
+        "type": "message"
+      },
+      "mid": "cb3e8f62",
+      "ordinal": 8,
+      "role": "system",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_1ade00b39749f3fdce544fd5"
+      },
+      "time": {
+        "created": 1798487232500
+      },
+      "tool_calls": [],
+      "written_at": 1798487232500
+    },
+    {
+      "completed_at": 1798487232594,
+      "created_at": 1798487232585,
+      "live_id": "live-f707e06e-14db-4082-84d8-5f6d5fd2e257",
+      "message": {
+        "id": "90a050b0",
+        "message": {
+          "api": "openai-completions",
+          "content": [
+            {
+              "text": "PROBE_DONE",
+              "type": "text"
+            }
+          ],
+          "durationMs": 9,
+          "model": "probe-alt",
+          "provider": "probe",
+          "rawStopReason": "stop",
+          "responseId": "chatcmpl-553bd1f72ec44314a05173c87cf1b33a",
+          "responseModel": "probe",
+          "role": "assistant",
+          "stopReason": "stop",
+          "thinkingLevel": "off",
+          "timestamp": 1798487232585,
+          "usage": {
+            "cacheRead": 0,
+            "cacheWrite": 0,
+            "cost": {
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "input": 0,
+              "output": 0,
+              "total": 0,
+              "totalFromProvider": false
+            },
+            "input": 11,
+            "output": 2,
+            "reasoning": 0,
+            "totalTokens": 13
+          }
+        },
+        "parentId": "cb3e8f62",
+        "timestamp": "2026-12-28T19:47:12.594Z",
+        "type": "message"
+      },
+      "mid": "90a050b0",
+      "ordinal": 9,
+      "part_orders": [
+        {
+          "order": 0,
+          "part": "0"
+        }
+      ],
+      "reply_model": {
+        "model": "probe-alt",
+        "provider": "probe"
+      },
+      "role": "assistant",
+      "run": {
+        "episode": "1",
+        "final": true,
+        "run_id": "run_1ade00b39749f3fdce544fd5"
+      },
+      "time": {
+        "created": 1798487232594
+      },
+      "tool_calls": [],
+      "written_at": 1798487232594
+    }
+  ]
+}

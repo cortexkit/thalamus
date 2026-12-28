@@ -1,0 +1,246 @@
+{
+  "head": {
+    "session": "b59501e60be5991c",
+    "sub_index": 0,
+    "wal_seq": 9
+  },
+  "history_version": 2,
+  "incarnation": "inc_75a28d193e50447680a209ef9b23e1cb",
+  "messages": [
+    {
+      "delivered_as": {
+        "mode": "idle_start"
+      },
+      "message": {
+        "content": "work in steps",
+        "role": "user"
+      },
+      "mid": "79740a86eb59873a295a77500882ca8120290472214ece680ce19fae1c5c0fc0",
+      "ordinal": 1,
+      "role": "user",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_01f520bd8c1cd6151c699e9f"
+      },
+      "send_id": "turn",
+      "sender": "prefrontal-core",
+      "time": null,
+      "tool_calls": [],
+      "written_at": 1798487233797
+    },
+    {
+      "message": {
+        "content": [],
+        "output_config": {
+          "effort": "high"
+        },
+        "role": "system"
+      },
+      "mid": "81da011c9b6f9bb03ef1fbfc2c910c0a43c91b5ae9e523d7115e4f09eaa0ca42",
+      "ordinal": 2,
+      "role": "system",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_01f520bd8c1cd6151c699e9f"
+      },
+      "time": null,
+      "tool_calls": [],
+      "written_at": 1798487235836
+    },
+    {
+      "completed_at": 1798487235048,
+      "message": {
+        "content": [
+          {
+            "id": "toolu_one",
+            "input": {
+              "text": "toolu_one"
+            },
+            "name": "echo",
+            "type": "tool_use"
+          }
+        ],
+        "role": "assistant"
+      },
+      "mid": "msg_one",
+      "ordinal": 3,
+      "part_orders": [
+        {
+          "order": 0,
+          "part": "0"
+        }
+      ],
+      "reply_model": {
+        "model": "claude-haiku-5-5",
+        "provider": "anthropic"
+      },
+      "role": "assistant",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_01f520bd8c1cd6151c699e9f"
+      },
+      "time": null,
+      "tool_calls": [
+        {
+          "call_key": "msg_one/toolu_one",
+          "indeterminate": false,
+          "tool_call_id": "toolu_one"
+        }
+      ],
+      "tool_times": [
+        {
+          "call_key": "msg_one/toolu_one",
+          "finished_at": 1798487235480,
+          "schema_pin": "tp1:echo:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1",
+          "started_at": 1798487235478,
+          "tool_call_id": "toolu_one"
+        }
+      ],
+      "written_at": 1798487235676
+    },
+    {
+      "message": {
+        "content": [
+          {
+            "content": [
+              {
+                "text": "echo: hi",
+                "type": "text"
+              }
+            ],
+            "tool_use_id": "toolu_one",
+            "type": "tool_result"
+          }
+        ],
+        "role": "user"
+      },
+      "mid": "3663f1a41efbb048a097e2d35fe7ca5567ca09d351a98866feefd017fbf3b72a",
+      "ordinal": 4,
+      "role": "tool",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_01f520bd8c1cd6151c699e9f"
+      },
+      "time": null,
+      "tool_calls": [],
+      "written_at": 1798487235778
+    },
+    {
+      "completed_at": 1798487235748,
+      "message": {
+        "content": [
+          {
+            "id": "toolu_two",
+            "input": {
+              "text": "toolu_two"
+            },
+            "name": "echo",
+            "type": "tool_use"
+          }
+        ],
+        "role": "assistant"
+      },
+      "mid": "msg_two",
+      "ordinal": 5,
+      "part_orders": [
+        {
+          "order": 0,
+          "part": "0"
+        }
+      ],
+      "reply_model": {
+        "model": "claude-haiku-5-5",
+        "provider": "anthropic"
+      },
+      "role": "assistant",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_01f520bd8c1cd6151c699e9f"
+      },
+      "time": null,
+      "tool_calls": [
+        {
+          "call_key": "msg_two/toolu_two",
+          "indeterminate": false,
+          "tool_call_id": "toolu_two"
+        }
+      ],
+      "tool_times": [
+        {
+          "call_key": "msg_two/toolu_two",
+          "finished_at": 1798487235765,
+          "schema_pin": "tp1:echo:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1",
+          "started_at": 1798487235764,
+          "tool_call_id": "toolu_two"
+        }
+      ],
+      "written_at": 1798487235778
+    },
+    {
+      "message": {
+        "content": [
+          {
+            "content": [
+              {
+                "text": "echo: hi",
+                "type": "text"
+              }
+            ],
+            "tool_use_id": "toolu_two",
+            "type": "tool_result"
+          }
+        ],
+        "role": "user"
+      },
+      "mid": "a5de7f10247704e452f1859e39b6ca90b3df297e648ae6415e89d683a08614a9",
+      "ordinal": 6,
+      "role": "tool",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_01f520bd8c1cd6151c699e9f"
+      },
+      "time": null,
+      "tool_calls": [],
+      "written_at": 1798487235836
+    },
+    {
+      "completed_at": 1798487235822,
+      "message": {
+        "content": [
+          {
+            "text": "Done.",
+            "type": "text"
+          }
+        ],
+        "role": "assistant"
+      },
+      "mid": "msg_done",
+      "ordinal": 7,
+      "part_orders": [
+        {
+          "order": 0,
+          "part": "0"
+        }
+      ],
+      "reply_model": {
+        "model": "claude-haiku-5-5",
+        "provider": "anthropic"
+      },
+      "role": "assistant",
+      "run": {
+        "episode": "1",
+        "final": true,
+        "run_id": "run_01f520bd8c1cd6151c699e9f"
+      },
+      "time": null,
+      "tool_calls": [],
+      "written_at": 1798487235836
+    }
+  ]
+}

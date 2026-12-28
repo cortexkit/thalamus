@@ -1,0 +1,25 @@
+{
+  "ask": true,
+  "basis": "87fcbb80cb1577d9c4ada367adace460d1d9e7527c75df2ddcb42b69fcbc0f73",
+  "current": {
+    "model": "claude-opus-5-5",
+    "provider": "claude",
+    "variant": "high"
+  },
+  "model": {
+    "model": "claude-opus-5-5",
+    "provider": "claude",
+    "variant": "low"
+  },
+  "next_run": [
+    {
+      "code": "cache_lost"
+    }
+  ],
+  "next_step": [
+    {
+      "code": "cache_lost"
+    }
+  ],
+  "run_id": "run_033580e53a931da57138b880"
+}

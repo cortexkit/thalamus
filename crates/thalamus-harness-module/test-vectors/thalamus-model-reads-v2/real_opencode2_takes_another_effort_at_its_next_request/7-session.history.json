@@ -1,0 +1,93 @@
+{
+  "history_version": 0,
+  "incarnation": "inc_957235f11f89439e88041830c63dbaad",
+  "messages": [
+    {
+      "mid": "msg_2be31763f00131WwCNaO3xGJLL",
+      "ordinal": 1,
+      "row": {
+        "parts": [
+          {
+            "part": "0",
+            "text": "CALL_TOOL:bash, then answer.",
+            "type": "text"
+          }
+        ],
+        "role": "user",
+        "sender": "prefrontal-core",
+        "text": "CALL_TOOL:bash, then answer."
+      },
+      "written_at": 1798487242365
+    },
+    {
+      "mid": "msg_2be3177b5001Deg2syCA137JNM",
+      "ordinal": 2,
+      "row": {
+        "parts": [],
+        "role": "model-switched",
+        "text": ""
+      },
+      "written_at": 1798487242677
+    },
+    {
+      "mid": "msg_2be317695001C3kaqK4zvT74Nc",
+      "ordinal": 3,
+      "row": {
+        "model": "claude/claude-opus-5-5",
+        "output_refs": {
+          "count": 0,
+          "dialect": "rich-ui/1",
+          "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "mid": "msg_2be317695001C3kaqK4zvT74Nc",
+          "set_id": "empty-reply:msg_2be317695001C3kaqK4zvT74Nc"
+        },
+        "parts": [
+          {
+            "arguments": "{\"command\":\"printf PROBE_TOOL\",\"description\":\"Print a probe marker\"}",
+            "call_key": "msg_2be317695001C3kaqK4zvT74Nc/toolu_probe_1",
+            "finished_at": 1798487242846,
+            "name": "bash",
+            "part": "0",
+            "schema_pin": "tp1:bash:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1",
+            "started_at": 1798487242818,
+            "tool_call_id": "toolu_probe_1",
+            "type": "tool_call"
+          },
+          {
+            "content": "FAKE_TOOL_RAN",
+            "part": "0",
+            "tool_call_id": "toolu_probe_1",
+            "type": "tool_result"
+          }
+        ],
+        "role": "assistant",
+        "text": ""
+      },
+      "written_at": 1798487242549
+    },
+    {
+      "mid": "msg_2be31786d001zQtJRAQ8HbdxRq",
+      "ordinal": 4,
+      "row": {
+        "model": "claude/claude-opus-5-5",
+        "output_refs": {
+          "count": 0,
+          "dialect": "rich-ui/1",
+          "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "mid": "msg_2be31786d001zQtJRAQ8HbdxRq",
+          "set_id": "empty-reply:msg_2be31786d001zQtJRAQ8HbdxRq"
+        },
+        "parts": [
+          {
+            "part": "0",
+            "text": "PROBE_DONE",
+            "type": "text"
+          }
+        ],
+        "role": "assistant",
+        "text": "PROBE_DONE"
+      },
+      "written_at": 1798487242933
+    }
+  ]
+}

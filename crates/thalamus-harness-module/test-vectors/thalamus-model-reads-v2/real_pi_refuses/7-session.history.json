@@ -1,0 +1,187 @@
+{
+  "history_version": 0,
+  "incarnation": "inc_06cfae99e9b4424ebf16ac5ca7f8497e",
+  "messages": [
+    {
+      "mid": "f517b8b3",
+      "ordinal": 2,
+      "row": {
+        "parts": [
+          {
+            "part": "0",
+            "text": "FIRST_CONTACT",
+            "type": "text"
+          }
+        ],
+        "role": "user",
+        "text": "FIRST_CONTACT"
+      },
+      "written_at": 1798487226364
+    },
+    {
+      "mid": "ea81dc41",
+      "ordinal": 3,
+      "row": {
+        "model": "probe",
+        "output_refs": {
+          "count": 0,
+          "dialect": "rich-ui/1",
+          "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "mid": "ea81dc41",
+          "set_id": "empty-reply:ea81dc41"
+        },
+        "parts": [
+          {
+            "part": "0",
+            "text": "PROBE_DONE",
+            "type": "text"
+          }
+        ],
+        "role": "assistant",
+        "text": "PROBE_DONE"
+      },
+      "written_at": 1798487226432
+    },
+    {
+      "mid": "00a3b6d2",
+      "ordinal": 4,
+      "row": {
+        "parts": [
+          {
+            "part": "0",
+            "text": "",
+            "type": "text"
+          }
+        ],
+        "role": "system",
+        "text": ""
+      },
+      "written_at": 1798487232348
+    },
+    {
+      "mid": "ed77fddb",
+      "ordinal": 5,
+      "row": {
+        "parts": [
+          {
+            "part": "0",
+            "text": "OTHER_MODEL_LIMIT TOOL_TURN HOLD_FIRST_REPLY",
+            "type": "text"
+          }
+        ],
+        "role": "user",
+        "sender": "prefrontal-core",
+        "text": "OTHER_MODEL_LIMIT TOOL_TURN HOLD_FIRST_REPLY"
+      },
+      "written_at": 1798487232349
+    },
+    {
+      "mid": "249b60b0",
+      "ordinal": 6,
+      "row": {
+        "live_id": "live-de6ae6d5-11ef-47f1-9efb-8bda9664fa9c",
+        "model": "probe",
+        "output_refs": {
+          "count": 0,
+          "dialect": "rich-ui/1",
+          "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "mid": "249b60b0",
+          "set_id": "empty-reply:249b60b0"
+        },
+        "parts": [
+          {
+            "arguments": "{\"command\":\"printf PROBE_TOOL\"}",
+            "call_key": "01a2be31-37ba-77cc-83b5-70546cab0762/249b60b0/call_probe_2",
+            "finished_at": 1798487232550,
+            "name": "bash",
+            "part": "0",
+            "schema_pin": "tp1:bash:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1",
+            "started_at": 1798487232547,
+            "tool_call_id": "call_probe_2",
+            "type": "tool_call"
+          }
+        ],
+        "role": "assistant",
+        "text": ""
+      },
+      "written_at": 1798487232530
+    },
+    {
+      "mid": "4b5ab5d7",
+      "ordinal": 7,
+      "row": {
+        "parts": [
+          {
+            "content": "FAKE_TOOL_RAN",
+            "part": "0",
+            "tool_call_id": "call_probe_2",
+            "type": "tool_result"
+          }
+        ],
+        "role": "toolResult",
+        "text": ""
+      },
+      "written_at": 1798487232558
+    },
+    {
+      "mid": "b458e216",
+      "ordinal": 8,
+      "row": {
+        "parts": [
+          {
+            "part": "0",
+            "text": "",
+            "type": "text"
+          }
+        ],
+        "role": "system",
+        "text": ""
+      },
+      "written_at": 1798487232563
+    },
+    {
+      "mid": "875ca62d",
+      "ordinal": 9,
+      "row": {
+        "model": "probe-alt",
+        "output_refs": {
+          "count": 0,
+          "dialect": "rich-ui/1",
+          "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "mid": "875ca62d",
+          "set_id": "empty-reply:875ca62d"
+        },
+        "parts": [],
+        "role": "assistant",
+        "text": ""
+      },
+      "written_at": 1798487232666
+    },
+    {
+      "mid": "e9e0b7cd",
+      "ordinal": 10,
+      "row": {
+        "live_id": "live-b706bedd-3d70-40aa-ae6c-f21c4a34768e",
+        "model": "probe",
+        "output_refs": {
+          "count": 0,
+          "dialect": "rich-ui/1",
+          "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "mid": "e9e0b7cd",
+          "set_id": "empty-reply:e9e0b7cd"
+        },
+        "parts": [
+          {
+            "part": "0",
+            "text": "PROBE_DONE",
+            "type": "text"
+          }
+        ],
+        "role": "assistant",
+        "text": "PROBE_DONE"
+      },
+      "written_at": 1798487234724
+    }
+  ],
+  "older": "eyJzZXNzaW9uIjoiMzU0OTNjMmNhZTZiYWMzZGFlZWM4YTU1Y2UwNWNhOWUiLCJoaXN0b3J5X3ZlcnNpb24iOjAsImZvcndhcmQiOmZhbHNlLCJhdCI6MiwiYW5jaG9yIjp7Im9yZGluYWwiOjIsIm1pZCI6ImY1MTdiOGIzIiwiZGlnZXN0IjoiZDE2YzQ3MjlkN2MwYWVlNzdjOTk4NmJlMWVmNDZkYTU4MTY0NzY5OWE2OGJkN2IwMWViNzJmYWJmNDFlYzYxNSJ9fQ"
+}

@@ -1,0 +1,33 @@
+{
+  "final_step_finish_reason": "stop",
+  "finish": "stop",
+  "state": "completed",
+  "undelivered_steers": [],
+  "usage": {
+    "by_model": [
+      {
+        "cached_input_tokens": 3,
+        "input_tokens": 20,
+        "model": "antigravity-gemini-4-neon",
+        "output_tokens": 5,
+        "provider": "google",
+        "steps": 1,
+        "unreported_steps": 0
+      },
+      {
+        "cached_input_tokens": 3,
+        "input_tokens": 20,
+        "model": "antigravity-gemini-4-hydrogen",
+        "output_tokens": 5,
+        "provider": "google",
+        "steps": 1,
+        "unreported_steps": 0
+      }
+    ],
+    "cached_input_tokens": 6,
+    "input_tokens": 40,
+    "output_tokens": 10,
+    "steps": 2,
+    "unreported_steps": 0
+  }
+}
