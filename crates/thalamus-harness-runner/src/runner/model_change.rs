@@ -1281,6 +1281,10 @@ impl Runner {
             tx.put_run_state(&run.run_id, &run)?;
             tx.put_session(&session, self.now())
         })?;
+        // The store now holds the new model and the ID of its account reservation.
+        // The host still awaits permission to send that model its first request.
+        #[cfg(feature = "runner-crash-hooks")]
+        super::crash_hook::reached("ModelChangeRecorded");
         Ok(ModelRequest::Provisional)
     }
 

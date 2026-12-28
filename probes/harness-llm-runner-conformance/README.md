@@ -10,7 +10,7 @@ that the module and its private daemon start.
 
 This is a separate workspace with its own lockfile, so the kit and its fixtures never
 enter the production dependency graph. It pins the same runner contract as the
-production workspace (`cortexkit-role-llm-runner = 0.10.43`) and consumes
+production workspace and consumes
 `thalamus-harness-module` by path with its test-only `test-support` and
 `runner-crash-hooks` features. The `ck-thalamus-harness` it runs is built from the
 module's own `src/main.rs`, not a stand-in wire server.
@@ -46,6 +46,12 @@ OpenCode itself would do to a session (type a turn, undo history, list the comma
 menu), the adapter makes native calls through the shared server's holder (the module's
 own process that keeps the server running), with a read-only grant for reads and a
 private test grant for writes (`tests/support/native.rs`).
+
+For `mid_run_model_restart_keeps_the_durable_choice`, the OpenCode 2 adapter stops the
+runner after it saves the new model and its account admission, but before OpenCode sends
+the first request to that model. The same daemon starts the replacement runner. The kit
+checks the requests received by the model and the admission IDs received by the router.
+The Pi and Claude Code adapters do not stage this stop.
 
 ### Pi
 

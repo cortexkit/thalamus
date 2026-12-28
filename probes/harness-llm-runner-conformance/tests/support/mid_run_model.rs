@@ -18,13 +18,13 @@ use std::{
     time::Duration,
 };
 
-const RESTART: &str = "mid_run_model_restart_keeps_the_durable_choice";
+pub(super) const RESTART: &str = "mid_run_model_restart_keeps_the_durable_choice";
 const FREE: &str = "mid_run_model_no_cost_means_no_question";
 const ORIGINAL_EFFORT: &str = "medium";
 const NEW_EFFORT: &str = "high";
 
 pub(crate) fn case_enabled(case: &str) -> bool {
-    case.starts_with("mid_run_model_") && case != RESTART
+    case.starts_with("mid_run_model_")
 }
 
 pub(super) fn session_enabled(session: &str) -> bool {
@@ -213,13 +213,19 @@ pub(super) fn fixture(
     Ok(Some(fixture))
 }
 
-pub(super) fn stage(
+pub(super) async fn stage(
     subject: &Subject,
     session: &str,
     model: &PlanModel,
     stage: Stage,
 ) -> Result<bool, HarnessError> {
     match stage {
+        Stage::StopBeforeRequest | Stage::AwaitStop => {
+            if subject.host != super::Host::OpenCode2 {
+                return Ok(false);
+            }
+            stop_before_request(subject, stage).await
+        }
         Stage::WaitForAccount
         | Stage::RefuseAdmission
         | Stage::HoldAdmission
@@ -238,6 +244,40 @@ pub(super) fn stage(
         }
         _ => Ok(false),
     }
+}
+
+/// Verify that the stopped runner belongs to this case's daemon and state folder.
+/// Keep the OpenCode server running for the replacement runner to reuse.
+async fn stop_before_request(subject: &Subject, stage: Stage) -> Result<bool, HarnessError> {
+    use super::{crash, held_restart, Instance};
+    const POINT: &str = "ModelChangeRecorded";
+    let state = subject
+        .instances
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(std::sync::Weak::upgrade)
+        .find(|state| {
+            state.data.ends_with(Path::new(RESTART).join("data"))
+                && state.daemon.lock().unwrap().is_some()
+        })
+        .ok_or_else(|| error("no daemon for the model-change restart"))?;
+    let root = state.data.parent().unwrap().to_owned();
+    let dir = root.join("crash");
+    if stage == Stage::StopBeforeRequest {
+        crash::arm(&dir, POINT)?;
+    } else {
+        let pid = crash::reached(&dir, POINT).await?;
+        let daemon = state.hold_daemon()?;
+        let cut = held_restart::Cut::observe(&root, &pid, &daemon)?;
+        crash::signal(&pid, libc::SIGKILL)?;
+        cut.wait_killed().await?;
+        subject.held_restarts.hold(held_restart::Held {
+            instance: Instance { root, state },
+            cut,
+        });
+    }
+    Ok(true)
 }
 
 impl Boundary {
@@ -699,10 +739,10 @@ mod tests {
     }
 
     #[test]
-    fn mid_run_model_activation_excludes_other_cases_and_restart() {
+    fn mid_run_model_activation_includes_restart_but_excludes_other_cases() {
         assert!(case_enabled("mid_run_model_answers_on_the_next_step"));
         assert!(!case_enabled("role_describe_shape"));
-        assert!(!case_enabled(RESTART));
+        assert!(case_enabled(RESTART));
         assert!(needs_pi_routing(
             "mid_run_model_waiting_run_starts_with_the_new_model"
         ));

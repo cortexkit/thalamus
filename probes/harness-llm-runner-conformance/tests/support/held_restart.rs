@@ -144,7 +144,7 @@ pub(super) struct Held {
 }
 
 /// The daemons held for their roots' restarts. Dropping it (with the rig) resumes and
-/// stops each one through its instance's `Drop`.
+/// stops each one when the last handle to its instance state is dropped.
 #[derive(Default)]
 pub(super) struct HeldRestarts(Mutex<Vec<Held>>);
 

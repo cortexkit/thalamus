@@ -510,9 +510,11 @@ impl InstanceState {
     }
 }
 
-impl Drop for Instance {
+// The model-change restart case drops its original handle before asking for the
+// replacement. The held restart owns the same daemon until then.
+impl Drop for InstanceState {
     fn drop(&mut self) {
-        self.state.stop(true);
+        self.stop(true);
     }
 }
 
@@ -1626,7 +1628,7 @@ impl LlmRunnerSubject for Subject {
         model: &cortexkit_role_llm_runner::head_selection::PlanModel,
         stage: cortexkit_role_llm_runner_conformance::MidRunModelStage,
     ) -> Result<bool, HarnessError> {
-        mid_run_model::stage(self, session, model, stage)
+        mid_run_model::stage(self, session, model, stage).await
     }
 
     async fn mid_run_model_ingress(
@@ -1680,8 +1682,10 @@ impl LlmRunnerSubject for Subject {
 
     fn host_survives_restart(&self) -> bool {
         self.host == Host::OpenCode2
-            && (self.current_case.lock().unwrap().as_str() == "plan_mid_run_apply_restart"
-                || std::env::var("KIT_RESTART_SURVIVAL").is_ok_and(|value| value == "1"))
+            && (matches!(
+                self.current_case.lock().unwrap().as_str(),
+                "plan_mid_run_apply_restart" | mid_run_model::RESTART
+            ) || std::env::var("KIT_RESTART_SURVIVAL").is_ok_and(|value| value == "1"))
     }
 
     fn host_runs_step_tool_calls_concurrently(&self) -> bool {
