@@ -5,6 +5,7 @@ use super::{registration::Claims, *};
 use crate::scope_epochs::{Describe, Described, NoAnswer};
 use std::sync::atomic::{AtomicBool, Ordering};
 use subc_protocol::{
+    scope::ScopeStatus,
     session::{ModuleControlRequestFromModule, ModuleControlResponseToModule},
     ModuleHelloAckBody, Principal,
 };
@@ -54,14 +55,17 @@ impl Describe for Asker {
         }
         match serde_json::from_slice(&reply.body) {
             Ok(ModuleControlResponseToModule::ScopeDescribe {
+                status,
                 scope,
                 owner_synced,
                 owner_configured,
                 ..
             }) => Ok(Described {
                 // The daemon sends the stamp only of a live scope.
-                live: scope,
+                live: scope.filter(|_| status == ScopeStatus::Live),
                 owner_synced: owner_synced || !owner_configured,
+                owner_configured,
+                gone: status == ScopeStatus::NotLive && (owner_synced || !owner_configured),
             }),
             _ => Err(NoAnswer::Failed),
         }
@@ -127,19 +131,29 @@ mod tests {
 
         // An owner that the daemon's settings don't name never registers its scopes, so nobody
         // waits for it.
-        for (status, synced, configured, over) in [
-            ("ended", true, true, true),
-            ("not_live", false, true, false),
-            ("not_live", false, false, true),
+        for (status, synced, configured, over, gone) in [
+            ("ended", true, true, true, false),
+            ("ended", false, false, true, false),
+            ("not_live", false, true, false, false),
+            ("not_live", true, true, true, true),
+            ("not_live", false, false, true, true),
         ] {
             let reply = reply(status, Value::Null, synced, configured);
             let (_, answer) = answered(FrameType::Response, reply).await;
             let expected = Described {
                 live: None,
                 owner_synced: over,
+                owner_configured: configured,
+                gone,
             };
             assert_eq!(answer, Ok(expected), "{status}, configured: {configured}");
         }
+        let (_, unknown) = answered(
+            FrameType::Response,
+            reply("unknown", Value::Null, true, true),
+        )
+        .await;
+        assert_eq!(unknown, Err(NoAnswer::Failed));
         let refusal = json!({"code": "backend_error", "message": "no"});
         let (_, answer) = answered(FrameType::Error, refusal).await;
         assert_eq!(answer, Err(NoAnswer::Failed));

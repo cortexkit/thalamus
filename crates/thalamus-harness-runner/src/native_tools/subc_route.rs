@@ -342,6 +342,7 @@ pub(super) fn provider_modules(catalog: &Value) -> Result<Vec<String>, Outcome> 
 
 struct Transport {
     module_id: String,
+    scope_epoch: u64,
     consumer: Arc<subc_client_rs::SubcConsumer>,
     handle: subc_client_rs::RouteHandle,
     closed: Arc<std::sync::atomic::AtomicBool>,
@@ -399,6 +400,10 @@ impl Drop for CancelOnDrop {
 
 #[async_trait]
 impl Route for Transport {
+    fn scope_epoch(&self) -> Option<u64> {
+        Some(self.scope_epoch)
+    }
+
     fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
     }
@@ -654,6 +659,7 @@ pub(super) async fn open(
             consumer,
             handle,
             module_id.to_owned(),
+            scope.epoch,
             consumer_capabilities.contains(&TOOL_RESULT_V1_CAPABILITY),
         )
     })
@@ -719,6 +725,7 @@ fn start(
     consumer: Arc<subc_client_rs::SubcConsumer>,
     handle: subc_client_rs::RouteHandle,
     module_id: String,
+    scope_epoch: u64,
     tool_result_v1: bool,
 ) -> Result<OpenedRoute, Outcome> {
     let mut events = consumer.push_events(&handle).map_err(call_failure)?;
@@ -754,6 +761,7 @@ fn start(
         route: Arc::new(Transport {
             tool_result_v1,
             module_id,
+            scope_epoch,
             consumer,
             handle,
             closed,

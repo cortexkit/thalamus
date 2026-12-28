@@ -46,6 +46,8 @@ async fn start_with_an_old_handoff(follows_folder: bool, changed: bool, queued: 
         answer: Mutex::new(Ok(Described {
             live: route.stamp.clone(),
             owner_synced: true,
+            owner_configured: true,
+            gone: false,
         })),
         questions: AtomicUsize::new(0),
     });
@@ -84,6 +86,8 @@ async fn start_with_an_old_handoff(follows_folder: bool, changed: bool, queued: 
     *daemon.answer.lock().unwrap() = Ok(Described {
         live: route.stamp.clone(),
         owner_synced: true,
+        owner_configured: true,
+        gone: false,
     });
 
     f.host.answer(&f.host.only(), "old turn finished");
@@ -184,6 +188,8 @@ async fn follows_folder_keeps_the_newest_epoch_and_uses_it_while_the_owner_is_si
         Ok(Described {
             live: Some(stamp),
             owner_synced: true,
+            owner_configured: true,
+            gone: false,
         })
     };
     let daemon = Arc::new(Daemon {
@@ -234,6 +240,8 @@ async fn follows_folder_keeps_the_newest_epoch_and_uses_it_while_the_owner_is_si
     *daemon.answer.lock().unwrap() = Ok(Described {
         live: None,
         owner_synced: true,
+        owner_configured: true,
+        gone: false,
     });
     assert_eq!(
         f.runner
@@ -307,6 +315,8 @@ async fn follows_folder_checks_queued_send_at_its_own_run_boundary_not_during_th
         answer: Mutex::new(Ok(Described {
             live: route.stamp.clone(),
             owner_synced: true,
+            owner_configured: true,
+            gone: false,
         })),
         questions: AtomicUsize::new(0),
     });
@@ -329,6 +339,8 @@ async fn follows_folder_checks_queued_send_at_its_own_run_boundary_not_during_th
     *daemon.answer.lock().unwrap() = Ok(Described {
         live: route.stamp.clone(),
         owner_synced: true,
+        owner_configured: true,
+        gone: false,
     });
 
     f.observe(&reference).await;

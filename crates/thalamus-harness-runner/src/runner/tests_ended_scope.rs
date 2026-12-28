@@ -67,6 +67,8 @@ impl Describe for Daemon {
         Ok(Described {
             live: (stamp.scope_epoch > 0).then_some(stamp),
             owner_synced: self.owner_synced.load(SeqCst),
+            owner_configured: true,
+            gone: false,
         })
     }
 }
@@ -312,6 +314,125 @@ async fn a_later_epoch_that_stands_for_other_work_isnt_followed() {
         );
         assert_eq!(chat.questions(), 1, "{what}");
     }
+}
+
+#[tokio::test]
+async fn legacy_late_result_scope_describe_requires_one_configured_chat_owner() {
+    use crate::scope_epochs::LegacyScope;
+
+    struct Answers(Result<Described, NoAnswer>, Result<Described, NoAnswer>);
+    #[async_trait::async_trait]
+    impl Describe for Answers {
+        async fn describe(&self, owner: &Principal, _: &str) -> Result<Described, NoAnswer> {
+            match owner {
+                Principal::Reserved { module_id } if module_id == "prefrontal" => self.0.clone(),
+                Principal::Reserved { module_id } if module_id == "prefrontal-core" => {
+                    self.1.clone()
+                }
+                _ => panic!("the wrong owner was asked"),
+            }
+        }
+    }
+
+    let chat = chat().await;
+    chat.f
+        .runner
+        .store
+        .write(&chat.session, |tx| {
+            let mut session: SessionRecord = tx.session()?.unwrap();
+            session.launch.agent = Some("agent-a".into());
+            tx.put_session(&session, FAILED_AT)
+        })
+        .unwrap();
+    let scope = chat
+        .f
+        .runner
+        .session(&chat.session)
+        .unwrap()
+        .unwrap()
+        .launch
+        .scope
+        .unwrap();
+    let mut stamp = chat.owner.stamp.clone().unwrap();
+    stamp.owner = Principal::Reserved {
+        module_id: "prefrontal".into(),
+    };
+    stamp.scope_epoch = scope.epoch + 2;
+    stamp.attributes.agent_id = Some("agent-a".into());
+    let live = |stamp| {
+        Ok(Described {
+            live: Some(stamp),
+            owner_synced: true,
+            owner_configured: true,
+            gone: false,
+        })
+    };
+    let absent = |owner_configured, owner_synced, gone| {
+        Ok(Described {
+            live: None,
+            owner_configured,
+            owner_synced,
+            gone,
+        })
+    };
+    let unconfigured = absent(false, true, true);
+    let ended = absent(true, true, false);
+    let ended_old = absent(false, true, false);
+    let unsynced = absent(true, false, false);
+    let gone = absent(true, true, true);
+    let epochs = &chat.daemon.epochs;
+    let mut reused = stamp.clone();
+    reused.attributes.agent_id = Some("different-agent".into());
+    let mut flow = stamp.clone();
+    flow.attributes.flow_id = Some("flow".into());
+    let mut run = stamp.clone();
+    run.attributes.run_id = Some("run".into());
+    let mut former_name = stamp.clone();
+    former_name.owner = Principal::Reserved {
+        module_id: "prefrontal-core".into(),
+    };
+    for (answer, old_alias, expected) in [
+        (
+            live(stamp.clone()),
+            unconfigured.clone(),
+            LegacyScope::Confirmed(stamp.scope_epoch),
+        ),
+        (
+            unconfigured.clone(),
+            live(former_name),
+            LegacyScope::Confirmed(stamp.scope_epoch),
+        ),
+        (live(stamp.clone()), ended.clone(), LegacyScope::Pending),
+        (live(reused), unconfigured.clone(), LegacyScope::Rejected),
+        (live(flow), unconfigured.clone(), LegacyScope::Rejected),
+        (live(run), unconfigured.clone(), LegacyScope::Rejected),
+        (gone.clone(), unconfigured.clone(), LegacyScope::Rejected),
+        (
+            unconfigured.clone(),
+            unconfigured.clone(),
+            LegacyScope::Rejected,
+        ),
+        (gone, unsynced.clone(), LegacyScope::Pending),
+        (ended, unconfigured.clone(), LegacyScope::Pending),
+        (unsynced, ended_old.clone(), LegacyScope::Pending),
+        (Err(NoAnswer::Failed), ended_old, LegacyScope::Pending),
+        (
+            Err(NoAnswer::Failed),
+            unconfigured.clone(),
+            LegacyScope::Pending,
+        ),
+    ] {
+        epochs.ask_through(Arc::new(Answers(answer, old_alias)));
+        assert_eq!(
+            epochs.legacy_late_scope(&chat.session, &scope).await,
+            expected
+        );
+    }
+    epochs.ask_through(Arc::new(Answers(live(stamp), unconfigured)));
+    assert_eq!(
+        epochs.legacy_late_scope("no root chat", &scope).await,
+        LegacyScope::Pending
+    );
 }
 
 #[tokio::test(start_paused = true)]

@@ -65,6 +65,17 @@ impl Retirement {
         };
         let runner = &self.f.runner;
         assert!(runner.record_tool_call(&self.reference, &record).unwrap());
+        self.f
+            .store
+            .with_conn_fenced(|tx| {
+                tx.execute(
+                    "INSERT INTO harness_runner_late_dispatch_epoch
+                     (session_ref,call_key,provider,provider_key,incarnation,dispatches,scope_epoch)
+                     VALUES (?1,?2,?3,?2,'original',1,?4)",
+                    rusqlite::params![self.reference, key, PROVIDER, scope.epoch.to_string()],
+                )
+            })
+            .unwrap();
         if yielded {
             let handed_back = HandedBack {
                 call: cortexkit_role_llm_runner::call_yield::YieldedCall::new(
@@ -73,6 +84,7 @@ impl Retirement {
                 ),
                 provider: PROVIDER.into(),
                 tool: record.tool,
+                dispatch_epoch: Some(scope.epoch),
                 scope,
             };
             let interim = json!({"outcome":"completed","result":{"content":[]}});

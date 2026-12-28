@@ -786,7 +786,7 @@ impl Runner {
     ) -> Result<(), Error> {
         let calls = self
             .store
-            .snapshot(session_ref, |tx| tx.awaited_at_retirement())?;
+            .snapshot(session_ref, |tx| tx.awaited_at_retirement(&self.ledger))?;
         if !calls.is_empty() {
             self.session_io(
                 session_ref,

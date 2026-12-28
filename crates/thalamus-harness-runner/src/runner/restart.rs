@@ -1729,6 +1729,7 @@ fn indeterminate_calls(
                     provider: call.provider.clone(),
                     tool: call.tool.clone(),
                     scope,
+                    dispatch_epoch: tx.late_dispatch_epoch(&call)?,
                 };
                 let interim = json!(crate::native_tools::Outcome::unknown(
                     "restart",

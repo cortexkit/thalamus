@@ -41,6 +41,10 @@ fn waiting_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WaitingNotice> 
                     Box::new(e),
                 )
             })?,
+            dispatch_epoch: row
+                .get::<_, Option<String>>(8)?
+                .map(|_| super::tool_call_records::dispatch_epoch_from_row(row, 8))
+                .transpose()?,
         },
     })
 }
@@ -173,13 +177,17 @@ impl Store {
     pub(crate) fn waiting_notices(&self) -> Result<Vec<WaitingNotice>, Error> {
         Ok(self.db.with_read(|connection| {
             let mut query = connection.prepare(
-                "SELECT y.session_ref,y.call_key,y.provider,y.provider_key,y.carrier,y.tool,y.scope,f.result_format
+                "SELECT y.session_ref,y.call_key,y.provider,y.provider_key,y.carrier,y.tool,y.scope,f.result_format,e.scope_epoch
                  FROM harness_runner_yielded_call y
                  LEFT JOIN harness_runner_tool_call c
-                   ON c.session_ref=y.session_ref AND c.call_key=y.call_key AND c.provider_key=y.provider_key
+                   ON c.session_ref=y.session_ref AND c.call_key=y.call_key
+                   AND c.provider=y.provider AND c.provider_key=y.provider_key
                  LEFT JOIN harness_runner_tool_result f
                    ON f.session_ref=c.session_ref AND f.call_key=c.call_key AND f.provider_key=c.provider_key
                    AND f.incarnation=c.incarnation AND f.dispatches=c.dispatches
+                 LEFT JOIN harness_runner_late_dispatch_epoch e
+                   ON e.session_ref=c.session_ref AND e.call_key=c.call_key AND e.provider=c.provider
+                   AND e.provider_key=c.provider_key AND e.incarnation=c.incarnation AND e.dispatches=c.dispatches
                  WHERE y.noticed_at IS NULL ORDER BY y.session_ref,y.call_key",
             )?;
             let rows = query.query_map([], waiting_from_row)?.collect();

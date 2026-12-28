@@ -579,6 +579,7 @@ fn handed_back(key: &str) -> crate::native_tools::HandedBack {
             json!({"owner": "reserved:prefrontal-core", "ref": "scope", "epoch": 1}),
         )
         .unwrap(),
+        dispatch_epoch: None,
     }
 }
 

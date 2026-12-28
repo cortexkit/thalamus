@@ -877,7 +877,7 @@ impl HeadTools {
         runner.plan_call_dispatched(&reference, &key);
         tokio::spawn(async move {
             let (late_published, late_ready) = tokio::sync::watch::channel(false);
-            let dispatch = |module: &str, pin: &str, _format| {
+            let dispatch = |module: &str, pin: &str, _format, _epoch| {
                 transport
                     .record_call_dispatch(&reference, &key, module, pin)
                     .map_err(|_| ())

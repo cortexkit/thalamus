@@ -323,7 +323,12 @@ fn late_source_of(
         .launch
         .scope
         .as_ref()
-        .filter(|_| !use_sent_scope)
+        .filter(|scope| {
+            !use_sent_scope
+                && scope.scope_ref == sent_under.scope_ref
+                && crate::module_identity::same_principal(&scope.owner, &sent_under.owner)
+                && scope.epoch >= sent_under.epoch
+        })
         .cloned()
         .unwrap_or_else(|| sent_under.clone());
     Some(Arc::new(RouteSource::opening(
@@ -473,13 +478,22 @@ struct Sending {
     /// For a call sent again: the key it was last sent under, and the scope it was sent
     /// under. A result the provider stored for that sending before this one goes out is
     /// used instead.
-    prior: Option<(String, SessionScope, Format)>,
+    prior: Option<PriorSending>,
     cancelled: Arc<Mutex<bool>>,
     loop_ticket: Option<super::loops::Ticket>,
     remote: Option<(String, cortexkit_role_llm_runner::tool_routes::ToolRoute)>,
     pure: bool,
     /// The hooks that the call's result passes.
     hooks: ResultHooks,
+}
+
+struct PriorSending {
+    key: String,
+    scope: SessionScope,
+    format: Format,
+    dispatch_epoch: Option<u64>,
+    // Keep the earlier attempt registered until the last check before redispatch.
+    _waiter: Option<crate::native_tools::LateWaiter>,
 }
 
 impl Sending {
@@ -1205,14 +1219,19 @@ impl HeadTools {
             // Filled by the check below, which runs while the lane is polled and can't wait
             // for the result's hooks.
             let prior_result = Mutex::new(None);
-            let dispatch = |module: &str, pin: &str, format: Format| -> Result<(), ()> {
-                if let Some((prior_key, scope, prior_format)) = &sent.prior {
-                    if let Some(result) =
-                        stored_late_result(&ledger, module, prior_key, scope, carrier)
-                    {
+            let dispatch = |module: &str, pin: &str, format: Format, epoch| -> Result<(), ()> {
+                if let Some(prior) = &sent.prior {
+                    if let Some(result) = stored_late_result(
+                        &ledger,
+                        module,
+                        &prior.key,
+                        &prior.scope,
+                        carrier,
+                        prior.dispatch_epoch,
+                    ) {
                         // The provider kept the earlier sending's result after all: it is
                         // the call's outcome, and the call isn't sent again.
-                        *prior_result.lock().unwrap() = Some((result, *prior_format));
+                        *prior_result.lock().unwrap() = Some((result, prior.format));
                         return Err(());
                     }
                 }
@@ -1223,6 +1242,7 @@ impl HeadTools {
                         (module, pin),
                         (&sent.incarnation, sent.dispatches, &sent.provider_key),
                         format,
+                        epoch,
                     )
                     .map_err(|_| ())
             };
@@ -1903,10 +1923,44 @@ impl HeadTools {
         let Some(handle) = session.host.clone() else {
             return Resend::Impossible(settled);
         };
-        if let Some(source) = late_source(&self.runner, reference, &record.provider, &scope, false)
+        let Ok(dispatch_epoch) = self.runner.late_dispatch_epoch(reference, record) else {
+            return Resend::Later;
+        };
+        let prior_waiter = if let Some(source) =
+            late_source(&self.runner, reference, &record.provider, &scope, false)
         {
+            let check_by = Instant::now() + LATE_CHECK;
+            let waiter = late_waiter(
+                &self.ledger,
+                &record.provider,
+                &record.provider_key,
+                source.clone(),
+                &scope,
+                dispatch_epoch,
+                self.carrier,
+            );
             read_late_once(&self.ledger, &record.provider, source, LATE_CHECK).await;
-        }
+            if dispatch_epoch.is_none() {
+                // The feed may finish reading through another chat before describe answers.
+                // Keep this waiter registered long enough to take that answer.
+                let _ = tokio::time::timeout_at(check_by, async {
+                    while crate::native_tools::legacy_late_proof(
+                        &self.ledger,
+                        &record.provider,
+                        &record.provider_key,
+                        &scope,
+                        self.carrier,
+                    ) == crate::scope_epochs::LegacyScope::Pending
+                    {
+                        waiter.woken().await;
+                    }
+                })
+                .await;
+            }
+            Some(waiter)
+        } else {
+            None
+        };
         let prior_format = self.runner.result_dispatch_format(reference, record);
         let hooks = self.runner.result_hooks(reference, &record.call_key);
         if let Some(result) = stored_late_result(
@@ -1915,6 +1969,7 @@ impl HeadTools {
             &record.provider_key,
             &scope,
             self.carrier,
+            dispatch_epoch,
         ) {
             let policy = Policy::with(
                 prior_format,
@@ -1943,6 +1998,20 @@ impl HeadTools {
                 }
                 _ => Resend::MovedOn,
             };
+        }
+        if dispatch_epoch.is_none()
+            && !matches!(
+                crate::native_tools::legacy_late_proof(
+                    &self.ledger,
+                    &record.provider,
+                    &record.provider_key,
+                    &scope,
+                    self.carrier,
+                ),
+                crate::scope_epochs::LegacyScope::Confirmed(_)
+            )
+        {
+            return Resend::Later;
         }
         let Ok((lane, _)) = self.lane(reference, &handle.native_id.0).await else {
             return Resend::Later;
@@ -1988,7 +2057,13 @@ impl HeadTools {
                 incarnation: self.incarnation.clone(),
                 dispatches: record.dispatches + 1,
                 deadline: Instant::now() + Duration::from_millis(deadline_ms),
-                prior: Some((record.provider_key.clone(), scope, prior_format)),
+                prior: Some(PriorSending {
+                    key: record.provider_key.clone(),
+                    scope,
+                    format: prior_format,
+                    dispatch_epoch,
+                    _waiter: prior_waiter,
+                }),
                 cancelled,
                 loop_ticket: None,
                 remote: record
@@ -2431,6 +2506,7 @@ pub async fn await_late(
     };
     tokio::pin!(overdue);
     let scope = serde_json::from_str::<SessionScope>(&record.scope).ok();
+    let dispatch_epoch = runner.late_dispatch_epoch(&reference, &record);
     let source = scope
         .as_ref()
         .and_then(|scope| late_source(&runner, &reference, &record.provider, scope, kept));
@@ -2447,6 +2523,7 @@ pub async fn await_late(
             &record.provider_key,
             scope,
             carrier,
+            *dispatch_epoch.as_ref().ok()?,
         )
     };
     let local = if kept {
@@ -2455,6 +2532,10 @@ pub async fn await_late(
         None
     };
     let result = match (scope, source) {
+        _ if dispatch_epoch.is_err() => Some(TerminalReply::status(Outcome::unknown(
+            "late_dispatch_proof_unavailable",
+            Value::Null,
+        ))),
         _ if local.is_some() => local,
         _ if matches!(
             recovery,
@@ -2466,8 +2547,19 @@ pub async fn await_late(
             None
         }
         (Some(scope), Some(source)) => {
-            let waiter = late_waiter(&ledger, &record.provider, &record.provider_key, source);
-            let _place = held_place(&runner, &ledger, &reference, &record, &scope, carrier);
+            let exact = dispatch_epoch.as_ref().ok().copied().flatten();
+            let waiter = late_waiter(
+                &ledger,
+                &record.provider,
+                &record.provider_key,
+                source,
+                &scope,
+                exact,
+                carrier,
+            );
+            let _place = held_place(
+                &runner, &ledger, &reference, &record, &scope, carrier, exact,
+            );
             loop {
                 if let Some(result) = stored(&scope) {
                     break Some(result);
@@ -2554,6 +2646,7 @@ fn held_place(
     record: &ToolCallRecord,
     scope: &SessionScope,
     carrier: &str,
+    dispatch_epoch: Option<u64>,
 ) -> Option<HeldPlace> {
     if !runner.held_call_is_releasable(reference, &record.call_key) {
         return None;
@@ -2569,6 +2662,7 @@ fn held_place(
             bind: session.session_bind().identity,
             scope: scope.clone(),
             carrier: carrier.to_owned(),
+            dispatch_epoch,
         },
     ))
 }
@@ -2585,6 +2679,9 @@ fn watch_recovered_late(
     let Ok(scope) = serde_json::from_str::<SessionScope>(&record.scope) else {
         return;
     };
+    let Ok(dispatch_epoch) = runner.late_dispatch_epoch(reference, record) else {
+        return;
+    };
     let session = runner.session(reference).ok().flatten();
     let source = session
         .as_ref()
@@ -2597,6 +2694,7 @@ fn watch_recovered_late(
         provider: record.provider.clone(),
         tool: record.tool.clone(),
         scope,
+        dispatch_epoch,
     };
     tokio::spawn(deliver_uncertain_notice(
         ledger.clone(),

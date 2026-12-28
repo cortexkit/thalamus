@@ -89,7 +89,15 @@ impl Rig {
 
     async fn read(&self) -> Vec<String> {
         let request = |body| self.feed.answer(body);
-        let page = pull_late(&self.ledger, PROVIDER, &self.health, request, |_| false).await;
+        let page = pull_late(
+            &self.ledger,
+            PROVIDER,
+            &self.health,
+            request,
+            |_| false,
+            |_| false,
+        )
+        .await;
         page.unwrap_or_else(|error| panic!("{error:?}")).keys
     }
 
@@ -177,6 +185,62 @@ async fn the_next_module_gets_an_unsettled_result_again() {
     rig.settled("hooked/1");
     rig.read().await;
     assert_eq!((rig.in_memory("hooked/1"), rig.cursor()), (0, Some(2)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_result_legacy_pin_follows_durable_notice_even_without_its_task() {
+    let rig = Rig::new();
+    let name = "plain/owed";
+    let store = rig.ledger.lock().unwrap().agent_data_store().clone();
+    store
+        .with_conn_fenced(|tx| {
+            tx.execute(
+                "INSERT INTO harness_runner_yielded_call
+         (session_ref,call_key,provider,provider_key,carrier,tool,scope,yielded_at)
+         VALUES ('chat','model-call',?1,?2,?3,'work','{}',1)",
+                rusqlite::params![PROVIDER, name, crate::MODULE_ID],
+            )
+        })
+        .unwrap();
+    rig.feed.give(name, Value::Null);
+    let _ = pull_late(
+        &rig.ledger,
+        PROVIDER,
+        &rig.health,
+        |body| rig.feed.answer(body),
+        |key| key == name,
+        |entry| entry["call_key"] == name,
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{error:?}"));
+    assert_eq!(
+        (rig.cursor(), rig.stored(name), rig.in_memory(name)),
+        (None, 0, 1)
+    );
+    rig.feed.give("plain/later", text("later answer"));
+    assert_eq!(rig.read().await, ["plain/later"]);
+    assert_eq!(
+        (rig.cursor(), rig.feed.asked().1, rig.in_memory(name)),
+        (None, None, 1)
+    );
+    store
+        .with_conn_fenced(|tx| {
+            tx.execute(
+                "DELETE FROM harness_runner_yielded_call WHERE session_ref='chat'",
+                [],
+            )
+        })
+        .unwrap();
+    rig.read().await;
+    assert_eq!(
+        (
+            rig.cursor(),
+            rig.feed.asked().1,
+            rig.stored(name),
+            rig.in_memory(name)
+        ),
+        (Some(2), Some(2), 1, 0)
+    );
 }
 
 /// When as much waits in memory as may, the feed is not read any further until something is

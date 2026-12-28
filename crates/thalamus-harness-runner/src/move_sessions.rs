@@ -156,6 +156,7 @@ pub const TABLES: &[(&str, Treatment, CarryTreatment, SnapshotTreatment)] = {
         ("harness_runner_tool_result", SessionRef, Ref, Keep),
         ("harness_runner_call_times", SessionRef, Ref, Keep),
         ("harness_runner_tool_call", SessionRef, Ref, Local),
+        ("harness_runner_late_dispatch_epoch", SessionRef, Ref, Local),
         ("harness_runner_pre_tool", SessionRef, Ref, Local),
         ("harness_runner_post_tool", SessionRef, Ref, Local),
         ("harness_runner_yielded_call", SessionRef, Ref, Local),

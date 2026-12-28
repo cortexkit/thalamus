@@ -422,7 +422,7 @@ async fn tool_result_dispatch_uses_the_frozen_catalog_and_the_bind_that_received
             .bind_v1
             .store(bind, std::sync::atomic::Ordering::SeqCst);
         let records = std::sync::Mutex::new(Vec::new());
-        let record = |provider: &str, pin: &str, format: Format| {
+        let record = |provider: &str, pin: &str, format: Format, _epoch| {
             assert_eq!(provider, "aft");
             records.lock().unwrap().push((
                 pin.to_owned(),

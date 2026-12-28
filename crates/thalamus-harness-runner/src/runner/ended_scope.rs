@@ -5,7 +5,7 @@
 use super::{RunRecord, Runner};
 use crate::{
     management::SessionScope,
-    scope_epochs::{LiveRun, Sessions},
+    scope_epochs::{describes_chat, LiveRun, Sessions},
 };
 use cortexkit_role_llm_runner::{run::RunError, send::REASON_START_REFUSED};
 use serde_json::json;
@@ -21,13 +21,29 @@ fn error() -> RunError {
 
 #[async_trait::async_trait]
 impl Sessions for Runner {
+    fn legacy_late_agent(&self, session: &str, scope: &SessionScope) -> Option<Option<String>> {
+        let (root, agent) = self
+            .store
+            .snapshot(session, |tx| {
+                tx.session_projection::<(Option<SessionScope>, Option<String>)>(&[
+                    "$.launch.scope",
+                    "$.launch.agent",
+                ])
+            })
+            .ok()
+            .flatten()?;
+        let root = root?;
+        (root.scope_ref == scope.scope_ref
+            && crate::module_identity::same_principal(&root.owner, &scope.owner))
+        .then_some(agent)
+    }
+
     fn later(&self, refused: &SessionScope, stamp: &ScopeStamp) -> Option<SessionScope> {
         let later = super::newer_scope(Some(refused), Some(stamp))
             .filter(|later| later.epoch > refused.epoch)?;
         // A session only starts under a scope that names neither a flow nor a run, so a stamp
         // that names one stands for other work than the recorded scope did.
-        let who = &stamp.attributes;
-        if who.flow_id.is_some() || who.run_id.is_some() {
+        if !describes_chat(stamp, None) {
             return None;
         }
         let sessions = match self.store.scope_sessions(refused) {
@@ -40,7 +56,7 @@ impl Sessions for Runner {
         };
         sessions
             .iter()
-            .all(|session| session.agent.is_none() || session.agent == who.agent_id)
+            .all(|session| describes_chat(stamp, session.agent.as_deref()))
             .then_some(later)
     }
 

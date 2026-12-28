@@ -304,6 +304,7 @@ async fn late_bus_wakes_do_not_probe_an_unknown_provider_during_backoff() {
     let waiter = feed.wait(
         "msg_1/call_1",
         provider.source_for("prefrontal-core", 2, "caller"),
+        None,
     );
     tokio::task::yield_now().await;
     assert_eq!(provider.opens(2), 1, "the waiter bypasses backoff");

@@ -289,6 +289,10 @@ pub trait Route: Send + Sync {
     fn is_closed(&self) -> bool {
         false
     }
+    /// The scope epoch of this route's successful open, not the one its caller first asked for.
+    fn scope_epoch(&self) -> Option<u64> {
+        None
+    }
 }
 pub struct OpenedRoute {
     pub route: Arc<dyn Route>,
@@ -391,6 +395,14 @@ impl FreezeError {
 }
 #[async_trait]
 pub trait Provider: Send + Sync {
+    /// Ask whether an old call's root chat still owns its scope, after its route fails to open.
+    async fn legacy_late_scope(
+        &self,
+        _bind: &subc_protocol::BindIdentity,
+        _scope: &crate::management::SessionScope,
+    ) -> crate::scope_epochs::LegacyScope {
+        crate::scope_epochs::LegacyScope::Pending
+    }
     async fn modules(&self) -> Result<Vec<String>, Outcome>;
     /// Whether the current watched listing includes this tool provider, if known.
     /// Idle late reads use it without starting or waiting for catalog discovery.
@@ -656,6 +668,9 @@ impl SubcProvider {
         result
     }
 }
+mod legacy_late_scope;
+use crate::scope_epochs::LegacyScope;
+use legacy_late_scope::LegacyWait;
 mod provider_wait;
 pub(crate) mod result_intake;
 pub(crate) mod saved_outputs;
@@ -752,6 +767,14 @@ fn bounded_as(outcome: Outcome, text_bytes: impl FnOnce(&Value) -> usize) -> Out
 
 #[async_trait]
 impl Provider for SubcProvider {
+    async fn legacy_late_scope(
+        &self,
+        bind: &subc_protocol::BindIdentity,
+        scope: &crate::management::SessionScope,
+    ) -> LegacyScope {
+        let session = crate::runner::route_session_ref(&bind.harness, &bind.session);
+        self.upgrade.scopes.legacy_late_scope(&session, scope).await
+    }
     async fn modules(&self) -> Result<Vec<String>, Outcome> {
         subc_route::modules(self).await
     }
@@ -950,7 +973,8 @@ struct AbsentProvider {
     tools: Option<HashSet<String>>,
 }
 
-type DispatchRecorder<'a> = dyn Fn(&str, &str, Format) -> Result<(), ()> + Send + Sync + 'a;
+type DispatchRecorder<'a> =
+    dyn Fn(&str, &str, Format, Option<u64>) -> Result<(), ()> + Send + Sync + 'a;
 type StepSnapshot<'a> =
     dyn Fn(&str) -> Option<cortexkit_role_tool_provider::call::CallStep> + Send + Sync + 'a;
 
@@ -1488,7 +1512,7 @@ type Calls = Arc<std::sync::Mutex<HashMap<String, oneshot::Sender<()>>>>;
 
 /// What one read of a provider's late-results feed found.
 struct LatePage {
-    /// The call keys of the entries it stored.
+    /// The call keys of the entries it took in.
     keys: Vec<String>,
     /// Whether the feed has more to read now.
     more: bool,
@@ -1496,8 +1520,9 @@ struct LatePage {
 
 /// Read one page of `provider`'s late-results feed for this module, store every entry in
 /// the ledger with the cursor after it, and then acknowledge the page, so the provider
-/// can erase it. A result whose call has `post_tool` hooks is kept in memory instead, and
-/// the stored cursor and the acknowledgement wait for it ([`unstored`]). The feed holds every session's late results (and people's command
+/// can erase it. A result whose call has `post_tool` hooks or an unconfirmed legacy scope is
+/// kept in memory instead, and the stored cursor and acknowledgement wait for it ([`unstored`]).
+/// The feed holds every session's late results (and people's command
 /// results), so this reads it from the module's one cursor for the provider and keeps
 /// each entry until the call or command it belongs to takes it: acknowledging never
 /// erases an entry another session still waits for. A page without entries changes
@@ -1511,6 +1536,7 @@ async fn pull_late<F, Fut>(
     health: &StreamHealth,
     request: F,
     waiting: impl Fn(&str) -> bool,
+    unconfirmed: impl Fn(&Value) -> bool,
 ) -> Result<LatePage, LateReadError>
 where
     F: Fn(Value) -> Fut,
@@ -1533,7 +1559,7 @@ where
         health.ack_due(provider, &request).await;
     }
     if !read_on {
-        // Too much waits in memory for its hooks: nothing more is read until some of it is
+        // Too much waits in memory: nothing more is read until some of it is
         // settled, which asks for the next read.
         health.ack_due(provider, &request).await;
         return Ok(LatePage {
@@ -1595,13 +1621,14 @@ where
     }
     // Entries are stored as the provider wrote them; whoever takes one decodes it. One
     // that names no event or call can't be taken by anyone and is passed over.
-    let entries: Vec<(String, String, String)> = page
+    let entries: Vec<_> = page
         .iter()
         .filter_map(|entry| {
-            Some((
+            Some(unstored::Incoming::new(
                 entry["event_id"].as_str()?.to_owned(),
                 entry["call_key"].as_str()?.to_owned(),
                 entry.to_string(),
+                unconfirmed(entry),
             ))
         })
         .collect();
@@ -1614,7 +1641,7 @@ where
             more,
         });
     }
-    let keys = entries.iter().map(|(_, key, _)| key.clone()).collect();
+    let keys = entries.iter().map(|entry| entry.call_key.clone()).collect();
     let committed = unstored::take_in(ledger, provider, health, entries, &cursor, &waiting)?;
     // A new committed page can acknowledge the earlier pending range cumulatively.
     if committed && !page.is_empty() {
@@ -1661,6 +1688,10 @@ pub mod test_log;
 /// reads all of it.
 #[async_trait]
 pub trait LateSource: Send + Sync {
+    async fn legacy_late_scope(&self, _scope: &crate::management::SessionScope) -> LegacyScope {
+        LegacyScope::Pending
+    }
+
     fn serves_idle_reads(&self) -> bool {
         true
     }
@@ -1773,6 +1804,10 @@ impl RouteSource {
 }
 #[async_trait]
 impl LateSource for RouteSource {
+    async fn legacy_late_scope(&self, scope: &crate::management::SessionScope) -> LegacyScope {
+        self.provider.legacy_late_scope(&self.bind, scope).await
+    }
+
     fn serves_idle_reads(&self) -> bool {
         self.provider
             .late_results_declaration(&self.module_id)
@@ -2003,7 +2038,7 @@ struct LateLease {
 struct FeedState {
     /// Held calls waiting on the feed, by waiter number: each one's call key and how it
     /// is woken.
-    waiters: HashMap<u64, (String, Arc<tokio::sync::Notify>)>,
+    waiters: HashMap<u64, FeedWait>,
     /// Routes the feed can be read through, by who offered them, each with when it
     /// lapses: a waiter's own route for as long as it waits, a hosted session's until it
     /// is no longer seen live.
@@ -2023,7 +2058,20 @@ struct FeedState {
     polling: bool,
 }
 
+struct FeedWait {
+    key: String,
+    notify: Arc<tokio::sync::Notify>,
+    /// Only a call without a recorded dispatch epoch needs its own route confirmed at intake.
+    legacy: Option<LegacyWait>,
+}
+
 impl FeedState {
+    fn legacy_source(waiters: &HashMap<u64, FeedWait>, key: &str) -> bool {
+        legacy_late_scope::waiter_id(key)
+            .and_then(|id| waiters.get(&id))
+            .is_some_and(|wait| wait.legacy.is_some())
+    }
+
     fn idle(&self) -> bool {
         // A command pull lends a source without registering a held-call waiter.
         !self.asked
@@ -2320,7 +2368,7 @@ pub async fn read_late_once(
     let mut finished = feed.finished.subscribe();
     let (_lent, target) = {
         let mut state = feed.state();
-        let lent = feed.enlist(&mut state, source);
+        let lent = feed.enlist(&mut state, source, false);
         feed.ask(&mut state);
         (lent, state.started + 1)
     };
@@ -2437,9 +2485,10 @@ impl LateFeed {
 
     /// Whether someone in this module waits for the entries of call `call_key`.
     fn waits_for(&self, call_key: &str) -> bool {
-        let state = self.state();
-        let mut waiters = state.waiters.values();
-        waiters.any(|(waiting, _)| waiting == call_key)
+        self.state()
+            .waiters
+            .values()
+            .any(|wait| wait.key == call_key)
     }
 
     fn log_pace(&self, state: &FeedState) {
@@ -2464,7 +2513,9 @@ impl LateFeed {
     }
 
     fn source_live(&self, state: &FeedState, key: &str, source: &Arc<dyn LateSource>) -> bool {
-        Self::source_offered(state, key, source) && !self.source_ended(source.as_ref())
+        Self::source_offered(state, key, source)
+            && (FeedState::legacy_source(&state.waiters, key)
+                || !self.source_ended(source.as_ref()))
     }
 
     fn source_deferred_until(
@@ -2665,7 +2716,8 @@ impl LateFeed {
                 let ended = self.ended_scopes.lock().unwrap_or_else(|p| p.into_inner());
                 if page.route.is_closed()
                     || !Self::source_offered(&state, key, source)
-                    || scope.is_some_and(|scope| ended.contains(&scope))
+                    || (scope.is_some_and(|scope| ended.contains(&scope))
+                        && !FeedState::legacy_source(&state.waiters, key))
                     || page.owned
                         && !state
                             .lease
@@ -2701,11 +2753,18 @@ impl LateFeed {
             self.scope_retired.notify_waiters();
         }
         let mut state = self.state();
-        let before = state.sources.len();
-        state.sources.retain(|offered, (other, _)| {
-            !(offered == key && Arc::ptr_eq(other, source)
-                || scope.is_some() && other.scope_key() == scope)
+        let FeedState {
+            sources, waiters, ..
+        } = &mut *state;
+        let before = sources.len();
+        sources.retain(|offered, (other, _)| {
+            FeedState::legacy_source(waiters, offered)
+                || !(offered == key && Arc::ptr_eq(other, source)
+                    || scope.is_some() && other.scope_key() == scope)
         });
+        if state.lease.as_ref().is_some_and(|lease| lease.key == key) {
+            state.lease = None;
+        }
         self.discard_stale_lease(&mut state);
         before - state.sources.len()
     }
@@ -2732,17 +2791,26 @@ impl LateFeed {
             }
             let read = match self.route_for(&key, &source, offers.idle, no_cursor).await {
                 Ok(Some(route)) => {
+                    self.note_scope_open(source.as_ref(), route.route.as_ref());
+                    self.probe_legacy_scope(&key, source.clone());
                     pull_late(
                         &self.ledger,
                         &self.provider,
                         &self.stream,
                         |body| self.page_request(&key, &source, &route, body),
                         |call_key| self.waits_for(call_key),
+                        |entry| self.unconfirmed_wait(entry),
                     )
                     .await
                 }
-                Ok(None) => continue,
-                Err(error) => Err(error),
+                Ok(None) => {
+                    self.probe_legacy_scope(&key, source);
+                    continue;
+                }
+                Err(error) => {
+                    self.probe_legacy_scope(&key, source.clone());
+                    Err(error)
+                }
             };
             {
                 let mut state = self.state();
@@ -2795,10 +2863,15 @@ impl LateFeed {
 
     /// Lend `source` to the feed until the returned waiter is dropped, starting the
     /// poller if needed.
-    fn enlist(self: &Arc<Self>, state: &mut FeedState, source: Arc<dyn LateSource>) -> LateWaiter {
+    fn enlist(
+        self: &Arc<Self>,
+        state: &mut FeedState,
+        source: Arc<dyn LateSource>,
+        reopen_legacy: bool,
+    ) -> LateWaiter {
         let id = state.next_waiter;
         state.next_waiter += 1;
-        if !self.source_ended(source.as_ref()) {
+        if reopen_legacy || !self.source_ended(source.as_ref()) {
             state.sources.insert(format!("waiter:{id}"), (source, None));
             self.kick.notify_waiters();
         }
@@ -2811,22 +2884,34 @@ impl LateFeed {
     }
 
     /// Wait on `call_key`'s entries through the returned waiter, lending `source`.
-    fn wait(self: &Arc<Self>, call_key: &str, source: Arc<dyn LateSource>) -> LateWaiter {
+    fn wait(
+        self: &Arc<Self>,
+        call_key: &str,
+        source: Arc<dyn LateSource>,
+        legacy: Option<LegacyWait>,
+    ) -> LateWaiter {
         let mut state = self.state();
-        let waiter = self.enlist(&mut state, source);
-        state
-            .waiters
-            .insert(waiter.id, (call_key.to_owned(), waiter.notify.clone()));
+        let legacy_wait = legacy.is_some();
+        let waiter = self.enlist(&mut state, source, legacy_wait);
+        state.waiters.insert(
+            waiter.id,
+            FeedWait {
+                key: call_key.to_owned(),
+                notify: waiter.notify.clone(),
+                legacy,
+            },
+        );
         if state.waiters.len() == 1 {
             self.log_pace(&state);
         }
         // Before the provider's first stream wake, polling also serves providers that
         // have not connected to the bus. Afterwards events, not new waiters, wake reads.
-        if self
-            .stream
-            .events
-            .load(std::sync::atomic::Ordering::Relaxed)
-            == 0
+        if legacy_wait
+            || self
+                .stream
+                .events
+                .load(std::sync::atomic::Ordering::Relaxed)
+                == 0
         {
             state.pace = LATE_FAST;
             self.ask(&mut state);
@@ -2853,8 +2938,13 @@ impl LateFeed {
             let due = {
                 let mut state = self.state();
                 let now = tokio::time::Instant::now();
-                state.sources.retain(|_, (source, lapses)| {
-                    lapses.is_none_or(|lapses| lapses > now) && !self.source_ended(source.as_ref())
+                let FeedState {
+                    sources, waiters, ..
+                } = &mut *state;
+                sources.retain(|key, (source, lapses)| {
+                    lapses.is_none_or(|lapses| lapses > now)
+                        && (FeedState::legacy_source(waiters, key)
+                            || !self.source_ended(source.as_ref()))
                 });
                 self.discard_stale_lease(&mut state);
                 if state.sources.is_empty() {
@@ -2883,14 +2973,9 @@ impl LateFeed {
                 {
                     due
                 } else {
-                    if state.waiters.is_empty() {
-                        let turn = state.turn % sources.len();
-                        sources.rotate_left(turn);
-                    } else {
-                        // Prefer each waiting call's own route. Other hosted sessions
-                        // may be offering scopes that have already ended.
-                        sources.sort_by_key(|(key, _)| !key.starts_with("waiter:"));
-                    }
+                    let turn = state.turn % sources.len();
+                    sources.rotate_left(turn);
+                    state.prioritize_late_sources(&mut sources, now);
                     let sources = sources
                         .into_iter()
                         .map(|(key, source)| (key.clone(), source.clone()))
@@ -2920,7 +3005,9 @@ impl LateFeed {
         pause: Duration,
     ) -> tokio::time::Instant {
         let due = read_at
-            + if self
+            + if state.pending_legacy() {
+                pause
+            } else if self
                 .stream
                 .events
                 .load(std::sync::atomic::Ordering::Relaxed)
@@ -2958,16 +3045,16 @@ impl LateFeed {
                 }
             };
             let more = matches!(&read, Ok(page) if page.more);
-            if read.is_ok() && !more {
+            if matches!(&read, Ok(page) if !page.more) {
                 self.committed.send_replace(self.state().started);
             }
             self.finished.send_modify(|read| *read += 1);
             let pause = {
                 let mut state = self.state();
                 if let Ok(page) = &read {
-                    for (key, notify) in state.waiters.values() {
-                        if page.keys.contains(key) {
-                            notify.notify_one();
+                    for wait in state.waiters.values() {
+                        if page.keys.contains(&wait.key) {
+                            wait.notify.notify_one();
                         }
                     }
                 }
@@ -3006,54 +3093,103 @@ fn held_result(
     }
 }
 
-/// The late result stored, or kept in memory for its hooks, for held call `call_key` from `provider`, if one is: only that
-/// call's own result, in the custody of `carrier` (the module that sent the call: a
-/// provider names its caller's attested module as the custodian), under `scope`'s owner and
-/// ref at its epoch or a later one, and not a person's command.
+/// A terminal entry for this address on the authenticated provider's feed, from disk or memory.
+/// An entry for the address but a different chat settles the wait without a provider payload.
 pub(crate) fn stored_late_result(
     ledger: &SharedLedger,
     provider: &str,
     call_key: &str,
     scope: &crate::management::SessionScope,
     carrier: &str,
+    dispatch_epoch: Option<u64>,
 ) -> Option<TerminalReply> {
+    let feed = late_feed(ledger, provider);
+    let legacy = feed.state().legacy_proof(call_key, scope, carrier);
+    if dispatch_epoch.is_none() && legacy == LegacyScope::Pending {
+        return None;
+    }
     let mut stored = ledger
         .lock()
         .ok()
         .and_then(|ledger| ledger.late_entries(provider, call_key).ok())
         .unwrap_or_default();
-    let feed = late_feed(ledger, provider);
     stored.extend(unstored::entries_of(&feed.stream, call_key));
-    matching_late_result(&stored, scope, carrier)
+    matching_late_result(&stored, call_key, scope, carrier, dispatch_epoch, legacy)
+}
+
+pub(crate) fn legacy_late_proof(
+    ledger: &SharedLedger,
+    provider: &str,
+    call_key: &str,
+    scope: &crate::management::SessionScope,
+    carrier: &str,
+) -> LegacyScope {
+    late_feed(ledger, provider)
+        .state()
+        .legacy_proof(call_key, scope, carrier)
+}
+
+pub(crate) const LATE_SCOPE_MISMATCH: &str = "late_result_scope_mismatch";
+
+fn terminal_late_kind(kind: &str) -> bool {
+    matches!(kind, "result" | "not_started" | "expired")
+}
+
+fn late_address_matches(
+    entry: &cortexkit_role_tool_provider::late_results::LateEntry,
+    call_key: &str,
+    custodian: &str,
+) -> bool {
+    entry.call_key == call_key
+        && entry.invocation_id.is_none()
+        && crate::module_identity::same_principal_text(&entry.custodian, custodian)
 }
 
 pub(crate) fn matching_late_result(
     stored: &[String],
+    call_key: &str,
     scope: &crate::management::SessionScope,
     carrier: &str,
+    dispatch_epoch: Option<u64>,
+    legacy: LegacyScope,
 ) -> Option<TerminalReply> {
+    let epochs = match dispatch_epoch {
+        Some(exact) => Some(exact..=exact),
+        None => match legacy {
+            LegacyScope::Confirmed(confirmed) => Some(scope.epoch..=confirmed),
+            LegacyScope::Rejected => None,
+            LegacyScope::Pending => return None,
+        },
+    };
     let owner = match &scope.owner {
         subc_protocol::Principal::Reserved { module_id } => format!("reserved:{module_id}"),
         _ => String::new(),
     };
+    let custodian = format!("reserved:{carrier}");
     stored
         .iter()
         .filter_map(|entry| {
             serde_json::from_str::<cortexkit_role_tool_provider::late_results::LateEntry>(entry)
                 .ok()
         })
-        .filter(|entry| {
-            crate::module_identity::same_principal_text(
-                &entry.custodian,
-                &format!("reserved:{carrier}"),
-            ) && crate::module_identity::same_principal_text(&entry.owner, &owner)
-                && entry.scope_ref == scope.scope_ref
-                // The route could go out under a later epoch than the one recorded, when the
-                // daemon refused the earlier one. The provider then names the route's.
-                && entry.scope_epoch >= scope.epoch
-                && entry.invocation_id.is_none()
+        .filter(|entry| late_address_matches(entry, call_key, &custodian))
+        .find_map(|entry| {
+            if !terminal_late_kind(&entry.kind) {
+                return None;
+            }
+            if epochs
+                .as_ref()
+                .is_none_or(|epochs| !epochs.contains(&entry.scope_epoch))
+                || entry.scope_ref != scope.scope_ref
+                || !crate::module_identity::same_principal_text(&entry.owner, &owner)
+            {
+                return Some(TerminalReply::status(Outcome::unknown(
+                    LATE_SCOPE_MISMATCH,
+                    Value::Null,
+                )));
+            }
+            held_result(&entry)
         })
-        .find_map(|entry| held_result(&entry))
 }
 
 /// Wait on `provider`'s late-results feed for `call_key`'s entries, lending `source` to
@@ -3064,8 +3200,14 @@ pub(crate) fn late_waiter(
     provider: &str,
     call_key: &str,
     source: Arc<dyn LateSource>,
+    scope: &crate::management::SessionScope,
+    dispatch_epoch: Option<u64>,
+    carrier: &str,
 ) -> LateWaiter {
-    late_feed(ledger, provider).wait(call_key, source)
+    let legacy = dispatch_epoch
+        .is_none()
+        .then(|| LegacyWait::new(scope, carrier, source.as_ref()));
+    late_feed(ledger, provider).wait(call_key, source, legacy)
 }
 
 struct OwnerLane {
@@ -3509,7 +3651,9 @@ impl OwnerLane {
         session: &SessionHandle,
         call_id: &str,
     ) -> TerminalReply {
-        let waiter = late_feed(&self.ledger, &self.module_id).wait(
+        let waiter = late_waiter(
+            &self.ledger,
+            &self.module_id,
             call_id,
             Arc::new(RouteSource {
                 route: Some(route.clone()),
@@ -3518,6 +3662,9 @@ impl OwnerLane {
                 bind: tool_bind(&session.native_id.0, Some(&self.bind)),
                 scope: self.scope.clone(),
             }),
+            &self.scope,
+            route.scope_epoch(),
+            &self.carrier,
         );
         let declaration =
             learn_late_results(self.provider.as_ref(), &self.module_id, route.as_ref());
@@ -3531,6 +3678,7 @@ impl OwnerLane {
                 call_id,
                 &self.scope,
                 &self.carrier,
+                route.scope_epoch(),
             ) {
                 self.held
                     .lock()
@@ -3576,6 +3724,7 @@ impl OwnerLane {
             provider: self.module_id.clone(),
             tool: tool.name.clone(),
             scope: self.scope.clone(),
+            dispatch_epoch: route.scope_epoch(),
         };
         let withdrawal_result = async move {
             if let Some(withdrawal) = withdrawal {
@@ -3929,12 +4078,12 @@ impl OwnerLane {
                 Format::at_dispatch(route.as_ref(), tool.result_format.as_ref()),
                 identity.cut.on_route(&self.bind.identity),
             );
-            let record = |format| {
+            let record = |format, epoch| {
                 identity
                     .record
-                    .is_none_or(|record| record(&self.module_id, &pin, format).is_ok())
+                    .is_none_or(|record| record(&self.module_id, &pin, format, epoch).is_ok())
             };
-            if !record(policy.format) {
+            if !record(policy.format, route.scope_epoch()) {
                 return Outcome::Cancelled.into();
             }
             let mut body = json!({"name":name,"arguments":args,"tool_call_id":identity.tool_call_id,"call_key":call_id,"schema_pin":pin});
@@ -4030,9 +4179,16 @@ impl OwnerLane {
                 };
                 match reopened {
                     Some(Ok(open)) if tokio::time::Instant::now() < deadline => {
+                        if !proved && open.scope_epoch() != route.scope_epoch() {
+                            // The old route may have sent the call. A retry in a different
+                            // epoch would leave two possible dispatch identities for this key.
+                            break original;
+                        }
                         let format =
                             Format::at_dispatch(open.as_ref(), tool.result_format.as_ref());
-                        if format != policy.format && !record(format) {
+                        if (format != policy.format || open.scope_epoch() != route.scope_epoch())
+                            && !record(format, open.scope_epoch())
+                        {
                             return Outcome::Cancelled.into();
                         }
                         policy.format = format;
@@ -4117,6 +4273,7 @@ impl OwnerLane {
                                     bind: tool_bind(&session.native_id.0, Some(&self.bind)),
                                     scope: self.scope.clone(),
                                     carrier: self.carrier.clone(),
+                                    dispatch_epoch: route.scope_epoch(),
                                 },
                             )
                         });
@@ -4298,6 +4455,7 @@ impl OwnerLane {
             provider: self.module_id.clone(),
             tool: tool.name.clone(),
             scope: self.scope.clone(),
+            dispatch_epoch: route.scope_epoch(),
         };
         let done = match log {
             Some(log) => log.yielded(&call, &outcome).await,

@@ -474,8 +474,10 @@ impl Feed {
         }
         assert_eq!(body["name"], "late_results");
         let since = body["arguments"]["since"]["seq"].as_u64().unwrap_or(0) as usize;
+        let limit = body["arguments"]["limit"].as_u64().unwrap_or(100) as usize;
         let entries = self.entries.lock().unwrap();
-        let page = entries[since..].to_vec();
+        let through = (since + limit).min(entries.len());
+        let page = entries[since..through].to_vec();
         self.reads
             .lock()
             .unwrap()
@@ -484,9 +486,9 @@ impl Feed {
             entries: page,
             cursor: Cursor {
                 provider_incarnation: self.incarnation.lock().unwrap().unwrap_or("first").into(),
-                seq: entries.len() as u64
+                seq: through as u64
             },
-            more: false
+            more: through < entries.len()
         })
     }
 }
@@ -537,6 +539,7 @@ pub(super) struct ScopedProvider {
     routes: std::sync::Mutex<Vec<Arc<ScopedRoute>>>,
     ack_error: Arc<std::sync::Mutex<Option<&'static str>>>,
     page_gate: PageGate,
+    legacy_scope: std::sync::Mutex<LegacyScope>,
 }
 
 type PageGate = Arc<std::sync::Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>>;
@@ -586,6 +589,13 @@ impl Route for ScopedRoute {
 }
 #[async_trait]
 impl Provider for ScopedProvider {
+    async fn legacy_late_scope(
+        &self,
+        _: &subc_protocol::BindIdentity,
+        _: &crate::management::SessionScope,
+    ) -> LegacyScope {
+        *self.legacy_scope.lock().unwrap()
+    }
     async fn modules(&self) -> Result<Vec<String>, Outcome> {
         Ok(vec!["aft".into()])
     }
@@ -641,6 +651,9 @@ impl Provider for ScopedProvider {
     }
 }
 impl ScopedProvider {
+    pub(super) fn set_legacy_scope(&self, proof: LegacyScope) {
+        *self.legacy_scope.lock().unwrap() = proof;
+    }
     pub(super) fn refuse(&self, epoch: u64, code: &'static str) {
         self.refusals.lock().unwrap().insert(epoch, code);
     }
@@ -812,7 +825,7 @@ async fn late_results_held_waiter_keeps_reading_even_without_the_ops_declaration
     wait_for_feed_pass(&feed, 1).await;
     assert_eq!(provider.opens(1), 0);
 
-    let waiter = feed.wait("held", provider.source(1));
+    let waiter = feed.wait("held", provider.source(1), None);
     wait_for_feed_pass(&feed, 2).await;
     assert_eq!(provider.feed.reads().len(), 1);
     provider.feed.add("held", "terminal", "settled");
@@ -1027,6 +1040,7 @@ async fn a_borrowed_lane_route_is_never_closed_by_the_feed() {
             bind,
             scope,
         }),
+        false,
     );
     provider.feed.add("unclaimed", "event-1", "the answer");
     assert!(read_late_event(&ledger, "aft").await);
@@ -1221,7 +1235,7 @@ async fn a_failed_waiter_source_tries_other_sources_in_the_same_read() {
     }
     keep_late_source(&ledger, "aft", "zz-live", || provider.source(100));
     let feed = late_feed(&ledger, "aft");
-    let waiter = feed.wait("call-a", provider.source(0));
+    let waiter = feed.wait("call-a", provider.source(0), None);
     tokio::time::sleep(Duration::from_secs(45)).await;
     provider.feed.add("call-a", "event-a", "from fallback");
     tokio::time::timeout(LATE_SLOW + Duration::from_millis(2), waiter.woken())
@@ -1276,7 +1290,7 @@ async fn feed_read_failure_and_recovery_logs_name_open_refusals_and_retired_sour
         .extend([(1, "scope_ended"), (2, "scope_not_live")]);
     keep_late_source(&ledger, "aft", "fallback", || provider.source(2));
     let feed = late_feed(&ledger, "aft");
-    let _waiter = feed.wait("call-a", provider.source(1));
+    let _waiter = feed.wait("call-a", provider.source(1), None);
     tokio::time::sleep(Duration::from_secs(5)).await;
     provider.refusals.lock().unwrap().remove(&2);
     tokio::time::sleep(LATE_SLOW + Duration::from_millis(2)).await;
@@ -1303,7 +1317,7 @@ async fn a_waiters_route_is_not_delayed_by_fifty_ended_head_sources() {
     }
     let feed = late_feed(&ledger, "aft");
     let source = Arc::new(Feed::default());
-    let waiter = feed.wait("call-a", source.clone());
+    let waiter = feed.wait("call-a", source.clone(), None);
     tokio::time::sleep(Duration::from_secs(45)).await;
     source.add("call-a", "event-a", "after restart");
     tokio::time::timeout(LATE_SLOW + Duration::from_millis(2), waiter.woken())
@@ -1458,11 +1472,11 @@ async fn late_feed_logs_only_transitions_between_waiting_and_idle() {
     let (_root, ledger) = tests::freeze_ledger();
     let feed = late_feed(&ledger, "aft");
     let source = Arc::new(Feed::default());
-    let first = feed.wait("call-a", source.clone());
-    let second = feed.wait("call-b", source.clone());
+    let first = feed.wait("call-a", source.clone(), None);
+    let second = feed.wait("call-b", source.clone(), None);
     drop(first);
     drop(second);
-    let third = feed.wait("call-c", source);
+    let third = feed.wait("call-c", source, None);
     drop(third);
     let events = log.events("a provider's late-results feed changed pace");
     let modes: Vec<_> = events
@@ -1753,16 +1767,25 @@ fn prefrontal_stored_late_result_accepts_alias_scope_without_rewriting() {
         scope.owner = subc_protocol::Principal::Reserved {
             module_id: caller.into(),
         };
+        assert!(stored_late_result(
+            &ledger,
+            "aft",
+            "held-call",
+            &scope,
+            crate::MODULE_ID,
+            Some(9)
+        )
+        .is_some());
         assert!(
-            stored_late_result(&ledger, "aft", "held-call", &scope, crate::MODULE_ID).is_some()
+            stored_late_result(&ledger, "aft", "held-call", &scope, "other", Some(9)).is_none()
         );
-        assert!(stored_late_result(&ledger, "aft", "held-call", &scope, "other").is_none());
         scope.owner = subc_protocol::Principal::Reserved {
             module_id: "other".into(),
         };
-        assert!(
-            stored_late_result(&ledger, "aft", "held-call", &scope, crate::MODULE_ID).is_none()
-        );
+        assert!(matches!(
+            stored_late_result(&ledger, "aft", "held-call", &scope, crate::MODULE_ID, Some(9)).unwrap().raw_for_test(),
+            Outcome::OutcomeUnknown { code, .. } if code == LATE_SCOPE_MISMATCH
+        ));
         assert_eq!(
             ledger
                 .lock()
@@ -1774,12 +1797,10 @@ fn prefrontal_stored_late_result_accepts_alias_scope_without_rewriting() {
     }
 }
 
-/// The daemon refuses a route under an ended epoch, so a call recorded under it goes out under
-/// the later one. Its result then names that epoch and is still the call's own.
 #[test]
-fn a_late_result_under_a_later_epoch_of_the_calls_scope_is_the_calls_own() {
+fn late_result_requires_exact_or_confirmed_legacy_epoch() {
     let scope = tests::scope();
-    let late = |reference: &str, epoch: u64| {
+    let late = |reference: &str, epoch: u64, exact, confirmed| {
         let entry = LateEntry::new(
             "result",
             "reserved:prefrontal-core",
@@ -1792,10 +1813,191 @@ fn a_late_result_under_a_later_epoch_of_the_calls_scope_is_the_calls_own() {
         )
         .with_result(json!({"content": [{"type": "text", "text": "done"}]}));
         let stored = [serde_json::to_string(&entry).unwrap()];
-        matching_late_result(&stored, &scope, crate::MODULE_ID).is_some()
+        matching_late_result(
+            &stored,
+            "held-call",
+            &scope,
+            crate::MODULE_ID,
+            exact,
+            confirmed,
+        )
+        .map(TerminalReply::raw_for_test)
     };
-    assert!(late(&scope.scope_ref, scope.epoch));
-    assert!(late(&scope.scope_ref, scope.epoch + 2));
-    assert!(!late(&scope.scope_ref, scope.epoch - 1));
-    assert!(!late("another-scope", scope.epoch + 2));
+    let floor = scope.epoch;
+    let latest = floor + 2;
+    assert!(late(&scope.scope_ref, floor, None, LegacyScope::Pending).is_none());
+    for epoch in floor..=latest {
+        assert!(matches!(
+            late(
+                &scope.scope_ref,
+                epoch,
+                None,
+                LegacyScope::Confirmed(latest)
+            ),
+            Some(Outcome::Completed { .. })
+        ));
+    }
+    assert!(matches!(
+        late(
+            &scope.scope_ref,
+            latest,
+            Some(latest),
+            LegacyScope::Rejected
+        ),
+        Some(Outcome::Completed { .. })
+    ));
+    for (reference, epoch, exact) in [
+        (&*scope.scope_ref, floor - 1, None),
+        (&*scope.scope_ref, latest + 1, None),
+        (&*scope.scope_ref, floor, Some(latest)),
+        ("another-scope", latest, None),
+    ] {
+        assert!(
+            matches!(late(reference, epoch, exact, LegacyScope::Confirmed(latest)),
+            Some(Outcome::OutcomeUnknown { code, detail: Value::Null, .. }) if code == LATE_SCOPE_MISMATCH)
+        );
+    }
+}
+
+#[test]
+fn late_result_does_not_settle_on_unrelated_or_nonterminal_entries() {
+    let scope = tests::scope();
+    let custodian = format!("reserved:{}", crate::MODULE_ID);
+    let entry = |kind, custodian, key| {
+        LateEntry::new(
+            kind,
+            "reserved:other-owner",
+            "other-chat",
+            100,
+            custodian,
+            key,
+            "event",
+            100,
+        )
+        .with_result(json!({"content":[{"type":"text","text":"must not be shown"}]}))
+    };
+    let stored = [
+        entry("result", custodian.as_str(), "different-key"),
+        entry("result", "reserved:other-program", "held-call"),
+        entry("result", custodian.as_str(), "held-call").with_invocation_id("person"),
+        entry("held", custodian.as_str(), "held-call"),
+    ]
+    .map(|entry| serde_json::to_string(&entry).unwrap());
+    assert!(matching_late_result(
+        &stored,
+        "held-call",
+        &scope,
+        crate::MODULE_ID,
+        Some(scope.epoch),
+        LegacyScope::Rejected,
+    )
+    .is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_result_page_ack_stops_at_unconfirmed_legacy_call() {
+    let (_root, ledger) = tests::freeze_ledger();
+    let provider = Arc::new(ScopedProvider::default());
+    let mut recorded = tests::scope();
+    recorded.scope_ref = "waiting-chat".into();
+    let mut to_open = recorded.clone();
+    to_open.epoch += 1;
+    provider.refuse(to_open.epoch, "scope_not_live");
+    provider.feed.add("first-page", "event-1", "first answer");
+    provider.feed.add("legacy-call", "event-2", "legacy answer");
+    for event in 3..=100 {
+        provider
+            .feed
+            .add("unclaimed", &format!("event-{event}"), "unclaimed answer");
+    }
+    provider.feed.add("next-page", "event-101", "later answer");
+    {
+        let mut entries = provider.feed.entries.lock().unwrap();
+        entries[1] = LateEntry::new(
+            "expired",
+            "reserved:prefrontal-core",
+            &recorded.scope_ref,
+            to_open.epoch,
+            format!("reserved:{}", crate::MODULE_ID),
+            "legacy-call",
+            "event-2",
+            100,
+        );
+    }
+    let feed = late_feed(&ledger, "aft");
+    let waiter = late_waiter(
+        &ledger,
+        "aft",
+        "legacy-call",
+        Arc::new(RouteSource::opening(
+            provider.clone(),
+            "aft",
+            "waiting-chat",
+            None,
+            to_open.clone(),
+        )),
+        &recorded,
+        None,
+        crate::MODULE_ID,
+    );
+    keep_late_source(&ledger, "aft", "other-chat", || {
+        provider.source(recorded.epoch)
+    });
+    wait_for_feed_pass(&feed, 2).await;
+    assert!(provider.feed.acks().is_empty());
+    {
+        let ledger = ledger.lock().unwrap();
+        assert_eq!(ledger.late_entries("aft", "first-page").unwrap().len(), 1);
+        assert!(ledger
+            .late_entries("aft", "legacy-call")
+            .unwrap()
+            .is_empty());
+        assert_eq!(ledger.late_entries("aft", "next-page").unwrap().len(), 1);
+    }
+    let later = stored_late_result(
+        &ledger,
+        "aft",
+        "next-page",
+        &tests::scope(),
+        crate::MODULE_ID,
+        Some(9),
+    )
+    .unwrap()
+    .raw_for_test();
+    assert_completed_text(&later, "later answer");
+    assert!(stored_late_result(
+        &ledger,
+        "aft",
+        "legacy-call",
+        &recorded,
+        crate::MODULE_ID,
+        None
+    )
+    .is_none());
+
+    provider.allow(to_open.epoch);
+    let result = tokio::time::timeout(LATE_SLOW + LATE_READ_LIMIT, async {
+        loop {
+            if let Some(result) = stored_late_result(
+                &ledger,
+                "aft",
+                "legacy-call",
+                &recorded,
+                crate::MODULE_ID,
+                None,
+            ) {
+                break result.raw_for_test();
+            }
+            waiter.woken().await;
+        }
+    })
+    .await
+    .expect("the waiting chat did not confirm its epoch after reopening");
+    assert!(matches!(result, Outcome::OutcomeUnknown { code, .. } if code == "result_lost"));
+    assert!(provider.feed.acks().is_empty());
+    let pass = *feed.finished.borrow();
+    drop(waiter);
+    unstored::forget_late(&ledger, "aft", "legacy-call");
+    wait_for_feed_pass(&feed, pass + 1).await;
+    assert_eq!(provider.feed.acks(), vec![101]);
 }

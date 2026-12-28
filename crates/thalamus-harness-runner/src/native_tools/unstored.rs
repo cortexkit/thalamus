@@ -1,5 +1,5 @@
-//! Late results that may not be written as they came, because their call has `post_tool`
-//! hooks that haven't seen them.
+//! Late results that cannot be stored yet: their `post_tool` hooks have not seen them,
+//! or a legacy call's scope is not confirmed.
 //!
 //! The provider keeps an entry until this module acknowledges it, and gives it again to a
 //! module that starts anew from the stored cursor. So such an entry stays in memory only, and
@@ -29,6 +29,25 @@ struct Entry {
     call_key: String,
     json: String,
     read_at: tokio::time::Instant,
+    scope_pinned: bool,
+}
+
+pub(super) struct Incoming {
+    event: String,
+    pub(super) call_key: String,
+    json: String,
+    scope_pinned: bool,
+}
+
+impl Incoming {
+    pub(super) fn new(event: String, call_key: String, json: String, scope_pinned: bool) -> Self {
+        Self {
+            event,
+            call_key,
+            json,
+            scope_pinned,
+        }
+    }
 }
 
 /// A page of the feed that can't be acknowledged yet, or that follows one.
@@ -65,20 +84,36 @@ impl Unstored {
     }
 
     /// Keep `held`, the entries of a page ending at `end` that may not be stored.
-    fn keep(&mut self, held: Vec<(String, String, String)>, end: String) {
-        let left = held.iter().map(|(event, ..)| event.clone()).collect();
-        for (event, call_key, json) in held {
+    fn keep(&mut self, held: Vec<Incoming>, end: String) {
+        let left: HashSet<_> = held.iter().map(|entry| entry.event.clone()).collect();
+        for Incoming {
+            event,
+            call_key,
+            json,
+            scope_pinned,
+        } in held
+        {
             // A provider that started over gives an entry again.
-            if !self.entries.iter().any(|entry| entry.event == event) {
+            if let Some(entry) = self.entries.iter_mut().find(|entry| entry.event == event) {
+                entry.scope_pinned |= scope_pinned;
+            } else {
                 self.entries.push(Entry {
                     event,
                     call_key,
                     json,
                     read_at: tokio::time::Instant::now(),
+                    scope_pinned,
                 });
             }
         }
         self.read = Some(end.clone());
+        if left.is_empty() {
+            // A run of fully stored pages behind one pinned page needs only its last cursor.
+            if let Some(last) = self.pages.back_mut() {
+                last.end = end;
+                return;
+            }
+        }
         self.pages.push_back(Page { end, left });
     }
 
@@ -132,15 +167,56 @@ pub(super) fn catch_up(
         return Ok(true);
     }
     let mut ledger = ledger.lock().map_err(|_| Outcome::Cancelled)?;
-    let through = unstored.settle(|entry| {
-        waiting(&entry.call_key)
-            || match ledger.late_call(provider, &entry.call_key) {
-                Ok(LateCall::Awaited) | Err(_) => true,
-                Ok(LateCall::Unsure) => entry.read_at.elapsed() < UNSURE_KEPT,
-                // Its session is gone, or its call has a result.
-                Ok(LateCall::Stored | LateCall::Answered) => false,
+    let mut drop_events = HashSet::new();
+    let mut store = Vec::new();
+    for entry in &unstored.entries {
+        if waiting(&entry.call_key) {
+            continue;
+        }
+        if entry.scope_pinned {
+            let still_waiting = ledger.agent_data_store().with_read(|conn| {
+                conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM harness_runner_tool_call
+                         WHERE provider=?1 AND provider_key=?2 AND state IN ('dispatched','held'))
+                         OR EXISTS(SELECT 1 FROM harness_runner_yielded_call
+                         WHERE provider=?1 AND provider_key=?2 AND noticed_at IS NULL)",
+                    rusqlite::params![provider, entry.call_key],
+                    |row| row.get::<_, bool>(0),
+                )
+            });
+            if !matches!(still_waiting, Ok(false)) {
+                continue;
             }
-    });
+        }
+        let call = if entry.scope_pinned && !has_payload(&entry.json) {
+            Ok(LateCall::Stored)
+        } else {
+            ledger.late_call(provider, &entry.call_key)
+        };
+        if !match call {
+            Ok(LateCall::Awaited) | Err(_) => true,
+            Ok(LateCall::Unsure) => entry.read_at.elapsed() < UNSURE_KEPT,
+            Ok(LateCall::Stored) => {
+                if entry.scope_pinned {
+                    store.push((
+                        entry.event.clone(),
+                        entry.call_key.clone(),
+                        entry.json.clone(),
+                    ));
+                }
+                false
+            }
+            Ok(LateCall::Answered) => false,
+        } {
+            drop_events.insert(entry.event.clone());
+        }
+    }
+    if !store.is_empty() {
+        ledger
+            .store_late_entries(provider, &store, crate::now().0)
+            .map_err(|_| Outcome::Cancelled)?;
+    }
+    let through = unstored.settle(|entry| !drop_events.contains(&entry.event));
     if let Some(through) = through {
         ledger
             .store_late_page(provider, &[], &through, crate::now().0)
@@ -150,6 +226,10 @@ pub(super) fn catch_up(
     Ok(!unstored.full())
 }
 
+fn has_payload(entry: &str) -> bool {
+    serde_json::from_str::<Value>(entry).is_ok_and(|entry| !entry["result"].is_null())
+}
+
 /// Take in a page that ends at `end`: entries that may be stored are, with the cursor after
 /// them unless an entry not yet settled comes before it. Answers whether the stored cursor
 /// moved there.
@@ -157,7 +237,7 @@ pub(super) fn take_in(
     ledger: &SharedLedger,
     provider: &str,
     health: &StreamHealth,
-    entries: Vec<(String, String, String)>,
+    entries: Vec<Incoming>,
     end: &str,
     waiting: impl Fn(&str) -> bool,
 ) -> Result<bool, LateReadError> {
@@ -165,18 +245,21 @@ pub(super) fn take_in(
     let mut ledger = ledger.lock().map_err(|_| Outcome::Cancelled)?;
     let (mut stored, mut held) = (Vec::new(), Vec::new());
     for entry in entries {
+        if entry.scope_pinned {
+            held.push(entry);
+            continue;
+        }
         // Only a result holds a tool's text. An entry that says the call never ran, or that
         // its result is gone, is stored like any other.
-        let result = serde_json::from_str::<Value>(&entry.2).is_ok_and(|e| !e["result"].is_null());
-        let call = if result {
-            ledger.late_call(provider, &entry.1)
+        let call = if has_payload(&entry.json) {
+            ledger.late_call(provider, &entry.call_key)
         } else {
             Ok(LateCall::Stored)
         };
         match call.map_err(|_| Outcome::Cancelled)? {
-            LateCall::Stored => stored.push(entry),
+            LateCall::Stored => stored.push((entry.event, entry.call_key, entry.json)),
             // The copy of a result that was answered directly, which its hooks have seen.
-            LateCall::Answered if !waiting(&entry.1) => {}
+            LateCall::Answered if !waiting(&entry.call_key) => {}
             _ => held.push(entry),
         }
     }

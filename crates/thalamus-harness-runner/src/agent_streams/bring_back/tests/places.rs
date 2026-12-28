@@ -22,6 +22,8 @@ impl Describe for Daemon {
         Ok(Described {
             live: self.live.load(SeqCst).then_some(stamp),
             owner_synced: true,
+            owner_configured: true,
+            gone: false,
         })
     }
 }

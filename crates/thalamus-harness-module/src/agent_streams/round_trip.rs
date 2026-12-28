@@ -1478,6 +1478,8 @@ impl crate::scope_epochs::Describe for ChosenFolder {
         Ok(crate::scope_epochs::Described {
             live: chosen.then(|| self.stamp.clone()),
             owner_synced: true,
+            owner_configured: true,
+            gone: false,
         })
     }
 }

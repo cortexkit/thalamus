@@ -46,6 +46,8 @@ impl Describe for Daemon {
         Ok(Described {
             live: (epoch > 0).then_some(stamp),
             owner_synced: true,
+            owner_configured: true,
+            gone: false,
         })
     }
 }
@@ -292,6 +294,7 @@ async fn every_kind_of_provider_route_opens_again_under_the_live_epoch() {
                     .await
                     .map_err(|error| format!("{:?}", error.outcome))
                     .unwrap();
+                assert_eq!(opened.route.scope_epoch(), Some(2));
                 opened.route.request(json!({}), budget).await.is_ok()
             }
             "compaction" => {

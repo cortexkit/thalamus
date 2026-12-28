@@ -41,9 +41,15 @@ impl Describe for Owner {
     async fn describe(&self, owner: &Principal, scope_ref: &str) -> Result<Described, NoAnswer> {
         let request = json!({"op": "scope.describe", "owner": owner, "ref": scope_ref});
         let reply = self.control(request).await;
+        let owner_synced = reply["owner_synced"].as_bool().ok_or(NoAnswer::Failed)?;
+        let owner_configured = reply["owner_configured"]
+            .as_bool()
+            .ok_or(NoAnswer::Failed)?;
         Ok(Described {
             live: serde_json::from_value(reply["scope"].clone()).map_err(|_| NoAnswer::Failed)?,
-            owner_synced: reply["owner_synced"].as_bool().ok_or(NoAnswer::Failed)?,
+            owner_synced,
+            owner_configured,
+            gone: reply["status"] == "not_live" && (owner_synced || !owner_configured),
         })
     }
 }

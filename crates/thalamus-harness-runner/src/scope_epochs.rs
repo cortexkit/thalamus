@@ -29,6 +29,10 @@ use tokio::{
     time::{timeout, Instant},
 };
 
+mod late_results;
+pub(crate) use late_results::describes_chat;
+pub use late_results::LegacyScope;
+
 /// The wait after the first answer that names no live later epoch. It doubles with each
 /// further one, up to [`LAST_WAIT`].
 const FIRST_WAIT: Duration = Duration::from_secs(1);
@@ -76,6 +80,11 @@ pub struct Described {
     /// Whether the scope's owner has registered its scopes since the daemon started, or never
     /// will because the daemon's settings don't name it.
     pub owner_synced: bool,
+    /// Whether the daemon names this exact owner, without folding in aliases.
+    pub owner_configured: bool,
+    /// The daemon reports no scope and no owner registration is still outstanding.
+    /// A scope reported as ended is not gone: its name may register again.
+    pub gone: bool,
 }
 
 /// Asks the daemon about a scope.
@@ -87,6 +96,11 @@ pub trait Describe: Send + Sync {
 /// The runner's side: the sessions recorded under a scope, and their runs.
 #[async_trait]
 pub(crate) trait Sessions: Send + Sync {
+    /// The agent of this root chat, if known. The outer option requires a usable root
+    /// record that still names the recorded scope.
+    fn legacy_late_agent(&self, _session: &str, _scope: &SessionScope) -> Option<Option<String>> {
+        None
+    }
     /// The scope that `stamp` names, if it is a later epoch of `refused` and stands for the
     /// same work. `None` leaves the sessions as they are.
     fn later(&self, refused: &SessionScope, stamp: &ScopeStamp) -> Option<SessionScope>;

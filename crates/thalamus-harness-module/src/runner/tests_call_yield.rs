@@ -1241,6 +1241,7 @@ async fn a_handed_back_calls_result_reaches_the_session_after_a_restart() {
         provider: "aft".into(),
         tool: "bash".into(),
         scope: scope.clone(),
+        dispatch_epoch: None,
     };
     let interim = json!({"outcome": "completed",
         "result": {"content": [{"type": "text", "text": "Still running."}]}});

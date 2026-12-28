@@ -221,6 +221,7 @@ impl Runner {
         destination: (&str, &str),
         attempt: (&str, u64, &str),
         format: Format,
+        epoch: Option<u64>,
     ) -> Result<(), Error> {
         let (incarnation, dispatches, provider_key) = attempt;
         self.store.write(reference, |tx| {
@@ -235,8 +236,18 @@ impl Runner {
                 },
                 format,
                 crate::now().0,
-            )
+            )?;
+            tx.record_late_dispatch_epoch(key, epoch)
         })
+    }
+
+    pub(crate) fn late_dispatch_epoch(
+        &self,
+        reference: &str,
+        record: &ToolCallRecord,
+    ) -> Result<Option<u64>, Error> {
+        self.store
+            .snapshot(reference, |tx| tx.late_dispatch_epoch(record))
     }
 
     pub(crate) fn result_dispatch_format(
@@ -1188,6 +1199,109 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    #[test]
+    fn late_result_dispatch_proof_survives_restart_for_the_same_attempt_only() {
+        use crate::native_tools::{matching_late_result, HandedBack, LATE_SCOPE_MISMATCH};
+        use cortexkit_role_tool_provider::late_results::LateEntry;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dispatch.db");
+        let (db, ledger) = crate::tests::open(&path);
+        let store = store::Store::open(db).unwrap();
+        let scope: crate::management::SessionScope = serde_json::from_value(json!({
+            "owner": "reserved:prefrontal-core", "ref": "chat", "epoch": 7,
+        }))
+        .unwrap();
+        store
+            .write("s", |tx| {
+                for key in ["legacy", "proved", "later-attempt"] {
+                    let mut record = record(key, key);
+                    record.scope = serde_json::to_string(&scope).unwrap();
+                    assert!(tx.record_tool_call(&record, 1)?);
+                }
+                tx.record_late_dispatch_epoch("proved", Some(9))?;
+                tx.record_late_dispatch_epoch("later-attempt", Some(9))?;
+                assert!(tx.settle_yielded_call(
+                    "proved",
+                    "run-1",
+                    1,
+                    &json!({}),
+                    &HandedBack {
+                        call: cortexkit_role_llm_runner::call_yield::YieldedCall::new(
+                            crate::MODULE_ID,
+                            "proved"
+                        ),
+                        provider: "aft".into(),
+                        tool: "read".into(),
+                        scope: scope.clone(),
+                        dispatch_epoch: Some(9),
+                    },
+                    2
+                )?);
+                Ok(())
+            })
+            .unwrap();
+        drop((store, ledger));
+
+        let (db, _ledger) = crate::tests::open(&path);
+        let store = store::Store::open(db).unwrap();
+        store
+            .read("s", |tx| {
+                let legacy = tx.tool_call_record("legacy")?.unwrap();
+                assert_eq!(tx.late_dispatch_epoch(&legacy)?, None);
+                let exact = tx.tool_call_record("proved")?.unwrap();
+                assert_eq!(tx.late_dispatch_epoch(&exact)?, Some(9));
+                let mut other = tx.tool_call_record("later-attempt")?.unwrap();
+                other.incarnation = "old-writer".into();
+                other.provider_key.push_str("#rerun-1");
+                other.dispatches += 1;
+                assert_eq!(tx.late_dispatch_epoch(&other)?, None);
+                Ok(())
+            })
+            .unwrap();
+        let [waiting] = &store.waiting_notices().unwrap()[..] else {
+            panic!("expected one waiting notice")
+        };
+        assert_eq!(waiting.call.dispatch_epoch, Some(9));
+        let entry = |epoch| {
+            serde_json::to_string(
+                &LateEntry::new(
+                    "result",
+                    "reserved:prefrontal-core",
+                    "chat",
+                    epoch,
+                    format!("reserved:{}", crate::MODULE_ID),
+                    "proved",
+                    "event",
+                    100,
+                )
+                .with_result(json!({"content":[{"type":"text","text":"provider payload"}]})),
+            )
+            .unwrap()
+        };
+        for (epoch, completes) in [(7, false), (9, true), (10, false)] {
+            let reply = matching_late_result(
+                &[entry(epoch)],
+                "proved",
+                &waiting.call.scope,
+                crate::MODULE_ID,
+                waiting.call.dispatch_epoch,
+                crate::scope_epochs::LegacyScope::Confirmed(10),
+            )
+            .unwrap()
+            .raw_for_test();
+            match reply {
+                crate::native_tools::Outcome::Completed { .. } if completes => (),
+                crate::native_tools::Outcome::OutcomeUnknown {
+                    code,
+                    detail: Value::Null,
+                    ..
+                } if !completes => assert_eq!(code, LATE_SCOPE_MISMATCH),
+                _ => panic!("unexpected outcome at epoch {epoch}: {reply:?}"),
+            }
+        }
     }
 
     /// A call's outcome is kept until the host's history holds the call's result: an

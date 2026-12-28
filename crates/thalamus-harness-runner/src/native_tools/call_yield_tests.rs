@@ -305,6 +305,86 @@ async fn yielded_result_and_late_notice_each_use_their_own_cut() {
 #[derive(Default)]
 struct Notices(std::sync::Mutex<Vec<(String, ProviderNotice)>>, AtomicBool);
 
+#[tokio::test(start_paused = true)]
+async fn late_result_already_stored_before_restart_sends_unknown_notice_for_a_gone_legacy_scope() {
+    use cortexkit_role_llm_runner::call_yield::YieldedCall;
+    use cortexkit_role_tool_provider::late_results::LateEntry;
+
+    let dir = crate::tests::module_data_dir();
+    let path = dir.path().join("store.db");
+    let scope = tests::scope();
+    let call = HandedBack {
+        call: YieldedCall::new(crate::MODULE_ID, "msg_held/legacy-call"),
+        provider: "aft".into(),
+        tool: "work".into(),
+        scope: scope.clone(),
+        dispatch_epoch: None,
+    };
+    let key = call.call.call_key.clone();
+    {
+        let (_, ledger) = crate::tests::open(&path);
+        let entry = LateEntry::new(
+            "result",
+            "reserved:prefrontal-core",
+            &scope.scope_ref,
+            scope.epoch,
+            format!("reserved:{}", crate::MODULE_ID),
+            &key,
+            "event",
+            100,
+        )
+        .with_result(json!({"content":[{"type":"text","text":"must-not-be-shown"}]}));
+        ledger
+            .lock()
+            .unwrap()
+            .store_late_entries(
+                "aft",
+                &[(
+                    "event".into(),
+                    key.clone(),
+                    serde_json::to_string(&entry).unwrap(),
+                )],
+                100,
+            )
+            .unwrap();
+    }
+    let (_, ledger) = crate::tests::open(&path);
+    assert!(stored_late_result(&ledger, "aft", &key, &scope, crate::MODULE_ID, None).is_none());
+    let provider = Arc::new(super::held_tests::ScopedProvider::default());
+    provider.refuse(scope.epoch, "scope_not_live");
+    provider.set_legacy_scope(LegacyScope::Rejected);
+    let notices = Arc::new(Notices::default());
+    let done = Arc::new(AtomicBool::new(false));
+    let sent = done.clone();
+    tokio::time::timeout(
+        LATE_SLOW,
+        call_yield::deliver_late_notice(
+            ledger.clone(),
+            call,
+            provider.source(scope.epoch),
+            NoticeTarget::Runner(notices.clone()),
+            Some(Box::new(move || sent.store(true, Ordering::SeqCst))),
+            Policy::current(result_intake::Format::Legacy),
+            ResultHooks::default(),
+        ),
+    )
+    .await
+    .expect("permanent absence did not release the owed notice");
+    assert!(done.load(Ordering::SeqCst));
+    let notices = notices.0.lock().unwrap();
+    let [(_, notice)] = notices.as_slice() else {
+        panic!("expected one notice")
+    };
+    assert!(notice.text.contains("outcome_unknown"), "{}", notice.text);
+    assert!(!notice.text.contains("must-not-be-shown"));
+    assert!(ledger
+        .lock()
+        .unwrap()
+        .late_entries("aft", &key)
+        .unwrap()
+        .is_empty());
+}
+
 #[async_trait]
 impl NoticeSender for Notices {
     async fn send(&self, module_id: &str, notice: &ProviderNotice) -> bool {

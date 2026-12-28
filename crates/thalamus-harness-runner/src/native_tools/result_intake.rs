@@ -913,6 +913,11 @@ enum Terminal {
 }
 
 impl TerminalReply {
+    pub(super) fn is_late_scope_mismatch(&self) -> bool {
+        matches!(&self.0, Terminal::Status(Outcome::OutcomeUnknown { code, .. })
+            if code == super::LATE_SCOPE_MISMATCH)
+    }
+
     pub(crate) fn payload(result: Value) -> Self {
         Self(Terminal::Payload(result))
     }

@@ -576,6 +576,8 @@ pub struct HandedBack {
     pub tool: String,
     /// The session's scope the call was sent under: its late result must name it.
     pub scope: crate::management::SessionScope,
+    /// The route that actually carried the dispatch, when recorded.
+    pub dispatch_epoch: Option<u64>,
 }
 
 /// Marks a handed-back call's notice as dealt with in the call's record once it was stored.
@@ -596,7 +598,15 @@ pub(crate) async fn deliver_late_notice(
     hooks: ResultHooks,
 ) {
     let key = call.call.call_key.clone();
-    let waiter = late_waiter(&ledger, &call.provider, &key, source);
+    let waiter = late_waiter(
+        &ledger,
+        &call.provider,
+        &key,
+        source,
+        &call.scope,
+        call.dispatch_epoch,
+        &call.call.carrier,
+    );
     let result = loop {
         if let Some(result) = stored_late_result(
             &ledger,
@@ -604,6 +614,7 @@ pub(crate) async fn deliver_late_notice(
             &key,
             &call.scope,
             &call.call.carrier,
+            call.dispatch_epoch,
         ) {
             break result;
         }
@@ -645,7 +656,17 @@ pub(crate) async fn deliver_uncertain_notice(
     let deliver = async {
         let mut ready = ready;
         let from_feed = async {
-            let waiter = source.map(|source| late_waiter(&ledger, &call.provider, key, source));
+            let waiter = source.map(|source| {
+                late_waiter(
+                    &ledger,
+                    &call.provider,
+                    key,
+                    source,
+                    &call.scope,
+                    call.dispatch_epoch,
+                    &call.call.carrier,
+                )
+            });
             loop {
                 if let Some(result) = stored_late_result(
                     &ledger,
@@ -653,6 +674,7 @@ pub(crate) async fn deliver_uncertain_notice(
                     key,
                     &call.scope,
                     &call.call.carrier,
+                    call.dispatch_epoch,
                 ) {
                     return result;
                 }
@@ -678,6 +700,11 @@ pub(crate) async fn deliver_uncertain_notice(
             outcome = withdrawal => outcome,
             _ = abandoned => return,
         };
+        if outcome.is_late_scope_mismatch() {
+            // The original answer is already unknown. This entry adds no provider report.
+            super::unstored::forget_late(&ledger, &call.provider, key);
+            return;
+        }
         if let Some(mut ready) = ready {
             if ready.wait_for(|published| *published).await.is_err() {
                 return;

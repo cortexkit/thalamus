@@ -31,6 +31,7 @@ pub(crate) struct HeldCall {
     pub bind: subc_protocol::BindIdentity,
     pub scope: crate::management::SessionScope,
     pub carrier: String,
+    pub dispatch_epoch: Option<u64>,
 }
 
 impl HeldCall {
@@ -41,6 +42,7 @@ impl HeldCall {
             &self.call_key,
             &self.scope,
             &self.carrier,
+            self.dispatch_epoch,
         )
         .is_some()
     }

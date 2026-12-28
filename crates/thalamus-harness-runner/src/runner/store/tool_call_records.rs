@@ -282,6 +282,50 @@ pub(crate) struct RecordedDispatch {
 }
 
 impl Tx<'_> {
+    /// Keep the route epoch with the same attempt that owns the dispatch proof.
+    pub(crate) fn record_late_dispatch_epoch(
+        &self,
+        key: &str,
+        epoch: Option<u64>,
+    ) -> rusqlite::Result<()> {
+        match epoch {
+            Some(epoch) => self.tx.execute(
+                "INSERT OR REPLACE INTO harness_runner_late_dispatch_epoch
+                 (session_ref,call_key,provider,provider_key,incarnation,dispatches,scope_epoch)
+                 SELECT session_ref,call_key,provider,provider_key,incarnation,dispatches,?3
+                 FROM harness_runner_tool_call WHERE session_ref=?1 AND call_key=?2",
+                params![self.session_ref, key, epoch.to_string()],
+            )?,
+            None => self.tx.execute(
+                "DELETE FROM harness_runner_late_dispatch_epoch WHERE session_ref=?1 AND call_key=?2",
+                params![self.session_ref, key],
+            )?,
+        };
+        Ok(())
+    }
+
+    pub(crate) fn late_dispatch_epoch(
+        &self,
+        record: &ToolCallRecord,
+    ) -> rusqlite::Result<Option<u64>> {
+        self.tx
+            .query_row(
+                "SELECT scope_epoch FROM harness_runner_late_dispatch_epoch
+             WHERE session_ref=?1 AND call_key=?2 AND provider=?3 AND provider_key=?4
+               AND incarnation=?5 AND dispatches=?6",
+                params![
+                    self.session_ref,
+                    record.call_key,
+                    record.provider,
+                    record.provider_key,
+                    record.incarnation,
+                    crate::sqlite_integer::sql_i64(record.dispatches)?
+                ],
+                |row| dispatch_epoch_from_row(row, 0),
+            )
+            .optional()
+    }
+
     /// The provider and route selection of call `key`, if the lane attempted delivery.
     pub(crate) fn dispatched_route(
         &self,
@@ -311,11 +355,14 @@ impl Tx<'_> {
         )
     }
 
-    pub(crate) fn awaited_at_retirement(&self) -> rusqlite::Result<Vec<AwaitedCall>> {
+    pub(crate) fn awaited_at_retirement(
+        &self,
+        ledger: &crate::management::SharedLedger,
+    ) -> rusqlite::Result<Vec<AwaitedCall>> {
         let mut calls = self.tx.prepare(
-            "SELECT provider,provider_key,?2,scope FROM harness_runner_tool_call
+            "SELECT provider,provider_key,?2,scope,call_key FROM harness_runner_tool_call
              WHERE session_ref=?1 AND state='held'
-             UNION SELECT provider,provider_key,carrier,scope FROM harness_runner_yielded_call
+             UNION SELECT provider,provider_key,carrier,scope,call_key FROM harness_runner_yielded_call
              WHERE session_ref=?1 AND noticed_at IS NULL",
         )?;
         let mut late = self.tx.prepare(
@@ -323,21 +370,47 @@ impl Tx<'_> {
         )?;
         let mut waiting = Vec::new();
         for call in calls.query_map(params![self.session_ref, crate::MODULE_ID], |row| {
-            Ok(AwaitedCall {
-                provider: row.get(0)?,
-                key: row.get(1)?,
-                carrier: row.get(2)?,
-                scope: row.get(3)?,
-            })
+            Ok((
+                AwaitedCall {
+                    provider: row.get(0)?,
+                    key: row.get(1)?,
+                    carrier: row.get(2)?,
+                    scope: row.get(3)?,
+                },
+                row.get::<_, String>(4)?,
+            ))
         })? {
-            let call = call?;
+            let (call, key) = call?;
             let entries = late
                 .query_map(params![call.provider, call.key], |row| row.get(0))?
                 .collect::<rusqlite::Result<Vec<String>>>()?;
             // A terminal result already in the ledger is not still running, even if
             // the held call or yielded notice has not taken it yet.
+            let exact = match self.tool_call_record(&key)? {
+                Some(record)
+                    if record.provider == call.provider && record.provider_key == call.key =>
+                {
+                    self.late_dispatch_epoch(&record)?
+                }
+                _ => None,
+            };
             if serde_json::from_str(&call.scope).ok().is_none_or(|scope| {
-                crate::native_tools::matching_late_result(&entries, &scope, &call.carrier).is_none()
+                let legacy = crate::native_tools::legacy_late_proof(
+                    ledger,
+                    &call.provider,
+                    &call.key,
+                    &scope,
+                    &call.carrier,
+                );
+                crate::native_tools::matching_late_result(
+                    &entries,
+                    &call.key,
+                    &scope,
+                    &call.carrier,
+                    exact,
+                    legacy,
+                )
+                .is_none()
             }) {
                 waiting.push(call);
             }
@@ -789,6 +862,13 @@ impl Tx<'_> {
         )?;
         Ok(())
     }
+}
+
+pub(super) fn dispatch_epoch_from_row(row: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<u64> {
+    let epoch: String = row.get(at)?;
+    epoch.parse().map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(at, rusqlite::types::Type::Text, Box::new(error))
+    })
 }
 
 impl Store {

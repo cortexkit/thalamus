@@ -369,6 +369,7 @@ async fn yielded_outcome_retries_the_paired_write_before_answering() {
         provider: record.provider,
         scope: serde_json::from_str(&record.scope).unwrap(),
         tool: record.tool,
+        dispatch_epoch: None,
     };
     let log = RecordLog {
         runner: f.runner.clone(),
