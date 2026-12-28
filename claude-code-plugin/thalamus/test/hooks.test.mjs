@@ -223,6 +223,26 @@ test("every step of a run's turn goes out on the run's model and effort", async 
   assert.deepEqual(await step(registered, interface_(() => steered), e), { ...e, model: "claude-opus-4-5", effort: "low" });
 });
 
+// Claude Code goes on with a turn that a restart cut by itself, as the first turn of its
+// process, and the module never sent the prompt that it names.
+test("a resumed turn goes out on its run's model and effort, and no later turn does", async () => {
+  const { register } = await import("../hooks/thalamus.mjs?resumed");
+  const registered = new Map();
+  register((name, hook) => registered.set(name, hook));
+  const resumes = JSON.stringify({ prompts: [], model: "claude-opus-4-5", effort: "xhigh", resumes: true });
+  await startTurn(registered, "written-by-claude-code", "turn-1");
+  for (const index of [0, 1]) {
+    const e = { ...STEP, index };
+    assert.deepEqual(await step(registered, interface_(() => resumes), e), { ...e, model: "claude-opus-4-5", effort: "xhigh" });
+  }
+  await startTurn(registered, "somebody-elses", "turn-2");
+  const later = { ...STEP, turnId: "turn-2" };
+  assert.equal(await step(registered, interface_(() => resumes), later), later);
+  // A process that resumes nothing leaves its first turn alone, too.
+  const plain = JSON.stringify({ prompts: ["prompt-1"], model: "claude-opus-4-5", effort: "xhigh" });
+  assert.equal(await step(registered, interface_(() => plain), STEP), STEP);
+});
+
 test("a step is left as Claude Code built it when the run's selection is missing, malformed or another run's", async () => {
   const registered = hooks();
   await startTurn(registered, "prompt-2", "turn-3");

@@ -2437,6 +2437,7 @@ fn a_runs_model_and_effort_are_written_for_its_prompts() {
             prompts: vec!["u3".into()],
             model: "claude-haiku-5-5".into(),
             effort: None,
+            resumes: false,
         })
     );
 }
@@ -2504,6 +2505,7 @@ fn a_request_must_carry_its_runs_model_and_named_effort() {
         prompts: vec!["u1".into()],
         model: "claude-opus-4-5".into(),
         effort: effort.map(str::to_owned),
+        resumes: false,
     };
     let sent =
         |effort: Value| json!({"model": "claude-opus-4-5", "output_config": {"effort": effort}});

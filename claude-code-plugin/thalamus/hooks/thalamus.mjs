@@ -91,18 +91,22 @@ export async function attachment(e, next) {
 // stdin, it writes the run's selection to a file of the session's private folder, which
 // the THALAMUS_RUN_SELECTION environment variable names:
 //
-//   {"prompts": [<uuid>, ...], "model": <full model id>, "effort"?: <named level>}
+//   {"prompts": [<uuid>, ...], "model": <full model id>, "effort"?: <named level>,
+//    "resumes"?: true}
 //
 // `prompts` are the uuids the run's prompt and steers went to stdin under; Claude Code
 // stores a prompt that starts a turn under its line's uuid, and a steer that comes after
 // the running turn ended starts a turn of the run too. `effort` is absent when the run
-// names none, and the effort Claude Code renders then stands.
+// names none, and the effort Claude Code renders then stands. `resumes` says that this
+// process was started to go on with the run's cut turn: Claude Code begins that turn
+// without a prompt of the module's, as the first turn of the process.
 //
 // The hook learns which prompt started each turn by watching: Claude Code appends the
 // prompt's row (`session.append`, through door "prompt") just before the turn starts
 // (`turn.start`, which names the turn's id). On each model request of a main-loop turn
 // (`turn.step`) it reads the file, and sets the model, and the effort when one is named,
-// only when the file lists the prompt that started that turn: never another run's. A step
+// only when the file lists the prompt that started that turn, or the turn is the resumed
+// one: never another run's. A step
 // left alone goes out on the model Claude Code was launched with, so the selection is set
 // on every step. A missing, unreadable or malformed file, or one for another run, leaves
 // the request as Claude Code built it; the module's gateway then holds any request that
@@ -120,6 +124,8 @@ const TURNS_KEPT = 8;
 let startingPrompt;
 // The prompt that started each recent main-loop turn, by the turn's id.
 const turnPrompts = new Map();
+// The first main-loop turn of this process, by its id.
+let firstTurn;
 
 // `session.append`: note the uuid of a prompt appended as a turn's start.
 export function appended(e) {
@@ -157,13 +163,21 @@ export function turnPrompt(e) {
   }
 }
 
+// Whether the model step `e` belongs to the first main-loop turn of this process.
+export function inFirstTurn(e) {
+  if (e?.agentId !== undefined || typeof e?.turnId !== "string") return false;
+  firstTurn ??= e.turnId;
+  return firstTurn === e.turnId;
+}
+
 // The step `e` with the run's model and effort from the selection file's `text`, when the
-// file lists `prompt`; `e` itself otherwise.
-export function selected(e, text, prompt) {
+// file lists `prompt`, or `first` and the process resumes the run; `e` itself otherwise.
+export function selected(e, text, prompt, first = false) {
   try {
-    if (typeof text !== "string" || typeof prompt !== "string") return e;
+    if (typeof text !== "string") return e;
     const selection = JSON.parse(text);
-    if (!Array.isArray(selection?.prompts) || !selection.prompts.includes(prompt)) return e;
+    const listed = Array.isArray(selection?.prompts) && selection.prompts.includes(prompt);
+    if (!listed && !(first && selection?.resumes === true)) return e;
     const { model, effort } = selection;
     if (typeof model !== "string" || model.trim() === "") return e;
     if (effort === undefined) return { ...e, model };
@@ -204,9 +218,10 @@ export function register(on) {
     let sent = e;
     try {
       const prompt = turnPrompt(e);
-      if (prompt !== undefined) {
+      const first = inFirstTurn(e);
+      if (prompt !== undefined || first) {
         const file = await $.env.get("THALAMUS_RUN_SELECTION");
-        if (typeof file === "string" && file !== "") sent = selected(e, await $.fs.read(file), prompt);
+        if (typeof file === "string" && file !== "") sent = selected(e, await $.fs.read(file), prompt, first);
       }
     } catch {
       sent = e;

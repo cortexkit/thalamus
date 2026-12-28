@@ -249,7 +249,7 @@ pub(super) struct ResumeCandidate {
     pub at: usize,
     /// Claude Code's content hash of it ([`crate::claude_code::journal::message_hash`]).
     pub hash: String,
-    /// Whether it is the request's last message.
+    /// Whether it is the request's last message, an effort setting behind it aside.
     pub last: bool,
 }
 
@@ -404,7 +404,8 @@ fn strip_blocks(
 
 /// [`strip_blocks`], changing a user message's own blocks only when `admit` says so. It is
 /// asked only about a message `plan` names a change in: with the message's position among
-/// the request's messages, its bytes' span, and whether it is the last message. A
+/// the request's messages, its bytes' span, and whether it is the last message but for the
+/// system messages behind it (Claude Code sets the effort in one). A
 /// `tool_result`'s content, planned with `nested`, is always admitted.
 fn walk_blocks(
     body: &[u8],
@@ -420,7 +421,13 @@ fn walk_blocks(
         return Ok(body.to_vec());
     };
     let messages = scan::array(body, &messages.value).map_err(walk)?;
-    let count = messages.len();
+    let role = |message: &Span| -> Option<String> {
+        let fields = scan::object(body, message).ok()?;
+        scan::string(body, &scan::member(&fields, "role")?.value)
+    };
+    let last = messages
+        .iter()
+        .rposition(|message| role(message).as_deref() != Some("system"));
     for (at, message) in messages.into_iter().enumerate() {
         if !scan::is_object(body, &message) {
             continue;
@@ -435,7 +442,7 @@ fn walk_blocks(
             continue;
         };
         let items = scan::array(body, &content.value).map_err(walk)?;
-        let mut admitted = || admit(at, &message, at + 1 == count);
+        let mut admitted = || admit(at, &message, Some(at) == last);
         edit_blocks(body, &items, &plan, &mut admitted, &mut edits).map_err(walk)?;
         if !nested {
             continue;
@@ -1039,6 +1046,20 @@ mod tests {
         let merged = BTreeSet::from([2]);
         let out = strip_resume_continuations(resumed.as_bytes(), &merged).unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), cut);
+        // Claude Code sets the effort in a message behind it.
+        let with_effort = |body: &str| {
+            let open = body.strip_suffix("]}").unwrap();
+            format!(
+                r#"{open},{{"role":"system","content":[],"output_config":{{"effort":"xhigh"}}}}]}}"#
+            )
+        };
+        let found = resume_candidates(with_effort(&resumed).as_bytes()).unwrap();
+        assert_eq!(
+            found.iter().map(|c| (c.at, c.last)).collect::<Vec<_>>(),
+            [(2, true)]
+        );
+        let out = strip_resume_continuations(with_effort(&resumed).as_bytes(), &merged).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), with_effort(&cut));
         // A candidate the host doesn't prove merged keeps every byte.
         assert_eq!(
             strip_resume_continuations(resumed.as_bytes(), &BTreeSet::new()).unwrap(),

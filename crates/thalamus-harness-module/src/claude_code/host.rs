@@ -702,6 +702,9 @@ struct RunSelection {
     /// The effort level the run named, one of [`EFFORTS`]. `None` leaves each request at
     /// the effort Claude Code renders, which is then not checked.
     effort: Option<String>,
+    /// Whether the session's process was started to go on with this run's cut turn. No
+    /// prompt starts that turn: Claude Code goes on by itself, as its first turn.
+    resumes: bool,
 }
 
 impl RunSelection {
@@ -710,6 +713,9 @@ impl RunSelection {
         let mut file = json!({"prompts": self.prompts, "model": self.model});
         if let Some(effort) = &self.effort {
             file["effort"] = json!(effort);
+        }
+        if self.resumes {
+            file["resumes"] = json!(true);
         }
         file
     }
@@ -2625,13 +2631,45 @@ impl ClaudeCodeHost {
                         .model
                         .as_ref()
                         .and_then(|model| model.variant.clone()),
+                    resumes: false,
                 });
             }
             current.clone()
         };
-        let Some(selection) = selection else {
-            return;
+        if let Some(selection) = selection {
+            Self::write_selection(session, &selection);
+        }
+    }
+
+    /// Record the model and effort of the run whose cut turn the session's next process
+    /// goes on with, and write them for the plugin, before that process starts. After a restart
+    /// of the module they come from the run's record.
+    fn select_resumed(&self, session: &Session) {
+        let run = self
+            .runner()
+            .and_then(|runner| runner.admitted_run(&session.reference).ok().flatten())
+            .and_then(|run| run.model);
+        let selection = {
+            let mut current = session.selection.lock().unwrap_or_else(|p| p.into_inner());
+            let earlier = current.take();
+            let (model, effort) = match (run, &earlier) {
+                (Some(run), _) => (run.model, run.variant),
+                (None, Some(earlier)) => (earlier.model.clone(), earlier.effort.clone()),
+                (None, None) => (session.model.clone(), None),
+            };
+            let selection = RunSelection {
+                prompts: earlier.map(|earlier| earlier.prompts).unwrap_or_default(),
+                model,
+                effort,
+                resumes: true,
+            };
+            *current = Some(selection.clone());
+            selection
         };
+        Self::write_selection(session, &selection);
+    }
+
+    fn write_selection(session: &Session, selection: &RunSelection) {
         #[cfg(test)]
         if UNWRITTEN_SELECTIONS
             .lock()

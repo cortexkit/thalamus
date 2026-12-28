@@ -23,7 +23,7 @@ pub(super) struct ResumeMerges {
 
 impl ClaudeCodeHost {
     /// Whether the message of `session_ref`'s request hashed `hash` holds a merged resume
-    /// continuation; `last` says it is the request's last message.
+    /// continuation; `last` says it is the last message somebody said in the request.
     pub(super) async fn proves_resume_merge(
         &self,
         session_ref: &str,

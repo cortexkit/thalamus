@@ -299,6 +299,9 @@ impl ClaudeCodeHost {
             tools: tools_offered.clone(),
             version: program.version.as_str().into(),
         });
+        if spec.resume_interrupted_turn {
+            self.select_resumed(session);
+        }
         let started = match self.declare_then_start(session, &owner, &record.session, || {
             // The first request can arrive before stdout is attached or the journal
             // has the continuation. Set the bit before spawning the child. The merge

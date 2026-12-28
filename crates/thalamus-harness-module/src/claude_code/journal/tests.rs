@@ -803,6 +803,70 @@ fn assistant_identities_do_not_collapse_identical_bodies() {
     assert_eq!(journal.bodies(&["msg_one", "msg_two"]).unwrap().len(), 2);
 }
 
+/// The runner keeps the id that an answer had when it was stored. Moving the chat to another
+/// harness reads the rows by these ids, also where the same words came again and the file
+/// names the answer differently.
+#[test]
+fn a_row_is_answered_by_every_id_its_answer_ever_had() {
+    let ask = |text: &str| json!({"role": "user", "content": [{"type": "text", "text": text}]});
+    let same = json!({"role": "assistant", "content": [{"type": "text", "text": "same"}]});
+    let other = json!({"role": "assistant", "content": [{"type": "text", "text": "other"}]});
+    let reply = |request: &str, id: &str, answer: &Value| {
+        json!({"type": "assistant", "requestRef": request, "message": {"id": id,
+            "role": "assistant", "model": id, "content": answer["content"]}})
+        .to_string()
+    };
+    // The first question and answer came with the chat from another harness, so no
+    // row says whose the answer is.
+    let asks: Vec<Value> = (0..5).map(|at| ask(&format!("question {at}"))).collect();
+    let mut lines = vec![
+        blob(&asks[0]),
+        blob(&same),
+        blob(&asks[1]),
+        request("r1", None, 0, &[&asks[0], &same, &asks[1]]),
+        reply("r1", "msg_one", &same),
+    ];
+    for (at, answer, carried) in [(2, &other, &same), (3, &same, &other), (4, &same, &same)] {
+        lines.push(blob(&asks[at]));
+        lines.push(request(
+            &format!("r{at}"),
+            Some(&format!("r{}", at - 1)),
+            2 * at - 1,
+            &[carried, &asks[at]],
+        ));
+        lines.push(reply(&format!("r{at}"), &format!("msg_{at}"), answer));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut known = std::collections::BTreeMap::new();
+    for end in 1..=lines.len() {
+        let journal = whole(&dir, &(lines[..end].join("\n") + "\n"));
+        for entry in journal.entries(true).unwrap_or_default() {
+            known.insert(entry.mid, entry.body_hash);
+        }
+    }
+    let journal = whole(&dir, &(lines.join("\n") + "\n"));
+    let now: Vec<_> = journal
+        .entries(true)
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.mid)
+        .collect();
+    assert!(
+        known.keys().any(|mid| !now.contains(mid)),
+        "no answer was renamed: {now:?}"
+    );
+    let mids: Vec<&str> = known.keys().map(String::as_str).collect();
+    let rows = journal.transcript_rows(true, &mids).unwrap();
+    for (mid, body) in &known {
+        let row = rows.get(mid).unwrap_or_else(|| panic!("{mid} has no row"));
+        assert_eq!(row["id"], json!(mid));
+        assert_eq!(&message_hash(&row["message"]), body, "{mid}");
+    }
+    let unknown = [format!("{}.1", "0".repeat(64)), "msg_unknown".to_owned()];
+    let unknown: Vec<&str> = unknown.iter().map(String::as_str).collect();
+    assert!(journal.transcript_rows(true, &unknown).unwrap().is_empty());
+}
+
 #[test]
 fn a_reply_keeps_its_identity_when_an_older_equal_body_is_omitted() {
     let user = json!({"role":"user","content":"one"});

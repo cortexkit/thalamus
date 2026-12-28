@@ -1087,18 +1087,29 @@ async fn real_claude_code_each_senders_send_starts_a_row_naming_it() {
 #[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 #[cfg(unix)]
 async fn real_claude_code_resumes_a_cut_step_under_the_same_run() {
-    resume_cut_step("claude-code-resume-cut", false).await;
+    resume_cut_step("claude-code-resume-cut", false, false).await;
+}
+
+/// The chat's first message has an effort setting of Claude Code's behind it, and Claude
+/// Code merges its words to go on into the message before that setting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[cfg(unix)]
+async fn real_claude_code_resumes_a_cut_first_step_under_the_same_run() {
+    resume_cut_step("claude-code-resume-first", false, true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 #[cfg(unix)]
 async fn real_claude_code_resumes_a_cut_step_with_a_compaction_provider() {
-    resume_cut_step("claude-code-resume-view", true).await;
+    resume_cut_step("claude-code-resume-view", true, false).await;
 }
 
 #[cfg(unix)]
-async fn resume_cut_step(name: &str, with_compaction: bool) {
+async fn resume_cut_step(name: &str, with_compaction: bool, first: bool) {
+    let mut chosen = model();
+    chosen["variant"] = json!("xhigh");
     let rig = Rig::start(name).await;
     rig.runner.set_resume_after_restart(true);
     let mut launch_plan = plan();
@@ -1112,16 +1123,18 @@ async fn resume_cut_step(name: &str, with_compaction: bool) {
     }
     let routed = rig.route_through_gateway().await;
     let binding = rig.binding(name);
-    routed.answer([answer("msg_resume_ready", "Ready.", None)]);
-    let ready = rig
-        .turn(
-            &binding,
-            json!({
-                "prompt": "get ready", "send_id": "ready", "model": model(), "plan": launch_plan
-            }),
-        )
-        .await;
-    assert_eq!(ready["state"], "completed", "{ready}");
+    if !first {
+        routed.answer([answer("msg_resume_ready", "Ready.", None)]);
+        let ready = rig
+            .turn(
+                &binding,
+                json!({
+                    "prompt": "get ready", "send_id": "ready", "model": chosen, "plan": launch_plan
+                }),
+            )
+            .await;
+        assert_eq!(ready["state"], "completed", "{ready}");
+    }
     let asked = routed.upstream.received.lock().unwrap().len();
     let mut watch = Watch::live(&rig, &binding).await;
     *routed.upstream.pace.lock().unwrap() = Some(std::time::Duration::from_millis(300));
@@ -1135,7 +1148,8 @@ async fn resume_cut_step(name: &str, with_compaction: bool) {
         .start_run(
             &binding,
             json!({
-                "prompt": "resume this Claude step", "send_id": "resume-step", "model": model()
+                "prompt": "resume this Claude step", "send_id": "resume-step", "model": chosen,
+                "plan": launch_plan
             }),
         )
         .await;
@@ -1197,6 +1211,8 @@ async fn resume_cut_step(name: &str, with_compaction: bool) {
         .await;
     assert_eq!(requests.len(), 2, "{requests:?}; status: {status}");
     assert_eq!(requests[0], requests[1]);
+    let sent: Value = serde_json::from_str(&requests[1]).unwrap();
+    assert_eq!(sent["output_config"]["effort"], "xhigh", "{sent}");
     let status = super::super::tests::settle(&rig.runner, &binding, &run, 60).await;
     assert_eq!(status["state"], "completed", "{status}");
     let endings: Vec<_> = rig
@@ -1206,6 +1222,13 @@ async fn resume_cut_step(name: &str, with_compaction: bool) {
         .filter(|e| e["event"] == "run_ended" && e["run_id"] == run)
         .collect();
     assert_eq!(endings.len(), 1, "{endings:?}");
+    let result = rig
+        .call(&binding, "run.result", json!({"run_id": run}))
+        .await;
+    assert!(
+        result.to_string().contains("The completed retry."),
+        "the run's answer is its own: {result}"
+    );
     let read = rig
         .call(
             &binding,
@@ -1258,7 +1281,8 @@ async fn resume_cut_step(name: &str, with_compaction: bool) {
         let hash = rows
             .iter()
             .filter(|row| row["type"] == "api-request")
-            .filter_map(|row| row["tail"].as_array().and_then(|tail| tail.last()))
+            .filter_map(|row| row["tail"].as_array())
+            .flatten()
             .filter_map(Value::as_str)
             .find(|hash| reader.proves_restart_merge(hash))
             .expect("the reader did not prove a merge from a journaled request hash");

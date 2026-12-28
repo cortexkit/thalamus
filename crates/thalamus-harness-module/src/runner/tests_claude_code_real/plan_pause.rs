@@ -29,7 +29,9 @@ async fn real_claude_code_plan_pause_resumes_the_request_after_a_tool() {
             ],
         ),
     ]);
-    let params = json!({"send_id":"plan-wait","prompt":"Call echo and report the result.","model":model(),"plan":plan()});
+    let mut chosen = model();
+    chosen["variant"] = json!("xhigh");
+    let params = json!({"send_id":"plan-wait","prompt":"Call echo and report the result.","model":chosen,"plan":plan()});
     let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
     *rig.provider.tool_gate.lock().unwrap() = Some(gate.clone());
     let run = rig.start_run(&owner, params).await;
@@ -90,6 +92,7 @@ async fn real_claude_code_plan_pause_resumes_the_request_after_a_tool() {
     let requests = received(&routed);
     assert_eq!(requests.len(), 3, "{requests:?}");
     assert_eq!(requests[2]["messages"], refused[1]["messages"]);
+    assert_eq!(requests[2]["output_config"]["effort"], "xhigh");
     assert_ne!(earlier_launch(&folder).unwrap().as_ref(), Some(&process));
     let page = rig
         .call(&owner, "session.read", json!({}))

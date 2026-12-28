@@ -824,6 +824,19 @@ pub(crate) fn transcript_message(
     json!({"id":mid, "type":"message", "role":role, "message":served_form(message), "time":{"created":created}})
 }
 
+/// The last message of `path`, a request's messages, that somebody said. Claude Code puts a
+/// system message of its own behind the newest one to set the effort ([`is_effort_frame`]).
+fn last_spoken(index: &Index, path: &[Hash]) -> Option<Hash> {
+    path.iter()
+        .rev()
+        .find(|hash| {
+            index
+                .message(hash)
+                .is_none_or(|message| message.role != "system")
+        })
+        .copied()
+}
+
 fn is_effort_frame(message: &Value) -> bool {
     message.as_object().is_some_and(|fields| fields.len() == 3)
         && message["role"] == "system"
@@ -1032,8 +1045,12 @@ impl Journal {
                     }
                     if role == "user" {
                         if let Some(resume) = &mut self.restart_continuations {
-                            let previous = self.latest.as_ref().ok().and_then(|path| path.last());
-                            resume.note_blob(hash, &entry["message"], previous.copied());
+                            let previous = self
+                                .latest
+                                .as_ref()
+                                .ok()
+                                .and_then(|path| last_spoken(&self.index, path));
+                            resume.note_blob(hash, &entry["message"], previous);
                         }
                         if host_parts::is_wrapped_safety_note(&entry["message"]["content"]) {
                             self.wrapped_safety_blobs.insert(hash);
@@ -1189,8 +1206,7 @@ impl Journal {
             .latest
             .as_ref()
             .ok()
-            .and_then(|path| path.last())
-            .copied();
+            .and_then(|path| last_spoken(&self.index, path));
         let kept = match (&mut self.latest, extends) {
             (Ok(path), true) if keep <= path.len() => {
                 #[cfg(test)]
@@ -2597,9 +2613,18 @@ impl Journal {
         let wanted: std::collections::HashSet<&str> = mids.iter().copied().collect();
         let mut file = self.open()?;
         let history = self.history(with_reply)?;
-        let positions = history.positions_of_mids(&wanted);
+        let mut positions: Vec<(usize, &str)> = wanted
+            .into_iter()
+            .filter_map(|mid| {
+                let at = history
+                    .position_of_mid(mid)
+                    .or_else(|| history.position_of_earlier_mid(mid))?;
+                Some((at, mid))
+            })
+            .collect();
+        positions.sort_unstable();
         if budget != usize::MAX {
-            for at in &positions {
+            for (at, _) in &positions {
                 let entry = history.entry(*at);
                 let message = unhex(&entry.body_hash).and_then(|hash| self.index.message(&hash));
                 let Some(message) = message else {
@@ -2615,10 +2640,10 @@ impl Journal {
             }
         }
         // Read in history order, as the first entry each id names.
-        for at in positions {
-            let entry = history.entry(at);
-            let row = self.transcript_row(&mut file, &entry)?;
-            out.insert(entry.mid, row);
+        for (at, mid) in positions {
+            let mut row = self.transcript_row(&mut file, &history.entry(at))?;
+            row["id"] = json!(mid);
+            out.insert(mid.to_owned(), row);
         }
         Ok(out)
     }
@@ -3607,15 +3632,50 @@ impl HistoryView<'_> {
             })
     }
 
-    /// The position of the first entry named by each of `mids` that the history holds,
-    /// ascending, without scanning either stretch of the history.
-    fn positions_of_mids(&self, mids: &std::collections::HashSet<&str>) -> Vec<usize> {
-        let mut positions: Vec<usize> = mids
+    /// Where the message is that the runner stored as `mid` and the file names differently now.
+    /// Claude Code gives its messages no ids. An answer that repeats an earlier one word for
+    /// word is named by its provider id or by its hash and a count, and which of the two can
+    /// change when the same words come again or the chat came from another harness. Its
+    /// content is the same under every name.
+    fn position_of_earlier_mid(&self, mid: &str) -> Option<usize> {
+        let index = &self.journal.index;
+        let (hash, repeats) = match index::hash_mid(mid) {
+            Some((hash, repeats)) => (hash, Some(repeats as usize)),
+            None => (*index.answer_body(mid)?, None),
+        };
+        let key = index.find(&hash)?;
+        let start = self.settled.len();
+        let open: Vec<usize> = match &self.segment {
+            std::borrow::Cow::Borrowed(_) => self
+                .journal
+                .open_index
+                .positions(key)
+                .iter()
+                .map(|at| *at as usize)
+                .collect(),
+            std::borrow::Cow::Owned(entries) => (0..entries.len())
+                .filter(|at| entries[*at].message() == key)
+                .collect(),
+        };
+        let reply = self
+            .reply
+            .as_ref()
+            .filter(|reply| reply.message() == key)
+            .map(|_| self.len() - 1);
+        let places: Vec<usize> = self
+            .journal
+            .settled_places(key)
             .iter()
-            .filter_map(|mid| self.position_of_mid(mid))
+            .map(|at| *at as usize)
+            .chain(open.into_iter().map(|at| start + at))
+            .chain(reply)
             .collect();
-        positions.sort_unstable();
-        positions
+        // Without a count, the newest: only an answer is named by its provider id, and what
+        // came with the chat from another harness stands before every answer of the file's own.
+        repeats
+            .and_then(|repeats| places.get(repeats))
+            .or(places.last())
+            .copied()
     }
 
     /// Where `wanted`, a request's message hashes in order ([`message_hash`]), lines up

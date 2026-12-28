@@ -1037,7 +1037,7 @@ impl Index {
 }
 
 /// The hash and the repeats in an id made of them, when `mid` is exactly how one is written.
-fn hash_mid(mid: &str) -> Option<(Hash, u32)> {
+pub(super) fn hash_mid(mid: &str) -> Option<(Hash, u32)> {
     let (digits, repeats) = match mid.split_once('.') {
         None => (mid, 0),
         Some((digits, repeats)) => (digits, repeats.parse().ok().filter(|n| *n != STORED)?),

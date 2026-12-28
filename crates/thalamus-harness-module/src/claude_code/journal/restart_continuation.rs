@@ -14,11 +14,11 @@
 //! for byte the request the restart cut, and every later request sends the same bytes for
 //! that message. The words alone prove nothing, since a person can send them too: a merge
 //! is proven by this reader ([`Journal::proves_restart_merge`]), or, before the reader has
-//! seen it, by being the last message of the first request that holds the words after
-//! the module launched a process to resume a cut turn.
+//! seen it, by being the last message (an effort setting behind it aside) of the first
+//! request that holds the words after the module launched a process to resume a cut turn.
 
 use super::image_note::{Block, Change};
-use super::{message_hash, unhex, Hash, Journal};
+use super::{last_spoken, message_hash, unhex, Hash, Journal};
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
 
@@ -177,8 +177,7 @@ impl Journal {
             .latest
             .as_ref()
             .ok()
-            .and_then(|path| path.last())
-            .copied();
+            .and_then(|path| last_spoken(&self.index, path));
         // Read the original body only for a pending continuation a blob didn't prove.
         // A body we can't read and verify supplies no evidence for an alias.
         let original = latest
@@ -323,6 +322,44 @@ mod tests {
             } else {
                 assert!(reader.restart_exclusions().is_empty(), "{case}");
             }
+        }
+    }
+
+    /// Claude Code sets the effort in a system message behind the newest one, and can name
+    /// another effort when it goes on.
+    #[test]
+    fn an_effort_setting_behind_the_message_hides_no_merge() {
+        let text = |text: &str| json!({"type":"text", "text":text});
+        let prompt = json!({"role":"user", "content":[text("first words")]});
+        let merged = json!({"role":"user", "content":[text("first words\n"), text(CONTINUE)]});
+        let effort =
+            |level: &str| json!({"role":"system", "content":[], "output_config":{"effort":level}});
+        let (before, after) = (effort("xhigh"), effort("medium"));
+        let blob = |message: &Value| json!({"type":"api-request-blob", "hash":message_hash(message), "message":message});
+        let request = |id: &str, tail: [&Value; 2]| json!({"type":"api-request", "id":id, "tail":tail.map(message_hash)});
+        let uuid = "89742362-11ec-407c-9a29-b23e3009e662";
+        for with_blob in [true, false] {
+            let mut rows = vec![
+                blob(&prompt),
+                blob(&before),
+                request("cut", [&prompt, &before]),
+                json!({"type":"user", "uuid":uuid, "isMeta":true, "message":{"role":"user", "content":[text(CONTINUE)]}}),
+            ];
+            if with_blob {
+                rows.push(blob(&merged));
+            }
+            rows.push(blob(&after));
+            rows.push(request("resumed", [&merged, &after]));
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("session.jsonl");
+            let lines: String = rows.iter().map(|row| format!("{row}\n")).collect();
+            std::fs::write(&file, lines).unwrap();
+            let mut reader = Journal::new(&file).recognizing_restart_continuations(true);
+            reader.refresh().unwrap();
+            assert!(reader.proves_restart_merge(&message_hash(&merged)));
+            assert_eq!(reader.restart_exclusions(), [uuid]);
+            let history = reader.history(false).unwrap();
+            assert_eq!(history.mid(0), message_hash(&prompt));
         }
     }
 
