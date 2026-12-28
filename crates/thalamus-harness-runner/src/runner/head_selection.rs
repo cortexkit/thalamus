@@ -377,6 +377,7 @@ pub(super) fn take_choice(
     };
     for mut send in tx.live_sends_on::<super::SendRecord>(&session.lineage)? {
         if send.state != super::SendState::Accepted
+            || super::selected_turn::tagged(&send)
             || send.model.is_none()
             || send.fields.contains_key("model")
             || tx.delivery_receipt(&send.delivery_id)?.is_some()

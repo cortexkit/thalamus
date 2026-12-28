@@ -10,16 +10,25 @@ tokio::task_local! {
     pub static SEND_RECORDED_BARRIER:
         std::cell::RefCell<Option<tokio::sync::oneshot::Sender<()>>>;
 }
+use super::selected_turn;
 use crate::management::{Bootstrap, OpenModel, SessionScope};
 use cortexkit_role_llm_runner::{
     adopt::{check_drift, AdoptReply, AdoptRequest},
     describe::Retention,
     retract::RetractRequest,
     run::RunCancelRequest,
-    send::{delivered_as, SendReply},
+    send::delivered_as,
 };
 use cortexkit_role_tool_provider::catalog::composition_digest;
 pub(super) use identity::{field_digests, reused_field};
+
+pub(super) fn id_reuse(field: String) -> Refusal {
+    Refusal::new(
+        errors::SEND_ID_REUSE,
+        "send_id was used for a different send",
+        Some(json!({"field": field})),
+    )
+}
 use looks::Looks;
 use sha2::{Digest, Sha256};
 use std::{future::Future, pin::Pin};
@@ -177,6 +186,7 @@ const ACCEPTED_FIELDS: &[&str] = &[
     "content",
     "delivery",
     "delivery_order",
+    selected_turn::REPLACES,
     "plan",
     "retention",
     "retention_policy",
@@ -739,7 +749,7 @@ impl Runner {
         if send.first && self.declares_mid_run_model(&session.harness) {
             self.say_mid_run_model(&session.harness, baseline.to_mut());
         }
-        let mut answer = reply_for(&session.harness, &baseline, send, run, self.handed(send));
+        let mut answer = reply::project(&session.harness, &baseline, send, run, self.handed(send));
         if let Some(wait) = answer.get_mut("send_awaits") {
             super::causes::send_wait(wait, send, false);
         }
@@ -900,6 +910,11 @@ impl Runner {
         send: &SendRecord,
         prompt: &str,
     ) -> Option<DeliveryRequest> {
+        if selected_turn::tagged(send)
+            && (!self.selected_turn_on(&session.harness) || send.model.is_none())
+        {
+            return None;
+        }
         let host = session.host.as_ref()?;
         // A host whose native steer only joins a running turn (Pi's) can't start a turn
         // with one: a legacy steer accepted as its own run must use prompt instead,
@@ -967,6 +982,9 @@ impl Runner {
         provider_notice: bool,
         catch_up: bool,
     ) -> Result<Value, Refusal> {
+        let guarded_retry =
+            self.check_selected_delivery(binding.harness(), &params, provider_notice)?;
+        let is_selected = guarded_retry.is_some();
         if let Some(object) = params.as_object() {
             self.check_plan_wait(object)?;
         }
@@ -1026,7 +1044,9 @@ impl Runner {
         // A top-level `cache` is checked on its own below, naming its own field
         // (`cache_policy`): decoded with the rest of the send, a malformed one would refuse
         // the whole send under another name.
-        let request = if object.contains_key(super::cache_policy::FIELD) {
+        let request = if is_selected {
+            delivery::selected_request(&object, media_only_send)?
+        } else if object.contains_key(super::cache_policy::FIELD) {
             let mut rest = object.clone();
             rest.remove(super::cache_policy::FIELD);
             delivery::request(&rest, media_only_send)?
@@ -1077,7 +1097,7 @@ impl Runner {
             None if binding.attested().is_none() => return Err(Refusal::not_owner(None)),
             _ => {}
         }
-        if record.is_none() {
+        if record.is_none() && !is_selected {
             self.host_for_harness(binding.harness())?;
         }
         // Then the key, before the send is checked against the plan: a retry repeats a
@@ -1088,14 +1108,24 @@ impl Runner {
         // just the caller's key.
         let caller = delivery::sender(binding)?;
         let send_id = json!([caller, wire_send_id]).to_string();
-        let existing = self.existing_send(binding, record.as_ref(), &wire_send_id)?;
+        if let Some(selected) = &guarded_retry {
+            let live = record.as_ref().filter(|session| {
+                session.expired_at.is_none() && self.expiry(&session_ref, session).is_none()
+            });
+            if let Some(first) = self.store.snapshot(&session_ref, |tx| {
+                selected.check(tx, live, &caller, &send_id, &fields)
+            })?? {
+                return self.recorded_reply(&session_ref, &first.send_id);
+            }
+        }
+        let existing = if is_selected {
+            None
+        } else {
+            self.existing_send(binding, record.as_ref(), &wire_send_id)?
+        };
         if let Some(existing) = existing {
             if let Some(field) = reused_field(&existing.fields, &fields) {
-                return Err(Refusal::new(
-                    errors::SEND_ID_REUSE,
-                    "send_id was used for a different send",
-                    Some(json!({ "field": field })),
-                ));
+                return Err(id_reuse(field));
             }
             Self::check_retracted(&existing)?;
             if super::recovery_reads::local_only() {
@@ -1129,12 +1159,12 @@ impl Runner {
             self.observe_locked(&session_ref, &mut _guard).await;
             return self.recorded_reply(&session_ref, &existing.send_id);
         }
-        if self.follows_folder() {
+        if !is_selected && self.follows_folder() {
             if let Some(refusal) = self.replay_folder_refusal(&session_ref, &send_id, &fields)? {
                 return Err(refusal);
             }
         }
-        if let Some(session) = &record {
+        if let Some(session) = record.as_ref().filter(|_| !is_selected) {
             if let Some(reply) = self.repeated_message(
                 binding,
                 &session_ref,
@@ -1197,9 +1227,14 @@ impl Runner {
         }
         let describe = self.delivery_describe(binding.harness());
         let template = object.get("template").is_some_and(|value| !value.is_null());
-        let preflight = delivery::prepare(binding, record.as_ref(), &request, &describe, || {
-            Ok(Some(Arc::new(delivery::UncheckedPartNumbers)))
-        })?;
+        let preflight = delivery::prepare(
+            binding,
+            record.as_ref(),
+            &request,
+            &describe,
+            is_selected,
+            || Ok(Some(Arc::new(delivery::UncheckedPartNumbers))),
+        )?;
         if preflight.1 == "steer"
             || preflight.2.as_ref().is_some_and(|order| {
                 order
@@ -1388,9 +1423,14 @@ impl Runner {
                 None
             };
             super::send_clock::mark("template");
-            delivery::prepare(binding, record.as_ref(), &request, &describe, || {
-                Ok(numbering)
-            })?
+            delivery::prepare(
+                binding,
+                record.as_ref(),
+                &request,
+                &describe,
+                is_selected,
+                || Ok(numbering),
+            )?
         } else {
             preflight
         };
@@ -1446,6 +1486,11 @@ impl Runner {
         super::send_clock::mark("hook");
         match record {
             None => {
+                if is_selected {
+                    return Err(Refusal::transient(
+                        "session disappeared before retry acceptance",
+                    ));
+                }
                 self.admit_boxed(
                     binding,
                     &session_ref,
@@ -1465,7 +1510,11 @@ impl Runner {
             }
             Some(session) => {
                 let policy = Box::new(delivery::PreparedPolicy::new(
-                    &session, request, &object, urgent,
+                    &session,
+                    request,
+                    &object,
+                    urgent,
+                    guarded_retry,
                 ));
                 // The person's own steer, or a marked sender's urgent message, asks the
                 // session's waiting calls to hand back (`call_yield`, `notice_yield`). That
@@ -1560,6 +1609,21 @@ impl Runner {
         let Some(session) = record.as_ref() else {
             return Ok(None);
         };
+        if selected_turn::requested(params) {
+            let caller = delivery::sender(binding)?;
+            let key = json!([caller, wire_send_id]).to_string();
+            let Some(first) = self
+                .store
+                .snapshot(&session_ref, |tx| tx.send::<SendRecord>(&key))?
+            else {
+                return Ok(None);
+            };
+            let fields = field_digests(object)?;
+            if let Some(field) = reused_field(&first.fields, &fields) {
+                return Err(id_reuse(field));
+            }
+            return self.recorded_reply(&session_ref, &first.send_id).map(Some);
+        }
         let parked = session.waits_for_wake();
         if parked && !self.resume_after_restart() {
             return Ok(None);
@@ -2970,7 +3034,7 @@ impl Runner {
                 .store
                 .snapshot(session_ref, |tx| tx.live_runs::<Value>())?
                 .is_empty();
-            if between_runs {
+            if between_runs && policy.selected.is_none() {
                 self.note_host_switch(session_ref, guard, &mut session)
                     .await?;
             }
@@ -3313,6 +3377,9 @@ impl Runner {
         // `read` is the record a later send read before waiting on the host; the first
         // send of a session makes its record, so it has none.
         let first = read.is_none();
+        let guarded_retry = policy
+            .as_ref()
+            .and_then(|(_, policy)| policy.selected.as_ref());
         if first && interactive.is_none() {
             return Err(super::user_commands::missing_policy());
         }
@@ -3439,7 +3506,7 @@ impl Runner {
         } else {
             ordered
         };
-        let delivery = if ordered.is_some() {
+        let delivery = if ordered.is_some() && guarded_retry.is_none() {
             String::new()
         } else {
             delivery
@@ -3497,6 +3564,11 @@ impl Runner {
         // The model a run started now runs under: the send's own, else the session's
         // selection (both only on a harness with head selection).
         let run_model = starting_model(&session, send_model.as_ref());
+        let tier = if guarded_retry.is_some() {
+            Some(tier.unwrap_or_default())
+        } else {
+            tier
+        };
         let requested_tier = match active
             .as_ref()
             .filter(|_| may_join || super::service_tier::has_joining_mode(ordered.as_ref()))
@@ -3566,7 +3638,7 @@ impl Runner {
                 tx.activate_setup_lifetime(&session.lineage)
             })?;
         }
-        if !joins && run_model.is_some() {
+        if !joins && run_model.is_some() && guarded_retry.is_none() {
             session.head_selection.asked = run_model.clone();
         }
         let run_id = match (&active, joins) {
@@ -3675,7 +3747,7 @@ impl Runner {
         let record_send = |tx: &mut super::store::Tx<'_>,
                            session: &SessionRecord|
          -> rusqlite::Result<()> {
-            if !blocked && can_start_run(send.ordered.as_ref()) {
+            if !blocked && guarded_retry.is_none() && can_start_run(send.ordered.as_ref()) {
                 super::plan_pause::finish_for_model(tx, session, send_model.as_ref(), now)?;
             }
             if first {
@@ -3875,14 +3947,37 @@ impl Runner {
                 })
             })?,
             Some(base) => {
-                session = self
-                    .write_patch(
+                let accepted = self
+                    .write_patch_checked(
                         session_ref,
                         &RecordPatch::between(base, &session),
+                        |tx, current| {
+                            let Some(selected) = guarded_retry else {
+                                return Ok(Ok(()));
+                            };
+                            let caller = send.sender.as_deref().expect("send has a sender");
+                            Ok(
+                                match selected.check(
+                                    tx,
+                                    Some(current),
+                                    caller,
+                                    &send_id,
+                                    &send.fields,
+                                )? {
+                                    Ok(None) => Ok(()),
+                                    Ok(Some(first)) => Err(Ok(first.send_id)),
+                                    Err(refusal) => Err(Err(refusal)),
+                                },
+                            )
+                        },
                         record_send,
                     )?
-                    .ok_or_else(|| Refusal::transient("session record missing"))?
-                    .0;
+                    .ok_or_else(|| Refusal::transient("session record missing"))?;
+                session = match accepted {
+                    Ok((written, ())) => written,
+                    Err(Ok(first)) => return self.recorded_reply(session_ref, &first),
+                    Err(Err(refusal)) => return Err(refusal),
+                };
             }
         }
         if session.history_intake_open {
@@ -3966,7 +4061,10 @@ impl Runner {
         // An account wait belongs in the first receipt, so check an opted-in idle send
         // before answering even when observation must first choose its delivery mode.
         let idle_ordered = send.ordered.is_some() && idle && !blocked && !send.wait_for_account;
-        if idle_ordered || (starts_now && !joins && active.is_none() && decision_ready) {
+        if (guarded_retry.is_some() && !blocked)
+            || idle_ordered
+            || (starts_now && !joins && active.is_none() && decision_ready)
+        {
             let reply = self.recorded_reply(session_ref, &send_id)?;
             let runner = self.self_ref.clone();
             let session_ref = session_ref.to_owned();
@@ -4328,6 +4426,7 @@ pub(super) mod folder;
 mod identity;
 mod looks;
 mod repeated;
+pub(super) mod reply;
 
 pub use again::redeliver_aborted;
 pub(super) use again::{
@@ -4432,6 +4531,7 @@ impl Runner {
         folder_checked: bool,
     ) -> Result<bool, Refusal> {
         if !self.starter_has_turn(session_ref, session, send)?
+            || !self.selected_turn_ready(session_ref, send)?
             || self.waits_for_account(session_ref, send)?
         {
             return Ok(false);
@@ -4812,165 +4912,6 @@ mod mark_retry_vectors {
 #[cfg(test)]
 #[path = "send_launch_refusal_tests.rs"]
 mod launch_refusal_tests;
-
-/// Whether a `pending` reply in `session` names the send's `submission_id`: exactly when
-/// its harness declares `retract`, the one use of the id (llm-runner §9). Later answers
-/// report the delivery and its run, never the submission.
-fn names_submission(harness: &str) -> bool {
-    crate::runner::declares_group(harness, groups::RETRACT)
-}
-
-/// The stored send-status projection, shared by status reads and transactional notices.
-/// Of the session it reads only its harness and baseline, so a notice can be built
-/// without decoding the session's whole record.
-pub(super) fn reply_for(
-    harness: &str,
-    baseline: &Baseline,
-    send: &SendRecord,
-    run: Option<&RunRecord>,
-    handed: bool,
-) -> Value {
-    if matches!(send.state, SendState::Superseded | SendState::Expired) {
-        return super::causes::send_outcome(
-            send,
-            run,
-            harness,
-            json!({"state": if send.state == SendState::Superseded {"superseded"} else {"expired"}}),
-        );
-    }
-    // A send proved not to have landed and unable to land later: final, the same on
-    // every read, with no `delivered` receipt. Its run id is
-    // named only when that run was recorded: an ordered send that never started a turn
-    // has a provisional id no `run.status` or `run.result` knows.
-    if let Some(not_delivered) = &send.not_delivered {
-        let mut reply = SendReply::new(cortexkit_role_llm_runner::send::states::NOT_DELIVERED)
-            .with_reason(&not_delivered.reason);
-        if run.is_some() {
-            reply = reply.with_run_id(&send.run_id);
-        }
-        // The sender can match a never-delivered refusal to the pending submission.
-        if (not_delivered.reason == cortexkit_role_llm_runner::send::REASON_CATALOG_WITHDRAWN
-            || super::spend_wait::is_wait_error(&not_delivered.reason))
-            && names_submission(harness)
-        {
-            reply = reply.with_submission_id(Runner::submission_id(send));
-        }
-        if send.first {
-            reply = reply.with_baseline(baseline.clone());
-        }
-        return super::causes::send_outcome(
-            send,
-            run,
-            harness,
-            serde_json::to_value(reply).expect("send reply is JSON"),
-        );
-    }
-    if let Some(run) = run.filter(|run| run.restart_wait().is_some()) {
-        let mut reply = SendReply::new("paused")
-            .with_pause_reason(super::restart::REASON)
-            .with_run_id(&run.run_id);
-        if let Some(delivered) = &send.delivered {
-            reply = reply.with_delivered(delivered.clone());
-        }
-        if send.first {
-            reply = reply.with_baseline(baseline.clone());
-        }
-        return serde_json::to_value(reply).expect("send reply is JSON");
-    }
-    // An ordered steer can be handed to the host while a tool is still running,
-    // before the next step delivers it. Selection is not confirmation:
-    // keep its submission pending until the receipt becomes final.
-    let awaiting_ordered_steer = send.delivery == "steer"
-        && send
-            .delivered
-            .as_ref()
-            .is_none_or(|d| d.r#as == delivered_as::PENDING);
-    if send.ordered.is_some()
-        && ((send.delivery.is_empty()
-            && send
-                .delivered
-                .as_ref()
-                .is_none_or(|d| d.r#as == delivered_as::PENDING))
-            || awaiting_ordered_steer
-            || super::answer_notes::is_in_answer(send))
-    {
-        let mut reply = json!({"state": "pending"});
-        if names_submission(harness) {
-            reply["submission_id"] = json!(Runner::submission_id(send));
-        }
-        if send.first {
-            reply["baseline"] = json!(baseline);
-        }
-        if let Some(wait) = &send.send_awaits {
-            reply["send_awaits"] = json!(wait);
-        }
-        return reply;
-    }
-    let mut reply = match run {
-        // A send that starts its own run has started once the host has it, even
-        // before the landing is confirmed: `active` with its run, and `delivered`
-        // absent until the receipt confirms delivery. Before hand-over, a send can name the
-        // pending run committed with it without claiming that the host has it.
-        Some(run) if run.state == "pending" && run.send_id == send.send_id && handed => {
-            SendReply::new(cortexkit_role_llm_runner::send::states::ACTIVE).with_run_id(&run.run_id)
-        }
-        Some(run) if run.state == "pending" => {
-            let reply = SendReply::new(cortexkit_role_llm_runner::send::states::PENDING)
-                .with_run_id(&run.run_id);
-            if names_submission(harness) {
-                reply.with_submission_id(Runner::submission_id(send))
-            } else {
-                reply
-            }
-        }
-        // A steer whose run ended before the host had it still goes out: it starts a run of
-        // its own. Until then `finished` would read as delivered into the run that ended.
-        Some(run)
-            if run.terminal()
-                && send.delivery == "steer"
-                && run.send_id != send.send_id
-                && send.delivered.is_none()
-                && !handed =>
-        {
-            let reply = SendReply::new(cortexkit_role_llm_runner::send::states::PENDING);
-            if names_submission(harness) {
-                reply.with_submission_id(Runner::submission_id(send))
-            } else {
-                reply
-            }
-        }
-        Some(run) if run.terminal() => {
-            SendReply::new(cortexkit_role_llm_runner::send::states::FINISHED)
-                .with_run_id(&run.run_id)
-        }
-        Some(run) => {
-            SendReply::new(cortexkit_role_llm_runner::send::states::ACTIVE).with_run_id(&run.run_id)
-        }
-        None => SendReply::new(cortexkit_role_llm_runner::send::states::FINISHED),
-    };
-    if let Some(delivered) = &send.delivered {
-        reply = reply.with_delivered(delivered.clone());
-        if delivered.is_delivered() || delivered.r#as == delivered_as::UNKNOWN {
-            // Use the run_id stored on the send even if retention removed the run
-            // row or the run has not advanced past pending yet.
-            reply = reply.with_run_id(&send.run_id);
-        }
-    }
-    if send.first {
-        reply = reply.with_baseline(baseline.clone());
-    }
-    if reply.state == cortexkit_role_llm_runner::send::states::PENDING {
-        if let Some(wait) = &send.send_awaits {
-            reply = reply.with_send_awaits((**wait).clone());
-        }
-    }
-    super::causes::send_outcome(
-        send,
-        run,
-        harness,
-        serde_json::to_value(reply).expect("send reply is JSON"),
-    )
-}
 
 #[cfg(test)]
 mod prefrontal_alias_tests;

@@ -186,6 +186,8 @@ impl RecordPatch {
     }
 }
 
+type CheckedPatch<T, R> = Option<Result<(SessionRecord, T), R>>;
+
 impl Runner {
     /// Write `patch` onto the session's record as the store holds it when the write
     /// runs, read inside the write's own transaction, then run `also` in that transaction
@@ -197,6 +199,28 @@ impl Runner {
         patch: &RecordPatch,
         also: impl FnOnce(&mut store::Tx<'_>, &SessionRecord) -> rusqlite::Result<T>,
     ) -> Result<Option<(SessionRecord, T)>, Error> {
+        Ok(self
+            .write_patch_checked(
+                reference,
+                patch,
+                |_, _| Ok::<_, rusqlite::Error>(Ok::<_, std::convert::Infallible>(())),
+                also,
+            )?
+            .map(|result| match result {
+                Ok(written) => written,
+                Err(impossible) => match impossible {},
+            }))
+    }
+
+    /// Like `write_patch`, but validate against the unpatched record before writing
+    /// anything. A rejected check ends the transaction without changing the session.
+    pub(super) fn write_patch_checked<T, R>(
+        &self,
+        reference: &str,
+        patch: &RecordPatch,
+        check: impl FnOnce(&store::Tx<'_>, &SessionRecord) -> rusqlite::Result<Result<(), R>>,
+        also: impl FnOnce(&mut store::Tx<'_>, &SessionRecord) -> rusqlite::Result<T>,
+    ) -> Result<CheckedPatch<T, R>, Error> {
         // The record is answered as `Runner::session` reads it: a moved session's tags are
         // never rendered, whatever its stored flag says, and a written record stores that,
         // as a write of the record `Runner::session` answered always did.
@@ -206,6 +230,9 @@ impl Runner {
             let Some(mut stored) = tx.session::<SessionRecord>()? else {
                 return Ok(None);
             };
+            if let Err(refusal) = check(tx, &stored)? {
+                return Ok(Some(Err(refusal)));
+            }
             if withheld && stored.host.is_some() {
                 stored.render_tags = false;
             }
@@ -214,7 +241,7 @@ impl Runner {
                 tx.put_session(&stored, now)?;
             }
             let value = also(tx, &stored)?;
-            Ok(Some((stored, value)))
+            Ok(Some(Ok((stored, value))))
         })
     }
 

@@ -46,7 +46,12 @@ impl Runner {
         let now = self.now();
         let describe = self.delivery_describe(&session.harness);
         for send in sends {
-            if send.delivery.is_empty() {
+            if send.not_delivered.is_some()
+                || (super::selected_turn::tagged(send) && !self.selected_turn_on(&session.harness))
+            {
+                continue;
+            }
+            if super::selected_turn::waits_for_boundary(send) {
                 if send.prompt.is_some()
                     && send.ordered.as_ref().is_some_and(|order| {
                         !order.withdraw_requested
@@ -79,6 +84,11 @@ impl Runner {
         session: &SessionRecord,
         send: &SendRecord,
     ) -> Result<bool, Error> {
+        let selected = super::selected_turn::tagged(send);
+        let selected_on = self.selected_turn_on(&session.harness);
+        if selected && !selected_on {
+            return Ok(false);
+        }
         if self.stops_everything(session_ref) {
             return Ok(false);
         }
@@ -113,11 +123,11 @@ impl Runner {
         }
         // The fence is for held-host recovery. Hosts without a holder keep their
         // existing paths; Claude Code already hands its starts over one at a time.
-        if session.hold.is_none()
-            && !self
+        let keeps_order = session.hold.is_some()
+            || self
                 .host_for(session)?
-                .holder_managed(session.content.as_ref())
-        {
+                .holder_managed(session.content.as_ref());
+        if !keeps_order && !selected_on {
             return Ok(true);
         }
         self.store.snapshot(session_ref, |tx| {
@@ -129,7 +139,7 @@ impl Runner {
             }) else {
                 return Ok(false);
             };
-            if !current.delivery.is_empty() {
+            if !super::selected_turn::waits_for_boundary(&current) {
                 let Some(run) = tx.run_summary::<super::read::RunMeta>(&send.run_id)? else {
                     return Ok(false);
                 };
@@ -149,9 +159,11 @@ impl Runner {
                 return Ok(false);
             }
             let sends = tx.live_sends_on(&session.lineage)?;
-            Ok(self
-                .starter_head_in(tx, session, &sends)?
-                .is_some_and(|head| head.send_id == send.send_id))
+            let head = self.starter_head_in(tx, session, &sends)?;
+            if !keeps_order && !selected && !sends.iter().any(super::selected_turn::tagged) {
+                return Ok(true);
+            }
+            Ok(head.is_some_and(|head| head.send_id == send.send_id))
         })
     }
 
@@ -290,6 +302,12 @@ impl Runner {
             })
         {
             return Ok(Some(Ok(receipt)));
+        }
+        if !self.selected_turn_ready(session_ref, send)? {
+            return Ok(None);
+        }
+        if super::selected_turn::tagged(send) && request.model != send.model {
+            return Ok(None);
         }
         let _move_activity = self
             .store
@@ -446,7 +464,14 @@ pub(super) fn sender_grant<'a>(senders: &'a [PlanSender], caller: &str) -> Optio
     senders.iter().find(|sender| sender.module == module)
 }
 
-fn delivery_order(harness: &str, request: &SendRequest) -> Result<Option<DeliveryOrder>, Refusal> {
+fn delivery_order(
+    harness: &str,
+    request: &SendRequest,
+    selected: bool,
+) -> Result<Option<DeliveryOrder>, Refusal> {
+    if selected {
+        return Ok(Some(DeliveryOrder::new(vec![Mode::IdleStart])));
+    }
     // Validate list-only members against the caller's delivery list before supplying
     // an internal list. Pi's legacy queue still waits where Send now can move it.
     let order = DeliveryOrder::decode(request.delivery_order.as_deref(), &request.runner_params)
@@ -488,6 +513,7 @@ fn authorize_send(
 /// while the lock is released, including while the send applies a pending plan.
 pub(super) struct PreparedPolicy {
     request: SendRequest,
+    pub(super) selected: Option<super::selected_turn::Request>,
     senders: Shared<Vec<PlanSender>>,
     step_items: Vec<super::step_transform::StepItem>,
     hand_back_fields: Map<String, Value>,
@@ -500,9 +526,11 @@ impl PreparedPolicy {
         request: SendRequest,
         object: &Map<String, Value>,
         urgent: bool,
+        selected: Option<super::selected_turn::Request>,
     ) -> Self {
         Self {
             request,
+            selected,
             senders: session.senders.clone(),
             step_items: session.step_items.clone(),
             hand_back_fields: ["delivery", "notice", "speaks_for"]
@@ -519,7 +547,7 @@ impl PreparedPolicy {
         session: &SessionRecord,
     ) -> Result<(), Refusal> {
         let caller = sender(binding)?;
-        let list = delivery_order(binding.harness(), &self.request)?;
+        let list = delivery_order(binding.harness(), &self.request, self.selected.is_some())?;
         authorize_send(
             binding,
             session,
@@ -578,6 +606,9 @@ pub(super) fn request(
     object: &Map<String, Value>,
     media_only_send: bool,
 ) -> Result<SendRequest, Refusal> {
+    if object.get("delivery").and_then(Value::as_str) == Some(super::selected_turn::MODE) {
+        return Err(Refusal::invalid("delivery"));
+    }
     // Decode delivery separately so even a malformed list gets its own field name.
     let mut base = object.clone();
     base.remove("delivery");
@@ -623,6 +654,19 @@ pub(super) fn request(
     Ok(request)
 }
 
+/// Decode the ordinary fields of a guarded retry with the standard send-request decoder.
+/// The caller checks the tag and guarded fields separately, then authorizes idle_start.
+pub(super) fn selected_request(
+    object: &Map<String, Value>,
+    media_only_send: bool,
+) -> Result<SendRequest, Refusal> {
+    let mut ordinary = object.clone();
+    ordinary.remove("delivery");
+    ordinary.remove(super::selected_turn::REPLACES);
+    ordinary.remove(super::cache_policy::FIELD);
+    request(&ordinary, media_only_send)
+}
+
 /// The numbers a session's next model request shows its parts under, by message id and
 /// part id.
 pub(crate) trait PartNumbers: Send + Sync {
@@ -648,7 +692,7 @@ pub(super) fn text_without_host(
     session: &SessionRecord,
     request: &SendRequest,
 ) -> Result<Option<String>, Refusal> {
-    let list = delivery_order(binding.harness(), request)?;
+    let list = delivery_order(binding.harness(), request, false)?;
     let Some(used) = list.and_then(|list| list.template) else {
         return Ok(Some(request.prompt_text().to_owned()));
     };
@@ -668,6 +712,7 @@ pub(super) fn prepare(
     session: Option<&SessionRecord>,
     request: &SendRequest,
     describe: &cortexkit_role_llm_runner::describe::RoleDescribe,
+    selected: bool,
     numbering: impl FnOnce() -> Result<Option<Arc<dyn PartNumbers>>, Refusal>,
 ) -> Result<(String, String, Option<OrderedSend>, bool), Refusal> {
     let groups = super::groups_for_harness(binding.harness());
@@ -689,7 +734,7 @@ pub(super) fn prepare(
         None => binding.stamp.as_ref().map(|stamp| &stamp.owner),
     };
     let urgent = notice_yield(binding, request, &plan_senders, scope_owner)?;
-    let list = delivery_order(binding.harness(), request)?;
+    let list = delivery_order(binding.harness(), request, selected)?;
     if let Some(session) = session {
         authorize_send(
             binding,
@@ -739,10 +784,14 @@ pub(super) fn prepare(
     } else {
         None
     };
-    let legacy = match request.delivery.unwrap_or(Delivery::Queue) {
-        Delivery::Queue => "queue",
-        Delivery::Steer => "steer",
-        Delivery::Interrupt => "interrupt",
+    let legacy = if selected {
+        super::selected_turn::MODE
+    } else {
+        match request.delivery.unwrap_or(Delivery::Queue) {
+            Delivery::Queue => "queue",
+            Delivery::Steer => "steer",
+            Delivery::Interrupt => "interrupt",
+        }
     };
     Ok((text, legacy.into(), ordered, urgent))
 }
@@ -1028,6 +1077,7 @@ mod legacy_queue_tests {
                 None,
                 &request,
                 &super::super::describe_pi_contract(false, false),
+                false,
                 || Ok(None),
             )
             .unwrap();

@@ -133,6 +133,7 @@ pub mod routing;
 pub mod run_params;
 mod run_request_facts;
 mod scenario_copy;
+mod selected_turn;
 pub mod send;
 pub mod spend_check;
 mod spend_holds;
@@ -2903,6 +2904,7 @@ pub struct Runner {
     model_change_flights: model_change::Flights,
     spend_check_waits: std::sync::atomic::AtomicBool,
     follows_folder: std::sync::atomic::AtomicBool,
+    selected_turn: std::sync::atomic::AtomicBool,
     spending_unsettled: std::sync::atomic::AtomicBool,
     turn_end_stamps: std::sync::atomic::AtomicBool,
     session_holds: std::sync::atomic::AtomicBool,
@@ -3387,6 +3389,7 @@ impl Runner {
             model_change_flights: Default::default(),
             spend_check_waits: Default::default(),
             follows_folder: Default::default(),
+            selected_turn: Default::default(),
             spending_unsettled: Default::default(),
             turn_end_stamps: Default::default(),
             session_holds: Default::default(),
@@ -3500,6 +3503,9 @@ impl Runner {
             if served {
                 description = with_group(description, group);
             }
+        }
+        if self.selected_turn_on(harness) {
+            description = with_group(description, selected_turn::MODE);
         }
         if self.takes_session_holds() {
             description["majors"][0]["ops"]
@@ -4031,6 +4037,7 @@ impl Runner {
             return Err(self.unserved_method(binding, method)?);
         }
         if method == ops::SESSION_SEND {
+            let _ = self.check_selected_delivery(binding.harness(), &params, provider_notice)?;
             self.check_plan_wait(members)?;
         }
         if let Ok(reference) = binding.session_ref() {

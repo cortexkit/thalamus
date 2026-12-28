@@ -11,7 +11,7 @@ use super::host::RunModelOffer;
 use super::model_change_costs::{follows_session, model_basis_matches, run_selection};
 use super::run_params::RoutedLimits;
 use super::service_tier::ServiceTier;
-use super::{Refusal, RunRecord, Runner, SessionRecord};
+use super::{Refusal, RunRecord, Runner, SendRecord, SessionRecord};
 use crate::routing::PlacedHold;
 use std::collections::BTreeSet;
 use std::sync::Mutex;
@@ -678,14 +678,10 @@ impl Runner {
                 session.head_selection.model_offer.number = offer_number;
                 let mut selection = PlanModel::new(&head.provider, &head.model);
                 selection.variant.clone_from(&head.variant);
-                let requested_tier = self
+                let starter = self
                     .store
-                    .snapshot(reference, |tx| tx.send::<super::SendRecord>(&run.send_id))?
-                    .and_then(|send| send.requested_tier)
-                    .filter(|tier| {
-                        tier.is_standard() || super::service_tier::has_levels(&head.provider)
-                    })
-                    .unwrap_or(head.service_tier);
+                    .snapshot(reference, |tx| tx.send::<SendRecord>(&run.send_id))?;
+                let requested_tier = tier_for_head_choice(head, starter.as_ref());
                 selection.service_tier = Some(requested_tier);
                 let admission_id = uuid::Uuid::new_v4().to_string();
                 let mut question = json!({
@@ -1987,6 +1983,18 @@ fn previous_selection(run: &RunRecord) -> Option<PlanModel> {
         return None;
     };
     Some(previous.selection.clone())
+}
+
+pub(super) fn tier_for_head_choice(
+    head: &super::head_selection::Choice,
+    starter: Option<&SendRecord>,
+) -> ServiceTier {
+    // A selected retry pins the tier when it starts, not when the person changes it later.
+    starter
+        .filter(|send| !super::selected_turn::tagged(send))
+        .and_then(|send| send.requested_tier)
+        .filter(|tier| tier.is_standard() || super::service_tier::has_levels(&head.provider))
+        .unwrap_or(head.service_tier)
 }
 
 fn differs_from_head(session: &SessionRecord, running: &PlanModel) -> bool {

@@ -424,7 +424,10 @@ impl Runner {
         let session = self.session(&binding.session_ref()?)?;
         Ok(self
             .existing_send(binding, session.as_ref(), send_id)?
-            .is_some_and(|send| send.delivered.as_ref().is_some_and(Delivered::is_delivered)))
+            .is_some_and(|send| {
+                super::selected_turn::tagged(&send)
+                    || send.delivered.as_ref().is_some_and(Delivered::is_delivered)
+            }))
     }
 
     pub(super) async fn promote(
@@ -491,10 +494,13 @@ impl Runner {
         // A final delivery already decides this request. Observing the host here could
         // advance the send's run and transcript even though `delivered` must change
         // nothing. Only an unresolved send needs a fresh view of the turn boundary.
-        let delivered = self
+        let settled_or_guarded = self
             .existing_send(binding, Some(&session), &request.send_id)?
-            .is_some_and(|send| send.delivered.as_ref().is_some_and(Delivered::is_delivered));
-        if !delivered {
+            .is_some_and(|send| {
+                super::selected_turn::tagged(&send)
+                    || send.delivered.as_ref().is_some_and(Delivered::is_delivered)
+            });
+        if !settled_or_guarded {
             self.observe_locked(&session_ref, &mut guard).await;
         }
         let find = || {
@@ -606,6 +612,11 @@ impl Runner {
             // confirms nothing, and the send is no longer waiting to be sent.
             None | Some(delivered_as::PENDING) => {}
             Some(_) => return Ok(Found::Answer(PromoteReply::NotQueued)),
+        }
+        if super::selected_turn::tagged(&send) {
+            return Ok(Found::Answer(PromoteReply::NotPromoted {
+                reason: PromoteReason::Unknown(super::selected_turn::MODE.into()),
+            }));
         }
         if !runner_held(&send, session) {
             // Chosen for a boundary already (it joined the running turn, or started one

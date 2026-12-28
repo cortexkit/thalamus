@@ -100,7 +100,7 @@ fn record(tx: &Tx<'_>, id: &str, shared: &mut Shared) -> rusqlite::Result<()> {
     let mut reply = if send.state == SendState::Retracted {
         json!({"state":"retracted"})
     } else {
-        send::reply_for(&session.harness, &session.baseline, &send, run, handed)
+        send::reply::project(&session.harness, &session.baseline, &send, run, handed)
     };
     if let Some(hold) = session.hold.as_ref().filter(|hold| hold.on) {
         if !handed

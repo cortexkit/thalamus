@@ -40,7 +40,7 @@ enum Look {
 
 /// A fresh delivery id does not erase an earlier hand-over. Require retained proof
 /// for every earlier retry generation; a gap or an unreadable receipt is not proof.
-fn earlier_attempts_proven(
+pub(super) fn earlier_attempts_proven(
     base: &str,
     current: &str,
     receipts: &[thalamus_harness::ledger::Receipt],
@@ -317,12 +317,21 @@ impl Runner {
             }
             let mut sends: Vec<SendRecord> = tx.live_sends_on(&session.lineage)?;
             let mut runs: Vec<RunRecord> = tx.live_runs_on(&session.lineage)?;
+            let selected_on = self.selected_turn_on(&session.harness);
+            let selected_order = selected_on && sends.iter().any(super::selected_turn::tagged);
+            let selected_head = if selected_order {
+                self.starter_head_in(tx, &session, &sends)?
+                    .map(|send| send.send_id.clone())
+            } else {
+                None
+            };
             let busy = paused || runs.iter().any(|run| run.state == "active");
             let held = session.hold.as_ref().is_some_and(|hold| hold.on);
             let first_start = sends
                 .iter()
                 .find(|send| {
                     send.lineage == session.lineage
+                        && (selected_on || !super::selected_turn::tagged(send))
                         && send.state == SendState::Accepted
                         && send.delivered.is_none()
                         && !send.delivery.is_empty()
@@ -338,10 +347,12 @@ impl Runner {
             let launch_block = std::cell::OnceCell::new();
             let mut notices = Vec::new();
             for send in &mut sends {
+                let selected = super::selected_turn::tagged(send);
                 if send.lineage != session.lineage
                     || send.state != SendState::Accepted
                     || send.delivered.is_some()
                     || send.not_delivered.is_some()
+                    || (selected && !selected_on)
                 {
                     continue;
                 }
@@ -379,7 +390,7 @@ impl Runner {
                     && run.is_some_and(|run| run.state == "active" && run.send_id != send.send_id);
                 let own_pending =
                     run.is_some_and(|run| run.send_id == send.send_id && run.state == "pending");
-                let ordered_due = send.delivery.is_empty()
+                let ordered_due = super::selected_turn::waits_for_boundary(send)
                     && send.ordered.as_ref().is_some_and(|order| {
                         !order.withdraw_requested
                             && !order.staged
@@ -387,7 +398,10 @@ impl Runner {
                             && super::delivery::choose(order, false, false, false, &describe)
                                 == Some(cortexkit_role_llm_runner::delivery_order::Mode::IdleStart)
                     });
-                let first = first_start.as_ref().is_none_or(|id| id == &send.send_id);
+                let first = selected_head
+                    .as_ref()
+                    .or(first_start.as_ref())
+                    .is_none_or(|id| id == &send.send_id);
                 let held_due = held
                     && refused.is_none()
                     && overdue_ends
@@ -467,12 +481,14 @@ impl Runner {
                     store::Retired::Now(notice) => notices.push(notice),
                     store::Retired::Nothing => {}
                 }
-                let ordered = send.delivery.is_empty();
+                let ordered = super::selected_turn::waits_for_boundary(send);
                 if !own_pending && (refused.is_some() || off && ordered) {
                     // An ordered send gets its run when it starts one. This was the start,
                     // so the run is there to say why it didn't happen. A message that was to
                     // join another turn has none of its own.
-                    send.delivery = "queue".into();
+                    if !selected {
+                        send.delivery = "queue".into();
+                    }
                     runs.push(super::events::pending_ordered_run(&session, send, None));
                 }
                 let mut events = Vec::new();

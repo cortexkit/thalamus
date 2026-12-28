@@ -225,7 +225,7 @@ async fn a_steer_its_run_ended_without_is_pending() {
         ..first.clone()
     };
     let state = |send: &SendRecord, handed| {
-        super::send::reply_for("opencode2", &Default::default(), send, Some(&run), handed)
+        super::send::reply::project("opencode2", &Default::default(), send, Some(&run), handed)
     };
     let waiting = state(&steer, false);
     assert_eq!(waiting["state"], "pending", "{waiting}");

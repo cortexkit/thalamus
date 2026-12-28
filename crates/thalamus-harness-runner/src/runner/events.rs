@@ -1020,9 +1020,11 @@ impl Runner {
         let mut sends: Vec<SendRecord> = self
             .store
             .read(session_ref, |tx| tx.live_sends_on(&session.lineage))?;
+        let selected_on = self.selected_turn_on(&session.harness);
+        let selected_order = selected_on && sends.iter().any(super::selected_turn::tagged);
         // Keep this pass's idle read with its starter. Even if another pass settles
         // that send during host I/O, the next starter needs a fresh boundary read.
-        let starter_head = if holder_managed || session.hold.is_some() {
+        let starter_head = if holder_managed || session.hold.is_some() || selected_order {
             self.store.snapshot(session_ref, |tx| {
                 Ok(self
                     .starter_head_in(tx, &session, &sends)?
@@ -1081,7 +1083,7 @@ impl Runner {
         };
         // Confirm handed-off inputs before choosing modes for older queued sends.
         // A newly landed owner input can open the run those sends must join.
-        sends.sort_by_key(|send| send.delivery.is_empty());
+        sends.sort_by_key(super::selected_turn::waits_for_boundary);
         // The runs are read once and held for the whole pass, which releases the session's
         // lock each time it waits on the host. Those waits check the session and its
         // window, not its runs (`io_phase`), and a run can change with neither: another
@@ -1298,6 +1300,23 @@ impl Runner {
             if super::answer_notes::is_in_answer(send) {
                 continue;
             }
+            let selected = super::selected_turn::tagged(send);
+            if selected
+                && !selected_on
+                && self
+                    .receipts
+                    .record(&DeliveryId(send.delivery_id.clone()))?
+                    .is_none_or(|receipt| {
+                        matches!(
+                            receipt.state,
+                            ReceiptState::Accepted | ReceiptState::NotSent { .. }
+                        )
+                    })
+            {
+                // A reader-only build can still reconcile deliveries already handed over,
+                // but must leave the unsent ones for an explicit withdrawal or a writer.
+                continue;
+            }
             // Do not settle an unfinished offer or let a later prompt pass it. A
             // receipt past acceptance can still be read while the host call finishes:
             // the host may need an observation to serve the model's first step.
@@ -1309,7 +1328,11 @@ impl Runner {
             {
                 break;
             }
-            if let Some(ordered) = send.ordered.as_ref().filter(|_| send.delivery.is_empty()) {
+            if let Some(ordered) = send
+                .ordered
+                .as_ref()
+                .filter(|_| super::selected_turn::waits_for_boundary(send))
+            {
                 if ordered.expires_at_ms.is_some_and(|at| now >= at) {
                     send.state = SendState::Expired;
                     send.prompt = None;
@@ -1320,7 +1343,12 @@ impl Runner {
                 if kept_by_move {
                     continue;
                 }
-                let busy = state != host::HostState::Idle || starting.is_some();
+                let busy = state != host::HostState::Idle
+                    || starting.is_some()
+                    || (selected && runs.iter().any(|run| run.state == "active"));
+                if selected && busy {
+                    continue;
+                }
                 if busy
                     && super::temperature::Terms::named_by(send)
                     && runs
@@ -1384,6 +1412,9 @@ impl Runner {
                     }
                     continue;
                 };
+                if selected && mode != cortexkit_role_llm_runner::delivery_order::Mode::IdleStart {
+                    continue;
+                }
                 if matches!(
                     mode,
                     cortexkit_role_llm_runner::delivery_order::Mode::ToolResult
@@ -1420,9 +1451,10 @@ impl Runner {
                     && (self.held(session_ref) || !starter_turn(send)
                         // Idle can precede the transaction below that ends the
                         // previous run. A new gateway request would still see it.
-                        || (self.host_for(&session)?.needs_settled_predecessor()
+                        || (!selected_order && self.host_for(&session)?.needs_settled_predecessor()
                             && runs.iter().any(|r| r.lineage == session.lineage && !r.terminal()))
-                         || ((holder_managed || session.hold.is_some())
+                        || (selected_order && runs.iter().any(|run| run.state == "active"))
+                         || ((holder_managed || session.hold.is_some() || selected_order)
                             && !self.starter_has_turn(session_ref, &session, send)?))
                 {
                     continue;
@@ -1438,12 +1470,15 @@ impl Runner {
                     continue;
                 }
                 send.ordered.as_mut().expect("an ordered send").landed_as = Some(mode);
-                send.delivery = if mode == cortexkit_role_llm_runner::delivery_order::Mode::Steer {
-                    "steer"
-                } else {
-                    "queue"
+                if !selected {
+                    send.delivery =
+                        if mode == cortexkit_role_llm_runner::delivery_order::Mode::Steer {
+                            "steer"
+                        } else {
+                            "queue"
+                        }
+                        .into();
                 }
-                .into();
                 let chosen_from = send.delivery_id.clone();
                 if let Some(active) = active.filter(|_| send.delivery == "steer") {
                     send.run_id = active.run_id.clone();
@@ -1518,7 +1553,7 @@ impl Runner {
                     if tx.live_run_rows()? != stored_runs
                         || !tx.send::<SendRecord>(&send.send_id)?.is_some_and(|stored| {
                             stored.state == SendState::Accepted
-                                && stored.delivery.is_empty()
+                                && super::selected_turn::waits_for_boundary(&stored)
                                 && stored.delivery_id == chosen_from
                         })
                     {
@@ -1808,7 +1843,11 @@ impl Runner {
                     });
                     if starts_pending
                         && (!starter_turn(send)
-                            || (settles_first
+                            || (selected
+                                && (state != host::HostState::Idle
+                                    || runs.iter().any(|run| run.state == "active")))
+                            || (!selected
+                                && settles_first
                                 && waits_for_earlier_run(&runs, &session.lineage, &send.run_id)))
                     {
                         continue;
@@ -1978,7 +2017,9 @@ impl Runner {
                         && send.ordered.as_ref().is_some_and(|order| order.staged)))
             {
                 if (!starter_turn(send)
-                    || (settles_first
+                    || (selected && runs.iter().any(|run| run.state == "active"))
+                    || (!selected
+                        && settles_first
                         && waits_for_earlier_run(&runs, &session.lineage, &send.run_id)))
                     && runs
                         .iter()
@@ -3672,6 +3713,9 @@ impl Runner {
             };
             let send = &mut sends[index];
             if send.state != SendState::Accepted || send.lineage != session.lineage {
+                continue;
+            }
+            if super::selected_turn::tagged(send) {
                 continue;
             }
             if send.redelivered {

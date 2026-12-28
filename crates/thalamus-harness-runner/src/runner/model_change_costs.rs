@@ -451,8 +451,10 @@ pub(super) fn follows_session(tx: &store::Tx<'_>, run: &RunRecord) -> rusqlite::
         return Ok(false);
     }
     Ok(tx.send::<SendRecord>(&run.send_id)?.is_none_or(|send| {
+        // A selected retry pins the model at hand-over, not for the life of its turn.
         send.route_decision_id.is_none()
-            && !["model", "account_route", "route_decision_id"]
+            && (super::selected_turn::tagged(&send) || !send.fields.contains_key("model"))
+            && !["account_route", "route_decision_id"]
                 .iter()
                 .any(|field| send.fields.contains_key(*field))
     }))

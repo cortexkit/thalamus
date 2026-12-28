@@ -65,6 +65,9 @@ mod retract_tests;
 #[path = "tests_rollback_floor.rs"]
 mod rollback_floor;
 #[cfg(test)]
+#[path = "tests_selected_turn.rs"]
+mod selected_turn;
+#[cfg(test)]
 #[path = "tests_send_answers_early.rs"]
 mod send_answers_early;
 #[cfg(test)]

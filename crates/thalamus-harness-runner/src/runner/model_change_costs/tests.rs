@@ -1,5 +1,7 @@
 use super::*;
 use crate::runner::{
+    model_change::tier_for_head_choice,
+    service_tier::ServiceTier,
     stand_in::{self, Fixture},
     store::entries::{EntryInput, SourceCheckpoint},
 };
@@ -156,6 +158,50 @@ impl Rig {
             run,
         )
     }
+}
+
+#[tokio::test]
+async fn selected_turn_gets_a_model_change_basis_but_an_explicit_model_does_not() {
+    let rig = Rig::start_with_send_model(host::OPENCODE2, true).await;
+    assert!(rig.read(NEW, "high").await.get("basis").is_none());
+
+    let head = crate::runner::head_selection::Choice {
+        provider: "anthropic".into(),
+        model: NEW.into(),
+        variant: Some("high".into()),
+        service_tier: ServiceTier::Fast,
+        at_ms: 0,
+    };
+    let tag = |field: Option<&str>| {
+        rig.f
+            .runner
+            .store
+            .write(&rig.reference, |tx| {
+                let run: RunRecord = tx.run(&rig.run)?.unwrap();
+                assert_eq!(run.state, "active");
+                let mut send: SendRecord = tx.send(&run.send_id)?.unwrap();
+                assert!(send.fields.contains_key("model"));
+                send.requested_tier = Some(ServiceTier::Standard);
+                if field.is_none() {
+                    assert_eq!(
+                        tier_for_head_choice(&head, Some(&send)),
+                        ServiceTier::Standard
+                    );
+                }
+                send.delivery = crate::runner::selected_turn::MODE.into();
+                assert_eq!(tier_for_head_choice(&head, Some(&send)), ServiceTier::Fast);
+                if let Some(field) = field {
+                    send.fields.insert(field.into(), String::new());
+                }
+                tx.put_send(&run.send_id, &send)
+            })
+            .unwrap();
+    };
+    tag(None);
+    assert!(rig.read(NEW, "high").await["basis"].is_string());
+
+    tag(Some("account_route"));
+    assert!(rig.read(NEW, "high").await.get("basis").is_none());
 }
 
 fn picked(model: &str, variant: &str) -> Value {
