@@ -374,6 +374,101 @@ async fn uploads_stop_counting_after_30_days_or_once_only_the_harness_has_them()
 }
 
 #[tokio::test]
+async fn selected_turn_reuses_both_refused_uploads_after_restart_and_expiry() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut f = fixture();
+    let binding = owner();
+    let key = binding.session_ref().unwrap();
+    f.clock.store(3 * 86_400_000, SeqCst);
+    let mut plan = worker_plan();
+    plan["model"] = json!({"provider":"sample", "model":"green"});
+    f.call(
+        &binding,
+        "session.send",
+        json!({"send_id":"open", "prompt":"hello", "plan":plan}),
+    )
+    .await
+    .unwrap();
+    f.handover_finished(&key).await;
+    f.observe(&key).await;
+    f.host.answer(&f.host.only(), "done");
+    f.observe(&key).await;
+    let first = upload(&f, b"first").await;
+    let second = upload(&f, b"second").await;
+    let orphan = upload(&f, b"first").await;
+    let files = json!([{"type":"upload","upload_id":first},{"type":"upload","upload_id":second}]);
+    let old = json!({"send_id":"old", "client_message_id":"first", "prompt":"",
+        "content":files, "delivery":["idle_start"]});
+    let retry = json!({"send_id":"new", "client_message_id":"retry", "prompt":"",
+        "content":files, "delivery":"selected_turn", "replaces":{"send_id":"old"},
+        "model":{"provider":"sample", "model":"green"}});
+    f.host.refuse_deliveries.store(true, SeqCst);
+    f.call(&binding, "session.send", old.clone()).await.unwrap();
+    f.handover_finished(&key).await;
+    f.observe(&key).await;
+    f.host.refuse_deliveries.store(false, SeqCst);
+    let status = f
+        .call(
+            &binding,
+            "session.send_status",
+            json!({"send_id":old["send_id"]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status["state"], "not_delivered", "{status}");
+    f.store
+        .with_conn(|db| {
+            db.execute(
+                "UPDATE harness_runner_upload SET committed_at=1 WHERE session_ref=?1",
+                [&key],
+            )
+        })
+        .unwrap();
+    f.restart();
+    f.runner.set_selected_turn(true);
+    f.runner.recover().await.unwrap();
+    f.runner.sweep().await;
+    for (id, state) in [
+        (&orphan, "gone"),
+        (&first, "committed"),
+        (&second, "committed"),
+    ] {
+        let status = f
+            .call(&binding, "session.upload_status", json!({"upload_id":id}))
+            .await
+            .unwrap();
+        assert_eq!(status["state"], state, "{status}");
+    }
+    let count = f.host.delivery_offers.load(SeqCst);
+    for _ in 0..2 {
+        f.call(&binding, "session.send", retry.clone())
+            .await
+            .unwrap();
+        f.handover_finished(&key).await;
+        f.observe(&key).await;
+    }
+    assert_eq!(f.host.delivery_offers.load(SeqCst), count + 1);
+    let delivery: String = f
+        .store
+        .with_conn(|db| {
+            db.query_row(
+                "SELECT json_extract(record,'$.delivery_id') FROM harness_runner_send
+         WHERE session_ref=?1 AND json_extract(record,'$.client_message_id')='retry'",
+                [&key],
+                |row| row.get(0),
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        f.runner.delivery_uploads(&delivery).unwrap(),
+        vec![
+            ("image/png".into(), b"first".to_vec()),
+            ("image/png".into(), b"second".to_vec())
+        ]
+    );
+}
+
+#[tokio::test]
 async fn upload_sweep_expires_unreferenced_uploads_but_preserves_accepted_sends() {
     let f = fixture();
     f.clock.store(
