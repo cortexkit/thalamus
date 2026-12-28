@@ -66,7 +66,9 @@ pub(super) fn answer(state: &State, body: &Value) -> Result<Value, Value> {
                 answer["service_tier_chosen"] = tier.clone();
             }
             if let Some(budget) = budget {
-                answer["budget_hold"] = json!({"hold_id":format!("kit-{model}"),"expires_at_ms":budget.limit["resets_at_ms"]});
+                // Without its owner, the hold would count as the Spending Tracker's.
+                answer["budget_hold"] = json!({"hold_id":format!("kit-{model}"),
+                    "expires_at_ms":budget.limit["resets_at_ms"],"owner":"conformance-routing"});
             }
             Ok(answer)
         }
