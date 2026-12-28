@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 /// questions when a read finishes or its routing identity becomes obsolete.
 pub(super) struct Advertisement {
     pub(super) known: Option<BTreeSet<String>>,
+    current: bool,
     module: Option<String>,
     pub(super) attempted: Option<Instant>,
     pub(super) fetching: Option<tokio::task::AbortHandle>,
@@ -18,6 +19,7 @@ impl Default for Advertisement {
     fn default() -> Self {
         Self {
             known: None,
+            current: false,
             module: None,
             attempted: None,
             fetching: None,
@@ -35,8 +37,8 @@ impl Advertisement {
     }
 
     pub(super) fn disconnect(&mut self) {
-        // A transport outage is not a withdrawn capability. Keep the last answer
-        // until this router answers again or discovery finds another identity.
+        // Keep ordinary hints, not authority to omit the spending card policy.
+        self.current = false;
         if let Some(task) = self.fetching.take() {
             task.abort();
         }
@@ -53,8 +55,20 @@ impl Drop for Advertisement {
 }
 
 pub(super) fn read(live: &Live, module: &str, now: Instant) -> Option<BTreeSet<String>> {
+    read_for(live, module, now, false)
+}
+
+fn read_for(
+    live: &Live,
+    module: &str,
+    now: Instant,
+    require_current: bool,
+) -> Option<BTreeSet<String>> {
     let mut cached = live.cached.lock().unwrap_or_else(|p| p.into_inner());
     if cached.provider.as_deref() != Some(module) {
+        if require_current {
+            return None;
+        }
         return cached.advertisement.cached_for(module);
     }
     if cached.advertisement.module.as_deref() != Some(module) {
@@ -63,12 +77,18 @@ pub(super) fn read(live: &Live, module: &str, now: Instant) -> Option<BTreeSet<S
         cached.advertisement.attempted = None;
         cached.advertisement.module = Some(module.to_owned());
     }
-    let snapshot = cached.advertisement.known.clone();
+    let needs_answer = require_current && !cached.advertisement.current;
+    let snapshot = if needs_answer {
+        None
+    } else {
+        cached.advertisement.known.clone()
+    };
     if cached.advertisement.fetching.is_some()
-        || cached
-            .advertisement
-            .attempted
-            .is_some_and(|last| now.saturating_duration_since(last) < Duration::from_secs(60))
+        || (!needs_answer
+            && cached
+                .advertisement
+                .attempted
+                .is_some_and(|last| now.saturating_duration_since(last) < Duration::from_secs(60)))
     {
         return snapshot;
     }
@@ -119,6 +139,7 @@ pub(super) fn read(live: &Live, module: &str, now: Instant) -> Option<BTreeSet<S
                 tracing::info!(target: "routing", module, capabilities = ?names, "routing capabilities learned");
             }
             advertisement.known = Some(names);
+            advertisement.current = true;
         } else if advertisement.warned.insert(module.clone()) {
             tracing::warn!(target: "routing", module, "routing capabilities could not be read; keeping the last answer, if any");
         }
@@ -129,6 +150,17 @@ pub(super) fn read(live: &Live, module: &str, now: Instant) -> Option<BTreeSet<S
 }
 
 pub(super) async fn wait(live: &Live, module: &str) -> Option<BTreeSet<String>> {
+    wait_for(live, module, false).await
+}
+
+pub(super) async fn card_capabilities(live: &Live, module: &str) -> Option<BTreeSet<String>> {
+    if let Some(names) = read_for(live, module, Instant::now(), true) {
+        return Some(names);
+    }
+    wait_for(live, module, true).await
+}
+
+async fn wait_for(live: &Live, module: &str, require_current: bool) -> Option<BTreeSet<String>> {
     // Subscribe before checking the snapshot so a completion cannot be missed
     // between the state check and the await.
     let mut changed = live
@@ -144,7 +176,12 @@ pub(super) async fn wait(live: &Live, module: &str) -> Option<BTreeSet<String>> 
             if cached.provider.as_deref() != Some(module) {
                 return None;
             }
-            if let Some(names) = &cached.advertisement.known {
+            if let Some(names) = cached
+                .advertisement
+                .known
+                .as_ref()
+                .filter(|_| !require_current || cached.advertisement.current)
+            {
                 return Some(names.clone());
             }
             cached.advertisement.fetching.as_ref()?;

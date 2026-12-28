@@ -249,6 +249,50 @@ async fn a_denial_after_handover_keeps_the_host_receipt() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn routing_without_billing_continuation_can_only_continue_a_subscription_without_a_card() {
+    for (method, paid_credits) in [("apikey", false), ("oauth", true), ("oauth", false)] {
+        let paid = method == "apikey" || paid_credits;
+        let rig =
+            Rig::start_with_spend_policy(stand_in::owner(), false, paid, Some("refuse"), |fake| {
+                *fake.capabilities.lock().unwrap() =
+                    Some(["account_continue".into(), "account_for_card".into()].into());
+                let mut answer = fake.answer.lock().unwrap();
+                let choice = answer.as_mut().unwrap();
+                choice["account"]["method"] = json!(method);
+                if paid_credits {
+                    choice["paid_credits"] = json!(true);
+                }
+            })
+            .await;
+        rig.first_step().await;
+        rig.ask(&json!({"op":"report","sequence":1,"report":{
+            "outcome":"exhausted","account_id":"a","credential_id":"key-a",
+            "window":"5h","pool":"opus","resets_at":9_000_000,"retry_after_s":60
+        }}))
+        .await;
+        *rig.fake.answer.lock().unwrap() =
+            Ok(json!({"kind":"hold", "routing_code":"account_pool_exhausted", "detail":{}}));
+        let mut ask = request("two");
+        ask["mode"] = json!("continue");
+        let reply = rig.ask(&ask).await;
+        let asks = rig.fake.account_requests();
+        assert_eq!(asks[0]["card"], "never");
+        if paid {
+            assert_eq!(
+                asks.len(),
+                1,
+                "no continuation or second initial placement: {asks:?}"
+            );
+            assert_eq!(reply, ended());
+        } else {
+            assert_eq!(asks.len(), 2);
+            assert_eq!(asks[1]["mode"], "continue");
+            assert!(asks[1].get("card").is_none());
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_continued_account_question_still_asks_for_no_card() {
     use cortexkit_role_routing::capabilities::ACCOUNT_CONTINUE;
 
@@ -267,7 +311,10 @@ async fn a_continued_account_question_still_asks_for_no_card() {
         .unwrap()
         .as_mut()
         .unwrap()
-        .insert(ACCOUNT_CONTINUE.into());
+        .extend([
+            String::from(ACCOUNT_CONTINUE),
+            String::from("account_continue_billing"),
+        ]);
     rig.ask(&json!({"op":"report","sequence":1,"report":{
         "outcome":"exhausted","account_id":"a","credential_id":"key-a",
         "window":"5h","pool":"opus","resets_at":9_000_000,"retry_after_s":60

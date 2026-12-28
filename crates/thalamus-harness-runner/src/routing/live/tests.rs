@@ -779,6 +779,28 @@ async fn warm_describe_identity_change_resets_known_groups_and_fetches_again() {
 }
 
 #[tokio::test]
+async fn card_policy_requires_a_declaration_on_the_current_connection() {
+    let first = Fake::new("router");
+    let next = Fake::new("router");
+    first.describe_answer.lock().unwrap().as_mut().unwrap()["capabilities"] = json!([]);
+    next.describe_answer.lock().unwrap().as_mut().unwrap()["capabilities"] =
+        json!(["account_for_card"]);
+    let (live, _) = live(vec![Ok(first), Ok(next.clone())]);
+    live.discover().await.unwrap();
+    assert!(live.card_capabilities("router").await.unwrap().is_empty());
+    let connection = live.cached.lock().unwrap().connection.clone().unwrap();
+    live.evict(&connection);
+    assert!(live.card_capabilities("router").await.is_none());
+    live.discover().await.unwrap();
+    assert!(live
+        .card_capabilities("router")
+        .await
+        .unwrap()
+        .contains("account_for_card"));
+    assert_eq!(next.describes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn route_fact_stream_refreshes_at_sixty_seconds_and_retains_the_last_answer_on_failure() {
     let fake = Fake::new("stream-router");
     fake.describe_answer.lock().unwrap().as_mut().unwrap()["capabilities"] =

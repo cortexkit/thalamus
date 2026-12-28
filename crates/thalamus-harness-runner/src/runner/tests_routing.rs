@@ -2657,6 +2657,36 @@ fn candidate_view(account: &str, credential: &str) -> Value {
 }
 
 #[tokio::test]
+async fn no_card_waits_for_a_declaration_and_does_not_freeze_an_unanswered_look() {
+    let (f, session, router) = scripted(vec![chosen("a")]).await;
+    let id = f.runner.active_run_id(&session).unwrap();
+    f.runner
+        .store
+        .write(&session, |tx| {
+            let mut run = tx.run_state::<RunRecord>(&id)?.unwrap();
+            run.refuses_limit = true;
+            tx.put_run_state(&id, &run)
+        })
+        .unwrap();
+    let mut request = account_for("first-unknown");
+    request["step"] = json!("main");
+    request["refusals"] = json!(true);
+    request["waits_for_selection"] = json!(true);
+    let held = f.runner.route_account_reply(&session, &request).await;
+    assert!(router.asked.lock().unwrap().is_empty(), "{held}");
+    assert_eq!(
+        held["refused"]["routing_code"], "account_selection_unavailable",
+        "{held}"
+    );
+    *router.capabilities.lock().unwrap() = Some(["account_for_card".into()].into());
+    let sent = f.runner.route_account_reply(&session, &request).await;
+    assert_eq!(sent["choice"]["account_id"], "a", "{sent}");
+    let asks = router.asked.lock().unwrap();
+    assert_eq!(asks.len(), 1);
+    assert_eq!(asks[0]["card"], "never");
+}
+
+#[tokio::test]
 async fn pi_model_account_selection_uses_the_fleet_name_even_with_a_native_run_on_disk() {
     let (f, _, session, routing) = started(false).await;
     let id = f.runner.active_run_id(&session).unwrap();

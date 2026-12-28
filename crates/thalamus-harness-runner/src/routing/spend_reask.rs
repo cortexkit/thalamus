@@ -10,6 +10,18 @@ pub(super) async fn call_account(
     params: Value,
     can_wait: bool,
 ) -> Result<Value, CallFailure> {
+    // A repeat may reach a different version of Routing. Never strip the card
+    // policy from the saved question or send it to a router that cannot read it.
+    if params["mode"] == "continue"
+        && params["card"] == "never"
+        && !provider
+            .card_capabilities(module)
+            .await
+            .as_ref()
+            .is_some_and(continuation::takes_card)
+    {
+        return Err(CallFailure::Unreachable);
+    }
     if let Some((scope, epochs)) = scope.zip(provider.scope_epochs()) {
         epochs
             .open(
@@ -325,6 +337,15 @@ impl Relay {
         let deadline = tokio::time::Instant::now() + TIMEOUT;
         let answer = tokio::time::timeout_at(deadline, async {
             let module = self.provider.discover().await.ok()?;
+            if continuation.is_some() && repeated["card"] == "never" {
+                let names = self.provider.card_capabilities(&module).await?;
+                if !continuation::takes_card(&names) {
+                    // The run was waiting for spending to be checked, but the
+                    // replacement router cannot continue it without a card.
+                    // Its saved question still names the account's own limit.
+                    return Some(Err(original_limit(&question)));
+                }
+            }
             if continuation.is_none() {
                 pending = account_release::Question::sent(
                     self,
@@ -343,11 +364,15 @@ impl Relay {
                     question.mark_answered();
                 }
             }
-            Some((module, answer))
+            Some(Ok((module, answer)))
         })
         .await
         .ok()
         .flatten();
+        let answer = match answer.transpose() {
+            Err(error) => return Some(Reasked::Ended(error)),
+            Ok(answer) => answer,
+        };
         self.routing_outage.observe("routing", matches!(&answer, Some((_, Ok(_))))
             || matches!(&answer, Some((_, Err(CallFailure::Refused(body)))) if body["code"].is_string()));
         let (module, answer) = answer?;
@@ -526,9 +551,84 @@ impl Relay {
     }
 }
 
+fn original_limit(question: &Value) -> Box<cortexkit_role_llm_runner::run::RunError> {
+    let evidence = &question["exhausted"];
+    let limit_window = ["five_hour", "seven_day", "credit"]
+        .into_iter()
+        .find(|window| evidence["limit_window"] == *window);
+    Box::new(
+        AccountEvent::Limit {
+            limit_window,
+            resets_at_ms: evidence["resets_at_ms"].as_u64(),
+            status: None,
+            pool_reset: None,
+        }
+        .run_error(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_router_downgrade_ends_the_saved_no_card_wait_with_the_providers_limit() {
+        let provider = crate::routing::tests::Fake::new();
+        let relay = Relay::new(provider.clone());
+        *provider.capabilities.lock().unwrap() =
+            Some(["account_continue".into(), "account_for_card".into()].into());
+        let question = json!({"mode":"continue", "admission_id":"original", "selection_id":"once", "card":"never",
+            "exhausted":{"account":"a", "credential_id":"key-a", "limit_window":"seven_day", "resets_at_ms":99000}});
+        let answer = relay
+            .reask_spend_routing(
+                "session",
+                "run",
+                None,
+                ("anthropic", "opus"),
+                question,
+                None,
+                || 1,
+            )
+            .await;
+        let Some(Reasked::Ended(error)) = answer else {
+            panic!("the saved wait must end")
+        };
+        assert!(provider.account_requests().is_empty());
+        let error = json!(error);
+        assert_eq!(error["provider_code"], "account_limit_exhausted");
+        assert_eq!(error["limit_window"], "seven_day", "{error}");
+        assert_eq!(error["resets_at_ms"], 99000);
+    }
+
+    #[tokio::test]
+    async fn a_saved_no_card_continuation_cannot_be_sent_after_a_downgrade() {
+        let provider = crate::routing::tests::Fake::new();
+        let question = json!({"mode":"continue", "admission_id":"original", "selection_id":"once", "card":"never"});
+        for names in [
+            None,
+            Some(["account_continue".into(), "account_for_card".into()].into()),
+            Some(["account_continue".into(), "account_continue_billing".into()].into()),
+        ] {
+            *provider.capabilities.lock().unwrap() = names;
+            assert_eq!(
+                call_account(provider.as_ref(), None, "router", question.clone(), true).await,
+                Err(CallFailure::Unreachable)
+            );
+        }
+        assert!(provider.account_requests().is_empty());
+        *provider.capabilities.lock().unwrap() = Some(
+            [
+                "account_continue".into(),
+                "account_for_card".into(),
+                "account_continue_billing".into(),
+            ]
+            .into(),
+        );
+        call_account(provider.as_ref(), None, "router", question.clone(), true)
+            .await
+            .unwrap();
+        assert_eq!(provider.account_requests(), vec![question]);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn spending_unsettled_continuation_repeats_its_selection_id_and_first_choice() {

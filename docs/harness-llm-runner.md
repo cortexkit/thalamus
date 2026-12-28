@@ -1512,8 +1512,17 @@ no ordinal. A reply that a person's Stop ended keeps the words it had.
 When a runner declares `on_spend_limit`, a `session.send` with `on_spend_limit: "refuse"`
 ends its own run at the person's spending limit instead of waiting; omitting the member
 or setting it to `"wait"` keeps the pause, and a steer doesn't change the run it joins.
-The runner asks the Spending Tracker and routing (if it lists `account_for_card`) not to
-show the person a card asking them to approve more spending.
+For `"refuse"`, the runner sends `card: "never"` to Spending Tracker and to AI Model
+Routing when Routing declares `account_for_card`. Until Routing answers what it
+supports on this connection, the runner treats it as unavailable. An older router
+that answers without `account_for_card` can still open a card.
+
+When an account reaches its own limit, a continuation can carry `card: "never"`
+only if Routing also declares `account_continue_billing`. With continuation support
+but no way to suppress the card, the runner can continue a subscription. For a
+pay-per-use account it keeps the original limit instead of asking for a second
+reservation.
+
 Before hand-over the send ends `not_delivered`; after hand-over it keeps the host's receipt
 because its words may already be in the chat's history.
 An older auth plugin that doesn't ask to receive refusals can't stop a request this way.

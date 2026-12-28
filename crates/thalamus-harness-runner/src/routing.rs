@@ -296,6 +296,11 @@ pub trait Provider: Send + Sync {
         self.capabilities(module)
     }
 
+    /// Only a declaration from the current connection can establish card support.
+    async fn card_capabilities(&self, module: &str) -> Option<BTreeSet<String>> {
+        self.wait_capabilities(module).await
+    }
+
     #[cfg(test)]
     async fn before_recording_admission(&self) {}
 }
@@ -2841,9 +2846,9 @@ impl Relay {
         requested_tier: cortexkit_role_llm_runner::service_tier::ServiceTier,
         refuses_limit: bool,
         deadline: tokio::time::Instant,
-    ) -> Extras {
+    ) -> Option<Extras> {
         if !head_scope && requested_tier.is_standard() && !refuses_limit {
-            return Extras::default();
+            return Some(Extras::default());
         }
         let bound = deadline.min(tokio::time::Instant::now() + WARM_HINT_WAIT);
         match tokio::time::timeout_at(bound, self.provider.target()).await {
@@ -2858,7 +2863,7 @@ impl Relay {
                 )
                 .await
             }
-            _ => Extras::default(),
+            _ => (!refuses_limit).then(Extras::default),
         }
     }
 
@@ -2870,22 +2875,32 @@ impl Relay {
         requested_tier: cortexkit_role_llm_runner::service_tier::ServiceTier,
         refuses_limit: bool,
         bound: tokio::time::Instant,
-    ) -> Extras {
+    ) -> Option<Extras> {
         if !head_scope && requested_tier.is_standard() && !refuses_limit {
-            return Extras::default();
+            return Some(Extras::default());
         }
-        if listed.is_none() {
+        if refuses_limit {
+            listed = tokio::time::timeout_at(bound, self.provider.card_capabilities(module))
+                .await
+                .ok()
+                .flatten();
+        } else if listed.is_none() {
             listed = tokio::time::timeout_at(bound, self.provider.wait_capabilities(module))
                 .await
                 .ok()
                 .flatten();
         }
+        // A missing hint is harmless, but omitting the card policy could open an
+        // approval. Only an actual declaration can identify an older router.
+        if refuses_limit && listed.is_none() {
+            return None;
+        }
         let lists = |name: &str| listed.as_ref().is_some_and(|names| names.contains(name));
-        Extras {
+        Some(Extras {
             head_turn: head_scope && lists(cortexkit_role_routing::capabilities::ACCOUNT_HEAD_TURN),
             service_tier: !requested_tier.is_standard() && lists("service_tier"),
             no_card: refuses_limit && lists(crate::runner::spend_limit::ACCOUNT_FOR_CARD),
-        }
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2960,6 +2975,7 @@ impl Relay {
             // Readers come first: an older router refuses unknown request members.
             let extras = match extras {
                 Some(extras) => extras,
+                None if recorded.is_some() => Extras::default(),
                 None => {
                     let bound = deadline.min(tokio::time::Instant::now() + WARM_HINT_WAIT);
                     self.extras(
@@ -2971,6 +2987,7 @@ impl Relay {
                         bound,
                     )
                     .await
+                    .ok_or(AccountForError::Unavailable)?
                 }
             };
             if extras.head_turn {

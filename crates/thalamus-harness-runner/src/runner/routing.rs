@@ -1374,7 +1374,12 @@ impl Runner {
                     run.refuses_limit || fence.model_trial,
                     deadline,
                 );
-                (hint, Some(extras.await))
+                let Some(extras) = extras.await else {
+                    // This attempt has not been sent. Let a retry learn the policy
+                    // instead of freezing a question without `card: never`.
+                    return crate::routing::Selection::of(Admission::Unavailable("routing_away"));
+                };
+                (hint, Some(extras))
             }
             Err(_) => return crate::routing::Selection::of(Admission::Unavailable("store")),
         };

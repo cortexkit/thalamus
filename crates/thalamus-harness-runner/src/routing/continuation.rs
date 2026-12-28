@@ -2,9 +2,15 @@ use super::*;
 pub(super) use cortexkit_role_routing::account_continue::ExhaustedAccount;
 use cortexkit_role_routing::{
     account_continue::{ContinueAnswer, ContinueOffer, ContinueRequest},
-    capabilities::{ACCOUNT_CONTINUE, ACCOUNT_HEAD_TURN},
+    capabilities::{ACCOUNT_CONTINUE, ACCOUNT_CONTINUE_BILLING, ACCOUNT_HEAD_TURN},
 };
 use tokio::time::Instant;
+
+pub(super) fn takes_card(names: &BTreeSet<String>) -> bool {
+    names.contains(ACCOUNT_CONTINUE)
+        && names.contains(crate::runner::spend_limit::ACCOUNT_FOR_CARD)
+        && names.contains(ACCOUNT_CONTINUE_BILLING)
+}
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Continuation<'a> {
@@ -46,18 +52,31 @@ impl Relay {
         }
         let (previous, exhausted) =
             self.exhausted_account(session, run, provider, model, continuation.after)?;
-        let previous_decision = previous
-            .decision_id
-            .as_deref()
-            .filter(|id| !id.is_empty())?;
-        let (module, mut capabilities) = tokio::time::timeout_at(deadline, self.provider.target())
-            .await
-            .ok()?
-            .ok()?;
+        // Returning None asks for a fresh admission. That is not a substitute
+        // for continuing a paid request under its original spending policy.
+        let decline = || {
+            Some(crate::runner::routing::stopped(
+                crate::runner::spend_check::Stop::RunEnded,
+            ))
+        };
+        let Ok(Ok((module, mut capabilities))) =
+            tokio::time::timeout_at(deadline, self.provider.target()).await
+        else {
+            return if refuses_limit { decline() } else { None };
+        };
         if module != previous.module {
-            return None;
+            return if refuses_limit { decline() } else { None };
         }
-        if capabilities.is_none() {
+        if refuses_limit {
+            let bound = deadline.min(Instant::now() + WARM_HINT_WAIT);
+            capabilities = tokio::time::timeout_at(bound, self.provider.card_capabilities(&module))
+                .await
+                .ok()
+                .flatten();
+            if capabilities.is_none() {
+                return decline();
+            }
+        } else if capabilities.is_none() {
             let bound = deadline.min(Instant::now() + WARM_HINT_WAIT);
             capabilities = tokio::time::timeout_at(bound, self.provider.wait_capabilities(&module))
                 .await
@@ -65,6 +84,14 @@ impl Relay {
                 .flatten();
         }
         let capabilities = capabilities.filter(|caps| caps.contains(ACCOUNT_CONTINUE))?;
+        let no_card = refuses_limit && takes_card(&capabilities);
+        if refuses_limit && !no_card && previous.account.paid_by_use() {
+            return decline();
+        }
+        let Some(previous_decision) = previous.decision_id.as_deref().filter(|id| !id.is_empty())
+        else {
+            return if refuses_limit { decline() } else { None };
+        };
         // The selection id is new for every question, also when a plugin repeats its own
         // word for word: routing answers an id it has seen with its first answer again,
         // and a wait would then never end.
@@ -77,16 +104,15 @@ impl Relay {
             uuid::Uuid::new_v4().to_string(),
         );
         question.head_turn = head_scope && capabilities.contains(ACCOUNT_HEAD_TURN);
+        if no_card {
+            question.card = Some(cortexkit_role_routing::account::AccountCard::Never);
+        }
 
         self.wait_for_prior_observations(session, run, deadline)
             .await;
         let counters = &self.counters.account_for;
         counters.total.fetch_add(1, Ordering::Relaxed);
-        let mut params =
-            serde_json::to_value(&question).expect("a continuation question serializes");
-        if refuses_limit && capabilities.contains(crate::runner::spend_limit::ACCOUNT_FOR_CARD) {
-            crate::runner::spend_limit::no_card(&mut params);
-        }
+        let params = serde_json::to_value(&question).expect("a continuation question serializes");
         let account_id = previous.account.account_id.clone();
         let denied = |code: String, detail: &Value| {
             let model_failure_causes = fence

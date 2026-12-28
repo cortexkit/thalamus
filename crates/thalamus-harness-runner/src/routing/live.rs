@@ -620,6 +620,10 @@ impl Provider for Live {
         advertisement::wait(self, module).await
     }
 
+    async fn card_capabilities(&self, module: &str) -> Option<BTreeSet<String>> {
+        advertisement::card_capabilities(self, module).await
+    }
+
     async fn call(&self, module: &str, method: &str, params: Value) -> Result<Value, CallFailure> {
         self.call_unscoped_request(module, method, params, false)
             .await
