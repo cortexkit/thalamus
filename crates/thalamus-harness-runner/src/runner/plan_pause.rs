@@ -148,6 +148,12 @@ impl PlanPause {
             PlanBlock::Open => {
                 if self.proved_blocked {
                     self.next_ms = None;
+                    // Routing said that no account was free and now that one is. The minute's
+                    // wait is for a pause that nobody has proved to be over, and later tries
+                    // keep their distance, so that a wrong answer can't make a tight loop.
+                    if self.tries == 0 {
+                        return Look::Resume;
+                    }
                 }
                 if now >= self.resume_floor().unwrap_or_else(|| self.retry_ms()) {
                     return Look::Resume;
