@@ -4,7 +4,7 @@
 use super::*;
 use crate::restore_install::command::{self, Entries};
 use crate::restore_install::here_store;
-use cortexkit_restore::folder::{restore_json_sha256, FolderEntry, Handoff};
+use cortexkit_restore::folder::{restore_json_sha256, Computer, FolderEntry, Handoff};
 use serde_json::{json, Value};
 use std::cell::RefCell;
 
@@ -46,8 +46,13 @@ fn hand_over(restored: &Restored, undo: &Path) -> PathBuf {
         std::fs::rename(from.as_ref().unwrap(), place(&name)).unwrap();
         entries.push(FolderEntry::new(id, name));
     }
+    let from = Computer {
+        machine_id: Some("lost".into()),
+        ..Computer::default()
+    };
     Handoff::new(MODULE, entries)
         .with_restore_run(RUN)
+        .with_computer(from)
         .with_undo(undo.to_str().unwrap())
         .write(&folder)
         .unwrap();
@@ -216,6 +221,51 @@ fn without_the_services_yes_nothing_is_touched() {
     let args = ["--undo".as_ref(), undo.as_os_str()];
     assert_eq!(call(&rig.data, Ok(back), &args), 1);
     assert_same(&snapshot(rig.root.path()), &before, "another undo folder");
+}
+
+/// The backup has to be from the computer that the person confirmed. A backup that doesn't
+/// know its computer goes with a plan that names none, and this computer's own backup goes
+/// with a plan that says so, whatever ids the two name.
+#[test]
+fn a_backup_from_another_computer_than_the_confirmed_one_is_refused() {
+    let rig = rig();
+    let document = rig.folder.join("restore.json");
+    let edit = |change: &dyn Fn(&mut Value)| {
+        let mut value = serde_json::from_slice(&std::fs::read(&document).unwrap()).unwrap();
+        change(&mut value);
+        std::fs::write(&document, serde_json::to_vec(&value).unwrap()).unwrap();
+    };
+    let (here, known, other) = (json!("here"), json!("lost"), json!("other"));
+    let none = Value::Null;
+    for (what, own_folder, from, own_plan, lost, allowed) in [
+        ("the same computer", false, &known, false, &known, true),
+        ("nobody knows it", false, &none, false, &none, true),
+        ("another computer", false, &other, false, &known, false),
+        ("only the backup knows", false, &known, false, &none, false),
+        ("only the plan knows", false, &none, false, &known, false),
+        ("its own backup", true, &here, true, &none, true),
+        ("listed twice", true, &here, true, &known, true),
+        ("only the backup says own", true, &here, false, &here, false),
+        ("only the plan says own", false, &here, true, &here, false),
+    ] {
+        edit(&|value| {
+            value["this_computer"] = json!(own_folder);
+            value.as_object_mut().unwrap().remove("computer");
+            if !from.is_null() {
+                value["computer"] = json!({ "machine_id": from });
+            }
+        });
+        let mut reply = answer("check", &rig.data, Some(&rig.folder), Some(&rig.undo));
+        let plan = &mut reply["plan"];
+        plan["this_computer"] = json!(own_plan);
+        plan["lost"]["machine_id"] = lost.clone();
+        if lost.is_null() {
+            plan.as_object_mut().unwrap().remove("lost");
+        }
+        reply["plan_sha256"] = json!(digest(&reply["plan"]));
+        let args = [rig.folder.as_os_str(), "--check".as_ref()];
+        assert_eq!(call(&rig.data, Ok(reply), &args) == 0, allowed, "{what}");
+    }
 }
 
 /// Copying can take minutes, in which the service may have ended the run or gone on.

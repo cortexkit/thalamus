@@ -9,6 +9,7 @@ use super::command::Asked;
 use super::{placing, Module, Refusal};
 use cortexkit_restore::answer::HereNow;
 use cortexkit_restore::folder::restore_json_sha256;
+use cortexkit_restore::plan::Plan;
 use cortexkit_restore::run::{Phase, RestoreRunReply, Step};
 use std::path::{Path, PathBuf};
 
@@ -60,6 +61,7 @@ pub(super) fn allowed(module: &Module<'_>, run: &str, asked: &Asked) -> Result<A
             if step.undo.is_none() {
                 return Err(Refusal::RunUnknown("the step names no undo folder".into()));
             }
+            same_source(folder, plan)?;
         }
         Asked::Undo(folder) => same_folder("undo", folder, step.undo.as_deref())?,
     }
@@ -70,6 +72,47 @@ pub(super) fn allowed(module: &Module<'_>, run: &str, asked: &Asked) -> Result<A
             .may_delete(module.module_id, &[HereNow::unreadable_store()])
             .is_ok(),
     })
+}
+
+/// The part of `restore.json` that says which computer the backup is from.
+#[derive(serde::Deserialize)]
+struct Source {
+    #[serde(default)]
+    this_computer: bool,
+    #[serde(default)]
+    computer: Option<SourceComputer>,
+}
+
+#[derive(serde::Deserialize)]
+struct SourceComputer {
+    #[serde(default)]
+    machine_id: Option<String>,
+}
+
+/// The backup in `folder` is from the computer that the person confirmed. This computer's own
+/// backup names it, while the plan has a lost computer only if the account lists this one
+/// twice, so the ids are compared only for a backup from another computer. A backup that
+/// doesn't know its computer goes with a plan that names none.
+fn same_source(folder: &Path, plan: &Plan) -> Result<(), Refusal> {
+    let unreadable =
+        |why: String| Refusal::BackupDescriptionUnreadable(format!("{}: {why}", folder.display()));
+    let bytes = std::fs::read(folder.join("restore.json"))
+        .map_err(|error| unreadable(format!("restore.json: {error}")))?;
+    let source: Source = serde_json::from_slice(&bytes)
+        .map_err(|error| unreadable(format!("restore.json: {error}")))?;
+    if source.this_computer != plan.this_computer {
+        return Err(unreadable(
+            "the backup and the confirmed plan don't agree whether it is this computer's".into(),
+        ));
+    }
+    let from = source.computer.and_then(|computer| computer.machine_id);
+    let lost = plan.lost.as_ref().map(|lost| &lost.machine_id);
+    if !plan.this_computer && from.as_ref() != lost {
+        return Err(unreadable(
+            "the backup is from another computer than the confirmed plan says".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn unknown(error: impl std::fmt::Display) -> Refusal {
