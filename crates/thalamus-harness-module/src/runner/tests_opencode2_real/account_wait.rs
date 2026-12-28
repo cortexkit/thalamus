@@ -92,6 +92,57 @@ const RESETS_AT: u64 = 4_102_444_800_000;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_plan_pause_keeps_the_next_start_behind_a_refused_retry() {
+    let (rig, fake, folder) = routed_rig_asking("real-opencode2-retry-queue", true, false).await;
+    rig.runner.set_plan_pauses(true);
+    *fake.answer.lock().unwrap() = Err(json!({"code":"account_pool_reserve_limited",
+        "detail":{"retry_after_s":90}}));
+    let mut binding = rig.binding("ses_pausequeue01");
+    binding.stamp.as_mut().unwrap().kind = subc_protocol::scope::ScopeKind::Head;
+    let run = rig
+        .start_run_within(&binding, send("First request", "first", true), 30)
+        .await;
+    let pause = async |attempts: usize| {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let status = rig
+                    .call(&binding, "run.status", json!({"run_id": run}))
+                    .await;
+                assert!(
+                    matches!(status["state"].as_str(), Some("active" | "paused")),
+                    "{status}"
+                );
+                if status["state"] == "paused" && seen(&folder).len() >= attempts {
+                    assert_eq!(status["reason"], "account_limit");
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("the same turn must pause again");
+    };
+    pause(1).await;
+    rig.call(
+        &binding,
+        "session.send",
+        json!({"send_id":"behind", "prompt":"Second request",
+        "delivery":["tool_result", "idle_start"]}),
+    )
+    .await;
+    rig.runner.advance_clock_for_test(91_000);
+    rig.runner.sweep().await;
+    pause(2).await;
+    let behind = rig
+        .call(&binding, "session.send_status", json!({"send_id":"behind"}))
+        .await;
+    assert_eq!(behind["state"], "pending", "{behind}");
+    assert!(rig.captures().is_empty());
+    rig.running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_plan_pause_resumes_the_request_after_a_tool() {
     // Shown when the test fails: whether the plugin's report came, and what became of it.
     let _ = tracing_subscriber::fmt()

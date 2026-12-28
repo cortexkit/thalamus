@@ -993,6 +993,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::account_wait::real_opencode2_refused_request_sent_on_the_plugins_own_account_completes",
     "thalamus-harness-module runner::tests_opencode2_real::account_wait::real_opencode2_refused_request_that_then_fails_keeps_the_hosts_error",
     "thalamus-harness-module runner::tests_opencode2_real::account_wait::real_opencode2_run_ending_on_a_reported_limit_ends_as_an_account_wait",
+    "thalamus-harness-module runner::tests_opencode2_real::account_wait::real_opencode2_plan_pause_keeps_the_next_start_behind_a_refused_retry",
     "thalamus-harness-module runner::tests_opencode2_real::account_wait::real_opencode2_plan_pause_resumes_the_request_after_a_tool",
     "thalamus-harness-module runner::tests_opencode2_real::account_wait::real_opencode2_a_refusal_told_to_the_plugin_sends_nothing_and_ends_as_an_account_wait",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_reports_host_retry_wait",
