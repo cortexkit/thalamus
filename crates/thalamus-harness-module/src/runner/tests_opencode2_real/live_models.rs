@@ -10,6 +10,139 @@ use super::claude_limit_evidence as claude_limit;
 /// OpenCode asks for its model list every five minutes.
 const ASKED_WITHIN: Duration = Duration::from_secs(360);
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "OpenCode and two installed sign-in packages; synthetic provider"]
+async fn real_opencode2_applies_opus_effort_on_both_a_key_and_a_subscription() {
+    use super::catalog_withdrawn_sends::{loopback_plugins, Upstream};
+    use crate::vault_relay::stand_in::ACCOUNT;
+    use thalamus_harness_opencode::host::Login;
+    let fixture = tempfile::tempdir().unwrap();
+    let upstream = Upstream::start(fixture.path());
+    let [first, last] = loopback_plugins(fixture.path());
+    let packages =
+        std::path::PathBuf::from(std::env::var_os("THALAMUS_TEST_OPENCODE_AUTH_PACKAGES").unwrap());
+    let mut hosts = crate::opencode2::Hosts {
+        plugins: ["anthropic-auth", "claustrum-auth"]
+            .map(|p| {
+                packages
+                    .join(p)
+                    .join("node_modules/@cortexkit")
+                    .join(format!("opencode-{p}"))
+                    .canonicalize()
+                    .unwrap()
+            })
+            .to_vec(),
+        logins: vec![
+            Login {
+                provider: "anthropic".into(),
+                method: "native-claude-vault".into(),
+                plugin: Some("anthropic-auth".into()),
+            },
+            Login {
+                provider: "anthropic-platform".into(),
+                method: "claustrum-auth".into(),
+                plugin: Some("claustrum-auth".into()),
+            },
+        ],
+        ..Default::default()
+    };
+    hosts.plugins.insert(0, first);
+    hosts.plugins.push(last);
+    hosts.env.insert(
+        "PI_TEST_UPSTREAM".into(),
+        format!("http://127.0.0.1:{}", upstream.1),
+    );
+    hosts.env.insert(
+        "PI_TEST_FETCH_LOG".into(),
+        fixture.path().join("fetch.log").display().to_string(),
+    );
+    let id = claude_limit::MODEL;
+    let rig = Rig::start_configured_host(
+        "ocvariants",
+        None,
+        hosts,
+        false,
+        Some(true),
+        (None, None),
+        |root, config| {
+            crate::model_facts::publish_opus(root);
+            config.hosts.env.insert(
+                "OPENCODE_CLAUSTRUM_AUTH_STATE_DIR".into(),
+                root.join("claustrum").display().to_string(),
+            );
+            config.providers["enabled_providers"] =
+                json!(["probe", "anthropic", "anthropic-platform"]);
+        },
+    )
+    .await;
+    let vault = &rig.vault.as_ref().unwrap().vault;
+    vault.serve_account("oauth:anthropic", "synthetic-subscription");
+    vault.serve_account("apikey:anthropic", "synthetic-platform");
+    vault.refresh_usage();
+    let rows = server_api(&rig, "GET", "/api/model", None);
+    let mut both = vec![];
+    for row in rows["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["id"] == id || row["modelID"] == id)
+    {
+        let variants = row["variants"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|v| v["id"].clone())
+            .collect::<Vec<_>>();
+        both.push((row["providerID"].clone(), variants));
+    }
+    let routing = crate::routing::tests::Fake::new();
+    rig.runner
+        .set_routing(crate::routing::Relay::new(routing.clone()));
+    for (provider, credential) in [
+        ("anthropic-platform", "apikey:anthropic"),
+        ("anthropic", "oauth:anthropic"),
+    ] {
+        let expected = ["low", "medium", "high", "xhigh", "max"].map(Value::from);
+        assert!(
+            both.iter()
+                .any(|(name, levels)| name == provider && levels.as_slice() == expected),
+            "{provider}: {both:?}"
+        );
+        *routing.answer.lock().unwrap() =
+            Ok(json!({"account":{"account_id":ACCOUNT,"credential_id":credential}}));
+        for variant in ["medium", "xhigh"] {
+            let before = upstream.captures().len();
+            let chat = rig.binding(&format!("ses_effort_{provider}_{variant}"));
+            let result = rig
+                .turn(
+                    &chat,
+                    json!({
+                        "send_id":variant, "prompt":"Say hello.", "plan":plan(&["prefrontal-core"]),
+                        "model":{"provider":provider,"model":id,"variant":variant}
+                    }),
+                )
+                .await;
+            let captures = upstream.captures();
+            let requests = &captures[before..];
+            assert_eq!(
+                result["state"], "completed",
+                "{provider} {variant}: {result}"
+            );
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0]["model"], id);
+            assert_eq!(requests[0]["effort"], variant);
+            assert_eq!(requests[0]["paid"], provider == "anthropic-platform");
+            if provider == "anthropic" {
+                assert_eq!(
+                    requests[0]["authorization"],
+                    "Bearer synthetic-subscription"
+                );
+            }
+        }
+    }
+    rig.running.shutdown().await;
+}
+
 fn list(models: &[&str], unused: &str) -> Value {
     let provider = |id: &str, models: &[&str]| {
         let models = models.iter().map(|model| {

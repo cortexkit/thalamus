@@ -168,6 +168,13 @@ stand-in model. Each needs its pinned version:
   export THALAMUS_TEST_PI_AUTH_PACKAGES="$auth_dir/node_modules/@cortexkit"
   ```
 
+- **Opus effort on an API key and a subscription** (`cargo nextest` filter
+  `test(/real_opencode2_applies_opus_effort/)`): use OpenCode 2.6.7. Set
+  `THALAMUS_TEST_HOLDER_IMAGE` to the debug `ck-thalamus-harness` that starts
+  the test server, built with `--features test-support`. Stage the OpenCode sign-in packages as above, with
+  `@cortexkit/opencode-anthropic-auth@2.32.0` and `@cortexkit/opencode-claustrum-auth@0.7.2`.
+  The vault and provider are local test doubles.
+
 - **An existing Claude model's output limit changes** (`cargo nextest` filter
   `test(/applies_a_changed_claude_limit/)`): use OpenCode 2.6.7 and Pi 1.12.0 with
   `THALAMUS_TEST_HOLDER_IMAGE`. Stage the sign-in packages as above, but use

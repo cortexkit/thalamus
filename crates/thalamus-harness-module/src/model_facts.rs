@@ -19,7 +19,9 @@ mod tests;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use tests::assert_process_paths;
 #[cfg(test)]
-pub(crate) use tests::{publish_test_version, publish_trusted_models, publish_trusted_version};
+pub(crate) use tests::{
+    publish_opus, publish_test_version, publish_trusted_models, publish_trusted_version,
+};
 
 // These two served keys are newer than the pinned protocol's SERVED_FACTS list.
 const INPUT_LIMIT: &str = "limit.input";
@@ -117,7 +119,7 @@ const FACTS: &[Fact] = &[
     Fact {
         catalog: REASONING_OPTIONS,
         plugin: Some("reasoning_options"),
-        opencode: None,
+        opencode: Some("reasoning_options"),
         projection: Projection::EffortOptions,
     },
     Fact {
@@ -386,7 +388,26 @@ impl Snapshot {
                 .as_object_mut()
                 .ok_or("models.dev model must be an object")?;
             for (key, value) in projection {
-                if matches!(key.as_str(), "limit" | "modalities") {
+                if key == "reasoning_options" {
+                    // Plugins read a flat list, but OpenCode validates a requested effort
+                    // against the typed options before the provider plugin can run.
+                    if value.as_array().is_some_and(|names| !names.is_empty()) {
+                        let options = model.entry(key).or_insert_with(|| Value::Array(Vec::new()));
+                        if options.is_null() {
+                            *options = Value::Array(Vec::new());
+                        }
+                        let options = options
+                            .as_array_mut()
+                            .ok_or("models.dev reasoning_options must be an array")?;
+                        if let Some(effort) =
+                            options.iter_mut().find(|item| item["type"] == "effort")
+                        {
+                            effort["values"] = value;
+                        } else {
+                            options.push(serde_json::json!({"type":"effort", "values":value}));
+                        }
+                    }
+                } else if matches!(key.as_str(), "limit" | "modalities") {
                     for (field, value) in value.as_object().unwrap() {
                         // models.dev lists modalities in its own order and the catalog
                         // sorts them: the same set keeps the base's list as it is.

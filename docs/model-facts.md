@@ -70,7 +70,9 @@ When a base list is configured in `opencode2.hosts.env.OPENCODE_MODELS_PATH`,
 Thalamus renders `models-dev-<catalog_version>-<sha8>.json` alongside the facts
 file. OpenCode and hosted Pi get the rendered path in `OPENCODE_MODELS_PATH`.
 The render overlays the ordinary name, individual limits, `modalities.input`,
-and the `reasoning` flag, leaving other fields and uncataloged models intact.
+the `reasoning` flag and the catalog's effort levels. OpenCode reads the levels
+from an `effort` entry in `reasoning_options`. Other options, such as a reasoning
+toggle or token budget, stay as listed. Uncataloged models are unchanged.
 Catalog models can be added under providers already in the base, with that
 provider's `npm`, `api`, and `env` wiring. No provider is synthesized.
 

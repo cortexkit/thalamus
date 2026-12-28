@@ -65,6 +65,8 @@ class Upstream(BaseHTTPRequestHandler):
         with lock:
             captures.append({"path": path, "model": body.get("model"), "hold": hold,
                              "max_tokens": body.get("max_tokens"),
+                             "effort": (body.get("output_config") or {}).get("effort"),
+                             "paid": self.headers.get("x-api-key") == "synthetic-platform",
                              "authorization": self.headers.get("Authorization")})
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")

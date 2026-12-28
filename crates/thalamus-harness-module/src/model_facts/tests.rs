@@ -341,6 +341,7 @@ fn render_keeps_base_model_fields_and_adds_models_only_under_known_providers() {
         rendered["openai"]["models"]["gpt-example"],
         json!({
             "id":"gpt-example", "name":"GPT Example", "reasoning":true, "tool_call":true,
+            "reasoning_options":[{"type":"effort","values":["low","medium","high"]}],
             "cost":{"input":1,"output":2}, "limit":{"context":1000000,"input":872000,"output":128000},
             "modalities":{"input":["text","image"],"output":["text"]}
         })
@@ -372,6 +373,28 @@ fn render_keeps_base_model_fields_and_adds_models_only_under_known_providers() {
         changes.contains(&"openai/gpt-example reasoning_default: (absent) -> \"medium\"".into())
     );
     assert!(changes.contains(&"unconfigured/model name: (absent) -> \"No base provider\"".into()));
+}
+
+#[test]
+fn opencode_efforts_follow_the_catalog_without_replacing_other_options() {
+    let mut snapshot = fixture();
+    let row = snapshot.ordinary.models["openai/gpt-example"].clone();
+    snapshot.ordinary.models.insert("openai/new".into(), row);
+    let mut base = base();
+    let old = json!([{"type":"toggle"},{"type":"effort","values":["low"]}]);
+    for model in ["gpt-example", "gpt-example-mini"] {
+        base["openai"]["models"][model]["reasoning_options"] = old.clone();
+    }
+    let rendered = snapshot.render_models(base).unwrap();
+    let models = &rendered["openai"]["models"];
+    let effort = json!({"type":"effort","values":["low","medium","high"]});
+    assert_eq!(models["new"]["reasoning_options"], json!([effort]));
+    assert_eq!(
+        models["gpt-example"]["reasoning_options"],
+        json!([{"type":"toggle"},effort])
+    );
+    assert_eq!(models["gpt-example-mini"]["reasoning_options"], old);
+    assert_eq!(snapshot.render_models(rendered.clone()).unwrap(), rendered);
 }
 
 #[test]
@@ -441,6 +464,25 @@ fn cache_keeps_the_newest_pair_and_grants_one_day_after_supersession() {
             0o700
         );
     }
+}
+
+pub(crate) fn publish_opus(root: &Path) {
+    let ordinary: CatalogGetResponse = serde_json::from_value(json!({
+        "source":"models.dev", "catalog_version":42, "resolved_at_ms":1798000000000_i64,
+        "models":{"anthropic/claude-opus-5-6":{
+            "model.name":"Claude Opus 5.6", "model.release_date":"2026-12-21",
+            "limit.context":1000000, "limit.output":128000,
+            "capability.input_modalities":["image","pdf","text"], "capability.output_modalities":["text"],
+            "capability.attachment":true, "capability.tool_call":true, "capability.temperature":false,
+            "capability.reasoning":true, "capability.reasoning_options":[{"type":"effort","values":["low","medium","high","xhigh","max"]}],
+            "capability.reasoning_default":{"type":"effort","value":"medium"},
+            "wire.family":"anthropic.messages", "wire.npm":"@ai-sdk/anthropic", "wire.api":"https://api.anthropic.com/v1"
+        }}
+    })).unwrap();
+    let snapshot = Snapshot::new(ordinary);
+    let models = snapshot.render_models(json!({"anthropic":{"id":"anthropic","name":"Anthropic","env":["ANTHROPIC_API_KEY"],"npm":"@ai-sdk/anthropic","models":{}}})).unwrap();
+    let dir = cache::prepare(&cache::folder(root)).unwrap();
+    cache::publish(&dir, &snapshot, Some(&models), None).unwrap();
 }
 
 pub(crate) fn publish_test_version(root: &Path, version: i64, with_models: bool) -> Paths {
