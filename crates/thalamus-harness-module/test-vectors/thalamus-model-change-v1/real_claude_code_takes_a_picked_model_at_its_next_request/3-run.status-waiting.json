@@ -1,0 +1,17 @@
+{
+  "model_change": {
+    "from": "next_step",
+    "running": {
+      "model": "claude-haiku-5-5",
+      "provider": "anthropic",
+      "variant": "high"
+    },
+    "since_ms": 1798459148834
+  },
+  "state": "active",
+  "usage": {
+    "by_model": [],
+    "steps": 0,
+    "unreported_steps": 0
+  }
+}

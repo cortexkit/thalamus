@@ -1,0 +1,189 @@
+[
+  {
+    "cursor": {
+      "session": "737af0c1e83f9751",
+      "sub_index": 0,
+      "wal_seq": 4
+    },
+    "kind": "control",
+    "run_id": "run_033580e53a931da57138b880",
+    "runner_event": "run_status",
+    "seq": 1,
+    "state": "active"
+  },
+  {
+    "cursor": {
+      "session": "737af0c1e83f9751",
+      "sub_index": 0,
+      "wal_seq": 5
+    },
+    "event": {
+      "mid": "msg_2bc8a4121001zvam6kyvjIIi1x",
+      "type": "message_started"
+    },
+    "kind": "control",
+    "seq": 2
+  },
+  {
+    "cursor": {
+      "session": "737af0c1e83f9751",
+      "sub_index": 1,
+      "wal_seq": 5
+    },
+    "event": {
+      "mid": "msg_2bc8a4121001zvam6kyvjIIi1x",
+      "type": "message_finished"
+    },
+    "kind": "control",
+    "mid": "msg_2bc8a4121001zvam6kyvjIIi1x",
+    "ordinal": 2,
+    "role": "user",
+    "runner_event": "message",
+    "seq": 3
+  },
+  {
+    "cursor": {
+      "session": "737af0c1e83f9751",
+      "sub_index": 0,
+      "wal_seq": 6
+    },
+    "event": {
+      "mid": "msg_2bc8a405b001e64E7k1uT0MWas",
+      "type": "message_started"
+    },
+    "kind": "control",
+    "seq": 4
+  },
+  {
+    "cursor": {
+      "session": "737af0c1e83f9751",
+      "sub_index": 0,
+      "wal_seq": 7
+    },
+    "event": {
+      "arguments": "{\"command\":\"printf PROBE_TOOL\",\"description\":\"Print a probe marker\"}",
+      "arguments_truncated": false,
+      "call_key": "msg_2bc8a405b001e64E7k1uT0MWas/toolu_probe_1",
+      "mid": "msg_2bc8a405b001e64E7k1uT0MWas",
+      "name": "bash",
+      "schema_pin": "tp1:bash:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1",
+      "started_at": 1798459507170,
+      "tool_call_id": "toolu_probe_1",
+      "type": "tool_started"
+    },
+    "kind": "control",
+    "seq": 5
+  },
+  {
+    "cursor": {
+      "session": "737af0c1e83f9751",
+      "sub_index": 0,
+      "wal_seq": 8
+    },
+    "event": {
+      "call_key": "msg_2bc8a405b001e64E7k1uT0MWas/toolu_probe_1",
+      "finished_at": 1798459507200,
+      "mid": "msg_2bc8a405b001e64E7k1uT0MWas",
+      "outcome": "ok",
+      "output_bytes": 13,
+      "schema_pin": "tp1:bash:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1",
+      "tool_call_id": "toolu_probe_1",
+      "type": "tool_finished"
+    },
+    "kind": "control",
+    "seq": 6
+  },
+  {
+    "cursor": {
+      "session": "737af0c1e83f9751",
+      "sub_index": 0,
+      "wal_seq": 9
+    },
+    "event": {
+      "mid": "msg_2bc8a405b001e64E7k1uT0MWas",
+      "type": "message_finished"
+    },
+    "kind": "control",
+    "mid": "msg_2bc8a405b001e64E7k1uT0MWas",
+    "ordinal": 3,
+    "role": "assistant",
+    "runner_event": "message",
+    "seq": 7
+  },
+  {
+    "cursor": {
+      "session": "737af0c1e83f9751",
+      "sub_index": 0,
+      "wal_seq": 10
+    },
+    "event": {
+      "model": {
+        "model": "claude-opus-5-5",
+        "provider": "claude",
+        "variant": "low"
+      },
+      "run_id": "run_033580e53a931da57138b880",
+      "type": "model_changed"
+    },
+    "kind": "control",
+    "seq": 8
+  },
+  {
+    "cursor": {
+      "session": "737af0c1e83f9751",
+      "sub_index": 0,
+      "wal_seq": 11
+    },
+    "event": {
+      "mid": "msg_2bc8a421300143YCa8ZAgaIZ5q",
+      "type": "message_started"
+    },
+    "kind": "control",
+    "seq": 9
+  },
+  {
+    "event": {
+      "delta": "PROBE_DONE",
+      "message_id": "",
+      "mid": "msg_2bc8a421300143YCa8ZAgaIZ5q",
+      "part": "0",
+      "type": "text_delta"
+    },
+    "kind": "display",
+    "seq": 10
+  },
+  {
+    "cursor": {
+      "session": "737af0c1e83f9751",
+      "sub_index": 0,
+      "wal_seq": 12
+    },
+    "event": {
+      "mid": "msg_2bc8a421300143YCa8ZAgaIZ5q",
+      "type": "message_finished"
+    },
+    "kind": "control",
+    "mid": "msg_2bc8a421300143YCa8ZAgaIZ5q",
+    "ordinal": 4,
+    "role": "assistant",
+    "runner_event": "message",
+    "seq": 11
+  },
+  {
+    "cursor": {
+      "session": "737af0c1e83f9751",
+      "sub_index": 0,
+      "wal_seq": 13
+    },
+    "event": {
+      "reason": "completed",
+      "run_id": "run_033580e53a931da57138b880",
+      "type": "run_finished"
+    },
+    "kind": "control",
+    "run_id": "run_033580e53a931da57138b880",
+    "runner_event": "run_ended",
+    "seq": 12,
+    "state": "completed"
+  }
+]

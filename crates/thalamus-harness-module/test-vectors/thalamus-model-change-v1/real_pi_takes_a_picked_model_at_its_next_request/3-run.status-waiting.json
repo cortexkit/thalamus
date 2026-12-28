@@ -1,0 +1,16 @@
+{
+  "model_change": {
+    "from": "next_step",
+    "running": {
+      "model": "probe",
+      "provider": "probe"
+    },
+    "since_ms": 1798459484669
+  },
+  "state": "active",
+  "usage": {
+    "by_model": [],
+    "steps": 0,
+    "unreported_steps": 0
+  }
+}

@@ -1,0 +1,78 @@
+{
+  "first_ordinal": 1,
+  "head": {
+    "session": "00e01c18b76c0892",
+    "sub_index": 0,
+    "wal_seq": 6
+  },
+  "history_version": 0,
+  "incarnation": "inc_67d82fb71f4945feaa23c4fc6c1cb31f",
+  "input": {
+    "attachments": "unknown"
+  },
+  "last_ordinal": 2,
+  "last_run_state": {
+    "run_id": "run_3e23cafd5945de8e60b80dbb",
+    "state": "active"
+  },
+  "model": {
+    "model": "claude-new",
+    "provider": "anthropic"
+  },
+  "model_change": {
+    "failed": {
+      "at_ms": 1000000,
+      "causes": [
+        {
+          "code": "no_account_yet",
+          "group": "other",
+          "module": "llm-runner"
+        }
+      ]
+    },
+    "from": "next_run",
+    "running": {
+      "model": "claude-old",
+      "provider": "anthropic"
+    },
+    "since_ms": 1000000
+  },
+  "retention_policy": {
+    "archive_after_days": 0,
+    "backup": false,
+    "keep": "forever",
+    "request_dumps": false
+  },
+  "retention_state": {
+    "source": "runner"
+  },
+  "sender": {
+    "interrupt": true,
+    "modes": [
+      "tool_result",
+      "turn_system_cleared",
+      "steer",
+      "idle_start"
+    ],
+    "owner": true
+  },
+  "service_tier": "standard",
+  "updated_at": 1000000,
+  "usage": {
+    "by_model": [
+      {
+        "input_tokens": 7,
+        "model": "claude-old",
+        "output_tokens": 2,
+        "provider": "anthropic",
+        "steps": 1,
+        "unreported_steps": 0
+      }
+    ],
+    "input_tokens": 7,
+    "output_tokens": 2,
+    "since": "run_3e23cafd5945de8e60b80dbb",
+    "steps": 1,
+    "unreported_steps": 0
+  }
+}

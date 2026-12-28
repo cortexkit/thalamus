@@ -1,0 +1,17 @@
+{
+  "model_change": {
+    "from": "next_step",
+    "running": {
+      "model": "claude-opus-5-5",
+      "provider": "claude",
+      "variant": "high"
+    },
+    "since_ms": 1798459506959
+  },
+  "state": "active",
+  "usage": {
+    "by_model": [],
+    "steps": 0,
+    "unreported_steps": 0
+  }
+}

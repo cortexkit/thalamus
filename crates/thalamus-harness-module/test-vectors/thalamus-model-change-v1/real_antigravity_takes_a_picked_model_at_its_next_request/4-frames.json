@@ -1,0 +1,193 @@
+[
+  {
+    "cursor": {
+      "session": "b4a23d79216825fd",
+      "sub_index": 0,
+      "wal_seq": 3
+    },
+    "kind": "control",
+    "run_id": "run_9d18fa3c3456308eedc2438d",
+    "runner_event": "run_status",
+    "seq": 1,
+    "state": "active"
+  },
+  {
+    "event": {
+      "type": "display_reset"
+    },
+    "kind": "display",
+    "seq": 2
+  },
+  {
+    "cursor": {
+      "session": "b4a23d79216825fd",
+      "sub_index": 0,
+      "wal_seq": 4
+    },
+    "event": {
+      "mid": "step-1",
+      "type": "message_started"
+    },
+    "kind": "control",
+    "seq": 3
+  },
+  {
+    "cursor": {
+      "session": "b4a23d79216825fd",
+      "sub_index": 1,
+      "wal_seq": 4
+    },
+    "event": {
+      "mid": "step-1",
+      "type": "message_finished"
+    },
+    "kind": "control",
+    "mid": "step-1",
+    "ordinal": 2,
+    "runner_event": "message",
+    "seq": 4
+  },
+  {
+    "cursor": {
+      "session": "b4a23d79216825fd",
+      "sub_index": 0,
+      "wal_seq": 5
+    },
+    "event": {
+      "arguments": "{\"text\":\"after pause\",\"toolSummary\":\"Echo text\"}",
+      "arguments_truncated": false,
+      "call_key": "g:6d8bb061-69ee-4784-a57b-b458a6fe093b/step-1/21bfe310-bc3a-4d6e-9601-9bd2742d93d1",
+      "mid": "step-1",
+      "name": "echo",
+      "schema_pin": "tp1:echo:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1",
+      "started_at": 1798459469047,
+      "tool_call_id": "21bfe310-bc3a-4d6e-9601-9bd2742d93d1",
+      "type": "tool_started"
+    },
+    "kind": "control",
+    "seq": 5
+  },
+  {
+    "cursor": {
+      "session": "b4a23d79216825fd",
+      "sub_index": 0,
+      "wal_seq": 6
+    },
+    "event": {
+      "mid": "step-2",
+      "type": "message_started"
+    },
+    "kind": "control",
+    "seq": 6
+  },
+  {
+    "cursor": {
+      "session": "b4a23d79216825fd",
+      "sub_index": 1,
+      "wal_seq": 6
+    },
+    "event": {
+      "mid": "step-2",
+      "type": "message_finished"
+    },
+    "kind": "control",
+    "mid": "step-2",
+    "ordinal": 3,
+    "runner_event": "message",
+    "seq": 7
+  },
+  {
+    "cursor": {
+      "session": "b4a23d79216825fd",
+      "sub_index": 0,
+      "wal_seq": 7
+    },
+    "event": {
+      "call_key": "g:6d8bb061-69ee-4784-a57b-b458a6fe093b/step-1/21bfe310-bc3a-4d6e-9601-9bd2742d93d1",
+      "finished_at": 1798459469048,
+      "mid": "step-1",
+      "outcome": "ok",
+      "output_bytes": 14,
+      "schema_pin": "tp1:echo:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1",
+      "tool_call_id": "21bfe310-bc3a-4d6e-9601-9bd2742d93d1",
+      "type": "tool_finished"
+    },
+    "kind": "control",
+    "seq": 8
+  },
+  {
+    "cursor": {
+      "session": "b4a23d79216825fd",
+      "sub_index": 0,
+      "wal_seq": 8
+    },
+    "event": {
+      "model": {
+        "model": "antigravity-gemini-4-hydrogen",
+        "provider": "google",
+        "variant": "low"
+      },
+      "run_id": "run_9d18fa3c3456308eedc2438d",
+      "type": "model_changed"
+    },
+    "kind": "control",
+    "seq": 9
+  },
+  {
+    "event": {
+      "delta": "\n\nThe paused run is complete.",
+      "message_id": "",
+      "mid": "step-3",
+      "part": "0",
+      "type": "text_delta"
+    },
+    "kind": "display",
+    "seq": 10
+  },
+  {
+    "cursor": {
+      "session": "b4a23d79216825fd",
+      "sub_index": 0,
+      "wal_seq": 9
+    },
+    "event": {
+      "mid": "step-3",
+      "type": "message_started"
+    },
+    "kind": "control",
+    "seq": 11
+  },
+  {
+    "cursor": {
+      "session": "b4a23d79216825fd",
+      "sub_index": 1,
+      "wal_seq": 9
+    },
+    "event": {
+      "mid": "step-3",
+      "type": "message_finished"
+    },
+    "kind": "control",
+    "mid": "step-3",
+    "ordinal": 4,
+    "runner_event": "message",
+    "seq": 12
+  },
+  {
+    "cursor": {
+      "session": "b4a23d79216825fd",
+      "sub_index": 0,
+      "wal_seq": 10
+    },
+    "event": {
+      "reason": "completed",
+      "run_id": "run_9d18fa3c3456308eedc2438d",
+      "type": "run_finished"
+    },
+    "kind": "control",
+    "run_id": "run_9d18fa3c3456308eedc2438d",
+    "runner_event": "run_ended",
+    "seq": 13,
+    "state": "completed"
+  }
+]

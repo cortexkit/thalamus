@@ -1,0 +1,183 @@
+{
+  "history_version": 0,
+  "incarnation": "inc_31d37961f43d421287986f2160436a85",
+  "messages": [
+    {
+      "mid": "07ce3754",
+      "ordinal": 1,
+      "row": {
+        "parts": [
+          {
+            "part": "0",
+            "text": "",
+            "type": "text"
+          }
+        ],
+        "role": "system",
+        "text": ""
+      },
+      "written_at": 1798459481844
+    },
+    {
+      "mid": "bb326f55",
+      "ordinal": 2,
+      "row": {
+        "parts": [
+          {
+            "part": "0",
+            "text": "FIRST_CONTACT",
+            "type": "text"
+          }
+        ],
+        "role": "user",
+        "text": "FIRST_CONTACT"
+      },
+      "written_at": 1798459481844
+    },
+    {
+      "mid": "90ee9a75",
+      "ordinal": 3,
+      "row": {
+        "output_refs": {
+          "count": 0,
+          "dialect": "rich-ui/1",
+          "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "mid": "90ee9a75",
+          "set_id": "empty-reply:90ee9a75"
+        },
+        "parts": [
+          {
+            "part": "0",
+            "text": "PROBE_DONE",
+            "type": "text"
+          }
+        ],
+        "role": "assistant",
+        "text": "PROBE_DONE"
+      },
+      "written_at": 1798459481883
+    },
+    {
+      "mid": "fa39ecb3",
+      "ordinal": 4,
+      "row": {
+        "parts": [
+          {
+            "part": "0",
+            "text": "",
+            "type": "text"
+          }
+        ],
+        "role": "system",
+        "text": ""
+      },
+      "written_at": 1798459484560
+    },
+    {
+      "mid": "6610344d",
+      "ordinal": 5,
+      "row": {
+        "parts": [
+          {
+            "part": "0",
+            "text": "PICKED TOOL_TURN HOLD_FIRST_REPLY",
+            "type": "text"
+          }
+        ],
+        "role": "user",
+        "sender": "prefrontal-core",
+        "text": "PICKED TOOL_TURN HOLD_FIRST_REPLY"
+      },
+      "written_at": 1798459484560
+    },
+    {
+      "mid": "5d0f2621",
+      "ordinal": 6,
+      "row": {
+        "live_id": "live-f45d527e-5f70-47ba-a3f7-09d2a7a02d6f",
+        "model": "probe",
+        "output_refs": {
+          "count": 0,
+          "dialect": "rich-ui/1",
+          "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "mid": "5d0f2621",
+          "set_id": "empty-reply:5d0f2621"
+        },
+        "parts": [
+          {
+            "arguments": "{\"command\":\"printf PROBE_TOOL\"}",
+            "call_key": "01a2bc89-decb-74b0-94c2-8824c20d0d38/5d0f2621/call_probe_2",
+            "finished_at": 1798459484742,
+            "name": "bash",
+            "part": "0",
+            "schema_pin": "tp1:bash:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1",
+            "started_at": 1798459484738,
+            "tool_call_id": "call_probe_2",
+            "type": "tool_call"
+          }
+        ],
+        "role": "assistant",
+        "text": ""
+      },
+      "written_at": 1798459484722
+    },
+    {
+      "mid": "8c5c56e3",
+      "ordinal": 7,
+      "row": {
+        "parts": [
+          {
+            "content": "FAKE_TOOL_RAN",
+            "part": "0",
+            "tool_call_id": "call_probe_2",
+            "type": "tool_result"
+          }
+        ],
+        "role": "toolResult",
+        "text": ""
+      },
+      "written_at": 1798459484748
+    },
+    {
+      "mid": "19cd7859",
+      "ordinal": 8,
+      "row": {
+        "parts": [
+          {
+            "part": "0",
+            "text": "",
+            "type": "text"
+          }
+        ],
+        "role": "system",
+        "text": ""
+      },
+      "written_at": 1798459484752
+    },
+    {
+      "mid": "a9b9c55b",
+      "ordinal": 9,
+      "row": {
+        "live_id": "live-9e9e98cf-4907-4c0b-ba19-3d0f55d81d50",
+        "model": "probe-alt",
+        "output_refs": {
+          "count": 0,
+          "dialect": "rich-ui/1",
+          "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "mid": "a9b9c55b",
+          "set_id": "empty-reply:a9b9c55b"
+        },
+        "parts": [
+          {
+            "part": "0",
+            "text": "PROBE_DONE",
+            "type": "text"
+          }
+        ],
+        "role": "assistant",
+        "text": "PROBE_DONE"
+      },
+      "written_at": 1798459484828
+    }
+  ]
+}

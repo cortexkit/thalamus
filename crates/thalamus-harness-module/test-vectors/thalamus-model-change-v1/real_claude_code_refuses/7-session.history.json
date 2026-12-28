@@ -1,0 +1,151 @@
+{
+  "history_version": 2,
+  "incarnation": "inc_f448be6a99c247caa9557d1d8dde80f6",
+  "messages": [
+    {
+      "mid": "79740a86eb59873a295a77500882ca8120290472214ece680ce19fae1c5c0fc0",
+      "ordinal": 1,
+      "row": {
+        "parts": [
+          {
+            "part": "0",
+            "text": "work in steps",
+            "type": "text"
+          }
+        ],
+        "role": "user",
+        "sender": "prefrontal-core",
+        "text": "work in steps"
+      },
+      "written_at": 1798459145747
+    },
+    {
+      "mid": "81da011c9b6f9bb03ef1fbfc2c910c0a43c91b5ae9e523d7115e4f09eaa0ca42",
+      "ordinal": 2,
+      "row": {
+        "parts": [],
+        "role": "system",
+        "text": ""
+      },
+      "written_at": 1798459147924
+    },
+    {
+      "mid": "msg_one",
+      "ordinal": 3,
+      "row": {
+        "model": "claude-haiku-5-5",
+        "output_refs": {
+          "count": 0,
+          "dialect": "rich-ui/1",
+          "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "mid": "msg_one",
+          "set_id": "empty-reply:msg_one"
+        },
+        "parts": [
+          {
+            "arguments": "{\"text\":\"toolu_one\"}",
+            "call_key": "msg_one/toolu_one",
+            "finished_at": 1798459147450,
+            "name": "echo",
+            "part": "0",
+            "schema_pin": "tp1:echo:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1",
+            "started_at": 1798459147447,
+            "tool_call_id": "toolu_one",
+            "type": "tool_call"
+          }
+        ],
+        "role": "assistant",
+        "text": ""
+      },
+      "written_at": 1798459147638
+    },
+    {
+      "mid": "3663f1a41efbb048a097e2d35fe7ca5567ca09d351a98866feefd017fbf3b72a",
+      "ordinal": 4,
+      "row": {
+        "parts": [
+          {
+            "content": "echo: hi",
+            "part": "0",
+            "tool_call_id": "toolu_one",
+            "type": "tool_result"
+          }
+        ],
+        "role": "user",
+        "text": ""
+      },
+      "written_at": 1798459147734
+    },
+    {
+      "mid": "msg_two",
+      "ordinal": 5,
+      "row": {
+        "model": "claude-haiku-5-5",
+        "output_refs": {
+          "count": 0,
+          "dialect": "rich-ui/1",
+          "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "mid": "msg_two",
+          "set_id": "empty-reply:msg_two"
+        },
+        "parts": [
+          {
+            "arguments": "{\"text\":\"toolu_two\"}",
+            "call_key": "msg_two/toolu_two",
+            "finished_at": 1798459147855,
+            "name": "echo",
+            "part": "0",
+            "schema_pin": "tp1:echo:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1",
+            "started_at": 1798459147852,
+            "tool_call_id": "toolu_two",
+            "type": "tool_call"
+          }
+        ],
+        "role": "assistant",
+        "text": ""
+      },
+      "written_at": 1798459147866
+    },
+    {
+      "mid": "a5de7f10247704e452f1859e39b6ca90b3df297e648ae6415e89d683a08614a9",
+      "ordinal": 6,
+      "row": {
+        "parts": [
+          {
+            "content": "echo: hi",
+            "part": "0",
+            "tool_call_id": "toolu_two",
+            "type": "tool_result"
+          }
+        ],
+        "role": "user",
+        "text": ""
+      },
+      "written_at": 1798459147924
+    },
+    {
+      "mid": "msg_done",
+      "ordinal": 7,
+      "row": {
+        "model": "claude-haiku-5-5",
+        "output_refs": {
+          "count": 0,
+          "dialect": "rich-ui/1",
+          "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "mid": "msg_done",
+          "set_id": "empty-reply:msg_done"
+        },
+        "parts": [
+          {
+            "part": "0",
+            "text": "Done.",
+            "type": "text"
+          }
+        ],
+        "role": "assistant",
+        "text": "Done."
+      },
+      "written_at": 1798459147924
+    }
+  ]
+}

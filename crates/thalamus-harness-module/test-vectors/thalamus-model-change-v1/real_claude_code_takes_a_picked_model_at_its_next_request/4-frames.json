@@ -1,0 +1,10 @@
+[
+  {
+    "event": {
+      "dropped": 1,
+      "type": "display_gap"
+    },
+    "kind": "display",
+    "seq": 1
+  }
+]

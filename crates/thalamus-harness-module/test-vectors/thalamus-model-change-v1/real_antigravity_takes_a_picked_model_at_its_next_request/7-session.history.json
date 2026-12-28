@@ -1,0 +1,99 @@
+{
+  "history_version": 0,
+  "incarnation": "inc_7b6438ae61cb401bb6a0fd74f710982d",
+  "messages": [
+    {
+      "mid": "step-0",
+      "ordinal": 1,
+      "row": {
+        "parts": [
+          {
+            "part": "0",
+            "text": "ANTIGRAVITY_PAUSED_TOOL",
+            "type": "text"
+          }
+        ],
+        "role": "user",
+        "sender": "prefrontal-core",
+        "text": "ANTIGRAVITY_PAUSED_TOOL"
+      },
+      "written_at": 1798459468924
+    },
+    {
+      "mid": "step-1",
+      "ordinal": 2,
+      "row": {
+        "model": "antigravity-gemini-4-neon",
+        "output_refs": {
+          "count": 0,
+          "dialect": "rich-ui/1",
+          "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "mid": "step-1",
+          "set_id": "empty-reply:step-1"
+        },
+        "parts": [
+          {
+            "part": "0",
+            "text": "Paused before the tool.",
+            "type": "text"
+          },
+          {
+            "arguments": "{\"text\":\"after pause\",\"toolSummary\":\"Echo text\"}",
+            "call_key": "g:6d8bb061-69ee-4784-a57b-b458a6fe093b/step-1/21bfe310-bc3a-4d6e-9601-9bd2742d93d1",
+            "finished_at": 1798459469048,
+            "name": "echo",
+            "part": "1",
+            "schema_pin": "tp1:echo:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1",
+            "started_at": 1798459469047,
+            "tool_call_id": "21bfe310-bc3a-4d6e-9601-9bd2742d93d1",
+            "type": "tool_call"
+          }
+        ],
+        "role": "assistant",
+        "text": "Paused before the tool."
+      },
+      "written_at": 1798459468935
+    },
+    {
+      "mid": "step-2",
+      "ordinal": 3,
+      "row": {
+        "parts": [
+          {
+            "content": "ECHO_RECOVERED",
+            "part": "0",
+            "tool_call_id": "21bfe310-bc3a-4d6e-9601-9bd2742d93d1",
+            "type": "tool_result"
+          }
+        ],
+        "role": "tool",
+        "text": ""
+      },
+      "written_at": 1798459469024
+    },
+    {
+      "mid": "step-3",
+      "ordinal": 4,
+      "row": {
+        "model": "antigravity-gemini-4-hydrogen",
+        "output_refs": {
+          "count": 0,
+          "dialect": "rich-ui/1",
+          "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "mid": "step-3",
+          "set_id": "empty-reply:step-3"
+        },
+        "parts": [
+          {
+            "part": "0",
+            "text": "The paused run is complete.",
+            "type": "text"
+          }
+        ],
+        "role": "assistant",
+        "text": "The paused run is complete."
+      },
+      "written_at": 1798459469051
+    }
+  ]
+}

@@ -1,0 +1,103 @@
+{
+  "history_version": 0,
+  "incarnation": "inc_237246c042a4441c97fddd7c6748d84e",
+  "messages": [
+    {
+      "mid": "msg_2bc8a1a58001NHgJBX3cMj435q",
+      "ordinal": 1,
+      "row": {
+        "parts": [
+          {
+            "part": "0",
+            "text": "EACH_TOOL, then answer. OTHER_MODEL_LIMIT",
+            "type": "text"
+          }
+        ],
+        "role": "user",
+        "sender": "prefrontal-core",
+        "text": "EACH_TOOL, then answer. OTHER_MODEL_LIMIT"
+      },
+      "written_at": 1798459497117
+    },
+    {
+      "mid": "msg_2bc8a1b7a001cdYFdF25FxOtUQ",
+      "ordinal": 2,
+      "row": {
+        "parts": [],
+        "role": "model-switched",
+        "text": ""
+      },
+      "written_at": 1798459497338
+    },
+    {
+      "mid": "msg_2bc8a1aba0013NI3WuNr1Lsy88",
+      "ordinal": 3,
+      "row": {
+        "model": "probe/probe",
+        "output_refs": {
+          "count": 0,
+          "dialect": "rich-ui/1",
+          "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "mid": "msg_2bc8a1aba0013NI3WuNr1Lsy88",
+          "set_id": "empty-reply:msg_2bc8a1aba0013NI3WuNr1Lsy88"
+        },
+        "parts": [
+          {
+            "arguments": "{\"command\":\"printf EACH_TOOL\",\"description\":\"Print a probe marker\"}",
+            "call_key": "msg_2bc8a1aba0013NI3WuNr1Lsy88/call_each",
+            "finished_at": 1798459497541,
+            "name": "bash",
+            "part": "0",
+            "schema_pin": "tp1:bash:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1",
+            "started_at": 1798459497504,
+            "tool_call_id": "call_each",
+            "type": "tool_call"
+          },
+          {
+            "content": "FAKE_TOOL_RAN",
+            "part": "0",
+            "tool_call_id": "call_each",
+            "type": "tool_result"
+          }
+        ],
+        "role": "assistant",
+        "text": ""
+      },
+      "written_at": 1798459497240
+    },
+    {
+      "mid": "msg_2bc8a1d0a001GUruZ5r2Hw7Y5F",
+      "ordinal": 4,
+      "row": {
+        "parts": [],
+        "role": "model-switched",
+        "text": ""
+      },
+      "written_at": 1798459497738
+    },
+    {
+      "mid": "msg_2bc8a1c58001FZrVu44N6UsVY6",
+      "ordinal": 5,
+      "row": {
+        "model": "probe/probe",
+        "output_refs": {
+          "count": 0,
+          "dialect": "rich-ui/1",
+          "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "mid": "msg_2bc8a1c58001FZrVu44N6UsVY6",
+          "set_id": "empty-reply:msg_2bc8a1c58001FZrVu44N6UsVY6"
+        },
+        "parts": [
+          {
+            "part": "0",
+            "text": "PROBE_DONE",
+            "type": "text"
+          }
+        ],
+        "role": "assistant",
+        "text": "PROBE_DONE"
+      },
+      "written_at": 1798459497807
+    }
+  ]
+}

@@ -1,0 +1,37 @@
+{
+  "model_change": {
+    "failed": {
+      "at_ms": 1000000,
+      "causes": [
+        {
+          "code": "no_account_yet",
+          "group": "other",
+          "module": "llm-runner"
+        }
+      ]
+    },
+    "from": "next_run",
+    "running": {
+      "model": "claude-old",
+      "provider": "anthropic"
+    },
+    "since_ms": 1000000
+  },
+  "state": "active",
+  "usage": {
+    "by_model": [
+      {
+        "input_tokens": 7,
+        "model": "claude-old",
+        "output_tokens": 2,
+        "provider": "anthropic",
+        "steps": 1,
+        "unreported_steps": 0
+      }
+    ],
+    "input_tokens": 7,
+    "output_tokens": 2,
+    "steps": 1,
+    "unreported_steps": 0
+  }
+}

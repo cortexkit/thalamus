@@ -1,0 +1,70 @@
+{
+  "first_ordinal": 1,
+  "head": {
+    "session": "b4a23d79216825fd",
+    "sub_index": 0,
+    "wal_seq": 10
+  },
+  "history_version": 0,
+  "incarnation": "inc_5b6e08a47412467f9257c0d9aea31f57",
+  "input": {
+    "attachments": "yes",
+    "mime_types": [
+      "image/png",
+      "image/jpeg",
+      "image/webp"
+    ],
+    "modalities": [
+      "text",
+      "image"
+    ]
+  },
+  "last_ordinal": 4,
+  "last_run_state": {
+    "run_id": "run_d50ccd5a1017ee8f8c26fc7d",
+    "state": "completed"
+  },
+  "model": {
+    "model": "antigravity-gemini-4-neon",
+    "provider": "google",
+    "variant": "high"
+  },
+  "retention_policy": {
+    "archive_after_days": 0,
+    "backup": false,
+    "keep": "forever",
+    "request_dumps": false
+  },
+  "retention_state": {
+    "source": "runner"
+  },
+  "sender": {
+    "interrupt": true,
+    "modes": [
+      "tool_result",
+      "steer",
+      "idle_start"
+    ],
+    "owner": true
+  },
+  "updated_at": 1798459473645,
+  "usage": {
+    "by_model": [
+      {
+        "cached_input_tokens": 6,
+        "input_tokens": 40,
+        "model": "antigravity-gemini-4-neon",
+        "output_tokens": 10,
+        "provider": "google",
+        "steps": 2,
+        "unreported_steps": 0
+      }
+    ],
+    "cached_input_tokens": 6,
+    "input_tokens": 40,
+    "output_tokens": 10,
+    "since": "run_d50ccd5a1017ee8f8c26fc7d",
+    "steps": 2,
+    "unreported_steps": 0
+  }
+}

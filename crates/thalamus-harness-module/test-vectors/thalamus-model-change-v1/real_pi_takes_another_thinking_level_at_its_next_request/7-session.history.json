@@ -1,0 +1,167 @@
+{
+  "history_version": 0,
+  "incarnation": "inc_1958b06deb314a5c9670f4986e316293",
+  "messages": [
+    {
+      "mid": "f1eccb52",
+      "ordinal": 1,
+      "row": {
+        "parts": [
+          {
+            "part": "0",
+            "text": "",
+            "type": "text"
+          }
+        ],
+        "role": "system",
+        "text": ""
+      },
+      "written_at": 1798459485593
+    },
+    {
+      "mid": "9e678d17",
+      "ordinal": 2,
+      "row": {
+        "parts": [
+          {
+            "part": "0",
+            "text": "FIRST_CONTACT",
+            "type": "text"
+          }
+        ],
+        "role": "user",
+        "text": "FIRST_CONTACT"
+      },
+      "written_at": 1798459485593
+    },
+    {
+      "mid": "771711e1",
+      "ordinal": 3,
+      "row": {
+        "output_refs": {
+          "count": 0,
+          "dialect": "rich-ui/1",
+          "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "mid": "771711e1",
+          "set_id": "empty-reply:771711e1"
+        },
+        "parts": [
+          {
+            "part": "0",
+            "text": "PROBE_DONE",
+            "type": "text"
+          }
+        ],
+        "role": "assistant",
+        "text": "PROBE_DONE"
+      },
+      "written_at": 1798459485630
+    },
+    {
+      "mid": "c7a8750e",
+      "ordinal": 4,
+      "row": {
+        "parts": [
+          {
+            "part": "0",
+            "text": "",
+            "type": "text"
+          }
+        ],
+        "role": "system",
+        "text": ""
+      },
+      "written_at": 1798459486869
+    },
+    {
+      "mid": "2fa79cf3",
+      "ordinal": 5,
+      "row": {
+        "parts": [
+          {
+            "part": "0",
+            "text": "THINK_MORE TOOL_TURN HOLD_FIRST_REPLY",
+            "type": "text"
+          }
+        ],
+        "role": "user",
+        "sender": "prefrontal-core",
+        "text": "THINK_MORE TOOL_TURN HOLD_FIRST_REPLY"
+      },
+      "written_at": 1798459486869
+    },
+    {
+      "mid": "9c3b9efd",
+      "ordinal": 6,
+      "row": {
+        "live_id": "live-f40519ec-07c4-40fa-8208-2f36490c20a7",
+        "model": "probe-think",
+        "output_refs": {
+          "count": 0,
+          "dialect": "rich-ui/1",
+          "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "mid": "9c3b9efd",
+          "set_id": "empty-reply:9c3b9efd"
+        },
+        "parts": [
+          {
+            "arguments": "{\"command\":\"printf PROBE_TOOL\"}",
+            "call_key": "01a2bc89-ed68-7261-9100-eb1eb12b0753/9c3b9efd/call_probe_2",
+            "finished_at": 1798459487067,
+            "name": "bash",
+            "part": "0",
+            "schema_pin": "tp1:bash:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1",
+            "started_at": 1798459487065,
+            "tool_call_id": "call_probe_2",
+            "type": "tool_call"
+          }
+        ],
+        "role": "assistant",
+        "text": ""
+      },
+      "written_at": 1798459487051
+    },
+    {
+      "mid": "6a9a3bad",
+      "ordinal": 7,
+      "row": {
+        "parts": [
+          {
+            "content": "FAKE_TOOL_RAN",
+            "part": "0",
+            "tool_call_id": "call_probe_2",
+            "type": "tool_result"
+          }
+        ],
+        "role": "toolResult",
+        "text": ""
+      },
+      "written_at": 1798459487071
+    },
+    {
+      "mid": "894d529f",
+      "ordinal": 8,
+      "row": {
+        "live_id": "live-5f3b61ff-a0fe-4269-b314-57c40b243ded",
+        "model": "probe-think",
+        "output_refs": {
+          "count": 0,
+          "dialect": "rich-ui/1",
+          "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "mid": "894d529f",
+          "set_id": "empty-reply:894d529f"
+        },
+        "parts": [
+          {
+            "part": "0",
+            "text": "PROBE_DONE",
+            "type": "text"
+          }
+        ],
+        "role": "assistant",
+        "text": "PROBE_DONE"
+      },
+      "written_at": 1798459487139
+    }
+  ]
+}
