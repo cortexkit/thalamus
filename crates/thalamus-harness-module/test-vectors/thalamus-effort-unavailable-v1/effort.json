@@ -1,0 +1,322 @@
+{
+  "confirmed": {
+    "run.result": {
+      "awaits": {
+        "party": "nobody",
+        "since_ms": 1000000
+      },
+      "error": {
+        "class": "permanent",
+        "detail": {
+          "causes": [
+            {
+              "code": "effort_unavailable",
+              "group": "settings",
+              "module": "thalamus-harness",
+              "started": "unknown",
+              "values": {
+                "effort": "xhigh",
+                "model": {
+                  "id": "claude-opus-5-6"
+                },
+                "program": {
+                  "id": "opencode2"
+                },
+                "provider": {
+                  "id": "anthropic-platform"
+                }
+              }
+            }
+          ]
+        },
+        "message": "Variant unavailable for anthropic-platform/claude-opus-5-6: xhigh",
+        "provider_code": "provider.no-route"
+      },
+      "finish": "error",
+      "run_id": "run_4eadc185837a6391d6034336",
+      "state": "error",
+      "usage": {
+        "by_model": [],
+        "steps": 0,
+        "unreported_steps": 0
+      }
+    },
+    "run.status": {
+      "awaits": {
+        "party": "nobody",
+        "since_ms": 1000000
+      },
+      "error": {
+        "class": "permanent",
+        "detail": {
+          "causes": [
+            {
+              "code": "effort_unavailable",
+              "group": "settings",
+              "module": "thalamus-harness",
+              "started": "unknown",
+              "values": {
+                "effort": "xhigh",
+                "model": {
+                  "id": "claude-opus-5-6"
+                },
+                "program": {
+                  "id": "opencode2"
+                },
+                "provider": {
+                  "id": "anthropic-platform"
+                }
+              }
+            }
+          ]
+        },
+        "message": "Variant unavailable for anthropic-platform/claude-opus-5-6: xhigh",
+        "provider_code": "provider.no-route"
+      },
+      "final_step_finish_reason": "error",
+      "finish": "error",
+      "state": "error",
+      "undelivered_steers": [],
+      "usage": {
+        "by_model": [],
+        "steps": 0,
+        "unreported_steps": 0
+      }
+    },
+    "session.head": {
+      "first_ordinal": 1,
+      "head": {
+        "session": "00e01c18b76c0892",
+        "sub_index": 0,
+        "wal_seq": 5
+      },
+      "history_version": 0,
+      "incarnation": "inc_e2e46a4faec748868ad377dd5dfa5bc0",
+      "input": {
+        "attachments": "unknown"
+      },
+      "last_ordinal": 2,
+      "last_run_causes": [
+        {
+          "code": "effort_unavailable",
+          "group": "settings",
+          "module": "thalamus-harness",
+          "started": "unknown",
+          "values": {
+            "effort": "xhigh",
+            "model": {
+              "id": "claude-opus-5-6"
+            },
+            "program": {
+              "id": "opencode2"
+            },
+            "provider": {
+              "id": "anthropic-platform"
+            }
+          }
+        }
+      ],
+      "last_run_error": {
+        "class": "permanent",
+        "provider_code": "provider.no-route"
+      },
+      "last_run_state": {
+        "awaits": {
+          "party": "nobody",
+          "since_ms": 1000000
+        },
+        "run_id": "run_4eadc185837a6391d6034336",
+        "state": "error"
+      },
+      "model": {
+        "model": "claude-opus-5-6",
+        "provider": "anthropic-platform",
+        "variant": "xhigh"
+      },
+      "retention_policy": {
+        "archive_after_days": 0,
+        "backup": false,
+        "keep": "forever",
+        "request_dumps": false
+      },
+      "retention_state": {
+        "source": "runner"
+      },
+      "sender": {
+        "interrupt": true,
+        "modes": [
+          "tool_result",
+          "turn_system_cleared",
+          "steer",
+          "idle_start"
+        ],
+        "owner": true
+      },
+      "service_tier": "standard",
+      "updated_at": 1000000,
+      "usage": {
+        "by_model": [],
+        "since": "run_4eadc185837a6391d6034336",
+        "steps": 0,
+        "unreported_steps": 0
+      }
+    },
+    "turn_ended": {
+      "at_ms": 9001,
+      "causes": [
+        {
+          "code": "effort_unavailable",
+          "group": "settings",
+          "module": "thalamus-harness",
+          "started": "unknown",
+          "values": {
+            "effort": "xhigh",
+            "model": {
+              "id": "claude-opus-5-6"
+            },
+            "program": {
+              "id": "opencode2"
+            },
+            "provider": {
+              "id": "anthropic-platform"
+            }
+          }
+        }
+      ],
+      "ended_at_ms": 9001,
+      "error_class": "unknown",
+      "harness": "opencode2",
+      "outcome": "failed",
+      "quality": "strong",
+      "scope": {
+        "epoch": 1,
+        "owner": "reserved:prefrontal-core",
+        "ref": "agent-scope"
+      },
+      "seq": 4096,
+      "session": "s1",
+      "session_ref": "195525b9a0da4dd28bb9ce4e999404ce",
+      "source": "protocol_event",
+      "start_message": "m0003",
+      "turn_id": "0e2d713abf19408193d858f53ca0a478"
+    }
+  },
+  "missing": {
+    "run.result": {
+      "awaits": {
+        "party": "nobody",
+        "since_ms": 1000000
+      },
+      "error": {
+        "class": "permanent",
+        "message": "Variant unavailable",
+        "provider_code": "provider.no-route"
+      },
+      "finish": "error",
+      "run_id": "run_4eadc185837a6391d6034336",
+      "state": "error",
+      "usage": {
+        "by_model": [],
+        "steps": 0,
+        "unreported_steps": 0
+      }
+    },
+    "run.status": {
+      "awaits": {
+        "party": "nobody",
+        "since_ms": 1000000
+      },
+      "error": {
+        "class": "permanent",
+        "message": "Variant unavailable",
+        "provider_code": "provider.no-route"
+      },
+      "final_step_finish_reason": "error",
+      "finish": "error",
+      "state": "error",
+      "undelivered_steers": [],
+      "usage": {
+        "by_model": [],
+        "steps": 0,
+        "unreported_steps": 0
+      }
+    },
+    "session.head": {
+      "first_ordinal": 1,
+      "head": {
+        "session": "00e01c18b76c0892",
+        "sub_index": 0,
+        "wal_seq": 5
+      },
+      "history_version": 0,
+      "incarnation": "inc_7b08054f11764aba98b9491ce4ff741e",
+      "input": {
+        "attachments": "unknown"
+      },
+      "last_ordinal": 2,
+      "last_run_error": {
+        "class": "permanent",
+        "provider_code": "provider.no-route"
+      },
+      "last_run_state": {
+        "awaits": {
+          "party": "nobody",
+          "since_ms": 1000000
+        },
+        "run_id": "run_4eadc185837a6391d6034336",
+        "state": "error"
+      },
+      "model": {
+        "model": "claude-opus-5-6",
+        "provider": "anthropic-platform",
+        "variant": "xhigh"
+      },
+      "retention_policy": {
+        "archive_after_days": 0,
+        "backup": false,
+        "keep": "forever",
+        "request_dumps": false
+      },
+      "retention_state": {
+        "source": "runner"
+      },
+      "sender": {
+        "interrupt": true,
+        "modes": [
+          "tool_result",
+          "turn_system_cleared",
+          "steer",
+          "idle_start"
+        ],
+        "owner": true
+      },
+      "service_tier": "standard",
+      "updated_at": 1000000,
+      "usage": {
+        "by_model": [],
+        "since": "run_4eadc185837a6391d6034336",
+        "steps": 0,
+        "unreported_steps": 0
+      }
+    },
+    "turn_ended": {
+      "at_ms": 9001,
+      "ended_at_ms": 9001,
+      "error_class": "unknown",
+      "harness": "opencode2",
+      "outcome": "failed",
+      "quality": "strong",
+      "scope": {
+        "epoch": 1,
+        "owner": "reserved:prefrontal-core",
+        "ref": "agent-scope"
+      },
+      "seq": 4096,
+      "session": "s1",
+      "session_ref": "195525b9a0da4dd28bb9ce4e999404ce",
+      "source": "protocol_event",
+      "start_message": "m0003",
+      "turn_id": "0e2d713abf19408193d858f53ca0a478"
+    }
+  }
+}

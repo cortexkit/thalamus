@@ -343,21 +343,20 @@ pub(super) fn seal_run(tx: &super::store::Tx<'_>, id: &str, run: &mut Value) {
         }
     }
     let error = &run["error"];
+    let mut effort = None;
     let cause = if error.is_object() {
         let session = tx.session::<SessionRecord>().ok().flatten();
-        run_cause(
-            error,
-            run.get("model"),
-            session.as_ref().map(|session| session.harness.as_str()),
-        )
+        let harness = session.as_ref().map(|session| session.harness.as_str());
+        effort = classify::effort_refusal(error, &run["model"], harness);
+        run_cause(error, run.get("model"), harness)
     } else {
         let reason = run["reason"].as_str().or_else(|| run["state"].as_str());
         reason
             .and_then(|reason| run_cause(&serde_json::json!({"provider_code": reason}), None, None))
     };
-    let Some(cause) = cause else {
+    if cause.is_none() && effort.is_none() {
         return;
-    };
+    }
     let usage = if let Some(lineage) = run["lineage"].as_str() {
         tx.run_facts(lineage, id).ok().flatten()
     } else {
@@ -387,6 +386,14 @@ pub(super) fn seal_run(tx: &super::store::Tx<'_>, id: &str, run: &mut Value) {
     } else {
         Started::UNKNOWN
     };
+    if let Some(entry) = effort {
+        let causes = Value::Array(vec![entry.with_started(started).to_json_value()]);
+        if let Some(detail) = detail_with(error.get("detail"), causes) {
+            run["error"]["detail"] = detail;
+        }
+        return;
+    }
+    let Some(cause) = cause else { return };
     if error.is_object() {
         if error.pointer("/detail/causes/0").is_some_and(|first| {
             first["module"] == "llm-runner" && first["code"] == "part_not_answering"

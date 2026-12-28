@@ -6,6 +6,107 @@ use crate::runner::{
 };
 use std::{path::PathBuf, sync::atomic::Ordering::SeqCst};
 
+#[tokio::test]
+async fn effort_rejection_names_only_the_confirmed_selection() {
+    let binding = owner();
+    let session = binding.session_ref().unwrap();
+    let list: cortexkit_causes::CauseList = serde_json::from_str(include_str!(
+        "../../../../../thalamus-harness-module/causes/thalamus-harness.json"
+    ))
+    .unwrap();
+    list.check().unwrap();
+    let model =
+        json!({"provider":"anthropic-platform","model":"claude-opus-5-6","variant":"xhigh"});
+    let message = "Variant unavailable for anthropic-platform/claude-opus-5-6: xhigh";
+    let error =
+        json!({"provider_code":"provider.no-route", "class":"permanent", "message":message});
+    let confirmed = classify::effort_refusal(&error, &model, Some("opencode2")).unwrap();
+    list.allows(&confirmed).unwrap();
+    for field in ["provider", "model", "variant"] {
+        for value in [Value::Null, json!("other")] {
+            let mut altered = model.clone();
+            altered[field] = value;
+            assert!(classify::effort_refusal(&error, &altered, Some("opencode2")).is_none());
+        }
+    }
+    for harness in [None, Some("pi")] {
+        assert!(classify::effort_refusal(&error, &model, harness).is_none());
+    }
+    for (field, value) in [
+        ("status", json!(400)),
+        ("provider_code", json!("provider.invalid-request")),
+        ("message", json!(format!("{message} extra"))),
+    ] {
+        let mut altered = error.clone();
+        altered[field] = value;
+        assert!(classify::effort_refusal(&altered, &model, Some("opencode2")).is_none());
+    }
+    let mut samples = json!({});
+    for (case, text) in [("confirmed", message), ("missing", "Variant unavailable")] {
+        let f = fixture();
+        let sent = f
+            .call(
+                &binding,
+                "session.send",
+                json!({"send_id":"fixture-send","prompt":"Synthetic message","model":model}),
+            )
+            .await
+            .unwrap();
+        f.handover_finished(&session).await;
+        f.observe(&session).await;
+        let id = sent["run_id"].as_str().unwrap();
+        let native = f.host.only();
+        f.host.push(json!({"id":"m_fixture_error","type":"assistant","time":{"created":9000,"completed":9001},"finish":"error","content":[],"error":{"type":"provider.no-route","message":text}}));
+        f.host.stop_turn(&native);
+        f.observe(&session).await;
+        let record = f
+            .runner
+            .store
+            .read(&session, |tx| tx.run::<RunRecord>(id))
+            .unwrap()
+            .unwrap();
+        let status = f
+            .call(&binding, "run.status", json!({"run_id":id}))
+            .await
+            .unwrap();
+        let result = f
+            .call(&binding, "run.result", json!({"run_id":id}))
+            .await
+            .unwrap();
+        let head = f.call(&binding, "session.head", json!({})).await.unwrap();
+        let mut notices = turn_events::notices(
+            &f.runner.session(&session).unwrap().unwrap(),
+            &[json!({"event":"run_ended","run_id":id,"state":"error"})],
+            1,
+            9001,
+            |_| Some(record.clone()),
+        );
+        let event: Value = serde_json::from_str(&notices.pop().unwrap().body).unwrap();
+        assert_eq!(status["error"]["provider_code"], "provider.no-route");
+        let causes = &status["error"]["detail"]["causes"];
+        assert_eq!(causes, &result["error"]["detail"]["causes"]);
+        assert_eq!(causes, &head["last_run_causes"]);
+        assert_eq!(causes, &event["causes"]);
+        if case == "confirmed" {
+            assert_eq!(
+                causes[0],
+                confirmed
+                    .clone()
+                    .with_started(cortexkit_causes::Started::UNKNOWN)
+                    .to_json_value(),
+                "{status}"
+            );
+        } else {
+            assert!(causes.is_null());
+        }
+        samples[case] =
+            json!({"session.head":head,"run.status":status,"run.result":result,"turn_ended":event});
+    }
+    if let Some(path) = std::env::var_os("THALAMUS_RECORD_EFFORT") {
+        std::fs::write(path, serde_json::to_string_pretty(&samples).unwrap() + "\n").unwrap();
+    }
+}
+
 async fn refused(
     f: &crate::runner::stand_in::Fixture,
     params: Value,

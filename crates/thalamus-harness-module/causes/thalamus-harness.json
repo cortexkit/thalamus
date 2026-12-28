@@ -100,6 +100,17 @@
       ]
     },
     {
+      "code": "effort_unavailable",
+      "group": "settings",
+      "about": "The program could not use the selected effort for this model and provider.",
+      "values": [
+        { "name": "program", "type": "thing", "of": "program" },
+        { "name": "provider", "type": "thing", "of": "provider" },
+        { "name": "model", "type": "thing", "of": "model" },
+        { "name": "effort", "type": "name" }
+      ]
+    },
+    {
       "code": "events_not_kept",
       "group": "defect",
       "about": "Something that an agent program reported wasn't recorded."

@@ -146,6 +146,39 @@ pub(super) fn connection_cause(error: &Value) -> Option<cortexkit_causes::Cause>
     Some(fault.cause(error["detail"]["host"].as_str()))
 }
 
+/// A missing route alone says nothing about effort. Match the entire local
+/// rejection against the failed run, never the chat's current selection.
+pub(super) fn effort_refusal(
+    error: &Value,
+    selected: &Value,
+    harness: Option<&str>,
+) -> Option<cortexkit_causes::Cause> {
+    use cortexkit_causes::{Cause, Group, Value as Fact};
+    let program = harness?;
+    if program != crate::runner::host::OPENCODE2
+        || error["provider_code"] != "provider.no-route"
+        || error["class"] != "permanent"
+        || !error["status"].is_null()
+        || error.pointer("/detail/causes").is_some()
+    {
+        return None;
+    }
+    let provider = name(&selected["provider"])?;
+    let model = name(&selected["model"])?;
+    let effort = name(&selected["variant"])?;
+    if error["message"] != format!("Variant unavailable for {provider}/{model}: {effort}") {
+        return None;
+    }
+    let cause = Cause::new("effort_unavailable", Group::SETTINGS)
+        .with_module("thalamus-harness")
+        .with_value("program", Fact::thing(program))
+        .with_value("provider", Fact::thing(provider))
+        .with_value("model", Fact::thing(model))
+        .with_value("effort", Fact::name(effort));
+    cause.check().ok()?;
+    Some(cause)
+}
+
 pub(in crate::runner) fn run_cause(
     error: &Value,
     chosen: Option<&Value>,
