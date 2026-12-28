@@ -3714,7 +3714,7 @@ impl HistoryView<'_> {
     /// content is the same under every name.
     fn position_of_earlier_mid(&self, mid: &str) -> Option<usize> {
         let index = &self.journal.index;
-        let (hash, repeats) = match index.hash_mid(mid) {
+        let (hash, repeats) = match index::hash_mid(mid) {
             Some((hash, repeats)) => (hash, Some(repeats as usize)),
             None => (*index.answer_body(mid)?, None),
         };
