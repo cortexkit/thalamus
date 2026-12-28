@@ -123,13 +123,79 @@ fn call(id: &str, tool: &str) -> crate::claude_code::gateway::tests::Reply {
     calls_reply(id, &[(tool, json!({"text": tool}))])
 }
 
+/// Claude Code records the model in the provider's answer. The stand-in otherwise
+/// names the original model even when the request went to the new one.
+fn picked(
+    mut reply: crate::claude_code::gateway::tests::Reply,
+) -> crate::claude_code::gateway::tests::Reply {
+    let body = String::from_utf8(reply.body).unwrap();
+    assert!(body.contains(FIRST.0));
+    reply.body = body.replace(FIRST.0, PICKED.0).into_bytes();
+    reply
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_switches_before_the_first_request_can_go_out() {
+    let rig = Rig::start("cc-wait-change").await;
+    rig.runner.set_mid_run_model(true);
+    rig.runner.set_plan_pauses(true);
+    let routed = rig.route_through_gateway().await;
+    let mut binding = rig.binding("cc-wait-change");
+    binding.stamp.as_mut().unwrap().kind = subc_protocol::scope::ScopeKind::Head;
+    let account = routed.fake.answer.lock().unwrap().clone();
+    *routed.fake.answer.lock().unwrap() = Err(json!({"code":"account_pool_exhausted",
+        "message":"every scripted account is used up", "detail":{"retry_after_s":300}}));
+    let run = rig
+        .start_run(
+            &binding,
+            json!({"send_id":"waiting", "prompt":"Answer once.", "plan":on(FIRST)}),
+        )
+        .await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(40);
+    loop {
+        let status = rig
+            .call(&binding, "run.status", json!({"run_id":run}))
+            .await;
+        if status["state"] == "paused" {
+            assert_eq!(status["reason"], "account_limit", "{status}");
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{status}");
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(asked(&routed).is_empty());
+    *routed.fake.answer.lock().unwrap() = account;
+    routed.answer([picked(named_reply("msg_after_wait", "Done."))]);
+    let costs = rig
+        .call(
+            &binding,
+            "session.model_change_costs",
+            json!({"model":on(PICKED)["model"]}),
+        )
+        .await;
+    rig.call(
+        &binding,
+        "session.refresh",
+        json!({"generation":1, "plan":on(PICKED),
+        "policy":"on_history_rebuild", "model_from":"next_step", "model_basis":costs["basis"]}),
+    )
+    .await;
+    let status = settle(&rig.runner, &binding, &run, 40).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    assert_eq!(models(&asked(&routed)), [PICKED]);
+    let events = model_events(&rig, &binding);
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["type"], "model_changed");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_takes_a_picked_model_at_its_next_request() {
     let replies = vec![
         call("msg_one", "toolu_one"),
-        call("msg_two", "toolu_two"),
-        named_reply("msg_done", "Done."),
+        picked(call("msg_two", "toolu_two")),
+        picked(named_reply("msg_done", "Done.")),
     ];
     let (rig, binding, status, routed) =
         change_in_a_turn("claude-code-model-change", PICKED, replies).await;
@@ -137,6 +203,21 @@ async fn real_claude_code_takes_a_picked_model_at_its_next_request() {
     eprintln!("MODEL_CHANGE {}", serde_json::to_string(&asked).unwrap());
     assert_eq!(status["state"], "completed", "{status} {asked:?}");
     assert_eq!(models(&asked), [FIRST, PICKED, PICKED]);
+    let history = rig
+        .call(
+            &binding,
+            "session.history",
+            json!({"form":"display", "limit":50}),
+        )
+        .await;
+    let written: Vec<_> = history["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["row"]["role"] == "assistant")
+        .map(|message| message["row"]["model"].as_str().unwrap())
+        .collect();
+    assert_eq!(written, [FIRST.0, PICKED.0, PICKED.0]);
     let events = model_events(&rig, &binding);
     assert_eq!(events.len(), 1, "{events:?}");
     assert_eq!(events[0]["type"], "model_changed");
