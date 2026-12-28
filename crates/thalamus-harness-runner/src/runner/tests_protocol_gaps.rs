@@ -49,6 +49,7 @@ const GROUPS_NOT_DECLARED: &[(&str, &str, &str)] = &[
     ),
     ("follows_folder", "OPCA", BEING_BUILT),
     ("spend_check_wait", "OPCA", BEING_BUILT),
+    ("spending_unsettled", "OPCA", BEING_BUILT),
     (
         "adopt_import",
         "OPCA",

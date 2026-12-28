@@ -73,6 +73,16 @@ pub(crate) static EVENT_TYPES: std::sync::LazyLock<
     Mutex<HashMap<String, std::collections::BTreeMap<String, u64>>>,
 > = std::sync::LazyLock::new(Default::default);
 
+/// A lock that a test holds to keep the driver's own passes of session `native` waiting.
+/// Unlike [`Driver::hold_pass_for_test`], it lets a send or a read catch up meanwhile.
+#[cfg(test)]
+pub(crate) fn own_passes_for_test(native: &str) -> Arc<tokio::sync::Mutex<()>> {
+    static HELD: std::sync::LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+        std::sync::LazyLock::new(Default::default);
+    let mut held = HELD.lock().unwrap();
+    held.entry(native.to_owned()).or_default().clone()
+}
+
 pub struct Driver {
     host: Arc<Opencode2Host>,
     runner: Weak<Runner>,
@@ -255,6 +265,8 @@ impl Driver {
                         .entry(native.clone())
                         .or_default() += 1;
                 }
+                #[cfg(test)]
+                let _held = own_passes_for_test(&native).lock_owned().await;
                 let outcome = driver.pass(&native, false).await.map(|pass| pass.activity);
                 driver.note(&native, &outcome);
                 Some(outcome)

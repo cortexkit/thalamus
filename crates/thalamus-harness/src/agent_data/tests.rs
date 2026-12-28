@@ -102,6 +102,7 @@ fn published_refusal_vectors() {
     let additive = [
         vectors("digest-mismatch.json"),
         vectors("participant-failed.json"),
+        vectors("carried-streams.json"),
     ];
     let additions: Vec<_> = additive
         .iter()

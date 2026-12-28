@@ -364,6 +364,12 @@ async fn an_expired_session_whose_cleanup_finished_is_not_visited_again() {
             .copied()
             .unwrap_or(0)
     };
+    // A task of the turn or of its cleanup can still ask for one last visit. The time
+    // here is simulated, so such a task may run only now.
+    for _ in 0..60 {
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        rig.runner.sweep().await;
+    }
     let before = visits();
     for _ in 0..180 {
         tokio::time::advance(std::time::Duration::from_secs(1)).await;
