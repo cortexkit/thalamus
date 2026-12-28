@@ -72,9 +72,10 @@ import type {
   ToolReply,
 } from "./wire.ts";
 
-// A call without a declared reply limit gets this long before the plugin gives up on
-// the module's answer. The module enforces each tool's own limit first.
-const UNDECLARED_CALL_MS = 10 * 60_000;
+// Only the module sees provider progress. Let it enforce silence and the
+// two-minute fallback; the plugin guards the longest possible wait (tool-provider §4.4).
+const UNDECLARED_CALL_MS = 24 * 60 * 60_000;
+const FORK_CALL_MS = 10 * 60_000;
 const REPLY_MARGIN_MS = 30_000;
 // Use the module's warning for a lost call outcome (LOST in
 // crates/thalamus-harness-module/src/head_tools/durable.rs).
@@ -970,7 +971,7 @@ export function createThalamus({
             answer = await call("/oc2/tools/execute", {
               session_id, call_id, message_id: context?.messageID, tool: tool.name, args: input ?? {},
               run_id: fork.run_id, step: fork.step,
-            }, UNDECLARED_CALL_MS + REPLY_MARGIN_MS);
+            }, FORK_CALL_MS + REPLY_MARGIN_MS);
           } catch (error) {
             return toolResult(toolReplyLost(error) ? TOOL_OUTCOME_UNKNOWN : FORK_TOOL_REFUSAL);
           }

@@ -19,9 +19,9 @@ type PiToolResult = Awaited<ReturnType<ToolDefinition["execute"]>>;
 // A tool a request declares, as Pi carries it on a system message.
 type DeclaredTool = { name: string; parameters?: unknown };
 
-// A call without a declared reply limit gets this long before the extension gives up
-// on the module's answer. The module enforces each tool's own limit first.
-const UNDECLARED_CALL_MS = 10 * 60_000;
+// Only the module sees provider progress. Let it enforce silence and the
+// two-minute fallback; the extension guards the longest possible wait (tool-provider §4.4).
+const UNDECLARED_CALL_MS = 24 * 60 * 60_000;
 const REPLY_MARGIN_MS = 30_000;
 // Use the module's warning for a lost call outcome (LOST in
 // crates/thalamus-harness-module/src/head_tools/durable.rs).

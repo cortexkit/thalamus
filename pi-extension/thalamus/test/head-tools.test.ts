@@ -486,6 +486,30 @@ test("a_tool_calls_own_reply_limit_doesnt_count_an_outage", async () => {
   assert.equal(cancels.length, 0);
 });
 
+test("an undeclared call can outlast ten minutes but not the full day and reply margin", async () => {
+  let clock = 0;
+  let elapsed = 660_000;
+  const definitions = new Map<string, Observed>();
+  const pi = fakePi();
+  pi.registerTool = ((definition: Observed) => { definitions.set(definition.name, definition); }) as ExtensionAPI["registerTool"];
+  pi.setActiveTools = () => {};
+  pi.getActiveTools = () => ["read"];
+  const connection = fake<HeadSession["connection"]>({
+    setToolOrder: () => {},
+    tool: async () => { clock += elapsed; return { pending: true }; },
+    waitTool: async () => ({ result: { outcome: "completed", result: "done" } }),
+    cancelTool: async () => ({ accepted: true }),
+    outageMs: () => 0,
+  });
+  registerPlanTools(pi, { session: () => fake<HeadSession>({ connection, initial: { surface_generation: 0, tools: [tool("read")] } }),
+    loadSchema: async () => fake({}), now: () => clock }).attached("s");
+  const ctx = { sessionManager: { getSessionId: () => "s", ...journal([reply("r1", null, ["c1"])]) }, ui: { notify() {} }, abort() {} };
+  const run = () => definitions.get("read").execute("c1", {}, undefined, undefined, ctx);
+  assert.deepEqual((await run()).content, [{ type: "text", text: "done" }]);
+  elapsed = 86_430_000;
+  assert.deepEqual((await run()).content, unknownContent);
+});
+
 test("tool_wait_names_a_running_plan_tool_call_until_the_module_answers_it", async () => {
   const definitions = new Map<string, Observed>();
   const pi = fakePi();

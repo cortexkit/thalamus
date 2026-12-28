@@ -1431,7 +1431,7 @@ fn a_call_is_bounded_as_the_other_hosts_bound_it() {
     let margin = REPLY_MARGIN;
     assert_eq!(
         reply::bound(&json!({}), &args),
-        Duration::from_millis(600_000) + margin
+        Duration::from_secs(24 * 60 * 60) + margin
     );
     assert_eq!(
         reply::bound(&json!({"reply": {"max_ms": 90_000}}), &args),

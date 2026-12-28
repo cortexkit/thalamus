@@ -1453,6 +1453,22 @@ test("a held call waits as long as its own session's plan allows, whichever sess
   assert.ok(waits.ses_2!.length === 2 && waits.ses_2!.every((ms) => ms <= 31_000), JSON.stringify(waits.ses_2));
 });
 
+test("an undeclared call can outlast ten minutes but not the full day and reply margin", async () => {
+  for (const elapsed of [660_000, 86_430_000]) {
+    let clock = 0;
+    const ctx = context();
+    const endpoint = module({
+      "/oc2/surface": { ...plan, tools: [{ ...plan.tools[0]!, reply: undefined }] },
+      "/oc2/tools/execute": () => { clock += elapsed; return { pending: true }; },
+      "/oc2/tools/wait": { result: { outcome: "completed", result: "done" } },
+    });
+    await createThalamus({ call: endpoint.call, now: () => clock }).prompt(ctx, delivered());
+    const result = await ctx.registered.get(registryKey("board"))!.execute({}, { sessionID: "ses_1", id: "call_1", messageID: "msg_1" });
+    assert.equal(endpoint.calls.some(c => c.path === "/oc2/tools/cancel"), elapsed === 86_430_000);
+    if (elapsed === 660_000) assert.deepEqual(result, { content: "done" });
+  }
+});
+
 test("a call that its provider holds outlasts the tool's own limit", async () => {
   const ctx = context();
   const quick = { ...plan, tools: [{ ...plan.tools[0]!, reply: { max_ms: 1_000 } }] };

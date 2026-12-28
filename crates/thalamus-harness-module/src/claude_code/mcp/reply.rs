@@ -7,9 +7,10 @@ use crate::native_tools::Outcome;
 use serde_json::{json, Value};
 use std::time::Duration;
 
-/// How long a call whose tool declares no bound may run.
-const UNDECLARED_CALL_MS: u64 = 10 * 60_000;
-/// Added to every bound, so a tool's own limit, which the lane enforces, ends the call
+/// Only the runner knows whether this tool provider sends keepalives. The MCP guard must
+/// accommodate the longest possible wait, not cut a healthy call short.
+const UNDECLARED_CALL_MS: u64 = cortexkit_role_tool_provider::catalog::REPLY_MAX_MS;
+/// Added to every bound, so a tool's own limit, which the runner enforces, ends the call
 /// first and its own answer is the one the model reads.
 const REPLY_MARGIN_MS: u64 = 30_000;
 
