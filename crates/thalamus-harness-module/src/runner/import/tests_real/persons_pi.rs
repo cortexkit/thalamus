@@ -85,9 +85,13 @@ impl Watch {
     fn on(home: &Path) -> Self {
         use rustix::fs::inotify;
         let watch = inotify::init(inotify::CreateFlags::NONBLOCK).unwrap();
+        // A file can't be closed without being opened, and opening is watched. The close of
+        // this function's own look can come late: a program that another test starts at that
+        // moment holds the folder open until it runs.
+        let flags = inotify::WatchFlags::ALL_EVENTS.difference(inotify::WatchFlags::CLOSE_NOWRITE);
         let mut waiting = vec![home.join(".pi")];
         while let Some(dir) = waiting.pop() {
-            inotify::add_watch(&watch, &dir, inotify::WatchFlags::ALL_EVENTS).unwrap();
+            inotify::add_watch(&watch, &dir, flags).unwrap();
             for entry in fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();
                 if path.is_dir() {
