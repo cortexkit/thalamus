@@ -237,6 +237,7 @@ pub struct Subscription {
     /// every page goes out, so a plan change that drops a reader ends that reader's
     /// open subscriptions, not only its later ones.
     binding: Binding,
+    check_parent_link: bool,
     changes: tokio::sync::watch::Receiver<u64>,
     display: tokio::sync::broadcast::Receiver<Value>,
     attach: Vec<Value>,
@@ -291,6 +292,7 @@ impl Runner {
         binding: &Binding,
         params: &Value,
     ) -> Result<Subscription, Refusal> {
+        Box::pin(self.check_unscoped_settlement(binding, ops::SESSION_SUBSCRIBE)).await?;
         if let Ok(reference) = binding.session_ref() {
             self.check_left(&reference, ops::SESSION_SUBSCRIBE)?;
             self.check_held_elsewhere(&reference, ops::SESSION_SUBSCRIBE)?;
@@ -353,10 +355,13 @@ impl Runner {
         // an empty page (llm-runner §4.2), its subscription is accepted and waits: it
         // follows the first lineage once a send creates it. A cursor, which such a
         // session can't have handed out, is one this runner doesn't hold.
-        let (lineage, history_version) = match self.session(&session_ref)? {
-            Some(session) => (session.lineage, session.history_version),
+        let (lineage, history_version, check_parent_link) = match self.session(&session_ref)? {
+            Some(session) => {
+                let check = binding.stamp.is_none() && session.needs_parent();
+                (session.lineage, session.history_version, check)
+            }
             None if resume.is_some() => return Err(cursor_expired()),
-            None => (String::new(), 0),
+            None => (String::new(), 0, binding.stamp.is_none()),
         };
         let first = self.store.lineage_cursor(&session_ref, &lineage)?;
         let before_first = first.as_ref().map(just_before);
@@ -465,6 +470,7 @@ impl Runner {
             session_ref,
             after,
             binding: binding.clone(),
+            check_parent_link,
             changes,
             display,
             attach,
@@ -490,6 +496,18 @@ impl Runner {
             let before = subscription.after.clone();
             let events = self.poll_later(subscription).await?;
             if !events.is_empty() {
+                if subscription.check_parent_link {
+                    if let Err(refusal) =
+                        Box::pin(self.check_unscoped_settlement(
+                            &subscription.binding,
+                            ops::SESSION_SUBSCRIBE,
+                        ))
+                        .await
+                    {
+                        subscription.invalidated = true;
+                        return Err(Box::new(ReadRevoked(refusal)));
+                    }
+                }
                 return Ok(events);
             }
             if before != subscription.after {

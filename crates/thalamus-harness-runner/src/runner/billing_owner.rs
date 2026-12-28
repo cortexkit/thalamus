@@ -116,6 +116,67 @@ pub(super) fn renewal(
 }
 
 impl Runner {
+    /// Once the parent link ends the service won't open another scoped route.
+    /// Only the module that owned the child scope can settle its existing work
+    /// without one. This narrows, never replaces, the usual per-method checks.
+    pub(super) async fn check_unscoped_settlement(
+        &self,
+        binding: &Binding,
+        method: &str,
+    ) -> Result<(), Refusal> {
+        use cortexkit_role_llm_runner::ops;
+        if binding.stamp.is_some() || method == ops::ROLE_DESCRIBE {
+            return Ok(());
+        }
+        let reference = binding.session_ref()?;
+        let Some((billing, scope)) = self.store.snapshot(&reference, |tx| {
+            tx.session_projection::<(Option<BillingOwner>, Option<SessionScope>)>(&[
+                "$.billing_owner",
+                "$.launch.scope",
+            ])
+        })?
+        else {
+            return Ok(());
+        };
+        let Some(billing) = billing.filter(|b| b.billed_to_parent) else {
+            return Ok(());
+        };
+        // The absence of a stamp says nothing about the parent. Ask about the
+        // session's own scope, never the reader's, outside any session lock.
+        let pending = || Problem::Pending.refusal();
+        let scope = scope.ok_or_else(pending)?;
+        let stamp = self
+            .daemon_upgrade
+            .scopes
+            .described(&scope.owner, &scope.scope_ref)
+            .await
+            .map_err(|_| pending())?
+            .live
+            .filter(|s| matches_scope(&scope, s))
+            .ok_or_else(pending)?;
+        match verified(&stamp) {
+            Ok(candidate) => {
+                if billing != candidate {
+                    self.observe_billing_owner(&reference, &scope, &candidate)
+                        .await?;
+                }
+                return Ok(());
+            }
+            Err(Problem::Ended) => {}
+            Err(why) => return Err(why.refusal()),
+        }
+        if matches!(
+            method,
+            ops::RUN_RESULT | ops::SESSION_SEND_STATUS | ops::SESSION_RELEASE
+        ) && binding
+            .attested()
+            .is_some_and(|caller| crate::module_identity::same_principal(caller, &scope.owner))
+        {
+            return Ok(());
+        }
+        Err(Refusal::not_owner(None))
+    }
+
     /// Only the session owner's route can supply a replacement stamp. A sender's
     /// route can even name a different project and is never consulted here.
     pub(super) async fn check_billing_route(&self, binding: &Binding) -> Result<(), Refusal> {

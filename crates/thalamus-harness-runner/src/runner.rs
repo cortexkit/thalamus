@@ -4027,6 +4027,9 @@ impl Runner {
             .and_then(Value::as_str)
             .unwrap_or_default();
         let params = object.get("params").cloned().unwrap_or_else(|| json!({}));
+        if binding.stamp.is_none() {
+            Box::pin(self.check_unscoped_settlement(binding, method)).await?;
+        }
         let members = params
             .as_object()
             .ok_or_else(|| Refusal::invalid("params"))?;

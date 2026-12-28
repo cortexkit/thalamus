@@ -269,6 +269,117 @@ async fn released_after_change(approves_runs: bool) -> serde_json::Value {
 }
 
 #[tokio::test]
+async fn a_finished_answer_survives_a_changed_payer_and_restart_on_an_admitted_owner_route() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let mut f = stand_in::fixture();
+    let (binding, service) = linked(&f);
+    let reference = binding.session_ref().unwrap();
+    let mut request = send("summarize", "original");
+    request["plan"] = worker_plan();
+    f.call(&binding, "session.send", request).await.unwrap();
+    f.handover_finished(&reference).await;
+    f.observe(&reference).await;
+    let run = f.runner.admitted_run(&reference).unwrap().unwrap().run_id;
+    f.host.answer(&f.host.only(), "the original summary");
+    f.observe(&reference).await;
+    let receipt = json!({"send_id":"original"});
+    let original = f
+        .call(&binding, "session.send_status", receipt.clone())
+        .await
+        .unwrap();
+    assert_eq!(original["run_id"], run, "{original}");
+
+    // The service has admitted the owner on a new, linked epoch. A refused
+    // route for an ended parent never reaches the runner.
+    let mut later = binding.clone();
+    let stamp = later.stamp.as_mut().unwrap();
+    stamp.scope_epoch += 1;
+    stamp.project_id = Some("two".into());
+    *service.0.lock().unwrap() = stamp.clone();
+    f.call(&later, "session.head", json!({})).await.unwrap();
+    f.restart();
+    f.runner.daemon_upgrade.scopes.ask_through(service.clone());
+    assert!(
+        f.runner
+            .session(&reference)
+            .unwrap()
+            .unwrap()
+            .billing_owner_changed
+    );
+    let mut read = binding.clone();
+    read.stamp = None;
+    // A live link still allows ordinary reads on a route with no scope.
+    f.call(&read, "session.head", json!({})).await.unwrap();
+    let mut subscribed = f
+        .runner
+        .subscribe(&read, &json!({"from":"start"}))
+        .await
+        .unwrap();
+    {
+        let mut stamp = service.0.lock().unwrap();
+        stamp.parent_state = Some(ParentState::Ended);
+        stamp.attributes.on_behalf_of_agent = None;
+        stamp.project_id = None;
+    }
+    // The original owner can recover the same answer without the ended scope.
+    let revoked = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        f.runner.next_events(&mut subscribed),
+    )
+    .await
+    .expect("revoke before sending even the first stored page")
+    .unwrap_err();
+    assert_eq!(
+        revoked
+            .downcast_ref::<crate::runner::subscribe::ReadRevoked>()
+            .unwrap()
+            .0
+            .code,
+        "scope_owner_mismatch"
+    );
+    let result = f
+        .call(&read, "run.result", json!({"run_id":run}))
+        .await
+        .unwrap();
+    assert_eq!(result["state"], "completed", "{result}");
+    assert_eq!(result["final_message"]["text"], "the original summary");
+    let after = f
+        .call(&read, "session.send_status", receipt.clone())
+        .await
+        .unwrap();
+    assert_eq!(after["run_id"], run);
+    assert_eq!(after["state"], original["state"]);
+    for (method, body) in [
+        ("session.send", send("summarize", "duplicate")),
+        ("session.head", json!({})),
+        ("session.read", json!({})),
+        ("run.status", json!({"run_id":run})),
+        ("session.fork_prepare", json!({})),
+    ] {
+        let error = f.call(&read, method, body).await.unwrap_err();
+        assert_eq!(error.code, "scope_owner_mismatch", "{method}: {error:?}");
+    }
+    assert!(matches!(f.runner.subscribe(&read,&json!({})).await,
+        Err(error) if error.code == "scope_owner_mismatch"));
+    let mut other = stand_in::binding_as("other");
+    other.stamp = None;
+    for (method, body) in [
+        ("run.result", json!({"run_id":run})),
+        ("session.send_status", receipt),
+        ("session.release", json!({})),
+    ] {
+        assert!(f.call(&other, method, body).await.is_err(), "{method}");
+    }
+    let closed = f.call(&read, "session.release", json!({})).await.unwrap();
+    assert!(
+        matches!(closed["state"].as_str(), Some("deleted" | "pending")),
+        "{closed}"
+    );
+    assert_eq!(f.host.delivery_offers.load(SeqCst), 1);
+}
+
+#[tokio::test]
 async fn owner_change_ends_live_work_and_survives_a_restart_and_a_return_to_the_first_owner() {
     let mut f = stand_in::fixture();
     let (binding, service) = linked(&f);
