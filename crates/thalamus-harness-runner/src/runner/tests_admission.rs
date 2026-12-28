@@ -319,6 +319,132 @@ fn a_plan_whose_compaction_provider_has_no_tool_or_text_item_is_admitted() {
     assert_eq!(refusal.detail.unwrap()["field"], "plan.composition");
 }
 
+fn plan_with_fixture_revision(revision: u64) -> Value {
+    let mut plan = worker_plan();
+    plan["fixture_revision"] = json!({
+        "producer": "fixture",
+        "details": [{"revision": revision, "cache": null}, [true, "keep me"]]
+    });
+    plan
+}
+
+#[tokio::test]
+async fn plan_members_unknown_on_admission_still_enter_the_stored_identity() {
+    use cortexkit_role_llm_runner::send::SendRequest;
+
+    let f = fixture();
+    let binding = owner();
+    let reference = binding.session_ref().unwrap();
+    let plan = plan_with_fixture_revision(1);
+    let mut params = send("first prompt", "first");
+    params["plan"] = plan.clone();
+    let decoded: SendRequest = serde_json::from_value(params).unwrap();
+    let params = serde_json::to_value(decoded).unwrap();
+    assert_eq!(params["plan"], plan);
+
+    f.call(&binding, "session.send", params)
+        .await
+        .expect("a creating send accepts the unknown plan member");
+    let stored = f.runner.session(&reference).unwrap().unwrap();
+    let expected = plan::identity(plan.as_object().unwrap()).unwrap();
+    assert_eq!(stored.plan_identity.as_deref(), Some(expected.as_str()));
+
+    let mut changed = send("second prompt", "second");
+    changed["plan"] = plan_with_fixture_revision(2);
+    let refusal = f.call(&binding, "session.send", changed).await.unwrap_err();
+    assert_eq!(refusal.code, errors::PLAN_DRIFT);
+}
+
+#[tokio::test]
+async fn plan_members_unknown_on_refresh_still_enter_the_stored_identity() {
+    use cortexkit_role_llm_runner::session_change::RelaunchRefreshRequest;
+
+    let f = fixture();
+    let binding = owner();
+    let reference = binding.session_ref().unwrap();
+    let mut first = send("first prompt", "first");
+    first["plan"] = worker_plan();
+    f.call(&binding, "session.send", first).await.unwrap();
+    f.handover_finished(&reference).await;
+    f.observe(&reference).await;
+
+    let plan = plan_with_fixture_revision(1);
+    let decoded: RelaunchRefreshRequest =
+        serde_json::from_value(json!({"plan": plan, "policy": "immediately", "generation": 1}))
+            .unwrap();
+    let params = serde_json::to_value(decoded).unwrap();
+    assert_eq!(params["plan"], plan);
+    let reply = f
+        .call(&binding, "session.refresh", params.clone())
+        .await
+        .expect("a refresh accepts the unknown plan member");
+    assert_eq!(reply["accepted_generation"], 1, "{reply}");
+    let stored = f.runner.session(&reference).unwrap().unwrap();
+    let pending = stored.change.pending.as_ref().unwrap();
+    assert_eq!(pending.generation, 1);
+    assert_eq!(
+        pending.plan_identity,
+        plan::identity(plan.as_object().unwrap()).unwrap()
+    );
+    assert_ne!(
+        stored.plan_identity.as_deref(),
+        Some(pending.plan_identity.as_str())
+    );
+
+    let repeat = f
+        .call(&binding, "session.refresh", params.clone())
+        .await
+        .unwrap();
+    assert_eq!(repeat, reply);
+    let mut changed = params;
+    changed["plan"] = plan_with_fixture_revision(2);
+    let refusal = f
+        .call(&binding, "session.refresh", changed)
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code, errors::GENERATION_STALE);
+}
+
+#[test]
+fn plan_members_known_still_have_their_own_refusals() {
+    let check = |plan: &Value, cache, field| {
+        let refusal =
+            plan::PlanSpec::decode_with(plan.as_object().unwrap(), false, &[], cache).unwrap_err();
+        assert_eq!(refusal.code, errors::INVALID_PARAMS);
+        assert_eq!(refusal.detail.unwrap()["field"], field);
+    };
+
+    for (name, value, field) in [
+        ("cache", json!({"ttl": "long"}), "plan.cache"),
+        ("cache", Value::Null, "plan.cache"),
+        ("turn_end_word", json!("Sent"), "plan.turn_end_word"),
+        ("reply_method", json!("say"), "plan.reply_method"),
+        (
+            "composition_digest",
+            json!("wrong"),
+            "plan.composition_digest",
+        ),
+    ] {
+        let mut plan = plan_with_fixture_revision(1);
+        plan[name] = value;
+        check(&plan, Default::default(), field);
+    }
+    let mut plan = plan_with_fixture_revision(1);
+    plan["cache"] = json!({"ttl": "none", "keep_warm": "always"});
+    check(
+        &plan,
+        cache_policy::Declared {
+            group: true,
+            tool_waits: false,
+        },
+        "plan.cache.keep_warm",
+    );
+
+    let mut plan = plan_with_fixture_revision(1);
+    plan["tool_items"][0]["preset"] = Value::Null;
+    check(&plan, Default::default(), "plan.tool_items[0].preset");
+}
+
 /// llm-runner `notice_keep`: the scope owner may mark its notice as carrying the person's
 /// own words (`keep`). The mark is refused, naming `keep`, without `notice: true`, from
 /// anyone but the owner of the route's scope, and on a runner that doesn't declare the

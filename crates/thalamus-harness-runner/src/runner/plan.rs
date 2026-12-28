@@ -31,7 +31,7 @@ use cortexkit_role_llm_runner::{
 };
 use cortexkit_role_step_transform_provider::{
     errors::runner_codes::PLAN_USER_GRANTS,
-    grant::{check_runner_takes_grants, plan_user_grants, UserGrant, USER_GRANTS_FIELD},
+    grant::{check_runner_takes_grants, plan_user_grants, UserGrant},
 };
 use cortexkit_role_tool_provider::catalog::{composition_digest, CatalogRequest, SystemTextItem};
 use serde_json::{json, Map, Value};
@@ -391,37 +391,12 @@ impl PlanSpec {
             groups.contains(&cortexkit_role_llm_runner::capabilities::TOOL_ROUTES),
         )
         .map_err(invalid)?;
-        const MEMBERS: &[&str] = &[
-            "tool_items",
-            "system_text_items",
-            "compaction_item",
-            "step_transform_items",
-            USER_GRANTS_FIELD,
-            "composition",
-            "composition_digest",
-            "senders",
-            "interactive",
-            "readers",
-            // The selected model (`head_selection`): checked on a harness that declares
-            // the group, and otherwise left uninterpreted, as the contract asks.
-            "model",
-            // Who may prepare forks (llm-runner `fork_answer`): its shape is checked at
-            // dispatch on a harness that declares the group, and otherwise left
-            // uninterpreted, as the contract asks.
-            "fork_callers",
-            // The display-only end-of-turn word (llm-runner `turn_end_word`): refused by
-            // name below unless the session's host declares the group.
-            "turn_end_word",
-            "reply_method",
-        ];
-        if let Some(name) = plan
-            .keys()
-            .find(|k| !MEMBERS.contains(&k.as_str()) && !(cache.group && k.as_str() == "cache"))
-        {
-            return Err(invalid(format!("plan.{name}")));
-        }
+        // Unknown plan members aren't interpreted, but they still enter the identity below.
+        // `cache` is a known member even when the host doesn't declare its group.
         let cache = if cache.group {
             super::cache_policy::check_plan(plan, cache.tool_waits)?
+        } else if plan.contains_key(super::cache_policy::FIELD) {
+            return Err(invalid("plan.cache"));
         } else {
             None
         };

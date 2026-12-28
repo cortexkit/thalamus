@@ -615,7 +615,7 @@ A plan has the shape core's `PlanSpec` produces: `tool_items`, `system_text_item
 `step_transform_items`, `composition`, `composition_digest`, and optionally
 `compaction_item` and `fork_callers` (see [Forks](#forks-fork_answer)). Admitting one:
 
-1. checks it without contacting any provider: members, item encoding, duplicate
+1. checks it without contacting any provider: known members, item encoding, duplicate
    providers, canonical composition order, that every listed provider appears in the
    composition, and the composition digest;
 2. fetches each tool item's catalog from its provider with `tool.catalog`, under the
@@ -636,6 +636,10 @@ A plan has the shape core's `PlanSpec` produces: `tool_items`, `system_text_item
    doesn't ask the user about it. Of `pre_user`, only a provider with a grant and the
    plan's compaction provider may name `replace`;
 5. refuses a `compaction_item` unless the host renders each step from a compaction view.
+
+Admission and refresh leave unknown top-level plan members uninterpreted. Their JSON
+values enter the plan's identity along with the known members. The runner stores that
+identity and the fields it uses, not a copy of the input plan for readback.
 
 The frozen tools are the session's whole tool surface: the host's built-in tools are
 removed (OpenCode 2) or switched off (Pi). A later send that repeats the plan is a no-op;
@@ -3169,7 +3173,7 @@ The codes are the contract's. The ones this runner gives most often:
 
 | Code | When |
 |---|---|
-| `invalid_params` | A malformed or unknown member, a member the runner does not honour, or a value that differs from the one frozen at admission. `detail.field` names it. |
+| `invalid_params` | A malformed member, an unknown member outside an open object such as the top-level plan, a known member the runner does not honour, or a value that differs from the one frozen at admission. `detail.field` names it. |
 | `scope_owner_mismatch` | An owner-only op from anyone but an owner, or an admission from a caller whose identity the daemon did not attest on the route. |
 | `send_id_reuse`, `send_retracted` | A `send_id` reused with another payload, or a re-send of a retracted send. |
 | `fetch_unavailable` | A plan item could not be fetched at admission. Its provider may be unknown or have refused; the route may not have opened; or the runner may not have received a usable answer. A catalog fetch failure that does not preserve a specific refusal uses `detail.reason: "timeout"`. With `reason: "refused"` the detail also has `op`, `provider_code` and `retryable`: with `false`, sending the same plan again can't help. |
