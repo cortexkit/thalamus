@@ -379,6 +379,7 @@ fn reopen_with(tx: &Transaction<'_>, snapshot: &Snapshot) -> Result<(), Error> {
     if session::portable(&record) != snapshot.session {
         session::merge(tx, snapshot)?;
     }
+    crate::runner::from_backup::forget_local_folders(tx, Some(reference))?;
     for (table, _, _, treatment) in move_sessions::TABLES {
         match treatment {
             SnapshotTreatment::Keep

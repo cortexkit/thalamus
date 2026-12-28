@@ -2135,7 +2135,9 @@ impl Runner {
                 .session_io(
                     session_ref,
                     guard,
-                    self.folder_at_start(scope.as_ref(), None, Some(binding)),
+                    // A first admission has no saved epoch to reject an old route
+                    // against. Confirm the current folder with the service.
+                    self.folder_at_start(scope.as_ref(), None, None),
                 )
                 .await?;
             match rule {

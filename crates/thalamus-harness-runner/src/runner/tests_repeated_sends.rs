@@ -496,6 +496,18 @@ async fn a_chat_that_returns_answers_for_the_messages_it_brings_back() {
     let mid = first.prompts()[0].0.clone();
     let there = first.moved();
     let state = there.cut();
+    first.f.runner.set_follows_folder(true);
+    first
+        .f
+        .call(&first.owner, "session.head", json!({}))
+        .await
+        .unwrap();
+    let path = || {
+        first.f.store.with_read(|db| db.query_row(
+        "SELECT json_extract(record,'$.live_folder.workdir') FROM harness_runner_session WHERE session_ref=?1",
+        [&first.key], |row| row.get::<_,Option<String>>(0))).unwrap()
+    };
+    assert!(path().is_some());
     let store = &first.f.runner.store;
     store
         .write(&first.key, |tx| {
@@ -503,6 +515,7 @@ async fn a_chat_that_returns_answers_for_the_messages_it_brings_back() {
             Ok(())
         })
         .unwrap();
+    assert_eq!(path(), None, "returning does not renew the earlier folder");
     for (send_id, app_id) in [("one", None), ("again", Some(APP_ID))] {
         let params = typed("Same", send_id, app_id);
         first.assert_delivered(params, &mid, send_id).await;

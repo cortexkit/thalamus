@@ -3648,6 +3648,7 @@ impl Runner {
             self.observe_locked(&session_ref, &mut _guard).await;
         }
         let Some(session) = self.readable_snapshot(&session_ref)? else {
+            let _gate = self.folder_barrier(&session_ref, binding, None)?;
             return Ok(
                 serde_json::to_value(self.unwritten_head(&session_ref)).expect("head is JSON")
             );
@@ -3662,6 +3663,7 @@ impl Runner {
             .await?;
         _guard = Some(self.lock(&session_ref).await);
         let Some(current) = self.readable_snapshot(&session_ref)? else {
+            let _gate = self.folder_barrier(&session_ref, binding, None)?;
             return Ok(
                 serde_json::to_value(self.unwritten_head(&session_ref)).expect("head is JSON")
             );
@@ -3675,7 +3677,10 @@ impl Runner {
         } else {
             cortexkit_role_llm_runner::read::HeadInput::new("unknown")
         };
-        let (head, waiting) = self.project_head(binding, &session_ref, &current, input)?;
+        let (head, waiting) = {
+            let _gate = self.folder_barrier(&session_ref, binding, Some(&current))?;
+            self.project_head(binding, &session_ref, &current, input)?
+        };
         let mut model_change = Value::Null;
         self.put_model_change(&session_ref, &current, None, &mut model_change)?;
         drop(_guard.take());

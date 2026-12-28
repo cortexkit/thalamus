@@ -157,6 +157,184 @@ struct Daemon {
     questions: AtomicUsize,
 }
 
+fn service(f: &Fixture, route: &Binding) -> Arc<Daemon> {
+    let daemon = Arc::new(Daemon {
+        answer: Mutex::new(Ok(Described {
+            live: route.stamp.clone(),
+            owner_synced: true,
+            owner_configured: true,
+            gone: false,
+        })),
+        questions: AtomicUsize::new(0),
+    });
+    f.runner.daemon_upgrade.scopes.ask_through(daemon.clone());
+    daemon
+}
+
+#[tokio::test]
+async fn follows_folder_a_head_read_is_a_barrier_even_across_restart() {
+    let mut f = fixture();
+    f.runner.set_follows_folder(true);
+    let dir = tempfile::tempdir().unwrap();
+    let mut old = owner();
+    old.set_folder(dir.path());
+    let reference = old.session_ref().unwrap();
+    let mut hold = old.clone();
+    hold.stamp.as_mut().unwrap().scope_epoch += 1;
+    hold.stamp.as_mut().unwrap().workdir = None;
+    let daemon = service(&f, &old);
+    f.call(&old, "session.send", send("hello", "first"))
+        .await
+        .unwrap();
+    f.handover_finished(&reference).await;
+    f.host.answer(&f.host.only(), "done");
+    f.observe(&reference).await;
+    *daemon.answer.lock().unwrap() = Err(NoAnswer::Failed);
+    let gate = f.runner.send_gate(&reference).await;
+    let busy = f.call(&hold, "session.head", json!({})).await.unwrap_err();
+    assert_eq!(busy.code, "transient");
+    drop(gate);
+    f.call(&hold, "session.head", json!({})).await.unwrap();
+    f.restart();
+    f.runner.set_follows_folder(true);
+    f.runner.daemon_upgrade.scopes.ask_through(daemon);
+    let refused = f
+        .call(&old, "session.send", send("on the old route", "second"))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "transient", "{refused:?}");
+    assert_eq!(f.host.delivery_offers.load(Ordering::SeqCst), 1);
+    let stored = f
+        .runner
+        .session(&reference)
+        .unwrap()
+        .unwrap()
+        .live_folder
+        .unwrap();
+    assert_eq!(stored.scope.epoch, hold.stamp.unwrap().scope_epoch);
+    assert!(stored.workdir.is_none() && stored.needs_folder);
+}
+
+#[tokio::test]
+async fn follows_folder_queued_start_waits_for_a_folder_after_a_restart() {
+    let mut f = fixture();
+    f.runner.set_follows_folder(true);
+    let dir = tempfile::tempdir().unwrap();
+    let mut route = owner();
+    route.set_folder(dir.path());
+    let reference = route.session_ref().unwrap();
+    let daemon = service(&f, &route);
+    f.call(&route, "session.send", send("hello", "first"))
+        .await
+        .unwrap();
+    f.handover_finished(&reference).await;
+    let mut queued = send("waits its turn", "queued");
+    queued["delivery"] = json!(["idle_start"]);
+    f.call(&route, "session.send", queued).await.unwrap();
+    f.handover_finished(&reference).await;
+    f.host.answer(&f.host.only(), "done");
+    let mut hold = route.clone();
+    hold.stamp.as_mut().unwrap().scope_epoch += 1;
+    hold.stamp.as_mut().unwrap().workdir = None;
+    *daemon.answer.lock().unwrap() = Err(NoAnswer::Failed);
+    f.call(&hold, "session.head", json!({})).await.unwrap();
+    f.restart();
+    f.runner.set_follows_folder(true);
+    f.runner.daemon_upgrade.scopes.ask_through(daemon.clone());
+    for _ in 0..3 {
+        f.observe(&reference).await;
+    }
+    let status = f
+        .call(&hold, "session.send_status", json!({"send_id":"queued"}))
+        .await
+        .unwrap();
+    assert_eq!(status["state"], "pending", "{status}");
+    assert_eq!(f.host.delivery_offers.load(Ordering::SeqCst), 1);
+    route.stamp.as_mut().unwrap().scope_epoch += 2;
+    *daemon.answer.lock().unwrap() = Ok(Described {
+        live: route.stamp.clone(),
+        owner_synced: true,
+        owner_configured: true,
+        gone: false,
+    });
+    f.call(&route, "session.head", json!({})).await.unwrap();
+    for _ in 0..3 {
+        f.observe(&reference).await;
+    }
+    assert_eq!(f.host.delivery_offers.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn follows_folder_first_start_needs_live_proof_even_on_an_owner_route() {
+    let f = fixture();
+    f.runner.set_follows_folder(true);
+    let mut old = owner();
+    let dir = tempfile::tempdir().unwrap();
+    old.set_folder(dir.path());
+    old.stamp.as_mut().unwrap().kind = subc_protocol::scope::ScopeKind::Head;
+    let mut current = old.clone();
+    current.stamp.as_mut().unwrap().scope_epoch += 1;
+    current.stamp.as_mut().unwrap().workdir = None;
+    let daemon = service(&f, &current);
+    for id in ["no-folder", "unreachable"] {
+        let error = f
+            .call(&old, "session.send", send("hello", id))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "transient", "{error:?}");
+        assert!(f.host.launches.lock().unwrap().is_empty());
+        *daemon.answer.lock().unwrap() = Err(NoAnswer::Failed);
+    }
+}
+
+#[tokio::test]
+async fn follows_folder_restore_forgets_only_the_replaced_copy() {
+    let f = fixture();
+    f.runner.set_follows_folder(true);
+    let dir = tempfile::tempdir().unwrap();
+    let mut route = owner();
+    route.set_folder(dir.path());
+    let reference = route.session_ref().unwrap();
+    let daemon = service(&f, &route);
+    f.call(&route, "session.send", send("hello", "first"))
+        .await
+        .unwrap();
+    f.handover_finished(&reference).await;
+    *daemon.answer.lock().unwrap() = Err(NoAnswer::Failed);
+    let folder = || {
+        f.runner
+            .session(&reference)
+            .unwrap()
+            .unwrap()
+            .live_folder
+            .unwrap()
+    };
+    let first = folder();
+    crate::runner::from_backup::record_restored_sessions_except(
+        &f.store,
+        &[reference.clone()].into(),
+    )
+    .unwrap();
+    assert_eq!(folder(), first);
+    crate::runner::from_backup::record_restored_sessions(&f.store).unwrap();
+    let restored = folder();
+    assert!(restored.detached && restored.needs_folder && restored.workdir.is_none());
+    assert_eq!(
+        f.runner
+            .folder_at_start(Some(&first.scope), Some(&restored), None)
+            .await
+            .0,
+        FolderRule::Unknown
+    );
+    assert_eq!(
+        f.runner
+            .folder_at_start(Some(&first.scope), Some(&restored), Some(&route))
+            .await
+            .0,
+        FolderRule::Here(dir.path().to_str().unwrap().into())
+    );
+}
+
 #[async_trait::async_trait]
 impl Describe for Daemon {
     async fn describe(&self, _: &Principal, _: &str) -> Result<Described, NoAnswer> {
@@ -229,13 +407,32 @@ async fn follows_folder_keeps_the_newest_epoch_and_uses_it_while_the_owner_is_si
     let mut unstamped = route.stamp.clone().unwrap();
     unstamped.scope_epoch += 1;
     unstamped.workdir = None;
-    *daemon.answer.lock().unwrap() = live(unstamped);
+    *daemon.answer.lock().unwrap() = live(unstamped.clone());
+    let (rule, without_path) = f
+        .runner
+        .folder_at_start(Some(&scope), seen.as_ref(), None)
+        .await;
+    assert_eq!(rule, FolderRule::Unknown);
+    without_path.unwrap().remember(&mut seen);
+    *daemon.answer.lock().unwrap() = Err(NoAnswer::Failed);
     assert_eq!(
         f.runner
             .folder_at_start(Some(&scope), seen.as_ref(), None)
             .await
             .0,
+        FolderRule::Unknown
+    );
+    // This scope is a worker. Without an earlier path it keeps its own rules.
+    *daemon.answer.lock().unwrap() = live(unstamped.clone());
+    assert_eq!(
+        f.runner.folder_at_start(Some(&scope), None, None).await.0,
         FolderRule::NoRule
+    );
+    unstamped.kind = subc_protocol::scope::ScopeKind::Head;
+    *daemon.answer.lock().unwrap() = live(unstamped);
+    assert_eq!(
+        f.runner.folder_at_start(Some(&scope), None, None).await.0,
+        FolderRule::Unknown
     );
     *daemon.answer.lock().unwrap() = Ok(Described {
         live: None,
@@ -270,6 +467,7 @@ async fn follows_folder_same_send_id_replays_a_direct_refusal_after_the_folder_a
     let path = dir.path().join("project");
     let mut binding = owner();
     binding.set_folder(&path);
+    service(&f, &binding);
     let params = send("used only with a new send id", "refused");
     let refused = f
         .call(&binding, "session.send", params.clone())
@@ -345,7 +543,11 @@ async fn follows_folder_checks_queued_send_at_its_own_run_boundary_not_during_th
 
     f.observe(&reference).await;
     assert_eq!(f.host.launches.lock().unwrap().len(), 1);
-    assert_eq!(daemon.questions.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        daemon.questions.load(Ordering::Relaxed),
+        1,
+        "only the first admission asks"
+    );
     f.host.answer(&host.id.0, "first answer");
     for _ in 0..3 {
         f.observe(&reference).await;
@@ -441,6 +643,7 @@ async fn follows_folder_starts_in_the_new_folder_even_while_the_old_one_exists()
     let mut route = owner();
     route.set_folder(&old);
     let reference = route.session_ref().unwrap();
+    service(&f, &route);
     let first_send = f
         .call(&route, "session.send", send("first input", "first"))
         .await
@@ -573,6 +776,7 @@ async fn follows_folder_does_not_replace_the_host_while_its_turn_is_running() {
     let mut route = owner();
     route.set_folder(old.path());
     let reference = route.session_ref().unwrap();
+    service(&f, &route);
     let sent = f
         .call(
             &route,

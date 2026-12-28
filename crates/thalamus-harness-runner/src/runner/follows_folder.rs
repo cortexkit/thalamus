@@ -25,6 +25,13 @@ pub(super) struct EpochFolder {
     pub(super) scope: SessionScope,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     workdir: Option<String>,
+    /// An owner can withdraw the path while the person chooses a new one.
+    /// That does not turn the chat into a folderless automation.
+    #[serde(default)]
+    needs_folder: bool,
+    /// Only the requirement for a folder survives a restore or return.
+    #[serde(default)]
+    detached: bool,
 }
 
 impl EpochFolder {
@@ -42,6 +49,9 @@ impl EpochFolder {
                 project_id: stamp.project_id.clone(),
             },
             workdir: stamp.workdir.clone(),
+            needs_folder: stamp.kind == subc_protocol::scope::ScopeKind::Head
+                || stamp.workdir.is_some(),
+            detached: false,
         })
     }
 
@@ -53,13 +63,24 @@ impl EpochFolder {
         Self::from_stamp(scope, stamp)
     }
 
-    pub(super) fn remember(self, slot: &mut Option<Self>) {
-        if slot
-            .as_ref()
-            .is_none_or(|old| !old.belongs_to(&self.scope) || old.scope.epoch < self.scope.epoch)
-        {
-            *slot = Some(self);
+    pub(super) fn remember(mut self, slot: &mut Option<Self>) {
+        if let Some(old) = slot.as_mut().filter(|old| old.belongs_to(&self.scope)) {
+            self.needs_folder |= old.needs_folder || old.workdir.is_some();
+            if !old.detached && old.scope.epoch >= self.scope.epoch {
+                old.needs_folder = self.needs_folder;
+                return;
+            }
         }
+        *slot = Some(self);
+    }
+
+    pub(super) fn remember_in_chat(mut self, slot: &mut Option<Self>) {
+        // An existing chat with no recorded epoch predates this rule. Only
+        // a first admission can prove it has never had a folder.
+        if slot.is_none() {
+            self.needs_folder = true;
+        }
+        self.remember(slot);
     }
 
     fn belongs_to(&self, scope: &SessionScope) -> bool {
@@ -103,6 +124,51 @@ fn refusal_route(send: &str) -> String {
 const REFUSAL_ANSWER: &str = "folder";
 
 impl Runner {
+    /// A successful owner head read acknowledges this epoch. Take the send
+    /// gate only while sampling the head: a start can be between choosing a
+    /// folder and becoming visible as a run. Never wait for it under the chat lock.
+    pub(super) fn folder_barrier(
+        &self,
+        reference: &str,
+        binding: &Binding,
+        session: Option<&SessionRecord>,
+    ) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>, Refusal> {
+        if !self.follows_folder() {
+            return Ok(None);
+        }
+        let Some(stamp) = binding.stamp.as_ref().filter(|stamp| {
+            binding
+                .attested()
+                .is_some_and(|p| same_principal(p, &stamp.owner))
+                && stamp.attributes.flow_id.is_none()
+                && stamp.attributes.run_id.is_none()
+        }) else {
+            return Ok(None);
+        };
+        if let Some(session) = session {
+            let Some(scope) = session.launch.scope.as_ref().filter(|scope| {
+                same_principal(&scope.owner, &stamp.owner) && scope.scope_ref == stamp.scope_ref
+            }) else {
+                return Ok(None);
+            };
+            if !session.live_folder.as_ref().is_some_and(|folder| {
+                !folder.detached
+                    && folder.belongs_to(scope)
+                    && folder.scope.epoch >= stamp.scope_epoch
+            }) {
+                return Err(Refusal::transient(
+                    "the scope's folder change is not recorded yet",
+                ));
+            }
+        }
+        self.send_mutex(reference)
+            .try_lock_owned()
+            .map(Some)
+            .map_err(|_| {
+                Refusal::transient("a message may still be starting in the earlier folder")
+            })
+    }
+
     pub fn set_follows_folder(&self, on: bool) {
         self.follows_folder.store(on, Ordering::Relaxed);
     }
@@ -172,25 +238,30 @@ impl Runner {
         let Some(scope) = scope.filter(|_| self.follows_folder()) else {
             return (FolderRule::NoRule, None);
         };
-        let known = stored.filter(|stored| stored.belongs_to(scope));
-        let seen = match owner_route.and_then(|route| EpochFolder::from_owner_route(scope, route)) {
-            Some(seen) => Some(seen),
-            None => match self
-                .daemon_upgrade
-                .scopes
-                .described(&scope.owner, &scope.scope_ref)
-                .await
-            {
-                Ok(answer) if answer.owner_synced && answer.live.is_none() => {
-                    return (FolderRule::Ended, None);
-                }
-                Ok(answer) => answer
-                    .live
-                    .as_ref()
-                    .and_then(|stamp| EpochFolder::from_stamp(scope, stamp)),
-                Err(_) => None,
-            },
-        };
+        let prior = stored.filter(|stored| stored.belongs_to(scope));
+        let known = prior.filter(|old| !old.detached && old.scope.epoch >= scope.epoch);
+        let mut seen =
+            match owner_route.and_then(|route| EpochFolder::from_owner_route(scope, route)) {
+                Some(seen) => Some(seen),
+                None => match self
+                    .daemon_upgrade
+                    .scopes
+                    .described(&scope.owner, &scope.scope_ref)
+                    .await
+                {
+                    Ok(answer) if answer.owner_synced && answer.live.is_none() => {
+                        return (FolderRule::Ended, None);
+                    }
+                    Ok(answer) => answer
+                        .live
+                        .as_ref()
+                        .and_then(|stamp| EpochFolder::from_stamp(scope, stamp)),
+                    Err(_) => None,
+                },
+            };
+        if let (Some(new), Some(old)) = (&mut seen, prior) {
+            new.needs_folder |= old.needs_folder || old.workdir.is_some();
+        }
         let epoch = match (&seen, known) {
             (Some(new), Some(old)) if old.scope.epoch >= new.scope.epoch => old,
             (Some(new), _) => new,
@@ -198,6 +269,9 @@ impl Runner {
             (None, None) => return (FolderRule::Unknown, None),
         };
         let rule = match epoch.workdir.as_deref() {
+            None if epoch.needs_folder || seen.as_ref().is_some_and(|s| s.needs_folder) => {
+                FolderRule::Unknown
+            }
             None => FolderRule::NoRule,
             Some(path) if opens_directory(path).await => FolderRule::Here(path.to_owned()),
             Some(path) => FolderRule::Missing(path.to_owned()),
@@ -270,7 +344,7 @@ impl Runner {
         if !self.follows_folder() || session.launch.scope.is_none() {
             return Ok(FolderStart::Ready(None));
         }
-        let (rule, seen) = self
+        let (mut rule, seen) = self
             .session_io_host(
                 reference,
                 guard,
@@ -285,6 +359,9 @@ impl Runner {
             self.session(reference)?
                 .ok_or_else(|| Refusal::transient("session record missing"))?,
         );
+        if rule == FolderRule::NoRule && session.live_folder.is_none() {
+            rule = FolderRule::Unknown;
+        }
         if current.live_folder != session.live_folder
             && current.live_folder.as_ref().is_some_and(|latest| {
                 seen.as_ref()
@@ -301,7 +378,7 @@ impl Runner {
                 .as_ref()
                 .is_some_and(|scope| scope.epoch < seen.scope.epoch)
                 .then(|| seen.scope.clone());
-            seen.clone().remember(&mut folder);
+            seen.clone().remember_in_chat(&mut folder);
             if folder != current.live_folder || later.is_some() {
                 // A move freezes the record, not what the runner learns about the scope.
                 if let Ok(_write) =

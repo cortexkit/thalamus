@@ -62,8 +62,37 @@ pub fn record_restored_sessions_except(
                 AND s.session_ref NOT IN (SELECT value FROM json_each(?1))",
             [&kept],
         )?;
+        forget_local_folders(tx, None)?;
         Ok(())
     })?;
+    Ok(())
+}
+
+/// A restored chat or a returning one needs a fresh local scope. Preserve the
+/// fact that it needs a folder, never authority to use the previous path. A
+/// retained local chat is not in the set of restored sessions.
+pub(crate) fn forget_local_folders(
+    tx: &Transaction<'_>,
+    returning: Option<&str>,
+) -> rusqlite::Result<()> {
+    let rows = if returning.is_some() {
+        "session_ref=?1"
+    } else {
+        "session_ref IN (SELECT session_ref FROM harness_runner_restored_session)"
+    };
+    tx.execute(
+        &format!(
+            "UPDATE harness_runner_session SET record=CASE
+            WHEN json_extract(record,'$.live_folder.workdir') IS NOT NULL
+              OR json_extract(record,'$.live_folder.needs_folder')
+            THEN json_set(json_remove(record,'$.live_folder.workdir'),
+                          '$.live_folder.needs_folder',json('true'),
+                          '$.live_folder.detached',json('true'))
+            ELSE json_set(record,'$.live_folder.detached',json('true')) END
+         WHERE {rows} AND json_type(record,'$.live_folder')='object'"
+        ),
+        rusqlite::params_from_iter(returning),
+    )?;
     Ok(())
 }
 
