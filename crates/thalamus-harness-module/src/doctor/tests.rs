@@ -4,8 +4,18 @@ use cortexkit_doctor::CheckOutput;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
+/// A new folder whose path can stand in a cause. macOS puts its usual temporary folder below a
+/// long random name, which reads like a secret, and no cause carries such a value.
+fn plain_folder() -> tempfile::TempDir {
+    if cfg!(target_os = "macos") {
+        tempfile::tempdir_in("/tmp").unwrap()
+    } else {
+        tempfile::tempdir().unwrap()
+    }
+}
+
 fn rig() -> (TempDir, Paths) {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = plain_folder();
     // Characters that a SQLite URI must escape. Windows allows no `?` in a file name.
     let data_home = temp
         .path()
@@ -367,7 +377,7 @@ fn a_seal_cannot_read_a_file_outside_its_folder() {
 
 #[test]
 fn machine_checks_reuse_launch_refusals_and_respect_enablement() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = plain_folder();
     let machine = temp.path();
     let claude = machine.join("managed-settings.json");
     let opencode = machine.join("opencode").join("opencode.jsonc");
