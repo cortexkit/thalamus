@@ -3190,6 +3190,20 @@ impl LlmRunnerSubject for Subject {
         let AccountWaitCause::AccountLimit { next_ms } = cause else {
             return Ok(None);
         };
+        // Without the member the turn starts at once and pauses at its first model request, when
+        // the harness's sign-in plugin asks for an account. The rig's Pi runs without such a
+        // plugin, so it would answer although no account is free. The module's test
+        // `real_pi_plan_pause_resumes_the_request_after_a_tool` covers that pause.
+        if self.host == Host::Pi
+            && [
+                "wait_for_account_absent_refuses",
+                "wait_for_account_repeat_after_refusal",
+            ]
+            .iter()
+            .any(|case| session.contains(case))
+        {
+            return Ok(None);
+        }
         let mut state = self.model.shared.0.lock().unwrap();
         let model = model::model_id(&mut state, session);
         state.routing.account_limits.insert(model, next_ms);
