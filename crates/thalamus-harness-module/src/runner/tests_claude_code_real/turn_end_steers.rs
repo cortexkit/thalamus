@@ -107,8 +107,17 @@ async fn steer_at_the_last_request(label: &str, mut steer: Value) {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     rig.release("release-second");
-    let status = settle(&rig.runner, &binding, &run, 120).await;
+    let mut status = settle(&rig.runner, &binding, &run, 120).await;
     assert_eq!(status["state"], "completed", "{status}");
+    // This rig has no gateway that tells of the second request, so the run can end a moment
+    // before Claude Code writes that request and its answer to its file.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while status["usage"]["steps"] == 1 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        status = rig
+            .call(&binding, "run.status", json!({"run_id": run}))
+            .await;
+    }
     assert_eq!(status["usage"]["steps"], 2, "both passes count: {status}");
     assert_eq!(status["undelivered_steers"], json!([]), "{status}");
     let requests: Vec<String> = rig
