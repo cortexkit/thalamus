@@ -82,7 +82,9 @@ async fn a_view_handed_over_while_setup_is_open_is_in_the_chats_first_request() 
         let second = step(&rig).await;
         assert_eq!(shown(&second), with_memory);
         assert!(second.history.is_none());
-        assert_eq!(rig.mc.calls_to("compaction.setup").len(), 1);
+        let setups = rig.mc.calls_to("compaction.setup");
+        assert_eq!(setups.len(), 1);
+        assert_eq!(setups[0]["params"]["view_in_setup"], true, "{setups:?}");
     }
 }
 

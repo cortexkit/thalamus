@@ -1074,6 +1074,12 @@ impl Compaction {
         let omitted_parts = self.omitted.project(session_ref, entries);
         let named = Named::of(&omitted_parts);
         let newest = named.newest().cloned();
+        // Before a chat's first reply, the next request is planned here and takes a view that
+        // was accepted while this Setup was open. Later on, a request can already be on its
+        // way out, so nothing is promised.
+        let no_reply_yet = !entries
+            .iter()
+            .any(|entry| entry.role == cortexkit_role_compaction::read::Role::Assistant);
         let (applied, sealed_through, statement_seq) = {
             let _guard = self.lock(session_ref).lock_owned().await;
             let views = &self.read(session_ref)?.views;
@@ -1099,8 +1105,12 @@ impl Compaction {
             self.setup_declaration(facts, route, role::COMPACTION_MEDIA_LIMITS_PROVIDES, true)
                 .await
         };
+        let view_in_setup = no_reply_yet && applied.is_none();
         let mut request =
             super::setup::request(&facts.setup_session(signed_floor), applied, newest, now_ms);
+        if view_in_setup {
+            request = request.with_view_in_setup(true);
+        }
         request = request.with_media_limits(facts.media.clone(), media_declared == Some(true));
         if let Some(through) = sealed_through {
             request = request.with_sealed_through(through);

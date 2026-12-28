@@ -632,6 +632,24 @@ async fn the_next_request_shows_the_numbers_of_the_parts_its_view_keeps() {
     );
 }
 
+/// Compaction contract S7: a view that the provider hands over while Setup is open is
+/// promised for the next request only before the chat's first reply.
+#[tokio::test]
+async fn setup_promises_a_view_for_the_first_request_only_before_the_first_reply() {
+    for (messages, promised) in [(1, json!(true)), (3, Value::Null)] {
+        let (_dir, compaction) = compaction();
+        let provider =
+            Provider::default().answer("compaction.setup", vec![json!({"answer": "ready"})]);
+        let entries = &entries()[..messages];
+        compaction
+            .before_step("s1", &facts(), &provider, &warm(&opus()), entries, None)
+            .await
+            .unwrap();
+        let setup = &provider.calls("compaction.setup")[0];
+        assert_eq!(setup["view_in_setup"], promised, "{messages}: {setup}");
+    }
+}
+
 #[tokio::test]
 async fn setup_comes_before_the_first_step_and_a_write_then_sends_its_notice() {
     let (_dir, compaction) = compaction();
