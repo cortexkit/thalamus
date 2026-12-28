@@ -4946,13 +4946,38 @@ fn refusal_timing_reads_each_spelling_into_its_own_member() {
 }
 
 #[test]
-fn a_fork_waits_for_the_pool_recheck_but_not_for_a_provider_reset() {
+fn a_fork_uses_the_pool_recheck_or_the_end_of_its_own_hold() {
     let mut error = json!({"code":"account_pool_exhausted", "detail":{"reset_at_ms":120_099, "retry_after_s":180}});
     assert_eq!(hold_seconds(&error, 100), Some(120));
     assert_eq!(error["detail"]["retry_after_s"], 180);
     error["code"] = json!("account_hold");
     error["detail"]["until_ms"] = json!(10_101);
     assert_eq!(hold_seconds(&error, 100), Some(11));
+}
+
+#[tokio::test]
+async fn pool_and_reserve_rechecks_outrank_the_margin_without_becoming_a_reset() {
+    let fake = Fake::new();
+    let relay = Relay::new(fake.clone());
+    for (code, offset, delay, wait) in [
+        ("account_pool_exhausted", Some(120_000), 180, 120.0),
+        ("account_pool_exhausted", Some(120_001), 181, 121.0),
+        ("account_pool_reserve_limited", Some(90_000), 150, 90.0),
+        ("account_pool_reserve_limited", None, 150, 150.0),
+    ] {
+        let mut detail = json!({"retry_after_s":delay});
+        if let Some(ms) = offset {
+            detail["reset_at_ms"] = json!(100 + ms);
+        }
+        *fake.answer.lock().unwrap() = Err(json!({"code":code,"detail":detail}));
+        let selection = relay
+            .select("s", "r", "anthropic", "opus", None, None, None, || 100)
+            .await;
+        relay.note_selection("s", "r", &selection, true, false);
+        let error = relay.account_wait("s", "r").unwrap().run_error();
+        assert_eq!(error.retry_after_secs, Some(wait), "{detail}");
+        assert_eq!(error.resets_at_ms, None, "{detail}");
+    }
 }
 
 /// The refusal that a sign-in plugin gets names the limit that is used up, as the run error

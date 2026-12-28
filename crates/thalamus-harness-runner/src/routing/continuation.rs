@@ -199,7 +199,8 @@ impl Relay {
                             selection.saved_reset = true;
                         }
                         if let Some(until) = hold.until_ms {
-                            selection.retry_after_secs = Some(seconds_until(until, now()));
+                            selection.retry_after_secs =
+                                Some(until.saturating_sub(now()).div_ceil(1000) as f64);
                         }
                         selection
                     }

@@ -1278,17 +1278,26 @@ impl Selection {
     }
 }
 
+fn recheck_time(detail: &Value) -> Option<u64> {
+    ["reset_at_ms", "resets_at_ms"]
+        .iter()
+        .find_map(|name| detail[*name].as_u64())
+}
+
 /// A routing delay can include a margin beyond the time to ask again. Use the time
 /// for both the run's wait and the plugin's recheck, so they don't disagree (§12.1).
 /// Neither is evidence of a provider reset.
 fn refusal_timing(detail: &Value, now_ms: u64) -> (Option<f64>, Option<u64>) {
-    let resets_at_ms = ["reset_at_ms", "resets_at_ms"]
-        .iter()
-        .find_map(|name| detail[*name].as_u64());
-    if let Some(at) = detail["until_ms"].as_u64().or(resets_at_ms) {
-        return (Some(seconds_until(at, now_ms)), resets_at_ms);
-    }
-    let retry_after_secs = detail["retry_after_s"]
+    (
+        hold_seconds_from_detail(detail, now_ms)
+            .map(|s| s as f64)
+            .or_else(|| relative_delay(detail)),
+        recheck_time(detail),
+    )
+}
+
+fn relative_delay(detail: &Value) -> Option<f64> {
+    detail["retry_after_s"]
         .as_u64()
         .map(|secs| secs as f64)
         .or_else(|| detail["retry_after_secs"].as_f64())
@@ -1297,23 +1306,21 @@ fn refusal_timing(detail: &Value, now_ms: u64) -> (Option<f64>, Option<u64>) {
             let ms = detail["retry_after_ms"].as_u64()?;
             Some(ms.div_ceil(1000) as f64)
         })
-        .filter(|secs| secs.is_finite() && *secs >= 0.0);
-    (retry_after_secs, resets_at_ms)
+        .filter(|secs| secs.is_finite() && *secs >= 0.0)
 }
 
-fn seconds_until(at_ms: u64, now_ms: u64) -> f64 {
-    at_ms.saturating_sub(now_ms).div_ceil(1000) as f64
+fn hold_seconds_from_detail(detail: &Value, now_ms: u64) -> Option<u64> {
+    let at = detail["until_ms"]
+        .as_u64()
+        .or_else(|| recheck_time(detail))?;
+    Some(at.saturating_sub(now_ms).div_ceil(1000))
 }
 
-/// How long the hold lasts that routing's refusal `error` names, in whole seconds. A reset
-/// beside it isn't that time: it can be the provider's own.
+/// A `fork_account_held` refusal reports the wait in both integer and floating-point seconds.
 pub(crate) fn hold_seconds(error: &Value, now_ms: u64) -> Option<u64> {
-    let mut detail = error["detail"].as_object().cloned()?;
-    if error["code"] != "account_pool_exhausted" {
-        detail.retain(|name, _| name != "reset_at_ms" && name != "resets_at_ms");
-    }
-    let (seconds, _) = refusal_timing(&Value::Object(detail), now_ms);
-    seconds.map(|seconds| seconds.ceil() as u64)
+    let detail = &error["detail"];
+    hold_seconds_from_detail(detail, now_ms)
+        .or_else(|| relative_delay(detail).map(|s| s.ceil() as u64))
 }
 
 /// What the relay last learned about the account side of one run: routing refused it an

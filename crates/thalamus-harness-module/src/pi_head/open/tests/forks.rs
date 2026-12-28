@@ -750,6 +750,7 @@ async fn fork_of_retries_only_the_contract_hold_codes() {
         json!({"code": "account_pool_exhausted"}),
         json!({"code": "account_hold", "detail": {"retry_after_s": 40}}),
         json!({"code": "account_pool_exhausted", "detail": {"reset_at_ms": u64::MAX}}),
+        json!({"code": "account_pool_exhausted", "detail": {"reset_at_ms": 600100, "retry_after_s": 180}}),
         json!({"code": "account_selection_unavailable"}),
         json!({"code": "invalid_request", "detail": {"field": "fork_of"}}),
         json!({"code": "expired_parent"}),
@@ -758,6 +759,7 @@ async fn fork_of_retries_only_the_contract_hold_codes() {
         let f = fixture();
         let (core, fork_id, fake) = fork_with_routed_parent(&f).await;
         *fake.answer.lock().unwrap() = Err(error.clone());
+        let before = crate::now().0;
         let asked = ask(&f, &core, &fork_id, "ask-1", "Q");
         until_commands(&f, 1).await;
         let taken = take(&f, &fork_id, 1).await;
@@ -780,11 +782,21 @@ async fn fork_of_retries_only_the_contract_hold_codes() {
         assert_eq!(detail["routing_code"], error["code"]);
         if retry {
             for (key, value) in error["detail"].as_object().into_iter().flatten() {
+                if key == "retry_after_s" && error["detail"]["reset_at_ms"].is_u64() {
+                    continue; // The runner replaces a conflicting delay with the recheck delay below.
+                }
                 assert_eq!(&detail[key], value, "{key}");
             }
-            // Holds that ended long ago, one that says how long, and a reset, which is no hold.
+            // Routing's time names a recheck, not the provider's reset.
             let wait = match &error["detail"] {
                 named if named.get("until_ms").is_some() => Some(0),
+                named if named["reset_at_ms"].is_u64() => {
+                    let at = named["reset_at_ms"].as_u64().unwrap();
+                    let remaining = |now| at.saturating_sub(now).div_ceil(1000);
+                    let seconds = detail["retry_after_s"].as_u64().unwrap();
+                    assert!((remaining(crate::now().0)..=remaining(before)).contains(&seconds));
+                    Some(seconds)
+                }
                 named => named["retry_after_s"].as_u64(),
             };
             assert_eq!(detail["retry_after_s"].as_u64(), wait, "{error}");
