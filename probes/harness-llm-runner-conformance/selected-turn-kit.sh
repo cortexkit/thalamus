@@ -11,11 +11,12 @@ test -r "$KIT_SUBCONSCIOUS_COMMIT"
 export LINUX_FILTERED_EVIDENCE="${LINUX_FILTERED_EVIDENCE:-$root/target/selected-turn-evidence}"
 mkdir -p "$LINUX_FILTERED_EVIDENCE"
 LINUX_FILTERED_EVIDENCE=$(cd "$LINUX_FILTERED_EVIDENCE" && pwd)
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target/filtered-linux-kit}"
 
 mkdir -p "$root/target"
 scratch=$(mktemp -d "$root/target/selected-turn-build.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
+# Keep binaries with the test-only writer out of the normal build cache.
+export CARGO_TARGET_DIR="$scratch/target"
 mkdir "$scratch/crates"
 for path in "$root"/* "$root"/.[!.]*; do
     name=${path##*/}

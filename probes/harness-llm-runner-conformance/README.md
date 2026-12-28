@@ -492,8 +492,8 @@ LINUX_FILTERED_EVIDENCE="$PWD/target/selected-turn-evidence" \
   bash probes/harness-llm-runner-conformance/selected-turn-kit.sh
 ```
 
-The trial runs only the 21 `selected_turn_` cases from the published kit
-0.19.108. The launcher adds the writer opt-in to a disposable copy of the
+The trial runs only the 21 `selected_turn_` cases from the kit pinned in
+`Cargo.lock`. The launcher adds the writer opt-in to a disposable copy of the
 module and removes the copy at exit. The adapter only lists the capability if
 the private OpenCode 2.6.7 build actually declares it in `role.describe`. Do
 not enable this writer in an installed runner: the previous public version
