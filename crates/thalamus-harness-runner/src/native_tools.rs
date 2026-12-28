@@ -3008,8 +3008,8 @@ fn held_result(
 
 /// The late result stored, or kept in memory for its hooks, for held call `call_key` from `provider`, if one is: only that
 /// call's own result, in the custody of `carrier` (the module that sent the call: a
-/// provider names its caller's attested module as the custodian), under `scope`'s owner,
-/// ref and epoch, and not a person's command.
+/// provider names its caller's attested module as the custodian), under `scope`'s owner and
+/// ref at its epoch or a later one, and not a person's command.
 pub(crate) fn stored_late_result(
     ledger: &SharedLedger,
     provider: &str,
@@ -3048,7 +3048,9 @@ pub(crate) fn matching_late_result(
                 &format!("reserved:{carrier}"),
             ) && crate::module_identity::same_principal_text(&entry.owner, &owner)
                 && entry.scope_ref == scope.scope_ref
-                && entry.scope_epoch == scope.epoch
+                // The route could go out under a later epoch than the one recorded, when the
+                // daemon refused the earlier one. The provider then names the route's.
+                && entry.scope_epoch >= scope.epoch
                 && entry.invocation_id.is_none()
         })
         .find_map(|entry| held_result(&entry))

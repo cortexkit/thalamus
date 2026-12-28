@@ -1773,3 +1773,29 @@ fn prefrontal_stored_late_result_accepts_alias_scope_without_rewriting() {
         );
     }
 }
+
+/// The daemon refuses a route under an ended epoch, so a call recorded under it goes out under
+/// the later one. Its result then names that epoch and is still the call's own.
+#[test]
+fn a_late_result_under_a_later_epoch_of_the_calls_scope_is_the_calls_own() {
+    let scope = tests::scope();
+    let late = |reference: &str, epoch: u64| {
+        let entry = LateEntry::new(
+            "result",
+            "reserved:prefrontal-core",
+            reference,
+            epoch,
+            format!("reserved:{}", crate::MODULE_ID),
+            "held-call",
+            "event",
+            100,
+        )
+        .with_result(json!({"content": [{"type": "text", "text": "done"}]}));
+        let stored = [serde_json::to_string(&entry).unwrap()];
+        matching_late_result(&stored, &scope, crate::MODULE_ID).is_some()
+    };
+    assert!(late(&scope.scope_ref, scope.epoch));
+    assert!(late(&scope.scope_ref, scope.epoch + 2));
+    assert!(!late(&scope.scope_ref, scope.epoch - 1));
+    assert!(!late("another-scope", scope.epoch + 2));
+}
