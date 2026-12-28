@@ -3,6 +3,24 @@ use super::super::super::border::{entries, uncut_source_of, unprovided_source_of
 use super::*;
 use cortexkit_role_compaction::move_list::{check, MoveList};
 
+#[tokio::test]
+async fn a_measured_request_before_the_first_view_can_fit_after_a_restart() {
+    let (system, tools) = surface();
+    for (limit, expected) in [(Some(123_000), true), (Some(122_999), false), (None, false)] {
+        let (world, mut rig) = young(Shape::Opencode2, false).await;
+        rig.step(&system, &tools).await;
+        rig.reply();
+        rig.index();
+        assert!(rig.stored().views.applied.is_none());
+        rig.runner = world.runner();
+        let owner = owner_of(&rig);
+        let request = freeze_request("young", "young/freeze", CLAUDE_CODE, limit);
+        let answer = until_idle(&rig.runner, &owner, request).await.unwrap();
+        assert_eq!(answer["sealed"]["fits"], expected, "{limit:?}: {answer}");
+        assert_eq!(answer["sealed"]["parts"], json!([]));
+    }
+}
+
 /// A chat of three turns. With `dropped` its view leaves out the results of two calls, long
 /// before anything is summarized.
 async fn young(shape: Shape, dropped: bool) -> (World, Rig) {

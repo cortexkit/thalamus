@@ -1779,6 +1779,79 @@ fn state_of(rig: &Rig) -> Option<Intent> {
         .map(|(intent, ..)| intent)
 }
 
+/// If the chat is too large, the coordinator discards the staged destination,
+/// leaves more messages in the archive and retries under a new destination
+/// session name. A late cancellation of the first attempt must spare the second.
+#[tokio::test]
+async fn an_aborted_destination_can_take_the_new_package_under_the_same_move() {
+    for (shape, to) in [
+        (Shape::Opencode2, CLAUDE_CODE),
+        (Shape::ClaudeCode, OPENCODE2),
+        (Shape::Opencode2, ANTIGRAVITY),
+        (Shape::Opencode2, PI),
+    ] {
+        let (world, mut rig) = usual(shape).await;
+        let owner = owner_of(&rig);
+        let first = freeze(&rig.runner, &owner, "one", to).await.unwrap();
+        let old = call(
+            &rig.runner,
+            &owner,
+            "harness_move.export",
+            export_request("one", &first),
+        )
+        .await
+        .unwrap();
+        let route = destination_route(&owner, to, "chat-one");
+        call(
+            &rig.runner,
+            &route,
+            "harness_move.import",
+            import_request("one", to, &first, &old),
+        )
+        .await
+        .unwrap();
+        let abort = json!({"move_id":"one","request_key":"first-abort"});
+        call(&rig.runner, &route, ABORT, abort.clone())
+            .await
+            .unwrap();
+        assert!(rig.runner.check_move_intake(&rig.key).is_err());
+        rig.hand_over(1).await;
+        let next = until_idle(
+            &rig.runner,
+            &owner,
+            freeze_request("one", "second-freeze", to, None),
+        )
+        .await
+        .unwrap();
+        assert!(border_of(&next) > border_of(&first));
+        let mut export = export_request("one", &next);
+        export["request_key"] = json!("second-export");
+        let package = call(&rig.runner, &owner, "harness_move.export", export)
+            .await
+            .unwrap();
+        assert_ne!(package["sha256"], old["sha256"]);
+        let mut import = import_request("one", to, &next, &package);
+        import["session_name"] = json!("chat-second");
+        import["request_key"] = json!("second-import");
+        let there = destination_route(&owner, to, "chat-second");
+        call(&rig.runner, &there, "harness_move.import", import)
+            .await
+            .unwrap();
+        rig.runner = world.runner();
+        call(&rig.runner, &route, ABORT, abort).await.unwrap();
+        assert_eq!(staged(&rig).0.destination, there.session_ref().unwrap());
+        call(
+            &rig.runner,
+            &route,
+            ABORT,
+            json!({"move_id":"one","request_key":"late-old-abort"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(staged(&rig).0.destination, there.session_ref().unwrap());
+    }
+}
+
 /// On the destination's route an abort takes back the import only; on the source's, all of it.
 #[tokio::test]
 async fn an_abort_on_either_side_drops_what_that_side_has() {

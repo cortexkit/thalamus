@@ -1315,6 +1315,16 @@ impl Runner {
             }
             let at_source = found.source == route;
             let _source = self.send_gate(&found.source).await;
+            // A second preparation uses the same move id but a new session.
+            // An abort addressed to the old destination cannot remove it.
+            if !at_source
+                && !self.store.read(&found.source, |tx| {
+                    Ok(super::state::at_source(tx.tx, &found.source)?
+                        .is_some_and(|(intent, _, _)| intent.destination == route))
+                })?
+            {
+                continue;
+            }
             if self
                 .store
                 .read(&found.source, |tx| {

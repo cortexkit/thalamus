@@ -660,8 +660,9 @@ impl Compaction {
     pub(crate) fn last_request_under_applied(&self, session_ref: &str) -> Result<bool, String> {
         let stored = self.read(session_ref)?;
         let applied = stored.views.applied_name();
-        Ok(applied.is_some()
-            && stored.views.pending.is_none()
+        // A recorded request with no view is a match before the first view
+        // applies. No recorded request at all is never evidence of a match.
+        Ok(stored.views.pending.is_none()
             && stored
                 .requests
                 .last()
