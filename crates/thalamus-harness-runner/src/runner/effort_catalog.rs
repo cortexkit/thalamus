@@ -11,7 +11,7 @@ use fusiform_protocol::{CatalogGetResponse, CatalogTrust, StatusResponse};
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -29,6 +29,10 @@ const IMAGE_EDGE_ABOVE: &str = "limit.image_long_edge_px.above_images.";
 const REQUEST_BYTES: &str = "limit.request_bytes";
 const IMAGE_BYTES: &str = "limit.image_bytes";
 const IMAGE_FORMATS: &str = "capability.image_formats";
+const INPUT_MODALITIES: &str = "capability.input_modalities";
+const EFFORT_OPTIONS: &str = "capability.reasoning_options";
+const EFFORT_DEFAULT: &str = "capability.reasoning_default";
+const ROUTE_EFFORT_DEFAULT: &str = "route.reasoning_default";
 pub const MODULE: &str = "fusiform";
 /// How often the catalog's version and trust state are asked for.
 pub const POLL: Duration = Duration::from_secs(15 * 60);
@@ -88,11 +92,62 @@ struct ModelFacts {
     media: MediaFacts,
     temperature: super::temperature::Range,
     persistent_reasoning: bool,
+    change_costs: Arc<ChangeFacts>,
+}
+
+/// Extra catalog facts kept in memory for the model-change read. Not part of a session's
+/// frozen serving facts: the read asks about a model the session may not have used.
+#[derive(Clone, Default)]
+pub(super) struct ChangeFacts {
+    pub input: Option<u64>,
+    pub context: Option<u64>,
+    pub output: Option<u64>,
+    pub modalities: Option<Vec<String>>,
+    pub efforts: Option<Vec<String>>,
+    pub default_effort: Option<String>,
+    pub counted_media_max: Option<u64>,
+    pub media: MediaFacts,
+    pub keeps_cache: Option<bool>,
+}
+
+impl ChangeFacts {
+    fn from_catalog(row: Option<&BTreeMap<String, Value>>, media: MediaFacts) -> Self {
+        let Some(row) = row else {
+            return Self::default();
+        };
+        let number = |name| row.get(name).and_then(Value::as_u64);
+        let effort_option = |v: &Value| v["type"] == "effort";
+        Self {
+            input: number("limit.input"),
+            context: number("limit.context"),
+            output: number("limit.output"),
+            modalities: row
+                .get(INPUT_MODALITIES)
+                .and_then(|v| serde_json::from_value(v.clone()).ok()),
+            efforts: row
+                .get(EFFORT_OPTIONS)
+                .and_then(Value::as_array)
+                .and_then(|options| {
+                    options
+                        .iter()
+                        .find(|option| effort_option(option))
+                        .and_then(|v| serde_json::from_value(v["values"].clone()).ok())
+                }),
+            default_effort: row
+                .get(ROUTE_EFFORT_DEFAULT)
+                .and_then(Value::as_str)
+                .or_else(|| row.get(EFFORT_DEFAULT).filter(|v| effort_option(v))?["value"].as_str())
+                .map(str::to_owned),
+            counted_media_max: number(IMAGE_COUNT),
+            media,
+            keeps_cache: row.get(FACT).and_then(Value::as_bool),
+        }
+    }
 }
 
 #[derive(Clone)]
 enum ModelRead {
-    Answered(ModelFacts),
+    Answered(Arc<ModelFacts>),
     Unanswered { preserved_reasoning: Option<bool> },
 }
 
@@ -300,7 +355,7 @@ impl MediaFacts {
 #[derive(Default)]
 struct ModelRow {
     current: Option<u64>,
-    facts: ModelFacts,
+    facts: Arc<ModelFacts>,
     retry: Option<(u64, Instant)>,
     read: Arc<tokio::sync::Mutex<()>>,
 }
@@ -359,7 +414,7 @@ impl State {
         self.read_under = None;
         for row in self.rows.values_mut().flat_map(HashMap::values_mut) {
             row.current = None;
-            row.facts = ModelFacts::default();
+            row.facts = Arc::default();
         }
     }
 
@@ -544,7 +599,7 @@ impl Catalog {
         (row.current == Some(state.revision)).then_some(row.facts.effort_change_cache)
     }
 
-    fn cached_facts(&self, provider: &str, model: &str) -> Option<ModelFacts> {
+    fn cached_facts(&self, provider: &str, model: &str) -> Option<Arc<ModelFacts>> {
         let state = self.state();
         let row = state.row(catalog_provider(provider, model), model)?;
         (row.current == Some(state.revision)).then(|| row.facts.clone())
@@ -604,6 +659,7 @@ impl Catalog {
                 json!({
                     "provider_id": provider, "model_id": model,
                     "fact_prefixes": &[FACT, PRESERVED_REASONING, IMAGE_COUNT, IMAGE_EDGE, REQUEST_BYTES, IMAGE_BYTES, IMAGE_FORMATS,
+                        "limit.input", "limit.context", "limit.output", INPUT_MODALITIES, EFFORT_OPTIONS, EFFORT_DEFAULT, ROUTE_EFFORT_DEFAULT,
                         super::temperature::SUPPORTED, super::temperature::BOUNDS,
                         super::persistent::SUPPORTED][..],
                 }), READ_BUDGET)
@@ -622,14 +678,16 @@ impl Catalog {
                 .and_then(|facts| facts.get(key))
                 .and_then(Value::as_bool)
         };
-        let facts = ModelFacts {
+        let media = MediaFacts::from_catalog(facts);
+        let facts = Arc::new(ModelFacts {
             trust_id: reply.trust_id.clone(),
             effort_change_cache: fact(FACT) == Some(true),
             preserved_reasoning: fact(PRESERVED_REASONING),
-            media: MediaFacts::from_catalog(facts),
+            change_costs: Arc::new(ChangeFacts::from_catalog(facts, media.clone())),
+            media,
             temperature: super::temperature::Range::from_catalog(facts),
             persistent_reasoning: fact(super::persistent::SUPPORTED) == Some(true),
-        };
+        });
         let mut state = self.state();
         if !self.read_under(&mut state, reply.trust_id.as_deref()) {
             return ModelRead::Unanswered {
@@ -738,6 +796,21 @@ impl Runner {
         let provider = self.served_provider(provider);
         ModelRead::Answered(self.effort_catalog.get()?.cached_facts(&provider, model)?)
             .serving(&provider, model)
+    }
+
+    pub(super) fn cached_change_facts(
+        &self,
+        provider: &str,
+        model: &str,
+    ) -> Option<Arc<ChangeFacts>> {
+        let provider = self.served_provider(provider);
+        Some(
+            self.effort_catalog
+                .get()?
+                .cached_facts(&provider, model)?
+                .change_costs
+                .clone(),
+        )
     }
 
     /// Share a run starter's catalog attempt with retries and first-request

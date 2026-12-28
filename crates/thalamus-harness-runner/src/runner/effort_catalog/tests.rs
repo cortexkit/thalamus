@@ -16,6 +16,13 @@ fn expected_prefixes() -> Value {
         REQUEST_BYTES,
         IMAGE_BYTES,
         IMAGE_FORMATS,
+        "limit.input",
+        "limit.context",
+        "limit.output",
+        INPUT_MODALITIES,
+        EFFORT_OPTIONS,
+        EFFORT_DEFAULT,
+        ROUTE_EFFORT_DEFAULT,
         "capability.temperature",
         "limit.temperature_",
         "capability.persistent_reasoning"

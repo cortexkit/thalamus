@@ -46,7 +46,7 @@ impl ModelLogin {
 }
 
 impl ModelUnavailable {
-    fn cause(&self, provider: &str, model: &str) -> Option<super::causes::RunnerCause> {
+    pub(super) fn cause(&self, provider: &str, model: &str) -> Option<super::causes::RunnerCause> {
         use super::causes::{RunnerCause, Thing};
         let provider = Thing::new(provider).ok();
         Some(match self {

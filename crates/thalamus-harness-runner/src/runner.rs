@@ -84,6 +84,7 @@ pub mod lineage;
 mod live_waits;
 pub mod media;
 pub mod media_limits;
+mod model_change_costs;
 mod model_names;
 mod model_unavailable;
 pub mod move_hosts;
@@ -2891,6 +2892,7 @@ pub struct Runner {
     /// Whether a send may ask for that wait. Off until the contract names the member: a runner
     /// that takes a member which it doesn't declare misleads its callers.
     plan_waits: std::sync::atomic::AtomicBool,
+    mid_run_model: std::sync::atomic::AtomicBool,
     spend_check_waits: std::sync::atomic::AtomicBool,
     follows_folder: std::sync::atomic::AtomicBool,
     spending_unsettled: std::sync::atomic::AtomicBool,
@@ -3182,6 +3184,13 @@ impl Runner {
     /// harness's sessions are served every op this surface recognizes. Which caller may
     /// use them is decided per route at dispatch.
     pub(crate) fn serves_method(&self, harness: &str, method: &str) -> bool {
+        if method == model_change_costs::OP {
+            return self.takes_mid_run_model()
+                && matches!(
+                    harness,
+                    host::OPENCODE2 | host::PI | host::CLAUDE_CODE | host::ANTIGRAVITY
+                );
+        }
         if method == hold::OP {
             return self.takes_session_holds();
         }
@@ -3366,6 +3375,7 @@ impl Runner {
             route_preflights: Mutex::new(std::collections::BTreeSet::new()),
             plan_looks: Default::default(),
             plan_waits: Default::default(),
+            mid_run_model: Default::default(),
             spend_check_waits: Default::default(),
             follows_folder: Default::default(),
             spending_unsettled: Default::default(),
@@ -4001,6 +4011,9 @@ impl Runner {
         let members = params
             .as_object()
             .ok_or_else(|| Refusal::invalid("params"))?;
+        if method == model_change_costs::OP && !self.serves_method(binding.harness(), method) {
+            return Err(self.unserved_method(binding, method)?);
+        }
         if method == ops::SESSION_SEND {
             self.check_plan_wait(members)?;
         }
@@ -4034,6 +4047,11 @@ impl Runner {
         }
         if !self.serves_route_method(binding.harness(), &binding.identity.session, method) {
             return Err(self.unserved_method(binding, method)?);
+        }
+        if method == model_change_costs::OP {
+            return self
+                .model_change_costs(binding, members)
+                .map(|v| v.to_string());
         }
         // A hold only changes stored scheduling state, even when the host is missing.
         if method == hold::OP {

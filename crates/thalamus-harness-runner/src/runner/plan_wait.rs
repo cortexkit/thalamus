@@ -63,6 +63,10 @@ impl Looks {
         (waiting == send_id).then_some(*due)
     }
 
+    pub(super) fn scheduled(&self, session: &str) -> Option<(String, u64)> {
+        self.lock().get(session).cloned()
+    }
+
     pub(super) fn schedule(&self, session: &str, id: &str, due: u64) {
         self.lock().insert(session.to_owned(), (id.to_owned(), due));
     }

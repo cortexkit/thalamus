@@ -17,6 +17,8 @@ use std::collections::BTreeMap;
 pub struct RunFacts {
     /// Token usage of the run's finished model steps, in ordinal order.
     pub usage: RunUsage,
+    /// The prompt of the newest finished main request, not the run's accumulated spend.
+    pub(in crate::runner) last_main_prompt: Option<MainPrompt>,
     /// Finished, error-free answers: what the step limit counts.
     pub completed_steps: u64,
     pub start: Option<u64>,
@@ -30,6 +32,37 @@ pub struct RunFacts {
     pub final_finish: Option<String>,
     /// The last ordinal folded in.
     pub through: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(in crate::runner) struct MainPrompt {
+    pub ordinal: u64,
+    input: Option<u64>,
+    cache_read: Option<u64>,
+    cache_write: Option<u64>,
+}
+
+impl MainPrompt {
+    pub(in crate::runner) fn tokens(self) -> Option<u64> {
+        self.input
+            .or(self.cache_read)
+            .or(self.cache_write)
+            .map(|_| {
+                self.input
+                    .unwrap_or(0)
+                    .saturating_add(self.cache_read.unwrap_or(0))
+                    .saturating_add(self.cache_write.unwrap_or(0))
+            })
+    }
+}
+
+// Keep the totals at their existing keys so an older reader can still decode the summary.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ProjectedUsage<T> {
+    #[serde(flatten)]
+    totals: T,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_main_prompt: Option<MainPrompt>,
 }
 
 impl RunFacts {
@@ -49,6 +82,12 @@ impl RunFacts {
         }
         if facts.completed_step {
             self.completed_steps += 1;
+            self.last_main_prompt = Some(MainPrompt {
+                ordinal,
+                input: facts.usage.input_tokens,
+                cache_read: facts.usage.cached_input_tokens,
+                cache_write: facts.usage.cache_write_tokens,
+            });
         }
     }
 
@@ -361,14 +400,15 @@ impl Tx<'_> {
             )?
             .query_row(params![self.session_ref, lineage, run_id], |r| {
                 super::records::decoded(super::records::Kind::Run);
-                let usage: String = r.get(5)?;
+                let usage: ProjectedUsage<RunUsage> = super::decode(&r.get::<_, String>(5)?)?;
                 Ok(RunFacts {
                     start: read_optional_u64(r, 0)?,
                     last_entry: read_optional_u64(r, 1)?,
                     final_assistant: read_optional_u64(r, 2)?,
                     final_finish: r.get(3)?,
                     completed_steps: read_u64(r, 4)?,
-                    usage: super::decode(&usage)?,
+                    usage: usage.totals,
+                    last_main_prompt: usage.last_main_prompt,
                     through: read_optional_u64(r, 6)?,
                 })
             })
@@ -432,7 +472,10 @@ impl Tx<'_> {
                 optional_sql_i64(facts.final_assistant)?,
                 facts.final_finish,
                 sql_i64(facts.completed_steps)?,
-                super::encode(&facts.usage)?,
+                super::encode(&ProjectedUsage {
+                    totals: &facts.usage,
+                    last_main_prompt: facts.last_main_prompt,
+                })?,
                 optional_sql_i64(facts.through)?
             ],
         )?;

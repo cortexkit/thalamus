@@ -2212,6 +2212,32 @@ never runs those calls. On OpenCode 2 and Pi the list reads the same after a mod
 OpenCode 2's call records and Pi's journal are durable, and on Pi the list keeps nothing
 of its own but the paging cursors it hands out.
 
+### Model-change costs (`session.model_change_costs`)
+
+This owner-only read is built for OpenCode 2, Pi, Claude Code and Antigravity, but
+`role.describe` does not declare the `mid_run_model` group yet. The preview switch
+is off by default, so the runner treats the operation as unknown. The request is
+`{model: PlanModel}`. It reads indexed facts
+and the runner's cached model catalog; it writes nothing and does not start or
+ask a host, routing, or a model provider.
+
+The reply gives the current selection, the proposed effective selection, and the
+`next_step` and `next_run` cost lists. A run that follows the session also supplies
+`run_id` and an opaque `basis` tied to that run and its current selection. The app
+uses `ask` to decide whether to show the choice, and includes the `basis` as
+`model_basis` when applying at the next step. Without a following run, `ask` is
+false even when the answer lists next-run costs.
+
+The lists may name `reasoning_lost`, `turn_reasoning_lost` (next step only),
+`cache_lost`, `too_long`, `attachments_unreadable`, `effort_replaced`, and
+`unavailable`. Cache cost uses the newest finished main request's input, cache
+read, and cache write tokens, not the turn's sum. The runner reads at most 512
+history entries. A reply by a model that signs its reasoning counts as possibly
+carrying it if the reply came after the signed floor, the point through which the
+runner already strips signed reasoning from requests. Unknown
+facts are omitted, and the app asks when there is a following run and those facts
+could affect the choice. Pricing and which account pays are not part of this read.
+
 ### The applied plan (`session.plan_view`)
 
 `session.plan_view` (`plan_view`) serves the plan in force as the plan built it, on
