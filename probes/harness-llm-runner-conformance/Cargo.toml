@@ -7,6 +7,11 @@ publish = false
 # The conformance kit uses the same published wire contract as the harness module.
 [workspace]
 
+[features]
+# This package compiles the module's native fixture as its own binary. Both
+# packages must select the same fixture code for a real routing trial.
+real-routing = ["thalamus-harness-module/real-routing"]
+
 # Kit cases check the staged host binaries by hashing them whole. Keep SHA-256 at
 # shipping optimisation, as the main workspace does, so that hashing stays cheap.
 [profile.dev.package.sha2]
