@@ -132,6 +132,7 @@ async fn seed_session(data: &Path, work: &Path) {
         principal: Some(owner.clone()),
         stamp: None,
         role_versions: None,
+        neutral_roles: false,
     };
     let reference = binding.session_ref().unwrap();
     let record = json!({

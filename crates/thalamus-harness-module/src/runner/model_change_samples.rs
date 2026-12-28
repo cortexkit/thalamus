@@ -26,7 +26,10 @@ impl Samples {
         let watch = runner.subscribe(binding, &json!({})).await.unwrap();
         Some(Self {
             folder,
-            binding: binding.clone(),
+            binding: Binding {
+                neutral_roles: true,
+                ..binding.clone()
+            },
             watch,
             frames: Vec::new(),
         })

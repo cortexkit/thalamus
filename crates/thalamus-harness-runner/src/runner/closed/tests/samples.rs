@@ -194,14 +194,16 @@ pub(super) async fn answers(
     count: usize,
     sealed: bool,
 ) -> [(&'static str, Value); 3] {
+    let mut reader = chat.binding.clone();
+    reader.neutral_roles = true;
     let ask = async |history: bool, mut request: Value| -> Value {
         if sealed {
             request["include_sealed"] = json!(true);
         }
         let answer = async {
             match history {
-                true => chat.runner.history(&chat.binding, &request).await,
-                false => chat.runner.read(&chat.binding, &request).await,
+                true => chat.runner.history(&reader, &request).await,
+                false => chat.runner.read(&reader, &request).await,
             }
         };
         let answer = crate::runner::recovery_reads::LOCAL_BODIES
@@ -361,6 +363,47 @@ pub(super) async fn closed(chat: &Chat, count: usize) -> Vec<ClosedMessage> {
         .unwrap();
     assert_eq!(page.messages.len(), count);
     page.messages
+}
+
+#[tokio::test]
+async fn neutral_roles_are_per_reader_not_per_session() {
+    let chat = chat_with_a_dispatched_call(PI, true).await;
+    for (history, request) in [
+        (false, json!({"from_ordinal":1})),
+        (false, json!({"from_ordinal":1,"media":"descriptors"})),
+        (true, json!({"from_ordinal":1})),
+        (true, json!({"from_ordinal":1,"form":"display"})),
+    ] {
+        let read = async |neutral| -> Value {
+            let mut reader = chat.binding.clone();
+            reader.neutral_roles = neutral;
+            let page = crate::runner::recovery_reads::LOCAL_BODIES
+                .scope((), async {
+                    if history {
+                        chat.runner.history(&reader, &request).await
+                    } else {
+                        chat.runner.read(&reader, &request).await
+                    }
+                })
+                .await
+                .unwrap();
+            serde_json::from_str(&page).unwrap()
+        };
+        let mut legacy = read(false).await;
+        let neutral = read(true).await;
+        assert_eq!(legacy, read(false).await);
+        if request["form"] != "display" {
+            let mut results = 0;
+            for entry in legacy["messages"].as_array_mut().unwrap() {
+                if entry["role"] == "toolResult" {
+                    entry["role"] = json!("tool");
+                    results += 1;
+                }
+            }
+            assert!(results > 0, "{request}, history={history}");
+        }
+        assert_eq!(legacy, neutral, "{request}, history={history}");
+    }
 }
 
 #[tokio::test]

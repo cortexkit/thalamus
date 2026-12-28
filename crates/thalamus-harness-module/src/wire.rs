@@ -2358,6 +2358,8 @@ pub async fn serve<R: AsyncRead + Unpin>(
     serve_with_runner(reader, tx, health, None, None).await
 }
 
+mod reader;
+
 /// The daemon peer's identity stamps on a bound route, kept per (channel, epoch).
 type RouteBinding = (
     Option<subc_protocol::Principal>,
@@ -2550,10 +2552,7 @@ async fn serve_control<R: AsyncRead + Unpin>(
     let mut routes = std::collections::BTreeMap::<(u16, u32), RouteBinding>::new();
     // The routes of paired phones; an entry counts only while `routes` still has its route.
     let mut phones = std::collections::BTreeSet::<(u16, u32)>::new();
-    // The role versions each route's consumer declared at route.bind, kept beside
-    // `routes` under the same key.
-    let mut role_versions =
-        std::collections::BTreeMap::<(u16, u32), std::collections::BTreeMap<String, String>>::new();
+    let mut readers = std::collections::BTreeMap::<(u16, u32), reader::Reader>::new();
     let mut event_jobs = tokio::task::JoinSet::new();
     // Reads of stored events and of current problems. They wait for a start that still runs,
     // so they have places of their own: however many wait, other operations go on.
@@ -2581,7 +2580,7 @@ async fn serve_control<R: AsyncRead + Unpin>(
                 FrameType::Goodbye => {
                     let key = (frame.header.channel, frame.header.epoch);
                     routes.remove(&key);
-                    role_versions.remove(&key);
+                    readers.remove(&key);
                     end_subscriptions(&mut subscriptions, key);
                     confirmations.close_route(key);
                 }
@@ -2664,7 +2663,7 @@ async fn serve_control<R: AsyncRead + Unpin>(
                                 .collect();
                              for key in affected {
                                  routes.remove(&key);
-                                 role_versions.remove(&key);
+                                 readers.remove(&key);
                                  end_subscriptions(&mut subscriptions, key);
                                  confirmations.close_route(key);
                             }
@@ -2729,18 +2728,14 @@ async fn serve_control<R: AsyncRead + Unpin>(
                                                 }
                                                 bound_channel != channel
                                             });
-                                            role_versions.retain(|(bound_channel, _), _| {
+                                            readers.retain(|(bound_channel, _), _| {
                                                 *bound_channel != channel
                                             });
                                             phones.retain(|(bound_channel, _)| *bound_channel != channel);
                                             if paired_phone::proven(&body) {
                                                 phones.insert((channel, epoch));
                                             }
-                                            if let Ok(versions) = serde_json::from_value(
-                                                body["role_versions"].clone(),
-                                            ) {
-                                                role_versions.insert((channel, epoch), versions);
-                                            }
+                                            readers.insert((channel, epoch), reader::Reader::from_bind(&body));
                                             routes.insert(
                                                 (channel, epoch),
                                                 (
@@ -3108,6 +3103,7 @@ async fn serve_control<R: AsyncRead + Unpin>(
                                 identity: identity.clone()?,
                                 stamp: stamp.clone(),
                                 role_versions: None,
+                                neutral_roles: false,
                             })
                         });
                         let route = match crate::runner::harness_move::admit(operation, principal, scoped, move_binding.as_ref()) {
@@ -3176,6 +3172,7 @@ async fn serve_control<R: AsyncRead + Unpin>(
                                 identity: identity.clone()?,
                                 stamp: stamp.clone(),
                                 role_versions: None,
+                                neutral_roles: false,
                             })
                         });
                         let (runner, egress) = (serving.clone(), tx.clone());
@@ -3380,15 +3377,15 @@ async fn serve_control<R: AsyncRead + Unpin>(
                         }
                         let harness = identity.harness.clone();
                         let route_session = identity.session.clone();
+                        let reader = readers.get(&(frame.header.channel, frame.header.epoch));
                         let runner_binding = crate::runner::Binding {
                             identity,
                             principal: binding
                                 .as_ref()
                                 .and_then(|(principal, _, _, _)| principal.clone()),
                             stamp: binding.as_ref().and_then(|(_, _, stamp, _)| stamp.clone()),
-                            role_versions: role_versions
-                                .get(&(frame.header.channel, frame.header.epoch))
-                                .cloned(),
+                            role_versions: reader.and_then(|r| r.role_versions.clone()),
+                            neutral_roles: reader.is_some_and(|r| r.neutral_roles),
                         };
                         let egress = tx.clone();
                         let waited = serving.clone();

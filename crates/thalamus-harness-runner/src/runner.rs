@@ -2053,6 +2053,8 @@ pub struct Binding {
     pub stamp: Option<ScopeStamp>,
     /// The role versions the consumer declared when it opened the route.
     pub role_versions: Option<BTreeMap<String, String>>,
+    /// Only this route's reader has opted in to neutral speaker labels.
+    pub neutral_roles: bool,
 }
 impl Binding {
     /// Whether the caller opened this route as a compaction provider calling the runner

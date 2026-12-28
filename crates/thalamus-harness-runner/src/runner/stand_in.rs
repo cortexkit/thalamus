@@ -1881,6 +1881,7 @@ pub fn binding_as(module: &str) -> Binding {
             ScopeKind::Worker,
         )),
         role_versions: None,
+        neutral_roles: false,
     };
     binding.set_folder("/tmp/project");
     binding

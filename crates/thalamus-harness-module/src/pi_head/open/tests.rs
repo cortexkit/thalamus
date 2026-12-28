@@ -1234,6 +1234,7 @@ async fn pi_media_step_refusal_ends_with_the_named_limit() {
             subc_protocol::scope::ScopeKind::Head,
         )),
         role_versions: None,
+        neutral_roles: false,
     };
     let plan = head_plan(false, false, false);
     let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
@@ -2320,6 +2321,7 @@ async fn real_pi_head_attaches_runs_plan_tools_and_takes_a_delivery() {
             subc_protocol::scope::ScopeKind::Head,
         )),
         role_versions: None,
+        neutral_roles: false,
     };
     let call = |method: &'static str, params: Value| {
         let runner = f.endpoint.runner.clone();
@@ -3192,6 +3194,7 @@ async fn a_delivered_user_message_starts_once_its_landing_names_the_sender() {
             subc_protocol::scope::ScopeKind::Head,
         )),
         role_versions: None,
+        neutral_roles: false,
     };
     let call = |method: &'static str, params: Value| {
         let runner = f.endpoint.runner.clone();
@@ -4599,6 +4602,7 @@ pub(crate) fn head_binding(session: &str, module: &str) -> crate::runner::Bindin
             subc_protocol::scope::ScopeKind::Head,
         )),
         role_versions: None,
+        neutral_roles: false,
     }
 }
 
@@ -5135,6 +5139,7 @@ async fn real_pi_head_applies_a_plan_change_at_the_next_run() {
             subc_protocol::scope::ScopeKind::Head,
         )),
         role_versions: None,
+        neutral_roles: false,
     };
     let call = |method: &'static str, params: Value| {
         let runner = f.endpoint.runner.clone();
@@ -5757,6 +5762,7 @@ async fn real_pi_head_applies_a_deferred_plan_change_when_the_model_changes() {
             subc_protocol::scope::ScopeKind::Head,
         )),
         role_versions: None,
+        neutral_roles: false,
     };
     let call = |method: &'static str, params: Value| {
         let runner = f.endpoint.runner.clone();
@@ -5987,6 +5993,7 @@ async fn real_pi_head_passes_sent_prompts_through_pre_user_once() {
             subc_protocol::scope::ScopeKind::Head,
         )),
         role_versions: None,
+        neutral_roles: false,
     };
     let call = |method: &'static str, params: Value| {
         let runner = f.endpoint.runner.clone();

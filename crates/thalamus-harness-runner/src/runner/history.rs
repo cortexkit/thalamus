@@ -120,6 +120,12 @@ struct HistoryRead {
     row: Option<Result<display::DisplayRow, Refusal>>,
 }
 
+struct HistoryReader<'a> {
+    request: &'a HistoryRequest,
+    profile: &'a str,
+    neutral_roles: bool,
+}
+
 /// Rows projected from the original message, before encoding the intermediate page with
 /// media refs. The display profile supplies its own reference fields and part keys.
 pub(super) struct DisplayRows<'a> {
@@ -240,7 +246,13 @@ impl Runner {
             let mut guard = Some(self.lock(&reference).await);
             let version = self.session(&reference)?.map(|s| s.history_version);
             let result = self
-                .history_attempt(&reference, &request, include_sealed, &mut guard)
+                .history_attempt(
+                    &reference,
+                    &request,
+                    include_sealed,
+                    binding.neutral_roles,
+                    &mut guard,
+                )
                 .await;
             drop(guard);
             if self.session(&reference)?.map(|s| s.history_version) == version {
@@ -263,6 +275,7 @@ impl Runner {
         reference: &str,
         request: &HistoryRequest,
         include_sealed: bool,
+        neutral_roles: bool,
         guard: &mut Option<super::session_lock::SessionGuard>,
     ) -> Result<String, Refusal> {
         let mode = request.mode().map_err(Refusal::invalid)?;
@@ -482,8 +495,11 @@ impl Runner {
                     forward,
                     budget: cap.saturating_sub(bare),
                 },
-                request,
-                profile,
+                &HistoryReader {
+                    request,
+                    profile,
+                    neutral_roles: neutral_roles && !display,
+                },
             )
             .await?;
         let frame = |encoded: &str| -> Result<u64, Refusal> {
@@ -1029,8 +1045,7 @@ impl Runner {
         reference: &str,
         session: &SessionRecord,
         bounds: Bounds,
-        request: &HistoryRequest,
-        profile: &str,
+        reader: &HistoryReader<'_>,
     ) -> Result<Vec<Fitted>, Refusal> {
         let Bounds {
             from,
@@ -1066,7 +1081,7 @@ impl Runner {
                 (start, high)
             };
             let (read, blocked) = self
-                .history_run(reference, session, start..stop, forward, request, profile)
+                .history_run(reference, session, start..stop, forward, reader)
                 .await?;
             let mut run = Vec::with_capacity(read.len());
             for HistoryRead { entry, row } in read {
@@ -1118,9 +1133,9 @@ impl Runner {
         session: &SessionRecord,
         ordinals: std::ops::Range<u64>,
         forward: bool,
-        request: &HistoryRequest,
-        profile: &str,
+        reader: &HistoryReader<'_>,
     ) -> Result<(Vec<HistoryRead>, Option<Refusal>), Refusal> {
+        let request = reader.request;
         let to = ordinals.end;
         let display = request.form() == HistoryForm::Display;
         // Descriptors can also replace text and arguments. Only the media bytes need
@@ -1141,7 +1156,7 @@ impl Runner {
             // run stamp or display facts, but do carry the display marks of the send that
             // wrote them, and its sender where the runner declares `message_senders`.
             let mut rows = display.then(|| DisplayRows {
-                profile,
+                profile: reader.profile,
                 limits: request.limits.as_ref(),
                 projected: BTreeMap::new(),
             });
@@ -1154,6 +1169,7 @@ impl Runner {
                     MAX_BYTES_MAXIMUM as usize,
                     media,
                     super::read::ReadOptions {
+                        neutral_roles: reader.neutral_roles,
                         senders: super::declares_group(&session.harness, groups::MESSAGE_SENDERS),
                         marks: super::declares_group(&session.harness, groups::MESSAGE_MARKS),
                         display_rows: display,

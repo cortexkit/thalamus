@@ -278,7 +278,14 @@ impl Runner {
                 .history_part(&session_ref, &session, &request, call_mid, at)
                 .await?;
             return self
-                .tag_read_answer(&session_ref, &session, ordinal, &mid, &part)
+                .tag_read_answer(
+                    &session_ref,
+                    &session,
+                    ordinal,
+                    &mid,
+                    &part,
+                    binding.neutral_roles,
+                )
                 .await;
         }
         // A number that request didn't show is unknown to the call, even when an earlier
@@ -386,8 +393,15 @@ impl Runner {
         let Some(session) = self.readable_snapshot(&session_ref)? else {
             return Err(unknown_call());
         };
-        self.tag_read_answer(&session_ref, &session, ordinal, &mid, &part)
-            .await
+        self.tag_read_answer(
+            &session_ref,
+            &session,
+            ordinal,
+            &mid,
+            &part,
+            binding.neutral_roles,
+        )
+        .await
     }
 
     /// The part that a call in a sealed message named by its number: the call's request showed
@@ -603,6 +617,7 @@ impl Runner {
         ordinal: u64,
         mid: &str,
         part: &str,
+        neutral_roles: bool,
     ) -> Result<String, Refusal> {
         let page = self
             .page(
@@ -615,6 +630,7 @@ impl Runner {
                 MAX_BYTES_MAXIMUM as usize,
                 MediaMode::default(),
                 super::read::ReadOptions {
+                    neutral_roles,
                     rich_ui: false,
                     reply_method: false,
                     turn_end_word: false,

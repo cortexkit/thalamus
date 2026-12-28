@@ -863,6 +863,7 @@ pub(super) fn loop_finished(last: &Row, latest_user: Option<&str>) -> bool {
 /// using omission markers where no reference is available.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ReadOptions {
+    pub neutral_roles: bool,
     pub rich_ui: bool,
     pub reply_method: bool,
     pub turn_end_word: bool,
@@ -1837,6 +1838,7 @@ impl Runner {
                         cap,
                         request.media.unwrap_or_default(),
                         ReadOptions {
+                            neutral_roles: binding.neutral_roles,
                             rich_ui: request.include_rich_ui,
                             reply_method: request.include_reply_method,
                             turn_end_word: request.include_turn_end_word,
@@ -1928,6 +1930,7 @@ impl Runner {
             0,
             MediaMode::Inline,
             ReadOptions {
+                neutral_roles: false,
                 rich_ui: true,
                 // A harness that records none answers none, except for a message that came from
                 // another one.
@@ -2326,9 +2329,9 @@ impl Runner {
             let mut entry = Entry {
                 ordinal: index as u64,
                 mid: &row.id,
-                role: beside
-                    .role
-                    .unwrap_or_else(|| role::envelope(&session.harness, &row.role, &message)),
+                role: beside.role.unwrap_or_else(|| {
+                    options.envelope_role(&session.harness, &row.role, &message)
+                }),
                 time: &row.time,
                 written_at: stored.written_at,
                 delivered_as,
@@ -3501,7 +3504,7 @@ impl Runner {
             mid,
             role: beside
                 .role
-                .unwrap_or_else(|| role::envelope(&session.harness, role, base)),
+                .unwrap_or_else(|| options.envelope_role(&session.harness, role, base)),
             time,
             written_at: found.written_at,
             delivered_as,

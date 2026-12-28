@@ -4,7 +4,17 @@
 use crate::runner::host::{ANTIGRAVITY, CLAUDE_CODE, OPENCODE2, PI};
 use serde_json::Value;
 
-pub(super) fn envelope<'a>(harness: &str, role: &'a str, body: &Value) -> &'a str {
+impl super::ReadOptions {
+    pub(super) fn envelope_role<'a>(&self, harness: &str, role: &'a str, body: &Value) -> &'a str {
+        if self.neutral_roles {
+            envelope(harness, role, body)
+        } else {
+            role
+        }
+    }
+}
+
+fn envelope<'a>(harness: &str, role: &'a str, body: &Value) -> &'a str {
     match (harness, role) {
         (PI, "toolResult") => "tool",
         (OPENCODE2, "user") if body["type"] == "model-switched" => "system",
@@ -78,7 +88,10 @@ mod tests {
                 "user",
             ),
         ] {
-            assert_eq!(envelope(host, native, &message), expected);
+            let mut reader = super::super::ReadOptions::default();
+            assert_eq!(reader.envelope_role(host, native, &message), native);
+            reader.neutral_roles = true;
+            assert_eq!(reader.envelope_role(host, native, &message), expected);
         }
     }
 }
