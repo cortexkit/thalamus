@@ -1061,12 +1061,9 @@ impl Subject {
                 .repo
                 .join("probes/harness-llm-runner-conformance/tests/support/speed-auth")));
         }
-        if self
-            .current_case
-            .lock()
-            .unwrap()
-            .starts_with("on_spend_limit_")
-        {
+        // The scripted model has no sign-in of its own. These cases need one that asks for an
+        // account before each request, as a real sign-in plugin does.
+        if routing_fixture::case_needs_routing(&self.current_case.lock().unwrap()) {
             let plugins = opencode2["hosts"]
                 .as_object_mut()
                 .unwrap()
