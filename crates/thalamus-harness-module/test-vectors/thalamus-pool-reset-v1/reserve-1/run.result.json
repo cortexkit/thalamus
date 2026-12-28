@@ -1,0 +1,40 @@
+{
+  "awaits": {
+    "next_ms": 1767225720000,
+    "party": "caller",
+    "since_ms": 1767225600000
+  },
+  "error": {
+    "class": "transient",
+    "detail": {
+      "causes": [
+        {
+          "code": "plan_used_up",
+          "group": "limit",
+          "module": "llm-runner",
+          "started": "unknown",
+          "values": {
+            "provider": {
+              "id": "anthropic"
+            }
+          }
+        }
+      ]
+    },
+    "message": "the account's usage limit is reached; continue the work once it resets",
+    "pool_reset": {
+      "accounts": 1
+    },
+    "provider_code": "account_limit_exhausted",
+    "retry_after_secs": 120.0,
+    "routing_code": "account_pool_reserve_limited"
+  },
+  "finish": "error",
+  "run_id": "run_3e23cafd5945de8e60b80dbb",
+  "state": "error",
+  "usage": {
+    "by_model": [],
+    "steps": 0,
+    "unreported_steps": 0
+  }
+}

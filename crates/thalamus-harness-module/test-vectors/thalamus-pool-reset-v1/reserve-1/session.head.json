@@ -1,0 +1,75 @@
+{
+  "first_ordinal": 1,
+  "head": {
+    "session": "00e01c18b76c0892",
+    "sub_index": 0,
+    "wal_seq": 5
+  },
+  "history_version": 0,
+  "incarnation": "inc_dbc567e698324e349b7fd8580bc88c71",
+  "input": {
+    "attachments": "unknown"
+  },
+  "last_ordinal": 2,
+  "last_run_causes": [
+    {
+      "code": "plan_used_up",
+      "group": "limit",
+      "module": "llm-runner",
+      "started": "unknown",
+      "values": {
+        "provider": {
+          "id": "anthropic"
+        }
+      }
+    }
+  ],
+  "last_run_error": {
+    "class": "transient",
+    "pool_reset": {
+      "accounts": 1
+    },
+    "provider_code": "account_limit_exhausted",
+    "retry_after_secs": 120.0
+  },
+  "last_run_state": {
+    "awaits": {
+      "next_ms": 1767225720000,
+      "party": "caller",
+      "since_ms": 1767225600000
+    },
+    "run_id": "run_3e23cafd5945de8e60b80dbb",
+    "state": "error"
+  },
+  "model": {
+    "model": "opus",
+    "provider": "anthropic"
+  },
+  "retention_policy": {
+    "archive_after_days": 0,
+    "backup": false,
+    "keep": "forever",
+    "request_dumps": false
+  },
+  "retention_state": {
+    "source": "runner"
+  },
+  "sender": {
+    "interrupt": true,
+    "modes": [
+      "tool_result",
+      "turn_system_cleared",
+      "steer",
+      "idle_start"
+    ],
+    "owner": true
+  },
+  "service_tier": "standard",
+  "updated_at": 1767225600000,
+  "usage": {
+    "by_model": [],
+    "since": "run_3e23cafd5945de8e60b80dbb",
+    "steps": 0,
+    "unreported_steps": 0
+  }
+}

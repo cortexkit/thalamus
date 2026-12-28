@@ -1,0 +1,93 @@
+{
+  "first_ordinal": 1,
+  "head": {
+    "session": "00e01c18b76c0892",
+    "sub_index": 0,
+    "wal_seq": 5
+  },
+  "history_version": 0,
+  "incarnation": "inc_8cd9d41ea0fe4c1e8002a367e890fc4b",
+  "input": {
+    "attachments": "unknown"
+  },
+  "last_ordinal": 2,
+  "last_run_causes": [
+    {
+      "code": "waits_for_plan",
+      "group": "wait",
+      "module": "llm-runner",
+      "started": "yes",
+      "values": {
+        "provider": {
+          "id": "openai"
+        },
+        "until": 1600000
+      }
+    }
+  ],
+  "last_run_state": {
+    "awaits": {
+      "next_ms": 1600000,
+      "party": "runner",
+      "pool_reset": {
+        "accounts": 2,
+        "limit_window": "five_hour",
+        "resets_at_ms": 1007000
+      },
+      "reason": "account_limit",
+      "since_ms": 1000000
+    },
+    "reason": "account_limit",
+    "resume_not_before_ms": 1600000,
+    "run_id": "run_3e23cafd5945de8e60b80dbb",
+    "state": "paused"
+  },
+  "model": {
+    "model": "model-a",
+    "provider": "openai"
+  },
+  "retention_policy": {
+    "archive_after_days": 0,
+    "backup": false,
+    "keep": "forever",
+    "request_dumps": false
+  },
+  "retention_state": {
+    "source": "runner"
+  },
+  "sender": {
+    "interrupt": true,
+    "modes": [
+      "tool_result",
+      "turn_system_cleared",
+      "steer",
+      "idle_start"
+    ],
+    "owner": true
+  },
+  "service_tier": "standard",
+  "updated_at": 1000000,
+  "usage": {
+    "by_model": [
+      {
+        "estimated": [
+          "output_tokens"
+        ],
+        "model": "",
+        "output_tokens": 7,
+        "provider": "",
+        "steps": 0,
+        "stopped_steps": 1,
+        "unreported_steps": 0
+      }
+    ],
+    "estimated": [
+      "output_tokens"
+    ],
+    "output_tokens": 7,
+    "since": "run_3e23cafd5945de8e60b80dbb",
+    "steps": 0,
+    "stopped_steps": 1,
+    "unreported_steps": 0
+  }
+}
