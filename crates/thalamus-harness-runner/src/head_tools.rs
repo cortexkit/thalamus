@@ -588,7 +588,7 @@ impl HeadTools {
     ) -> Result<Value, &'static str> {
         if op == ToolOp::Execute {
             // A tool call is the model's answer to its request.
-            self.runner.model_request_answered(reference, true).await;
+            self.runner.model_request_answered(reference).await;
         }
         if op == ToolOp::Execute
             && value["call_id"]
@@ -615,9 +615,14 @@ impl HeadTools {
         value: &Value,
         slot: Option<crate::runner::ResultJoin>,
     ) -> Result<Value, &'static str> {
-        self.provider_answer(host, reference, session, op, value, slot)
+        let answer = self
+            .provider_answer(host, reference, session, op, value, slot)
             .await
-            .map(crate::tool_result::for_host)
+            .map(crate::tool_result::for_host)?;
+        if op != ToolOp::Cancel && answer["pending"] != true {
+            self.runner.model_choice_settled(reference).await;
+        }
+        Ok(answer)
     }
 
     async fn provider_answer(

@@ -235,8 +235,13 @@ pub(super) async fn serve(
             let answer = step(state, hosted, &parts, body, value.clone(), begun, true).await;
             let (answer, told, failure) = match answer {
                 Ok(Step::Answered(_)) => return own(answer),
-                // Claude Code asks again, or nobody knows what became of the request.
-                Err(refusal) if refusal.retry || refusal.sent => return Err(refusal),
+                // Nobody knows what became of the request, so the run stays with the new model.
+                Err(refusal) if refusal.sent => {
+                    state.sessions.trial_answered(&hosted.session_ref).await;
+                    return Err(refusal);
+                }
+                // Claude Code asks again.
+                Err(refusal) if refusal.retry => return Err(refusal),
                 // It never went out.
                 Err(refusal) => {
                     let failure = RequestFailure::Refused(refusal.run_error());

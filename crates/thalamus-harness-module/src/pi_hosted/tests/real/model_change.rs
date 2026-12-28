@@ -126,6 +126,8 @@ async fn real_pi_goes_on_with_the_earlier_model_when_the_picked_one_refuses() {
     let rig = rig().await;
     let first = json!({"provider": "probe", "model": "probe"});
     open_tests::set_attach_plan(&rig.f, on(&first));
+    // The way back is a retry of Pi's own.
+    rig.with_pis_own_retries();
     let hosted = rig.start().await;
     let runner = open_tests::runner(&rig.f);
     let next = json!({"provider": "probe", "model": "probe-alt"});

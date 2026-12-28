@@ -50,7 +50,7 @@ impl gateway::GatewaySessions for ClaudeCodeHost {
 
     async fn trial_answered(&self, session_ref: &str) {
         if let Some(runner) = self.runner() {
-            runner.model_request_answered(session_ref, true).await;
+            runner.model_request_answered(session_ref).await;
         }
     }
 

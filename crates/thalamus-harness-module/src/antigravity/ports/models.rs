@@ -79,9 +79,7 @@ impl StepModels for ModelsPort {
 
     async fn answered(&self, session: &Session) {
         if let Some(runner) = self.runner.upgrade() {
-            runner
-                .model_request_answered(&session.session_ref, true)
-                .await;
+            runner.model_request_answered(&session.session_ref).await;
         }
     }
 

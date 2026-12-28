@@ -118,6 +118,8 @@ struct Failure {
 
 #[derive(Debug, Default)]
 pub(super) struct Flights {
+    /// How many passes over a session's choice are under way, by session.
+    passes: Mutex<std::collections::HashMap<String, usize>>,
     asking: Mutex<BTreeSet<(String, String)>>,
     told: Mutex<BTreeSet<(String, String)>>,
     /// By session: the run and step of a first request on a new model that has no answer yet.
@@ -519,7 +521,9 @@ impl Runner {
                 .scheduled
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let reference = reference.to_owned();
+            let pass = ChoicePass::begin(runner.clone(), &reference);
             tokio::spawn(async move {
+                let _pass = pass;
                 if let Err(error) = Box::pin(runner.offer_model_change(&reference)).await {
                     tracing::warn!(target: "runner", session_ref = reference, code = error.code,
                         "could not process the session's pending model change");
@@ -547,6 +551,33 @@ impl Runner {
             && self.host_drain_phase(session).is_none()
             && !run.cancel_requested
             && !run.is_spend_paused()
+    }
+
+    /// Whether the session's choice counts from the running turn's next request and the host
+    /// hasn't been told of it yet.
+    fn choice_undecided(&self, reference: &str) -> bool {
+        let Ok(Some(session)) = self.session(reference) else {
+            return false;
+        };
+        if !ChoiceMoment::waits_to_offer(&session) {
+            return false;
+        }
+        let Ok(Some(run)) = self.admitted_run(reference) else {
+            return false;
+        };
+        let wanted = session.head_selection.model_change.as_ref();
+        let told = run.model_change.as_ref().is_some_and(|open| {
+            wanted.is_some_and(|moment| moment.generation == open.generation)
+                && self
+                    .model_change_flights
+                    .told
+                    .lock()
+                    .unwrap()
+                    .contains(&(reference.to_owned(), open.offer.admission_id.clone()))
+        });
+        !told
+            && wanted.is_some_and(|moment| moment.run_id.as_deref() == Some(&run.run_id))
+            && run_selection(&run).is_some_and(|current| differs_from_head(&session, &current))
     }
 
     fn change_relay(&self) -> Option<std::sync::Arc<crate::routing::Relay>> {
@@ -1279,14 +1310,13 @@ impl Runner {
         Ok(())
     }
 
-    /// Settle the provisional first request. A tool call is an answer. A settled request
-    /// that might have reached the model stays on the new selection but sends no answer event.
+    /// Settle the provisional first request: the model answers, a tool call included, or nobody
+    /// can say any more that it did nothing for it. Either way the run stays on it.
     pub async fn confirm_run_model(
         &self,
         reference: &str,
         run_id: &str,
         step: &str,
-        answering: bool,
     ) -> Result<bool, Refusal> {
         if !self.takes_mid_run_model() {
             return Ok(false);
@@ -1340,15 +1370,12 @@ impl Runner {
         let together = match &open.stage {
             Stage::FirstRequest {
                 plan: Some(plan), ..
-            } => {
-                Box::pin(self.apply_staged_model_plan(reference, session.clone(), plan, answering))
-                    .await?
-            }
+            } => Box::pin(self.apply_staged_model_plan(reference, session.clone(), plan)).await?,
             _ => false,
         };
         if !together {
             self.store.write(reference, |tx| {
-                if settle_model_request_in(tx, &session, &mut run, step, answering)? {
+                if settle_model_request_in(tx, &session, &mut run, step)? {
                     tx.put_run_state(run_id, &run)?;
                     if settled_moment || confirmed_host_offer {
                         tx.put_session(&session, self.now())?;
@@ -1623,7 +1650,6 @@ pub(super) fn settle_model_request_in(
     session: &SessionRecord,
     run: &mut RunRecord,
     step: &str,
-    answering: bool,
 ) -> rusqlite::Result<bool> {
     if !run
         .model_change
@@ -1658,17 +1684,49 @@ pub(super) fn settle_model_request_in(
             to: open.offer.selection.clone(),
         });
     }
-    if answering {
-        let event = LiveEvent::ModelChanged(ModelChanged::new(
-            &run.run_id,
-            wire_selection(&open.offer.selection),
-        ));
-        tx.first_event(json!({"event": event}))?;
-    }
+    let event = LiveEvent::ModelChanged(ModelChanged::new(
+        &run.run_id,
+        wire_selection(&open.offer.selection),
+    ));
+    tx.first_event(json!({"event": event}))?;
     if open.routing_cleanup {
         run.model_change = Some(open);
     }
     Ok(true)
+}
+
+/// One pass over a session's choice, counted from when it's started.
+struct ChoicePass {
+    runner: std::sync::Arc<Runner>,
+    reference: String,
+}
+
+impl ChoicePass {
+    fn begin(runner: std::sync::Arc<Runner>, reference: &str) -> Self {
+        *runner
+            .model_change_flights
+            .passes
+            .lock()
+            .unwrap()
+            .entry(reference.to_owned())
+            .or_default() += 1;
+        Self {
+            runner,
+            reference: reference.to_owned(),
+        }
+    }
+}
+
+impl Drop for ChoicePass {
+    fn drop(&mut self) {
+        let mut passes = self.runner.model_change_flights.passes.lock().unwrap();
+        if let Some(count) = passes.get_mut(&self.reference) {
+            *count -= 1;
+            if *count == 0 {
+                passes.remove(&self.reference);
+            }
+        }
+    }
 }
 
 struct Flight<'a> {

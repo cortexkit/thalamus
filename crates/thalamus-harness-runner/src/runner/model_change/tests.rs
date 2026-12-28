@@ -214,6 +214,21 @@ impl Turn {
         .expect("the stand-in had its model restored")
     }
 
+    /// A request as a host reports it.
+    async fn begins(&self, model: &str) -> ModelRequest {
+        let selection = selection(model);
+        self.runner()
+            .begin_model_request(
+                &self.reference,
+                &self.run,
+                STEP,
+                Some(&selection),
+                AnswerSign::Messages,
+            )
+            .await
+            .unwrap()
+    }
+
     async fn main_request(&self, model: &str) -> ModelRequest {
         self.runner()
             .commit_run_model(&self.reference, &self.run, STEP, &selection(model))
@@ -338,7 +353,7 @@ async fn next_step_waits_for_the_named_request_and_reports_the_answering_model()
     assert!(turn.model_events().is_empty());
     assert!(turn
         .runner()
-        .confirm_run_model(&turn.reference, &turn.run, STEP, true)
+        .confirm_run_model(&turn.reference, &turn.run, STEP)
         .await
         .unwrap());
     assert_eq!(turn.status().await[MODEL_CHANGE], Value::Null);
@@ -440,7 +455,7 @@ async fn the_costs_basis_tracks_the_answering_selection_of_the_same_run() {
     assert_eq!(turn.main_request(NEW).await, ModelRequest::Provisional);
     assert!(turn
         .runner()
-        .confirm_run_model(&turn.reference, &turn.run, STEP, true)
+        .confirm_run_model(&turn.reference, &turn.run, STEP)
         .await
         .unwrap());
 
@@ -713,7 +728,7 @@ async fn the_new_answer_commits_its_staged_surface_and_the_open_tool_loops_reaso
     assert_eq!(staged.generation, 2);
     assert!(turn
         .runner()
-        .confirm_run_model(&turn.reference, &turn.run, STEP, true)
+        .confirm_run_model(&turn.reference, &turn.run, STEP)
         .await
         .unwrap());
     let session = turn.runner().session(&turn.reference).unwrap().unwrap();
@@ -962,6 +977,54 @@ async fn routing_and_spending_refusals_return_the_new_question_without_opening_a
         assert_eq!(turn.stored().model.unwrap().model, OLD);
         assert!(turn.fixture.host.model_offers.lock().unwrap().is_empty());
     }
+}
+
+#[tokio::test]
+async fn a_request_with_an_open_outcome_keeps_the_turn_on_the_new_model() {
+    let turn = Turn::start(true, true).await;
+    turn.refresh(1, plan(NEW), Some(NEXT_STEP), Some(&turn.basis()))
+        .await;
+    turn.offer().await;
+    assert_eq!(turn.begins(NEW).await, ModelRequest::Provisional);
+    let failed = turn
+        .runner()
+        .model_request_failed(&turn.reference, RequestFailure::Unknown);
+    assert_eq!(failed.await.unwrap(), Refused::Stays);
+    assert_eq!(turn.model_events().len(), 1);
+    assert_eq!(turn.model_events()[0]["type"], MODEL_CHANGED);
+    assert!(turn.status().await.get(MODEL_CHANGE).is_none());
+    // The host tries the same request again, and a limit now doesn't undo the change.
+    assert_eq!(turn.begins(NEW).await, ModelRequest::Unchanged);
+    let limit =
+        cortexkit_role_llm_runner::run::RunError::new("provider", "rate_limited", "used up");
+    let failed = turn
+        .runner()
+        .model_request_failed(&turn.reference, RequestFailure::Refused(limit));
+    assert_eq!(failed.await.unwrap(), Refused::Stays);
+    assert_eq!(turn.stored().model.unwrap().model, NEW);
+}
+
+#[tokio::test]
+async fn a_tools_result_waits_until_the_picked_model_is_decided() {
+    let turn = Turn::start(true, true).await;
+    let settled = || turn.runner().model_choice_settled(&turn.reference);
+    // Nothing waits: no delay.
+    settled().await;
+    let router = std::sync::Arc::new(Router {
+        block_first_pick: true,
+        ..Default::default()
+    });
+    turn.runner()
+        .set_routing(crate::routing::Relay::new(router.clone()));
+    turn.refresh(1, plan(NEW), Some(NEXT_STEP), Some(&turn.basis()))
+        .await;
+    router.entered.notified().await;
+    let mut waiting = Box::pin(settled());
+    let a_while = std::time::Duration::from_millis(200);
+    assert!(tokio::time::timeout(a_while, &mut waiting).await.is_err());
+    router.resume.notify_one();
+    waiting.await;
+    assert_eq!(turn.offer().await.selection.model, NEW);
 }
 
 #[tokio::test]
@@ -1221,7 +1284,7 @@ async fn paid_and_signed_in_steps_keep_their_own_budget_hold_and_credential() {
         }
         assert!(turn
             .runner()
-            .confirm_run_model(&turn.reference, &turn.run, STEP, true)
+            .confirm_run_model(&turn.reference, &turn.run, STEP)
             .await
             .unwrap());
         let released = turn.runner().store.next_budget_release().unwrap();
@@ -1454,14 +1517,14 @@ async fn confirming_the_new_answer_finishes_only_the_old_admission() {
     assert!(relay.model_admission_started(&turn.reference, &turn.run, &old_id));
     assert!(turn
         .runner()
-        .confirm_run_model(&turn.reference, &turn.run, STEP, true)
+        .confirm_run_model(&turn.reference, &turn.run, STEP)
         .await
         .unwrap());
     assert!(!relay.has_model_admission(&turn.reference, &turn.run, &old_id));
     assert!(relay.model_admission_started(&turn.reference, &turn.run, &offered.admission_id));
     assert!(!turn
         .runner()
-        .confirm_run_model(&turn.reference, &turn.run, STEP, true)
+        .confirm_run_model(&turn.reference, &turn.run, STEP)
         .await
         .unwrap());
     assert_eq!(turn.model_events().len(), 1);
@@ -1506,7 +1569,7 @@ async fn two_recovery_kicks_finish_a_settled_admission_only_once() {
             let mut run = tx.run_state::<RunRecord>(&turn.run)?.unwrap();
             session.head_selection.model_change = None;
             session.head_selection.model_offer.restore = None;
-            assert!(settle_model_request_in(tx, &session, &mut run, STEP, true)?);
+            assert!(settle_model_request_in(tx, &session, &mut run, STEP)?);
             tx.put_run_state(&turn.run, &run)?;
             tx.put_session(&session, turn.runner().now())
         })
@@ -1553,7 +1616,7 @@ async fn late_billing_rows_keep_the_tier_of_the_step_that_earned_them() {
     assert_eq!(turn.main_request(NEW).await, ModelRequest::Provisional);
     assert!(turn
         .runner()
-        .confirm_run_model(&turn.reference, &turn.run, STEP, true)
+        .confirm_run_model(&turn.reference, &turn.run, STEP)
         .await
         .unwrap());
 

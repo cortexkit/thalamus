@@ -130,14 +130,14 @@ impl Runner {
 
     /// The model answers the run's newest request. Called with each live frame, tool call
     /// and stored reply before it's shown, so it only looks at memory unless that request is
-    /// the first one on a new model. `answering` is false for a reply that failed.
-    pub async fn model_request_answered(&self, reference: &str, answering: bool) {
+    /// the first one on a new model.
+    pub async fn model_request_answered(&self, reference: &str) {
         let Some(Trial { run_id, step, .. }) = self.trial(reference) else {
             return;
         };
         // Boxed, as the other calls into the change here: a host awaits this deep inside its
         // own handling of a frame or a batch.
-        match Box::pin(self.confirm_run_model(reference, &run_id, &step, answering)).await {
+        match Box::pin(self.confirm_run_model(reference, &run_id, &step)).await {
             Ok(_) => self.forget_trial(reference, &step),
             // The next frame, or the stored reply, settles it.
             Err(error) => tracing::warn!(target: "runner", session_ref = reference,
@@ -165,8 +165,10 @@ impl Runner {
                 && !self.holds_message(reference, &message.mid).unwrap_or(true))
             .then_some(!entry.run_facts.errored)
         });
-        if let Some(answering) = newest {
-            self.model_request_answered(reference, answering).await;
+        // A reply that failed settles nothing by itself: the host says how it failed
+        // ([`Self::model_request_failed`]).
+        if newest == Some(true) {
+            self.model_request_answered(reference).await;
         }
     }
 
@@ -182,7 +184,7 @@ impl Runner {
     ) -> bool {
         if self.shown_by_messages(reference) {
             if batch.batch.iter().any(answers) {
-                self.model_request_answered(reference, true).await;
+                self.model_request_answered(reference).await;
             } else {
                 self.model_change_flights
                     .unshown
@@ -258,6 +260,7 @@ impl Runner {
         let Some(Trial { run_id, step, .. }) = self.trial(reference) else {
             return Ok(Refused::Stays);
         };
+        let unknown = matches!(failure, RequestFailure::Unknown);
         let refused = match failure {
             RequestFailure::Refused(error) => Some(error),
             RequestFailure::Busy(error) => self.busy_too_often(reference, &step).then_some(error),
@@ -281,8 +284,37 @@ impl Runner {
                 self.forget_trial(reference, &step);
                 Refused::Back(current)
             }
-            _ => Refused::Stays,
+            _ => {
+                // The new model may have done the work, so the run stays with it from here on.
+                if unknown {
+                    self.model_request_answered(reference).await;
+                }
+                Refused::Stays
+            }
         })
+    }
+
+    /// Wait until the runner has decided whether a running turn takes the model that was
+    /// picked for its next request, and has told the host. A tool's result waits here, because
+    /// the host builds that request as soon as it has the result.
+    pub(crate) async fn model_choice_settled(&self, reference: &str) {
+        const LONGEST: std::time::Duration = std::time::Duration::from_secs(8);
+        let under_way = || {
+            self.model_change_flights
+                .passes
+                .lock()
+                .unwrap()
+                .contains_key(reference)
+        };
+        let start = tokio::time::Instant::now();
+        while under_way() && self.choice_undecided(reference) {
+            if start.elapsed() > LONGEST {
+                tracing::warn!(target: "runner", session_ref = reference,
+                    "no answer yet whether the picked model can work; the turn goes on without it");
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
     }
 
     /// The session's newest stored message, which names a request of a host that takes its

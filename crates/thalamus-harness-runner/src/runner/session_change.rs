@@ -1030,7 +1030,7 @@ impl Runner {
             None,
             declared_before,
             None,
-            Some((applied, step_ordinal, None)),
+            Some((applied, step_ordinal, false)),
         ))
         .await
         .map_err(|error| Refusal::transient(&error.to_string()))?;
@@ -1045,7 +1045,6 @@ impl Runner {
         reference: &str,
         session: SessionRecord,
         plan: &super::model_change::StagedPlan,
-        answering: bool,
     ) -> Result<bool, Refusal> {
         if session.baseline.applied_generation >= plan.pending.generation {
             return Ok(false);
@@ -1060,7 +1059,7 @@ impl Runner {
             None,
             declared_before,
             None,
-            Some((plan.applied.clone(), plan.anchor, Some(answering))),
+            Some((plan.applied.clone(), plan.anchor, true)),
         ))
         .await
         .map_err(|error| Refusal::transient(&error.to_string()))?;
@@ -2290,7 +2289,7 @@ impl Runner {
         answer: Option<&Value>,
         declared_before: billing::DeclaredPart,
         catalog: Option<&super::tool_discovery::Candidate>,
-        mid_run: Option<(MidRunRecord, u64, Option<bool>)>,
+        mid_run: Option<(MidRunRecord, u64, bool)>,
     ) -> Result<SessionRecord, crate::Error> {
         let newer = session
             .change
@@ -2463,13 +2462,12 @@ impl Runner {
             }
             if let Some(mut run) = running {
                 let mut model_confirmed = false;
-                if let Some((applied, _, Some(answering))) = &mid_run {
+                if let Some((applied, _, true)) = &mid_run {
                     model_confirmed = super::model_change::settle_model_request_in(
                         tx,
                         &session,
                         &mut run,
                         &applied.step,
-                        *answering,
                     )?;
                     if !model_confirmed {
                         return Err(rusqlite::Error::InvalidQuery);
@@ -2582,7 +2580,7 @@ impl Runner {
         if mid_run.is_some() && self.stops_at(session_ref, AFTER_MID_RUN_WRITE) {
             return Err("the module stopped after applying the plan".into());
         }
-        if matches!(mid_run, Some((_, _, Some(_)))) {
+        if matches!(mid_run, Some((_, _, true))) {
             if let Some(runner) = self.self_ref.upgrade() {
                 let session = session.clone();
                 tokio::spawn(async move {

@@ -540,6 +540,15 @@ fn stage_windows_extension(source: &Path, destination: &Path) {
 }
 
 impl Rig {
+    /// Other tests switch retries off to see a single failure. Let this Pi use its own
+    /// defaults, without changing the settings of any installed head.
+    fn with_pis_own_retries(&self) {
+        let path = agent_folder(&self.data, "demo").join("settings.json");
+        let mut settings: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        settings.as_object_mut().unwrap().remove("retry");
+        std::fs::write(path, settings.to_string()).unwrap();
+    }
+
     /// The supervisor's settings, with its heads attaching to `host` through the rig's
     /// endpoint.
     fn settings(&self, host: std::sync::Arc<crate::pi_head::PiHeadHost>) -> Settings {
@@ -777,12 +786,7 @@ async fn ended(
 #[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
 async fn real_hosted_pi_reports_host_retry_wait() {
     let rig = rig().await;
-    // Other tests disable retries to observe a single failure. Let this Pi use its
-    // native defaults, without changing the settings of any installed head.
-    let path = agent_folder(&rig.data, "demo").join("settings.json");
-    let mut settings: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    settings.as_object_mut().unwrap().remove("retry");
-    std::fs::write(path, settings.to_string()).unwrap();
+    rig.with_pis_own_retries();
     let hosted = rig.start().await;
     let runner = open_tests::runner(&rig.f);
     let core = rig.core();
