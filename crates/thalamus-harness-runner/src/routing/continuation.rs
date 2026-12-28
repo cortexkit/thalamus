@@ -198,10 +198,8 @@ impl Relay {
                             selection.capacity = Some(CapacityRefusal::until(hold.until_ms, now()));
                             selection.saved_reset = true;
                         }
-                        if selection.retry_after_secs.is_none() {
-                            selection.retry_after_secs = hold
-                                .until_ms
-                                .map(|until| until.saturating_sub(now()).div_ceil(1000) as f64);
+                        if let Some(until) = hold.until_ms {
+                            selection.retry_after_secs = Some(seconds_until(until, now()));
                         }
                         selection
                     }

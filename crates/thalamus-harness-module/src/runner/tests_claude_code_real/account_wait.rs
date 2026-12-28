@@ -93,7 +93,9 @@ async fn real_claude_code_runs_refused_an_account_end_with_routings_answer() {
     let rig = Rig::start("real-claude-code-account-wait").await;
     let routed = rig.route_through_gateway().await;
     let binding = rig.binding("cc-account-wait");
-    let resets_at_ms = 4_102_444_800_000u64;
+    // Routing's recheck has already passed. Even with a longer relative delay,
+    // the runner must report zero seconds rather than the delay or a reset date.
+    let resets_at_ms = rig.runner.now() - 1;
     let cases = [
         (
             "limit-with-reset",
@@ -102,7 +104,7 @@ async fn real_claude_code_runs_refused_an_account_end_with_routings_answer() {
             json!({"code": "account_pool_exhausted",
                 "detail": {"retry_after_s": 90, "reset_at_ms": resets_at_ms}}),
             json!({"class": "transient", "provider_code": "account_limit_exhausted",
-                "routing_code": "account_pool_exhausted", "retry_after_secs": 90.0}),
+                "routing_code": "account_pool_exhausted", "retry_after_secs": 0.0}),
         ),
         (
             "selection-refused-with-retry",

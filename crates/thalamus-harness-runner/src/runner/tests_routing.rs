@@ -1221,12 +1221,13 @@ async fn a_gateway_refusal_builds_the_runs_error_from_routings_answer() {
 #[tokio::test]
 async fn a_withheld_refusal_builds_the_runs_error_from_routings_answer() {
     let (f, binding, session, fake) = started(false).await;
+    let recheck = f.runner.now() + 119_001;
     refuse(
         &f,
         &fake,
         &session,
         json!({"code": "account_pool_exhausted",
-            "detail": {"retry_after_s": 120, "reset_at_ms": 4_102_444_800_000u64,
+            "detail": {"retry_after_s": 180, "reset_at_ms": recheck,
                 "limit_window": "seven_day"}}),
         true,
     )
@@ -1663,15 +1664,16 @@ async fn routing_capacity_explicit_run_stop_does_not_invite_a_retry() {
 async fn a_plugin_asking_for_refusals_is_told_one_and_the_run_ends_on_it() {
     for asks in [true, false] {
         let (f, _binding, session, fake) = started(false).await;
+        let recheck = f.runner.now() + 120_000;
         *fake.answer.lock().unwrap() = Err(json!({"code": "account_pool_exhausted",
-            "detail": {"retry_after_s": 120, "reset_at_ms": 4_102_444_800_000u64}}));
+            "detail": {"retry_after_s": 180, "reset_at_ms": recheck}}));
         let reply = f
             .runner
             .route_account_reply(&session, &question(asks))
             .await;
         let told = json!({"choice": null, "refused": {"code": "account_limit_exhausted",
             "routing_code": "account_pool_exhausted",
-            "resets_at_ms": 4_102_444_800_000u64}});
+            "resets_at_ms": recheck}});
         assert_eq!(
             reply,
             if asks { told } else { json!({"choice": null}) },

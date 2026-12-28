@@ -1293,10 +1293,9 @@ there is one, and otherwise places the note according to the provider's message-
   An ordinary Claude Code gateway 429 is not reported as account exhaustion. If the run
   ends on that attempt, the runner reports a timed backoff for its routed account.
 
-  Routing's `retry_after_s` (or `retry_after_secs`) becomes `retry_after_secs`, when to
-  ask again. Without one, a hold's `until_ms`, else routing's `reset_at_ms` (or
-  `resets_at_ms`), becomes `retry_after_secs` too: the whole seconds from routing's
-  answer to that time, rounded up. Routing's times say when to ask again, which can be
+  When Routing gives both a time and a delay, the time wins. `retry_after_secs` is the
+  number of seconds from the answer to the hold's `until_ms` or Routing's `reset_at_ms`,
+  rounded up. Without a time, the runner uses the delay. Routing's times say when to ask again, which can be
   routing's own recheck, so none of them becomes the run error's `resets_at_ms`. On an
   `account_limit_exhausted` error, `resets_at_ms` is only the provider's own reset of the
   limit, from an auth plugin's `exhausted` report or the Claude Code gateway's 429. A

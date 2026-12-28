@@ -871,9 +871,7 @@ pub struct Selection {
     /// Routing answered with an admission it had committed under this admission id
     /// earlier, which expired before it started ([`admission_id`]).
     pub expired: bool,
-    /// When to ask again, in seconds after this answer: routing's `retry_after_s` (or the
-    /// same as a float, `retry_after_secs`), else a hold's `until_ms` or routing's
-    /// `reset_at_ms` counted from the answer.
+    /// Seconds until routing's recheck, or its relative delay if it gave no recheck time.
     pub retry_after_secs: Option<f64>,
     /// Routing's absolute time to ask again in Unix milliseconds: `reset_at_ms` (also read
     /// as `resets_at_ms`) and nothing synthesized by the relay. Routing may have picked it
@@ -1280,18 +1278,16 @@ impl Selection {
     }
 }
 
-/// The times a routing refusal's `detail` names, as [`Selection`] keeps them, the answer
-/// having arrived at `now_ms`. The two members mean different things to a caller:
-/// `retry_after_secs` is a relative delay, while `resets_at_ms` is routing's absolute time
-/// to ask again. The selection keeps both; the plugin reply prefers the absolute time.
-/// Without an explicit delay, a hold's `until_ms`, else `reset_at_ms`, becomes the wait
-/// from this answer to that time, rounded up to whole seconds and never below zero.
-/// Neither stands for the provider's reset: routing may have picked either as its own
-/// recheck. A value that isn't a finite, non-negative number is left out.
+/// A routing delay can include a margin beyond the time to ask again. Use the time
+/// for both the run's wait and the plugin's recheck, so they don't disagree (§12.1).
+/// Neither is evidence of a provider reset.
 fn refusal_timing(detail: &Value, now_ms: u64) -> (Option<f64>, Option<u64>) {
     let resets_at_ms = ["reset_at_ms", "resets_at_ms"]
         .iter()
         .find_map(|name| detail[*name].as_u64());
+    if let Some(at) = detail["until_ms"].as_u64().or(resets_at_ms) {
+        return (Some(seconds_until(at, now_ms)), resets_at_ms);
+    }
     let retry_after_secs = detail["retry_after_s"]
         .as_u64()
         .map(|secs| secs as f64)
@@ -1301,19 +1297,21 @@ fn refusal_timing(detail: &Value, now_ms: u64) -> (Option<f64>, Option<u64>) {
             let ms = detail["retry_after_ms"].as_u64()?;
             Some(ms.div_ceil(1000) as f64)
         })
-        .filter(|secs| secs.is_finite() && *secs >= 0.0)
-        .or_else(|| {
-            let until = detail["until_ms"].as_u64().or(resets_at_ms)?;
-            Some(until.saturating_sub(now_ms).div_ceil(1000) as f64)
-        });
+        .filter(|secs| secs.is_finite() && *secs >= 0.0);
     (retry_after_secs, resets_at_ms)
+}
+
+fn seconds_until(at_ms: u64, now_ms: u64) -> f64 {
+    at_ms.saturating_sub(now_ms).div_ceil(1000) as f64
 }
 
 /// How long the hold lasts that routing's refusal `error` names, in whole seconds. A reset
 /// beside it isn't that time: it can be the provider's own.
 pub(crate) fn hold_seconds(error: &Value, now_ms: u64) -> Option<u64> {
     let mut detail = error["detail"].as_object().cloned()?;
-    detail.retain(|name, _| name != "reset_at_ms" && name != "resets_at_ms");
+    if error["code"] != "account_pool_exhausted" {
+        detail.retain(|name, _| name != "reset_at_ms" && name != "resets_at_ms");
+    }
     let (seconds, _) = refusal_timing(&Value::Object(detail), now_ms);
     seconds.map(|seconds| seconds.ceil() as u64)
 }
@@ -1332,8 +1330,8 @@ pub(crate) enum AccountEvent {
     Refused {
         code: String,
         provider_code: &'static str,
-        /// Routing's wait: its `retry_after_s`, else its `until_ms` or `reset_at_ms` counted
-        /// from the answer. Routing's times say when to ask again, which can be its own
+        /// Routing's wait: its recheck counted from the answer, else `retry_after_s`.
+        /// Routing's times say when to ask again, which can be its own
         /// recheck rather than the provider's reset, so none of them is the run error's
         /// `resets_at_ms`: readers word that one as the limit's reset.
         retry_after_secs: Option<f64>,
@@ -1411,7 +1409,7 @@ fn model_change_refusal_causes(
         _ => run_error_code(code),
     };
     crate::runner::causes::model_change_failure(
-        &json!({"provider_code": provider_code, "detail": detail, "resets_at_ms": detail["reset_at_ms"], "limit_window": detail["limit_window"]}),
+        &json!({"provider_code": provider_code, "detail": detail, "limit_window": detail["limit_window"]}),
         Some(&json!({"provider": provider, "model": model})),
         None,
         Some(part),

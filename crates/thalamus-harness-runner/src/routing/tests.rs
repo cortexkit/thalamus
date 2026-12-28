@@ -4882,28 +4882,33 @@ fn each_account_event_builds_its_run_error() {
     );
 }
 
-/// The times a refusal names are read under either spelling, each kept in its own member:
-/// when to ask again in seconds, and routing's time to ask again as a time of day. A
-/// hold's `until_ms`, else `reset_at_ms`, becomes the wait when no delay is named, counted
-/// in whole seconds from the answer and rounded up; a `retry_after_s` beside it wins.
-/// Values that aren't finite, non-negative numbers are left out.
+/// A recheck time wins over both longer and shorter delays. The original timestamp
+/// stays available to plugins; a delay alone doesn't manufacture one.
 #[test]
 fn refusal_timing_reads_each_spelling_into_its_own_member() {
     assert_eq!(
         refusal_timing(&json!({"retry_after_s": 120, "reset_at_ms": 9_000}), 100),
-        (Some(120.0), Some(9_000))
+        (Some(9.0), Some(9_000))
     );
     assert_eq!(
         refusal_timing(
             &json!({"retry_after_secs": 1.5, "resets_at_ms": 7_000}),
             100
         ),
-        (Some(1.5), Some(7_000))
+        (Some(7.0), Some(7_000))
+    );
+    assert_eq!(
+        refusal_timing(&json!({"retry_after_secs":1.5}), 100),
+        (Some(1.5), None)
     );
     // A wait named in milliseconds becomes whole seconds, rounded up.
     assert_eq!(
         refusal_timing(&json!({"retry_after_ms": 1_500, "reset_at_ms": 9_000}), 100),
-        (Some(2.0), Some(9_000))
+        (Some(9.0), Some(9_000))
+    );
+    assert_eq!(
+        refusal_timing(&json!({"retry_after_ms":1_500}), 100),
+        (Some(2.0), None)
     );
     // A hold naming `until_ms` only: 5_100 - 100 is 5 s; 5_101 rounds up to 6 s.
     assert_eq!(
@@ -4931,13 +4936,23 @@ fn refusal_timing_reads_each_spelling_into_its_own_member() {
     );
     assert_eq!(
         refusal_timing(&json!({"until_ms": 5_100, "retry_after_s": 2}), 100),
-        (Some(2.0), None)
+        (Some(5.0), None)
     );
     assert_eq!(
         refusal_timing(&json!({"retry_after_secs": -1.0, "reset_at_ms": -5}), 100),
         (None, None)
     );
     assert_eq!(refusal_timing(&json!({}), 100), (None, None));
+}
+
+#[test]
+fn a_fork_waits_for_the_pool_recheck_but_not_for_a_provider_reset() {
+    let mut error = json!({"code":"account_pool_exhausted", "detail":{"reset_at_ms":120_099, "retry_after_s":180}});
+    assert_eq!(hold_seconds(&error, 100), Some(120));
+    assert_eq!(error["detail"]["retry_after_s"], 180);
+    error["code"] = json!("account_hold");
+    error["detail"]["until_ms"] = json!(10_101);
+    assert_eq!(hold_seconds(&error, 100), Some(11));
 }
 
 /// The refusal that a sign-in plugin gets names the limit that is used up, as the run error
@@ -5005,7 +5020,7 @@ async fn account_events_build_a_run_error_only_when_they_explain_its_end() {
         Some(AccountEvent::Refused {
             code: "account_pool_exhausted".into(),
             provider_code: "account_limit_exhausted",
-            retry_after_secs: Some(30.0),
+            retry_after_secs: Some(9.0),
             limit_window: Some("seven_day".into()),
             cause: None,
             origin_causes: Vec::new(),

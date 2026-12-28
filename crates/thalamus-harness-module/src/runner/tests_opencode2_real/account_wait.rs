@@ -347,16 +347,25 @@ async fn real_opencode2_a_refusal_told_to_the_plugin_sends_nothing_and_ends_as_a
     *fake.answer.lock().unwrap() = Err(json!({"code": "account_pool_exhausted",
         "detail": {"retry_after_s": 90, "reset_at_ms": RESETS_AT}}));
     let binding = rig.binding("ses_waitrefused01");
+    let before = rig.runner.now();
     let status = rig
         .turn(&binding, send("WITHHELD_TURN now.", "told", true))
         .await;
     assert_eq!(status["state"], "error", "{status}");
+    // The real server may take several seconds to reach the account question.
+    let wait = status["error"]["retry_after_secs"].as_f64().unwrap();
+    let remaining = |now| RESETS_AT.saturating_sub(now).div_ceil(1000) as f64;
+    assert_eq!(wait.fract(), 0.0);
+    assert!(
+        (remaining(rig.runner.now())..=remaining(before)).contains(&wait),
+        "{status}"
+    );
     assert_eq!(
         status["error"],
         json!({"class": "transient",
             "message": "the account's usage limit is reached; continue the work once it resets",
             "provider_code": "account_limit_exhausted",
-            "routing_code": "account_pool_exhausted", "retry_after_secs": 90.0,
+            "routing_code": "account_pool_exhausted", "retry_after_secs": wait,
             "detail": {"causes": [{"code": "plan_used_up", "group": "limit",
                 "module": "llm-runner", "started": "unknown",
                 "values": {"provider": {"id": "probe"}}}]}}),
@@ -383,7 +392,7 @@ async fn real_opencode2_a_refusal_told_to_the_plugin_sends_nothing_and_ends_as_a
     let head = rig.call(&binding, "session.head", json!({})).await;
     assert_eq!(
         head["last_run_error"],
-        json!({"class": "transient", "retry_after_secs": 90.0,
+        json!({"class": "transient", "retry_after_secs": wait,
             "provider_code": "account_limit_exhausted"}),
         "the head names another ending than the run's own status: {head}, after {status}"
     );
