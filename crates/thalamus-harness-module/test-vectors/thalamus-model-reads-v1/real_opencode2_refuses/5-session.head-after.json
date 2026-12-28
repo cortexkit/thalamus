@@ -1,0 +1,70 @@
+{
+  "first_ordinal": 1,
+  "head": {
+    "session": "737af0c1e83f9751",
+    "sub_index": 0,
+    "wal_seq": 13
+  },
+  "history_version": 0,
+  "incarnation": "inc_964d610bd1744010828b12f9fcb7b115",
+  "input": {
+    "attachments": "yes",
+    "mime_types": [
+      "image/png",
+      "image/jpeg",
+      "image/webp"
+    ],
+    "modalities": [
+      "text",
+      "image"
+    ]
+  },
+  "last_ordinal": 5,
+  "last_run_state": {
+    "run_id": "run_033580e53a931da57138b880",
+    "state": "completed"
+  },
+  "model": {
+    "model": "wide",
+    "provider": "probe"
+  },
+  "retention_policy": {
+    "archive_after_days": 0,
+    "backup": false,
+    "keep": "forever",
+    "request_dumps": false
+  },
+  "retention_state": {
+    "source": "runner"
+  },
+  "sender": {
+    "interrupt": true,
+    "modes": [
+      "tool_result",
+      "turn_system_cleared",
+      "steer",
+      "idle_start"
+    ],
+    "owner": true
+  },
+  "service_tier": "standard",
+  "updated_at": 1798463084530,
+  "usage": {
+    "by_model": [
+      {
+        "input_tokens": 2,
+        "model": "probe",
+        "output_tokens": 2,
+        "provider": "probe",
+        "steps": 2,
+        "unreported_steps": 0,
+        "variant": "default"
+      }
+    ],
+    "input_tokens": 2,
+    "output_tokens": 2,
+    "since": "run_033580e53a931da57138b880",
+    "steps": 2,
+    "unreported_steps": 0
+  }
+}

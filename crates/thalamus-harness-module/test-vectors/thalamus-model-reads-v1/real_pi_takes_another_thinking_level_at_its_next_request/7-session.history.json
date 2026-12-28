@@ -1,0 +1,153 @@
+{
+  "history_version": 0,
+  "incarnation": "inc_435667421f2e4a7586d95201f165eeb8",
+  "messages": [
+    {
+      "mid": "a75b48d9",
+      "ordinal": 2,
+      "row": {
+        "parts": [
+          {
+            "part": "0",
+            "text": "FIRST_CONTACT",
+            "type": "text"
+          }
+        ],
+        "role": "user",
+        "text": "FIRST_CONTACT"
+      },
+      "written_at": 1798463074710
+    },
+    {
+      "mid": "02b7951f",
+      "ordinal": 3,
+      "row": {
+        "model": "probe",
+        "output_refs": {
+          "count": 0,
+          "dialect": "rich-ui/1",
+          "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "mid": "02b7951f",
+          "set_id": "empty-reply:02b7951f"
+        },
+        "parts": [
+          {
+            "part": "0",
+            "text": "PROBE_DONE",
+            "type": "text"
+          }
+        ],
+        "role": "assistant",
+        "text": "PROBE_DONE"
+      },
+      "written_at": 1798463074761
+    },
+    {
+      "mid": "7d925bd1",
+      "ordinal": 4,
+      "row": {
+        "parts": [
+          {
+            "part": "0",
+            "text": "",
+            "type": "text"
+          }
+        ],
+        "role": "system",
+        "text": ""
+      },
+      "written_at": 1798463076097
+    },
+    {
+      "mid": "77040dcb",
+      "ordinal": 5,
+      "row": {
+        "parts": [
+          {
+            "part": "0",
+            "text": "THINK_MORE TOOL_TURN HOLD_FIRST_REPLY",
+            "type": "text"
+          }
+        ],
+        "role": "user",
+        "sender": "prefrontal-core",
+        "text": "THINK_MORE TOOL_TURN HOLD_FIRST_REPLY"
+      },
+      "written_at": 1798463076098
+    },
+    {
+      "mid": "76182d2c",
+      "ordinal": 6,
+      "row": {
+        "live_id": "live-735b9bba-11c3-4899-b192-10f8aa38c671",
+        "model": "probe-think",
+        "output_refs": {
+          "count": 0,
+          "dialect": "rich-ui/1",
+          "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "mid": "76182d2c",
+          "set_id": "empty-reply:76182d2c"
+        },
+        "parts": [
+          {
+            "arguments": "{\"command\":\"printf PROBE_TOOL\"}",
+            "call_key": "01a2bcc0-b16d-7535-944d-27ff37bc6e48/76182d2c/call_probe_2",
+            "finished_at": 1798463076275,
+            "name": "bash",
+            "part": "0",
+            "schema_pin": "tp1:bash:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1",
+            "started_at": 1798463076273,
+            "tool_call_id": "call_probe_2",
+            "type": "tool_call"
+          }
+        ],
+        "role": "assistant",
+        "text": ""
+      },
+      "written_at": 1798463076260
+    },
+    {
+      "mid": "4cd2d0d6",
+      "ordinal": 7,
+      "row": {
+        "parts": [
+          {
+            "content": "FAKE_TOOL_RAN",
+            "part": "0",
+            "tool_call_id": "call_probe_2",
+            "type": "tool_result"
+          }
+        ],
+        "role": "toolResult",
+        "text": ""
+      },
+      "written_at": 1798463076280
+    },
+    {
+      "mid": "9a64b5ca",
+      "ordinal": 8,
+      "row": {
+        "live_id": "live-2d304740-1457-4d0d-9586-d2fb61052421",
+        "model": "probe-think",
+        "output_refs": {
+          "count": 0,
+          "dialect": "rich-ui/1",
+          "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "mid": "9a64b5ca",
+          "set_id": "empty-reply:9a64b5ca"
+        },
+        "parts": [
+          {
+            "part": "0",
+            "text": "PROBE_DONE",
+            "type": "text"
+          }
+        ],
+        "role": "assistant",
+        "text": "PROBE_DONE"
+      },
+      "written_at": 1798463076364
+    }
+  ],
+  "older": "eyJzZXNzaW9uIjoiZDYwNjNlNDJmOTUyMTg0ZTlmN2U0ZTE5YTIwMGE4ZmMiLCJoaXN0b3J5X3ZlcnNpb24iOjAsImZvcndhcmQiOmZhbHNlLCJhdCI6MiwiYW5jaG9yIjp7Im9yZGluYWwiOjIsIm1pZCI6ImE3NWI0OGQ5IiwiZGlnZXN0IjoiOTQzODIzMTk0YjM4YmNiYmM5YmQwNDUzOTQ5NjRjMmQxOGY2ZjBhZWU2NjhmYzUzOTZhYmYxOTRiNDJlNDhjMiJ9fQ"
+}

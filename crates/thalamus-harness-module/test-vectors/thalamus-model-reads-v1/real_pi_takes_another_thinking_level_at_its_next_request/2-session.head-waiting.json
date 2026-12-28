@@ -1,0 +1,57 @@
+{
+  "first_ordinal": 1,
+  "head": {
+    "session": "6e9abc2e35758d49",
+    "sub_index": 0,
+    "wal_seq": 8
+  },
+  "history_version": 0,
+  "incarnation": "inc_435667421f2e4a7586d95201f165eeb8",
+  "input": {
+    "attachments": "no",
+    "mime_types": [],
+    "modalities": [
+      "text"
+    ]
+  },
+  "last_ordinal": 5,
+  "last_run_state": {
+    "run_id": "run_3f436ad1fc55d29b8ab903ab",
+    "state": "active"
+  },
+  "model": {
+    "model": "probe-think",
+    "provider": "probe",
+    "variant": "high"
+  },
+  "model_change": {
+    "from": "next_step",
+    "running": {
+      "model": "probe-think",
+      "provider": "probe",
+      "variant": "low"
+    },
+    "since_ms": 1798463076203
+  },
+  "retention_policy": {
+    "archive_after_days": 0,
+    "backup": false,
+    "keep": "forever",
+    "request_dumps": false
+  },
+  "retention_state": {
+    "source": "runner"
+  },
+  "sender": {
+    "interrupt": true,
+    "modes": [
+      "tool_result",
+      "turn_system_cleared",
+      "steer",
+      "idle_start"
+    ],
+    "owner": true
+  },
+  "service_tier": "standard",
+  "updated_at": 1798463075650
+}

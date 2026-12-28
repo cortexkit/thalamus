@@ -1,0 +1,25 @@
+{
+  "ask": true,
+  "basis": "cf3548e22f1b720902254c226420a95bec45eb6341f7d7b9dfcc1d36c30246e8",
+  "current": {
+    "model": "antigravity-gemini-4-neon",
+    "provider": "google",
+    "variant": "low"
+  },
+  "model": {
+    "model": "antigravity-gemini-4-neon",
+    "provider": "google",
+    "variant": "high"
+  },
+  "next_run": [
+    {
+      "code": "cache_lost"
+    }
+  ],
+  "next_step": [
+    {
+      "code": "cache_lost"
+    }
+  ],
+  "run_id": "run_cef1d1108abec864e2d81687"
+}

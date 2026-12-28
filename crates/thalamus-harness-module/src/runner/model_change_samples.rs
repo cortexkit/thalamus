@@ -93,10 +93,17 @@ impl Samples {
         let run = json!({"run_id": run});
         self.call(runner, "6-run.status-after", "run.status", run)
             .await;
-        let rows = json!({"form": "display", "limit": 50});
+        // Pi's opening system entry includes the temporary working folder. Start both
+        // pages at the first user message so the recording contains no machine paths.
+        let from = if self.binding.identity.harness == crate::pi_head::HARNESS {
+            2
+        } else {
+            1
+        };
+        let rows = json!({"form": "display", "from_ordinal": from, "limit": 50});
         self.call(runner, "7-session.history", "session.history", rows)
             .await;
-        let read = json!({"from_ordinal": 1, "limit": 50, "include_display_facts": true});
+        let read = json!({"from_ordinal": from, "limit": 50, "include_display_facts": true});
         self.call(runner, "8-session.read", "session.read", read)
             .await;
     }

@@ -1,0 +1,25 @@
+{
+  "ask": true,
+  "basis": "e40f57337548ac90c01338469a5369b24bee2915efb7d83c9e753d927296c255",
+  "current": {
+    "model": "probe-think",
+    "provider": "probe",
+    "variant": "low"
+  },
+  "model": {
+    "model": "probe-think",
+    "provider": "probe",
+    "variant": "high"
+  },
+  "next_run": [
+    {
+      "code": "cache_lost"
+    }
+  ],
+  "next_step": [
+    {
+      "code": "cache_lost"
+    }
+  ],
+  "run_id": "run_3f436ad1fc55d29b8ab903ab"
+}

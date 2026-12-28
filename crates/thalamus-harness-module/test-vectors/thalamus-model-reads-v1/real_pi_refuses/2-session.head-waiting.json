@@ -1,0 +1,55 @@
+{
+  "first_ordinal": 1,
+  "head": {
+    "session": "b0415733245bea13",
+    "sub_index": 0,
+    "wal_seq": 8
+  },
+  "history_version": 0,
+  "incarnation": "inc_08540f7749d847aab9ef7492399d5464",
+  "input": {
+    "attachments": "no",
+    "mime_types": [],
+    "modalities": [
+      "text"
+    ]
+  },
+  "last_ordinal": 5,
+  "last_run_state": {
+    "run_id": "run_c992908e8301deeacba9f55d",
+    "state": "active"
+  },
+  "model": {
+    "model": "probe-alt",
+    "provider": "probe"
+  },
+  "model_change": {
+    "from": "next_step",
+    "running": {
+      "model": "probe",
+      "provider": "probe"
+    },
+    "since_ms": 1798463068182
+  },
+  "retention_policy": {
+    "archive_after_days": 0,
+    "backup": false,
+    "keep": "forever",
+    "request_dumps": false
+  },
+  "retention_state": {
+    "source": "runner"
+  },
+  "sender": {
+    "interrupt": true,
+    "modes": [
+      "tool_result",
+      "turn_system_cleared",
+      "steer",
+      "idle_start"
+    ],
+    "owner": true
+  },
+  "service_tier": "standard",
+  "updated_at": 1798463067271
+}

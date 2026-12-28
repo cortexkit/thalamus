@@ -771,8 +771,8 @@ impl Runner {
         }
         // The lane records the times of Pi's plan calls apart from the journal rows.
         if profile == crate::compaction::PI_SERIALIZER_PROFILE && role == "assistant" {
-            // Read the model that wrote this reply, not the session's current selection.
-            if entry.run.is_some() && row.model.is_none() {
+            // Pi can name the model even on replies written before the runner managed the chat.
+            if row.model.is_none() {
                 row.model = entry.message["message"]["model"]
                     .as_str()
                     .filter(|model| !model.is_empty())

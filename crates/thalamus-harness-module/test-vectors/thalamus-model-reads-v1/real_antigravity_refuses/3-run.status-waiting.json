@@ -1,0 +1,17 @@
+{
+  "model_change": {
+    "from": "next_step",
+    "running": {
+      "model": "antigravity-gemini-4-neon",
+      "provider": "google",
+      "variant": "low"
+    },
+    "since_ms": 1798463052013
+  },
+  "state": "active",
+  "usage": {
+    "by_model": [],
+    "steps": 0,
+    "unreported_steps": 0
+  }
+}

@@ -264,6 +264,38 @@ async fn history_display_rows_use_the_pi_projection() {
 }
 
 #[tokio::test]
+async fn adopted_replies_show_only_the_model_recorded_by_pi() {
+    let mut known = entry("e1", Some("e0"), "assistant", "first reply", 1);
+    known["message"]["provider"] = json!("probe");
+    known["message"]["model"] = json!("earlier-model");
+    let rig = Rig::journal(
+        vec![
+            entry("e0", None, "user", "first", 0),
+            known,
+            entry("e2", Some("e1"), "user", "second", 2),
+            entry("e3", Some("e2"), "assistant", "second reply", 3),
+        ],
+        None,
+    )
+    .await;
+    let page = rig.history(json!({"form":"display"})).await.unwrap();
+    let facts = rig
+        .call(
+            "session.read",
+            json!({"from_ordinal":1, "include_display_facts":true}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(by_mid(&page, "e1")["row"]["model"], "earlier-model");
+    assert_eq!(
+        by_mid(&facts, "e1")["reply_model"]["model"],
+        "earlier-model"
+    );
+    assert!(by_mid(&page, "e3")["row"].get("model").is_none());
+    assert!(by_mid(&facts, "e3").get("reply_model").is_none());
+}
+
+#[tokio::test]
 async fn history_display_preserves_the_inline_pi_image_row() {
     use cortexkit_role_llm_runner::display::{self, DisplayPage};
 

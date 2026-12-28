@@ -1,0 +1,17 @@
+{
+  "model_change": {
+    "from": "next_step",
+    "running": {
+      "model": "probe-think",
+      "provider": "probe",
+      "variant": "low"
+    },
+    "since_ms": 1798463076203
+  },
+  "state": "active",
+  "usage": {
+    "by_model": [],
+    "steps": 0,
+    "unreported_steps": 0
+  }
+}

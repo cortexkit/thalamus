@@ -1,0 +1,60 @@
+{
+  "first_ordinal": 1,
+  "head": {
+    "session": "b4a23d79216825fd",
+    "sub_index": 0,
+    "wal_seq": 3
+  },
+  "history_version": 0,
+  "incarnation": "inc_09b7d3cacfcc426aa6480e15fb2719f4",
+  "input": {
+    "attachments": "yes",
+    "mime_types": [
+      "image/png",
+      "image/jpeg",
+      "image/webp"
+    ],
+    "modalities": [
+      "text",
+      "image"
+    ]
+  },
+  "last_ordinal": 1,
+  "last_run_state": {
+    "run_id": "run_1e86d5a2d5a2ebb57a64a85e",
+    "state": "active"
+  },
+  "model": {
+    "model": "antigravity-gemini-4-hydrogen",
+    "provider": "google",
+    "variant": "low"
+  },
+  "model_change": {
+    "from": "next_step",
+    "running": {
+      "model": "antigravity-gemini-4-neon",
+      "provider": "google",
+      "variant": "low"
+    },
+    "since_ms": 1798463052013
+  },
+  "retention_policy": {
+    "archive_after_days": 0,
+    "backup": false,
+    "keep": "forever",
+    "request_dumps": false
+  },
+  "retention_state": {
+    "source": "runner"
+  },
+  "sender": {
+    "interrupt": true,
+    "modes": [
+      "tool_result",
+      "steer",
+      "idle_start"
+    ],
+    "owner": true
+  },
+  "updated_at": 1798463051681
+}

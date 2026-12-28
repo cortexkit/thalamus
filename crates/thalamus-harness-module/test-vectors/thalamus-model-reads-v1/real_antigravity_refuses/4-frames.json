@@ -1,0 +1,224 @@
+[
+  {
+    "cursor": {
+      "session": "b4a23d79216825fd",
+      "sub_index": 0,
+      "wal_seq": 3
+    },
+    "kind": "control",
+    "run_id": "run_1e86d5a2d5a2ebb57a64a85e",
+    "runner_event": "run_status",
+    "seq": 1,
+    "state": "active"
+  },
+  {
+    "event": {
+      "type": "display_reset"
+    },
+    "kind": "display",
+    "seq": 2
+  },
+  {
+    "event": {
+      "delta": "Paused before the tool.",
+      "message_id": "",
+      "mid": "step-1",
+      "part": "0",
+      "type": "text_delta"
+    },
+    "kind": "display",
+    "seq": 3
+  },
+  {
+    "event": {
+      "type": "run_status"
+    },
+    "kind": "display",
+    "seq": 4
+  },
+  {
+    "cursor": {
+      "session": "b4a23d79216825fd",
+      "sub_index": 0,
+      "wal_seq": 4
+    },
+    "event": {
+      "mid": "step-1",
+      "type": "message_started"
+    },
+    "kind": "control",
+    "seq": 5
+  },
+  {
+    "cursor": {
+      "session": "b4a23d79216825fd",
+      "sub_index": 1,
+      "wal_seq": 4
+    },
+    "event": {
+      "mid": "step-1",
+      "type": "message_finished"
+    },
+    "kind": "control",
+    "mid": "step-1",
+    "ordinal": 2,
+    "runner_event": "message",
+    "seq": 6
+  },
+  {
+    "cursor": {
+      "session": "b4a23d79216825fd",
+      "sub_index": 0,
+      "wal_seq": 5
+    },
+    "event": {
+      "arguments": "{\"text\":\"after pause\",\"toolSummary\":\"Echo text\"}",
+      "arguments_truncated": false,
+      "call_key": "g:0e1751fb-a602-49c7-843a-610373e9dfbd/step-1/4836b924-43c0-4287-b430-bf33e3a629b6",
+      "mid": "step-1",
+      "name": "echo",
+      "schema_pin": "tp1:echo:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1",
+      "started_at": 1798463052108,
+      "tool_call_id": "4836b924-43c0-4287-b430-bf33e3a629b6",
+      "type": "tool_started"
+    },
+    "kind": "control",
+    "seq": 7
+  },
+  {
+    "cursor": {
+      "session": "b4a23d79216825fd",
+      "sub_index": 0,
+      "wal_seq": 6
+    },
+    "event": {
+      "mid": "step-2",
+      "type": "message_started"
+    },
+    "kind": "control",
+    "seq": 8
+  },
+  {
+    "cursor": {
+      "session": "b4a23d79216825fd",
+      "sub_index": 1,
+      "wal_seq": 6
+    },
+    "event": {
+      "mid": "step-2",
+      "type": "message_finished"
+    },
+    "kind": "control",
+    "mid": "step-2",
+    "ordinal": 3,
+    "runner_event": "message",
+    "seq": 9
+  },
+  {
+    "cursor": {
+      "session": "b4a23d79216825fd",
+      "sub_index": 0,
+      "wal_seq": 7
+    },
+    "event": {
+      "call_key": "g:0e1751fb-a602-49c7-843a-610373e9dfbd/step-1/4836b924-43c0-4287-b430-bf33e3a629b6",
+      "finished_at": 1798463052110,
+      "mid": "step-1",
+      "outcome": "ok",
+      "output_bytes": 14,
+      "schema_pin": "tp1:echo:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1",
+      "tool_call_id": "4836b924-43c0-4287-b430-bf33e3a629b6",
+      "type": "tool_finished"
+    },
+    "kind": "control",
+    "seq": 10
+  },
+  {
+    "cursor": {
+      "session": "b4a23d79216825fd",
+      "sub_index": 0,
+      "wal_seq": 8
+    },
+    "event": {
+      "causes": [
+        {
+          "code": "plan_used_up",
+          "group": "limit",
+          "module": "llm-runner",
+          "values": {
+            "provider": {
+              "id": "google"
+            },
+            "until": 1893456000000
+          }
+        }
+      ],
+      "model": {
+        "model": "antigravity-gemini-4-hydrogen",
+        "provider": "google",
+        "variant": "low"
+      },
+      "run_id": "run_1e86d5a2d5a2ebb57a64a85e",
+      "type": "model_change_failed"
+    },
+    "kind": "control",
+    "seq": 11
+  },
+  {
+    "event": {
+      "delta": "\n\nThe paused run is complete.",
+      "message_id": "",
+      "mid": "step-3",
+      "part": "0",
+      "type": "text_delta"
+    },
+    "kind": "display",
+    "seq": 12
+  },
+  {
+    "cursor": {
+      "session": "b4a23d79216825fd",
+      "sub_index": 0,
+      "wal_seq": 9
+    },
+    "event": {
+      "mid": "step-3",
+      "type": "message_started"
+    },
+    "kind": "control",
+    "seq": 13
+  },
+  {
+    "cursor": {
+      "session": "b4a23d79216825fd",
+      "sub_index": 1,
+      "wal_seq": 9
+    },
+    "event": {
+      "mid": "step-3",
+      "type": "message_finished"
+    },
+    "kind": "control",
+    "mid": "step-3",
+    "ordinal": 4,
+    "runner_event": "message",
+    "seq": 14
+  },
+  {
+    "cursor": {
+      "session": "b4a23d79216825fd",
+      "sub_index": 0,
+      "wal_seq": 10
+    },
+    "event": {
+      "reason": "completed",
+      "run_id": "run_1e86d5a2d5a2ebb57a64a85e",
+      "type": "run_finished"
+    },
+    "kind": "control",
+    "run_id": "run_1e86d5a2d5a2ebb57a64a85e",
+    "runner_event": "run_ended",
+    "seq": 15,
+    "state": "completed"
+  }
+]

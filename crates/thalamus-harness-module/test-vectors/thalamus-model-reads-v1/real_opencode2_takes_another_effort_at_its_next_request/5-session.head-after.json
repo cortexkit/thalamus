@@ -1,0 +1,80 @@
+{
+  "first_ordinal": 1,
+  "head": {
+    "session": "737af0c1e83f9751",
+    "sub_index": 0,
+    "wal_seq": 13
+  },
+  "history_version": 0,
+  "incarnation": "inc_ca918ee6ee8a4f3096fea9735d4cc95d",
+  "input": {
+    "attachments": "yes",
+    "mime_types": [
+      "image/png",
+      "image/jpeg",
+      "image/webp"
+    ],
+    "modalities": [
+      "text",
+      "image"
+    ]
+  },
+  "last_ordinal": 4,
+  "last_run_state": {
+    "run_id": "run_033580e53a931da57138b880",
+    "state": "completed"
+  },
+  "model": {
+    "model": "claude-opus-5-5",
+    "provider": "claude",
+    "variant": "low"
+  },
+  "retention_policy": {
+    "archive_after_days": 0,
+    "backup": false,
+    "keep": "forever",
+    "request_dumps": false
+  },
+  "retention_state": {
+    "source": "runner"
+  },
+  "sender": {
+    "interrupt": true,
+    "modes": [
+      "tool_result",
+      "turn_system_cleared",
+      "steer",
+      "idle_start"
+    ],
+    "owner": true
+  },
+  "service_tier": "standard",
+  "updated_at": 1798463091833,
+  "usage": {
+    "by_model": [
+      {
+        "input_tokens": 1,
+        "model": "claude-opus-5-5",
+        "output_tokens": 1,
+        "provider": "claude",
+        "steps": 1,
+        "unreported_steps": 0,
+        "variant": "high"
+      },
+      {
+        "input_tokens": 1,
+        "model": "claude-opus-5-5",
+        "output_tokens": 1,
+        "provider": "claude",
+        "steps": 1,
+        "unreported_steps": 0,
+        "variant": "low"
+      }
+    ],
+    "input_tokens": 2,
+    "output_tokens": 2,
+    "since": "run_033580e53a931da57138b880",
+    "steps": 2,
+    "unreported_steps": 0
+  }
+}

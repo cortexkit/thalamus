@@ -1,0 +1,25 @@
+{
+  "ask": true,
+  "basis": "a038af81ce87e76173068a0f3c0bbd683dc453a93f7747f073a6924de7225afb",
+  "current": {
+    "model": "claude-haiku-5-5",
+    "provider": "anthropic",
+    "variant": "high"
+  },
+  "model": {
+    "model": "claude-opus-4-5",
+    "provider": "anthropic",
+    "variant": "low"
+  },
+  "next_run": [
+    {
+      "code": "cache_lost"
+    }
+  ],
+  "next_step": [
+    {
+      "code": "cache_lost"
+    }
+  ],
+  "run_id": "run_01f520bd8c1cd6151c699e9f"
+}
