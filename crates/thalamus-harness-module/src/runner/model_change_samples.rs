@@ -81,5 +81,8 @@ impl Samples {
         let rows = json!({"form": "display", "limit": 50});
         self.call(runner, "7-session.history", "session.history", rows)
             .await;
+        let read = json!({"from_ordinal": 1, "limit": 50, "include_display_facts": true});
+        self.call(runner, "8-session.read", "session.read", read)
+            .await;
     }
 }
