@@ -1,0 +1,82 @@
+{
+  "ask": true,
+  "basis": "fb3c412f33b8b06fae6eb9beaed0c33c2b63e9d98405b15a3ebb1c96cdd5ffb6",
+  "current": {
+    "model": "claude-opus-5-5",
+    "provider": "anthropic",
+    "variant": "low"
+  },
+  "model": {
+    "model": "other-model",
+    "provider": "anthropic",
+    "variant": "high"
+  },
+  "next_run": [
+    {
+      "code": "effort_replaced",
+      "values": {
+        "from": "max",
+        "to": "high"
+      }
+    },
+    {
+      "code": "cache_lost",
+      "values": {
+        "tokens_at_most": 22
+      }
+    },
+    {
+      "code": "reasoning_lost"
+    },
+    {
+      "code": "too_long",
+      "values": {
+        "limit_tokens": 20,
+        "tokens": 22
+      }
+    },
+    {
+      "code": "attachments_unreadable",
+      "values": {
+        "documents": 0,
+        "pictures": 1
+      }
+    }
+  ],
+  "next_step": [
+    {
+      "code": "effort_replaced",
+      "values": {
+        "from": "max",
+        "to": "high"
+      }
+    },
+    {
+      "code": "cache_lost",
+      "values": {
+        "tokens_at_most": 22
+      }
+    },
+    {
+      "code": "reasoning_lost"
+    },
+    {
+      "code": "too_long",
+      "values": {
+        "limit_tokens": 20,
+        "tokens": 22
+      }
+    },
+    {
+      "code": "attachments_unreadable",
+      "values": {
+        "documents": 0,
+        "pictures": 1
+      }
+    },
+    {
+      "code": "turn_reasoning_lost"
+    }
+  ],
+  "run_id": "run_000000000000000000000001"
+}

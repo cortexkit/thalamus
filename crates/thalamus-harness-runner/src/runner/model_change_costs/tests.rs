@@ -479,3 +479,89 @@ async fn antigravity_reports_costs_from_its_gemini_row() {
         "{reply}"
     );
 }
+
+const VECTORS: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../thalamus-harness-module/test-vectors/thalamus-model-change-costs-v1"
+);
+
+/// The answers that apps see, compared with the published set, or written into the folder that
+/// `THALAMUS_MODEL_CHANGE_COSTS_SAMPLES` names.
+#[tokio::test]
+async fn the_published_samples_are_what_the_cost_read_answers() {
+    const RUN: &str = "run_000000000000000000000001";
+    let mut samples = BTreeMap::new();
+    let mut add = |name: &str, rig: &Rig, mut reply: Value| {
+        // A run's id is random, and the basis follows from it.
+        if reply["run_id"].is_string() {
+            assert_eq!(reply["run_id"], rig.run, "{name}");
+            let current: PlanModel = serde_json::from_value(reply["current"].clone()).unwrap();
+            assert_eq!(reply["basis"], model_basis_of(&rig.run, &current), "{name}");
+            reply["run_id"] = json!(RUN);
+            reply["basis"] = json!(model_basis_of(RUN, &current));
+        }
+        let text = serde_json::to_string_pretty(&reply).unwrap() + "\n";
+        samples.insert(format!("{name}.json"), text);
+    };
+
+    let rig = Rig::start(host::OPENCODE2).await;
+    add("same-model.reply", &rig, rig.read(OLD, "low").await);
+    rig.update_run(|run| run.effort_change_cache = Some(true));
+    add(
+        "effort-costs-nothing.reply",
+        &rig,
+        rig.read(OLD, "high").await,
+    );
+    rig.append_opencode("first-reply", Some(&rig.run));
+    rig.update_run(|run| run.effort_change_cache = Some(false));
+    add(
+        "effort-costs-the-cache.reply",
+        &rig,
+        rig.read(OLD, "high").await,
+    );
+    add("another-model.reply", &rig, rig.read(NEW, "high").await);
+
+    rig.append(
+        "photo",
+        crate::compaction::OPENCODE2_SERIALIZER_PROFILE,
+        "user",
+        &json!({"id":"photo", "type":"user", "files":[{"mime":"image/png", "data":"AA=="}]}),
+        Some(&rig.run),
+    );
+    let small = ChangeFacts {
+        context: Some(26),
+        output: Some(6),
+        modalities: Some(vec!["text".into()]),
+        ..Default::default()
+    };
+    let model = serde_json::from_value(picked(NEW, "high")).unwrap();
+    let mut costs = Costs::default();
+    costs.add(EFFORT_REPLACED, Some(json!({"from": "max", "to": "high"})));
+    let session = rig.session();
+    let reply = rig.f.runner.store.snapshot(&rig.reference, |tx| {
+        let runner = &rig.f.runner;
+        runner.project_model_costs(tx, &session, &model, Some(&small), costs)
+    });
+    add("a-smaller-model.reply", &rig, reply.unwrap().unwrap());
+
+    let only_old = serves::explicit_models("anthropic".into(), [OLD.to_owned()].into());
+    let serves = &rig.f.runner.serves;
+    serves.replace(host::OPENCODE2, Some(vec![only_old]));
+    add("not-offered.reply", &rig, rig.read(NEW, "high").await);
+    serves.replace(host::OPENCODE2, None);
+
+    rig.update_run(|run| run.state = "error".into());
+    add("no-turn-runs.reply", &rig, rig.read(NEW, "high").await);
+
+    let rig = Rig::start_with_send_model(host::OPENCODE2, true).await;
+    add(
+        "turn-with-its-own-model.reply",
+        &rig,
+        rig.read(NEW, "high").await,
+    );
+
+    let request = json!({"method": OP, "params": {"model": picked(NEW, "high")}});
+    let text = serde_json::to_string_pretty(&request).unwrap() + "\n";
+    samples.insert("request.json".into(), text);
+    crate::runner::tests::check_samples(VECTORS, "THALAMUS_MODEL_CHANGE_COSTS_SAMPLES", samples);
+}

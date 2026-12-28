@@ -1,0 +1,10 @@
+{
+  "method": "session.model_change_costs",
+  "params": {
+    "model": {
+      "model": "other-model",
+      "provider": "anthropic",
+      "variant": "high"
+    }
+  }
+}
