@@ -50,15 +50,20 @@ impl ClaudeCodeHost {
         selection: &PlanModel,
     ) -> Result<(), crate::runner::Refusal> {
         let away = |why: &str| crate::runner::Refusal::new("host_unavailable", why, None);
+        let running = self
+            .runner()
+            .ok_or_else(|| away("the runner isn't attached"))?
+            .admitted_run(reference)
+            .map_err(|_| away("the session's running turn couldn't be read"))?;
+        if running.is_none_or(|run| run.run_id != run_id) {
+            // A turn can finish before the host hears about an offer or its withdrawal.
+            // The next turn writes its own selection. Retrying the old withdrawal would
+            // keep every later offer waiting for a turn that can never be active again.
+            return Ok(());
+        }
         let session = self
             .by_reference(reference)
             .ok_or_else(|| away("the chat isn't open in Claude Code"))?;
-        let running = self
-            .runner()
-            .and_then(|runner| runner.admitted_run(reference).ok().flatten());
-        if running.is_none_or(|run| run.run_id != run_id) {
-            return Err(away("the turn has ended"));
-        }
         let written = {
             let mut current = session.selection.lock().unwrap_or_else(|p| p.into_inner());
             let Some(kept) = current.as_mut() else {

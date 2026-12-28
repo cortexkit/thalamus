@@ -249,6 +249,25 @@ fn attach_test_runner(host: &Arc<ClaudeCodeHost>) -> Arc<Runner> {
     runner
 }
 
+#[tokio::test]
+async fn withdrawing_a_model_after_its_turn_ends_needs_no_live_process() {
+    let (_dir, host) = host();
+    let model = serde_json::from_value(serde_json::json!({
+        "provider": "anthropic", "model": "claude-haiku-5-5"
+    }))
+    .unwrap();
+    // Nothing to do is different from not knowing whether the turn is still active.
+    assert!(host
+        .take_back_run_model("ref", "ended", 1, &model)
+        .await
+        .is_err());
+    let _runner = attach_test_runner(&host);
+    host.take_back_run_model("ref", "ended", 1, &model)
+        .await
+        .unwrap();
+    assert!(host.offers.any("ref", "ended").await);
+}
+
 pub(super) static FAILED_INDEX_READS: Mutex<std::collections::BTreeSet<uuid::Uuid>> =
     Mutex::new(std::collections::BTreeSet::new());
 
