@@ -4760,6 +4760,10 @@ impl Host for Opencode2Host {
                 _ => ReadError::TransportUnavailable,
             })?;
         for row in rows {
+            // Intake never stores these, the row that ends each turn among them.
+            if crate::runner::store::entry_codec::opencode2::model_role(&row).is_none() {
+                continue;
+            }
             let mid = row["id"].as_str().ok_or(ReadError::Unsupported)?;
             if !record.excluded_message_ids().contains(mid) {
                 return Ok(Some(crate::runner::host::StoredMessageIdentity::UniqueId(
