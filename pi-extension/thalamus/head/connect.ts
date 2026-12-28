@@ -28,6 +28,8 @@ const WATCH_DEADLINE_MS = 27_000;
 // request is refused `thalamus_unavailable`. Nothing is rendered without the module in
 // the meantime: the step waits like any other route.
 export const OUTAGE_MS = 5 * 60_000;
+// How much earlier than asked a timer may end, measured on the connector's clock.
+const TIMER_SLACK_MS = 5;
 // The pause between attempts during an outage: doubling from the first, and never more
 // than the last, so a module that is back is found within a couple of seconds.
 const RETRY_MS = 100;
@@ -434,8 +436,10 @@ export function createHeadConnector({
       const since = report ? outage?.since : failedAt;
       const left = Math.min(since === undefined ? Infinity : requestDeadline() - now(), budget === undefined ? Infinity : budget - now());
       if (budget !== undefined && left <= 0) throw failure("deadline");
-      // A request that was sent before looks only once more past the bound, briefly.
-      const wait = Math.min(deadline, left > 0 ? left : tried ? RETRY_MAX_MS : deadline);
+      // A request that was sent before looks only once more past the bound, briefly. A timer
+      // can end a moment early, and a try with only that moment left couldn't be answered.
+      const slack = budget === undefined ? TIMER_SLACK_MS : 0;
+      const wait = Math.min(deadline, left > slack ? left : tried ? RETRY_MAX_MS : deadline);
       tried = true;
       try {
         return await post(credentials!, request, { fetchImpl, deadlineMs: wait, answered, headers, observe }, path);
