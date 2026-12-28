@@ -84,7 +84,7 @@ async fn change_in_a_turn(rig: &Rig, module: &Module, prompt: &str, next: (&str,
 }
 
 /// The model that each reply's display row names.
-async fn wrote(module: &Module, binding: &Binding) -> Vec<String> {
+async fn wrote(module: &Module, binding: &crate::runner::Binding) -> Vec<String> {
     let params = json!({"form": "display", "limit": 50});
     let page = module.call(binding, "session.history", params).await;
     let rows = page["messages"].as_array().unwrap().iter();
