@@ -37,7 +37,8 @@ async fn change_in_a_turn(
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     let picked = json!({"provider": "anthropic", "model": next.0, "variant": next.1});
-    let samples = crate::runner::model_change_samples::Samples::begin(&rig.runner, &binding).await;
+    let mut samples =
+        crate::runner::model_change_samples::Samples::begin(&rig.runner, &binding).await;
     let costs = rig
         .call(
             &binding,
@@ -65,7 +66,7 @@ async fn change_in_a_turn(
         );
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    if let Some(samples) = &samples {
+    if let Some(samples) = &mut samples {
         samples.waiting(&rig.runner, &costs, &run).await;
     }
     *routed.upstream.pace.lock().unwrap() = None;

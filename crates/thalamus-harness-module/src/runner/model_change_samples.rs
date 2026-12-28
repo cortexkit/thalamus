@@ -8,6 +8,7 @@ pub(crate) struct Samples {
     folder: std::path::PathBuf,
     binding: Binding,
     watch: Subscription,
+    frames: Vec<Value>,
 }
 
 impl Samples {
@@ -27,6 +28,7 @@ impl Samples {
             folder,
             binding: binding.clone(),
             watch,
+            frames: Vec::new(),
         })
     }
 
@@ -45,7 +47,17 @@ impl Samples {
     }
 
     /// While the choice waits for the turn's next request.
-    pub(crate) async fn waiting(&self, runner: &Runner, costs: &Value, run: &Value) {
+    pub(crate) async fn waiting(&mut self, runner: &Runner, costs: &Value, run: &Value) {
+        // Read the run_status display event before the provider answers. A later
+        // journal rewrite can otherwise make this subscription report only a gap.
+        self.drain(runner);
+        assert!(
+            self.frames
+                .iter()
+                .any(|frame| frame["kind"] == "display" && frame["event"]["type"] == "run_status"),
+            "{:?}",
+            self.frames
+        );
         self.write("1-session.model_change_costs", costs);
         self.call(runner, "2-session.head-waiting", "session.head", json!({}))
             .await;
@@ -54,9 +66,7 @@ impl Samples {
             .await;
     }
 
-    /// After the turn's end.
-    pub(crate) async fn ended(mut self, runner: &Runner, run: &Value) {
-        let mut frames = Vec::new();
+    fn drain(&mut self, runner: &Runner) {
         loop {
             let page = runner.poll(&mut self.watch).unwrap();
             let gap = page
@@ -65,14 +75,19 @@ impl Samples {
             if page.is_empty() {
                 break;
             }
-            frames.extend(page);
+            self.frames.extend(page);
             // Claude Code can rewrite its newest messages in the middle of a turn. A reader
             // attaches again then; what was told since is in the reads below.
             if gap {
                 break;
             }
         }
-        self.write("4-frames", &json!(frames));
+    }
+
+    /// After the turn's end.
+    pub(crate) async fn ended(mut self, runner: &Runner, run: &Value) {
+        self.drain(runner);
+        self.write("4-frames", &json!(self.frames));
         self.call(runner, "5-session.head-after", "session.head", json!({}))
             .await;
         let run = json!({"run_id": run});

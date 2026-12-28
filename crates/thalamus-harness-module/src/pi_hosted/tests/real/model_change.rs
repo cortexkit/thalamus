@@ -40,7 +40,7 @@ async fn change_in_a_turn(
                 .unwrap_or_else(|refusal| panic!("{method} refused: {refusal:?}"))
         }
     };
-    let samples = crate::runner::model_change_samples::Samples::begin(runner, &core).await;
+    let mut samples = crate::runner::model_change_samples::Samples::begin(runner, &core).await;
     let costs = call("session.model_change_costs", json!({"model": next})).await;
     eprintln!("MODEL_CHANGE costs {costs}");
     let mut pick = refresh(2, &next);
@@ -55,7 +55,7 @@ async fn change_in_a_turn(
             .is_some_and(|models| models.offered.is_some())
     })
     .await;
-    if let Some(samples) = &samples {
+    if let Some(samples) = &mut samples {
         samples.waiting(runner, &costs, &turn["run_id"]).await;
     }
     open_tests::release_held_reply(rig.mock.1);

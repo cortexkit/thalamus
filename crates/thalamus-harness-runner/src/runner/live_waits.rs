@@ -308,13 +308,14 @@ impl Runner {
         Ok(Some(now.awaits))
     }
 
-    /// Refresh the reader's view of a live run without clearing its current wait.
+    /// Return the same wait for the display hint after commit. Persisting the status
+    /// event alone doesn't tell a live reader to refresh the model choice.
     pub(super) fn log_model_choice_in(
         &self,
         tx: &mut store::Tx<'_>,
         session_ref: &str,
         run: Option<(&str, &Waits)>,
-    ) -> rusqlite::Result<()> {
+    ) -> rusqlite::Result<Option<Option<RunAwaits>>> {
         if let Some((run_id, waits)) = run {
             if let Some(run) = tx
                 .run_summary::<RunMeta>(run_id)?
@@ -322,9 +323,10 @@ impl Runner {
             {
                 let now = self.live_run_in(tx, session_ref, &run, waits)?;
                 tx.event(now.event(run_id));
+                return Ok(Some(now.awaits));
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     /// The step in flight waits for its compaction provider's view until `deadline_ms`,

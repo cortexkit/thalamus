@@ -41,7 +41,7 @@ async fn change_in_a_turn(rig: &Rig, module: &Module, prompt: &str, next: (&str,
         .await;
     rig.held().await;
     let (selection, plan) = on(next.0, next.1);
-    let samples =
+    let mut samples =
         crate::runner::model_change_samples::Samples::begin(&module.runner, &binding).await;
     let costs = module
         .call(
@@ -72,7 +72,7 @@ async fn change_in_a_turn(rig: &Rig, module: &Module, prompt: &str, next: (&str,
     })
     .await
     .expect("the model was never offered");
-    if let Some(samples) = &samples {
+    if let Some(samples) = &mut samples {
         samples.waiting(&module.runner, &costs, &run).await;
     }
     std::fs::write(rig.out.join("release"), "").unwrap();

@@ -26,7 +26,8 @@ async fn change_in_a_turn(
         )
         .await;
     wait_until("the first request", || !rig.captures().is_empty()).await;
-    let samples = crate::runner::model_change_samples::Samples::begin(&rig.runner, &binding).await;
+    let mut samples =
+        crate::runner::model_change_samples::Samples::begin(&rig.runner, &binding).await;
     let costs = rig
         .call(
             &binding,
@@ -51,7 +52,7 @@ async fn change_in_a_turn(
     })
     .await;
     eprintln!("MODEL_CHANGE costs {costs} accepted {accepted}");
-    if let Some(samples) = &samples {
+    if let Some(samples) = &mut samples {
         samples.waiting(&rig.runner, &costs, &run).await;
     }
     rig.model_hold(false);

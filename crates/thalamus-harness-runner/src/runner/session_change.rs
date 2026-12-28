@@ -1535,7 +1535,7 @@ impl Runner {
             .clone();
         // The plan's fork callers are written with the generation's acceptance, so only a
         // newly accepted generation changes them; a repeat answered above writes nothing.
-        let (_, revoked) = self
+        let (_, (revoked, hint)) = self
             .write_patch(
                 &session_ref,
                 &RecordPatch::between(&read, &session),
@@ -1551,19 +1551,23 @@ impl Runner {
                     if another_model {
                         super::head_selection::take_choice(tx, session)?;
                     }
-                    self.log_model_choice_in(
+                    let hint = self.log_model_choice_in(
                         tx,
                         &session_ref,
                         notify_run
                             .as_ref()
                             .map(|(run, waits)| (run.as_str(), waits)),
                     )?;
-                    Self::fork_callers_accepted(tx, &session.harness, &request.plan)
+                    let revoked = Self::fork_callers_accepted(tx, &session.harness, &request.plan)?;
+                    Ok((revoked, hint))
                 },
             )?
             .ok_or_else(|| {
                 Refusal::transient("session vanished while a plan change was fetched")
             })?;
+        if let Some(wait) = hint {
+            self.publish_wait_status(&session_ref, wait);
+        }
         self.fork_revoked(&session.harness, &revoked);
         self.plan_looks.now(&session_ref);
         // Who may read the session changed with this write: an open subscription is woken
@@ -1697,7 +1701,7 @@ impl Runner {
             },
         );
         // As for a fetched change: the fork callers follow the newly accepted generation.
-        let (_, revoked) = self
+        let (_, (revoked, hint)) = self
             .write_patch(
                 session_ref,
                 &RecordPatch::between(read, &session),
@@ -1710,17 +1714,21 @@ impl Runner {
                     if let Some(old_catalog) = old_catalog {
                         tx.copy_output_ref_catalog(old_catalog, &identity)?;
                     }
-                    self.log_model_choice_in(
+                    let hint = self.log_model_choice_in(
                         tx,
                         session_ref,
                         notify_run
                             .as_ref()
                             .map(|(run, waits)| (run.as_str(), waits)),
                     )?;
-                    Self::fork_callers_accepted(tx, &read.harness, &request.plan)
+                    let revoked = Self::fork_callers_accepted(tx, &read.harness, &request.plan)?;
+                    Ok((revoked, hint))
                 },
             )?
             .ok_or_else(|| Refusal::transient("session vanished while effort was selected"))?;
+        if let Some(wait) = hint {
+            self.publish_wait_status(session_ref, wait);
+        }
         self.fork_revoked(&read.harness, &revoked);
         self.store.window_changed(session_ref);
         self.kick_refreshed_model_change(session_ref, &session);

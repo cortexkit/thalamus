@@ -1113,6 +1113,17 @@ async fn refreshing_the_waiting_choice_publishes_status_without_ending_the_wait(
             .collect::<Vec<_>>()
     };
     let before = status_events().len();
+    let mut watch = turn.runner().subscribe(&owner(), &json!({})).await.unwrap();
+    let mut hints = || {
+        turn.runner()
+            .poll(&mut watch)
+            .unwrap()
+            .into_iter()
+            .filter(|frame| frame["kind"] == "display" && frame["event"]["type"] == "run_status")
+            .map(|frame| frame["event"]["awaits"].clone())
+            .collect::<Vec<_>>()
+    };
+    let _ = hints();
     turn.refresh(1, plan(NEW), Some(NEXT_RUN), None).await;
     let accepted = status_events();
     assert_eq!(accepted.len(), before + 1);
@@ -1120,6 +1131,7 @@ async fn refreshing_the_waiting_choice_publishes_status_without_ending_the_wait(
     assert_eq!(last["state"], "paused");
     assert!(last["awaits"].is_object());
     assert_eq!(last["awaits"], turn.status().await["awaits"]);
+    assert_eq!(hints(), [last["awaits"].clone()]);
     turn.refresh(1, plan(NEW), Some(NEXT_RUN), None).await;
     turn.refresh(2, without_bash(NEW), None, None).await;
     assert_eq!(
@@ -1127,10 +1139,12 @@ async fn refreshing_the_waiting_choice_publishes_status_without_ending_the_wait(
         before + 1,
         "replays and tool refreshes do not move the model choice"
     );
+    assert!(hints().is_empty());
     turn.refresh(3, plan(OLD), None, None).await;
     let withdrawn = status_events();
     assert_eq!(withdrawn.len(), before + 2);
     assert_eq!(withdrawn.last().unwrap()["awaits"], last["awaits"]);
+    assert_eq!(hints(), [last["awaits"].clone()]);
 }
 
 async fn ask_account(turn: &Turn, model: &str, request_id: &str) -> crate::routing::Admission {
