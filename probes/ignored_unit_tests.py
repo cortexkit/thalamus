@@ -125,7 +125,6 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module antigravity::host::tests_real::kept_steps::real_antigravity_keeps_the_steps_it_empties_readable",
     "thalamus-harness-module antigravity::host::tests_real::pictures::real_antigravity_shows_the_pictures_of_people_and_tools",
     "thalamus-harness-module antigravity::host::tests_real::pictures::real_antigravity_gives_pictures_to_the_compaction_provider",
-    "thalamus-harness-module antigravity::host::tests_real::pictures::real_antigravity_hands_on_the_webp_of_a_tool_as_it_is",
     "thalamus-harness-module antigravity::host::tests_real::neighbouring_steps::real_antigravity_takes_neighbouring_moved_prompts",
     "thalamus-harness-module antigravity::host::tests_real::neighbouring_steps::real_antigravity_joins_neighbouring_moved_replies",
     "thalamus-harness-module antigravity::host::tests_real::neighbouring_steps::real_antigravity_takes_moved_words_after_a_slash",
@@ -1729,6 +1728,7 @@ TEST_SUPPORT_ONLY = {
     "thalamus-harness-module runner::tests_opencode2_real::read_tool::real_opencode2_hands_on_the_webp_of_a_tool_as_it_is",
     "thalamus-harness-module runner::tests_claude_code_real::read_tool::real_claude_code_read_png_tool_media_refs",
     "thalamus-harness-module runner::tests_claude_code_real::read_tool::real_claude_code_hands_on_the_webp_of_a_tool_as_it_is",
+    "thalamus-harness-module antigravity::host::tests_real::pictures::real_antigravity_hands_on_the_webp_of_a_tool_as_it_is",
     # A company gateway credential through the real CLI, and the payer row of its call.
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_uses_a_per_credential_company_gateway_and_writes_its_payer_row",
 }
