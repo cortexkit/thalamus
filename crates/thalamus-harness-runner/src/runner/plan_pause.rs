@@ -62,6 +62,12 @@ impl PlanPause {
                 going_on: false,
             }
         });
+        // A later refusal replaces only the display snapshot, not the original
+        // provider error. A reply with no snapshot clears the earlier one.
+        set_pool_reset(
+            &mut pause.error,
+            cortexkit_role_llm_runner::pool_reset::PoolReset::from_answer(error).as_ref(),
+        );
         pause.next_ms = next_ms;
         pause.cause_reset_at_ms = error["resets_at_ms"].as_u64();
         pause.failed_at_ms = now;
@@ -100,6 +106,8 @@ impl PlanPause {
         let mut wait = RunAwaits::new(AwaitParty::Runner, self.since_ms);
         wait.reason = Some(RunReason::AccountLimit);
         wait.next_ms = self.resume_floor();
+        wait.pool_reset =
+            cortexkit_role_llm_runner::pool_reset::PoolReset::from_answer(&self.error);
         wait
     }
 
@@ -256,6 +264,17 @@ pub(super) fn failed_reply(
     })
 }
 
+fn set_pool_reset(
+    error: &mut Value,
+    reset: Option<&cortexkit_role_llm_runner::pool_reset::PoolReset>,
+) {
+    if let Some(reset) = reset {
+        error["pool_reset"] = json!(reset);
+    } else if let Some(fields) = error.as_object_mut() {
+        fields.remove("pool_reset");
+    }
+}
+
 impl RunRecord {
     pub(super) fn plan_pause(&self) -> Option<&PlanPause> {
         if self.terminal() {
@@ -311,6 +330,7 @@ impl Runner {
                 && error["provider_code"] == codes::ACCOUNT_LIMIT_EXHAUSTED
                 && error["routing_code"].is_null())
         {
+            set_pool_reset(error, event.pool_reset());
             return None;
         }
         let mut built = event.run_error();

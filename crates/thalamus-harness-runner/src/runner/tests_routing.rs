@@ -1102,6 +1102,74 @@ async fn a_refused_key_on_a_run_routing_admitted_nothing_for_sends_nothing() {
     assert_eq!(kinds(&o), ["admission_started", "run_finished"], "{o:?}");
 }
 
+pub(in crate::runner) fn record_pool_read(case: &str, surface: &str, answer: &Value) {
+    let Some(dir) = std::env::var_os("THALAMUS_POOL_RESET_SAMPLES") else {
+        return;
+    };
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(dir)
+        .join(case);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join(format!("{surface}.json")),
+        serde_json::to_vec_pretty(answer).unwrap(),
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn pool_reset_survives_restart_on_the_refused_run_without_changing_its_wait() {
+    for (input, valid) in [
+        (json!({"accounts":1}), true),
+        (json!({"accounts":2}), true),
+        (
+            json!({"accounts":3,"resets_at_ms":FAILED_AT + 40_000,"limit_window":"five_hour"}),
+            true,
+        ),
+        (
+            json!({"accounts":2,"resets_at_ms":FAILED_AT + 30_000}),
+            false,
+        ),
+        (json!({"accounts":0}), false),
+    ] {
+        let (mut f, binding, session, fake) = started(false).await;
+        let recheck = f.runner.now() + 120_000;
+        refuse(
+            &f,
+            &fake,
+            &session,
+            json!({"code":"account_pool_reserve_limited",
+            "detail":{"reset_at_ms":recheck,"retry_after_s":180,"pool_reset":input}}),
+            true,
+        )
+        .await;
+        let id = fail(&f, &session, cut_stream()).await.run_id;
+        for restart in [false, true] {
+            if restart {
+                f.restart();
+            }
+            let (status, head) = read_end(&f, &binding, &id).await;
+            let result = f
+                .call(&binding, "run.result", json!({"run_id":id}))
+                .await
+                .unwrap();
+            assert_eq!(head["last_run_state"]["run_id"], id);
+            if restart && valid {
+                let case = format!("reserve-{}", input["accounts"]);
+                record_pool_read(&case, "run.status", &status);
+                record_pool_read(&case, "run.result", &result);
+                record_pool_read(&case, "session.head", &head);
+            }
+            for error in [&status["error"], &result["error"], &head["last_run_error"]] {
+                assert_eq!(error.get("pool_reset"), valid.then_some(&input), "{error}");
+                assert_eq!(error["retry_after_secs"], 120.0);
+                assert!(error.get("resets_at_ms").is_none());
+            }
+        }
+    }
+}
+
 /// A fresh question that routing refuses, even if the run has a held choice. The host
 /// either withholds the request when routing gives it no account or sends anyway.
 async fn refuse(

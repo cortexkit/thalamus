@@ -502,6 +502,40 @@ async fn a_gateway_request_that_waited_in_vain_ends_its_run_on_the_providers_lim
     assert_eq!(error["limit_window"], "five_hour", "{error}");
 }
 
+#[tokio::test]
+async fn pool_reset_on_a_gateway_hold_does_not_replace_the_providers_own_reset() {
+    let (f, session, run, fake) = limited_gateway(true).await;
+    let own = [choice("a", "c")];
+    let now = f.runner.now();
+    let pool = json!({"accounts":3,"resets_at_ms":now+900_000,"limit_window":"seven_day"});
+    let mut hold = hold_until(now + 120_000, json!({"pool_reset":{"accounts":9}}));
+    hold["pool_reset"] = pool.clone();
+    *fake.answer.lock().unwrap() = Ok(hold);
+    assert!(after_limit(&f, &session, &own, std::future::pending())
+        .await
+        .is_none());
+    let error = fail(&f, &session, cut_stream()).await.error.unwrap();
+    assert_eq!(error["pool_reset"], pool, "{error}");
+    assert_eq!(error["resets_at_ms"], now + 3_600_000);
+    assert_eq!(error["limit_window"], "five_hour");
+    let binding = crate::runner::tests::owner();
+    for surface in ["run.status", "run.result", "session.head"] {
+        let args = if surface == "session.head" {
+            json!({})
+        } else {
+            json!({"run_id": run})
+        };
+        let answer = f.call(&binding, surface, args).await.unwrap();
+        let field = if surface == "session.head" {
+            "last_run_error"
+        } else {
+            "error"
+        };
+        assert_eq!(answer[field]["pool_reset"], pool);
+        record_pool_read("gateway-hold", surface, &answer);
+    }
+}
+
 /// An account that refused the request already is no answer to it unless routing first
 /// said to wait for it. Another account is, also from a router that takes no continuation
 /// questions.

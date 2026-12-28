@@ -286,6 +286,57 @@ async fn sends_queue_behind_the_same_account_paused_run_with_or_without_opt_in()
 }
 
 #[tokio::test]
+async fn pool_reset_follows_only_the_latest_account_answer_through_a_pause() {
+    let mut rig = Rig::new(true).await;
+    let pool = json!({"accounts":2,"resets_at_ms":START + 7_000,"limit_window":"five_hour"});
+    *rig.router.answer.lock().unwrap() = Err(json!({"code":"account_pool_exhausted",
+        "detail":{"pool_reset":pool,"retry_after_s":120}}));
+    let decision = rig
+        .f
+        .runner
+        .admit_account(&rig.session, "openai", "model-a", None, None, true)
+        .await;
+    assert!(
+        matches!(decision, crate::routing::Admission::Refused(_)),
+        "{decision:?}"
+    );
+    rig.fail("failure", Some(RESET)).await;
+    for restart in [false, true] {
+        if restart {
+            rig.restart();
+        }
+        let status = rig.status().await;
+        assert_eq!(status["state"], "paused", "{status}");
+        assert_eq!(status["awaits"]["next_ms"], RESET);
+        assert_eq!(status["awaits"]["pool_reset"], pool, "{status}");
+        let head = rig.call("session.head", json!({})).await;
+        assert_eq!(head["last_run_state"]["awaits"], status["awaits"]);
+        let result = rig.call("run.result", json!({"run_id":rig.run})).await;
+        assert_eq!(result["awaits"], status["awaits"]);
+        if restart {
+            use crate::runner::routing::tests_routing::record_pool_read;
+            record_pool_read("paused", "run.status", &status);
+            record_pool_read("paused", "run.result", &result);
+            record_pool_read("paused", "session.head", &head);
+        }
+    }
+    let first = PlanPause::new(
+        &json!({"pool_reset":pool,"resets_at_ms":RESET}),
+        START,
+        None,
+    );
+    let next = PlanPause::new(
+        &json!({"pool_reset":{"accounts":4},"resets_at_ms":RESET}),
+        START,
+        Some(&first),
+    );
+    assert_eq!(next.awaits().pool_reset.unwrap().accounts().get(), 4);
+    let cleared = PlanPause::new(&json!({"resets_at_ms":RESET}), START, Some(&next));
+    assert!(cleared.awaits().pool_reset.is_none());
+    assert_eq!(cleared.resume_floor(), first.resume_floor());
+}
+
+#[tokio::test]
 async fn session_hold_keeps_a_run_paused_after_the_plan_limit_resets() {
     let rig = Rig::new(true).await;
     rig.says(json!({"blocked":true,"resets_at_ms":RESET}));

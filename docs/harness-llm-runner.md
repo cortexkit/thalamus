@@ -1441,6 +1441,17 @@ part of the run; the program's failed reply is not an answer to the chat.
 A run that ends with the account error without resuming has no structured output,
 just like a run whose restart wait ends without resuming.
 
+When Routing reports a `pool_reset`, `awaits.pool_reset` on a paused turn tells the app
+how many accounts could serve the request apart from their limits. It can also name
+the earliest known reset and its usage window. A count alone gives no date. This is
+for display only: the runner never schedules a retry from it. The next reply from
+Routing replaces the snapshot or clears it if it has none.
+
+On a turn that ends at the limit, `run.status` and `run.result` carry the snapshot
+in `error.pool_reset`. `session.head` includes it in `last_run_error` only if that turn
+is the one named in `last_run_state`. A reset beside the snapshot in `resets_at_ms`
+still belongs to the individual account that refused the request.
+
 ### Runs cut by a restart
 
 A run whose model step is cut by a module restart, a daemon cut or its host ending

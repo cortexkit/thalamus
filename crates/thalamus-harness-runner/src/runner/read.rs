@@ -1384,6 +1384,7 @@ fn last_run_error(run: &RunMeta) -> Option<cortexkit_role_llm_runner::read::Last
     }
     let error = run.run_error()?;
     let mut head = LastRunError::new(error.class).with_provider_code(error.provider_code);
+    head.pool_reset = error.pool_reset;
     if let Some(secs) = error.retry_after_secs.and_then(RetryAfterSecs::new) {
         head = head.with_retry_after_secs(secs);
     }

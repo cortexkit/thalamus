@@ -191,6 +191,10 @@ impl Relay {
                     Ok(ContinueAnswer::Hold(hold)) => {
                         let saved_reset = waits_for_saved_reset(&hold.detail);
                         let mut selection = denied(hold.routing_code, &hold.detail);
+                        // A continuation hold carries its snapshot beside `until_ms`, not in detail.
+                        selection.pool_reset = hold
+                            .pool_reset
+                            .and_then(|reset| serde_json::from_value(json!(reset)).ok());
                         // The auth plugins read a hold as another thing, a wait on the
                         // account they are on. A saved reset is told as the capacity wait
                         // that a first question gets for it.
@@ -552,6 +556,7 @@ fn refusal(code: String, detail: &Value, now_ms: u64) -> Selection {
     }
     let mut selection = Selection::of(Admission::Refused(code.clone()));
     selection.refused = Some(code);
+    selection.pool_reset = PoolReset::from_answer(detail);
     selection.refusal_reason = detail["reason"]
         .as_str()
         .filter(|reason| usable_provider_code(reason))

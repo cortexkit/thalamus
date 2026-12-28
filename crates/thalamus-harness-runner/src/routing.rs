@@ -19,6 +19,7 @@ use std::{
 };
 
 pub(crate) mod account_release;
+use cortexkit_role_llm_runner::pool_reset::PoolReset;
 mod admissions;
 mod budget;
 pub use budget::VERDICT_WAIT;
@@ -880,6 +881,8 @@ pub struct Selection {
     /// The usage limit routing's quota refusal named (`detail.limit_window`): an open
     /// string the run error carries on as it came.
     pub limit_window: Option<String>,
+    /// What Routing knows about all eligible accounts. Never a retry deadline.
+    pub(crate) pool_reset: Option<PoolReset>,
     /// Routing refused the request because it doesn't know the provider id it was asked
     /// about (`invalid_request` naming `provider`): it weighed no account at all. An
     /// auth plugin is told no refusal for it ([`Self::refusal`]).
@@ -1159,6 +1162,7 @@ impl Selection {
             retry_after_secs: None,
             resets_at_ms: None,
             limit_window: None,
+            pool_reset: None,
             unknown_provider: false,
             expired: false,
             selection_wait: None,
@@ -1337,6 +1341,7 @@ pub(crate) enum AccountEvent {
     Refused {
         code: String,
         provider_code: &'static str,
+        pool_reset: Option<PoolReset>,
         /// Routing's wait: its recheck counted from the answer, else `retry_after_s`.
         /// Routing's times say when to ask again, which can be its own
         /// recheck rather than the provider's reset, so none of them is the run error's
@@ -1366,6 +1371,7 @@ pub(crate) enum AccountEvent {
     /// that account, so it explains the run's end on every host.
     Limit {
         resets_at_ms: Option<u64>,
+        pool_reset: Option<PoolReset>,
         status: Option<u16>,
         /// The usage limit the report or the refusal's headers named, in the run error's
         /// names (`five_hour`, `seven_day`, `credit`); none when they named none.
@@ -1441,6 +1447,15 @@ pub(crate) const KEYS_WITHHELD: &str = "keys_withheld";
 pub const AUTH_REQUIRED: &str = "auth_required";
 
 impl AccountEvent {
+    pub(crate) fn pool_reset(&self) -> Option<&PoolReset> {
+        match self {
+            Self::Refused { pool_reset, .. } | Self::Limit { pool_reset, .. } => {
+                pool_reset.as_ref()
+            }
+            _ => None,
+        }
+    }
+
     fn pause(&self) -> Option<AccountPause> {
         match self {
             Self::Capacity(pause) => Some(AccountPause::Capacity(*pause)),
@@ -1510,6 +1525,7 @@ impl AccountEvent {
                     resets_at_ms,
                     status,
                     limit_window,
+                    ..
                 } => (
                     codes::ACCOUNT_LIMIT_EXHAUSTED,
                     None,
@@ -1542,6 +1558,7 @@ impl AccountEvent {
             ),
         };
         let mut error = RunError::new(class, message, provider_code);
+        error.pool_reset = self.pool_reset().cloned();
         error.retry_after_secs = retry_after_secs;
         error.resets_at_ms = resets_at_ms;
         error.status = status;
@@ -2437,6 +2454,7 @@ impl Relay {
                     };
                     Some(AccountEvent::Refused {
                         code: code.clone(),
+                        pool_reset: selection.pool_reset.clone(),
                         provider_code,
                         retry_after_secs,
                         // The contract names the window only on an account limit; routing
@@ -3109,10 +3127,12 @@ impl Relay {
         }
         let mut capacity = None;
         let mut saved_reset = false;
+        let mut pool_reset = None;
         let (retry_after_secs, resets_at_ms) = match &result {
             Ok(Err(AccountForError::Refused(error))) if refused.is_some() => {
                 let now_ms = now();
                 let detail = &error["detail"];
+                pool_reset = PoolReset::from_answer(detail);
                 capacity = refused
                     .as_deref()
                     .and_then(|code| CapacityRefusal::of(code, detail, now_ms));
@@ -3436,6 +3456,7 @@ impl Relay {
             retry_after_secs,
             resets_at_ms,
             limit_window,
+            pool_reset,
             unknown_provider,
             expired,
             selection_wait: None,
@@ -4038,6 +4059,7 @@ impl Relay {
                     session,
                     &admission.run,
                     Some(AccountEvent::Limit {
+                        pool_reset: None,
                         resets_at_ms: report["resets_at"].as_u64(),
                         status: report["status"]
                             .as_u64()
@@ -4278,6 +4300,7 @@ impl Relay {
             session,
             &admission.run,
             Some(AccountEvent::Limit {
+                pool_reset: None,
                 resets_at_ms: limit.resets_at.map(|(at_ms, _)| at_ms),
                 status: Some(429),
                 limit_window: limit.limit_window,

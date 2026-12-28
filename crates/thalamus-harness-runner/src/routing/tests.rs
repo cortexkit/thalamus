@@ -4785,6 +4785,7 @@ fn each_account_event_builds_its_run_error() {
     let error = |event: AccountEvent| serde_json::to_value(event.run_error()).unwrap();
     assert_eq!(
         error(AccountEvent::Refused {
+            pool_reset: None,
             code: "account_pool_exhausted".into(),
             provider_code: "account_limit_exhausted",
             retry_after_secs: Some(120.0),
@@ -4800,6 +4801,7 @@ fn each_account_event_builds_its_run_error() {
     );
     assert_eq!(
         error(AccountEvent::Refused {
+            pool_reset: None,
             code: "account_selection_unavailable".into(),
             provider_code: "account_selection_refused",
             retry_after_secs: Some(30.0),
@@ -4815,6 +4817,7 @@ fn each_account_event_builds_its_run_error() {
     );
     assert_eq!(
         error(AccountEvent::Refused {
+            pool_reset: None,
             code: "route_state_unavailable".into(),
             provider_code: "account_selection_final",
             retry_after_secs: Some(60.0),
@@ -4847,6 +4850,7 @@ fn each_account_event_builds_its_run_error() {
     );
     assert_eq!(
         error(AccountEvent::Refused {
+            pool_reset: None,
             code: "auth_required".into(),
             provider_code: "auth_required",
             retry_after_secs: None,
@@ -4861,6 +4865,7 @@ fn each_account_event_builds_its_run_error() {
     );
     assert_eq!(
         error(AccountEvent::Limit {
+            pool_reset: None,
             resets_at_ms: Some(9_000),
             status: Some(429),
             limit_window: Some("five_hour"),
@@ -4872,6 +4877,7 @@ fn each_account_event_builds_its_run_error() {
     );
     assert_eq!(
         error(AccountEvent::Limit {
+            pool_reset: None,
             resets_at_ms: None,
             status: None,
             limit_window: None,
@@ -5043,6 +5049,7 @@ async fn account_events_build_a_run_error_only_when_they_explain_its_end() {
     assert_eq!(
         relay.account_wait("s", "r"),
         Some(AccountEvent::Refused {
+            pool_reset: None,
             code: "account_pool_exhausted".into(),
             provider_code: "account_limit_exhausted",
             retry_after_secs: Some(9.0),
@@ -5060,6 +5067,7 @@ async fn account_events_build_a_run_error_only_when_they_explain_its_end() {
     assert_eq!(
         relay.account_wait("s", "r"),
         Some(AccountEvent::Refused {
+            pool_reset: None,
             code: "account_hold".into(),
             provider_code: "account_limit_exhausted",
             retry_after_secs: Some(5.0),
@@ -5091,6 +5099,7 @@ async fn account_events_build_a_run_error_only_when_they_explain_its_end() {
     assert_eq!(
         relay.account_wait("s", "r"),
         Some(AccountEvent::Refused {
+            pool_reset: None,
             code: "auth_required".into(),
             provider_code: "auth_required",
             retry_after_secs: None,
@@ -5162,6 +5171,7 @@ async fn a_usage_limit_builds_the_run_error_with_the_time_it_carried() {
     assert_eq!(
         relay.account_wait("s", "r"),
         Some(AccountEvent::Limit {
+            pool_reset: None,
             resets_at_ms: Some(9_000),
             status: Some(429),
             limit_window: Some("five_hour"),
@@ -5175,6 +5185,7 @@ async fn a_usage_limit_builds_the_run_error_with_the_time_it_carried() {
     assert_eq!(
         relay.account_wait("s", "r"),
         Some(AccountEvent::Limit {
+            pool_reset: None,
             resets_at_ms: None,
             status: None,
             limit_window: Some("seven_day"),
@@ -5207,6 +5218,7 @@ async fn a_usage_limit_builds_the_run_error_with_the_time_it_carried() {
     assert_eq!(
         relay.account_wait("s", "r"),
         Some(AccountEvent::Limit {
+            pool_reset: None,
             resets_at_ms: Some(7_000),
             status: Some(429),
             limit_window: Some("credit"),

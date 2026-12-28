@@ -64,7 +64,7 @@ const ADMISSION_ATTEMPT: &str = "routing.admission_attempt";
 
 #[cfg(test)]
 #[path = "tests_routing.rs"]
-mod tests_routing;
+pub(super) mod tests_routing;
 
 impl Runner {
     pub fn routing_relay_snapshot(&self) -> Option<Value> {
@@ -537,7 +537,12 @@ impl Runner {
                 relay.unused(session, ask);
             }
         }
-        if let Some(limit) = limit {
+        if let Some(mut limit) = limit {
+            // The account's own 429 still describes the failure. Only the pool snapshot
+            // comes from the latest unsuccessful request for another account.
+            if let crate::routing::AccountEvent::Limit { pool_reset, .. } = &mut limit {
+                *pool_reset = selection.pool_reset;
+            }
             if matches!(self.admitted_run(session), Ok(Some(current)) if current.run_id == run) {
                 relay.keep_limit(session, &run, limit);
             }

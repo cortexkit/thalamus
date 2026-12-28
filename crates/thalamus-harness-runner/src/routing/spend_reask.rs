@@ -357,6 +357,7 @@ impl Relay {
             }
             if let Some(cause) = placement_changed(code, detail["reason"].as_str()) {
                 let refused = AccountEvent::Refused {
+                    pool_reset: None,
                     code: code.to_owned(),
                     provider_code: run_error_code(code),
                     retry_after_secs: None,
