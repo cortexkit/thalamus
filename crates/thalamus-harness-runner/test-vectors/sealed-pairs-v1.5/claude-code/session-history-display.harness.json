@@ -1,0 +1,487 @@
+{
+  "history_version": 0,
+  "incarnation": "inc_fixture",
+  "messages": [
+    {
+      "mid": "msg_00000000",
+      "ordinal": 1,
+      "row": {
+        "parts": [
+          {
+            "host": true,
+            "part": "0",
+            "text": "A fixture question",
+            "type": "text"
+          },
+          {
+            "media": {
+              "byte_size": 69,
+              "kind": "image",
+              "mime": "image/png",
+              "part": "1",
+              "sha256": "b1ff9c8ea3a780bad09b346c423d2d0e46815926879b18e841d928376a946640",
+              "type": "media_ref"
+            },
+            "part": "1",
+            "type": "file"
+          }
+        ],
+        "role": "user",
+        "text": "A fixture question"
+      },
+      "written_at": 1000
+    },
+    {
+      "mid": "msg_00000001",
+      "ordinal": 2,
+      "row": {
+        "model": "claude-opus-5",
+        "output_refs": {
+          "count": 0,
+          "dialect": "rich-ui/1",
+          "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "mid": "msg_00000001",
+          "set_id": "empty-reply:msg_00000001"
+        },
+        "parts": [
+          {
+            "part": "0",
+            "text": "Checking",
+            "type": "reasoning"
+          },
+          {
+            "part": "1",
+            "text": "## Fixture reply\n\nThe sample **check** passed.",
+            "type": "text"
+          },
+          {
+            "arguments": "{\"sample\":true}",
+            "call_key": "msg_00000001/toolu_1",
+            "finished_at": 1900,
+            "name": "echo",
+            "part": "2",
+            "schema_pin": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "started_at": 1100,
+            "tool_call_id": "toolu_1",
+            "type": "tool_call"
+          }
+        ],
+        "reply_method": "say",
+        "rich_ui": {
+          "catalog_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "dialect": "1.0"
+        },
+        "role": "assistant",
+        "text": "## Fixture reply\n\nThe sample **check** passed."
+      },
+      "written_at": 1001
+    },
+    {
+      "mid": "msg_00000002",
+      "ordinal": 3,
+      "row": {
+        "notices": [
+          {
+            "call_key": "msg_00000001/toolu_1",
+            "delivered_as": "tool_result",
+            "part": 0,
+            "send_id": "fixture-ride",
+            "sender": "fixture-module",
+            "text": "A riding notice"
+          }
+        ],
+        "parts": [
+          {
+            "content": "fixture output",
+            "part": "0",
+            "tool_call_id": "toolu_1",
+            "type": "tool_result"
+          }
+        ],
+        "role": "user",
+        "text": ""
+      },
+      "written_at": 1002
+    },
+    {
+      "mid": "msg_00000003",
+      "ordinal": 4,
+      "row": {
+        "model": "claude-opus-5",
+        "output_refs": {
+          "count": 0,
+          "dialect": "rich-ui/1",
+          "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "mid": "msg_00000003",
+          "set_id": "empty-reply:msg_00000003"
+        },
+        "parts": [
+          {
+            "part": "0",
+            "text": "Checking",
+            "type": "reasoning"
+          },
+          {
+            "part": "1",
+            "text": "## Fixture reply\n\nThe sample **check** passed.",
+            "type": "text"
+          },
+          {
+            "arguments": "{\"sample\":true}",
+            "call_key": "msg_00000003/toolu_3",
+            "name": "structured",
+            "part": "2",
+            "tool_call_id": "toolu_3",
+            "type": "tool_call"
+          }
+        ],
+        "reply_method": "say",
+        "rich_ui": {
+          "catalog_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "dialect": "1.0"
+        },
+        "role": "assistant",
+        "text": "## Fixture reply\n\nThe sample **check** passed."
+      },
+      "written_at": 1003
+    },
+    {
+      "mid": "msg_00000004",
+      "ordinal": 5,
+      "row": {
+        "parts": [
+          {
+            "content": "{\"ok\":true}",
+            "part": "0",
+            "tool_call_id": "toolu_3",
+            "type": "tool_result"
+          }
+        ],
+        "role": "user",
+        "text": ""
+      },
+      "written_at": 1004
+    },
+    {
+      "mid": "msg_00000005",
+      "ordinal": 6,
+      "row": {
+        "model": "claude-opus-5",
+        "output_refs": {
+          "count": 0,
+          "dialect": "rich-ui/1",
+          "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "mid": "msg_00000005",
+          "set_id": "empty-reply:msg_00000005"
+        },
+        "parts": [
+          {
+            "part": "0",
+            "text": "Checking",
+            "type": "reasoning"
+          },
+          {
+            "part": "1",
+            "text": "## Fixture reply\n\nThe sample **check** passed.",
+            "type": "text"
+          },
+          {
+            "arguments": "{\"sample\":true}",
+            "call_key": "msg_00000005/toolu_5",
+            "name": "photo",
+            "part": "2",
+            "tool_call_id": "toolu_5",
+            "type": "tool_call"
+          }
+        ],
+        "reply_method": "say",
+        "rich_ui": {
+          "catalog_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "dialect": "1.0"
+        },
+        "role": "assistant",
+        "text": "## Fixture reply\n\nThe sample **check** passed."
+      },
+      "written_at": 1005
+    },
+    {
+      "mid": "msg_00000006",
+      "ordinal": 7,
+      "row": {
+        "parts": [
+          {
+            "part": "0",
+            "text": "A carrying message with text",
+            "type": "text"
+          },
+          {
+            "content": "fixture photo",
+            "files": [
+              {
+                "media": {
+                  "byte_size": 69,
+                  "kind": "image",
+                  "mime": "image/png",
+                  "sha256": "b1ff9c8ea3a780bad09b346c423d2d0e46815926879b18e841d928376a946640",
+                  "type": "media_ref"
+                }
+              }
+            ],
+            "part": "1",
+            "tool_call_id": "toolu_5",
+            "type": "tool_result"
+          }
+        ],
+        "role": "user",
+        "text": "A carrying message with text"
+      },
+      "written_at": 1006
+    },
+    {
+      "mid": "msg_00000008",
+      "ordinal": 8,
+      "row": {
+        "model": "claude-opus-5",
+        "output_refs": {
+          "count": 0,
+          "dialect": "rich-ui/1",
+          "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "mid": "msg_00000008",
+          "set_id": "empty-reply:msg_00000008"
+        },
+        "parts": [
+          {
+            "part": "0",
+            "text": "Checking",
+            "type": "reasoning"
+          },
+          {
+            "part": "1",
+            "text": "## Fixture reply\n\nThe sample **check** passed.",
+            "type": "text"
+          },
+          {
+            "arguments": "{\"sample\":true}",
+            "call_key": "msg_00000008/toolu_8",
+            "name": "failed",
+            "part": "2",
+            "tool_call_id": "toolu_8",
+            "type": "tool_call"
+          }
+        ],
+        "reply_method": "say",
+        "rich_ui": {
+          "catalog_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "dialect": "1.0"
+        },
+        "role": "assistant",
+        "text": "## Fixture reply\n\nThe sample **check** passed."
+      },
+      "written_at": 1007
+    },
+    {
+      "mid": "msg_00000009",
+      "ordinal": 9,
+      "row": {
+        "parts": [
+          {
+            "content": "fixture failed",
+            "is_error": true,
+            "part": "0",
+            "tool_call_id": "toolu_8",
+            "type": "tool_result"
+          }
+        ],
+        "role": "user",
+        "text": ""
+      },
+      "written_at": 1008
+    },
+    {
+      "mid": "msg_00000010",
+      "ordinal": 10,
+      "row": {
+        "model": "claude-opus-5",
+        "output_refs": {
+          "count": 0,
+          "dialect": "rich-ui/1",
+          "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "mid": "msg_00000010",
+          "set_id": "empty-reply:msg_00000010"
+        },
+        "parts": [
+          {
+            "part": "0",
+            "text": "Checking",
+            "type": "reasoning"
+          },
+          {
+            "part": "1",
+            "text": "## Fixture reply\n\nThe sample **check** passed.",
+            "type": "text"
+          },
+          {
+            "arguments": "{\"sample\":true}",
+            "call_key": "msg_00000010/toolu_10",
+            "name": "denied",
+            "part": "2",
+            "tool_call_id": "toolu_10",
+            "type": "tool_call",
+            "unanswered": "denied"
+          }
+        ],
+        "reply_method": "say",
+        "rich_ui": {
+          "catalog_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "dialect": "1.0"
+        },
+        "role": "assistant",
+        "text": "## Fixture reply\n\nThe sample **check** passed."
+      },
+      "written_at": 1009
+    },
+    {
+      "mid": "msg_00000011",
+      "ordinal": 11,
+      "row": {
+        "parts": [
+          {
+            "content": "fixture denied",
+            "is_error": true,
+            "part": "0",
+            "tool_call_id": "toolu_10",
+            "type": "tool_result"
+          }
+        ],
+        "role": "user",
+        "text": ""
+      },
+      "written_at": 1010
+    },
+    {
+      "mid": "msg_00000012",
+      "ordinal": 12,
+      "row": {
+        "model": "claude-opus-5",
+        "output_refs": {
+          "count": 0,
+          "dialect": "rich-ui/1",
+          "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "mid": "msg_00000012",
+          "set_id": "empty-reply:msg_00000012"
+        },
+        "parts": [
+          {
+            "part": "0",
+            "text": "Checking",
+            "type": "reasoning"
+          },
+          {
+            "part": "1",
+            "text": "## Fixture reply\n\nThe sample **check** passed.",
+            "type": "text"
+          },
+          {
+            "arguments": "{\"sample\":true}",
+            "call_key": "msg_00000012/toolu_12",
+            "name": "say",
+            "part": "2",
+            "tool_call_id": "toolu_12",
+            "type": "tool_call"
+          }
+        ],
+        "reply_method": "say",
+        "rich_ui": {
+          "catalog_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "dialect": "1.0"
+        },
+        "role": "assistant",
+        "text": "## Fixture reply\n\nThe sample **check** passed."
+      },
+      "written_at": 1011
+    },
+    {
+      "mid": "msg_00000013",
+      "ordinal": 13,
+      "row": {
+        "parts": [
+          {
+            "content": "fixture reply shown",
+            "part": "0",
+            "tool_call_id": "toolu_12",
+            "type": "tool_result"
+          }
+        ],
+        "role": "user",
+        "text": ""
+      },
+      "written_at": 1012
+    },
+    {
+      "mid": "msg_00000014",
+      "ordinal": 14,
+      "row": {
+        "model": "claude-opus-5",
+        "output_refs": {
+          "count": 0,
+          "dialect": "rich-ui/1",
+          "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "mid": "msg_00000014",
+          "set_id": "empty-reply:msg_00000014"
+        },
+        "parts": [
+          {
+            "part": "0",
+            "text": "Checking",
+            "type": "reasoning"
+          },
+          {
+            "part": "1",
+            "text": "## Fixture reply\n\nThe sample **check** passed.",
+            "type": "text"
+          },
+          {
+            "arguments": "{\"sample\":true}",
+            "call_key": "msg_00000014/toolu_14",
+            "name": "unanswered",
+            "part": "2",
+            "tool_call_id": "toolu_14",
+            "type": "tool_call"
+          }
+        ],
+        "reply_method": "say",
+        "rich_ui": {
+          "catalog_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "dialect": "1.0"
+        },
+        "role": "assistant",
+        "text": "## Fixture reply\n\nThe sample **check** passed."
+      },
+      "written_at": 1013
+    },
+    {
+      "mid": "fixture-notice",
+      "ordinal": 15,
+      "row": {
+        "keep": true,
+        "notice": true,
+        "parts": [
+          {
+            "part": "0",
+            "text": "A notice from another module",
+            "type": "text"
+          }
+        ],
+        "role": "user",
+        "sender": "fixture-module",
+        "speaks_for": {
+          "agent_id": "fixture-speaker",
+          "name": "Example"
+        },
+        "text": "A notice from another module"
+      },
+      "written_at": 1014
+    }
+  ],
+  "newer": "eyJzZXNzaW9uIjoiY2IyYzU2OGU4Njk1ODE3NjViZTRlYWMxNzQ2YWZjNjMiLCJoaXN0b3J5X3ZlcnNpb24iOjAsImZvcndhcmQiOnRydWUsImF0IjoxNiwiYW5jaG9yIjp7Im9yZGluYWwiOjE1LCJtaWQiOiJmaXh0dXJlLW5vdGljZSIsImRpZ2VzdCI6ImE2MWQwZmZiMGQwMjFhM2ZhNTUzMmVjZGE0ZjY2YjdmODAxMzYwNjVkZjcwZTI4YTg2ZWQ2MDljNWQ5ZGFkNjcifX0"
+}

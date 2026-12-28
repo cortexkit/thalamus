@@ -23,6 +23,7 @@ use thalamus_harness::contract::DeliveryId;
 
 pub(super) mod kept;
 mod moved;
+mod role;
 pub(super) mod sealed;
 
 /// The transport frame limit a complete reply must fit, header included.
@@ -2325,7 +2326,9 @@ impl Runner {
             let mut entry = Entry {
                 ordinal: index as u64,
                 mid: &row.id,
-                role: beside.role.unwrap_or(&row.role),
+                role: beside
+                    .role
+                    .unwrap_or_else(|| role::envelope(&session.harness, &row.role, &message)),
                 time: &row.time,
                 written_at: stored.written_at,
                 delivered_as,
@@ -3496,7 +3499,9 @@ impl Runner {
         let mut entry = Entry {
             ordinal: found.ordinal,
             mid,
-            role: beside.role.unwrap_or(role),
+            role: beside
+                .role
+                .unwrap_or_else(|| role::envelope(&session.harness, role, base)),
             time,
             written_at: found.written_at,
             delivered_as,

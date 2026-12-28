@@ -1,0 +1,449 @@
+{
+  "history_version": 0,
+  "incarnation": "inc_fixture",
+  "messages": [
+    {
+      "mid": "msg_00000000",
+      "ordinal": 1,
+      "row": {
+        "parts": [
+          {
+            "host": true,
+            "part": "m0#0",
+            "text": "A fixture question",
+            "type": "text"
+          },
+          {
+            "media": {
+              "byte_size": 69,
+              "height": 1,
+              "kind": "image",
+              "mime": "image/png",
+              "sha256": "b1ff9c8ea3a780bad09b346c423d2d0e46815926879b18e841d928376a946640",
+              "type": "media_ref",
+              "width": 1
+            },
+            "part": "m0#1",
+            "type": "file"
+          }
+        ],
+        "role": "user",
+        "text": "A fixture question"
+      },
+      "written_at": 1000
+    },
+    {
+      "mid": "msg_00000001",
+      "ordinal": 2,
+      "row": {
+        "model": "anthropic/claude-opus-5",
+        "parts": [
+          {
+            "part": "m1#0",
+            "text": "Checking",
+            "type": "reasoning"
+          },
+          {
+            "part": "m1#1",
+            "text": "## Fixture reply\n\nThe sample **check** passed.",
+            "type": "text"
+          },
+          {
+            "arguments": "{\"sample\":true}",
+            "call_carrier": "thalamus-harness",
+            "call_key": "msg_00000001/toolu_1",
+            "finished_at": 1900,
+            "name": "echo",
+            "part": "m1#2",
+            "schema_pin": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "started_at": 1100,
+            "tool_call_id": "toolu_1",
+            "type": "tool_call"
+          }
+        ],
+        "reply_method": "say",
+        "rich_ui": {
+          "catalog_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "dialect": "1.0"
+        },
+        "role": "assistant",
+        "text": "## Fixture reply\n\nThe sample **check** passed."
+      },
+      "written_at": 1001
+    },
+    {
+      "mid": "msg_00000002",
+      "ordinal": 3,
+      "row": {
+        "notices": [
+          {
+            "call_carrier": "thalamus-harness",
+            "call_key": "msg_00000001/toolu_1",
+            "delivered_as": "tool_result",
+            "part": 0,
+            "send_id": "fixture-ride",
+            "sender": "fixture-module",
+            "text": "A riding notice"
+          }
+        ],
+        "parts": [
+          {
+            "content": "fixture output",
+            "part": "m2#0",
+            "tool_call_id": "toolu_1",
+            "type": "tool_result"
+          }
+        ],
+        "role": "tool",
+        "text": ""
+      },
+      "written_at": 1002
+    },
+    {
+      "mid": "msg_00000003",
+      "ordinal": 4,
+      "row": {
+        "model": "anthropic/claude-opus-5",
+        "parts": [
+          {
+            "part": "m3#0",
+            "text": "Checking",
+            "type": "reasoning"
+          },
+          {
+            "part": "m3#1",
+            "text": "## Fixture reply\n\nThe sample **check** passed.",
+            "type": "text"
+          },
+          {
+            "arguments": "{\"sample\":true}",
+            "call_carrier": "thalamus-harness",
+            "call_key": "msg_00000003/toolu_3",
+            "name": "structured",
+            "part": "m3#2",
+            "tool_call_id": "toolu_3",
+            "type": "tool_call"
+          }
+        ],
+        "reply_method": "say",
+        "rich_ui": {
+          "catalog_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "dialect": "1.0"
+        },
+        "role": "assistant",
+        "text": "## Fixture reply\n\nThe sample **check** passed."
+      },
+      "written_at": 1003
+    },
+    {
+      "mid": "msg_00000004",
+      "ordinal": 5,
+      "row": {
+        "parts": [
+          {
+            "content": "{\"ok\":true}",
+            "part": "m4#0",
+            "tool_call_id": "toolu_3",
+            "type": "tool_result"
+          }
+        ],
+        "role": "tool",
+        "text": ""
+      },
+      "written_at": 1004
+    },
+    {
+      "mid": "msg_00000005",
+      "ordinal": 6,
+      "row": {
+        "model": "anthropic/claude-opus-5",
+        "parts": [
+          {
+            "part": "m5#0",
+            "text": "Checking",
+            "type": "reasoning"
+          },
+          {
+            "part": "m5#1",
+            "text": "## Fixture reply\n\nThe sample **check** passed.",
+            "type": "text"
+          },
+          {
+            "arguments": "{\"sample\":true}",
+            "call_carrier": "thalamus-harness",
+            "call_key": "msg_00000005/toolu_5",
+            "name": "photo",
+            "part": "m5#2",
+            "tool_call_id": "toolu_5",
+            "type": "tool_call"
+          }
+        ],
+        "reply_method": "say",
+        "rich_ui": {
+          "catalog_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "dialect": "1.0"
+        },
+        "role": "assistant",
+        "text": "## Fixture reply\n\nThe sample **check** passed."
+      },
+      "written_at": 1005
+    },
+    {
+      "mid": "msg_00000006",
+      "ordinal": 7,
+      "row": {
+        "parts": [
+          {
+            "part": "m6#0",
+            "text": "A carrying message with text",
+            "type": "text"
+          },
+          {
+            "content": "fixture photo",
+            "files": [
+              {
+                "media": {
+                  "byte_size": 69,
+                  "height": 1,
+                  "kind": "image",
+                  "mime": "image/png",
+                  "sha256": "b1ff9c8ea3a780bad09b346c423d2d0e46815926879b18e841d928376a946640",
+                  "type": "media_ref",
+                  "width": 1
+                }
+              }
+            ],
+            "part": "m6#1",
+            "tool_call_id": "toolu_5",
+            "type": "tool_result"
+          }
+        ],
+        "role": "user",
+        "text": "A carrying message with text"
+      },
+      "written_at": 1006
+    },
+    {
+      "mid": "msg_00000008",
+      "ordinal": 8,
+      "row": {
+        "model": "anthropic/claude-opus-5",
+        "parts": [
+          {
+            "part": "m7#0",
+            "text": "Checking",
+            "type": "reasoning"
+          },
+          {
+            "part": "m7#1",
+            "text": "## Fixture reply\n\nThe sample **check** passed.",
+            "type": "text"
+          },
+          {
+            "arguments": "{\"sample\":true}",
+            "call_carrier": "thalamus-harness",
+            "call_key": "msg_00000008/toolu_8",
+            "name": "failed",
+            "part": "m7#2",
+            "tool_call_id": "toolu_8",
+            "type": "tool_call"
+          }
+        ],
+        "reply_method": "say",
+        "rich_ui": {
+          "catalog_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "dialect": "1.0"
+        },
+        "role": "assistant",
+        "text": "## Fixture reply\n\nThe sample **check** passed."
+      },
+      "written_at": 1008
+    },
+    {
+      "mid": "msg_00000009",
+      "ordinal": 9,
+      "row": {
+        "parts": [
+          {
+            "content": "fixture failed",
+            "is_error": true,
+            "part": "m8#0",
+            "tool_call_id": "toolu_8",
+            "type": "tool_result"
+          }
+        ],
+        "role": "tool",
+        "text": ""
+      },
+      "written_at": 1009
+    },
+    {
+      "mid": "msg_00000010",
+      "ordinal": 10,
+      "row": {
+        "model": "anthropic/claude-opus-5",
+        "parts": [
+          {
+            "part": "m9#0",
+            "text": "Checking",
+            "type": "reasoning"
+          },
+          {
+            "part": "m9#1",
+            "text": "## Fixture reply\n\nThe sample **check** passed.",
+            "type": "text"
+          },
+          {
+            "arguments": "{\"sample\":true}",
+            "call_carrier": "thalamus-harness",
+            "call_key": "msg_00000010/toolu_10",
+            "name": "denied",
+            "part": "m9#2",
+            "tool_call_id": "toolu_10",
+            "type": "tool_call",
+            "unanswered": "denied"
+          }
+        ],
+        "reply_method": "say",
+        "rich_ui": {
+          "catalog_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "dialect": "1.0"
+        },
+        "role": "assistant",
+        "text": "## Fixture reply\n\nThe sample **check** passed."
+      },
+      "written_at": 1010
+    },
+    {
+      "mid": "msg_00000011",
+      "ordinal": 11,
+      "row": {
+        "parts": [
+          {
+            "content": "fixture denied",
+            "is_error": true,
+            "part": "m10#0",
+            "tool_call_id": "toolu_10",
+            "type": "tool_result"
+          }
+        ],
+        "role": "tool",
+        "text": ""
+      },
+      "written_at": 1011
+    },
+    {
+      "mid": "msg_00000012",
+      "ordinal": 12,
+      "row": {
+        "model": "anthropic/claude-opus-5",
+        "parts": [
+          {
+            "part": "m11#0",
+            "text": "Checking",
+            "type": "reasoning"
+          },
+          {
+            "part": "m11#1",
+            "text": "## Fixture reply\n\nThe sample **check** passed.",
+            "type": "text"
+          },
+          {
+            "arguments": "{\"sample\":true}",
+            "call_carrier": "thalamus-harness",
+            "call_key": "msg_00000012/toolu_12",
+            "name": "say",
+            "part": "m11#2",
+            "tool_call_id": "toolu_12",
+            "type": "tool_call"
+          }
+        ],
+        "reply_method": "say",
+        "rich_ui": {
+          "catalog_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "dialect": "1.0"
+        },
+        "role": "assistant",
+        "text": "## Fixture reply\n\nThe sample **check** passed."
+      },
+      "written_at": 1012
+    },
+    {
+      "mid": "msg_00000013",
+      "ordinal": 13,
+      "row": {
+        "parts": [
+          {
+            "content": "fixture reply shown",
+            "part": "m12#0",
+            "tool_call_id": "toolu_12",
+            "type": "tool_result"
+          }
+        ],
+        "role": "tool",
+        "text": ""
+      },
+      "written_at": 1013
+    },
+    {
+      "mid": "msg_00000014",
+      "ordinal": 14,
+      "row": {
+        "model": "anthropic/claude-opus-5",
+        "parts": [
+          {
+            "part": "m13#0",
+            "text": "Checking",
+            "type": "reasoning"
+          },
+          {
+            "part": "m13#1",
+            "text": "## Fixture reply\n\nThe sample **check** passed.",
+            "type": "text"
+          },
+          {
+            "arguments": "{\"sample\":true}",
+            "call_carrier": "thalamus-harness",
+            "call_key": "msg_00000014/toolu_14",
+            "name": "unanswered",
+            "part": "m13#2",
+            "tool_call_id": "toolu_14",
+            "type": "tool_call"
+          }
+        ],
+        "reply_method": "say",
+        "rich_ui": {
+          "catalog_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "dialect": "1.0"
+        },
+        "role": "assistant",
+        "text": "## Fixture reply\n\nThe sample **check** passed."
+      },
+      "written_at": 1014
+    },
+    {
+      "mid": "fixture-notice",
+      "ordinal": 15,
+      "row": {
+        "keep": true,
+        "notice": true,
+        "parts": [
+          {
+            "part": "m14#0",
+            "text": "A notice from another module",
+            "type": "text"
+          }
+        ],
+        "role": "user",
+        "sender": "fixture-module",
+        "speaks_for": {
+          "agent_id": "fixture-speaker",
+          "name": "Example"
+        },
+        "text": "A notice from another module"
+      },
+      "written_at": 1202
+    }
+  ],
+  "newer": "eyJzZXNzaW9uIjoiY2IyYzU2OGU4Njk1ODE3NjViZTRlYWMxNzQ2YWZjNjMiLCJoaXN0b3J5X3ZlcnNpb24iOjAsImZvcndhcmQiOnRydWUsImF0IjoxNiwiYW5jaG9yIjp7Im9yZGluYWwiOjE1LCJtaWQiOiJmaXh0dXJlLW5vdGljZSIsImRpZ2VzdCI6InNlYWxlZCJ9fQ"
+}

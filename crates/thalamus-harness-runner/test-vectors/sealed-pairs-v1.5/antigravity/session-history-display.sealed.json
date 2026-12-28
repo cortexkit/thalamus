@@ -1,0 +1,205 @@
+{
+  "history_version": 0,
+  "incarnation": "inc_fixture",
+  "messages": [
+    {
+      "mid": "step-0",
+      "ordinal": 1,
+      "row": {
+        "parts": [
+          {
+            "part": "m0#0",
+            "text": "A fixture question",
+            "type": "text"
+          },
+          {
+            "media": {
+              "byte_size": 69,
+              "height": 1,
+              "kind": "image",
+              "mime": "image/png",
+              "sha256": "b1ff9c8ea3a780bad09b346c423d2d0e46815926879b18e841d928376a946640",
+              "type": "media_ref",
+              "width": 1
+            },
+            "part": "m0#1",
+            "type": "file"
+          }
+        ],
+        "role": "user",
+        "text": "A fixture question"
+      },
+      "written_at": 500
+    },
+    {
+      "mid": "step-1",
+      "ordinal": 2,
+      "row": {
+        "parts": [
+          {
+            "part": "m1#0",
+            "text": "Checking",
+            "type": "reasoning"
+          },
+          {
+            "arguments": "{\"test\":true}",
+            "call_carrier": "thalamus-harness",
+            "call_key": "step-1/ok",
+            "finished_at": 1900,
+            "name": "echo",
+            "part": "m1#1",
+            "schema_pin": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "started_at": 1100,
+            "tool_call_id": "ok",
+            "type": "tool_call"
+          },
+          {
+            "arguments": "{\"test\":true}",
+            "call_carrier": "thalamus-harness",
+            "call_key": "step-1/json",
+            "name": "echo",
+            "part": "m1#2",
+            "tool_call_id": "json",
+            "type": "tool_call"
+          },
+          {
+            "arguments": "{\"test\":true}",
+            "call_carrier": "thalamus-harness",
+            "call_key": "step-1/denied",
+            "name": "echo",
+            "part": "m1#3",
+            "tool_call_id": "denied",
+            "type": "tool_call"
+          }
+        ],
+        "reply_method": "say",
+        "role": "assistant",
+        "text": ""
+      },
+      "written_at": 501
+    },
+    {
+      "mid": "step-2",
+      "ordinal": 3,
+      "row": {
+        "parts": [
+          {
+            "content": "{\"ok\":true}",
+            "part": "m2#0",
+            "tool_call_id": "json",
+            "type": "tool_result"
+          }
+        ],
+        "role": "tool",
+        "text": ""
+      },
+      "written_at": 502
+    },
+    {
+      "mid": "step-3",
+      "ordinal": 4,
+      "row": {
+        "parts": [
+          {
+            "content": "fixture output",
+            "part": "m3#0",
+            "tool_call_id": "ok",
+            "type": "tool_result"
+          }
+        ],
+        "role": "tool",
+        "text": ""
+      },
+      "written_at": 503
+    },
+    {
+      "mid": "step-4",
+      "ordinal": 5,
+      "row": {
+        "parts": [
+          {
+            "content": "fixture denied",
+            "is_error": true,
+            "part": "m4#0",
+            "tool_call_id": "denied",
+            "type": "tool_result"
+          }
+        ],
+        "role": "tool",
+        "text": ""
+      },
+      "written_at": 504
+    },
+    {
+      "mid": "step-5",
+      "ordinal": 6,
+      "row": {
+        "parts": [
+          {
+            "part": "m5#0",
+            "text": "fixture summary",
+            "type": "text"
+          }
+        ],
+        "role": "system",
+        "text": "fixture summary"
+      },
+      "written_at": 505
+    },
+    {
+      "mid": "step-6",
+      "ordinal": 7,
+      "row": {
+        "parts": [
+          {
+            "part": "m6#0",
+            "text": "fixture follow-up",
+            "type": "text"
+          }
+        ],
+        "role": "user",
+        "text": "fixture follow-up"
+      },
+      "written_at": 506
+    },
+    {
+      "mid": "step-7",
+      "ordinal": 8,
+      "row": {
+        "parts": [
+          {
+            "arguments": "{\"test\":true}",
+            "call_carrier": "thalamus-harness",
+            "call_key": "step-7/unanswered",
+            "name": "echo",
+            "part": "m7#0",
+            "tool_call_id": "unanswered",
+            "type": "tool_call"
+          }
+        ],
+        "reply_method": "say",
+        "role": "assistant",
+        "text": ""
+      },
+      "written_at": 507
+    },
+    {
+      "mid": "step-8",
+      "ordinal": 9,
+      "row": {
+        "parts": [
+          {
+            "part": "m8#0",
+            "text": "A notice from another module",
+            "type": "text"
+          }
+        ],
+        "role": "user",
+        "sender": "fixture-module",
+        "text": "A notice from another module"
+      },
+      "written_at": 1202
+    }
+  ],
+  "newer": "eyJzZXNzaW9uIjoiYzNjNThhZjMxZmFkYzRiYzg4OGFjYTExM2ZiMWRjZGUiLCJoaXN0b3J5X3ZlcnNpb24iOjAsImZvcndhcmQiOnRydWUsImF0IjoxMCwiYW5jaG9yIjp7Im9yZGluYWwiOjksIm1pZCI6InN0ZXAtOCIsImRpZ2VzdCI6InNlYWxlZCJ9fQ"
+}
