@@ -341,8 +341,20 @@ impl PiHeadHost {
         }
         .await;
         if let Err(error) = configured {
+            let lacks_it = matches!(
+                &error,
+                Some(RpcError::Refused {
+                    command: Some("set_model"),
+                    ..
+                })
+            ) && self.surely_lacks(&ready.rpc, model).await;
+            let reason = if lacks_it {
+                "unsupported_model"
+            } else {
+                "pi_model_failed"
+            };
             return Err(pending
-                .fail("pi_model_failed", error.and_then(start_rpc_message))
+                .fail(reason, error.and_then(start_rpc_message))
                 .await);
         }
         let session = SessionId(ready.native_id);

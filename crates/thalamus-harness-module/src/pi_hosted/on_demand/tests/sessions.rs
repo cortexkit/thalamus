@@ -1559,21 +1559,43 @@ async fn pi_session_first_message_is_refused_with_the_project_folder_that_is_not
     rig.close().await;
 }
 
+/// A Pi that lists its models without the one it refuses will refuse it every time, so the
+/// person is told to choose another one. A Pi that lists none may just not know them yet.
+#[tokio::test]
+async fn pi_session_first_message_on_a_model_that_pi_lacks_is_refused_for_good() {
+    let missing = json!({"provider":"mock", "model":"missing"});
+    let refusal = refuse_start_of(
+        &RESPONDING_PI.replace(
+            r#""models":[]"#,
+            r#""models":[{"provider":"mock","id":"stand-in","api":"test"}]"#,
+        ),
+        missing.clone(),
+    )
+    .await;
+    assert_eq!(refusal.code, "model_unknown", "{refusal:?}");
+    let refusal = refuse_start_of(RESPONDING_PI, missing).await;
+    assert_eq!(refusal.code, "transient", "{refusal:?}");
+}
+
 async fn refuse_start(model: Value, thinking_response: Option<&str>) -> Refusal {
-    let rig = SessionRig::new();
-    if let Some(response) = thinking_response {
-        let script = RESPONDING_PI.replace(
+    let script = thinking_response.map_or(RESPONDING_PI.to_owned(), |response| {
+        RESPONDING_PI.replace(
             "      *)\n",
             &format!(
                 "      *'\"type\":\"set_thinking_level\"'*)\n        printf '{response}\\n' \"$id\" \"$command\" ;;\n      *)\n"
             ),
-        );
-        thalamus_harness::test_support::write_executable(
-            &rig.supervisor.settings.hosted.pi,
-            script.as_bytes(),
         )
-        .unwrap();
-    }
+    });
+    refuse_start_of(&script, model).await
+}
+
+async fn refuse_start_of(script: &str, model: Value) -> Refusal {
+    let rig = SessionRig::new();
+    thalamus_harness::test_support::write_executable(
+        &rig.supervisor.settings.hosted.pi,
+        script.as_bytes(),
+    )
+    .unwrap();
     let mut send = rig.send(
         json!({"prompt":"not sent", "send_id":"first", "tools":[], "model":model}),
         None,
@@ -1591,10 +1613,12 @@ async fn refuse_start(model: Value, thinking_response: Option<&str>) -> Refusal 
         .unwrap()
         .unwrap()
         .unwrap_err();
-    assert_eq!(
-        refusal.detail,
-        Some(json!({"host_error":"pi_model_failed"}))
-    );
+    if refusal.code == "transient" {
+        assert_eq!(
+            refusal.detail,
+            Some(json!({"host_error":"pi_model_failed"}))
+        );
+    }
     assert!(!alive(pid));
     assert!(rig.runner.session(&rig.reference).unwrap().is_none());
     assert!(!rig.rpc(&generation, pid).contains("\"type\":\"prompt\""));

@@ -118,6 +118,18 @@ impl PiHeadHost {
         super::pi_model_route(self.catalog.rows.lock().unwrap().as_deref()?, model)
     }
 
+    /// Whether the Pi behind `rpc`, which has just refused `model`, will refuse it every time:
+    /// it lists its models without that one, and so does the list kept of an earlier Pi. A Pi
+    /// that lists none at all, or is learning others, may still get it.
+    pub(super) async fn surely_lacks(&self, rpc: &PiRpc, model: &OpenModel) -> bool {
+        let lacks = |rows: &[Value]| {
+            !rows.is_empty() && pi_model::available(rows, &model.provider, &model.id).is_none()
+        };
+        let listed = rpc.model_roster().await.ok();
+        listed.is_some_and(|roster| roster.while_current(lacks) == Some(true))
+            && self.catalog_route(model).is_none()
+    }
+
     /// The context window and output limit of `model`, `None` when Pi lists no such model or
     /// not both of them.
     pub(crate) fn catalog_limits(
