@@ -50,6 +50,8 @@ use {
 };
 
 #[cfg(test)]
+pub(crate) mod model_change_samples;
+#[cfg(test)]
 pub(crate) mod output_ref_samples;
 #[cfg(test)]
 pub(crate) mod stopped_usage_samples;

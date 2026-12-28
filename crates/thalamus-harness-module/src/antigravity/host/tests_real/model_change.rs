@@ -41,6 +41,8 @@ async fn change_in_a_turn(rig: &Rig, module: &Module, prompt: &str, next: (&str,
         .await;
     rig.held().await;
     let (selection, plan) = on(next.0, next.1);
+    let samples =
+        crate::runner::model_change_samples::Samples::begin(&module.runner, &binding).await;
     let costs = module
         .call(
             &binding,
@@ -70,8 +72,15 @@ async fn change_in_a_turn(rig: &Rig, module: &Module, prompt: &str, next: (&str,
     })
     .await
     .expect("the model was never offered");
+    if let Some(samples) = &samples {
+        samples.waiting(&module.runner, &costs, &run).await;
+    }
     std::fs::write(rig.out.join("release"), "").unwrap();
-    settle(&module.runner, &binding, &run, 60).await
+    let status = settle(&module.runner, &binding, &run, 60).await;
+    if let Some(samples) = samples {
+        samples.ended(&module.runner, &run).await;
+    }
+    status
 }
 
 fn events(rig: &Rig, module: &Module) -> Vec<Value> {
