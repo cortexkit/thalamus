@@ -92,14 +92,19 @@ impl Runner {
         if self.stops_everything(session_ref) {
             return Ok(false);
         }
-        // A plan-paused run still owns its turn even if the host looks idle. Don't check or
-        // offer the next prompt until that run resumes and ends.
+        // The host can report idle before the retry's refusal is attributed. Keep the
+        // next start out until the run ends, but allow a steer to join a resumed turn.
         if self.takes_plan_pauses()
             && self.store.snapshot(session_ref, |tx| {
                 Ok(tx
                     .live_runs_on::<super::read::RunMeta>(&session.lineage)?
                     .iter()
-                    .any(|run| run.plan_pause().is_some()))
+                    .any(|run| {
+                        run.plan_pause().is_some()
+                            || (run.state == "active"
+                                && run.restart.as_ref().and_then(|r| r.plan()).is_some()
+                                && run.run_id != send.run_id)
+                    }))
             })?
         {
             return Ok(false);

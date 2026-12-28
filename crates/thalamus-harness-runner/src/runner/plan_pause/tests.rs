@@ -507,6 +507,45 @@ async fn plan_pause_can_be_cancelled_before_the_reset() {
 }
 
 #[tokio::test]
+async fn plan_pause_owns_the_idle_boundary_until_the_retry_settles() {
+    let mut rig = Rig::new(true).await;
+    rig.binding.stamp.as_mut().unwrap().kind = subc_protocol::scope::ScopeKind::Head;
+    rig.f.host.held.store(true, SeqCst);
+    rig.says(json!({"blocked":false}));
+    rig.fail("failure", Some(RESET)).await;
+    rig.call(
+        "session.send",
+        json!({"send_id":"next", "prompt":"next", "delivery":["idle_start"]}),
+    )
+    .await;
+    rig.f.handover_finished(&rig.session).await;
+    let offers = rig.f.host.delivery_offers.load(SeqCst);
+    assert_eq!(rig.status().await["state"], "paused");
+    rig.at(RESET).await;
+    assert_eq!(rig.offers(), 1);
+    assert_eq!(
+        rig.f.host.delivery_offers.load(SeqCst),
+        offers,
+        "during restart"
+    );
+    let active = rig.status().await;
+    assert_eq!(active["state"], "active", "{active}");
+    // The host now reports idle and a second refusal in the same observation.
+    // Starting the next turn first would give its account request the refusal.
+    rig.fail("refused-again", Some(RESET + MINUTE)).await;
+    let state = rig.status().await;
+    assert_eq!(state["state"], "paused", "{state}");
+    assert_eq!(rig.f.host.delivery_offers.load(SeqCst), offers, "{state}");
+    rig.at(RESET + 5 * MINUTE).await;
+    assert_eq!(rig.offers(), 2);
+    rig.f.host.answer(&rig.f.host.only(), "finished");
+    rig.f.observe(&rig.session).await;
+    assert_eq!(rig.status().await["state"], "completed");
+    rig.f.observe(&rig.session).await;
+    assert_eq!(rig.f.host.delivery_offers.load(SeqCst), offers + 1);
+}
+
+#[tokio::test]
 async fn plan_pause_queues_a_same_model_message_but_a_new_model_ends_the_wait() {
     let rig = Rig::new(true).await;
     rig.fail("failure", Some(RESET)).await;
