@@ -629,7 +629,7 @@ export function createClient(link: Link, fetchImpl: typeof fetch = fetch, {
     const step = path === "/oc2/surface" && fields?.step === true;
     // The provider request waits behind an account choice, so its caller's deadline bounds
     // all of it. A report waits an outage out like most routes.
-    const budget = path === "/oc2/routing" && fields?.op === "account_for" ? now() + ms : undefined;
+    const budget = path === "/oc2/routing" && (fields?.op === "account_for" || fields?.op === "continue_billing") ? now() + ms : undefined;
     // A media ask (media.ts) is a second exchange about the request the last step
     // answered: it leaves that step's run key in place, so a refusal that follows still
     // names the run whose request it refuses.

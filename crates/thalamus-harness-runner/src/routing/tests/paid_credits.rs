@@ -45,6 +45,7 @@ async fn offer(relay: &Arc<Relay>, old: &Selection) -> Selection {
             Continuation {
                 after: Some(prior),
                 exhausted: Some(&proof),
+                billing_request: None,
             },
             false,
             tokio::time::Instant::now() + TIMEOUT,

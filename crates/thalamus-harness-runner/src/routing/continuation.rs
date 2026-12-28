@@ -16,6 +16,7 @@ pub(super) fn takes_card(names: &BTreeSet<String>) -> bool {
 pub(crate) struct Continuation<'a> {
     pub after: Option<&'a str>,
     pub exhausted: Option<&'a Value>,
+    pub billing_request: Option<&'a str>,
 }
 
 impl Relay {
@@ -37,7 +38,35 @@ impl Relay {
         deadline: Instant,
         now: impl Fn() -> u64,
     ) -> Option<Selection> {
-        if let (Some(after), Some(proof)) = (continuation.after, continuation.exhausted) {
+        let billing = if continuation.after.is_none() && continuation.billing_request.is_some() {
+            // After a timed wait the program starts the step again. It no longer holds
+            // the refusal, so only the admission's saved evidence can authorize it.
+            Some(self.resume_empty_key(session, run, continuation.billing_request?)?)
+        } else if let Some(next) = continuation.billing_request {
+            let after = continuation.after?.to_owned();
+            let mut proof = continuation.exhausted?.clone();
+            proof["model"] = json!(model);
+            proof["provider"] = json!(provider);
+            let (relay, session, run, next, at) = (
+                self.clone(),
+                session.to_owned(),
+                run.to_owned(),
+                next.to_owned(),
+                now(),
+            );
+            Some(
+                tokio::task::spawn_blocking(move || {
+                    relay.record_empty_key(&session, &run, &after, &next, &proof, at)
+                })
+                .await
+                .ok()??,
+            )
+        } else {
+            None
+        };
+        if let (None, Some(after), Some(proof)) =
+            (&billing, continuation.after, continuation.exhausted)
+        {
             if self
                 .take_continuation_proof(session, run, after, proof, deadline)
                 .await
@@ -52,6 +81,11 @@ impl Relay {
         }
         let (previous, exhausted) =
             self.exhausted_account(session, run, provider, model, continuation.after)?;
+        if (exhausted.limit_window == cortexkit_role_routing::account_continue::BILLING_EXHAUSTED)
+            != billing.is_some()
+        {
+            return None;
+        }
         // Returning None asks for a fresh admission. That is not a substitute
         // for continuing a paid request under its original spending policy.
         let decline = || {
@@ -67,7 +101,7 @@ impl Relay {
         if module != previous.module {
             return if refuses_limit { decline() } else { None };
         }
-        if refuses_limit {
+        if refuses_limit || billing.is_some() {
             let bound = deadline.min(Instant::now() + WARM_HINT_WAIT);
             capabilities = tokio::time::timeout_at(bound, self.provider.card_capabilities(&module))
                 .await
@@ -84,6 +118,9 @@ impl Relay {
                 .flatten();
         }
         let capabilities = capabilities.filter(|caps| caps.contains(ACCOUNT_CONTINUE))?;
+        if billing.is_some() && !super::prepaid::supported(&capabilities) {
+            return None;
+        }
         let no_card = refuses_limit && takes_card(&capabilities);
         if refuses_limit && !no_card && previous.account.paid_by_use() {
             return decline();
@@ -101,7 +138,10 @@ impl Relay {
             session,
             previous_decision,
             exhausted,
-            uuid::Uuid::new_v4().to_string(),
+            billing
+                .as_ref()
+                .map(|stop| stop.selection_id.clone())
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
         );
         question.head_turn = head_scope && capabilities.contains(ACCOUNT_HEAD_TURN);
         if no_card {
@@ -215,6 +255,20 @@ impl Relay {
                         selection
                     }
                     Ok(ContinueAnswer::Hold(hold)) => {
+                        if billing.is_some()
+                            && hold.routing_code != cortexkit_role_budget::SPEND_LIMIT_REACHED
+                        {
+                            return Some(match hold.until_ms {
+                                Some(until) => {
+                                    let mut selection = denied(hold.routing_code, &hold.detail);
+                                    selection.billing_hold_until = Some(until);
+                                    selection.resets_at_ms = Some(until);
+                                    selection.capacity = None;
+                                    selection
+                                }
+                                None => super::prepaid::ended(),
+                            });
+                        }
                         let saved_reset = waits_for_saved_reset(&hold.detail);
                         let mut selection = denied(hold.routing_code, &hold.detail);
                         // A continuation hold carries its snapshot beside `until_ms`, not in detail.
@@ -234,6 +288,7 @@ impl Relay {
                         }
                         selection
                     }
+                    Ok(ContinueAnswer::Refuse(_)) if billing.is_some() => super::prepaid::ended(),
                     Ok(ContinueAnswer::Refuse(refused)) => {
                         denied(refused.routing_code, &refused.detail)
                     }
@@ -383,6 +438,9 @@ impl Relay {
             || offer.credential_id.is_empty()
             || offer.decision_id.is_empty()
             || same_account != same_credential
+            || (same_account
+                && question.exhausted.limit_window
+                    == cortexkit_role_routing::account_continue::BILLING_EXHAUSTED)
             || candidates
                 .filter(|view| !view.is_null())
                 .is_some_and(|view| {
@@ -511,6 +569,7 @@ impl Relay {
         record.held.retain(|a| a.id != previous.id);
         record.held.push(previous.clone());
         record.exhausted = None;
+        record.prepaid = None;
         if reopened {
             let route = request_reports::Route::from(&previous);
             if record.limit_event.as_ref() == Some(&route) {

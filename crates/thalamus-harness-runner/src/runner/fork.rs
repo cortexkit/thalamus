@@ -835,6 +835,7 @@ pub fn fork_answer_row(fork: &ForkRecord, bill: ForkBill<'_>) -> crate::payer::r
         cache: None,
         cache_chain: None,
         fallback: None,
+        billing_exhausted: false,
         gateway_run: None,
     };
     Row::row_less(&report, bill.harness, &fork.child, kinds::FORK_ANSWER)

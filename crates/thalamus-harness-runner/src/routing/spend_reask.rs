@@ -12,15 +12,17 @@ pub(super) async fn call_account(
 ) -> Result<Value, CallFailure> {
     // A repeat may reach a different version of Routing. Never strip the card
     // policy from the saved question or send it to a router that cannot read it.
-    if params["mode"] == "continue"
-        && params["card"] == "never"
-        && !provider
+    let billing = params["exhausted"]["limit_window"] == "billing_exhausted";
+    if params["mode"] == "continue" && (params["card"] == "never" || billing) {
+        let names = provider
             .card_capabilities(module)
             .await
-            .as_ref()
-            .is_some_and(continuation::takes_card)
-    {
-        return Err(CallFailure::Unreachable);
+            .ok_or(CallFailure::Unreachable)?;
+        if (params["card"] == "never" && !continuation::takes_card(&names))
+            || (billing && !prepaid::supported(&names))
+        {
+            return Err(CallFailure::Unreachable);
+        }
     }
     if let Some((scope, epochs)) = scope.zip(provider.scope_epochs()) {
         epochs
@@ -337,9 +339,12 @@ impl Relay {
         let deadline = tokio::time::Instant::now() + TIMEOUT;
         let answer = tokio::time::timeout_at(deadline, async {
             let module = self.provider.discover().await.ok()?;
-            if continuation.is_some() && repeated["card"] == "never" {
+            let billing = repeated["exhausted"]["limit_window"] == "billing_exhausted";
+            if continuation.is_some() && (repeated["card"] == "never" || billing) {
                 let names = self.provider.card_capabilities(&module).await?;
-                if !continuation::takes_card(&names) {
+                if (repeated["card"] == "never" && !continuation::takes_card(&names))
+                    || (billing && !prepaid::supported(&names))
+                {
                     // The run was waiting for spending to be checked, but the
                     // replacement router cannot continue it without a card.
                     // Its saved question still names the account's own limit.
@@ -538,6 +543,7 @@ impl Relay {
             record.held.retain(|held| held.id != admitted.id);
             record.held.push(admitted.clone());
             record.exhausted = None;
+            record.prepaid = None;
             self.latest
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -553,6 +559,9 @@ impl Relay {
 
 fn original_limit(question: &Value) -> Box<cortexkit_role_llm_runner::run::RunError> {
     let evidence = &question["exhausted"];
+    if evidence["limit_window"] == "billing_exhausted" {
+        return Box::new(prepaid::empty_balance());
+    }
     let limit_window = ["five_hour", "seven_day", "credit"]
         .into_iter()
         .find(|window| evidence["limit_window"] == *window);

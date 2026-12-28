@@ -36,6 +36,10 @@ pub(super) struct PlanPause {
 }
 
 impl PlanPause {
+    pub(super) fn recheck_number(&self) -> u32 {
+        self.tries
+    }
+
     pub(super) fn new(error: &Value, now: u64, previous: Option<&Self>) -> Self {
         let next_ms = error["resets_at_ms"].as_u64().or_else(|| {
             let secs = error["retry_after_secs"].as_f64().filter(|s| *s >= 0.0)?;
@@ -328,6 +332,17 @@ impl Runner {
             return None;
         }
         let error = run.error.as_mut()?;
+        if relay.stopped_on_empty_key(reference, &run.run_id)
+            && !matches!(
+                relay.account_wait(reference, &run.run_id),
+                Some(crate::routing::AccountEvent::Limit { .. })
+            )
+            && error["provider_code"] != cortexkit_role_budget::SPEND_LIMIT_REACHED
+        {
+            return run
+                .error
+                .replace(json!(crate::routing::prepaid::empty_balance()));
+        }
         // Somebody who saved a key has nothing to sign in to again.
         if crate::routing::refuses_credential(error)
             && error["cause"].is_null()

@@ -166,6 +166,10 @@ pub struct ModelUsage {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Report {
     pub attempt_id: String,
+    /// The sign-in plugin saw an empty balance before any reply. This attempt
+    /// has no transcript row, even when another key answers the same request.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) billing_exhausted: bool,
     /// The plugin's request kind, as it sent it.
     pub request_kind: String,
     /// The vault record id of the login the request went out on.
@@ -369,6 +373,7 @@ impl Report {
             let refused = fallback["role"] == "refused";
             let mut parsed = Report {
                 attempt_id,
+                billing_exhausted: report["billing_exhausted"] == true,
                 request_kind: text(names::REQUEST_KIND)?,
                 credential_id: text(names::CREDENTIAL_ID)?,
                 paid_credits: report["paid_credits"] == true,
@@ -420,6 +425,15 @@ impl Report {
     /// doesn't know, which no payer row may carry.
     pub fn class(&self) -> Option<Class> {
         Some(match self.request_kind.as_str() {
+            names::PRIMARY
+                if self.billing_exhausted
+                    && self.outcome == names::FAILED
+                    && self.status == Some(402)
+                    && self.usage.is_none()
+                    && self.usage_by_model.is_none() =>
+            {
+                Class::RowLess(kinds::FAILED_BEFORE_ROW)
+            }
             names::PRIMARY => Class::Primary,
             names::TITLE => Class::RowLess(kinds::TITLE),
             // Hook-kind compaction, told apart from an agent named `compaction`, whose

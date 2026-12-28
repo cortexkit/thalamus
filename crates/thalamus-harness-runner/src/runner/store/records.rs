@@ -728,7 +728,22 @@ impl Tx<'_> {
     }
 
     /// Release admissions after the pause commits, without recording a run ending.
-    pub(crate) fn plan_pause_for_routing(&self, id: &str, now: u64, error: Option<Value>) {
+    pub(crate) fn plan_pause_for_routing(
+        &self,
+        id: &str,
+        now: u64,
+        error: Option<Value>,
+    ) -> rusqlite::Result<()> {
+        // A prepaid continuation is a question about this very admission. Releasing it
+        // at the pause would make the retry request a second reservation.
+        if self.tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM harness_runner_routing_admissions
+            WHERE session_ref=?1 AND run_id=?2 AND json_extract(account,'$.prepaid') IS NOT NULL)",
+            rusqlite::params![self.session_ref, id],
+            |row| row.get::<_, bool>(0),
+        )? {
+            return Ok(());
+        }
         self.finished_runs.borrow_mut().insert(
             id.to_owned(),
             crate::routing::RunEnd {
@@ -737,6 +752,7 @@ impl Tx<'_> {
                 ended_at_ms: Some(now),
             },
         );
+        Ok(())
     }
 
     pub fn put_run_state(&self, id: &str, run: &crate::runner::RunRecord) -> rusqlite::Result<()> {

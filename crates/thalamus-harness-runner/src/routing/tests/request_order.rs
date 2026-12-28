@@ -145,7 +145,11 @@ async fn follow(
             false,
             None,
             None,
-            Continuation { after, exhausted },
+            Continuation {
+                after,
+                exhausted,
+                billing_request: None,
+            },
             false,
             tokio::time::Instant::now() + TIMEOUT,
             || 500,

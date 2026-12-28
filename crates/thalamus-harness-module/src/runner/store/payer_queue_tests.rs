@@ -1135,6 +1135,57 @@ fn opencode_a_zero_count_normal_reply_cannot_take_a_refused_report() {
     );
 }
 
+#[test]
+fn a_balance_refusal_keeps_its_own_key_before_or_after_the_successful_reply() {
+    for harness in ["pi", "opencode2"] {
+        for order in [[0, 1, 2], [1, 0, 2], [1, 2, 0]] {
+            let rig = rig();
+            rig.session("chat", harness, "synthetic");
+            let mut first = json!({"kind":"billing","attempt_id":"attempt-a","request_kind":"primary",
+                "credential_id":"key-a","account_id":"a","provider":"deepseek","model":"example",
+                "outcome":"failed","status":402,"billing_exhausted":true});
+            let mut second = json!({"kind":"billing","attempt_id":"attempt-b","request_kind":"primary",
+                "credential_id":"key-b","account_id":"b","provider":"deepseek","model":"example",
+                "outcome":"completed","status":200,"usage":{"input":5,"output":6}});
+            let (mid, reply) = if harness == "pi" {
+                second["provider_response_id"] = json!("msg_b");
+                let mut reply = pi_row("msg_b");
+                reply["message"]["provider"] = json!("deepseek");
+                reply["message"]["model"] = json!("example");
+                ("e1", reply)
+            } else {
+                first["attempt"] = json!(1);
+                second["attempt"] = json!(2);
+                ("msg_b", opencode2_row(5, 6))
+            };
+            for event in order {
+                match event {
+                    0 => rig.report("chat", first.clone()),
+                    1 => rig.report("chat", second.clone()),
+                    _ => rig.stored("chat", mid, reply.clone()),
+                }
+            }
+            let mut rows = rig.outbox();
+            rows.sort_by(|a, b| a.attempt_id.cmp(&b.attempt_id));
+            assert_eq!(rows.len(), 2, "{harness} {order:?}: {rows:?}");
+            assert_eq!(rows[0].auth_selection, "key-a");
+            assert_eq!(rows[0].request_kind, "failed_before_row");
+            assert!(rows[0].step_ref.is_none());
+            assert_eq!(rows[1].auth_selection, "key-b");
+            assert_eq!(rows[1].request_kind, "main");
+            assert_eq!(
+                rows[1].step_ref,
+                Some(if harness == "pi" {
+                    pi_step_ref(&reply)
+                } else {
+                    mid.into()
+                })
+            );
+            assert!(rig.queued("chat").is_empty());
+        }
+    }
+}
+
 /// On Pi the report and its row are tied by the provider's response id, whichever comes
 /// first. A report that comes after its row still gets the row's key.
 #[test]

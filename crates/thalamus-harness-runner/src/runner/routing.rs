@@ -154,7 +154,24 @@ impl Runner {
             return Ok(json!({"choice": null}));
         }
         let choice = match value["op"].as_str() {
-            Some("account_for") => {
+            Some("account_for" | "continue_billing") => {
+                let billing = value["op"] == "continue_billing";
+                let id = crate::routing::request_reports::request_id;
+                let account_request_id = id(&value["account_request_id"]);
+                let opted_in = value["account_continue_billing"] == true
+                    && value["refusals"] == true
+                    && value["step"] == "main"
+                    && account_request_id.is_some()
+                    && value.get("warm_credential").is_none();
+                if billing != (value["exhausted"]["limit_window"] == "billing_exhausted")
+                    || (billing
+                        && (!opted_in
+                            || value["mode"] != "continue"
+                            || id(&value["after"]).is_none()
+                            || !value["candidates"]["accounts"].is_array()))
+                {
+                    return Ok(json!({"choice":null}));
+                }
                 // Seconds, as the auth plugin computed them. A value that isn't a
                 // whole number of seconds is left out, so routing keeps its default.
                 let hold_wait_max_s = match value.get("hold_wait_max_s") {
@@ -184,7 +201,6 @@ impl Runner {
                 // The plugin's own deadline for this ask, in milliseconds: routing is
                 // waited for a little less, so the plugin hears the answer before it gives up.
                 let reply_wait = crate::routing::plugin_reply_wait(value["deadline_ms"].as_u64());
-                let id = crate::routing::request_reports::request_id;
                 let selection = self
                     .admit_selection(
                         session,
@@ -200,6 +216,7 @@ impl Runner {
                             continuation: (value["mode"] == "continue").then(|| Continuation {
                                 after: id(&value["after"]),
                                 exhausted: value.get("exhausted"),
+                                billing_request: account_request_id.filter(|_| billing),
                             }),
                         },
                         waits_for_capacity,
@@ -243,6 +260,26 @@ impl Runner {
                 {
                     reply["refused"] = refused;
                 } else if let Some(ask) = selection.admission_id {
+                    if opted_in && matches!(selection.admission, Admission::Chosen(_)) {
+                        let confirmed = account_request_id.is_some_and(|request| {
+                            self.store
+                                .routing
+                                .read()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .as_ref()
+                                .is_some_and(|relay| relay.offers_billing(session, request, &ask))
+                        });
+                        if confirmed {
+                            reply["choice"]["account_continue_billing"] = json!(true);
+                            reply["choice"]["admission_id"] = json!(ask);
+                        }
+                        if billing {
+                            if !confirmed || value["exhausted"]["admission_id"] != ask {
+                                return Ok(json!({"choice":null}));
+                            }
+                            reply["choice"]["continued_from"] = json!(ask);
+                        }
+                    }
                     if let (true, Admission::Chosen(account), Some(model)) = (
                         value["provider"] == crate::routing::OPENCODE_GO,
                         &selection.admission,
@@ -858,6 +895,32 @@ impl Runner {
             model_trial: trial.is_some(),
         };
         let protected_side = fence.side && fence.held;
+        let generation;
+        let mut continuation = continuation;
+        if continuation.is_none()
+            && spend_ask == SpendAsk::Main
+            && relay.stopped_on_empty_key(session, &run.run_id)
+        {
+            generation = run
+                .restart
+                .as_ref()
+                .and_then(|r| r.plan())
+                .filter(|p| p.going_on)
+                .map(|p| p.recheck_number().to_string())
+                .unwrap_or_default();
+            continuation = Some(Continuation {
+                after: None,
+                exhausted: None,
+                billing_request: Some(&generation),
+            });
+        }
+        let billing = continuation.is_some_and(|c| c.billing_request.is_some());
+        if billing && (trial.is_some() || grant.is_some() || spend_ask != SpendAsk::Main) {
+            return Selection::of(Admission::Unavailable("stale_continuation"));
+        }
+        if !billing && !fence.side && relay.stopped_on_empty_key(session, &run.run_id) {
+            return Selection::of(Admission::Unavailable("billing_exhausted"));
+        }
         let ask = |deadline| async move {
             if let Some(change) = trial {
                 if let Some(answer) = self
@@ -937,6 +1000,9 @@ impl Runner {
             };
             let selection = match (continuation, request_id) {
                 (Some(selection), _) => selection,
+                (None, _) if billing => {
+                    return Selection::of(Admission::Unavailable("billing_exhausted"))
+                }
                 (None, Some(request_id)) => {
                     self.select_derived(
                         relay,
@@ -1141,13 +1207,26 @@ impl Runner {
         // Noted before the run is read again below: a run that ended meanwhile is
         // released there, which drops the note with it.
         let withheld = withholds(&selection);
-        relay.note_selection(
-            session,
-            &run.run_id,
-            &selection,
-            withheld,
-            waits_for_capacity,
-        );
+        if let Some(until) = selection.billing_hold_until {
+            relay.keep_limit(
+                session,
+                &run.run_id,
+                crate::routing::AccountEvent::Limit {
+                    limit_window: None,
+                    resets_at_ms: Some(until),
+                    status: None,
+                    pool_reset: selection.pool_reset.clone(),
+                },
+            );
+        } else {
+            relay.note_selection(
+                session,
+                &run.run_id,
+                &selection,
+                withheld,
+                waits_for_capacity,
+            );
+        }
         // A run may end while the provider answers. Never leave that late admission
         // pinned, or offer it to a host whose run has ended.
         match self
@@ -1419,8 +1498,8 @@ impl Runner {
                     deadline,
                 );
                 let Some(extras) = extras.await else {
-                    // This attempt has not been sent. Let a retry learn the policy
-                    // instead of freezing a question without `card: never`.
+                    // This attempt has not been sent. Do not save a question for replay
+                    // until we know whether the router can suppress approval cards.
                     return crate::routing::Selection::of(Admission::Unavailable("routing_away"));
                 };
                 (hint, Some(extras))

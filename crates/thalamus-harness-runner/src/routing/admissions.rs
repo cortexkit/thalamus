@@ -15,6 +15,7 @@ pub(super) struct RunAdmissions {
     pub reusable: BTreeMap<(String, String), String>,
     /// Evidence from a quota report matched to the account routing admitted.
     pub exhausted: Option<(String, ExhaustedAccount)>,
+    pub prepaid: Option<super::prepaid::Stop>,
     pub limit_event: Option<Route>,
 }
 
@@ -38,6 +39,8 @@ struct StoredChoice {
     decision_id: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     side: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prepaid: Option<super::prepaid::Stop>,
 }
 
 fn encode_account(admission: &Admitted) -> rusqlite::Result<String> {
@@ -48,6 +51,7 @@ fn encode_account(admission: &Admitted) -> rusqlite::Result<String> {
         },
         decision_id: admission.decision_id.clone(),
         side: admission.side,
+        prepaid: None,
     })
     .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
 }
@@ -112,7 +116,7 @@ impl OpenAdmissions {
                 let key = (session.clone(), admitted.run.clone());
                 if row.get::<_, Option<bool>>(10)?.unwrap_or(false) {
                     open.ended.insert(key.clone());
-                } else if row.get::<_, bool>(11)? {
+                } else if row.get::<_, bool>(11)? && account.prepaid.is_none() {
                     let error: Option<String> = row.get(12)?;
                     open.paused.insert(
                         key.clone(),
@@ -132,8 +136,21 @@ impl OpenAdmissions {
                 if row.get::<_, bool>(9)? {
                     open.limited.insert(admitted.id.clone());
                 }
-                open.by_run.entry(key).or_default().held.push(admitted);
+                let record = open.by_run.entry(key).or_default();
+                if let Some(stop) = account.prepaid {
+                    record.exhausted = Some((admitted.id.clone(), stop.exhausted.clone()));
+                    record.prepaid = Some(stop);
+                }
+                record.held.push(admitted);
             }
+            // Waiting for another key after a credit refusal keeps the original
+            // admission. Recovering a different admission must not release it.
+            open.paused.retain(|key, _| {
+                !open
+                    .by_run
+                    .get(key)
+                    .is_some_and(|run| run.prepaid.is_some())
+            });
             Ok(open)
         })?)
     }
@@ -146,6 +163,7 @@ pub(super) enum Change<'a> {
     Finish(&'a Admitted),
     FinishMany(&'a [Admitted]),
     Limited(&'a Admitted),
+    Empty(&'a Admitted, &'a super::prepaid::Stop),
 }
 
 impl Change<'_> {
@@ -203,6 +221,30 @@ impl Change<'_> {
             Self::FinishMany(admissions) => {
                 for admission in admissions {
                     Self::Finish(admission).apply(tx, None)?;
+                }
+            }
+            Self::Empty(admission, stop) => {
+                // A continuation replaces the account in this row, clearing the stop. Until
+                // then even a restart between the observation and the offer keeps the proof.
+                let stopped = serde_json::to_string(stop)
+                    .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+                let changed = tx.execute(
+                    "UPDATE harness_runner_routing_admissions
+                     SET account=json_set(account,'$.prepaid',json(?1)),limited=1
+                     WHERE module=?2 AND admission_id=?3 AND run_id=?4
+                       AND json_extract(account,'$.credential_id')=?5
+                       AND json_extract(account,'$.decision_id')=?6",
+                    params![
+                        stopped,
+                        admission.module,
+                        admission.id,
+                        admission.run,
+                        admission.account.credential_id,
+                        admission.decision_id
+                    ],
+                )?;
+                if changed != 1 {
+                    return Err(rusqlite::Error::QueryReturnedNoRows);
                 }
             }
             Self::Limited(admission) => {

@@ -36,6 +36,7 @@ mod model_retirement;
 pub(crate) use model_retirement::OPENCODE_GO;
 pub(crate) mod outbox;
 mod plan_block;
+pub(crate) mod prepaid;
 pub(crate) mod request_reports;
 mod runless;
 mod spend_reask;
@@ -853,6 +854,7 @@ enum AccountForError {
 /// refused (a hold's `account_hold` included), with the times its refusal named.
 pub struct Selection {
     pub admission: Admission,
+    pub(crate) billing_hold_until: Option<u64>,
     pub admission_id: Option<String>,
     pub tier_chosen: Option<cortexkit_role_llm_runner::service_tier::ServiceTier>,
     pub(crate) model_offer_limits: Option<crate::runner::run_params::RoutedLimits>,
@@ -1147,6 +1149,7 @@ impl Selection {
     pub(crate) fn of(admission: Admission) -> Self {
         Self {
             admission,
+            billing_hold_until: None,
             admission_id: None,
             model_offer_limits: None,
             model_offer_hold: None,
@@ -1202,6 +1205,9 @@ impl Selection {
     }
 
     fn provider_code(&self, code: &str, waits_for_capacity: bool) -> &'static str {
+        if self.billing_hold_until.is_some() {
+            return cortexkit_role_llm_runner::errors::provider_codes::ACCOUNT_LIMIT_EXHAUSTED;
+        }
         if waits_for_capacity && matches!(self.capacity, Some(CapacityRefusal::MissingReset)) {
             cortexkit_role_llm_runner::errors::ACCOUNT_SELECTION_REFUSED
         } else {
@@ -3453,6 +3459,7 @@ impl Relay {
         }
         Selection {
             admission,
+            billing_hold_until: None,
             admission_id: recorded_id,
             tier_chosen,
             model_offer_limits,
@@ -4492,7 +4499,7 @@ impl Relay {
             {
                 tracing::info!(target: "routing", session_ref = session, run_id = run, provider = %last.provider, "the ending 429 was not reported by the host; backing off the account");
                 ending = Some(("transient_backoff", json!({"retry_at_ms": retry_at_ms})));
-            } else if end.credential_refused() {
+            } else if !limit_reported && end.credential_refused() {
                 match last.account.method.as_deref() {
                     Some(method) if REFUSABLE_METHODS.contains(&method) => {
                         ending = Some(("credential_refused", json!({})));

@@ -52,7 +52,7 @@ export const MAX_DEADLINE_MS = 2000;
 // `account_selection_refused` (routing code `account_selection_unavailable`) with
 // `retry_after_secs`, and asks again after that long, instead of getting `null` and
 // sending on a login of its own.
-export type AccountRequest = { provider?: string; modelId?: string; hold_wait_max_s?: number; warm_credential?: string; candidates?: unknown; refusals?: boolean; waits_for_capacity?: boolean; waits_for_selection?: boolean; mode?: string; step?: string; request_id?: string; after?: string; exhausted?: unknown; paid_credits?: true };
+export type AccountRequest = { provider?: string; modelId?: string; hold_wait_max_s?: number; warm_credential?: string; candidates?: unknown; refusals?: boolean; waits_for_capacity?: boolean; waits_for_selection?: boolean; mode?: string; step?: string; request_id?: string; after?: string; exhausted?: unknown; paid_credits?: true; account_continue_billing?: true };
 
 function requestId(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && Buffer.byteLength(value) <= 256;
@@ -72,6 +72,7 @@ function reportFields(report: unknown): unknown {
 }
 // The handle the routing accessor answers for one session.
 export type RoutingHandle = {
+  account_continue_billing?: true;
   accountFor(request: AccountRequest | undefined, options?: { deadlineMs?: number; signal?: AbortSignal }): Promise<RoutingChoice | RoutingRefusal | null>;
   report(report: unknown): void;
   turn_notes(): TurnNote[];
@@ -262,8 +263,18 @@ export function installRouting({ session, turnNotes = () => [], planNotes = () =
       ? { refused: { code: "account_selection_refused", routing_code: "fork_not_asking" } }
       : null;
     return {
+      ...(forked ? {} : { account_continue_billing: true as const }),
       async accountFor(request, options) {
         try {
+          const paid = !forked && request?.account_continue_billing === true && request.refusals === true &&
+            request.step === "main" && !request.warm_credential && requestId(request.request_id);
+          const proof = request?.exhausted as Record<string, unknown> | undefined;
+          const continuing = proof?.limit_window === "billing_exhausted";
+          // An older module can take over mid-turn. It ignores unknown proof on account_for,
+          // but never starts a new admission for the separate continue_billing operation.
+          if (continuing && (!paid || request?.mode !== "continue" || !requestId(request.after) ||
+            !requestId(proof.admission_id) || request.after === request.request_id)) return null;
+          if (request?.account_continue_billing && request.mode === "continue" && !continuing) return null;
           const asks = request?.refusals === true;
           if (options?.signal?.aborted) return null;
           if (!served()) return gone(asks);
@@ -272,7 +283,8 @@ export function installRouting({ session, turnNotes = () => [], planNotes = () =
           const wait = deadline(options);
           const hold = request?.hold_wait_max_s;
           const asked = connection.routing(
-            { op: "account_for", provider: request?.provider, model: request?.modelId, ...(asks ? { refusals: true as const } : {}),
+            { op: continuing ? "continue_billing" : "account_for", provider: request?.provider, model: request?.modelId, ...(asks ? { refusals: true as const } : {}),
+              ...(paid ? { account_continue_billing: true as const } : {}),
               ...(typeof hold === "number" && Number.isInteger(hold) ? { hold_wait_max_s: hold } : {}),
               ...(typeof request?.warm_credential === "string" && request.warm_credential ? { warm_credential: request.warm_credential } : {}),
               ...(request?.candidates === undefined ? {} : { candidates: request.candidates }),
@@ -310,6 +322,9 @@ export function installRouting({ session, turnNotes = () => [], planNotes = () =
           }
           if (!served()) return gone(asks);
           if (valid(reply?.choice)) {
+            if (continuing && (reply.choice.continued_from !== proof.admission_id ||
+              reply.choice.admission_id !== proof.admission_id || reply.choice.account_id === proof.account ||
+              !reply.choice.credential_id || reply.choice.credential_id === proof.credential_id)) return null;
             if (!forked && hasTiers(request?.provider) && typeof request?.modelId === "string") {
               rememberChosenTier(sessionId, request.modelId, reply!.service_tier_chosen);
             }

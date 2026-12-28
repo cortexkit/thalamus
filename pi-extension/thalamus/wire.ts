@@ -314,7 +314,7 @@ export type MarkerAnswer = {
 // `fork_session` names a fork of the head (head/forks.ts) the question or report is for:
 // the module then answers from the fork's own admission, the head's account frozen when
 // the fork was prepared.
-export type RoutingBody = ({ op: "account_for"; provider: unknown; model: unknown; hold_wait_max_s?: number; warm_credential?: string; candidates?: unknown; refusals?: true; waits_for_capacity?: true; waits_for_selection?: true; step?: "main"; deadline_ms?: number; mode?: "continue"; account_request_id?: string; after?: string; exhausted?: unknown; paid_credits?: true }
+export type RoutingBody = ({ op: "account_for" | "continue_billing"; provider: unknown; model: unknown; hold_wait_max_s?: number; warm_credential?: string; candidates?: unknown; refusals?: true; waits_for_capacity?: true; waits_for_selection?: true; step?: "main"; deadline_ms?: number; mode?: "continue"; account_request_id?: string; after?: string; exhausted?: unknown; paid_credits?: true; account_continue_billing?: true }
   | { op: "report"; sequence: number; report: unknown }
   // A choice whose caller had stopped waiting when it came, handed back by its `ask`.
   | { op: "unused"; ask: string }) & { fork_session?: string; run_id?: string };
@@ -365,6 +365,9 @@ export type ForkReportBody = ForkRun & {
 };
 export type ForkToolBody = ForkRun & { step: number; name: string; tool_call_id: string; arguments: unknown };
 export type RoutingChoice = {
+  admission_id?: string;
+  continued_from?: string;
+  account_continue_billing?: true;
   account_id: string;
   credential_id?: string;
   paid_credits?: true;

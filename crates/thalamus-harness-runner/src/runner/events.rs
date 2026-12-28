@@ -3965,7 +3965,7 @@ impl Runner {
                         tx.end_for_routing(&run.run_id, error.clone());
                     }
                     if let Some((_, error)) = paused_runs.get(&run.run_id) {
-                        tx.plan_pause_for_routing(&run.run_id, now, error.clone());
+                        tx.plan_pause_for_routing(&run.run_id, now, error.clone())?;
                     }
                 }
                 // Consume only the refusal this pass read, atomically with the run's

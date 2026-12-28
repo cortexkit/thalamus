@@ -11,6 +11,30 @@ const accessor = () => (globalThis as { [key: symbol]: unknown })[Symbol.for("co
 // The routing handle for `sessionId`, which a non-empty id always gets.
 const handleFor = (sessionId: string) => accessor()(sessionId)!;
 
+test("an empty paid key cannot fall back to a fresh admission on an older module", async () => {
+  const choice = { account_id: "b", credential_id: "key-b", admission_id: "original", continued_from: "wrong" };
+  const calls: Recorded[] = [];
+  installRouting(fake<ModuleCall>(async (path: string, body: Record<string, unknown>) => { calls.push({ path, body }); return { choice }; }));
+  const handle = handleFor("ses_paid");
+  assert.equal(handle.account_continue_billing, true);
+  const ask = { provider: "deepseek", modelId: "model", step: "main", refusals: true,
+    account_continue_billing: true as const, after: "first", request_id: "next", mode: "continue",
+    exhausted: { limit_window: "billing_exhausted", admission_id: "original", account: "a", credential_id: "key-a",
+      uncharged: true, before_output: true, status: 402, provider_code: "billing_exhausted" } };
+  assert.equal(await handle.accountFor({ ...ask, step: "side" }), null);
+  assert.equal(await handle.accountFor({ ...ask, after: "" }), null);
+  assert.equal(calls.length, 0);
+  assert.equal(await handle.accountFor(ask), null);
+  const body = calls[0]!.body;
+  assert.equal(body.op, "continue_billing");
+  assert.equal(body.account_continue_billing, true);
+  assert.deepEqual(body.exhausted, ask.exhausted);
+  choice.continued_from = "original";
+  assert.deepEqual(await handle.accountFor(ask), choice);
+  choice.credential_id = "key-a";
+  assert.equal(await handle.accountFor(ask), null);
+});
+
 test("an account request goes to the module for its session, and a valid choice comes back", async () => {
   const calls: (Recorded & { ms?: number })[] = [];
   installRouting(fake<ModuleCall>(async (path: string, body: Record<string, unknown>, ms?: number) => {
