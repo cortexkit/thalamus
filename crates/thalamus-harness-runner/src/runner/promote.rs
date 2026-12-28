@@ -615,7 +615,7 @@ impl Runner {
         }
         if super::selected_turn::tagged(&send) {
             return Ok(Found::Answer(PromoteReply::NotPromoted {
-                reason: PromoteReason::Unknown(super::selected_turn::MODE.into()),
+                reason: PromoteReason::SelectedTurn,
             }));
         }
         if !runner_held(&send, session) {

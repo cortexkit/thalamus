@@ -127,6 +127,12 @@ async fn selected_turn_simultaneous_retries_keep_one_key_and_never_promote() {
         f.call(&binding, "session.send", request.clone()),
     );
     assert_eq!(a.unwrap(), b.unwrap());
+    let mut explicit = request.clone();
+    explicit["service_tier"] = json!("standard");
+    assert_eq!(
+        f.call(&binding, "session.send", explicit).await.unwrap(),
+        status(&f, "next").await
+    );
     assert_eq!(status(&f, "next").await["state"], "pending");
     let next = stored(&f, "next").unwrap();
     assert_eq!(next.delivery, "selected_turn");
@@ -309,6 +315,15 @@ async fn selected_turn_refuses_missing_members_and_as_a_delivery_order_entry() {
     let f = fixture();
     f.runner.set_selected_turn(true);
     let request = retry("next", "old", "chosen");
+    let mut nested_tier = request.clone();
+    nested_tier["model"]["service_tier"] = json!("fast");
+    rejected(
+        &f,
+        nested_tier,
+        "invalid_params",
+        Some(json!({"field":"model.service_tier"})),
+    )
+    .await;
     for field in ["send_id", "model", "replaces"] {
         let mut missing = request.clone();
         missing.as_object_mut().unwrap().remove(field);
@@ -371,8 +386,8 @@ async fn selected_turn_reader_only_restart_keeps_the_retry_unsent_and_retractabl
     rejected(
         &f,
         request,
-        "invalid_params",
-        Some(json!({"field":"delivery"})),
+        "delivery_unsupported",
+        Some(json!({"delivery":"selected_turn"})),
     )
     .await;
     let answer = f

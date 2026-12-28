@@ -20,6 +20,14 @@ pub(in crate::runner) fn field_digests(
             "send_id" | "session_class" | DEADLINE_FIELD | super::super::plan_wait::FIELD
         ) && !v.is_null()
     }) {
+        // For a selected-turn retry, omitting `service_tier` means `standard`,
+        // unlike an ordinary send which may inherit the session's current speed.
+        if name == "service_tier"
+            && value == "standard"
+            && object.get("delivery").and_then(Value::as_str) == Some(selected_turn::MODE)
+        {
+            continue;
+        }
         // The default is omitted so a stored send from before the option still matches `wait`.
         if name != super::super::spend_limit::FIELD
             || value.as_str() != Some(super::super::spend_limit::WAIT)

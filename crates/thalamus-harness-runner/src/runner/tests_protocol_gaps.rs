@@ -48,6 +48,11 @@ const GROUPS_NOT_DECLARED: &[(&str, &str, &str)] = &[
          effort would miss the chat's cached prefix, which the group must keep",
     ),
     ("follows_folder", "OPCA", NEXT_VERSION),
+    (
+        capabilities::SELECTED_TURN,
+        "OPCA",
+        "the previous public version must leave guarded retries unsent on rollback",
+    ),
     (capabilities::SPEND_CHECK_WAIT, "OPCA", NEXT_VERSION),
     (capabilities::SPENDING_UNSETTLED, "OPCA", NEXT_VERSION),
     (
