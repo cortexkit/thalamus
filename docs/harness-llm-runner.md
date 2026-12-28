@@ -51,7 +51,7 @@ groups to the lists above and to Antigravity's lists below:
 | Common additions | Declared names |
 |---|---|
 | Additional operation | `session.hold` |
-| Additional capabilities | `wait_for_account`, `session_hold`, `on_spend_limit`, `turn_end_stamp` |
+| Additional capabilities | `wait_for_account`, `session_hold`, `on_spend_limit`, `turn_end_stamp`, `mid_run_model` |
 
 Every host's description also carries a `harness_move` member (llm-runner §9.29). It
 lists the moves between this runner's own harnesses that the module makes with its
@@ -2212,12 +2212,25 @@ never runs those calls. On OpenCode 2 and Pi the list reads the same after a mod
 OpenCode 2's call records and Pi's journal are durable, and on Pi the list keeps nothing
 of its own but the paging cursors it hands out.
 
-### Model-change costs (`session.model_change_costs`)
+### Another model in a running turn (`mid_run_model`)
 
-This owner-only read is built for OpenCode 2, Pi, Claude Code and Antigravity, but
-`role.describe` does not declare the `mid_run_model` group yet. The preview switch
-is off by default, so the runner treats the operation as unknown. The request is
-`{model: PlanModel}`. It reads indexed facts
+On OpenCode 2, Pi, Claude Code and Antigravity a running turn can take another model, effort or
+speed at its next request. `session.refresh` takes `model_from: "next_step"` for that, with the
+`model_basis` that `session.model_change_costs` gave; without it a change counts from the next
+turn. The host keeps running: its next request goes out on the new selection, and the calls
+of the earlier model run to their end.
+
+If the new model refuses its first request before it did anything, the turn goes on with
+the earlier model, and `model_change_failed` names the causes. The choice then counts from the next
+turn. Claude Code states a turn's effort among the messages and keeps it until the turn ends, so the gateway
+adds a statement of its own behind the newest tool result when the effort changes in between.
+
+A session says in its baseline's `session_capabilities` that it takes such a change. That is
+said at each read and isn't stored.
+
+#### What a change costs (`session.model_change_costs`)
+
+The request of this owner-only read is `{model: PlanModel}`. It reads indexed facts
 and the runner's cached model catalog; it writes nothing and does not start or
 ask a host, routing, or a model provider.
 

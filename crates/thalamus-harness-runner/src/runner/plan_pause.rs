@@ -181,6 +181,14 @@ enum Look {
     Resume,
 }
 
+pub(super) fn proved_model_refusal(error: &Value) -> bool {
+    usage_limit(error)
+        && error
+            .pointer("/detail/causes/0/started")
+            .and_then(Value::as_str)
+            == Some("no")
+}
+
 pub(super) fn usage_limit(error: &Value) -> bool {
     // A credit window denotes a spent balance even when routing used the general account code.
     if matches!(
@@ -466,7 +474,7 @@ impl Runner {
 
     /// The only transition from a plan pause into the restart path. Recheck that
     /// the host can start after the routing read, which releases the session lock.
-    fn go_on_after_plan(
+    pub(super) fn go_on_after_plan(
         &self,
         tx: &mut store::Tx<'_>,
         run: &mut RunRecord,

@@ -54,7 +54,7 @@ impl Runner {
                 run_id,
                 &question,
                 None,
-                run.refuses_limit,
+                run.refuses_limit || run.provisional_model_step().is_some(),
                 deadline,
             )
             .await;
@@ -101,6 +101,17 @@ impl Runner {
                     .map_err(check_store_error)?
             }
         };
+        if run.provisional_model_step().is_some() {
+            let causes = super::super::model_change::spend_failure_causes(
+                denial.as_ref().map(|(_, limit, _)| limit),
+            );
+            if let Some(stop) = self
+                .reject_model_before_request(session, &run, causes)
+                .await
+            {
+                return Err(stop);
+            }
+        }
         self.store
             .write(session, |tx| {
                 let mut run = match self.spend_current(tx, run_id, revision)? {

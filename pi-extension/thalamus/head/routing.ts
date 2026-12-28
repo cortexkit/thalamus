@@ -237,7 +237,7 @@ export type ForkRoute = { head: string; connection: HeadConnection; turnNotes: T
 // current run, `toolWait(id)` when the session's oldest running plan tool call was handed
 // to the module, and `outputCap(id)` that run's output cap, or nothing. `fork(id)` answers
 // a fork's session while its question is being asked.
-export function installRouting({ session, turnNotes = () => [], planNotes = () => undefined, cache = () => undefined, toolWait = () => null, outputCap = () => undefined, fork = () => undefined }: {
+export function installRouting({ session, turnNotes = () => [], planNotes = () => undefined, cache = () => undefined, toolWait = () => null, outputCap = () => undefined, fork = () => undefined, stale = () => undefined }: {
   session: (id: string) => Pick<HeadSession, "connection"> | undefined;
   turnNotes?: (id: string) => unknown;
   planNotes?: (id: string) => PlanNotes | undefined;
@@ -245,6 +245,8 @@ export function installRouting({ session, turnNotes = () => [], planNotes = () =
   toolWait?: (id: string) => { since: number } | null;
   outputCap?: (id: string) => number | undefined;
   fork?: (id: string) => ForkRoute | undefined;
+  // The refusal for a request that isn't to be sent (head/model-change.ts).
+  stale?: (id: string) => RoutingRefusal | undefined;
 }) {
   const sequences = new WeakMap<HeadConnection, number>();
   shared[ACCESSOR] = (sessionId) => {
@@ -265,6 +267,8 @@ export function installRouting({ session, turnNotes = () => [], planNotes = () =
           const asks = request?.refusals === true;
           if (options?.signal?.aborted) return null;
           if (!served()) return gone(asks);
+          const refused = forked || request?.warm_credential ? undefined : stale(sessionId);
+          if (refused) return asks ? refused : null;
           const wait = deadline(options);
           const hold = request?.hold_wait_max_s;
           const asked = connection.routing(

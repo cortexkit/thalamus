@@ -748,6 +748,7 @@ struct Admitted {
     id: String,
     chosen_at: u64,
     used: bool,
+    awaiting_model_request: bool,
     model_retirement: model_retirement::Offer,
     side: bool,
     gateway_attempt: Option<GatewayAttempt>,
@@ -848,6 +849,9 @@ pub struct Selection {
     pub admission: Admission,
     pub admission_id: Option<String>,
     pub tier_chosen: Option<cortexkit_role_llm_runner::service_tier::ServiceTier>,
+    pub(crate) model_offer_limits: Option<crate::runner::run_params::RoutedLimits>,
+    pub(crate) model_offer_hold: Option<PlacedHold>,
+    pub(crate) model_failure_causes: Option<Value>,
     pub spend_revision: Option<u64>,
     pub spend_stop: Option<Value>,
     pub spend_denial: Option<RoutingSpendDenial>,
@@ -953,6 +957,8 @@ pub(crate) struct SelectionFence {
     pub side: bool,
     pub held: bool,
     pub preserve_hold: bool,
+    pub model_offer: bool,
+    pub model_trial: bool,
 }
 
 /// A routing reservation and the admission that placed it. A continuation can change
@@ -1136,6 +1142,9 @@ impl Selection {
         Self {
             admission,
             admission_id: None,
+            model_offer_limits: None,
+            model_offer_hold: None,
+            model_failure_causes: None,
             tier_chosen: None,
             spend_revision: None,
             spend_stop: None,
@@ -1386,6 +1395,29 @@ pub(crate) fn run_error_code(code: &str) -> &'static str {
 /// `cause` has the same word.
 pub(crate) const SPENDING_PLACEMENT_CHANGED: &str = "spending_placement_changed";
 
+fn model_change_refusal_causes(
+    code: &str,
+    detail: &Value,
+    provider: &str,
+    model: &str,
+    part: &str,
+) -> Value {
+    let provider_code = match code {
+        AUTH_REQUIRED
+        | "spend_limit_reached"
+        | "spending_unsettled"
+        | "account_limit_exhausted" => code,
+        "account_unavailable" => "account_selection_refused",
+        _ => run_error_code(code),
+    };
+    crate::runner::causes::model_change_failure(
+        &json!({"provider_code": provider_code, "detail": detail, "resets_at_ms": detail["reset_at_ms"], "limit_window": detail["limit_window"]}),
+        Some(&json!({"provider": provider, "model": model})),
+        None,
+        Some(part),
+    )
+}
+
 /// The cause to keep from a refusal of routing that says so. The earlier check's hold and card may
 /// be in use, so nobody gives them back because of it.
 pub(crate) fn placement_changed(code: &str, reason: Option<&str>) -> Option<&'static str> {
@@ -1401,7 +1433,7 @@ pub(crate) const KEYS_WITHHELD: &str = "keys_withheld";
 /// The run-error `provider_code` of a run that ended because the only account routing
 /// would use needs a new sign-in. The llm-runner contract's expected party for it is the
 /// person, who is to sign in (`errors::expected_party`).
-pub(crate) const AUTH_REQUIRED: &str = "auth_required";
+pub const AUTH_REQUIRED: &str = "auth_required";
 
 impl AccountEvent {
     fn pause(&self) -> Option<AccountPause> {
@@ -1966,7 +1998,10 @@ impl Relay {
             .iter()
             .rev()
             .find(|admitted| {
-                !admitted.side && admitted.provider == provider && admitted.model == model
+                !admitted.side
+                    && !admitted.awaiting_model_request
+                    && admitted.provider == provider
+                    && admitted.model == model
             })
             .map(|admitted| (admitted.account.clone(), admitted.id.clone()))
     }
@@ -1977,7 +2012,12 @@ impl Relay {
         let admissions = self.admissions.lock().unwrap_or_else(|p| p.into_inner());
         admissions
             .get(&(session.to_owned(), run.to_owned()))
-            .and_then(|run| run.held.iter().rev().find(|admitted| !admitted.side))
+            .and_then(|run| {
+                run.held
+                    .iter()
+                    .rev()
+                    .find(|admitted| !admitted.side && !admitted.awaiting_model_request)
+            })
             .and_then(|admitted| admitted.account.method.as_deref())
             .is_some_and(|method| REFUSABLE_METHODS.contains(&method) || method == GATEWAY_METHOD)
     }
@@ -1997,7 +2037,7 @@ impl Relay {
             .held
             .iter()
             .rev()
-            .find(|admitted| !admitted.side)
+            .find(|admitted| !admitted.side && !admitted.awaiting_model_request)
             .filter(|admitted| {
                 admitted.account.credential_id == credential_id && admitted.account.paid_by_use()
             })
@@ -2074,6 +2114,211 @@ impl Relay {
         let mut selection = Selection::of(Admission::Chosen(admitted.account.clone()));
         selection.admission_id = Some(admitted.id.clone());
         Some(selection)
+    }
+
+    fn queue_admission_start(self: &Arc<Self>, session: &str, admitted: &Admitted) {
+        self.starts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push((session.to_owned(), admitted.clone()));
+        if !self.start_flusher_pending.swap(true, Ordering::AcqRel) {
+            let relay = self.clone();
+            tokio::task::spawn_blocking(move || relay.flush_starts());
+        }
+    }
+
+    pub(crate) fn take_model_admission(
+        self: &Arc<Self>,
+        session: &str,
+        run: &str,
+        admission: &str,
+        candidates: Option<&Value>,
+    ) -> Option<Selection> {
+        let mut admissions = self.admissions.lock().unwrap_or_else(|p| p.into_inner());
+        let record = admissions.get_mut(&(session.to_owned(), run.to_owned()))?;
+        let admitted = record
+            .held
+            .iter_mut()
+            .find(|admitted| admitted.id == admission && admitted.awaiting_model_request)?;
+        let selection = self.hand_out(session, admitted, candidates)?;
+        admitted.awaiting_model_request = false;
+        self.queue_admission_start(session, admitted);
+        record.reusable.insert(
+            (admitted.provider.clone(), admitted.model.clone()),
+            admitted.id.clone(),
+        );
+        Some(selection)
+    }
+
+    pub(crate) fn release_model_admission(&self, session: &str, run: &str, admission: &str) {
+        let _order = self.order();
+        let released = {
+            let mut admissions = self.admissions.lock().unwrap_or_else(|p| p.into_inner());
+            admissions
+                .get_mut(&(session.to_owned(), run.to_owned()))
+                .and_then(|record| {
+                    let index = record
+                        .held
+                        .iter()
+                        .position(|a| a.id == admission && a.awaiting_model_request)?;
+                    Some(record.held.remove(index))
+                })
+        };
+        if let Some(released) = released {
+            self.release_unstarted_model(&released);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn model_admission_started(
+        &self,
+        session: &str,
+        run: &str,
+        admission: &str,
+    ) -> bool {
+        self.admissions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&(session.to_owned(), run.to_owned()))
+            .is_some_and(|record| {
+                record
+                    .held
+                    .iter()
+                    .any(|a| a.id == admission && !a.awaiting_model_request)
+            })
+    }
+
+    /// The reserved account might not be in the request's candidate set. A fresh
+    /// main admission for the trial nevertheless ends the old account on rollback.
+    pub(crate) fn model_trial_started(&self, session: &str, run: &str, admission: &str) -> bool {
+        let admissions = self.admissions.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(record) = admissions.get(&(session.to_owned(), run.to_owned())) else {
+            return false;
+        };
+        let Some(index) = record.held.iter().position(|held| held.id == admission) else {
+            return false;
+        };
+        let first = &record.held[index];
+        record.held[index..].iter().any(|held| {
+            !held.side
+                && !held.awaiting_model_request
+                && held.provider == first.provider
+                && held.model == first.model
+        })
+    }
+
+    pub(crate) fn has_model_admission(&self, session: &str, run: &str, admission: &str) -> bool {
+        self.admissions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&(session.to_owned(), run.to_owned()))
+            .is_some_and(|record| record.held.iter().any(|a| a.id == admission))
+    }
+
+    /// Once the new model owns the run, earlier main admissions no longer serve requests.
+    pub(crate) fn finish_model_predecessors(&self, session: &str, run: &str, admission: &str) {
+        self.finish_through_model_admission(session, run, admission, false);
+    }
+
+    /// Routing finishes all earlier started admissions when the attempted model's started
+    /// admission finishes. Those accounts must no longer be reused without asking routing.
+    pub(crate) fn finish_rejected_model_admission(
+        &self,
+        session: &str,
+        run: &str,
+        admission: &str,
+    ) {
+        self.finish_through_model_admission(session, run, admission, true);
+    }
+
+    fn finish_through_model_admission(
+        &self,
+        session: &str,
+        run: &str,
+        admission: &str,
+        include: bool,
+    ) {
+        let _order = self.order();
+        let released = {
+            let mut admissions = self.admissions.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(record) = admissions.get_mut(&(session.to_owned(), run.to_owned())) else {
+                return;
+            };
+            let Some(first) = record.held.iter().position(|a| a.id == admission) else {
+                return;
+            };
+            let index = if include {
+                let trial = &record.held[first];
+                record
+                    .held
+                    .iter()
+                    .rposition(|admitted| {
+                        !admitted.side
+                            && admitted.provider == trial.provider
+                            && admitted.model == trial.model
+                    })
+                    .unwrap_or(first)
+            } else {
+                first
+            };
+            let mut preceding = 0;
+            let mut released = Vec::new();
+            record.held.retain(|a| {
+                let retire = if include {
+                    preceding <= index
+                } else {
+                    preceding < index && !a.side || preceding == index && a.awaiting_model_request
+                };
+                preceding += 1;
+                if retire {
+                    released.push(a.clone());
+                }
+                !retire
+            });
+            record
+                .reusable
+                .retain(|_, id| !released.iter().any(|a| &a.id == id));
+            released
+        };
+        if released.is_empty() {
+            return;
+        }
+        let mut latest = self.latest.lock().unwrap_or_else(|p| p.into_inner());
+        if latest
+            .get(session)
+            .is_some_and(|latest| released.iter().any(|a| a.id == latest.id))
+        {
+            latest.remove(session);
+        }
+        drop(latest);
+        self.store_starts();
+        for predecessor in &released {
+            self.limited
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&predecessor.id);
+            if predecessor.awaiting_model_request {
+                self.release_unstarted_model(predecessor);
+            } else if include {
+                // The reserved account may have been bypassed when the host
+                // could not use it. Finish the last started account of the trial.
+                if released
+                    .last()
+                    .is_some_and(|last| last.id == predecessor.id)
+                {
+                    self.persist_observation(
+                        predecessor,
+                        "end",
+                        "run_finished",
+                        json!({"run_id": run}),
+                        false,
+                        admissions::Change::FinishMany(&released),
+                    );
+                }
+            } else {
+                self.observe(predecessor, "end", "run_finished", json!({"run_id": run}));
+            }
+        }
     }
 
     /// Only a chosen answer to a fresh question makes an admission reusable. A run
@@ -2673,7 +2918,9 @@ impl Relay {
         let mut spend_card = false;
         let mut tier_sent = false;
         let mut question = None;
+        let model_offer = fence.is_some_and(|fence| fence.model_offer);
         let mut refusal_causes = Vec::new();
+        let mut model_failure_causes = None;
         let result = tokio::time::timeout_at(deadline, async {
             let (module, capabilities) = self.provider.target().await.map_err(|why| match why {
                 Undiscovered::NoRouter => AccountForError::NoRouter,
@@ -2740,7 +2987,7 @@ impl Relay {
                     &id,
                     &module,
                     deadline,
-                    false,
+                    model_offer,
                 );
             }
             let answer = call_account(
@@ -2759,6 +3006,18 @@ impl Relay {
             }
             if let Err(AccountForError::Refused(body)) = &answer {
                 refusal_causes = crate::runner::causes::origin_causes(&body["detail"], &module);
+                if let Some(code) = body["code"]
+                    .as_str()
+                    .filter(|_| fence.is_some_and(|fence| fence.model_offer || fence.model_trial))
+                {
+                    model_failure_causes = Some(model_change_refusal_causes(
+                        code,
+                        &body["detail"],
+                        provider,
+                        model,
+                        &module,
+                    ));
+                }
                 if self.spend_check_waits.load(Ordering::Relaxed) {
                     spend_unchecked = crate::runner::spend_wait::RoutingWait::from_refusal(
                         params.clone(),
@@ -2862,6 +3121,8 @@ impl Relay {
         let mut side_admission = false;
         let mut tier_chosen = None;
         let mut not_ready_delay_ms = None;
+        let mut model_offer_limits = None;
+        let mut model_offer_hold = None;
         let (outcome, counter, admission) = match result {
             // Routing answered an admission id it committed earlier and that expired
             // unstarted: the caller asks again under a new one.
@@ -2916,22 +3177,27 @@ impl Relay {
                             model,
                             limits,
                         });
-                        committed_revision = match self.commit_selection(
-                            session,
-                            run,
-                            scope,
-                            budget_hold.as_ref(),
-                            Some(credential_id),
-                            limits,
-                            fence,
-                            || {},
-                        ) {
-                            Ok(revision) => revision,
-                            Err(why) => {
-                                counters.unavailable.fetch_add(1, Ordering::Relaxed);
-                                return Selection::of(Admission::Unavailable(why));
-                            }
-                        };
+                        if model_offer {
+                            model_offer_limits = limits.map(|limits| limits.limits);
+                            model_offer_hold = budget_hold;
+                        } else {
+                            committed_revision = match self.commit_selection(
+                                session,
+                                run,
+                                scope,
+                                budget_hold.as_ref(),
+                                Some(credential_id),
+                                limits,
+                                fence,
+                                || {},
+                            ) {
+                                Ok(revision) => revision,
+                                Err(why) => {
+                                    counters.unavailable.fetch_add(1, Ordering::Relaxed);
+                                    return Selection::of(Admission::Unavailable(why));
+                                }
+                            };
+                        }
                         #[cfg(test)]
                         self.provider.before_recording_admission().await;
                         let choice = Choice {
@@ -2945,6 +3211,7 @@ impl Relay {
                             id: id.clone(),
                             chosen_at: now(),
                             used: false,
+                            awaiting_model_request: model_offer,
                             model_retirement: Default::default(),
                             side: side_admission,
                             gateway_attempt: None,
@@ -2973,13 +3240,8 @@ impl Relay {
                         // published below: a selection is on a model request's path and
                         // must never wait on the store ([`Relay::order`] has the rule).
                         // A task stores it, as does whoever next stores an observation.
-                        self.starts
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .push((session.to_owned(), admitted.clone()));
-                        if !self.start_flusher_pending.swap(true, Ordering::AcqRel) {
-                            let relay = self.clone();
-                            tokio::task::spawn_blocking(move || relay.flush_starts());
+                        if !model_offer {
+                            self.queue_admission_start(session, &admitted);
                         }
                         let mut admissions =
                             self.admissions.lock().unwrap_or_else(|p| p.into_inner());
@@ -2990,7 +3252,8 @@ impl Relay {
                             .unwrap_or_else(|p| p.into_inner());
                         // An answer still in flight when its run ends or its session
                         // retires cannot install a new fork-account pin.
-                        if !admitted.side
+                        if !model_offer
+                            && !admitted.side
                             && runs
                                 .get(&run_key)
                                 .is_some_and(|flag| Arc::ptr_eq(flag, &no_choice_logged))
@@ -3119,6 +3382,7 @@ impl Relay {
                             || spend_unchecked.is_some()
                             || capacity.is_some()
                             || at_limit
+                            || model_offer
                             || outcome == "malformed",
                         unanswered,
                     )
@@ -3149,6 +3413,9 @@ impl Relay {
             admission,
             admission_id: recorded_id,
             tier_chosen,
+            model_offer_limits,
+            model_offer_hold,
+            model_failure_causes,
             spend_revision: committed_revision,
             spend_stop: None,
             spend_denial,
@@ -4151,7 +4418,7 @@ impl Relay {
         // than the last admission that was created.
         let last = end.and_then(|_| {
             if !self.account_reuse_enabled() {
-                return released.last();
+                return released.iter().rfind(|a| !a.awaiting_model_request);
             }
             self.latest
                 .lock()
@@ -4159,7 +4426,7 @@ impl Relay {
                 .get(session)
                 .filter(|a| a.run == run)
                 .and_then(|latest| released.iter().find(|a| a.id == latest.id))
-                .or_else(|| released.last())
+                .or_else(|| released.iter().rfind(|a| !a.awaiting_model_request))
         });
         if let (Some(last), Some(end)) = (last, end) {
             let limit_reported = self
@@ -4212,7 +4479,11 @@ impl Relay {
             self.observe(last, "end", kind, fields);
         }
         for admission in released {
-            self.observe(&admission, "end", "run_finished", json!({"run_id":run}));
+            if admission.awaiting_model_request {
+                self.release_unstarted_model(&admission);
+            } else {
+                self.observe(&admission, "end", "run_finished", json!({"run_id":run}));
+            }
             self.limited
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())

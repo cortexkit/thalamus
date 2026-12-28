@@ -798,6 +798,21 @@ impl Runner {
             .serving(&provider, model)
     }
 
+    pub(super) async fn admit_model_change_facts(
+        &self,
+        provider: &str,
+        model: &str,
+    ) -> Option<(bool, super::temperature::Range, Option<Box<ServingFacts>>)> {
+        let provider = self.served_provider(provider);
+        let catalog = self.effort_catalog.get()?;
+        let read = catalog.model_facts(&provider, model, true).await;
+        Some((
+            read.effort(),
+            read.temperature(),
+            read.serving(&provider, model),
+        ))
+    }
+
     pub(super) fn cached_change_facts(
         &self,
         provider: &str,

@@ -25,13 +25,30 @@ impl Runner {
                 let facts = self.claude_display_facts(reference, mid)?;
                 Some((facts.provider, facts.model))
             }
-            // The agent's journal names no model. The run's is fixed when it starts.
+            // The agent's journal does not name the model, so read the run's selection
+            // at this reply rather than its latest selection.
             host::ANTIGRAVITY => match run {
-                Some(run) => self
-                    .store
-                    .snapshot(reference, |tx| tx.run_summary::<super::read::RunMeta>(run))?
-                    .and_then(|run| run.model)
-                    .map(|model| (model.provider, model.model)),
+                Some(run) => self.store.snapshot(reference, |tx| {
+                    let Some(run) = tx.run_summary::<super::read::RunMeta>(run)? else {
+                        return Ok(None);
+                    };
+                    if !run.model_boundaries.is_empty() {
+                        if let Some(selection) =
+                            tx.entry_ordinal(&run.lineage, mid)?.and_then(|ordinal| {
+                                super::model_change::Boundary::selection_at(
+                                    &run.model_boundaries,
+                                    ordinal,
+                                )
+                            })
+                        {
+                            return Ok(Some((selection.provider.clone(), selection.model.clone())));
+                        }
+                    }
+                    if let Some(previous) = run.before_trial_model() {
+                        return Ok(Some((previous.provider.clone(), previous.model.clone())));
+                    }
+                    Ok(run.model.map(|model| (model.provider, model.model)))
+                })?,
                 None => None,
             },
             harness => in_message(harness, message),

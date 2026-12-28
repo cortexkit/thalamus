@@ -586,6 +586,10 @@ impl HeadTools {
         op: ToolOp,
         value: &Value,
     ) -> Result<Value, &'static str> {
+        if op == ToolOp::Execute {
+            // A tool call is the model's answer to its request.
+            self.runner.model_request_answered(reference, true).await;
+        }
         if op == ToolOp::Execute
             && value["call_id"]
                 .as_str()

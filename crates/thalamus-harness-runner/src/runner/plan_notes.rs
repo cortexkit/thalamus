@@ -825,6 +825,9 @@ impl Runner {
         let Some(mut session) = self.session(session_ref)? else {
             return Ok(false);
         };
+        if self.model_plan_waits(session_ref, &session) {
+            return Ok(false);
+        }
         let previous = session
             .change
             .last_request
@@ -1068,6 +1071,9 @@ impl Runner {
         let Some(mut session) = self.session(session_ref)? else {
             return Ok(false);
         };
+        if self.model_plan_waits(session_ref, &session) {
+            return Ok(false);
+        }
         let previous = session
             .change
             .last_request
@@ -1373,6 +1379,12 @@ impl Runner {
             || change.flush_requested
             || change.reconcile.is_some()
             || self.run_requested(session_ref, change)
+            || (self.takes_mid_run_model()
+                && self
+                    .session(session_ref)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|session| self.model_plan_waits(session_ref, &session)))
         {
             return Vec::new();
         }

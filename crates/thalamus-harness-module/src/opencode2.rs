@@ -55,6 +55,7 @@ mod fetch_budget;
 mod learned_models;
 mod loader;
 pub(crate) mod machine_config;
+mod model_offers;
 mod program;
 mod prompt;
 #[cfg(test)]
@@ -960,6 +961,8 @@ pub struct Opencode2Host {
     /// server's holder is asked again ([`thalamus_holder::hello_wait`],
     /// [`thalamus_holder::reask_every`]); tests shorten them.
     waits: Mutex<(std::time::Duration, std::time::Duration)>,
+    /// The models offered to running turns ([`model_offers`]).
+    offers: crate::told_models::ToldModels,
     /// Set by a test to start servers without the vault accessor plugin while the relay
     /// is on, as servers started before there was one, to compare the two.
     #[cfg(test)]
@@ -1568,6 +1571,7 @@ impl Opencode2Host {
             )),
             #[cfg(test)]
             without_vault_accessor: std::sync::atomic::AtomicBool::new(false),
+            offers: Default::default(),
             driver: OnceLock::new(),
             server: tokio::sync::Mutex::new(None),
             catalog_client: tokio::sync::watch::Sender::new(None),
@@ -3560,6 +3564,34 @@ impl Opencode2Host {
 
 #[async_trait]
 impl Host for Opencode2Host {
+    fn takes_run_model_offers(&self) -> bool {
+        true
+    }
+
+    async fn offer_run_model(
+        &self,
+        reference: &str,
+        offer: &crate::runner::host::RunModelOffer,
+    ) -> Result<(), crate::runner::Refusal> {
+        let switch = self.switch_model(reference, &offer.selection);
+        self.offers
+            .tell(reference, &offer.run_id, offer.generation, false, switch)
+            .await
+    }
+
+    async fn take_back_run_model(
+        &self,
+        reference: &str,
+        run_id: &str,
+        generation: u64,
+        selection: &cortexkit_role_llm_runner::head_selection::PlanModel,
+    ) -> Result<(), crate::runner::Refusal> {
+        let switch = self.switch_model(reference, selection);
+        self.offers
+            .tell(reference, run_id, generation, true, switch)
+            .await
+    }
+
     async fn tool_position(
         &self,
         _reference: &str,

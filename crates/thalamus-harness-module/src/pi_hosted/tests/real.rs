@@ -17,6 +17,7 @@ mod host_unavailable;
 mod live_join;
 mod media_only;
 mod message_hooks;
+mod model_change;
 mod on_demand;
 mod on_demand_restart;
 #[cfg(unix)]

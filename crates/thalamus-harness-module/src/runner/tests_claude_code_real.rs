@@ -49,6 +49,7 @@ mod message_hooks;
 mod mid_run_apply;
 mod mid_turn;
 mod mid_turn_samples;
+mod model_change;
 #[cfg(unix)]
 mod not_delivered;
 mod notices;

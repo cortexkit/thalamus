@@ -123,6 +123,7 @@ impl Runner {
         batch: Batch,
         read_at: DispatchMark,
     ) -> Result<BatchAck, &'static str> {
+        self.stored_model_answer(session_ref, &batch).await;
         let mut guard = Some(self.bridge_lock(session_ref).await?);
         self.batch_locked(session_ref, batch, true, &mut guard, read_at)
             .await
@@ -138,6 +139,7 @@ impl Runner {
         read_at: DispatchMark,
         part: PartOfRead<'_>,
     ) -> Result<BatchAck, &'static str> {
+        self.stored_model_answer(session_ref, &batch).await;
         let mut guard = Some(self.bridge_lock(session_ref).await?);
         Box::pin(self.batch_locked_inner(
             session_ref,
@@ -160,6 +162,7 @@ impl Runner {
         read_at: DispatchMark,
         facts: PiHostFacts<'_>,
     ) -> Result<BatchAck, &'static str> {
+        self.stored_model_answer(session_ref, &batch).await;
         let mut guard = Some(self.bridge_lock(session_ref).await?);
         let rewrite = kept.map(|count| super::lineage::PrefixRewrite {
             count,
@@ -1542,6 +1545,8 @@ fn person_run(
         temperature: None,
         persistent: false,
         routed_limits: None,
+        model_change: None,
+        model_boundaries: Vec::new(),
         model: None,
         effort_change_cache,
         // It starts now, under the session's latest accepted cache policy.

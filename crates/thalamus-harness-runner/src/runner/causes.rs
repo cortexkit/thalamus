@@ -79,6 +79,10 @@ pub(crate) fn origin_causes(detail: &Value, module: &str) -> Vec<Value> {
     if !enabled() {
         return Vec::new();
     }
+    read_origin_causes(detail, module)
+}
+
+fn read_origin_causes(detail: &Value, module: &str) -> Vec<Value> {
     detail
         .get("causes")
         .and_then(Value::as_array)
@@ -95,6 +99,42 @@ pub(crate) fn origin_causes(detail: &Value, module: &str) -> Vec<Value> {
         })
         .take(MAX_CAUSES - 1)
         .collect()
+}
+
+/// A model change always explains a refusal, even when run-cause reporting is disabled.
+pub(crate) fn model_change_failure(
+    error: &Value,
+    chosen: Option<&Value>,
+    program: Option<&str>,
+    part: Option<&str>,
+) -> Value {
+    let detail = &error["detail"];
+    let mut origin = read_origin_causes(detail, part.unwrap_or(crate::MODULE_ID));
+    if !origin.is_empty() {
+        return Value::Array(origin);
+    }
+    if let Some(cause) = classify::connection_cause(error) {
+        origin.push(cause.to_json_value());
+    }
+    let cause = run_cause(error, chosen, program)
+        .or_else(|| {
+            Thing::new(part?)
+                .ok()
+                .map(|part| RunnerCause::PartRefused { part })
+        })
+        .unwrap_or_else(|| {
+            if error["status"].as_u64().is_some() {
+                let provider = error["provider"]
+                    .as_str()
+                    .or_else(|| chosen?["provider"].as_str())
+                    .and_then(|provider| Thing::new(provider).ok());
+                RunnerCause::ProviderRefused { provider }
+            } else {
+                RunnerCause::RunnerFault
+            }
+        });
+    origin.push(cause.cause().to_json_value());
+    Value::Array(origin)
 }
 
 fn detail_with(detail: Option<&Value>, causes: Value) -> Option<Value> {

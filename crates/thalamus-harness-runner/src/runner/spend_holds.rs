@@ -87,7 +87,9 @@ impl Runner {
                         })
                     {
                         let mut current = current.clone();
-                        Self::end_changed_budget_owner_in(tx, &mut current, self.now())?;
+                        if !fence.is_some_and(|fence| fence.model_trial) {
+                            Self::end_changed_budget_owner_in(tx, &mut current, self.now())?;
+                        }
                         tx.owe_budget_release(losing, scope)?;
                         return Ok((None, true));
                     }

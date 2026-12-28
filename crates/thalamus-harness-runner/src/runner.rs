@@ -84,6 +84,8 @@ pub mod lineage;
 mod live_waits;
 pub mod media;
 pub mod media_limits;
+pub mod model_change;
+pub use model_change::ModelRequest;
 mod model_change_costs;
 mod model_names;
 mod model_unavailable;
@@ -1864,6 +1866,7 @@ pub fn serves(method: &str, _params: Option<&Value>) -> bool {
         || method == HOST_START_EXTENSION
         || method == export::SESSION_EXPORT
         || method == SESSION_HOLD
+        || method == model_change_costs::OP
         || fork::OPS.contains(&method)
         || compaction::COMPACTION_RUNNER_OPS.contains(&method)
 }
@@ -2698,6 +2701,10 @@ pub struct RunRecord {
     /// build has no answer, so an effort change rides rather than keeping the cache.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort_change_cache: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model_change: Option<Box<model_change::OpenChange>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    model_boundaries: Vec<model_change::Boundary>,
     /// The session cache policy the run renders under ([`cache_policy`]): the session's
     /// latest accepted request as the run starts, fixed then, so a refresh reaches the
     /// next run and never this one. Absent when the run started without one.
@@ -2893,6 +2900,7 @@ pub struct Runner {
     /// that takes a member which it doesn't declare misleads its callers.
     plan_waits: std::sync::atomic::AtomicBool,
     mid_run_model: std::sync::atomic::AtomicBool,
+    model_change_flights: model_change::Flights,
     spend_check_waits: std::sync::atomic::AtomicBool,
     follows_folder: std::sync::atomic::AtomicBool,
     spending_unsettled: std::sync::atomic::AtomicBool,
@@ -3376,6 +3384,7 @@ impl Runner {
             plan_looks: Default::default(),
             plan_waits: Default::default(),
             mid_run_model: Default::default(),
+            model_change_flights: Default::default(),
             spend_check_waits: Default::default(),
             follows_folder: Default::default(),
             spending_unsettled: Default::default(),
@@ -3497,6 +3506,13 @@ impl Runner {
                 .as_array_mut()
                 .expect("describe ops")
                 .push(json!(hold::OP));
+        }
+        if self.declares_mid_run_model(harness) {
+            description = with_group(description, model_change_costs::GROUP);
+            description["majors"][0]["ops"]
+                .as_array_mut()
+                .expect("describe ops")
+                .push(json!(model_change_costs::OP));
         }
         description
     }
@@ -4735,6 +4751,7 @@ impl Runner {
         Ok(match self.owned(binding)? {
             Some(mut record) => {
                 record.baseline.rungs = Some(session_change::session_rungs(&record));
+                self.say_mid_run_model(&record.harness, &mut record.baseline);
                 let failure = session_change::pending_failure(&record);
                 let mut reply = serde_json::to_value(
                     cortexkit_role_llm_runner::baseline::BaselineReply::ready(record.baseline),

@@ -32,7 +32,7 @@ subc-protocol = "=0.40.19"
 subc-transport = "=0.20.4"
 subc-os = "=0.1.96"
 subc-client-rs = "=0.52.36"
-cortexkit-role-tool-provider = "=0.15.45"
+cortexkit-role-tool-provider = "=0.15.46"
 serde_json = "1"
 base64 = "0.22"
 tracing = "0.1"
@@ -40,8 +40,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-uti
 
 [dev-dependencies]
 cortexkit-role-compaction = "=0.5.7"
-cortexkit-role-llm-runner-conformance = "=0.19.104"
-cortexkit-role-llm-runner = "=0.10.99"
+cortexkit-role-llm-runner-conformance = "=0.19.107"
+cortexkit-role-llm-runner = "=0.10.102"
 cortexkit-role-harness = "=0.1.1"
 cortexkit-usage-steps = "=0.2.13"
 thalamus-harness-opencode = { path = "../../crates/thalamus-harness-opencode" }

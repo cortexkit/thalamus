@@ -302,6 +302,7 @@ export type HeadConnection = {
   forkTool(payload: ForkToolBody, deadline: number): Promise<ToolOutcome>;
   step(payload: StepBody, deadline?: number): Promise<StepAnswer>;
   stepRefused(payload: StepRefusedBody): Promise<unknown>;
+  stepFailed?(payload: { error: string }, deadline: number): Promise<{ retry?: unknown }>;
   renderFailed(payload: RenderFailedBody): Promise<RenderFailedAnswer>;
   stepRendered(payload: StepRenderedBody): Promise<unknown>;
   ackView?(version: number): Promise<{ view_recorded?: boolean }>;
@@ -683,6 +684,9 @@ export function createHeadConnector({
     // was.
     stepRefused: (payload) => queue ? report("refused", payload)
       : routePath("/pi/step/refused", stepAnswered && run.id ? { ...payload, run_id: run.id } : payload),
+    // The first request of a newly picked model failed: whether the turn has its earlier
+    // model again.
+    stepFailed: (payload, deadline) => routePath("/pi/step/failed", payload, deadline, "once"),
     // Asked while a model request waits, once: a module that can't answer leaves the
     // request refused as it would have been.
     renderFailed: (payload) => routePath("/pi/step/render_failed", payload, deadlineMs, "once"),

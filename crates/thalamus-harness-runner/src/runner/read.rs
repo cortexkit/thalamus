@@ -309,6 +309,11 @@ fn pi_row(raw: Box<RawValue>, value: &Value) -> Row {
     }
 }
 
+/// The run error that a Pi reply ending in `message` stands for.
+pub fn pi_host_error(message: &str) -> Option<RunError> {
+    pi_error(message).as_ref().map(host_error)
+}
+
 /// Pi's provider failure in the common error shape [`host_error`] reads. Pi 1.6.0's
 /// `AssistantMessage` retains only `errorMessage`, not separate status/type/code fields:
 /// `@earendil-works/pi-ai@1.6.0/dist/utils/error-body.js:139-145` writes either
@@ -1231,6 +1236,10 @@ pub(super) struct RunMeta {
     pub run_id: String,
     #[serde(default)]
     pub model: Option<thalamus_harness::ledger::RunModel>,
+    #[serde(default)]
+    pub(super) model_boundaries: Vec<super::model_change::Boundary>,
+    #[serde(default, rename = "model_change")]
+    pub(super) model_trial: Option<super::model_change::TrialProjection>,
     /// The send that started the run.
     #[serde(default)]
     pub send_id: String,
@@ -3658,6 +3667,8 @@ impl Runner {
             cortexkit_role_llm_runner::read::HeadInput::new("unknown")
         };
         let (head, waiting) = self.project_head(binding, &session_ref, &current, input)?;
+        let mut model_change = Value::Null;
+        self.put_model_change(&session_ref, &current, None, &mut model_change)?;
         drop(_guard.take());
         let mut reply = json!(match self.sealed_formats(&session_ref).await {
             Some(formats) => head.with_sealed_formats(formats),
@@ -3666,6 +3677,7 @@ impl Runner {
         if let Some(waiting) = waiting {
             reply[super::plan_wait::WAITING_SEND] = waiting;
         }
+        super::model_change::merge_model_change(&mut reply, model_change);
         Ok(reply)
     }
 
@@ -3969,7 +3981,9 @@ impl Runner {
                 },
                 None => "unknown",
             };
-            return Ok(json!({"state": state}));
+            let mut answer = json!({"state": state});
+            self.put_model_change(&session_ref, &session, None, &mut answer)?;
+            return Ok(answer);
         };
         let Some(run) = self.run_in(&session_ref, &session, &run_id)? else {
             return Ok(json!({"state": "unknown"}));
@@ -4046,7 +4060,7 @@ impl Runner {
         // always report identical token counts.
         status = status.with_usage(super::service_tier::run_usage(
             facts.usage.clone(),
-            run.applied_tier.unwrap_or_default(),
+            run.last_answering_tier().unwrap_or_default(),
         ));
         let final_row = match facts.final_assistant {
             Some(ordinal) if super::directives::wants_final_row(run) => {
@@ -4061,6 +4075,10 @@ impl Runner {
             }
         }
         let mut value = serde_json::to_value(status).expect("run status is JSON");
+        run.omit_mixed_model_tiers(&mut value);
+        if !run.terminal() {
+            self.put_model_change(session_ref, session, Some(&run.run_id), &mut value)?;
+        }
         super::causes::project_run_causes(run.causes.as_ref(), &mut value);
         if let Some(live) = &live {
             super::causes::tell_wait(self, session_ref, run, live, &mut value)?;
@@ -4139,7 +4157,7 @@ impl Runner {
         let facts = self.run_facts(session_ref, session, &run.run_id)?;
         result = result.with_usage(super::service_tier::run_usage(
             facts.usage.clone(),
-            run.applied_tier.unwrap_or_default(),
+            run.last_answering_tier().unwrap_or_default(),
         ));
         if run.terminal() {
             if let Some(finish) = normalized_finish(session, &facts) {
@@ -4203,6 +4221,7 @@ impl Runner {
             result = result.with_structured_output(structured);
         }
         let mut answer = serde_json::to_value(result).expect("run result is JSON");
+        run.omit_mixed_model_tiers(&mut answer);
         super::causes::project_run_causes(run.causes.as_ref(), &mut answer);
         if let Some(live) = &live {
             super::causes::tell_wait(self, session_ref, run, live, &mut answer)?;

@@ -26,6 +26,8 @@ pub enum Answer {
     },
     /// A limit may apply, and nobody can check it right now. The run is paused, as at a limit.
     Unchecked,
+    /// The provisional model was refused without sending the request.
+    ModelChangeFailed,
     Stop,
 }
 
@@ -40,18 +42,37 @@ pub struct Checks {
     claude_placements: BTreeMap<String, ClaudePlacement>,
     /// Absent on a run last checked by a build that didn't record it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    hold_start: Option<HoldStart>,
+    pub(super) hold_start: Option<HoldStart>,
 }
 
 /// The first step checked under a hold. Routing placed the hold for that step, after
 /// comparing it with the limits, so only later steps are asked about without an estimate.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-struct HoldStart {
+pub(super) struct HoldStart {
     hold_id: String,
     ordinal: u64,
 }
 
 impl Checks {
+    /// A model offer places its own hold for the request that takes the selection.
+    /// Keep old step keys and receipts, but the new placement starts with the next step.
+    pub(super) fn enter_model_hold(
+        &mut self,
+        hold: Option<&crate::routing::PlacedHold>,
+        credential: Option<&str>,
+    ) -> rusqlite::Result<()> {
+        self.revision = self
+            .revision
+            .checked_add(1)
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        self.credential_id = hold.and(credential).map(str::to_owned);
+        self.hold_start = hold.map(|hold| HoldStart {
+            hold_id: hold.hold_id.clone(),
+            ordinal: self.ordinal.saturating_add(1),
+        });
+        Ok(())
+    }
+
     fn is_later_on(&self, hold_id: &str, ordinal: u64) -> bool {
         match &self.hold_start {
             Some(start) => start.hold_id == hold_id && ordinal > start.ordinal,
@@ -402,6 +423,7 @@ pub(crate) const RUN_ENDED_ROUTING_CODE: &str = "run_ended";
 
 pub enum Stop {
     RunEnded,
+    ModelChangeFailed,
     Paused(Value),
 }
 
@@ -412,6 +434,9 @@ impl Stop {
                 json!({"code": PLUGIN_STOP_CODE, "routing_code": RUN_ENDED_ROUTING_CODE})
             }
             Self::Paused(refusal) => refusal,
+            // The step ends, and the host's way back from a failed model sends it again.
+            Self::ModelChangeFailed => json!({"code": PLUGIN_STOP_CODE,
+                "routing_code": super::model_change::MODEL_CHANGE_FAILED}),
         }
     }
 }
@@ -682,6 +707,7 @@ impl Runner {
         match checked {
             Ok(Checked { step_token }) => Answer::Forward { step_token },
             Err(Stop::RunEnded) => Answer::Stop,
+            Err(Stop::ModelChangeFailed) => Answer::ModelChangeFailed,
             Err(Stop::Paused(mut refusal)) => {
                 if matches!(
                     refusal["routing_code"].as_str(),
@@ -904,7 +930,7 @@ impl Runner {
                         &run.run_id,
                         &question,
                         Some(hold.owner()),
-                        run.refuses_limit,
+                        run.refuses_limit || run.provisional_model_step().is_some(),
                         deadline,
                     )
                     .await
@@ -950,10 +976,34 @@ impl Runner {
                 })
             }
             BudgetAnswer::OwnerChanged => {
-                return Err(self.end_changed_budget_owner(session, run_id, revision))
+                if run.provisional_model_step().is_some() {
+                    if let Some(stop) = self
+                        .reject_model_before_request(
+                            session,
+                            &run,
+                            super::model_change::spend_failure_causes(None),
+                        )
+                        .await
+                    {
+                        return Err(stop);
+                    }
+                }
+                return Err(self.end_changed_budget_owner(session, run_id, revision));
             }
             BudgetAnswer::Verdict(..) | BudgetAnswer::GoOn => return checked(),
         };
+        if run.provisional_model_step().is_some() {
+            if let Some(stop) = self
+                .reject_model_before_request(
+                    session,
+                    &run,
+                    super::model_change::spend_failure_causes(pause.as_ref().limit()),
+                )
+                .await
+            {
+                return Err(stop);
+            }
+        }
         self.store
             .write(session, |tx| {
                 let mut run = match self.spend_current(tx, run_id, revision)? {

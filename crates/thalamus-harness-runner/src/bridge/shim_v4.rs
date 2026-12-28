@@ -32,6 +32,9 @@ pub const PI_STEP: &str = "/pi/step";
 pub const PI_RESTART: &str = "/pi/restart";
 /// The extension refused a model request; the run ends with its reason.
 pub const PI_STEP_REFUSED: &str = "/pi/step/refused";
+/// The first request of a newly picked model failed before an answer; the answer says
+/// whether the turn has its earlier model again.
+pub const PI_STEP_FAILED: &str = "/pi/step/failed";
 /// The extension couldn't render the session's compaction view where it says: the view's
 /// rendering fallback moves, and the answer says whether to plan the step again.
 pub const PI_STEP_RENDER_FAILED: &str = "/pi/step/render_failed";
@@ -81,6 +84,7 @@ pub fn pi_route(path: &str) -> bool {
             | PI_STEP
             | PI_RESTART
             | PI_STEP_REFUSED
+            | PI_STEP_FAILED
             | PI_STEP_RENDER_FAILED
             | PI_STEP_RENDERED
             | PI_MARKER

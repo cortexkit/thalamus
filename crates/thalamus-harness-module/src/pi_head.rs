@@ -307,6 +307,7 @@ pub mod core_plan;
 mod export;
 mod fork;
 mod handing;
+mod model_offers;
 mod moved;
 #[cfg(any(unix, windows))]
 pub(crate) use moved::ModelNames;
@@ -480,6 +481,8 @@ pub struct PiHeadHost {
     #[cfg(any(unix, windows))]
     session_generations:
         Mutex<BTreeMap<String, std::sync::Weak<crate::pi_hosted::on_demand::Generation>>>,
+    /// The models offered to running turns ([`model_offers`]).
+    offers: crate::told_models::ToldModels,
     /// Each held Pi's process identity, by its session file, kept until that process is
     /// proven gone: a lost link doesn't end the process, and an accepted Stop for it is
     /// recorded against this identity. A module start fills it again from the identities
@@ -646,6 +649,7 @@ impl PiHeadHost {
             session_supervisor: Mutex::default(),
             #[cfg(any(unix, windows))]
             session_generations: Mutex::default(),
+            offers: Default::default(),
             held_identities: Mutex::new(BTreeMap::new()),
             held_keys: Mutex::new(BTreeMap::new()),
             catalog_trust: Default::default(),
@@ -2679,6 +2683,34 @@ fn pi_model_route(models: &[Value], model: &OpenModel) -> Option<String> {
 
 #[async_trait]
 impl Host for PiHeadHost {
+    fn takes_run_model_offers(&self) -> bool {
+        true
+    }
+
+    async fn offer_run_model(
+        &self,
+        reference: &str,
+        offer: &crate::runner::host::RunModelOffer,
+    ) -> Result<(), crate::runner::Refusal> {
+        let switch = self.switch_model(reference, &offer.selection);
+        self.offers
+            .tell(reference, &offer.run_id, offer.generation, false, switch)
+            .await
+    }
+
+    async fn take_back_run_model(
+        &self,
+        reference: &str,
+        run_id: &str,
+        generation: u64,
+        selection: &cortexkit_role_llm_runner::head_selection::PlanModel,
+    ) -> Result<(), crate::runner::Refusal> {
+        let switch = self.switch_model(reference, selection);
+        self.offers
+            .tell(reference, run_id, generation, true, switch)
+            .await
+    }
+
     #[cfg(any(unix, windows))]
     async fn installed_move_version(
         &self,

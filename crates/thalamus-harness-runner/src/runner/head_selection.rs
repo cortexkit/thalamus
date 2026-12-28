@@ -62,6 +62,13 @@ pub struct HeadSelection {
     /// host model other than this one is a switch the host made itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asked: Option<RunModel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) model_change: Option<super::model_change::ChoiceMoment>,
+    #[serde(
+        default,
+        skip_serializing_if = "super::model_change::HostOfferState::is_empty"
+    )]
+    pub(super) model_offer: super::model_change::HostOfferState,
 }
 
 impl HeadSelection {
@@ -72,7 +79,11 @@ impl HeadSelection {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.plan.is_none() && self.current.is_none() && self.asked.is_none()
+        self.plan.is_none()
+            && self.current.is_none()
+            && self.asked.is_none()
+            && self.model_change.is_none()
+            && self.model_offer.is_empty()
     }
 
     fn record_model_switch(&mut self, provider: &str, model: &str, now: u64) {
@@ -88,10 +99,25 @@ impl HeadSelection {
     /// to the last accepted `plan.model` records no switch. Answers whether it recorded
     /// one.
     pub fn plan_accepted(&mut self, model: Option<PlanModel>, now: u64) -> bool {
+        self.plan_selected(model, now, false)
+    }
+
+    pub(super) fn plan_selected(
+        &mut self,
+        model: Option<PlanModel>,
+        now: u64,
+        chosen: bool,
+    ) -> bool {
         let Some(model) = model else {
             return false;
         };
-        if self.plan.as_ref() == Some(&model) {
+        if self.plan.as_ref() == Some(&model)
+            && (!chosen
+                || self.current.as_ref().is_some_and(|current| {
+                    current.same_model(&model.provider, &model.model, model.variant.as_deref())
+                        && current.service_tier == model.service_tier.unwrap_or_default()
+                }))
+        {
             return false;
         }
         self.record_model_switch(&model.provider, &model.model, now);
@@ -130,6 +156,7 @@ impl HeadSelection {
             service_tier: self.default_tier(),
             at_ms: now,
         });
+        self.model_change = None;
         true
     }
 }

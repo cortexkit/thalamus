@@ -727,6 +727,9 @@ impl Runner {
             if !turn_end_stamp && event["event"]["type"] == "turn_end_word_changed" {
                 continue;
             }
+            if !self.takes_mid_run_model() && super::model_change::is_model_change_event(&event) {
+                continue;
+            }
             if !event["event"].is_object() {
                 let legacy = event
                     .as_object_mut()
@@ -3243,6 +3246,9 @@ impl Runner {
         session: &str,
         mut batch: crate::bridge::shim_v4::EventBatch,
     ) -> Result<(), &'static str> {
+        if !self.show_after_model_change(session, &mut batch).await {
+            return Ok(());
+        }
         let waited = std::time::Instant::now();
         let _guard = self.lock(session).await;
         let waited_ms = waited.elapsed().as_millis() as u64;

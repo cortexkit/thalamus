@@ -122,7 +122,8 @@ impl Runner {
 
     /// Why the session's next model request must ask the module before it goes out, when
     /// something waits that only a step's answer delivers: `send`, `setup`, `view` or
-    /// `cache`, `limit` for a changed routed cap, or `refused` for a length refusal its
+    /// `cache`, `limit` for a changed routed cap, `model` for a newly picked model or speed
+    /// (the plugin can't see a speed alone), or `refused` for a length refusal its
     /// next request rides on again.
     /// `unknown` when the store couldn't be read for one of these, so the request asks and
     /// the step finds out. Being forkable adds no reason: a fork starts from the request
@@ -270,6 +271,11 @@ impl Runner {
     /// result. `managed` is whether the session's plan names a compaction provider, when
     /// the caller already read its record.
     fn session_asks(&self, session_ref: &str, managed: Option<bool>) -> Option<&'static str> {
+        match self.run_models(session_ref) {
+            Ok(Some(models)) if models.changing() => return Some("model"),
+            Ok(_) => {}
+            Err(_) => return Some("unknown"),
+        }
         if let Some(compaction) = self.compaction() {
             // A session whose plan names a compaction provider is set up again by each
             // module instance, at the first step that instance answers. Asked for every

@@ -85,6 +85,8 @@ pub(crate) struct AntigravityHost {
     services: Mutex<Option<Arc<Services>>>,
     logins: OnceLock<crate::listed_logins::ListedLogins>,
     forks: Arc<crate::runner::fork::Forks>,
+    /// The models offered to running turns.
+    offers: crate::told_models::ToldModels,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     starts: starts::Starts,
     /// The folders of first starts an earlier module didn't finish, until they are removed.
@@ -284,6 +286,7 @@ impl AntigravityHost {
             services: Mutex::default(),
             logins: OnceLock::new(),
             forks: Arc::default(),
+            offers: Default::default(),
             sessions: Mutex::default(),
             starts: Default::default(),
             leftovers: Arc::default(),
@@ -1105,8 +1108,55 @@ fn selected_route(model: &RunModel) -> Result<&'static str, route::RouteError> {
     )
 }
 
+/// The route of a selection that a running turn takes.
+pub(super) fn offered_route(
+    selection: &cortexkit_role_llm_runner::head_selection::PlanModel,
+) -> Result<&'static str, route::RouteError> {
+    route::resolve_native_route_id(
+        &format!("{}/{}", selection.provider, selection.model),
+        selection.variant.as_deref(),
+    )
+}
+
 #[async_trait::async_trait]
 impl Host for AntigravityHost {
+    fn takes_run_model_offers(&self) -> bool {
+        true
+    }
+
+    /// The gateway sends each step to the model that the run has by then
+    /// ([`gateway::step_model`]), and the agent isn't told.
+    async fn offer_run_model(
+        &self,
+        reference: &str,
+        offer: &crate::runner::host::RunModelOffer,
+    ) -> Result<(), crate::runner::Refusal> {
+        let known = async {
+            offered_route(&offer.selection)
+                .map(|_| ())
+                .map_err(|error| {
+                    crate::runner::Refusal::new(
+                        "unsupported_model",
+                        &error.to_string(),
+                        Some(json!({"field": "model"})),
+                    )
+                })
+        };
+        self.offers
+            .tell(reference, &offer.run_id, offer.generation, false, known)
+            .await
+    }
+
+    async fn take_back_run_model(
+        &self,
+        _reference: &str,
+        _run_id: &str,
+        _generation: u64,
+        _selection: &cortexkit_role_llm_runner::head_selection::PlanModel,
+    ) -> Result<(), crate::runner::Refusal> {
+        Ok(())
+    }
+
     fn ends_with_module(&self) -> bool {
         true
     }

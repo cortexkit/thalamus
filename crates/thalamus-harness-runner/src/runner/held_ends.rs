@@ -772,6 +772,8 @@ fn hand_over_withdrawn(
                     temperature: super::temperature::starting(send),
                     persistent: send.persistent,
                     routed_limits: None,
+                    model_change: None,
+                    model_boundaries: Vec::new(),
                     model: send.model.clone(),
                     effort_change_cache: None,
                     cache: super::cache_policy::of_frozen(&session.frozen),

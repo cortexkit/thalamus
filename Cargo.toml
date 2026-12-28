@@ -78,7 +78,7 @@ subc-client-rs = "=0.52.36"
 subc-config = "=0.2.19"
 subc-jsonc = "=0.1.8"
 subc-os = "=0.1.96"
-cortexkit-role-tool-provider = "=0.15.45"
+cortexkit-role-tool-provider = "=0.15.46"
 # The documents and answers of `restore`, shared with `ck` and the backup service.
 cortexkit-restore = "=0.1.7"
 cortexkit-role-step-transform-provider = "=0.6.4"
@@ -86,7 +86,7 @@ cortexkit-role-agent-data = "=0.5.4"
 # The Claude Code gateway uses this protocol to serve history reads with message tags
 # it assigns.
 # `saved-output-files`: the writer of the files that keep a cut tool result whole.
-cortexkit-role-llm-runner = { version = "=0.10.99", features = ["saved-output-files", "causes"] }
+cortexkit-role-llm-runner = { version = "=0.10.102", features = ["saved-output-files", "causes"] }
 cortexkit-role-budget = "=0.1.26"
 cortexkit-role-routing = "=0.10.24"
 fusiform-protocol = "=0.110.0"

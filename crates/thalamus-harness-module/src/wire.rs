@@ -782,6 +782,7 @@ pub(crate) fn open_runner(
     runner.set_session_holds(true);
     runner.set_spend_limit_refusals(true);
     runner.set_turn_end_stamps(true);
+    runner.set_mid_run_model(true);
     runner.set_package_source(Arc::new(
         crate::runner::harness_move::package_route::Daemon::new(
             connection_file_path.to_path_buf(),

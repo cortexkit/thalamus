@@ -25,7 +25,7 @@ use self::kept_texts::{same_message, KeptTexts};
 use super::Opencode2Host;
 use crate::bridge::shim_v4::{self, Transport};
 use crate::runner::request_rides::RidePlan;
-use crate::runner::Runner;
+use crate::runner::{ModelRequest, Runner};
 use hyper::StatusCode;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -60,13 +60,16 @@ pub const STEP_RENDER_FAILED: &str = "/oc2/step/render_failed";
 /// The plugin's report queue for a session: the step refusals and render reports it
 /// couldn't send, applied once each ([`crate::runner::outbox`]).
 pub const OUTBOX: &str = "/oc2/outbox";
+/// The first request of a newly picked model failed before an answer
+/// ([`Endpoint::failed_model_step`]).
+pub const STEP_FAILED: &str = "/oc2/step/failed";
 /// A model request's render, as the plugin timed it: reported after the request went
 /// out, so it never holds the request up.
 pub const STEP_RENDERED: &str = "/oc2/step/rendered";
 
 pub struct Endpoint {
-    runner: Arc<Runner>,
-    host: Arc<Opencode2Host>,
+    pub(super) runner: Arc<Runner>,
+    pub(super) host: Arc<Opencode2Host>,
     transport: Arc<Transport>,
     tools: Arc<crate::head_tools::HeadTools>,
     token: String,
@@ -363,7 +366,14 @@ fn refuse_fork(flight: &crate::runner::fork::Flight, report: &Value) {
 fn answered_once(path: &str) -> bool {
     matches!(
         path,
-        SURFACE | SURFACE_CONFIRM | PRE_USER | ROUTING | MARKER | STEP_REFUSED | STEP_RENDER_FAILED
+        SURFACE
+            | SURFACE_CONFIRM
+            | PRE_USER
+            | ROUTING
+            | MARKER
+            | STEP_REFUSED
+            | STEP_FAILED
+            | STEP_RENDER_FAILED
     )
 }
 
@@ -632,6 +642,7 @@ impl Endpoint {
                 | MARKER
                 | ROWS
                 | STEP_REFUSED
+                | STEP_FAILED
                 | STEP_RENDER_FAILED
                 | STEP_RENDERED
                 | OUTBOX
@@ -1051,6 +1062,18 @@ impl Endpoint {
                         .unwrap_or_else(|p| p.into_inner())
                         .insert(reference.to_owned());
                 }
+                // Before anything is planned for the request: with another model come its
+                // limits, its cache and what it can read of the history.
+                let mut trial = false;
+                if step {
+                    match self.model_of_request(reference, &value).await? {
+                        ModelRequest::Superseded => {
+                            return Ok(json!({"managed": true, "superseded": true}));
+                        }
+                        request => trial = request == ModelRequest::Provisional,
+                    }
+                    phases.mark("model");
+                }
                 // A request that follows a tool result is never its run's first, and
                 // neither is one whose run already holds a reply, whatever the module has
                 // seen of the run: the run's first request may have gone out without
@@ -1232,6 +1255,10 @@ impl Endpoint {
                                 None
                             }
                         });
+                        // The first request on another model is where a change that came
+                        // with the model applies.
+                        let riding =
+                            riding.or_else(|| trial.then_some(crate::runner::Riding::History));
                         let riding = riding.filter(|_| !resuming).or_else(|| {
                             surface["view_version"]
                                 .as_u64()
@@ -1499,6 +1526,9 @@ impl Endpoint {
                 }
                 self.runner
                     .record_answered_output(reference, &surface["limits"]);
+                if trial {
+                    surface["model_trial"] = json!(true);
+                }
                 // After everything above that reads the tools as the plan offers them.
                 crate::runner::pre_tool::serve_waits(&mut surface);
                 Ok(surface)
@@ -1691,6 +1721,7 @@ impl Endpoint {
                 }
                 Ok(json!({}))
             }
+            STEP_FAILED => self.failed_model_step(reference, &value["error"]).await,
             // The plugin couldn't render the session's compaction view: answered at once
             // with whether to plan the step again.
             STEP_RENDER_FAILED => self.runner.render_failed_answer(reference, &value).await,

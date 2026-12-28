@@ -465,6 +465,7 @@ impl Relay {
         Some(Reasked::Chosen(Box::new(ReaskedChoice {
             question: std::cell::Cell::new(pending),
             admitted: Admitted {
+                awaiting_model_request: false,
                 id: id.into(),
                 chosen_at: crate::now().0,
                 used: continuation.is_some(),

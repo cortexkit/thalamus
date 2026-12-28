@@ -437,6 +437,7 @@ impl Tx<'_> {
         end: End<'_>,
         admission_id: Option<String>,
         run_id: Option<&str>,
+        step_mid: Option<&str>,
     ) -> rusqlite::Result<()> {
         let Some(first) = group.first() else {
             return Ok(());
@@ -453,7 +454,29 @@ impl Tx<'_> {
             if matches!(rows[selected].harness.as_str(), OPENCODE | PI) {
                 let run: Option<crate::runner::read::RunMeta> = self.run_summary(run_id)?;
                 if let Some(tier) = run
-                    .and_then(|run| run.applied_tier)
+                    .map(|run| -> rusqlite::Result<_> {
+                        let Some(mid) = step_mid.filter(|_| !run.model_boundaries.is_empty())
+                        else {
+                            if run.model_boundaries.is_empty() {
+                                return Ok(run.last_answering_tier());
+                            }
+                            let report = &group[selected].report;
+                            return Ok(super::super::model_change::Boundary::tier_for_model(
+                                &run.model_boundaries,
+                                &report.provider,
+                                &report.model,
+                            ));
+                        };
+                        Ok(self.entry_ordinal(&run.lineage, mid)?.and_then(|ordinal| {
+                            super::super::model_change::Boundary::selection_at(
+                                &run.model_boundaries,
+                                ordinal,
+                            )
+                            .and_then(|selection| selection.service_tier)
+                        }))
+                    })
+                    .transpose()?
+                    .flatten()
                     .and_then(crate::runner::service_tier::applied)
                 {
                     rows[selected].record_applied_tier(tier)?;
@@ -604,6 +627,7 @@ impl Tx<'_> {
             End::Matched(step_ref),
             admission_id,
             run_id.or(held_run.as_deref()),
+            mid,
         )?;
         Ok(Some(cache))
     }
@@ -1100,7 +1124,14 @@ impl Tx<'_> {
                 for members in &groups {
                     let id = members[0].group;
                     if leftovers.contains(&id) {
-                        self.payer_resolve(members, members.len() - 1, End::Leftover, None, None)?;
+                        self.payer_resolve(
+                            members,
+                            members.len() - 1,
+                            End::Leftover,
+                            None,
+                            None,
+                            None,
+                        )?;
                     } else if id == group {
                         let selected = &members[report].report;
                         if agreeing > 1 {
@@ -1122,6 +1153,7 @@ impl Tx<'_> {
                             End::Matched(mid),
                             admission_id,
                             run_id,
+                            Some(mid),
                         )?;
                     }
                 }
@@ -1139,7 +1171,7 @@ impl Tx<'_> {
                     attempt_id = %members[last].report.attempt_id,
                     report = ?members[last].report.total(), row = ?row,
                     "no queued billing report agrees with the stored row; the oldest goes out unmatched");
-                self.payer_resolve(members, last, End::Unmatched, None, None)?;
+                self.payer_resolve(members, last, End::Unmatched, None, None, None)?;
                 Ok(StepCache::NoReport)
             }
         }
@@ -1202,7 +1234,7 @@ impl Tx<'_> {
                 .unwrap_or(0);
             let row_may_come = under_way_since.is_some_and(|since| newest >= since);
             if cutoff.is_none_or(|cutoff| newest <= cutoff && !row_may_come) {
-                self.payer_resolve(&members, members.len() - 1, End::Leftover, None, None)?;
+                self.payer_resolve(&members, members.len() - 1, End::Leftover, None, None, None)?;
             }
         }
         self.tx.execute(

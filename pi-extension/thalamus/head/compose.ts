@@ -6,6 +6,7 @@ import { createEvents, registerEvents } from "./events.ts";
 import { registerPreUser, registerWordlessMedia } from "./input.ts";
 import { createMarker, refuseOwnCompaction } from "./marker.ts";
 import type { BoundaryEvent } from "./marker.ts";
+import { registerModelChanges } from "./model-change.ts";
 import { createPlanNotes } from "./plan-notes.ts";
 import type { PlanNotes } from "./plan-notes.ts";
 import { createRecorder } from "./record.ts";
@@ -83,6 +84,7 @@ export function registerManagedHead(pi: ExtensionAPI, {
   headOptions, loadHelpers = loadPiHelpers, clean, onError = () => {}, retryMs = 100,
   sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), recorder, deferActivation = false,
 }: ComposeOptions = {}) {
+  const models = registerModelChanges(pi, { connection: (id) => managed.session(id)?.connection });
   const head = registerHead(pi, headOptions);
    // Recording is opt-in: the folder contains the recorder's expiring switch file.
    const recordSwitchDir = (headOptions?.env ?? process.env).THALAMUS_PI_RECORD_SWITCH_DIR;
@@ -234,11 +236,11 @@ export function registerManagedHead(pi: ExtensionAPI, {
     const temperature = temperatures.get(id);
     const warmed = temperature === undefined ? undefined : temperaturePayload(capped ?? event.payload, temperature);
     const changed = warmed ?? capped;
-    return tierPayload(id, ctx.model, changed ?? event.payload) ?? changed;
+    return tierPayload(id, models.requestModel(id) ?? ctx.model, changed ?? event.payload) ?? changed;
   });
   pi.on("before_provider_headers", (event, ctx) => {
     const id = ctx?.sessionManager?.getSessionId?.();
-    if (id && managed.session(id) && fastClaude.has(id)) fastHeaders(ctx.model, event.headers);
+    if (id && managed.session(id) && fastClaude.has(id)) fastHeaders(models.requestModel(id) ?? ctx.model, event.headers);
   });
 
   const untrusted = createTrustCheck({ env: headOptions?.env ?? process.env });
@@ -260,7 +262,7 @@ export function registerManagedHead(pi: ExtensionAPI, {
         onLimits: (limits) => keepLimits(sessionID, limits),
         media: { get: () => mediaLimits.get(sessionID), set: (limits) => keepMedia(sessionID, limits) },
         planNotes: notes,
-        asks, session: sessionID,
+        asks, session: sessionID, models,
         ...(untrusted ? { untrusted } : {}),
         ...(clean ? { clean } : {}), ...(records ? { recorder: records } : {}) }),
       // The turn's live lifecycle and text go out before the module reads the entries
@@ -328,6 +330,7 @@ export function registerManagedHead(pi: ExtensionAPI, {
   }) });
   const windowHooks = registerWindow(pi, { head: managed, create, onError, fenced: () => marked(),
     runOver: (id) => tools.runOver(id),
+    model: (ctx) => models.requestModel(ctx.sessionManager.getSessionId()) ?? ctx.model,
     settled: (ctx) => managed.started(ctx.sessionManager.getSessionId()) });
   const boundary = (event: BoundaryEvent, ctx: ExtensionContext) => markers.get(ctx.sessionManager.getSessionId())?.boundary(event, ctx.sessionManager);
   pi.on("turn_end", boundary);
@@ -348,6 +351,7 @@ export function registerManagedHead(pi: ExtensionAPI, {
     connection: (id) => managed.session(id)?.connection,
     ready: managed.started,
     systemText: tools.systemText,
+    requestModel: models.requestModel,
     turnNotes: (id) => turnNotes.get(id) ?? [],
     planNotes: (id) => planNotes.get(id)?.held() ?? [],
     kept,
@@ -421,7 +425,7 @@ export function registerManagedHead(pi: ExtensionAPI, {
   // there.
   const activate = () => installRouting({ session: (id) => managed.session(id), turnNotes: (id) => turnNotes.get(id) ?? [],
     planNotes: (id) => planNotes.get(id), cache: (id) => caches.get(id), toolWait: (id) => tools.toolWait(id),
-    outputCap: (id) => outputCaps.get(id), fork: forks.route });
+    outputCap: (id) => outputCaps.get(id), fork: forks.route, stale: models.refusal });
   if (!deferActivation) activate();
 
   pi.on("session_shutdown", (_event, ctx) => {

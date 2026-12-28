@@ -308,6 +308,25 @@ impl Runner {
         Ok(Some(now.awaits))
     }
 
+    /// Refresh the reader's view of a live run without clearing its current wait.
+    pub(super) fn log_model_choice_in(
+        &self,
+        tx: &mut store::Tx<'_>,
+        session_ref: &str,
+        run: Option<(&str, &Waits)>,
+    ) -> rusqlite::Result<()> {
+        if let Some((run_id, waits)) = run {
+            if let Some(run) = tx
+                .run_summary::<RunMeta>(run_id)?
+                .filter(|run| !run.terminal())
+            {
+                let now = self.live_run_in(tx, session_ref, &run, waits)?;
+                tx.event(now.event(run_id));
+            }
+        }
+        Ok(())
+    }
+
     /// The step in flight waits for its compaction provider's view until `deadline_ms`,
     /// and has for a second already. The answer ends the report when it is dropped.
     pub(super) fn report_ride_wait(

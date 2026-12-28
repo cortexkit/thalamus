@@ -89,8 +89,12 @@ impl Relay {
         }
         let account_id = previous.account.account_id.clone();
         let denied = |code: String, detail: &Value| {
+            let model_failure_causes = fence
+                .filter(|fence| fence.model_trial)
+                .map(|_| model_change_refusal_causes(&code, detail, provider, model, &module));
             let mut selection = refusal(code, detail, now());
             selection.refusal_causes = crate::runner::causes::origin_causes(detail, &module);
+            selection.model_failure_causes = model_failure_causes;
             if selection.refused.as_deref() == Some(cortexkit_role_budget::SPEND_LIMIT_REACHED) {
                 selection.spend_denial = RoutingSpendDenial::from_refusal(
                     detail,

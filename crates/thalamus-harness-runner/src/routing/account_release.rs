@@ -366,6 +366,24 @@ pub(super) fn terminal_runs(
 }
 
 impl Relay {
+    pub(super) fn release_unstarted_model(&self, admission: &super::Admitted) {
+        self.queue_account_releases(
+            &(
+                admission.session.clone().unwrap_or_default(),
+                admission.run.clone(),
+            ),
+            Some((
+                &admission.id,
+                &Unresolved {
+                    module: admission.module.clone(),
+                    repeat_after_ms: None,
+                },
+            )),
+            None,
+            true,
+        );
+    }
+
     /// Called under `order`, after any observations already decided for this run.
     fn queue_account_releases(
         &self,

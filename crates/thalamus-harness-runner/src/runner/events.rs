@@ -520,7 +520,7 @@ impl Runner {
 
     /// Whether the session's history must stay as it is indexed: it is moving, or its harness
     /// data are still being brought back.
-    fn has_moving_index(&self, session_ref: &str) -> bool {
+    pub(super) fn has_moving_index(&self, session_ref: &str) -> bool {
         matches!(
             self.store.cuts.gate.check_served(session_ref),
             Err(crate::agent_data::freeze::Frozen::Moving(_)
@@ -1091,6 +1091,7 @@ impl Runner {
         let (mut runs, mut stored_runs) = self.store.read(session_ref, |tx| {
             tx.live_runs_with_rows_on::<RunRecord>(&session.lineage)
         })?;
+        self.kick_observed_model_change(session_ref, &session, &runs);
         // Before any landing below is read: a steer that becomes a run of its own must
         // land on that run, not on the stopped one it was handed into.
         self.start_runs_for_untaken_steers(
@@ -1497,6 +1498,8 @@ impl Runner {
                         temperature: super::temperature::starting(send),
                         persistent: send.persistent,
                         routed_limits: None,
+                        model_change: None,
+                        model_boundaries: Vec::new(),
                         model: send.model.clone(),
                         effort_change_cache: None,
                         // Provisional like the stamp: landing fixes it as the run starts.
@@ -3427,6 +3430,21 @@ impl Runner {
                 ended => ended,
             };
             if let Some((terminal, error)) = ended {
+                if let Some(error) = error.as_ref().filter(|error| {
+                    self.takes_mid_run_model()
+                        && terminal == "error"
+                        && !run.cancel_requested
+                        && run.provisional_model_step().is_some()
+                        && (runner_made && super::steps::never_sent(&error.provider_code)
+                            || super::plan_pause::proved_model_refusal(&json!(error)))
+                }) {
+                    // This pass collected its run snapshot before a durable rollback.
+                    // Do not write the stale ending or dispatch tools from it.
+                    drop(guard.take());
+                    Box::pin(self.reject_model_for(session_ref, &session.harness, run, error))
+                        .await;
+                    return Ok(host::HostState::Busy);
+                }
                 if limit_stop.is_some_and(|stop| stop.run_id == run.run_id) {
                     refusal_reported = true;
                 }
@@ -3714,6 +3732,8 @@ impl Runner {
                 temperature: super::temperature::starting(send),
                 persistent: send.persistent,
                 routed_limits: None,
+                model_change: None,
+                model_boundaries: Vec::new(),
                 model: send.model.clone(),
                 effort_change_cache: None,
                 cache: super::cache_policy::of_frozen(&session.frozen),
@@ -4780,6 +4800,8 @@ pub(super) fn pending_ordered_run(
         temperature: super::temperature::starting(send),
         persistent: send.persistent,
         routed_limits: None,
+        model_change: None,
+        model_boundaries: Vec::new(),
         model: send.model.clone(),
         effort_change_cache: None,
         cache: super::cache_policy::of_frozen(&session.frozen),

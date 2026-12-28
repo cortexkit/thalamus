@@ -7,41 +7,20 @@ use super::{
 use crate::management::OpenModel;
 use crate::neutral::rides::selection_change;
 use cortexkit_role_compaction::{ride::RideCause, setup::ModelRef};
-use cortexkit_role_llm_runner::head_selection::PlanModel;
+use cortexkit_role_llm_runner::baseline::Baseline;
+use cortexkit_role_llm_runner::head_selection::{
+    model_cost_codes::*, ModelChangeCosts, ModelChangeCostsRequest, ModelCost, PlanModel,
+};
 use rusqlite::{params, OptionalExtension};
 use sha2::{Digest, Sha256};
 
-// cortexkit-role-llm-runner will provide these wire names with its `mid_run_model` contract.
-pub(super) const OP: &str = "session.model_change_costs";
-#[cfg(test)]
-pub(super) const GROUP: &str = "mid_run_model";
-const REASONING_LOST: &str = "reasoning_lost";
-const TURN_REASONING_LOST: &str = "turn_reasoning_lost";
-const CACHE_LOST: &str = "cache_lost";
-const TOO_LONG: &str = "too_long";
-const ATTACHMENTS_UNREADABLE: &str = "attachments_unreadable";
-const EFFORT_REPLACED: &str = "effort_replaced";
-const UNAVAILABLE: &str = "unavailable";
+pub(super) use cortexkit_role_llm_runner::capabilities::MID_RUN_MODEL as GROUP;
+pub(super) use cortexkit_role_llm_runner::ops::SESSION_MODEL_CHANGE_COSTS as OP;
 
 const MAX_ENTRIES: usize = 512;
 
 #[cfg(test)]
 mod tests;
-
-fn active_run(tx: &store::Tx<'_>, lineage: &str) -> rusqlite::Result<Option<RunRecord>> {
-    let raw: Option<String> = tx
-        .tx
-        .prepare_cached(concat!(
-            "SELECT summary FROM harness_runner_run INDEXED BY harness_runner_unsettled_run
-             WHERE session_ref=?1 AND ",
-            include_str!("store/idle_run.sql"),
-            " AND json_extract(summary,'$.lineage')=?2 AND json_extract(summary,'$.state')='active'
-             ORDER BY seq DESC LIMIT 1"
-        ))?
-        .query_row(params![tx.session_ref, lineage], |row| row.get(0))
-        .optional()?;
-    raw.as_deref().map(decode_index).transpose()
-}
 
 struct RequestWindow {
     first: u64,
@@ -481,17 +460,18 @@ pub(super) fn follows_session(tx: &store::Tx<'_>, run: &RunRecord) -> rusqlite::
 
 #[derive(Default)]
 struct Costs {
-    shared: Vec<Value>,
-    step_only: Vec<Value>,
+    shared: Vec<ModelCost>,
+    step_only: Vec<ModelCost>,
     unknown: bool,
 }
 
 impl Costs {
     fn add(&mut self, code: &str, values: Option<Value>) {
-        self.shared.push(match values {
-            Some(values) => json!({"code": code, "values": values}),
-            None => json!({"code": code}),
-        });
+        let mut cost = ModelCost::new(code);
+        if let Some(Value::Object(values)) = values {
+            cost = cost.with_values(values);
+        }
+        self.shared.push(cost);
     }
 
     fn unavailable(&mut self, why: ModelUnavailable, route: &OpenModel) {
@@ -507,16 +487,17 @@ impl Costs {
     }
 
     fn reply(self, model: &PlanModel, current: &PlanModel, following: Option<&RunRecord>) -> Value {
-        let ask = following.is_some()
-            && (self.unknown || !self.shared.is_empty() || !self.step_only.is_empty());
-        let next_step: Vec<_> = self.shared.iter().chain(&self.step_only).collect();
-        let mut reply = json!({"current": current, "model": model, "ask": ask,
-            "next_step": next_step, "next_run": self.shared});
+        let next_step: Vec<_> = self.shared.iter().cloned().chain(self.step_only).collect();
+        let mut reply =
+            ModelChangeCosts::new(current.clone(), model.clone(), next_step, self.shared);
         if let Some(run) = following {
-            reply["run_id"] = json!(run.run_id);
-            reply["basis"] = json!(model_basis_of(&run.run_id, current));
+            reply = reply.with_running_run(
+                &run.run_id,
+                model_basis_of(&run.run_id, current),
+                self.unknown,
+            );
         }
-        reply
+        json!(reply)
     }
 }
 
@@ -531,6 +512,26 @@ impl Runner {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Whether a running turn on `harness` can take another model.
+    pub(super) fn declares_mid_run_model(&self, harness: &str) -> bool {
+        self.takes_mid_run_model()
+            && self
+                .hosts
+                .get(harness)
+                .is_some_and(|host| host.takes_run_model_offers())
+    }
+
+    /// Say in a session's baseline that its running turn can take another model. This is said
+    /// at each read and never stored: a build from before it doesn't know the member, and would
+    /// go on promising what it refuses.
+    pub(super) fn say_mid_run_model(&self, harness: &str, baseline: &mut Baseline) {
+        if self.declares_mid_run_model(harness) {
+            baseline
+                .session_capabilities
+                .insert(GROUP.into(), Value::Bool(true));
+        }
+    }
+
     pub(super) fn model_change_costs(
         &self,
         binding: &Binding,
@@ -539,9 +540,10 @@ impl Runner {
         if let Some(field) = params.keys().find(|field| field.as_str() != "model") {
             return Err(Refusal::invalid(field));
         }
-        let mut picked: PlanModel =
-            serde_json::from_value(params.get("model").cloned().unwrap_or_default())
+        let request: ModelChangeCostsRequest =
+            serde_json::from_value(Value::Object(params.clone()))
                 .map_err(|_| Refusal::invalid("model"))?;
+        let mut picked = request.model;
         if picked.provider.trim().is_empty()
             || picked.model.trim().is_empty()
             || picked
@@ -668,7 +670,7 @@ impl Runner {
         facts: Option<&ChangeFacts>,
         mut costs: Costs,
     ) -> rusqlite::Result<Result<Value, Refusal>> {
-        let active = active_run(tx, &session.lineage)?;
+        let active = self.admitted_run_in(tx)?;
         let Some(current) = active
             .as_ref()
             .and_then(run_selection)
@@ -693,7 +695,7 @@ impl Runner {
             return Ok(Ok(Costs::default().reply(picked, &current, following)));
         }
         if let Some(why) = self.recently_refused_sign_in(tx, session, picked)? {
-            costs.shared.retain(|cost| cost["code"] != UNAVAILABLE);
+            costs.shared.retain(|cost| cost.code != UNAVAILABLE);
             costs.unavailable(
                 why,
                 &OpenModel {
@@ -841,7 +843,7 @@ impl Runner {
                 costs.add(REASONING_LOST, None);
             }
             if turn {
-                costs.step_only.push(json!({"code": TURN_REASONING_LOST}));
+                costs.step_only.push(ModelCost::new(TURN_REASONING_LOST));
             }
             costs.unknown |= unknown;
         }

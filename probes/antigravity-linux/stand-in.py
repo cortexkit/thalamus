@@ -67,6 +67,12 @@ class StandIn(BaseHTTPRequestHandler):
                 'reason': 'QUOTA_EXHAUSTED',
                 'metadata': {'quotaResetTimeStamp': '2030-01-01T00:00:00Z'},
             })
+        elif (not is_title and 'ANTIGRAVITY_OTHER_MODEL_LIMIT' in prompt
+              and envelope['model'].startswith('gemini-4-hydrogen')):
+            refusal = (429, 'RESOURCE_EXHAUSTED', {
+                'reason': 'QUOTA_EXHAUSTED',
+                'metadata': {'quotaResetTimeStamp': '2030-01-01T00:00:00Z'},
+            })
         elif not is_title and 'ANTIGRAVITY_RATE_LIMITED' in prompt:
             # The first three requests hit a limit that says nothing about its length.
             with self.lock:

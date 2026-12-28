@@ -48,7 +48,6 @@ const GROUPS_NOT_DECLARED: &[(&str, &str, &str)] = &[
          effort would miss the chat's cached prefix, which the group must keep",
     ),
     ("follows_folder", "OPCA", NEXT_VERSION),
-    (model_change_costs::GROUP, "OPCA", NEXT_VERSION),
     (capabilities::SPEND_CHECK_WAIT, "OPCA", NEXT_VERSION),
     (capabilities::SPENDING_UNSETTLED, "OPCA", NEXT_VERSION),
     (
@@ -142,11 +141,7 @@ const HOOKS_NOT_SERVED: &[(&str, &str)] = &[(
 
 #[tokio::test]
 async fn each_part_of_the_contract_is_served_or_has_a_reason() {
-    let known: BTreeSet<&str> = capabilities::GROUPS
-        .iter()
-        .map(|(name, _)| *name)
-        .chain([model_change_costs::GROUP])
-        .collect();
+    let known: BTreeSet<&str> = capabilities::GROUPS.iter().map(|(name, _)| *name).collect();
     let mut wrong = Vec::new();
     for (letter, harness) in HARNESSES {
         let fixture = stand_in::fixture_for(harness);

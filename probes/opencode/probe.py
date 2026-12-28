@@ -271,7 +271,9 @@ class Mock(BaseHTTPRequestHandler):
             with Mock.incomplete_streams_lock:
                 pause_refusal = key not in Mock.incomplete_streams
                 Mock.incomplete_streams.add(key)
-        if "LIMIT_TURN" in asked or pause_refusal:
+        # The other model's account is used up, at every step of a turn that asks for it.
+        other_model_limit = "OTHER_MODEL_LIMIT" in text and body.get("model") == "wide"
+        if "LIMIT_TURN" in asked or pause_refusal or other_model_limit:
             # A provider answering that the request's account reached its usage limit.
             self.send_response(429)
             self.send_header("Content-Type", "application/json")

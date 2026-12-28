@@ -14,6 +14,20 @@ pub enum LostLogin {
 }
 
 impl LostLogin {
+    /// A vanished credential can stop the first request before it reaches its provider.
+    /// A normal run still uses `run_error`; a model trial can restore the earlier selection.
+    pub async fn reject_model_request(
+        self,
+        runner: &super::Runner,
+        session: &str,
+        run: &str,
+        step: &str,
+    ) -> Result<Option<cortexkit_role_llm_runner::head_selection::PlanModel>, super::Refusal> {
+        runner
+            .reject_run_model_error(session, run, step, &self.run_error())
+            .await
+    }
+
     /// What the vault's refusal of a read says about the login, or `None` when it says nothing
     /// about it.
     pub fn told_by(class: CredentialErrorClass) -> Option<Self> {

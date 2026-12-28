@@ -522,8 +522,49 @@ impl ToolPosition {
     }
 }
 
+/// A durable offer for a later main request. The admission id identifies the offer across retries.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct RunModelOffer {
+    pub run_id: String,
+    pub admission_id: String,
+    pub generation: u64,
+    pub selection: cortexkit_role_llm_runner::head_selection::PlanModel,
+}
+
 #[async_trait]
 pub trait Host: std::any::Any + Send + Sync {
+    /// Whether this host can accept a new selection between main requests.
+    fn takes_run_model_offers(&self) -> bool {
+        false
+    }
+
+    /// Restore the selection after an offer that did not take effect. For the same
+    /// generation a take-back wins over a delayed offer; a newer generation wins over both.
+    async fn take_back_run_model(
+        &self,
+        _reference: &str,
+        _run_id: &str,
+        _generation: u64,
+        _selection: &cortexkit_role_llm_runner::head_selection::PlanModel,
+    ) -> Result<(), super::Refusal> {
+        Ok(())
+    }
+
+    /// Select `offer` for a later request without altering a request already being built or sent.
+    /// The same offer can reach the host again after a restart. A late offer must not
+    /// replace one for a newer generation of the same run.
+    async fn offer_run_model(
+        &self,
+        _reference: &str,
+        _offer: &RunModelOffer,
+    ) -> Result<(), super::Refusal> {
+        Err(super::Refusal::new(
+            "unsupported_model",
+            "the host cannot change the run's model",
+            None,
+        ))
+    }
+
     /// What would open an idle chat, for moves where no version was observed in this run.
     async fn installed_move_version(
         &self,

@@ -171,7 +171,7 @@ fn has(reply: &Value, list: &str, code: &str) -> bool {
 }
 
 #[tokio::test]
-async fn off_by_default_without_a_describe_change_when_enabled() {
+async fn off_by_default_and_unknown_until_it_is_switched_on() {
     for harness in [
         host::OPENCODE2,
         host::PI,
@@ -182,7 +182,11 @@ async fn off_by_default_without_a_describe_change_when_enabled() {
         let mut owner = stand_in::owner();
         owner.identity = subc_protocol::BindIdentity::new(harness, "s1");
         let describe = br#"{"method":"role.describe"}"#;
-        let off = f.runner.dispatch(&owner, describe).await.unwrap();
+        let said = || async {
+            let description = f.runner.dispatch(&owner, describe).await.unwrap();
+            description.contains(OP) && description.contains(GROUP)
+        };
+        assert!(!said().await);
         let error = f
             .call(&owner, OP, json!({"model": picked(OLD, "low")}))
             .await
@@ -190,7 +194,7 @@ async fn off_by_default_without_a_describe_change_when_enabled() {
         assert_eq!(error.code, errors::INVALID_PARAMS);
         assert_eq!(error.detail, Some(json!({"field":"method"})));
         f.runner.set_mid_run_model(true);
-        assert_eq!(f.runner.dispatch(&owner, describe).await.unwrap(), off);
+        assert!(said().await);
         assert!(f.runner.serves_method(harness, OP));
     }
 }

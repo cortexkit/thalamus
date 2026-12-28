@@ -766,9 +766,19 @@ impl WindowIngest for Runner {
         &self,
         session: &str,
     ) -> Result<Option<crate::bridge::shim_v4::Lifetime>, &'static str> {
-        self.store
+        let mut lifetime = self
+            .store
             .snapshot(session, |tx| tx.lifetime())
-            .map_err(unreadable!())
+            .map_err(unreadable!())?;
+        if self.takes_mid_run_model() {
+            if let (Some(lifetime), Ok(Some(record))) = (&mut lifetime, self.session(session)) {
+                if self.model_plan_waits(session, &record) {
+                    lifetime.removed.clear();
+                    lifetime.withheld.clear();
+                }
+            }
+        }
+        Ok(lifetime)
     }
 }
 

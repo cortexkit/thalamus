@@ -159,7 +159,11 @@ export type StepHeld = {
   tail: { mid: string; tags: number[] }[];
   next: number;
 };
-export type StepBody = { at_ms: number; model?: string; held?: StepHeld; restart_trigger?: string };
+export type StepBody = {
+  at_ms: number; model?: string; held?: StepHeld; restart_trigger?: string;
+  // The model and thinking level that Pi read for this step, in Pi's own names.
+  selected?: { provider: string; model: string; level?: string };
+};
 // What an answered step says about the requests after it, until the next answered one
 // (the module's `runner::step_asks::Asks`): every request asks while the run has a limit
 // (`every_step`); the request may grow by `room_bytes` before its size must be checked
@@ -174,6 +178,10 @@ export type StepAnswer = {
   render_epoch?: number;
   // The step's refusal code, such as `compaction_unavailable`.
   refused?: string;
+  // The request is the first one of a newly picked model, or isn't to be sent because the
+  // turn has another model by now (head/model-change.ts).
+  model_trial?: boolean;
+  superseded?: boolean;
   view_version?: number;
   ack_view?: boolean;
   // The plan generation the request goes out under, which a later request's `held`

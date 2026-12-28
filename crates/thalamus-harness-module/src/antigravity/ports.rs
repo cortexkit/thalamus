@@ -19,7 +19,10 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
+mod models;
 pub(super) mod vault;
+
+use models::ModelsPort;
 
 /// Where the gateway sends model requests.
 pub(crate) enum Upstream {
@@ -85,6 +88,10 @@ pub(crate) fn deps(
         }),
         vault,
         spend: Arc::new(RunnerPort(runner.clone())),
+        models: Arc::new(ModelsPort {
+            runner: runner.clone(),
+            host: host.clone(),
+        }),
         payer: Arc::new(PayerPort {
             runner: runner.clone(),
             host: host.clone(),
@@ -432,6 +439,11 @@ impl SpendGate for RunnerPort {
                 StatusCode::TOO_MANY_REQUESTS,
                 "spend_check_unavailable",
                 "the run waits until spending limits can be checked".to_owned(),
+            )),
+            Answer::ModelChangeFailed => Err(Refusal::new(
+                StatusCode::CONFLICT,
+                "model_change_failed",
+                "the previous model is in effect again".to_owned(),
             )),
             Answer::Stop => Err(unavailable("no_live_run", "the Antigravity run ended")),
         }

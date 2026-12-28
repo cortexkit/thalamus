@@ -60,6 +60,7 @@ use live_forward::forward_live;
 mod session_keys;
 use session_keys::SessionKeys;
 mod mid_run;
+mod model_offers;
 mod models;
 mod prompt;
 use prompt::Prompt;
@@ -587,6 +588,12 @@ struct Session {
     /// The model and effort of the session's newest run, once a prompt went out since the
     /// host took the session ([`ClaudeCodeHost::select`]).
     selection: Mutex<Option<RunSelection>>,
+    /// What the newest request on the run's own model looked like, for sending one on it that
+    /// Claude Code wrote for another model ([`model_offers`]).
+    shape: Mutex<Option<super::gateway::Shape>>,
+    /// The efforts that the gateway stated among the chat's messages, once read from the
+    /// session's folder ([`model_offers`]).
+    efforts: Mutex<Option<Vec<super::gateway::StatedEffort>>>,
     /// The model steps of the session's newest run, as the gateway saw its responses
     /// ([`RunSteps`]).
     steps: Mutex<RunSteps>,
@@ -874,6 +881,8 @@ pub struct ClaudeCodeHost {
     barrier_bound: Mutex<Duration>,
     /// The questions this host's forks are asking now (`runner::fork::claude_code`).
     forks: Arc<crate::runner::fork::Forks>,
+    /// The models offered to running turns ([`model_offers`]).
+    offers: crate::told_models::ToldModels,
     /// The gateway's requests kept for forks and its way to the provider, once the
     /// gateway runs.
     fork_lane: RwLock<Option<Arc<super::gateway::ForkLane>>>,
@@ -933,6 +942,7 @@ impl ClaudeCodeHost {
             closing: AtomicBool::new(false),
             barrier_bound: Mutex::new(CLAUDE_CODE_BARRIER),
             forks: Arc::default(),
+            offers: Default::default(),
             fork_lane: RwLock::new(None),
             me: me.clone(),
         })
@@ -2836,6 +2846,34 @@ impl ClaudeCodeHost {
 
 #[async_trait]
 impl Host for ClaudeCodeHost {
+    fn takes_run_model_offers(&self) -> bool {
+        true
+    }
+
+    async fn offer_run_model(
+        &self,
+        reference: &str,
+        offer: &crate::runner::host::RunModelOffer,
+    ) -> Result<(), crate::runner::Refusal> {
+        let switch = async { self.switch_model(reference, &offer.run_id, &offer.selection) };
+        self.offers
+            .tell(reference, &offer.run_id, offer.generation, false, switch)
+            .await
+    }
+
+    async fn take_back_run_model(
+        &self,
+        reference: &str,
+        run_id: &str,
+        generation: u64,
+        selection: &cortexkit_role_llm_runner::head_selection::PlanModel,
+    ) -> Result<(), crate::runner::Refusal> {
+        let switch = async { self.switch_model(reference, run_id, selection) };
+        self.offers
+            .tell(reference, run_id, generation, true, switch)
+            .await
+    }
+
     fn ends_with_module(&self) -> bool {
         true
     }

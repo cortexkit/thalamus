@@ -32,6 +32,7 @@ pub(super) mod provider_error;
 mod request;
 pub(super) mod run_limits;
 pub mod services;
+pub mod step_model;
 mod stream;
 pub mod system;
 pub mod tools;
@@ -82,6 +83,7 @@ pub struct GatewayDeps {
     pub routing: Arc<dyn Routing>,
     pub vault: Arc<dyn Vault>,
     pub spend: Arc<dyn SpendGate>,
+    pub models: Arc<dyn step_model::StepModels>,
     pub payer: Arc<dyn PayerSink>,
     pub catalog: Arc<dyn CatalogCheck>,
 }

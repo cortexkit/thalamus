@@ -238,7 +238,7 @@ fn own_account() -> crate::routing::tests::AccountAnswer {
     })
 }
 
-fn usage_limit() -> crate::claude_code::gateway::tests::Reply {
+pub(super) fn usage_limit() -> crate::claude_code::gateway::tests::Reply {
     refusal(
         429,
         "rate_limit_error",

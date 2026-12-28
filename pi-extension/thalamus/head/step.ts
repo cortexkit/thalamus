@@ -12,6 +12,7 @@ import type { Recorder } from "./record.ts";
 import { createJoiner, lastListed } from "./stitch.ts";
 import type { Joined, Prepared } from "./stitch.ts";
 import type { Asks } from "./asks.ts";
+import type { ModelChanges } from "./model-change.ts";
 import { added, inventory, limitsKey, measure, overLimits, placedByPath, placedByRender, requestBytes, withNotes } from "./media.ts";
 import type { MediaAnswer, MediaLimits, MediaSummary, Provenance } from "./media.ts";
 import type { AgentMessage, ContentBlock, EntryOf, SessionEntry, SessionManager, TextBlock, ToolResultMessage } from "../host.ts";
@@ -566,6 +567,8 @@ export type StepOptions = {
   asks?: Asks;
   // Whether the model list this Pi was started with may still be used; none checks nothing.
   untrusted?: TrustCheck;
+  // The model of each request, and what the module says of it (head/model-change.ts).
+  models?: Pick<ModelChanges, "selected" | "answered">;
 };
 // A model request's `context` event, as far as the renderer reads it.
 export type StepEvent = { messages?: AgentMessage[] } | undefined;
@@ -613,7 +616,7 @@ export async function renderRestored(manager: SessionManager, answer: StepAnswer
 }
 
 export function createStep({ connection, helpers, clean = libraryClean, now = Date.now,
-  deadlineMs = STEP_DEADLINE_MS, onTurnNotes = () => {}, onCache = () => {}, onLimits = () => {}, media, planNotes, recorder, session, asks, untrusted }: StepOptions) {
+  deadlineMs = STEP_DEADLINE_MS, onTurnNotes = () => {}, onCache = () => {}, onLimits = () => {}, media, planNotes, recorder, session, asks, untrusted, models }: StepOptions) {
   // The session's last request rendered from a plan, kept to join the next one from
   // (head/stitch.ts), and how the request now going out was built, for its report. A
   // session's requests come one at a time, so one of each is enough.
@@ -676,7 +679,8 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
       // Whether this request has anything to ask the module for, from what the module said
       // ahead.
       const tail = "not" in prepared ? [] : prepared.fresh.map((row) => row.entry.type === "message" ? row.entry.message : row.entry);
-      const route = typeof model === "string" ? model : "";
+      const selected = session === undefined ? undefined : models?.selected(session);
+      const route = selected ? JSON.stringify(selected) : typeof model === "string" ? model : "";
       const decided = asks && session !== undefined ? asks.decide(session, tail, !("not" in prepared), route) : undefined;
       if (decided) timing.asked = decided.must === undefined ? { bytes: decided.bytes } : { must: decided.must, bytes: decided.bytes };
       // The hidden resume message identifies the replacement step before rendering
@@ -707,10 +711,13 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
       const limit = { at: asked + deadlineMs, until: asked + OUTAGE_MS + deadlineMs, recovery: connection.outageRecovery().count };
       const request: StepBody = { at_ms: now() };
       if (typeof model === "string" && model) request.model = model;
+      if (selected) request.selected = selected;
       if (restart !== undefined) request.restart_trigger = restart;
       else if (!("not" in prepared)) request.held = prepared.held;
       const answer = await bounded(connection.step(request, Math.max(1, limit.at - now())), limit);
       if (gathered) gathered.answer = answer;
+      // Pi goes on to the auth plugin, which gets no account for the request.
+      if (session !== undefined && models?.answered(session, answer)) return [];
       timing.wait_ms = now() - asked;
       timing.view_version = Number.isSafeInteger(answer?.view_version) ? answer.view_version : null;
       if (timing.view_version != null) {

@@ -118,6 +118,8 @@ impl ClaudeCodeHost {
             launched: Mutex::default(),
             installing: Mutex::default(),
             selection: Mutex::default(),
+            shape: Mutex::default(),
+            efforts: Mutex::default(),
             steps: Mutex::default(),
             image_notes: crate::claude_code::journal::image_note::Notes::for_session(&file, rules),
             continuations_out: crate::claude_code::journal::held_continuation::applies(rules),

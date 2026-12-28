@@ -62,6 +62,10 @@ pub struct StandInHost {
     pub ledger: SharedLedger,
     pub provider: Option<Arc<FakeProvider>>,
     pub sessions: Mutex<BTreeMap<String, StandInSession>>,
+    pub model_offers: Mutex<BTreeMap<String, host::RunModelOffer>>,
+    pub model_take_backs:
+        Mutex<BTreeMap<String, (u64, cortexkit_role_llm_runner::head_selection::PlanModel)>>,
+    pub refuse_model_offer: AtomicBool,
     /// Session id per runner key: which host session each runner lineage holds.
     pub keys: Mutex<BTreeMap<String, String>>,
     pub launches: Mutex<Vec<Launch>>,
@@ -351,6 +355,9 @@ impl StandInHost {
             ledger,
             provider,
             sessions: Mutex::default(),
+            model_offers: Mutex::default(),
+            model_take_backs: Mutex::default(),
+            refuse_model_offer: AtomicBool::new(false),
             keys: Mutex::default(),
             launches: Mutex::default(),
             cold_models: AtomicBool::new(false),
@@ -609,6 +616,60 @@ fn finished(row: &Value) -> bool {
 
 #[async_trait::async_trait]
 impl host::Host for StandInHost {
+    fn takes_run_model_offers(&self) -> bool {
+        true
+    }
+
+    async fn offer_run_model(
+        &self,
+        reference: &str,
+        offer: &host::RunModelOffer,
+    ) -> Result<(), super::Refusal> {
+        if self.refuse_model_offer.load(Ordering::SeqCst) {
+            return Err(super::Refusal::new(
+                "unsupported_model",
+                "the model offer was refused",
+                None,
+            ));
+        }
+        let mut offers = self.model_offers.lock().unwrap();
+        if self
+            .model_take_backs
+            .lock()
+            .unwrap()
+            .get(reference)
+            .is_none_or(|(generation, _)| *generation < offer.generation)
+            && offers.get(reference).is_none_or(|current| {
+                current.run_id != offer.run_id || current.generation <= offer.generation
+            })
+        {
+            offers.insert(reference.to_owned(), offer.clone());
+        }
+        Ok(())
+    }
+
+    async fn take_back_run_model(
+        &self,
+        reference: &str,
+        _run_id: &str,
+        generation: u64,
+        selection: &cortexkit_role_llm_runner::head_selection::PlanModel,
+    ) -> Result<(), super::Refusal> {
+        let mut offers = self.model_offers.lock().unwrap();
+        let mut restorations = self.model_take_backs.lock().unwrap();
+        if restorations
+            .get(reference)
+            .is_none_or(|(current, _)| *current <= generation)
+            && offers
+                .get(reference)
+                .is_none_or(|offer| offer.generation <= generation)
+        {
+            offers.remove(reference);
+            restorations.insert(reference.to_owned(), (generation, selection.clone()));
+        }
+        Ok(())
+    }
+
     async fn installed_move_version(
         &self,
     ) -> Result<Option<String>, super::program_refusal::NoProgram> {

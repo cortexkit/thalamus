@@ -64,7 +64,8 @@ export type ActiveWindow = {
 };
 
 export function registerWindow(pi: ExtensionAPI,
-  { head, create, onError = () => {}, now = Date.now, fenced = () => false, settled = () => Promise.resolve(), runOver = () => false }: {
+  { head, create, onError = () => {}, now = Date.now, fenced = () => false, settled = () => Promise.resolve(), runOver = () => false,
+    model = (ctx) => ctx.model }: {
     head: Head;
     create: (session: HeadSession & { sessionID: string }) => ActiveWindow | undefined;
     onError?: (error: unknown) => void;
@@ -76,6 +77,8 @@ export function registerWindow(pi: ExtensionAPI,
     // Settles once the session's attach, if one is still in progress, has settled.
     settled?: (ctx: ExtensionContext) => Promise<unknown>;
     runOver?: (session: string) => boolean;
+    // The model of the step under way (head/model-change.ts).
+    model?: (ctx: ExtensionContext) => ExtensionContext["model"];
   }) {
   const windows = new Map<string, { connection: HeadSession["connection"]; window: ActiveWindow | undefined }>();
   function active(ctx: ExtensionContext) {
@@ -128,7 +131,7 @@ export function registerWindow(pi: ExtensionAPI,
     };
     let rendered: Promise<AgentMessage[] | undefined> | undefined;
     try {
-      rendered = window.render(event, ctx.sessionManager, timing, ctx.model?.id);
+      rendered = window.render(event, ctx.sessionManager, timing, model(ctx)?.id);
     } catch (error) {
       return refuse(ctx, error);
     }

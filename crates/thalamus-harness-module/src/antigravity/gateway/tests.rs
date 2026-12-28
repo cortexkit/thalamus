@@ -11,11 +11,13 @@ use hyper_util::rt::TokioIo;
 use thalamus_harness_runner::payer::report::Row;
 use tokio::task::JoinSet;
 
+use super::step_model::{StepModel, StepModels};
 use super::*;
 
 mod connections;
 mod limits;
 mod long_history;
+mod model_change;
 pub(in crate::antigravity) mod module_vault;
 mod outages;
 
@@ -51,6 +53,10 @@ struct Services {
     vault_reports: Mutex<Vec<(u64, VaultReport)>>,
     spend_checks: Mutex<Vec<(String, String, String)>>,
     spend_refusal: AtomicBool,
+    /// What requests go out on instead of the registered model.
+    model: Mutex<Option<StepModel>>,
+    /// The error codes that the newly picked model was given up with, or none.
+    model_refusals: Mutex<Vec<Option<String>>>,
     /// What routing answers instead of an account, when set.
     routing_refusal: Mutex<Option<Refusal>>,
     rows: Mutex<Vec<Row>>,
@@ -176,6 +182,30 @@ impl Vault for Services {
             .lock()
             .unwrap()
             .push((receipt.record_version, observation));
+    }
+}
+
+#[async_trait]
+impl StepModels for Services {
+    async fn of_request(
+        &self,
+        _session: &Session,
+        _step: bool,
+    ) -> Result<Option<StepModel>, Refusal> {
+        Ok(self.model.lock().unwrap().clone())
+    }
+
+    async fn answered(&self, _session: &Session) {
+        let mut model = self.model.lock().unwrap();
+        model.as_mut().expect("a model was tried").trial = false;
+    }
+
+    async fn refused(&self, _session: &Session, refused: Option<&RunError>) -> bool {
+        self.model_refusals
+            .lock()
+            .unwrap()
+            .push(refused.map(|error| error.provider_code.clone()));
+        refused.is_some() && self.model.lock().unwrap().take().is_some()
     }
 }
 
@@ -435,6 +465,7 @@ fn deps(
         routing: services.clone(),
         vault: services.clone(),
         spend: services.clone(),
+        models: services.clone(),
         payer: services.clone(),
         catalog: services,
     }

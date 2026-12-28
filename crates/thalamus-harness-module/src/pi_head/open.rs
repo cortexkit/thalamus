@@ -1,12 +1,13 @@
 //! Pi-only attachment endpoint and session-scoped transport credentials.
 use super::*;
 use crate::bridge::shim_v4::{self, Transport};
-use crate::runner::{plan::HeadPlanSource, plan_notes::RunStart, Runner};
+use crate::runner::{plan::HeadPlanSource, plan_notes::RunStart, ModelRequest, Runner};
 use hyper::StatusCode;
 use rand::RngCore;
 use std::path::Path;
 
 pub(super) mod intake;
+mod model_offers;
 #[cfg(any(unix, windows))]
 mod session;
 
@@ -91,6 +92,7 @@ fn answered_once(path: &str) -> bool {
             | shim_v4::PI_SURFACE_DIVERGED
             | shim_v4::PI_STEP
             | shim_v4::PI_STEP_REFUSED
+            | shim_v4::PI_STEP_FAILED
             | shim_v4::PI_STEP_RENDER_FAILED
             | shim_v4::PI_ROUTING
             | shim_v4::PI_MARKER
@@ -763,6 +765,14 @@ impl Endpoint {
         path: &str,
         value: Value,
     ) -> Result<Value, &'static str> {
+        // A step goes deepest of all routes, so it doesn't run inside the dispatcher.
+        if path == shim_v4::PI_STEP {
+            // Each model request the module was asked about, for the tests that count
+            // the requests that went out without asking.
+            #[cfg(test)]
+            crate::opencode2::retry_observation::record(session, || json!({"kind": "step_asked"}));
+            return Box::pin(self.step(reference, session, &value)).await;
+        }
         // The dispatcher holds the state for journal intake and plan reconciliation
         // even on routes that do neither. Box it below the replay gate so direct and
         // replayed requests both keep that state off their callers' stacks.
@@ -1019,16 +1029,6 @@ impl Endpoint {
                 }
                 return Ok(answer);
             }
-            shim_v4::PI_STEP => {
-                // Each model request the module was asked about, for the tests that count
-                // the requests that went out without asking.
-                #[cfg(test)]
-                crate::opencode2::retry_observation::record(
-                    session,
-                    || json!({"kind": "step_asked"}),
-                );
-                return self.step(reference, session, &value).await;
-            }
             // The extension's queued reports, sent before anything else once it attaches:
             // each is applied as its route applies it, once.
             shim_v4::PI_OUTBOX => {
@@ -1083,6 +1083,10 @@ impl Endpoint {
                         .refuse_step_because(reference, reason, Some(&detail));
                 }
                 return Ok(json!({}));
+            }
+            shim_v4::PI_STEP_FAILED => {
+                let message = value["error"].as_str().ok_or("invalid_request")?;
+                return Box::pin(self.failed_model_step(reference, message)).await;
             }
             // The extension couldn't render the session's compaction view: answered at
             // once with whether to plan the step again. The report applies to the session
@@ -1237,6 +1241,13 @@ impl Endpoint {
         if value.get("ask").is_some() {
             return Ok(self.runner.answer_media_step_wire(reference, value).await);
         }
+        // Before anything is planned for the request: with another model come its limits,
+        // its cache and what it can read of the history.
+        let trial = match Box::pin(self.model_of_request(reference, value)).await? {
+            ModelRequest::Superseded => return Ok(json!({"superseded": true})),
+            request => request == ModelRequest::Provisional,
+        };
+        phases.mark("model");
         let limits = self
             .runner
             .pi_step_limits(reference)
@@ -1397,7 +1408,7 @@ impl Endpoint {
             &self.runner,
             reference,
             &mut answer,
-            value["held"].is_object().then_some(&value["held"]),
+            (value["held"].is_object() && !trial).then_some(&value["held"]),
             plan.as_ref(),
             model,
             // The extension takes no rides by call: a send riding an appended entry's
@@ -1486,6 +1497,9 @@ impl Endpoint {
                 .runner
                 .needs_view_ack(reference, version)
                 .unwrap_or(true));
+        }
+        if trial {
+            answer["model_trial"] = json!(true);
         }
         Ok(answer)
     }

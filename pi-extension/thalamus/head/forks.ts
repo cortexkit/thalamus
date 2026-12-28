@@ -279,6 +279,8 @@ export type ForkDeps = {
   // The connection of an attached head, or nothing.
   connection: (session: string) => HeadConnection | undefined;
   ready?: (session: string) => Promise<void>;
+  // The model of the session's step under way (head/model-change.ts).
+  requestModel?: (session: string | undefined) => ExtensionContext["model"];
   // The system text of the session's current run (head/tools.ts).
   systemText: (session: string) => string | undefined;
   // The turn notes the module listed for the session's newest request.
@@ -328,7 +330,7 @@ function sharedFlights(): Map<string, Flight> {
 }
 
 export function registerForks(pi: ExtensionAPI, deps: ForkDeps) {
-  const { connection, ready, systemText, turnNotes, planNotes = () => [], kept, rebuild, convertToLlm, onError = () => {}, now = Date.now } = deps;
+  const { connection, ready, systemText, requestModel = () => undefined, turnNotes, planNotes = () => [], kept, rebuild, convertToLlm, onError = () => {}, now = Date.now } = deps;
   const bases = new Map<string, { base: ForkBase; bytes: number }>();
   let baseBytes = 0;
   function keepBase(forkId: string, held: { base: ForkBase; bytes: number }) {
@@ -595,11 +597,12 @@ export function registerForks(pi: ExtensionAPI, deps: ForkDeps) {
   pi.on("context_with_system", (event, ctx) => {
     try {
       const id = ctx?.sessionManager?.getSessionId?.();
-      if (!id || !connection(id) || !Array.isArray(event?.messages) || !ctx.model) return undefined;
+      const model = requestModel(id) ?? ctx.model;
+      if (!id || !connection(id) || !Array.isArray(event?.messages) || !model) return undefined;
       const thinking = pi.getThinkingLevel();
       kept.keep(id, {
         at: now(), messages: event.messages, systemText: systemText(id), leaf: ctx.sessionManager.getLeafEntry?.()?.id,
-        model: ctx.model, thinking, generation: connection(id)?.toolGeneration?.(), turnNotes: turnNotes(id).map((note) => ({ ...note })),
+        model, thinking, generation: connection(id)?.toolGeneration?.(), turnNotes: turnNotes(id).map((note) => ({ ...note })),
         planNotes: planNotes(id),
       });
     } catch (error) {

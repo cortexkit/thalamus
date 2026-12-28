@@ -372,6 +372,7 @@ fn fork_admission(module: &str, admission_id: &str, run_id: &str) -> Admitted {
         id: admission_id.to_owned(),
         chosen_at: 0,
         used: false,
+        awaiting_model_request: false,
         model_retirement: Default::default(),
         side: false,
         head_turn: false,

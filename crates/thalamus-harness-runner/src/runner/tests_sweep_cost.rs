@@ -217,7 +217,7 @@ pub fn large_change(session: &mut SessionRecord, n: usize) {
     session.change.refreshes = (0..10).map(|generation| super::session_change::AcceptedRefresh {
         generation, plan_identity: format!("prior-plan-{generation}"), policy: "notes_until_rebuild".into(),
         answer: json!({"generation": generation, "detail": "Earlier accepted plan change. ".repeat(110)}),
-        required: false, system_note: None, refetch: None,
+        required: false, system_note: None, refetch: None, model_choice: Default::default(),
     }).collect();
     session.change.pending = Some(serde_json::from_value(json!({
         "generation": 11, "policy": "notes_until_rebuild", "plan_identity": "pending-plan",

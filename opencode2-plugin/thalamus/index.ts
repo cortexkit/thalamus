@@ -46,6 +46,8 @@ import { withLimits, withOutputCap } from "./limits.ts";
 import { clearChosenTier } from "./service-tier.ts";
 import { createTrustCheck } from "./catalog-trust.ts";
 import type { TrustCheck } from "./catalog-trust.ts";
+import { createModelChanges } from "./model-change.ts";
+import type { ModelChanges } from "./model-change.ts";
 import { createSends } from "./sends.ts";
 import { added, inventory, limitsKey, measure, overLimits, requestBytes, withNotes } from "./media.ts";
 import type { MediaAnswer, MediaLimits, MediaSummary } from "./media.ts";
@@ -228,6 +230,8 @@ type Timing = {
   keep?: () => void;
   // Whether the request had anything to ask the module for.
   asked?: StepRenderedBody["asked"];
+  // Set for a request that isn't sent, since its model isn't the chosen one any more.
+  superseded?: true;
   // Whether the request went out joined from the session's last one, or why not.
   joined?: StepRenderedBody["joined"];
   // Set for a fork's request, which renders its head's plan: an edit it can't render is
@@ -680,7 +684,7 @@ function retryOf(path: Route, body: unknown): Retry {
   if (path === "/oc2/tools/cancel") return "queue";
   // Asked while a model request waits: a module that can't answer leaves the request
   // refused as it would have been.
-  if (path === "/oc2/step/render_failed") return "once";
+  if (path === "/oc2/step/render_failed" || path === "/oc2/step/failed") return "once";
   return "wait";
 }
 
@@ -801,6 +805,9 @@ export type ThalamusOptions = {
   toolPermission?: string;
   // Whether the model list the server was started with may still be used; none checks nothing.
   untrusted?: TrustCheck;
+  // What the module says of a request while the turn's model changes; the hooks on the
+  // way out and after a failure read it. None ignores such changes.
+  changes?: ModelChanges;
 };
 
 // A registration OpenCode answers for a tool transform, which removes it.
@@ -817,6 +824,7 @@ export function createThalamus({
   baseFiles,
   toolPermission,
   untrusted,
+  changes,
 }: ThalamusOptions) {
   // Each tool's definition as the server offers it, so a changed one is registered
   // again. OpenCode keeps one definition per name for the whole server. A definition is
@@ -1123,6 +1131,7 @@ export function createThalamus({
     const body: SurfaceBody = step ? { session_id: sessionID, step: true, at_ms: Date.now() } : { session_id: sessionID };
     if (step && typeof model?.id === "string" && model.id) body.model = model.id;
     if (step && typeof model?.providerID === "string" && model.providerID) body.provider = model.providerID;
+    if (step && typeof model?.variant === "string" && model.variant) body.variant = model.variant;
     if (step && newest !== undefined) body.newest = newest;
     if (step && restartTriggers?.length) body.restart_triggers = restartTriggers;
     if (step && held !== undefined) body.held = held;
@@ -1216,6 +1225,7 @@ export function createThalamus({
           lastAsked.delete(event.sessionID);
         }
       }
+      if (timing.superseded) return;
       // The request carries the results of every call answered before it.
       answeredRides.delete(event.sessionID);
     } catch (error) {
@@ -1323,6 +1333,8 @@ export function createThalamus({
     const asked = now();
     const newest = newestId(event.messages);
     const route = routeOf(event);
+    const selection = selectionOf(event);
+    changes?.forget(event.sessionID);
     // What this request appends to the session's last one, and the numbers counting gives
     // it, worked out from the request alone before the module is asked.
     const prepared = stitcher.prepare(event.sessionID, undefined, handed, route);
@@ -1332,7 +1344,7 @@ export function createThalamus({
     // Whether this request has anything to ask the module for.
     const joinable = !recorded && !("not" in prepared) && prepared.held !== undefined;
     const appended = joinable ? handed.slice(handed.length - (prepared as Prepared).tail) : [];
-    const decided = asks.decide(event.sessionID, appended, joinable, route);
+    const decided = asks.decide(event.sessionID, appended, joinable, selection);
     const reported: NonNullable<StepRenderedBody["asked"]> = decided.must === undefined ? { bytes: decided.bytes } : { must: decided.must, bytes: decided.bytes };
     timing.asked = reported;
     // Nothing to ask for, and the module said to act on that: the request goes out now,
@@ -1343,7 +1355,7 @@ export function createThalamus({
       const held = prepared as Prepared;
       reported.unasked_at_ms = Date.now();
       if (held.under.generation !== null) reported.generation = held.under.generation;
-      asks.sent(event.sessionID, decided, undefined, route);
+      asks.sent(event.sessionID, decided, undefined, selection);
       return renderShort(ctx, event, handed, kept, { tail: [] }, held, newest, timing, answeredRides.get(event.sessionID));
     }
     // The hidden prompts that restarted a cut step (`restartTriggersOf`), sent so the
@@ -1354,6 +1366,14 @@ export function createThalamus({
     const surface = await surfaceOf(event.sessionID, true, event.model, newest, timing, recorded || "not" in prepared ? undefined : prepared.held,
       followsToolResult(appended), joinable ? appended.some((message) => message.role === "tool") : undefined, undefined, restartTriggers);
     timing.wait_ms = now() - asked;
+    // The request won't be sent, so it's left as OpenCode built it. The next one may be for
+    // another provider: it asks, and is rendered in full.
+    if (changes?.answered(event.sessionID, surface)) {
+      timing.superseded = true;
+      stitcher.forget(event.sessionID);
+      lastAsked.delete(event.sessionID);
+      return;
+    }
     // An answer can change the list of messages a restart left behind: the first answer a
     // plugin started anew gets lists them all. The request is then built without the
     // messages the answer lists, before anything is rendered or kept. The module never
@@ -1366,7 +1386,7 @@ export function createThalamus({
       event.messages = asRequestMessages(leftOut);
     }
     // A fork's request is rebuilt from its head's and never joined: it keeps nothing.
-    asks.sent(event.sessionID, decided, surface.fork ? undefined : surface.asks, route);
+    asks.sent(event.sessionID, decided, surface.fork ? undefined : surface.asks, selection);
     if (!surface.fork && Number.isSafeInteger(surface.view_version)) {
       if (surface.ack_view === true) unrecordedView.set(event.sessionID, surface.view_version!);
       else if (surface.ack_view === false) unrecordedView.delete(event.sessionID);
@@ -1609,6 +1629,9 @@ export function createThalamus({
   const stitcher = createStitcher();
   // The provider and model a request goes to, as the stitcher keys kept requests by it.
   const routeOf = (event: SessionContext) => `${event.model?.providerID ?? ""}/${event.model?.id ?? ""}`;
+  // The same with the effort. Another effort keeps the kept request, so only the question
+  // whether to ask the module compares it.
+  const selectionOf = (event: SessionContext) => `${routeOf(event)}@${event.model?.variant ?? "default"}`;
 
   // Per session, the serving model's media limits from the module's last full answer
   // (media.ts), for the sessions answered most lately. A request of a session with none
@@ -2133,13 +2156,17 @@ export function setupWith(ctx: HostContext, makeCall: () => ModuleCall) {
   let thalamus: ReturnType<typeof createThalamus> | undefined;
   let broken: Error | undefined;
   const untrusted = createTrustCheck();
-  const sends = createSends(untrusted);
+  let module: ModuleCall | undefined;
+  const changes = createModelChanges(() => module);
+  const sends = createSends(untrusted, changes);
   try {
     const call = makeCall();
+    module = call;
     const state = stateDirOf(process.env);
     thalamus = createThalamus({
       call,
       ...(untrusted ? { untrusted } : {}),
+      changes,
       recorder: createRecorder(state),
       baseFiles: createBaseFiles(state === undefined ? undefined : join(state, "thalamus-fork-bases")),
     });
@@ -2208,10 +2235,12 @@ export function instance(ctx: HostContext, host: VersionHost) {
   });
   const state = stateDirOf(process.env);
   const untrusted = createTrustCheck();
-  const sends = createSends(untrusted);
+  const changes = createModelChanges(() => call);
+  const sends = createSends(untrusted, changes);
   const thalamus = createThalamus({
     call,
     ...(untrusted ? { untrusted } : {}),
+    changes,
     recorder: createRecorder(state),
     baseFiles: createBaseFiles(state === undefined ? undefined : join(state, "thalamus-fork-bases")),
     toolPermission: host.toolPermission,

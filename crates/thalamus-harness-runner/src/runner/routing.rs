@@ -44,7 +44,12 @@ pub struct LimitedRequest<'a> {
 }
 
 pub(crate) fn stopped(stop: super::spend_check::Stop) -> crate::routing::Selection {
-    let mut selection = crate::routing::Selection::of(Admission::NoRun);
+    let admission = if matches!(stop, super::spend_check::Stop::ModelChangeFailed) {
+        Admission::Refused(super::model_change::MODEL_CHANGE_FAILED.into())
+    } else {
+        Admission::NoRun
+    };
+    let mut selection = crate::routing::Selection::of(admission);
     selection.spend_stop = Some(stop.refusal());
     selection
 }
@@ -792,15 +797,30 @@ impl Runner {
             None
         };
         let (relay, run, decision_choice, grant) = (&relay, &run, &decision_choice, &grant);
+        let trial = run.model_change.as_ref().filter(|change| {
+            self.takes_mid_run_model()
+                && !matches!(spend_ask, SpendAsk::Side)
+                && change.admission_for(provider, model).is_some()
+        });
         let fence = SelectionFence {
             can_wait: spend_ask != SpendAsk::Legacy,
             revision: run.spend_revision(),
             side: matches!(spend_ask, SpendAsk::Side | SpendAsk::GatewaySide),
             held: run.budget_hold.is_some(),
             preserve_hold: false,
+            model_offer: false,
+            model_trial: trial.is_some(),
         };
         let protected_side = fence.side && fence.held;
         let ask = |deadline| async move {
+            if let Some(change) = trial {
+                if let Some(answer) = self
+                    .account_for_model_request(session, run, change, relay, candidates, deadline)
+                    .await
+                {
+                    return answer;
+                }
+            }
             if let Some(super::spend_resume::Grant::Routing {
                 choice,
                 admission_id,
@@ -861,7 +881,7 @@ impl Runner {
                         run.scope.as_ref(),
                         Some(fence),
                         continuation,
-                        run.refuses_limit,
+                        run.refuses_limit || trial.is_some(),
                         deadline,
                         || self.now(),
                     )
@@ -911,7 +931,7 @@ impl Runner {
                             run.scope.as_ref(),
                             Some(fence),
                             requested_tier,
-                            run.refuses_limit,
+                            run.refuses_limit || trial.is_some(),
                             None,
                             deadline,
                             || self.now(),
@@ -941,7 +961,7 @@ impl Runner {
                 .recorded_choice(session, &run.run_id, provider, model)
                 .is_some()
         };
-        let mut selection = if let Some(abort) = abort {
+        let mut selection = if let Some(abort) = abort.filter(|_| trial.is_none()) {
             relay.wait_for_capacity(
                 session,
                 &run.run_id,
@@ -953,7 +973,11 @@ impl Runner {
             ).await
         } else {
             let selection = ask(deadline).await;
-            if waits_for_selection && selection.unanswered_by_routing() && !holds_account() {
+            if trial.is_none()
+                && waits_for_selection
+                && selection.unanswered_by_routing()
+                && !holds_account()
+            {
                 let wait = relay.next_selection_wait(
                     session,
                     &run.run_id,
@@ -965,6 +989,14 @@ impl Runner {
                 selection
             }
         };
+        if trial.is_some() && !matches!(selection.admission, Admission::Chosen(_)) {
+            if let Some(chosen) = super::model_change_costs::run_selection(run) {
+                let causes = super::model_change::selection_causes(&selection, &chosen);
+                if let Some(stop) = self.reject_model_before_request(session, run, causes).await {
+                    return stopped(stop);
+                }
+            }
+        }
         if selection.refused.as_deref() == Some(cortexkit_role_budget::SPEND_LIMIT_REACHED) {
             return self
                 .apply_routing_spend_denial(relay, session, run, spend_ask, request_id, selection)
@@ -1262,7 +1294,7 @@ impl Runner {
                 run.scope.as_ref(),
                 Some(fence),
                 requested_tier,
-                run.refuses_limit,
+                run.refuses_limit || fence.model_trial,
                 None,
                 Some(&question),
                 true,
@@ -1331,8 +1363,12 @@ impl Runner {
             Ok(None) => {
                 let warm = crate::routing::warm_credential(session, warm_credential);
                 let hint = relay.warm_hint_until(warm, deadline).await;
-                let extras =
-                    relay.extras_until(head_scope, requested_tier, run.refuses_limit, deadline);
+                let extras = relay.extras_until(
+                    head_scope,
+                    requested_tier,
+                    run.refuses_limit || fence.model_trial,
+                    deadline,
+                );
                 (hint, Some(extras.await))
             }
             Err(_) => return crate::routing::Selection::of(Admission::Unavailable("store")),
@@ -1381,7 +1417,7 @@ impl Runner {
                     run.scope.as_ref(),
                     Some(fence),
                     requested_tier,
-                    run.refuses_limit,
+                    run.refuses_limit || fence.model_trial,
                     extras,
                     deadline,
                     || self.now(),

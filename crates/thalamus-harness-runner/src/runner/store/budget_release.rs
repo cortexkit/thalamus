@@ -21,6 +21,23 @@ impl Tx<'_> {
         run_id: &str,
         run: &Value,
     ) -> rusqlite::Result<()> {
+        let parse_error = |error| rusqlite::Error::ToSqlConversionFailure(Box::new(error));
+        if let Some(change) = run.get("model_change").filter(|change| !change.is_null()) {
+            let change: super::super::model_change::OpenChange =
+                serde_json::from_value(change.clone()).map_err(parse_error)?;
+            if let Some(hold) = change.inactive_hold() {
+                let active: Option<PlacedHold> =
+                    serde_json::from_value(run["budget_hold"].clone()).map_err(parse_error)?;
+                if !active
+                    .as_ref()
+                    .is_some_and(|active| active.same_reservation(hold))
+                {
+                    let scope: Option<SessionScope> =
+                        serde_json::from_value(run["scope"].clone()).map_err(parse_error)?;
+                    self.owe_budget_release(hold, scope.as_ref())?;
+                }
+            }
+        }
         let Some(hold) = run.get("budget_hold").filter(|hold| !hold.is_null()) else {
             return Ok(());
         };
@@ -37,7 +54,6 @@ impl Tx<'_> {
         {
             return Ok(());
         }
-        let parse_error = |error| rusqlite::Error::ToSqlConversionFailure(Box::new(error));
         let hold: PlacedHold = serde_json::from_value(hold.clone()).map_err(parse_error)?;
         let scope: Option<SessionScope> =
             serde_json::from_value(run["scope"].clone()).map_err(parse_error)?;

@@ -607,6 +607,11 @@ pub struct AcceptedRefresh {
     pub system_note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refetch: Option<Vec<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "super::model_change::RefreshChoice::is_empty"
+    )]
+    pub(super) model_choice: super::model_change::RefreshChoice,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -635,6 +640,7 @@ fn standing(
     session: &SessionRecord,
     request: &RelaunchRefreshRequest,
     identity: &str,
+    model_choice: &super::model_change::RefreshChoice,
 ) -> Result<Option<Value>, Refusal> {
     let earlier = session
         .change
@@ -660,7 +666,9 @@ fn standing(
         // different behaviour: that is stale.
         RefreshOrder::Repeat
             if earlier.is_some_and(|earlier| {
-                earlier.required == request.required() && earlier.system_note == request.system_note
+                earlier.required == request.required()
+                    && earlier.system_note == request.system_note
+                    && (model_choice.is_empty() || &earlier.model_choice == model_choice)
             }) =>
         {
             Ok(Some(
@@ -681,6 +689,12 @@ fn decode<T: serde::de::DeserializeOwned>(params: &Value) -> Result<T, Refusal> 
         let text = error.to_string();
         if text.starts_with("invalid refetch:") {
             return Refusal::invalid("refetch");
+        }
+        if text.starts_with("invalid model_from:") {
+            return Refusal::invalid("model_from");
+        }
+        if text.starts_with("invalid model_basis:") || text.starts_with("model_basis ") {
+            return Refusal::invalid("model_basis");
         }
         let field = text
             .split('`')
@@ -810,6 +824,19 @@ impl Runner {
         let Some(session) = self.session(session_ref)? else {
             return skip("no_session");
         };
+        let provisional = self.model_plan_request(session_ref, run_id, step)?;
+        if let Some(surface) = provisional.as_ref().and_then(Self::model_request_surface) {
+            return Ok(Some(surface));
+        }
+        if self.model_plan_waits(session_ref, &session) && provisional.is_none() {
+            return skip("plan_waits_for_model");
+        }
+        if provisional
+            .as_ref()
+            .is_some_and(|run| !self.renders_chosen_model(&session, run))
+        {
+            return skip("plan_waits_for_later_model");
+        }
         if session
             .baseline
             .session_capabilities
@@ -855,18 +882,19 @@ impl Runner {
         if session.change.applies_without_reconcile(&pending) {
             return skip("touches_no_surface");
         }
-        let meets_policy = match riding {
-            Riding::View(version) => {
-                !pending.reaches_view_point(session.change.rendered_view_version())
-                    && pending.reaches_view_point(Some(version))
-            }
-            _ => matches!(
-                pending.policy.as_str(),
-                cortexkit_role_llm_runner::plan_notes::NOTES_UNTIL_REBUILD
-                    | rungs::ON_HISTORY_REBUILD
-                    | ON_NEXT_VIEW
-            ),
-        };
+        let meets_policy = (provisional.is_some() && pending.policy == rungs::IMMEDIATELY)
+            || match riding {
+                Riding::View(version) => {
+                    !pending.reaches_view_point(session.change.rendered_view_version())
+                        && pending.reaches_view_point(Some(version))
+                }
+                _ => matches!(
+                    pending.policy.as_str(),
+                    cortexkit_role_llm_runner::plan_notes::NOTES_UNTIL_REBUILD
+                        | rungs::ON_HISTORY_REBUILD
+                        | ON_NEXT_VIEW
+                ),
+            };
         if !meets_policy {
             return skip("riding_point_does_not_meet_policy");
         }
@@ -959,6 +987,39 @@ impl Runner {
             removed,
             former_items,
         };
+        if let Some(run) = provisional {
+            let mut offered = session.clone();
+            offered.baseline.applied_generation = pending.generation;
+            offered.launch.bootstrap.make_mut().system = pending.system.as_deref().cloned();
+            if let Some(definitions) = &pending.tool_definitions {
+                offered
+                    .frozen
+                    .make_mut()
+                    .insert(HOST_TOOLS.into(), (**definitions).clone());
+            }
+            let mut surface = self.structured_surface(session_ref, surface(&offered))?;
+            if !applied.removed.is_empty() {
+                let names =
+                    super::model_names::ModelNames::including_removed(&offered, &applied.removed);
+                surface["mid_run_removed_tools"] = json!(applied
+                    .removed
+                    .iter()
+                    .map(|name| names.model_name(name))
+                    .collect::<Vec<_>>());
+            }
+            return self
+                .keep_staged_model_plan(
+                    session_ref,
+                    run,
+                    super::model_change::StagedPlan {
+                        pending,
+                        applied,
+                        anchor: step_ordinal,
+                        surface,
+                    },
+                )
+                .map(Some);
+        }
         let declared_before = billing::declared_part(&session);
         let session = Box::pin(self.commit_change(
             session_ref,
@@ -969,7 +1030,7 @@ impl Runner {
             None,
             declared_before,
             None,
-            Some((applied, step_ordinal)),
+            Some((applied, step_ordinal, None)),
         ))
         .await
         .map_err(|error| Refusal::transient(&error.to_string()))?;
@@ -977,6 +1038,33 @@ impl Runner {
             generation: pending.generation,
             surface: self.surface_for_active_run(session_ref, &session)?,
         }))
+    }
+
+    pub(super) async fn apply_staged_model_plan(
+        &self,
+        reference: &str,
+        session: SessionRecord,
+        plan: &super::model_change::StagedPlan,
+        answering: bool,
+    ) -> Result<bool, Refusal> {
+        if session.baseline.applied_generation >= plan.pending.generation {
+            return Ok(false);
+        }
+        let declared_before = billing::declared_part(&session);
+        Box::pin(self.commit_change(
+            reference,
+            session,
+            &plan.pending,
+            false,
+            Some(plan.applied.run_id.clone()),
+            None,
+            declared_before,
+            None,
+            Some((plan.applied.clone(), plan.anchor, Some(answering))),
+        ))
+        .await
+        .map_err(|error| Refusal::transient(&error.to_string()))?;
+        Ok(true)
     }
 
     /// The entry ordinal of `mid` in the session's history, when the runner has stored it.
@@ -1043,13 +1131,14 @@ impl Runner {
     ) -> Result<Value, Refusal> {
         // A runner declaring `refresh_relaunch` takes the optional `required` marker, and
         // one declaring `plan_notes` the optional `system_note`.
-        let mut request: RelaunchRefreshRequest = decode(params)?;
+        let mut request: RelaunchRefreshRequest = self.decode_model_refresh(params, decode)?;
         request.refetch = request.refetch.filter(|providers| !providers.is_empty());
         let session_ref = binding.session_ref()?;
         let mut guard = Some(self.lock(&session_ref).await);
         let Some(mut session) = self.owned(binding)? else {
             return Err(Refusal::not_owner(None));
         };
+        let model_choice = self.refresh_model_choice(&request)?;
         let groups = super::groups_for_harness(&session.harness);
         let tool_versions = self.tool_versions_on(&session.harness);
         check_refetch(request.refetch.as_deref(), tool_versions).map_err(Refusal::invalid)?;
@@ -1073,9 +1162,10 @@ impl Runner {
         }) {
             return Err(Refusal::invalid("refetch"));
         }
-        if let Some(answer) = standing(&session, &request, &identity)? {
+        if let Some(answer) = standing(&session, &request, &identity, &model_choice)? {
             return Ok(answer);
         }
+        self.check_model_offer_host(&session, &model_choice)?;
         // Only a scoped plan can grant `yields` (`notice_yield`). Check before fetching
         // or storing the plan.
         super::delivery::check_yields_owner(
@@ -1122,6 +1212,7 @@ impl Runner {
                         binding,
                         &session,
                         &request,
+                        model_choice,
                         identity,
                         model,
                         &spec,
@@ -1203,7 +1294,7 @@ impl Runner {
         let Some(read) = self.owned(binding)? else {
             return Err(Refusal::not_owner(None));
         };
-        if let Some(answer) = standing(&read, &request, &identity)? {
+        if let Some(answer) = standing(&read, &request, &identity, &model_choice)? {
             return Ok(answer);
         }
         // A change applied meanwhile may have given the session the item this one adds,
@@ -1380,7 +1471,7 @@ impl Runner {
             session.change.reconcile = None;
         }
         let applies_from_next_run = ready(&session, &pending);
-        let answer = json!(RefreshReply::new(
+        let mut answer = json!(RefreshReply::new(
             PendingChange {
                 generation: request.generation,
                 policy: request.policy.clone(),
@@ -1406,7 +1497,15 @@ impl Runner {
         }
         // So does the selected model: a changed `plan.model` governs the next run, with
         // no wait for a tools or text rebuild. An unchanged or absent one records nothing.
-        let another_model = session.head_selection.plan_accepted(plan_model, self.now());
+        let (another_model, notify_run) = self.accept_model_choice(
+            &session_ref,
+            &mut session,
+            plan_model,
+            &model_choice,
+            request.generation,
+            &mut answer,
+        )?;
+        let notify_run = notify_run.map(|run| (run, self.waits_of(&session_ref)));
         if another_model {
             tracing::info!(target: "runner", session = %session.session, generation = request.generation, model = ?session.head_selection.current, "a plan change selected the session's model");
         }
@@ -1425,6 +1524,7 @@ impl Runner {
                 required: request.required(),
                 system_note: request.system_note.clone(),
                 refetch: request.refetch.clone(),
+                model_choice,
             },
         );
         let catalog = session
@@ -1452,6 +1552,13 @@ impl Runner {
                     if another_model {
                         super::head_selection::take_choice(tx, session)?;
                     }
+                    self.log_model_choice_in(
+                        tx,
+                        &session_ref,
+                        notify_run
+                            .as_ref()
+                            .map(|(run, waits)| (run.as_str(), waits)),
+                    )?;
                     Self::fork_callers_accepted(tx, &session.harness, &request.plan)
                 },
             )?
@@ -1463,6 +1570,7 @@ impl Runner {
         // Who may read the session changed with this write: an open subscription is woken
         // to check its reader against the new plan, and one the plan dropped ends here.
         self.store.window_changed(&session_ref);
+        self.kick_refreshed_model_change(&session_ref, &session);
         Box::pin(self.apply_change(&session_ref, &mut guard)).await?;
         Ok(answer)
     }
@@ -1476,6 +1584,7 @@ impl Runner {
         binding: &Binding,
         read: &SessionRecord,
         request: &RelaunchRefreshRequest,
+        model_choice: super::model_change::RefreshChoice,
         identity: String,
         model: cortexkit_role_llm_runner::head_selection::PlanModel,
         spec: &plan::PlanSpec,
@@ -1496,9 +1605,6 @@ impl Runner {
             });
         let mut session = read.clone();
         session.observe_head_scope(binding.stamp.as_ref());
-        session
-            .head_selection
-            .plan_accepted(Some(model), self.now());
         if self.declares_cache_policy(&session.harness) {
             super::cache_policy::accept(session.frozen.make_mut(), spec.cache.as_ref());
         }
@@ -1557,11 +1663,20 @@ impl Runner {
             generation: request.generation,
             policy: pending.policy.clone(),
         };
-        let answer = json!(RefreshReply::new(
+        let mut answer = json!(RefreshReply::new(
             state.clone(),
             !self.quiescent(session_ref),
             ready(&session, &pending),
         ));
+        let (_, notify_run) = self.accept_model_choice(
+            session_ref,
+            &mut session,
+            Some(model),
+            &model_choice,
+            request.generation,
+            &mut answer,
+        )?;
+        let notify_run = notify_run.map(|run| (run, self.waits_of(session_ref)));
         session.keep_run_hooks(&self.live_hook_generations(session_ref)?);
         session.baseline.accepted_generation = request.generation;
         session.baseline.pending = Some(state);
@@ -1579,6 +1694,7 @@ impl Runner {
                 required: request.required(),
                 system_note: request.system_note.clone(),
                 refetch: request.refetch.clone(),
+                model_choice,
             },
         );
         // As for a fetched change: the fork callers follow the newly accepted generation.
@@ -1595,12 +1711,20 @@ impl Runner {
                     if let Some(old_catalog) = old_catalog {
                         tx.copy_output_ref_catalog(old_catalog, &identity)?;
                     }
+                    self.log_model_choice_in(
+                        tx,
+                        session_ref,
+                        notify_run
+                            .as_ref()
+                            .map(|(run, waits)| (run.as_str(), waits)),
+                    )?;
                     Self::fork_callers_accepted(tx, &read.harness, &request.plan)
                 },
             )?
             .ok_or_else(|| Refusal::transient("session vanished while effort was selected"))?;
         self.fork_revoked(&read.harness, &revoked);
         self.store.window_changed(session_ref);
+        self.kick_refreshed_model_change(session_ref, &session);
         Ok(answer)
     }
 
@@ -2166,8 +2290,14 @@ impl Runner {
         answer: Option<&Value>,
         declared_before: billing::DeclaredPart,
         catalog: Option<&super::tool_discovery::Candidate>,
-        mid_run: Option<(MidRunRecord, u64)>,
+        mid_run: Option<(MidRunRecord, u64, Option<bool>)>,
     ) -> Result<SessionRecord, crate::Error> {
+        let newer = session
+            .change
+            .pending
+            .as_ref()
+            .filter(|latest| latest.generation > pending.generation)
+            .cloned();
         let system_changed = session.launch.bootstrap.system.as_deref()
             != pending.system.as_deref().map(String::as_str);
         // A change that leaves the tools and system text as they were sends the model
@@ -2203,8 +2333,10 @@ impl Runner {
         let previous_word =
             super::turn_end_stamp::plan_reply(&session).and_then(|reply| reply.turn_end_word);
         session.plan_identity = Some(pending.plan_identity.clone());
-        session.senders = pending.senders.clone();
-        session.readers = pending.readers.clone();
+        if newer.is_none() {
+            session.senders = pending.senders.clone();
+            session.readers = pending.readers.clone();
+        }
         session.turn_end_word = pending.turn_end_word.clone();
         session.reply_method = pending.reply_method;
         session.step_items = pending.step_items.clone();
@@ -2256,7 +2388,10 @@ impl Runner {
             applied_by: applied_by::FOLD.into(),
             manifest_digest: pending.plan_identity.clone(),
         });
-        session.baseline.pending = None;
+        session.baseline.pending = newer.as_ref().map(|newer| PendingChange {
+            generation: newer.generation,
+            policy: newer.policy.clone(),
+        });
         session.baseline.rungs = rungs;
         session.baseline.session_capabilities = capabilities;
         if pending.tools_digest.is_some() {
@@ -2264,9 +2399,9 @@ impl Runner {
         }
         let reason = mid_run.as_ref().map_or_else(
             || super::plan_notes::apply_reason(&session.change, pending),
-            |(applied, _)| applied.reason.clone(),
+            |(applied, _, _)| applied.reason.clone(),
         );
-        session.change.pending = None;
+        session.change.pending = newer;
         if mid_run.is_none() {
             session.change.flush_requested = false;
         }
@@ -2275,12 +2410,14 @@ impl Runner {
         session.change.noted = None;
         session.change.replayed_notes.clear();
         session.change.reconcile = None;
-        session.change.pending_since_ms = None;
+        if session.change.pending.is_none() {
+            session.change.pending_since_ms = None;
+        }
         // Only a change to the tools or the system text asks the host for a surface-change
         // ride, mid-run or not: without one the provider would fold for a rebuild that
         // doesn't happen.
         session.change.ride_due |= surface_changed;
-        if let Some((applied, _)) = &mid_run {
+        if let Some((applied, _, _)) = &mid_run {
             session.change.mid_run = Some(Box::new(applied.clone()));
         }
         let now = self.now();
@@ -2300,7 +2437,7 @@ impl Runner {
         // request applies the change only then: every reply from here on is written under
         // the new plan, inside a run and at its start alike.
         let stamped = match &mid_run {
-            Some((applied, _)) => Some(applied.run_id.clone()),
+            Some((applied, _, _)) => Some(applied.run_id.clone()),
             None => run_id.clone(),
         };
         // Reserve the display position without holding the display lock across the
@@ -2325,8 +2462,21 @@ impl Runner {
                 return Err(rusqlite::Error::InvalidQuery);
             }
             if let Some(mut run) = running {
+                let mut model_confirmed = false;
+                if let Some((applied, _, Some(answering))) = &mid_run {
+                    model_confirmed = super::model_change::settle_model_request_in(
+                        tx,
+                        &session,
+                        &mut run,
+                        &applied.step,
+                        *answering,
+                    )?;
+                    if !model_confirmed {
+                        return Err(rusqlite::Error::InvalidQuery);
+                    }
+                }
                 let after_ordinal = match &mid_run {
-                    Some((_, ordinal)) => *ordinal,
+                    Some((_, ordinal, _)) => *ordinal,
                     None => tx
                         .entry_bounds(&session.lineage)?
                         .map_or(0, |(_, newest)| newest),
@@ -2358,7 +2508,7 @@ impl Runner {
                         .get_or_insert_with(Default::default)
                         .change(after_ordinal, word.clone());
                 }
-                if rich_ui_changed || method_changed || stamp_changed {
+                if model_confirmed || rich_ui_changed || method_changed || stamp_changed {
                     tx.put_run_state(&run.run_id, &run)?;
                 }
                 if let Some(order) = order {
@@ -2396,7 +2546,7 @@ impl Runner {
             // tools in effect.
             let floored = moves_floor
                 && match &mid_run {
-                    Some((applied, ordinal)) => super::signed_floor::record_at(
+                    Some((applied, ordinal, _)) => super::signed_floor::record_at(
                         tx,
                         applied.step.clone(),
                         *ordinal,
@@ -2413,7 +2563,7 @@ impl Runner {
             }
             let mut event = json!({"event": "plan_applied", "generation": pending.generation,
                 "restarted": restarted, "reason": reason, "run_id": run_id});
-            if let Some((applied, _)) = &mid_run {
+            if let Some((applied, _, _)) = &mid_run {
                 event["step"] = json!(applied.step);
             }
             tx.event(event);
@@ -2432,8 +2582,22 @@ impl Runner {
         if mid_run.is_some() && self.stops_at(session_ref, AFTER_MID_RUN_WRITE) {
             return Err("the module stopped after applying the plan".into());
         }
-        self.publish_billing_change(Some(declared_before), &session)
-            .await?;
+        if matches!(mid_run, Some((_, _, Some(_)))) {
+            if let Some(runner) = self.self_ref.upgrade() {
+                let session = session.clone();
+                tokio::spawn(async move {
+                    if let Err(error) = runner
+                        .publish_billing_change(Some(declared_before), &session)
+                        .await
+                    {
+                        tracing::warn!(target: "runner", %error, "could not publish the staged plan's billing change");
+                    }
+                });
+            }
+        } else {
+            self.publish_billing_change(Some(declared_before), &session)
+                .await?;
+        }
         if let Some(floor) = floored {
             tracing::info!(target: "runner", session = %session_ref, generation = pending.generation,
                 through = %floor.through_mid,
@@ -2454,7 +2618,7 @@ impl Runner {
         self.store.window_changed(session_ref);
         tracing::info!(target: "runner", session = %session_ref, generation = pending.generation,
             restarted, reason = %reason, run_id = ?run_id,
-            step = mid_run.as_ref().map(|(applied, _)| applied.step.as_str()),
+            step = mid_run.as_ref().map(|(applied, _, _)| applied.step.as_str()),
             "applied a mid-session plan change");
         Ok(session)
     }

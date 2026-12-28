@@ -106,7 +106,7 @@ export type PlanNote = { after: string; texts: string[] };
 // kept request, so the module delivers no send with a tool result at this request: its
 // text would follow a result the model was already sent without it.
 export type SurfaceBody = {
-  session_id: string; step?: true; at_ms?: number; model?: string; provider?: string; newest?: string;
+  session_id: string; step?: true; at_ms?: number; model?: string; provider?: string; variant?: string; newest?: string;
   // IDs of hidden restart prompts carried by the unfiltered native request.
   restart_triggers?: string[];
   held?: import("./stitch.ts").Held; after_tool?: true; fresh_results?: boolean;
@@ -123,6 +123,9 @@ export type Surface = {
   managed: true;
   // The step's refusal code, such as `compaction_unavailable` or `tool_result_unrecorded`.
   refused?: string;
+  // What the request's model means when the turn's model changes (model-change.ts).
+  model_trial?: true;
+  superseded?: true;
   generation?: number;
   system_text?: string | null;
   tools?: PlanTool[];
@@ -276,6 +279,11 @@ export type StepRefusedBody = { session_id: string; reason: string; detail?: str
 // view), so the request is worth rendering again.
 export type RenderFailedBody = { session_id: string; view_version: number; edit: import("./render.ts").FailedEdit };
 export type RenderFailedAnswer = { accepted?: boolean; retry?: boolean };
+// POST /oc2/step/failed: the first request of a newly picked model (`Surface.model_trial`)
+// failed before an answer. `retry` says that the turn went back to its earlier model, so
+// OpenCode is to prepare the request again.
+export type StepFailedBody = { session_id: string; error: { type: string; message: string } };
+export type StepFailedAnswer = { retry?: boolean };
 // POST /oc2/outbox (`runner::outbox`): a session's report queue, sent before anything else
 // after the plugin loads and after each outage. Answers one acknowledgement per entry.
 export type OutboxBody = { session_id: string; entries: unknown[] };
@@ -344,6 +352,7 @@ export type Routes = {
   "/oc2/rows": { body: RowsBody; answer: RowsAnswer };
   "/oc2/step/refused": { body: StepRefusedBody; answer: unknown };
   "/oc2/step/render_failed": { body: RenderFailedBody; answer: RenderFailedAnswer };
+  "/oc2/step/failed": { body: StepFailedBody; answer: StepFailedAnswer };
   "/oc2/step/rendered": { body: StepRenderedBody | { session_id: string; ack_view: true; view_version: number }; answer: { view_recorded?: boolean } };
   "/oc2/outbox": { body: OutboxBody; answer: OutboxAnswer };
   "/oc2/routing": { body: RoutingBody; answer: RoutingAnswer };

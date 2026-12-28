@@ -24,6 +24,7 @@ pub enum RequestClass {
 }
 
 /// The parsed request. The model comes from the authenticated generation route.
+#[derive(Clone)]
 pub struct ModelRequest {
     pub model: String,
     pub body: Value,

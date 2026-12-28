@@ -169,6 +169,27 @@ pub(super) async fn limit_refusal(
     })
 }
 
+/// A refusal of the first request of a newly picked model as Claude Code would get it, and
+/// what it says of the request ([`super::model_change::failure`]).
+pub(super) async fn of_trial(
+    response: Response<super::GatewayBody>,
+) -> Result<
+    (
+        Response<super::GatewayBody>,
+        crate::runner::model_change::RequestFailure,
+    ),
+    super::Refusal,
+> {
+    let (parts, body) = limit_refusal(response).await?.response.into_parts();
+    let bytes = tokio::time::timeout(READ_FOR, body.collect())
+        .await
+        .map_err(|_| super::Refusal::upstream("the provider's refusal was not read in time"))?
+        .map_err(|_| super::Refusal::upstream("the provider's refusal could not be read"))?
+        .to_bytes();
+    let failure = super::model_change::failure(parts.status.as_u16(), &bytes);
+    Ok((Response::from_parts(parts, full(bytes)), failure))
+}
+
 fn full(bytes: Bytes) -> super::GatewayBody {
     Full::new(bytes)
         .map_err(|never| -> super::BoxError { match never {} })

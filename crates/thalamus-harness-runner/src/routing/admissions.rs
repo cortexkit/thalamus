@@ -87,6 +87,7 @@ impl OpenAdmissions {
                     )
                 })?;
                 let admitted = Admitted {
+                    awaiting_model_request: false,
                     chosen_at: 0,
                     gateway_attempt: None,
                     run: row.get(1)?,
@@ -143,6 +144,7 @@ pub(super) enum Change<'a> {
     Start(&'a str, &'a Admitted),
     Continue(&'a Admitted),
     Finish(&'a Admitted),
+    FinishMany(&'a [Admitted]),
     Limited(&'a Admitted),
 }
 
@@ -197,6 +199,11 @@ impl Change<'_> {
                      WHERE module=?1 AND admission_id=?2 AND run_id=?3",
                     params![admission.module, admission.id, admission.run],
                 )?;
+            }
+            Self::FinishMany(admissions) => {
+                for admission in admissions {
+                    Self::Finish(admission).apply(tx, None)?;
+                }
             }
             Self::Limited(admission) => {
                 tx.execute(

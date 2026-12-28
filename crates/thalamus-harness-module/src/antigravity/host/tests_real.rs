@@ -26,6 +26,7 @@ mod kept_steps;
 mod long_history;
 mod made_up_turn;
 mod message_hooks;
+mod model_change;
 mod neighbouring_steps;
 mod notes;
 mod ordered_feed;
@@ -1986,6 +1987,73 @@ async fn real_antigravity_renders_planner_requests_from_the_compaction_view() {
         &contents[..],
         "the rendered prefix moved"
     );
+    module.stop().await;
+}
+
+/// A view that the provider hands over while a new chat's Setup is open, with messages in
+/// front of the person's first one, is in the chat's first planner request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+async fn real_antigravity_view_during_setup_is_in_the_first_request() {
+    use cortexkit_role_compaction::read::Role;
+    use cortexkit_role_compaction::view::{Edit, EditOp, InsertAt, InsertedMessage, View};
+    let rig = Rig::new();
+    let module = rig.start().await;
+    let mc = Arc::new(crate::runner::test_providers::Mc::default());
+    crate::runner::test_providers::attach_to_runner(&module.runner, &rig.store, &mc);
+    let (entered, setup) = tokio::sync::oneshot::channel();
+    let (release, held) = tokio::sync::oneshot::channel();
+    *mc.setup_gate.lock().unwrap() = Some((entered, held));
+    let binding = rig.binding();
+    let mut managed = plan();
+    managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+    let hand_over = async {
+        setup.await.unwrap();
+        let insert = |id: &str, role, text: &str| {
+            let message = InsertedMessage::new(id, role, vec![text.into()]);
+            Edit::new(
+                1,
+                EditOp::Insert {
+                    at: InsertAt::Start,
+                    message,
+                },
+            )
+        };
+        let view = View::seal(
+            1,
+            vec![
+                insert("memory", Role::User, "MEMORY_FIRST: what we know."),
+                insert("memory-answer", Role::Assistant, "Noted."),
+            ],
+        );
+        let accepted = module
+            .call(
+                &provider(&binding),
+                "session.apply_view",
+                json!({"view": view}),
+            )
+            .await;
+        assert_eq!(accepted["answer"], "accepted", "{accepted}");
+        release.send(()).unwrap();
+    };
+    let (run, ()) = tokio::join!(
+        module.start_run_planned(&binding, "first", "ANTIGRAVITY_SECOND_TURN", managed),
+        hand_over
+    );
+    let status = settle(&module.runner, &binding, &run, 45).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let first = &planners_from(&rig, 0)[0];
+    let contents = first["contents"].as_array().unwrap();
+    assert!(
+        contents[0].to_string().contains("MEMORY_FIRST"),
+        "{contents:?}"
+    );
+    assert!(contents[1].to_string().contains("Noted."), "{contents:?}");
+    assert!(
+        contents[2].to_string().contains("ANTIGRAVITY_SECOND_TURN"),
+        "{contents:?}"
+    );
+    assert_eq!(mc.calls_to("compaction.setup").len(), 1);
     module.stop().await;
 }
 

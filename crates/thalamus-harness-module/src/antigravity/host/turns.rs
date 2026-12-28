@@ -933,6 +933,21 @@ impl AntigravityHost {
         }
     }
 
+    /// The newest message that the runner has of the session, once it took in what the agent
+    /// wrote by now.
+    pub(in crate::antigravity) async fn newest_stored(
+        &self,
+        reference: &str,
+    ) -> Result<Option<String>, crate::Error> {
+        if let Some(session) = self.open_session(reference) {
+            self.sync(&session).await?;
+        }
+        match self.runner() {
+            Some(runner) => runner.newest_entry(reference),
+            None => Ok(None),
+        }
+    }
+
     pub(super) async fn sync(&self, session: &Session) -> Result<(), crate::Error> {
         let Some(runner) = self.runner() else {
             return Ok(());

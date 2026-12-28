@@ -39,6 +39,44 @@ impl gateway::GatewaySessions for ClaudeCodeHost {
             .has_reference(session_ref)
     }
 
+    async fn step_model(
+        &self,
+        session_ref: &str,
+        sent: &Value,
+        headers: &hyper::HeaderMap,
+    ) -> Result<gateway::StepModel, String> {
+        self.step_model_of(session_ref, sent, headers).await
+    }
+
+    async fn trial_answered(&self, session_ref: &str) {
+        if let Some(runner) = self.runner() {
+            runner.model_request_answered(session_ref, true).await;
+        }
+    }
+
+    async fn trial_refused(
+        &self,
+        session_ref: &str,
+        failure: crate::runner::model_change::RequestFailure,
+        sent: &Value,
+        headers: &hyper::HeaderMap,
+    ) -> Option<gateway::Shape> {
+        self.trial_refused_of(session_ref, failure, sent, headers)
+            .await
+    }
+
+    fn stated_efforts(&self, session_ref: &str) -> Vec<gateway::StatedEffort> {
+        self.by_reference(session_ref)
+            .map(|session| session.stated_efforts())
+            .unwrap_or_default()
+    }
+
+    fn effort_stated(&self, session_ref: &str, change: gateway::EffortChange) {
+        if let Some(session) = self.by_reference(session_ref) {
+            session.effort_stated(change);
+        }
+    }
+
     async fn resume_merge(&self, session_ref: &str, hash: &str, last: bool) -> bool {
         self.proves_resume_merge(session_ref, hash, last).await
     }
@@ -418,11 +456,15 @@ impl gateway::GatewaySessions for ClaudeCodeHost {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        if let Some((reason, why)) = selection
+        let mismatch = selection
             .as_ref()
-            .and_then(|selection| selection_mismatch(selection, request.model, request.sent))
-        {
-            return RenderPlan::HeldForSelection { reason, why };
+            .and_then(|selection| selection_mismatch(selection, request.model, request.sent));
+        if let Some((reason, why)) = mismatch {
+            match self.has_model_of(&runner, session_ref, request.sent).await {
+                Ok(true) => {}
+                Ok(false) => return RenderPlan::HeldForSelection { reason, why },
+                Err(refusal) => return unavailable(&refusal.message),
+            }
         }
         let Some(launched) = session
             .launched

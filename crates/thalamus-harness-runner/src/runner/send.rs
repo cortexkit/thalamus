@@ -735,13 +735,11 @@ impl Runner {
         send: &SendRecord,
         run: Option<&RunRecord>,
     ) -> Value {
-        let mut answer = reply_for(
-            &session.harness,
-            &session.baseline,
-            send,
-            run,
-            self.handed(send),
-        );
+        let mut baseline = std::borrow::Cow::Borrowed(&session.baseline);
+        if send.first && self.declares_mid_run_model(&session.harness) {
+            self.say_mid_run_model(&session.harness, baseline.to_mut());
+        }
+        let mut answer = reply_for(&session.harness, &baseline, send, run, self.handed(send));
         if let Some(wait) = answer.get_mut("send_awaits") {
             super::causes::send_wait(wait, send, false);
         }
@@ -3787,6 +3785,8 @@ impl Runner {
                         routed_limits: None,
                         model: run_model.clone(),
                         effort_change_cache: None,
+                        model_change: None,
+                        model_boundaries: Vec::new(),
                         // The run never starts.
                         cache: None,
                         hook_generation: None,
@@ -3844,6 +3844,8 @@ impl Runner {
                         routed_limits: None,
                         model: run_model.clone(),
                         effort_change_cache: None,
+                        model_change: None,
+                        model_boundaries: Vec::new(),
                         // Provisional like the stamp: landing fixes it as the run starts.
                         cache: super::cache_policy::of_frozen(&session.frozen),
                         hook_generation: session.hook_generation(),

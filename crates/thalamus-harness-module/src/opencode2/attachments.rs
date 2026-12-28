@@ -34,6 +34,11 @@ impl Attachments {
         Some((key, entry))
     }
 
+    pub(super) fn by_reference(&self, reference: &str) -> Option<&Attached> {
+        self.values()
+            .find(|attached| attached.reference == reference)
+    }
+
     pub(super) fn insert(&mut self, key: String, entry: Attached) {
         self.remove(&key);
         self.by_native

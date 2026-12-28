@@ -299,6 +299,18 @@ impl Runner {
                     .chain(approval)
                     .any(|expected| expected != owner) =>
             {
+                if run.provisional_model_step().is_some() {
+                    if let Some(stop) = self
+                        .reject_model_before_request(
+                            session,
+                            run,
+                            super::model_change::spend_failure_causes(None),
+                        )
+                        .await
+                    {
+                        return Err(stop);
+                    }
+                }
                 Err(self.end_changed_budget_owner(session, &run.run_id, run.spend_revision()))
             }
             Some(_) => Ok(false),

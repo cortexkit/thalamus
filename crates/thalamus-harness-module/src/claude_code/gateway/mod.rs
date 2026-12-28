@@ -38,11 +38,13 @@
 mod anthropic;
 mod compaction;
 mod credential;
+mod effort_change;
 mod fork;
 mod forward;
 mod ingress;
 mod kept;
 pub(crate) mod media;
+mod model_change;
 mod outbound;
 #[cfg(feature = "test-support")]
 mod pass_through;
@@ -95,12 +97,15 @@ use crate::claude_code::spend_gate;
 use crate::routing::{Admission, RateLimited};
 use async_trait::async_trait;
 use bytes::Bytes;
+pub use effort_change::{Change as EffortChange, Stated as StatedEffort};
 use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Full};
 use hyper::{
     body::Incoming,
     header::{HeaderValue, CONTENT_TYPE},
     HeaderMap, Request, Response, StatusCode,
 };
+use model_change::Step;
+pub use model_change::{effort_of, Shape, StepModel};
 use serde_json::{json, Value};
 use std::{
     net::{Ipv4Addr, SocketAddr},
@@ -427,6 +432,40 @@ pub trait GatewaySessions: Send + Sync {
     fn offers_tools(&self, _session_ref: &str) -> bool {
         true
     }
+
+    /// What the model of a main step, as Claude Code `sent` it, is to the session's run.
+    async fn step_model(
+        &self,
+        _session_ref: &str,
+        _sent: &Value,
+        _headers: &HeaderMap,
+    ) -> Result<StepModel, String> {
+        Ok(StepModel::Own)
+    }
+
+    /// The provider began to answer the first request of a newly picked model.
+    async fn trial_answered(&self, _session_ref: &str) {}
+
+    /// The first request of a newly picked model got no answer. Answers how to send it again
+    /// when the run has its earlier model back.
+    async fn trial_refused(
+        &self,
+        _session_ref: &str,
+        _failure: crate::runner::model_change::RequestFailure,
+        _sent: &Value,
+        _headers: &HeaderMap,
+    ) -> Option<Shape> {
+        None
+    }
+
+    /// The effort statements that the gateway added to the session's earlier requests.
+    fn stated_efforts(&self, _session_ref: &str) -> Vec<StatedEffort> {
+        Vec::new()
+    }
+
+    /// The statement behind the session's newest tool result changed. It has to be kept
+    /// before the request goes out, so that each later one repeats it.
+    fn effort_stated(&self, _session_ref: &str, _change: EffortChange) {}
 
     /// Routing's answer for one model request of the session on `provider` and `model`,
     /// for the session's active run: the account routing chose, a hold to wait out before
@@ -1065,7 +1104,10 @@ async fn handle(
         Err(refusal) => return ingress::close(refusal),
     };
     let (result, close) = match bodies.collect(body).await {
-        Ok((body, _reservation)) => (serve(&state, &hosted, &parts, body).await, false),
+        Ok((body, _reservation)) => (
+            model_change::serve(&state, &hosted, &parts, body).await,
+            false,
+        ),
         Err(refusal) => (Err(refusal), true),
     };
     result.unwrap_or_else(|refusal| {
@@ -1243,7 +1285,10 @@ async fn spend_stop(
 /// session's Claude Code, so the run's resume relaunches it on the paused step instead of
 /// leaving the old process waiting.
 fn spend_stopped(state: &State, hosted: &HostedSession, answer: &spend_gate::Answer) -> Refusal {
-    if !matches!(answer, spend_gate::Answer::Stop) {
+    if !matches!(
+        answer,
+        spend_gate::Answer::Stop | spend_gate::Answer::ModelChangeFailed
+    ) {
         state.sessions.spend_paused(&hosted.session_ref);
     }
     Refusal::spend(answer)
@@ -1279,23 +1324,24 @@ fn untrusted(
     refusal
 }
 
-async fn serve(
+/// Serve one request of the main loop, as [`model_change::serve`] hands it on. `trial`: the
+/// request is the first one of a newly picked model, and a refusal of the provider is
+/// answered as [`model_change::Step::TrialRefused`], with none of its effects on the run.
+#[allow(clippy::too_many_arguments)]
+async fn step(
     state: &State,
     hosted: &HostedSession,
     parts: &hyper::http::request::Parts,
     body: Bytes,
-) -> Result<Response<GatewayBody>, Refusal> {
-    let begun = Instant::now();
+    value: Value,
+    begun: Instant,
+    trial: bool,
+) -> Result<Step, Refusal> {
     let mut mark = begun;
-    let mut spent = Spent::default();
-    let value: Value = if parts.method == hyper::Method::POST {
-        serde_json::from_slice(&body)
-            .map_err(|_| Refusal::invalid("the request body is not JSON"))?
-    } else {
-        Value::Null
+    let mut spent = Spent {
+        parse: Spent::lap(&mut mark),
+        ..Spent::default()
     };
-    spent.parse = Spent::lap(&mut mark);
-    request::main_thread(parts, &value, false).map_err(Refusal::not_served)?;
     let run = require_run(&*state.sessions, &hosted.session_ref)?;
     // The spending limits check each main-thread step by its run and by the messages
     // Claude Code sent, hashed before anything is rendered or put in: a resend of the
@@ -1306,7 +1352,7 @@ async fn serve(
     // tools. This is still the main loop, and it must get the original refusal before
     // the gateway checks its tools or runs any more admission work.
     if let Some(response) = run.replay() {
-        return Ok(response);
+        return Ok(Step::Answered(response));
     }
     if state
         .sessions
@@ -1673,6 +1719,15 @@ async fn serve(
             request::strip_submit_interrupts(sent, &counted)
                 .map_err(|error| Refusal::invalid(&error))?
         };
+        let (sent, stated) = effort_change::state(
+            &sent,
+            &state.sessions.stated_efforts(&hosted.session_ref),
+            effort_of(&value).as_deref(),
+        )
+        .map_err(|error| Refusal::invalid(&format!("{error:?}")))?;
+        if let Some(change) = stated {
+            state.sessions.effort_stated(&hosted.session_ref, change);
+        }
         outbound::check(&sent).map_err(|error| Refusal::invalid(&error))?;
         spent.check = Spent::lap(&mut mark);
         let Some((limits, rendered)) = media else {
@@ -1760,7 +1815,8 @@ async fn serve(
             None,
             model,
             started_at_ms,
-        );
+        )
+        .map(Step::Answered);
     }
     let picked_after_rendering = early.is_none();
     let (picked, picked_us) = match early {
@@ -1821,7 +1877,7 @@ async fn serve(
         // Rendering, admission and leasing may have waited while the run ended.
         let current = require_run(&*state.sessions, &hosted.session_ref)?;
         if let Some(response) = run.same_as(&current).then(|| run.replay()).flatten() {
-            return Ok(response);
+            return Ok(Step::Answered(response));
         }
         let headers =
             forward::upstream_headers(&parts.headers, &chosen.lease.token, &chosen.lease.upstream)?;
@@ -1986,6 +2042,11 @@ async fn serve(
     );
 
     let status = response.status();
+    // The new model's first answer keeps the run on it, before anything of the answer
+    // reaches a reader.
+    if trial && status.is_success() {
+        state.sessions.trial_answered(&hosted.session_ref).await;
+    }
     let attempt = limited.unwrap_or_else(|| {
         payer::answered(
             &state.sessions,
@@ -2000,39 +2061,42 @@ async fn serve(
     // A 400's body is read for the provider's words on a length refusal; a 401 or 403 from
     // a company gateway for its code. A 413's body can also identify a media refusal.
     // Other responses stream through unread.
-    let (response, provider_code, too_long, media) = if status == StatusCode::BAD_REQUEST
+    let (response, provider_code, too_long, media, replay) = if status == StatusCode::BAD_REQUEST
         || crate::neutral::media_refusal::observes_status(status.as_u16())
     {
         let refusal = refused::limit_refusal(response).await?;
-        run.answered(status, refusal.replay);
-        (refusal.response, None, refusal.length, refusal.media)
+        (
+            refusal.response,
+            None,
+            refusal.length,
+            refusal.media,
+            refusal.replay,
+        )
     } else {
-        run.answered(status, None);
         let (response, provider_code) =
             vault_upstream::auth_response(response, &chosen.lease).await;
-        (response, provider_code, None, None)
+        (response, provider_code, None, None, None)
     };
     let retry_after_secs = asked_wait_secs(&chosen, status.as_u16(), response.headers(), now);
     if !limit_reported {
         log_answer(hosted, &chosen, status, retry_after_secs);
     }
-    if let Some(message) = &too_long {
-        state
-            .sessions
-            .provider_refused_as_too_long(&hosted.session_ref, message);
-    }
-    state.sessions.provider_media_answered(
-        &hosted.session_ref,
-        status.as_u16(),
-        media.map(|media| (media.message, media.over)),
-    );
-    state.sessions.provider_answered(
-        &hosted.session_ref,
-        status.as_u16(),
+    let told = model_change::Told {
+        run,
+        status,
+        replay,
+        too_long,
+        media: media.map(|media| (media.message, media.over)),
         retry_after_secs,
-        (status == StatusCode::TOO_MANY_REQUESTS)
+        backoff_at_ms: (status == StatusCode::TOO_MANY_REQUESTS)
             .then(|| credential::backoff_at_ms(now, retry_after_secs)),
-    );
+    };
+    let refused_trial = if trial && !status.is_success() {
+        Some(Box::new(told))
+    } else {
+        told.tell(state, hosted);
+        None
+    };
     if chosen.by.routed() && !limit_reported {
         let sequence = state.sequence.fetch_add(1, Ordering::Relaxed) + 1;
         let sessions = state.sessions.clone();
@@ -2060,6 +2124,10 @@ async fn serve(
             });
         }
     }
+    if let Some(told) = refused_trial {
+        attempt.refused();
+        return Ok(Step::TrialRefused(response, told));
+    }
     respond(
         state,
         hosted,
@@ -2070,6 +2138,7 @@ async fn serve(
         model,
         started_at_ms,
     )
+    .map(Step::Answered)
 }
 
 /// How long an answer to a request on `chosen` asks to wait before the next try.
@@ -2781,6 +2850,14 @@ impl Refusal {
     /// paused run itself.
     fn spend(answer: &spend_gate::Answer) -> Self {
         let message = match answer {
+            spend_gate::Answer::ModelChangeFailed => {
+                return Self::new(
+                    StatusCode::CONFLICT,
+                    "model_change_failed",
+                    "the previous model is in effect again",
+                    false,
+                );
+            }
             spend_gate::Answer::Stop => "run_ended: the run has ended",
             spend_gate::Answer::Unchecked => {
                 "spend_check: the run is paused until spending limits can be checked"
@@ -2840,6 +2917,19 @@ impl Refusal {
             "the provider sent no response headers in time",
             true,
         )
+    }
+
+    /// What the refusal means for a run whose newly picked model it kept from being asked.
+    fn run_error(&self) -> cortexkit_role_llm_runner::run::RunError {
+        match self.lost_login {
+            Some(lost) => lost.run_error(),
+            None => crate::runner::read::provider_status_error(
+                self.status.as_u16(),
+                self.message.clone(),
+                Some(self.kind.to_owned()),
+                None,
+            ),
+        }
     }
 
     fn body(&self) -> Bytes {

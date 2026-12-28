@@ -149,6 +149,8 @@ class Mock(BaseHTTPRequestHandler):
             if first:
                 return self._error(429, "PROBE_PI_PLAN_LIMIT", "usage_limit_reached",
                                    resets_at=int(time.time()) + 300)
+        if "OTHER_MODEL_LIMIT" in newest_user and body.get("model") == "probe-alt":
+            return self._error(429, "PROBE_OTHER_MODEL_LIMIT")
         if "HOLD_FIRST_REPLY" in newest_user:
             with Mock.lock:
                 first = not Mock.held_first_reply

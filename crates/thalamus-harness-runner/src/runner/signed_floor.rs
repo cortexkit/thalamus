@@ -655,6 +655,11 @@ impl super::Runner {
         } else {
             self.store.snapshot(session_ref, |tx| tx.signed_floor())?
         };
+        if let Some(model_floor) = self.provisional_reasoning_floor(session_ref, session)? {
+            return Ok(stored
+                .filter(|floor| floor.through_ordinal >= model_floor.through_ordinal)
+                .or(Some(model_floor)));
+        }
         let pending = session
             .change
             .pending
