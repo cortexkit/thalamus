@@ -732,9 +732,12 @@ impl Runner {
                     tx.run_summary::<super::read::RunMeta>(&run.run_id)
                 })? {
                     row.rich_ui = run.rich_ui_at(entry.ordinal).cloned();
-                    if profile == crate::compaction::GEMINI_SERIALIZER_PROFILE {
-                        row.model = run.model.map(|model| model.model);
-                    }
+                }
+                if profile == crate::compaction::GEMINI_SERIALIZER_PROFILE {
+                    let run = Some(run.run_id.as_str());
+                    row.model = self
+                        .reply_model(reference, session, &entry.mid, &entry.message, run, None)?
+                        .map(|wrote| wrote.model);
                 }
             }
         }

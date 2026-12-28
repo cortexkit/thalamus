@@ -32,7 +32,7 @@ impl Samples {
 
     fn write(&self, name: &str, body: &Value) {
         let text = format!("{}\n", serde_json::to_string_pretty(body).unwrap());
-        std::fs::write(self.folder.join(name).with_extension("json"), text).unwrap();
+        std::fs::write(self.folder.join(format!("{name}.json")), text).unwrap();
     }
 
     async fn call(&self, runner: &Runner, name: &str, method: &str, params: Value) {
@@ -59,10 +59,18 @@ impl Samples {
         let mut frames = Vec::new();
         loop {
             let page = runner.poll(&mut self.watch).unwrap();
+            let gap = page
+                .iter()
+                .any(|frame| frame["event"]["type"] == "display_gap");
             if page.is_empty() {
                 break;
             }
             frames.extend(page);
+            // Claude Code can rewrite its newest messages in the middle of a turn. A reader
+            // attaches again then; what was told since is in the reads below.
+            if gap {
+                break;
+            }
         }
         self.write("4-frames", &json!(frames));
         self.call(runner, "5-session.head-after", "session.head", json!({}))

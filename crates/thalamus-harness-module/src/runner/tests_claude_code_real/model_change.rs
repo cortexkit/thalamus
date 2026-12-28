@@ -129,7 +129,7 @@ async fn real_claude_code_takes_a_picked_model_at_its_next_request() {
     let replies = vec![
         call("msg_one", "toolu_one"),
         call("msg_two", "toolu_two"),
-        text_reply("Done."),
+        named_reply("msg_done", "Done."),
     ];
     let (rig, binding, status, routed) =
         change_in_a_turn("claude-code-model-change", PICKED, replies).await;
@@ -152,7 +152,7 @@ async fn real_claude_code_goes_on_with_the_earlier_model_when_the_picked_one_ref
         call("msg_one", "toolu_one"),
         super::account_wait::usage_limit(),
         call("msg_two", "toolu_two"),
-        text_reply("Done."),
+        named_reply("msg_done", "Done."),
     ];
     let (rig, binding, status, routed) =
         change_in_a_turn("claude-code-model-back", PICKED, replies).await;
@@ -175,7 +175,7 @@ async fn real_claude_code_takes_another_effort_at_its_next_request() {
     let replies = vec![
         call("msg_one", "toolu_one"),
         call("msg_two", "toolu_two"),
-        text_reply("Done."),
+        named_reply("msg_done", "Done."),
     ];
     let (rig, binding, status, routed) =
         change_in_a_turn("claude-code-effort-change", next, replies).await;
@@ -185,7 +185,7 @@ async fn real_claude_code_takes_another_effort_at_its_next_request() {
         let name = format!("back-{effort}");
         routed.answer([
             call(&format!("msg_{name}"), &format!("toolu_{name}")),
-            text_reply("Again."),
+            named_reply(&format!("msg_{name}_done"), "Again."),
         ]);
         let model = json!({"provider": "anthropic", "model": FIRST.0, "variant": effort});
         let status = rig

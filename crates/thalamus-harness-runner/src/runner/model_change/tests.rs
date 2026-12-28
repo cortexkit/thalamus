@@ -642,8 +642,20 @@ async fn a_proved_first_request_refusal_discards_its_staged_tools_and_model() {
         turn.status().await[MODEL_CHANGE]["failed"]["causes"],
         causes
     );
-    assert_eq!(turn.status().await[MODEL_CHANGE]["from"], NEXT_RUN);
+    let status = turn.status().await;
+    assert_eq!(status[MODEL_CHANGE]["from"], NEXT_RUN);
     assert_eq!(turn.model_events()[0]["type"], MODEL_CHANGE_FAILED);
+    if let Some(folder) = std::env::var_os("THALAMUS_MODEL_CHANGE_SAMPLES") {
+        let folder = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+            .join(folder)
+            .join("the_old_model_goes_on_after_a_refusal");
+        std::fs::create_dir_all(&folder).unwrap();
+        let head = turn.fixture.call(&owner(), "session.head", json!({})).await;
+        for (name, body) in [("session.head", head.unwrap()), ("run.status", status)] {
+            let text = format!("{}\n", serde_json::to_string_pretty(&body).unwrap());
+            std::fs::write(folder.join(format!("{name}.json")), text).unwrap();
+        }
+    }
     assert_shared_causes(&turn.model_events()[0]["causes"]);
     assert!(turn
         .runner()

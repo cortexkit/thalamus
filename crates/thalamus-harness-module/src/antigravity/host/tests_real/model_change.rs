@@ -83,6 +83,16 @@ async fn change_in_a_turn(rig: &Rig, module: &Module, prompt: &str, next: (&str,
     status
 }
 
+/// The model that each reply's display row names.
+async fn wrote(module: &Module, binding: &Binding) -> Vec<String> {
+    let params = json!({"form": "display", "limit": 50});
+    let page = module.call(binding, "session.history", params).await;
+    let rows = page["messages"].as_array().unwrap().iter();
+    rows.filter(|message| message["row"]["role"] == "assistant")
+        .map(|message| message["row"]["model"].as_str().unwrap().to_owned())
+        .collect()
+}
+
 fn events(rig: &Rig, module: &Module) -> Vec<Value> {
     module
         .runner
@@ -110,6 +120,7 @@ async fn real_antigravity_takes_a_picked_model_at_its_next_request() {
     let told = events(&rig, &module);
     assert_eq!(told.len(), 1, "{told:?}");
     assert_eq!(told[0]["type"], "model_changed");
+    assert_eq!(wrote(&module, &rig.binding()).await, [FIRST, PICKED]);
     // The next turn stays on it, in the same agent.
     let binding = rig.binding();
     let run = module
@@ -143,6 +154,7 @@ async fn real_antigravity_goes_on_with_the_earlier_model_when_the_picked_one_ref
     let told = events(&rig, &module);
     assert_eq!(told.len(), 1, "{told:?}");
     assert_eq!(told[0]["type"], "model_change_failed");
+    assert_eq!(wrote(&module, &rig.binding()).await, [FIRST, FIRST]);
     module.stop().await;
 }
 
