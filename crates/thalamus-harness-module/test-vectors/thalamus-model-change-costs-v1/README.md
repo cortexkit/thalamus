@@ -14,6 +14,8 @@ recorder pretty-prints the JSON.
 | `another-model.reply.json` | Another model in the middle of a turn. Applied now, it also loses the reasoning of the running turn. |
 | `a-smaller-model.reply.json` | The new model has a smaller window, takes no pictures and doesn't have the picked effort. |
 | `not-offered.reply.json` | The program doesn't offer the picked model. `causes` has the common form. |
+| `a-cost-without-a-number.reply.json` | The history would be read anew, and the runner hasn't measured a request of this chat yet: `cache_lost` without `values`. |
+| `costs-unknown.reply.json` | The runner can't tell what the change costs: `ask` is true and both lists are empty. |
 | `no-turn-runs.reply.json` | No turn runs: no `run_id` and no `basis`, and `ask` is false. The change applies directly. |
 | `turn-with-its-own-model.reply.json` | A turn runs whose message named its model. It keeps it, so there is nothing to choose. |
 

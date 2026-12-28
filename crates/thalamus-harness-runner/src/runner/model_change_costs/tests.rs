@@ -512,6 +512,11 @@ async fn the_published_samples_are_what_the_cost_read_answers() {
         &rig,
         rig.read(OLD, "high").await,
     );
+    // No request of this chat has been measured yet.
+    let uncounted = rig.read(NEW, "high").await;
+    assert_eq!(uncounted["next_step"], json!([{"code": CACHE_LOST}]));
+    assert_eq!(uncounted["ask"], true);
+    add("a-cost-without-a-number.reply", &rig, uncounted);
     rig.append_opencode("first-reply", Some(&rig.run));
     rig.update_run(|run| run.effort_change_cache = Some(false));
     add(
@@ -559,6 +564,20 @@ async fn the_published_samples_are_what_the_cost_read_answers() {
         &rig,
         rig.read(NEW, "high").await,
     );
+
+    // The chat's last request was recorded by a version that didn't say for which model.
+    let rig = Rig::start(host::OPENCODE2).await;
+    let mut session = rig.session();
+    session.change.last_request = Some(Default::default());
+    let store = &rig.f.runner.store;
+    let write = store.write(&rig.reference, |tx| tx.put_session(&session, 1));
+    write.unwrap();
+    let unknown = rig.read(NEW, "high").await;
+    assert_eq!(
+        (&unknown["next_step"], &unknown["ask"]),
+        (&json!([]), &json!(true))
+    );
+    add("costs-unknown.reply", &rig, unknown);
 
     let request = json!({"method": OP, "params": {"model": picked(NEW, "high")}});
     let text = serde_json::to_string_pretty(&request).unwrap() + "\n";
