@@ -779,9 +779,9 @@ checksum = "44652b372cd8509552dfe6bbd570dffcc134f018e8bd46853df9fd6db48f2947"
 
 [[package]]
 name = "cortexkit-restore"
-version = "0.1.5"
+version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "811b1371939dd42df1091a98630bf2c91a2a580d33e41e3509e1337f599765b4"
+checksum = "ded77572b52a30c08ca6cc23722611db64ca34de266b560fda72ca33b80bf589"
 dependencies = [
  "cortexkit-causes",
  "serde",
@@ -921,9 +921,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-routing"
-version = "0.10.23"
+version = "0.10.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c369596ce975458d7f172be92f19a8c37b37febf498f49432a4af65dcb750892"
+checksum = "f5c3b7f9aa310558128c65a60c4bbf19bbad0b16eabe9b43d9e82e10d0af3acb"
 dependencies = [
  "cortexkit-role-budget",
  "cortexkit-role-media",
