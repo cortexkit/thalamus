@@ -463,6 +463,92 @@ async fn budget_hold_continues_keeps_replaces_and_clears_the_durable_hold() {
 }
 
 #[tokio::test]
+async fn app_started_work_checks_the_sessions_agent_and_project_from_zero() {
+    use crate::runner::tests::{send, worker_plan};
+    let mut samples = Vec::new();
+    let mut placements = std::collections::BTreeSet::new();
+    for (name, worker, agent, project) in [
+        ("head", false, Some("agent-a"), Some("project-a")),
+        ("worker", true, Some("agent-a"), Some("project-a")),
+        ("project", false, None, Some("project-a")),
+        ("personal", false, None, None),
+    ] {
+        let f = stand_in::fixture();
+        let mut owner = stand_in::owner();
+        owner.identity.session = format!("billing-{name}");
+        let stamp = owner.stamp.as_mut().unwrap();
+        stamp.scope_ref = format!("scope-{name}");
+        stamp.project_id = project.map(str::to_owned);
+        if worker {
+            stamp.attributes.on_behalf_of_agent = agent.map(str::to_owned);
+        } else {
+            stamp.kind = subc_protocol::scope::ScopeKind::Head;
+            stamp.attributes.agent_id = agent.map(str::to_owned);
+        }
+        let reference = owner.session_ref().unwrap();
+        let mut first = send("first", "first");
+        first["model"]["model"] = json!("opus");
+        first["plan"] = worker_plan();
+        first["plan"]["senders"] = json!([{"module":"sender", "idle_start":true}]);
+        f.call(&owner, "session.send", first).await.unwrap();
+        f.handover_finished(&reference).await;
+        f.observe(&reference).await;
+        f.host.answer(&f.host.only(), "done");
+        f.observe(&reference).await;
+
+        let fake = Fake::new();
+        *fake.answer.lock().unwrap() =
+            Ok(json!({"account":{"account_id":"a","credential_id":"a-key","method":"apikey"}}));
+        f.runner.set_routing(Relay::new(fake.clone()));
+        let mut sender = stand_in::binding_as("sender");
+        sender.identity.session.clone_from(&owner.identity.session);
+        if worker {
+            let other = sender.stamp.as_mut().unwrap();
+            other.scope_ref = "elsewhere".into();
+            other.project_id = Some("project-b".into());
+            other.attributes.agent_id = Some("agent-b".into());
+        } else {
+            sender.stamp = None;
+        }
+        f.call(
+            &sender,
+            "session.send",
+            json!({"send_id":"app", "prompt":"question", "delivery":["idle_start"]}),
+        )
+        .await
+        .unwrap();
+        f.handover_finished(&reference).await;
+        f.observe(&reference).await;
+        let active = run(&f.runner, &reference);
+        assert_eq!(active.agent_id.as_deref(), agent);
+        ask(&f.runner, &reference, "admit", Some("paid-app-step")).await;
+        let calls = fake.scoped_calls.lock().unwrap();
+        let (scope, _, body) = calls
+            .iter()
+            .find(|(_, method, _)| method == cortexkit_role_budget::VERDICT)
+            .expect("zero placement");
+        assert_eq!(scope.scope_ref, format!("scope-{name}"));
+        assert_eq!(body["est_cost_nanos"], 0);
+        assert_eq!(body.get("agent_id").cloned(), agent.map(Value::from));
+        assert_eq!(body.get("project_id").cloned(), project.map(Value::from));
+        assert!(body.get("on_behalf_of_agent").is_none());
+        assert!(placements.insert(body["request_id"].as_str().unwrap().to_owned()));
+        samples.push(json!({"case": name, "scope": scope, "verdict": body}));
+    }
+    if let Some(dir) = std::env::var_os("THALAMUS_RECORD_BILLING_OWNER") {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("requests.json"),
+            serde_json::to_string_pretty(&samples).unwrap() + "\n",
+        )
+        .unwrap();
+    }
+}
+
+#[tokio::test]
 async fn budget_hold_records_only_the_starting_binding_agent() {
     let f = stand_in::fixture();
     let fake = Fake::new();

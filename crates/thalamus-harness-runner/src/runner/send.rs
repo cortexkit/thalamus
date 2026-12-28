@@ -2640,6 +2640,7 @@ impl Runner {
             lineage_no,
             history_version: self.history_floor(session_ref),
             owner,
+            billing_owner: super::billing_owner::Owner::from_route(launch.scope.as_ref(), binding),
             head_scope: binding
                 .stamp
                 .as_ref()
@@ -2862,7 +2863,6 @@ impl Runner {
             route_decision_id(&object)?,
             tier,
             super::temperature::OwnTerms::parse(&object)?,
-            binding.spend_agent(),
             first_model,
             structured,
             Some(interactive),
@@ -3057,6 +3057,7 @@ impl Runner {
             );
         }
         self.follow_scope(session_ref, &mut session, binding);
+        session.learn_billing_owner(binding);
         let structured = self.structured_admit(binding, &object, Some(&session))?;
         let own = super::temperature::OwnTerms::parse(&object)?;
         // The run keeps the model that was checked for it, also when it starts later.
@@ -3080,7 +3081,6 @@ impl Runner {
             route_decision_id(&object)?,
             super::service_tier::parse(&object)?,
             own,
-            binding.spend_agent(),
             send_model,
             structured,
             None,
@@ -3116,7 +3116,6 @@ impl Runner {
         route_decision_id: Option<String>,
         tier: Option<super::service_tier::ServiceTier>,
         own: super::temperature::OwnTerms,
-        agent_id: Option<String>,
         send_model: Option<RunModel>,
         structured_request: Option<super::structured::Frozen>,
         interactive: Option<bool>,
@@ -3142,7 +3141,6 @@ impl Runner {
             route_decision_id,
             tier,
             own,
-            agent_id,
             send_model,
             structured_request,
             interactive,
@@ -3363,7 +3361,6 @@ impl Runner {
         route_decision_id: Option<String>,
         tier: Option<super::service_tier::ServiceTier>,
         own: super::temperature::OwnTerms,
-        agent_id: Option<String>,
         send_model: Option<RunModel>,
         structured_request: Option<super::structured::Frozen>,
         interactive: Option<bool>,
@@ -3702,7 +3699,7 @@ impl Runner {
             requested_tier: tier,
             temperature: own.temperature,
             persistent: own.persistent,
-            agent_id,
+            agent_id: session.spending_agent(),
             structured_request: structured_request.clone(),
             routing_checked: None,
             wait_for_account: own.waits_for_plan,

@@ -390,6 +390,7 @@ impl Runner {
                     history_version: self.history_floor(&reference),
                     hold: None,
                     head_scope: false,
+                    billing_owner: None,
                     owner: Owner {
                         principal: Principal::Reserved {
                             module_id: crate::MODULE_ID.into(),

@@ -211,15 +211,14 @@ impl Runner {
         let until =
             deadline.min(Instant::now() + std::time::Duration::from_millis(spend_wait::BOUND_MS));
         let deadline = deadline.min(Instant::now() + VERDICT_WAIT);
-        let scope = session
-            .as_ref()
-            .and_then(|session| session.launch.scope.as_ref());
+        let session = session.as_ref().ok_or_else(stopped)?;
+        let scope = session.launch.scope.as_ref();
         let hold = if let Some(hold) = hold {
             hold
         } else {
             let mut request = VerdictRequest::new(&admitted.admission_id, Kind::Model, 0)
                 .with_credential_id(&admitted.account.credential_id);
-            request.agent_id = scope.and_then(|_| session.as_ref()?.launch.agent.clone());
+            (request.agent_id, request.project_id) = session.spending_attribution();
             let question = spend_check::Question::Priced(request);
             let answer = self
                 .fork_spend_verdict(&relay, scope, flight, (&question, None), deadline, until)
@@ -280,7 +279,7 @@ impl Runner {
                     &flight.run_id,
                     ordinal,
                     &admitted.account.credential_id,
-                    None,
+                    session.spending_attribution(),
                     price,
                     true,
                 ) else {

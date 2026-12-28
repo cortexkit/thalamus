@@ -139,7 +139,7 @@ impl Question {
         run_id: &str,
         ordinal: u64,
         credential_id: &str,
-        agent_id: Option<String>,
+        attribution: (Option<String>, Option<String>),
         price: Option<u64>,
         ask_unpriced: bool,
     ) -> Option<Self> {
@@ -151,14 +151,14 @@ impl Question {
                     VerdictRequest::new(request_id, Kind::Model, price.min(MAX_NANOS))
                         .with_hold_id(&hold.hold_id)
                         .with_credential_id(credential_id);
-                question.agent_id = agent_id;
+                (question.agent_id, question.project_id) = attribution;
                 Some(Self::Priced(question))
             }
             None if ask_unpriced => {
                 let mut question = UnpricedVerdictRequest::new(request_id, Kind::Model)
                     .with_hold_id(&hold.hold_id)
                     .with_credential_id(credential_id);
-                question.agent_id = agent_id;
+                (question.agent_id, question.project_id) = attribution;
                 Some(Self::Unpriced(question))
             }
             None => None,
@@ -854,7 +854,7 @@ impl Runner {
                         .as_ref()
                         .ok_or(rusqlite::Error::InvalidQuery)?;
                     let hold_id = hold.hold_id.clone();
-                    let agent_id = run.scope.as_ref().and(run.agent_id.clone());
+                    let attribution = run.spending_attribution();
                     let question =
                         stored
                             .and_then(|step| step.question(&request_id))
@@ -864,7 +864,7 @@ impl Runner {
                                     run_id,
                                     ordinal,
                                     credential_id,
-                                    agent_id,
+                                    attribution,
                                     estimate.map(NonZeroU64::get),
                                     unpriced && later_on_hold,
                                 )

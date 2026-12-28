@@ -101,6 +101,10 @@ fn events_get_is_management_only_and_tool_calls_are_refused() {
     let manifest_text = serde_json::to_string(&manifest).unwrap();
     assert!(manifest_text.contains(subc_protocol::scope::FLOW_SCOPES_CAPABILITY));
     assert!(manifest_text.contains(subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY));
+    assert!(manifest["capabilities"]["provides"]
+        .as_array()
+        .unwrap()
+        .contains(&json!(subc_protocol::scope::SCOPE_ON_BEHALF_OF_CAPABILITY)));
     assert!(!manifest_text.contains(cortexkit_role_tool_provider::PROVIDES));
     assert_eq!(manifest["events"].as_array().unwrap().len(), 4);
     let management_role = provides

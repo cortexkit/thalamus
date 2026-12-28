@@ -33,6 +33,7 @@ pub(super) fn forget_session_content(session: &mut SessionRecord) {
         stopped_message_ids: _,
         owner: _,
         head_scope: _,
+        billing_owner: _,
         key: _,
         launch_commit: _,
         host: _,

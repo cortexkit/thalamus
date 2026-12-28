@@ -1520,6 +1520,11 @@ A pay-per-use account can come with a budget hold when the person set a spending
 Routing returns the hold with its chosen account. Thalamus stores the hold on the run
 with the `admission_id` of the routing answer that carried it.
 
+When Thalamus asks for a spending decision, it names the agent and project from
+the session's own scope, where present. A worker names the agent it works for.
+Another program may send a message to the chat, but its identity does not change
+whose limits apply. This also applies to an initial check with a zero estimate.
+
 Routing can refuse a main step with `spend_limit_reached`. On OpenCode 2 and Pi,
 Thalamus translates that to the plugin's `routing_code: "spend_limit"`. The first step on
 a hold with an unknown price isn't asked about again: routing placed the hold for that

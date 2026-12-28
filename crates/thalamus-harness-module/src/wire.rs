@@ -103,6 +103,8 @@ pub(crate) fn manifest_with_harnesses(
             provides: vec![
                 subc_protocol::scope::FLOW_SCOPES_CAPABILITY.into(),
                 subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY.into(),
+                // A worker's spending checks need the agent it works for, not just its project.
+                subc_protocol::scope::SCOPE_ON_BEHALF_OF_CAPABILITY.into(),
                 subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.into(),
                 cortexkit_role_compaction::COMPACTION_RUNNER_PROVIDES.into(),
                 cortexkit_role_agent_data::PROVIDES.into(),

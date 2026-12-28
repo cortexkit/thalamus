@@ -38,7 +38,7 @@ impl Runner {
         };
         let mut question =
             VerdictRequest::new(&admission_id, Kind::Model, 0).with_credential_id(credential_id);
-        question.agent_id = run.scope.as_ref().and(run.agent_id.clone());
+        (question.agent_id, question.project_id) = run.spending_attribution();
         let question = Question::Priced(question);
         if run
             .restart

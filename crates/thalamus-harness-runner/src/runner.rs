@@ -13,6 +13,7 @@
 //! refused with the contract's own code, and a refusal writes nothing.
 pub mod attachments;
 pub mod billing;
+mod billing_owner;
 pub mod cache_policy;
 pub use cache_policy::claude_code_marker_ttl_ms;
 pub mod catalog_trust;
@@ -2054,14 +2055,6 @@ pub struct Binding {
     pub role_versions: Option<BTreeMap<String, String>>,
 }
 impl Binding {
-    fn spend_agent(&self) -> Option<String> {
-        let attributes = &self.stamp.as_ref()?.attributes;
-        attributes
-            .agent_id
-            .clone()
-            .or_else(|| attributes.on_behalf_of_agent.clone())
-    }
-
     /// Whether the caller opened this route as a compaction provider calling the runner
     /// (`compaction-runner/v1`), whose replies are the bare answer object.
     pub fn serves_compaction_provider(&self) -> bool {
@@ -2247,6 +2240,8 @@ pub struct SessionRecord {
     /// own scope restores it from the daemon's stamp.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub head_scope: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    billing_owner: Option<billing_owner::Owner>,
     /// The manager caller key the private host is launched under.
     pub key: String,
     pub launch: host::Launch,

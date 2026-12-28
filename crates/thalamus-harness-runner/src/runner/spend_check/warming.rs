@@ -68,8 +68,8 @@ impl Runner {
             }
             None => None,
         };
-        let (scope, agent_id) = (session.launch.scope, session.launch.agent);
-        let agent_id = scope.as_ref().and(agent_id);
+        let attribution = session.spending_attribution();
+        let scope = session.launch.scope;
         let request_id = format!("warm-{}", uuid::Uuid::new_v4());
         let question = match price {
             Some(0) => return WarmSpend::Go(None),
@@ -77,13 +77,13 @@ impl Runner {
                 let mut question =
                     VerdictRequest::new(&request_id, Kind::Model, price.min(MAX_NANOS))
                         .with_credential_id(&choice.credential_id);
-                question.agent_id = agent_id;
+                (question.agent_id, question.project_id) = attribution;
                 Question::Priced(question)
             }
             None => {
                 let mut question = UnpricedVerdictRequest::new(&request_id, Kind::Model)
                     .with_credential_id(&choice.credential_id);
-                question.agent_id = agent_id;
+                (question.agent_id, question.project_id) = attribution;
                 Question::Unpriced(question)
             }
         };
