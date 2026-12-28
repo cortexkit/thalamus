@@ -2241,7 +2241,7 @@ pub struct SessionRecord {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub head_scope: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    billing_owner: Option<billing_owner::Owner>,
+    billing_owner: Option<cortexkit_role_llm_runner::BillingOwner>,
     /// The manager caller key the private host is launched under.
     pub key: String,
     pub launch: host::Launch,

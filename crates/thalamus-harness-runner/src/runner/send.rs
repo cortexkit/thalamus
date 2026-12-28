@@ -2640,7 +2640,7 @@ impl Runner {
             lineage_no,
             history_version: self.history_floor(session_ref),
             owner,
-            billing_owner: super::billing_owner::Owner::from_route(launch.scope.as_ref(), binding),
+            billing_owner: super::billing_owner::from_route(launch.scope.as_ref(), binding),
             head_scope: binding
                 .stamp
                 .as_ref()

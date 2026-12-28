@@ -49,6 +49,11 @@ const GROUPS_NOT_DECLARED: &[(&str, &str, &str)] = &[
     ),
     ("follows_folder", "OPCA", NEXT_VERSION),
     (
+        capabilities::BILLING_OWNER,
+        "OPCA",
+        "linked sessions need a verified parent before a saved account or approval can be used",
+    ),
+    (
         capabilities::SELECTED_TURN,
         "OPCA",
         "the previous public version must leave guarded retries unsent on rollback",
