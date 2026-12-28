@@ -558,7 +558,9 @@ impl Detail {
             0 => 0,
             cut => kept
                 .position(|sources| sources.iter().any(|source| source.ordinal > cut))
-                .unwrap_or(entries.len()),
+                // The first view always keeps the newest answer, even if a
+                // summary covers it. It may be the only row after the border.
+                .unwrap_or(entries.len() - 1),
         };
         let answered = answered(&self.rows);
         let marker = (0..covered).rev().find(|at| {

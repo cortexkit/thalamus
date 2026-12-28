@@ -1149,6 +1149,63 @@ fn made_by_hand(package: &Package) -> Package {
     }
 }
 
+/// A summary can cover the very last answer. Model Runner then exports just
+/// that answer, with the preceding messages in the sealed part.
+#[tokio::test]
+async fn one_remaining_answer_after_a_sealed_prefix_imports_into_every_harness() {
+    for to in [CLAUDE_CODE, OPENCODE2, PI, ANTIGRAVITY] {
+        let (mut world, rig, original) = from_there(Shape::Opencode2).await;
+        let sample = made_by_hand(&original);
+        let (header, _) = decoded(&sample.bytes);
+        let mut header = json!(header);
+        let last = header["sealed"]["parts"][0]["through"]["ordinal"]
+            .as_u64()
+            .unwrap()
+            + 1;
+        header["compaction"]["view"] = json!(first_view(3, "last"));
+        header["through"] = json!({"mid":"last","source_entry":last});
+        header["entries"] = json!(1);
+        header["media"] = json!({"count":0,"bytes":0});
+        let answer = json!({"source_entry":last,"source_mid":"last","role":"assistant",
+            "parts":[{"id":"p","kind":"text","text":"Last answer."}],
+            "facts":{"written_at":310,"run":{"run_id":"run-2","episode":"episode-1","final":true}}});
+        let package = Package {
+            bytes: format!("{header}\n{answer}\n").into_bytes(),
+            media: BTreeMap::new(),
+        };
+        decoded(&package.bytes);
+        let request = serve_theirs(&world, package, "two", to);
+        let route = import_route(&rig, "two", to);
+        let imported = call(&rig.runner, &route, IMPORT, request)
+            .await
+            .unwrap_or_else(|e| panic!("{to}: {e:?}"));
+        let (intent, ready) = rig
+            .runner
+            .test_staged_at(imported["session_ref_new"].as_str().unwrap())
+            .unwrap();
+        let list = list_of(&world, &intent);
+        cortexkit_role_compaction::move_list::check(&list).unwrap();
+        assert_eq!(list.messages.len(), 1, "{to}");
+        assert_eq!(list.messages[0].entry.ordinal, last, "{to}");
+        assert_eq!(list.source_newest.mid, "last", "{to}");
+        let ready = ready.unwrap();
+        assert_eq!(ready.cut, list.sealed_through.mid, "{to}");
+        assert!(ready.after_border.unwrap().marker.is_none(), "{to}");
+        let view = first_view(1, &list.sealed_through.mid);
+        call(
+            &rig.runner,
+            &route,
+            INSTALL_FIRST_VIEW,
+            json!({"view":view}),
+        )
+        .await
+        .unwrap();
+        host_start(&mut world, &rig.runner, &route, true)
+            .await
+            .unwrap();
+    }
+}
+
 /// A package that no code of this module wrote goes to every harness, and a reader of the new
 /// session gets the senders, times, runs and call keys that the package gives.
 #[tokio::test]
@@ -1269,6 +1326,17 @@ async fn host_start(
             session: native,
         });
         world.claude.push(intent.destination.clone());
+    }
+    if to == PI {
+        // Pi's real attach reports the very journal the import staged.
+        let file = hosts()
+            .import_pi_path(&world.root(), &intent.destination)
+            .unwrap();
+        assert!(file.is_file());
+        *harness.content.lock().unwrap() = Some(ContentLocator::Pi {
+            file,
+            session: intent.native(),
+        });
     }
     let mut plan = crate::runner::tests_opencode2_real::plan(&["prefrontal-core"]);
     if provider {

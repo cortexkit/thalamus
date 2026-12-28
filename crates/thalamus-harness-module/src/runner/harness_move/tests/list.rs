@@ -476,20 +476,35 @@ async fn harness_move_list_of_a_chat_with_nothing_after_the_cuts_group() {
             .store_for_test()
             .put(&rig.key, &stored)
             .unwrap();
-        let list = moved(&rig, direction, Some(&border(&rig, 2 * turn as u64)))
+        let many = moved(&rig, direction, Some(&border(&rig, 2 * turn as u64)))
             .await
-            .unwrap()
-            .sealed
             .unwrap();
+        let list = many.sealed.unwrap();
+        let last = &list.messages.last().unwrap().entry;
+        assert!(list.messages.len() > 1, "{case}");
+        assert!(
+            many.finished
+                .cut
+                .as_ref()
+                .is_none_or(|cut| cut.ordinal < last.ordinal),
+            "{case}"
+        );
         assert_eq!(list.source_newest.mid, newest.1, "{case}");
         assert_eq!(list.source_newest.ordinal, newest.0, "{case}");
-        // With the newest message alone after the border, the destination's marker has no
-        // message to stand behind.
-        let refusal = moved(&rig, direction, Some(&border(&rig, newest.0 - 1)))
+        // The entire prefix can be sealed. No marker hides the one remaining
+        // answer, which keeps its place in the complete chat.
+        let output = moved(&rig, direction, Some(&border(&rig, newest.0 - 1)))
             .await
-            .err()
             .unwrap();
-        assert_eq!(refusal.code, "harness_move_newest_not_standalone", "{case}");
+        assert!(
+            output.finished.after_border.unwrap().marker.is_none(),
+            "{case}"
+        );
+        let last = output.sealed.unwrap();
+        assert_eq!(last.messages.len(), 1, "{case}");
+        assert_eq!(last.messages[0].entry.ordinal, newest.0, "{case}");
+        assert_eq!(last.source_newest.mid, newest.1, "{case}");
+        assert_eq!(last.sealed_through.ordinal, newest.0 - 1, "{case}");
     }
 }
 

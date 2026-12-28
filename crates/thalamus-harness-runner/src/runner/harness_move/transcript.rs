@@ -130,13 +130,6 @@ impl MoveList {
         self.detail.as_ref().map_or(0, |detail| detail.tag())
     }
 
-    /// Whether the newest entry is the only one.
-    pub(super) fn single(&self) -> bool {
-        self.newest
-            .as_ref()
-            .is_none_or(|newest| newest.ordinal == self.first)
-    }
-
     /// Where the marker of a move after a border stands and how its rows are numbered, with
     /// the row it stands after. The newest entry takes its digest from it.
     pub(super) fn place(&mut self) -> io::Result<Option<(Placed, Option<Position>)>> {

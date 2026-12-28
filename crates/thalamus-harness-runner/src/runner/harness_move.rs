@@ -575,12 +575,18 @@ fn tail_refusal(newest: Option<&str>, translated: &Finished) -> Option<Refusal> 
             None,
         ));
     }
-    let single = if translated.after_border.is_some() {
-        translated.list.single()
+    // The sealed prefix counts too. A single translated answer at ordinal
+    // N + 1 already has N predecessors, even if none travelled in the package.
+    let no_predecessor = if translated.after_border.is_some() {
+        translated
+            .list
+            .newest
+            .as_ref()
+            .is_none_or(|last| last.ordinal <= 1)
     } else {
         translated.cut.is_none()
     };
-    (single
+    (no_predecessor
         || translated.tail_role != Some(mapping::Role::Assistant)
         || newest != translated.tail_source.as_ref().map(|s| s.mid.as_str()))
     .then(|| {
