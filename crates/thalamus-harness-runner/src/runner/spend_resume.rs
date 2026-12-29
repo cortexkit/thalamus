@@ -1,6 +1,7 @@
 use super::spend_check::{
     BudgetDenial, Question, RoutingPause, SpendPause, SpendPauseRef, Stop, VerdictPause,
 };
+use super::spend_holds::unknown_hold_end;
 use super::spend_wait::{self, UncheckedAsk};
 use super::*;
 use crate::routing::{
@@ -585,6 +586,8 @@ impl Runner {
                     } else if selection_settled {
                         tx.put_run_state(&run.run_id, &run)?;
                     }
+                } else {
+                    self.take_back_unused_pause(tx, asked, &pause)?;
                 }
                 Ok(())
             })?,
@@ -836,8 +839,10 @@ enum Answer {
 }
 
 /// Repeat the step's question, on the hold that the budget owner has for the run now.
+#[allow(clippy::too_many_arguments)]
 async fn ask_owner(
     relay: &Relay,
+    session: &str,
     run: &RunRecord,
     original: &Question,
     ordinal: u64,
@@ -887,7 +892,7 @@ async fn ask_owner(
     let answer = relay
         .budget_verdict(
             scope,
-            &run.run_id,
+            (session, &run.run_id),
             &question,
             owner,
             run.refuses_limit,
@@ -913,11 +918,10 @@ async fn ask_owner(
             owner,
         ) => {
             let placed = hold_id
-                .zip(hold_expires_at_ms)
                 .filter(|_| run.budget_hold.is_none())
-                .map(|(hold_id, expires_at_ms)| PlacedHold {
+                .map(|hold_id| PlacedHold {
                     hold_id,
-                    expires_at_ms,
+                    expires_at_ms: hold_expires_at_ms.unwrap_or_else(unknown_hold_end),
                     admission_id: question.request_id().to_owned(),
                     owner: Some(owner),
                 });
@@ -959,6 +963,7 @@ async fn ask(
         SpendPause::Verdict(pause) => {
             return ask_owner(
                 relay,
+                session,
                 run,
                 &pause.question,
                 pause.ordinal,
@@ -972,6 +977,7 @@ async fn ask(
             UncheckedAsk::Verdict { ordinal, question } => {
                 return ask_owner(
                     relay,
+                    session,
                     run,
                     question,
                     *ordinal,

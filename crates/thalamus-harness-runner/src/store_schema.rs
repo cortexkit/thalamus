@@ -139,6 +139,10 @@ const BUDGET_RELEASE_OWNER_MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     statements: include_str!("runner/store/budget_release_owner.sql"),
 }];
+const CARD_WITHDRAWAL_MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    statements: include_str!("runner/store/card_withdrawal.sql"),
+}];
 const LATE_DISPATCH_EPOCH_MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     statements: include_str!("runner/store/late_dispatch_epoch.sql"),
@@ -161,7 +165,7 @@ const AGENT_DATA_MIGRATIONS: &[Migration] = &[Migration {
 
 pub const LEGACY_LEDGER: &str = "harness_ledger";
 
-pub const CHAINS: [(&str, &[Migration]); 40] = [
+pub const CHAINS: [(&str, &[Migration]); 41] = [
     (
         thalamus_high_water::NAMESPACE,
         thalamus_high_water::MIGRATIONS,
@@ -235,6 +239,7 @@ pub const CHAINS: [(&str, &[Migration]); 40] = [
         "thalamus_late_dispatch_epoch",
         LATE_DISPATCH_EPOCH_MIGRATIONS,
     ),
+    ("thalamus_card_withdrawal", CARD_WITHDRAWAL_MIGRATIONS),
 ];
 
 pub fn migrate(store: &SqliteStore) -> Result<(), VerifyError> {

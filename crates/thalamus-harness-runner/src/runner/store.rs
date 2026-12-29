@@ -259,6 +259,7 @@ impl Drop for WriteWatch {
 mod budget_release;
 pub(crate) mod call_identity;
 pub(crate) mod call_times;
+mod card_withdrawal;
 pub mod claude_paths;
 pub(crate) mod client_messages;
 pub(crate) mod closed_parts;

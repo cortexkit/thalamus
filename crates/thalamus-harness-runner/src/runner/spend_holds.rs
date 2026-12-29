@@ -3,6 +3,8 @@ use crate::routing::{PlacedHold, Relay, SelectionFence};
 use std::time::Duration;
 
 #[cfg(test)]
+mod card_tests;
+#[cfg(test)]
 mod tests;
 
 pub(super) struct ReleaseWorker(tokio::task::JoinHandle<()>);
@@ -148,14 +150,24 @@ impl Runner {
             let store = self.store.clone();
             let clock = self.clock.clone();
             ReleaseWorker(tokio::spawn(async move {
+                let again = |done: Result<Option<Duration>, crate::Error>, what| {
+                    done.unwrap_or_else(|error| {
+                        tracing::warn!(target: "budget", %error, "could not process a pending {what}");
+                        Some(Duration::from_secs(30))
+                    })
+                };
                 loop {
-                    let wait = match release_once(&store, &relay, &clock).await {
-                        Ok(wait) => wait,
-                        Err(error) => {
-                            tracing::warn!(target: "budget", %error, "could not process a pending budget release");
-                            Some(Duration::from_secs(30))
-                        }
-                    };
+                    let (released, withdrawn) = tokio::join!(
+                        release_once(&store, &relay, &clock),
+                        withdraw_once(&store, &relay, &clock)
+                    );
+                    let wait = [
+                        again(released, "budget release"),
+                        again(withdrawn, "approval withdrawal"),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .min();
                     if let Some(wait) = wait {
                         tokio::select! {
                             _ = tokio::time::sleep(wait) => {},
@@ -241,4 +253,77 @@ pub(super) async fn release_once(
     tokio::task::spawn_blocking(move || store.settle_budget_release(&work, answered, now))
         .await??;
     Ok(Some(Duration::ZERO))
+}
+
+/// Take back one approval that an ended run left open.
+pub(super) async fn withdraw_once(
+    store: &Store,
+    relay: &Relay,
+    clock: &Clock,
+) -> Result<Option<Duration>, crate::Error> {
+    let reader = store.clone();
+    let Some(work) = tokio::task::spawn_blocking(move || reader.next_card_withdrawal()).await??
+    else {
+        return Ok(None);
+    };
+    let now = clock();
+    if work.due_ms > now {
+        let wait = (work.due_ms - now).min(crate::routing::WALL_CLOCK_LOOK_MS);
+        return Ok(Some(Duration::from_millis(wait)));
+    }
+    let answered = relay
+        .withdraw_card(work.scope.as_ref(), &work.owner, &work.request_id)
+        .await;
+    let store = store.clone();
+    let now = clock();
+    tokio::task::spawn_blocking(move || store.settle_card_withdrawal(&work, answered, now))
+        .await??;
+    Ok(Some(Duration::ZERO))
+}
+
+/// When to stop giving back a hold whose owner didn't say how long it keeps it.
+pub(super) fn unknown_hold_end() -> u64 {
+    crate::now().0.saturating_add(24 * 60 * 60 * 1000)
+}
+
+impl Runner {
+    /// An answer that came after its step had stopped waiting. A run that goes on asks again and
+    /// gets the same answer. For one that is over, whatever the answer left behind goes back.
+    pub(crate) fn settle_late_verdict(
+        &self,
+        late: &crate::routing::LateVerdict,
+        answer: &Value,
+    ) -> Result<(), crate::Error> {
+        let asks = answer["decision"] == "pending";
+        let hold = answer["hold_id"]
+            .as_str()
+            .filter(|_| answer["decision"] == "allow" && !late.extends_hold)
+            .map(|hold_id| PlacedHold {
+                hold_id: hold_id.to_owned(),
+                expires_at_ms: answer["hold_expires_at_ms"]
+                    .as_u64()
+                    .unwrap_or_else(unknown_hold_end),
+                admission_id: late.request_id.clone(),
+                owner: Some(late.owner.clone()),
+            });
+        if !asks && hold.is_none() {
+            return Ok(());
+        }
+        self.store.write(&late.session, |tx| {
+            let run = tx.run_state::<RunRecord>(&late.run_id)?;
+            if run.as_ref().is_some_and(|run| !run.terminal()) {
+                return Ok(());
+            }
+            if asks {
+                tx.owe_card_withdrawal(&late.owner, &late.request_id, late.scope.as_ref())?;
+            }
+            let own = run.as_ref().and_then(|run| run.budget_hold.as_ref());
+            if let Some(hold) =
+                hold.filter(|hold| own.is_none_or(|own| !own.same_reservation(hold)))
+            {
+                tx.owe_budget_release(&hold, late.scope.as_ref())?;
+            }
+            Ok(())
+        })
+    }
 }

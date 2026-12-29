@@ -323,8 +323,8 @@ impl Runner {
         first: Instant,
         until: Instant,
     ) -> Result<BudgetAnswer, Refusal> {
-        let ask =
-            |deadline| relay.budget_verdict(scope, &flight.run_id, question, owner, true, deadline);
+        let run = (flight.session_ref.as_str(), flight.run_id.as_str());
+        let ask = |deadline| relay.budget_verdict(scope, run, question, owner, true, deadline);
         let mut answer = ask(first).await;
         if matches!(answer, BudgetAnswer::Wait) {
             answer = self

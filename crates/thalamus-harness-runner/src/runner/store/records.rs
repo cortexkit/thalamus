@@ -637,6 +637,7 @@ impl Tx<'_> {
                 .is_none_or(|state| matches!(state, "pending" | "active"))
             {
                 self.owe_terminal_budget_release(id, &value)?;
+                self.owe_terminal_card_withdrawal(id, &value)?;
                 crate::routing::account_release::keep_terminal_pause(
                     self.tx,
                     self.session_ref,

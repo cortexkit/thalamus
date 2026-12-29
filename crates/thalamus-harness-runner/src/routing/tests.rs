@@ -116,6 +116,9 @@ pub struct Fake {
     pub verdict_reply: Mutex<Result<Value, CallFailure>>,
     pub verdict_gate: Mutex<Option<VerdictGate>>,
     pub budget_release_reply: Mutex<Result<Value, CallFailure>>,
+    pub budget_withdraw_reply: Mutex<Result<Value, CallFailure>>,
+    /// The daemon refuses every call under a scope: its epoch isn't live any more.
+    pub scope_ended: std::sync::atomic::AtomicBool,
     pub budget_release_stalled: std::sync::atomic::AtomicBool,
     /// Discovery fails as when the daemon can't be reached.
     pub unreachable: std::sync::atomic::AtomicBool,
@@ -156,6 +159,8 @@ impl Fake {
             verdict_reply: Mutex::new(Ok(json!({"decision": "allow"}))),
             verdict_gate: Mutex::new(None),
             budget_release_reply: Mutex::new(Ok(json!({"released": false}))),
+            budget_withdraw_reply: Mutex::new(Ok(json!({"withdrawn": true}))),
+            scope_ended: Default::default(),
             budget_release_stalled: Default::default(),
             unreachable: std::sync::atomic::AtomicBool::new(false),
             account_pending: std::sync::atomic::AtomicBool::new(false),
@@ -230,6 +235,9 @@ impl Provider for Fake {
             .lock()
             .unwrap()
             .push((scope.clone(), method.into(), params.clone()));
+        if self.scope_ended.load(Ordering::SeqCst) {
+            return Err(CallFailure::ScopeEnded);
+        }
         if method == "route.account_observe" && self.scoped_unreachable.load(Ordering::SeqCst) {
             return Err(CallFailure::ScopeUnavailable);
         }
@@ -290,6 +298,8 @@ impl Provider for Fake {
             self.pool_block.lock().unwrap().clone()
         } else if method == "budget.release" {
             self.budget_release_reply.lock().unwrap().clone()
+        } else if method == "budget.withdraw" {
+            self.budget_withdraw_reply.lock().unwrap().clone()
         } else if method == "budget.verdict" {
             let reply = self.verdict_reply.lock().unwrap().clone();
             let gate = self.verdict_gate.lock().unwrap().take();

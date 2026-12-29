@@ -23,7 +23,7 @@ use cortexkit_role_llm_runner::pool_reset::PoolReset;
 mod admissions;
 mod budget;
 pub use budget::VERDICT_WAIT;
-pub(crate) use budget::{BudgetAnswer, Placement};
+pub(crate) use budget::{BudgetAnswer, LateVerdict, Placement};
 mod continuation;
 pub(crate) use continuation::Continuation;
 mod forks;

@@ -927,7 +927,7 @@ impl Runner {
                 relay
                     .budget_verdict(
                         run.scope.as_ref(),
-                        &run.run_id,
+                        (session, &run.run_id),
                         &question,
                         Some(hold.owner()),
                         run.refuses_limit || run.provisional_model_step().is_some(),
@@ -1006,13 +1006,52 @@ impl Runner {
         }
         self.store
             .write(session, |tx| {
-                let mut run = match self.spend_current(tx, run_id, revision)? {
+                let mut current = match self.spend_current(tx, run_id, revision)? {
                     Ok(run) => run,
-                    Err(stop) => return Ok(Err(stop)),
+                    Err(stop) => {
+                        self.take_back_unused_pause(tx, &run, &pause)?;
+                        return Ok(Err(stop));
+                    }
                 };
-                Ok(Err(self.record_spend_denial_in(tx, &mut run, pause)?))
+                Ok(Err(self.record_spend_denial_in(tx, &mut current, pause)?))
             })
             .map_err(check_store_error)?
+    }
+
+    /// `pause` answers a question of `asked` that no step waits for any more.
+    pub(super) fn take_back_unused_pause(
+        &self,
+        tx: &store::Tx<'_>,
+        asked: &RunRecord,
+        pause: &SpendPause,
+    ) -> rusqlite::Result<()> {
+        let pause = pause.as_ref();
+        if let (SpendPause::Verdict(verdict), Some(owner)) = (&pause, pause.approval_owner()) {
+            self.take_back_unused_card(tx, asked, owner, verdict.question.request_id())?;
+        }
+        Ok(())
+    }
+
+    /// Take back an approval that came for a step of `asked`, unless the run now waits for just
+    /// that one: two requests can ask for the same step at once.
+    pub(super) fn take_back_unused_card(
+        &self,
+        tx: &store::Tx<'_>,
+        asked: &RunRecord,
+        owner: &str,
+        request_id: &str,
+    ) -> rusqlite::Result<()> {
+        let waits = tx
+            .run_state::<RunRecord>(&asked.run_id)?
+            .is_some_and(|run| {
+                !run.terminal()
+                    && run.restart.as_ref().and_then(|pause| pause.open_card())
+                        == Some((owner, request_id))
+            });
+        if !waits {
+            tx.owe_card_withdrawal(owner, request_id, asked.scope.as_ref())?;
+        }
+        Ok(())
     }
 }
 

@@ -1662,11 +1662,22 @@ pub(super) fn settle_model_request_in(
         .model_change
         .take()
         .expect("there is a matching provisional request");
-    let Stage::FirstRequest { previous, .. } = std::mem::replace(&mut open.stage, Stage::Settled)
+    let Stage::FirstRequest {
+        previous,
+        previous_restart,
+        ..
+    } = std::mem::replace(&mut open.stage, Stage::Settled)
     else {
         unreachable!()
     };
     owe_inactive_hold(tx, run, previous.budget_hold.as_ref())?;
+    // The new model answers, so the turn no longer waits to spend on the earlier one.
+    if let Some((owner, request_id)) = previous_restart
+        .as_deref()
+        .and_then(super::restart::Restart::open_card)
+    {
+        tx.owe_card_withdrawal(owner, request_id, run.scope.as_ref())?;
+    }
     if let Some(after) = tx.entry_ordinal(&run.lineage, step)? {
         if incompatible_reasoning(&previous.selection, &open.offer.selection) {
             super::signed_floor::record_at(

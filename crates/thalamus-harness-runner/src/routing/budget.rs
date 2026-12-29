@@ -3,11 +3,16 @@ use crate::runner::run_params::ModelLimits;
 use crate::runner::spend_check::Question;
 use cortexkit_role_budget::{
     self as wire, Kind, ReleaseReply, ReleaseRequest, ReplyDecodeError, Verdict, VerdictRequest,
-    BUDGET_RUN_APPROVAL_CAPABILITY, BUDGET_UNPRICED_CAPABILITY, BUDGET_UNPRICED_EXTEND_CAPABILITY,
+    WithdrawReply, WithdrawRequest, BUDGET_RUN_APPROVAL_CAPABILITY, BUDGET_UNPRICED_CAPABILITY,
+    BUDGET_UNPRICED_EXTEND_CAPABILITY,
 };
 use tokio::time::Instant;
 
 pub const VERDICT_WAIT: Duration = Duration::from_millis(300);
+/// How long the answer to a run's question is still taken after the run stopped waiting for it.
+const LATE_VERDICT_WAIT: Duration = Duration::from_secs(60);
+/// Nobody waits for a withdrawal.
+const WITHDRAW_WAIT: Duration = Duration::from_secs(2);
 
 // Keep the readable reply inline so a successful check needs no new allocation.
 #[allow(clippy::large_enum_variant)]
@@ -48,6 +53,52 @@ impl<'a> Binding<'a> {
             Self::Placement(owner) => Some(owner),
         }
     }
+}
+
+/// A run's question whose answer is taken even when the run no longer waits for it: it can hold
+/// money back or put an approval in front of the person after the run has ended.
+pub(crate) struct LateVerdict {
+    pub(crate) session: String,
+    pub(crate) run_id: String,
+    pub(crate) scope: Option<SessionScope>,
+    pub(crate) owner: String,
+    pub(crate) request_id: String,
+    pub(crate) extends_hold: bool,
+}
+
+/// Ask `question` in a task of its own, so that a caller that stops waiting doesn't lose the
+/// answer: `late` then goes to `runner` with it.
+async fn ask_for_run(
+    provider: Arc<dyn Provider>,
+    runner: Option<std::sync::Weak<crate::runner::Runner>>,
+    question: Value,
+    late: LateVerdict,
+) -> Result<Value, CallFailure> {
+    let (tell, told) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let asked = call(
+            provider.as_ref(),
+            late.scope.as_ref(),
+            &late.owner,
+            wire::VERDICT,
+            question,
+        );
+        let reply = tokio::time::timeout(LATE_VERDICT_WAIT, asked)
+            .await
+            .unwrap_or(Err(CallFailure::Unreachable));
+        let Err(Ok(answer)) = tell.send(reply) else {
+            return;
+        };
+        let Some(runner) = runner.and_then(|runner| runner.upgrade()) else {
+            return;
+        };
+        let settled =
+            tokio::task::spawn_blocking(move || runner.settle_late_verdict(&late, &answer)).await;
+        if let Ok(Err(error)) = settled {
+            tracing::warn!(target: "budget", %error, "could not record a late spending answer");
+        }
+    });
+    told.await.unwrap_or(Err(CallFailure::Unreachable))
 }
 
 fn decode_budget_reply<T: serde::de::DeserializeOwned>(
@@ -115,13 +166,13 @@ impl Relay {
     /// Ask whether the exact step can proceed. A question unsupported by this
     /// owner is not an outage.
     ///
-    /// `run_id` is the run that takes the step. An owner whose approvals cover a run is told it,
-    /// so that the person is asked once per run and not at each step. It is added here and never
+    /// `run` is the session and the run that take the step. An owner whose approvals cover a run
+    /// is told the run, so that the person is asked once per run and not at each step. It is added here and never
     /// saved with the question: a build before it refuses a saved question that has it.
     pub(crate) async fn budget_verdict(
         &self,
         scope: Option<&SessionScope>,
-        run_id: &str,
+        run: (&str, &str),
         question: &Question,
         owner: Option<&str>,
         refuses_limit: bool,
@@ -130,7 +181,7 @@ impl Relay {
         let deadline = deadline.min(Instant::now() + VERDICT_WAIT);
         self.check_budget(
             scope,
-            Some(run_id),
+            Some(run),
             question,
             Binding::Verdict(owner),
             refuses_limit,
@@ -144,14 +195,14 @@ impl Relay {
     pub(crate) async fn ask_budget_owner(
         &self,
         scope: Option<&SessionScope>,
-        run_id: Option<&str>,
+        run: Option<(&str, &str)>,
         question: &Question,
         refuses_limit: bool,
         deadline: Instant,
     ) -> BudgetAnswer {
         self.check_budget(
             scope,
-            run_id,
+            run,
             question,
             Binding::Verdict(None),
             refuses_limit,
@@ -163,7 +214,7 @@ impl Relay {
     async fn check_budget(
         &self,
         scope: Option<&SessionScope>,
-        run_id: Option<&str>,
+        run: Option<(&str, &str)>,
         question: &Question,
         binding: Binding<'_>,
         refuses_limit: bool,
@@ -226,6 +277,7 @@ impl Relay {
                     return Ok(Exchange::Unsupported);
                 }
             }
+            let asked = question;
             let mut question =
                 serde_json::to_value(question).expect("a verdict question serializes");
             if changed {
@@ -238,19 +290,37 @@ impl Relay {
                 crate::runner::spend_limit::no_card(&mut question);
             }
             // The contract takes a run only beside the login that pays.
-            if let Some(run_id) = run_id.filter(|_| question.get("credential_id").is_some()) {
+            if let Some((_, run_id)) = run.filter(|_| question.get("credential_id").is_some()) {
                 if self.approves_runs(&module).await {
                     question["run_id"] = run_id.into();
                 }
             }
-            let reply = call(
-                self.provider.as_ref(),
-                scope,
-                &module,
-                wire::VERDICT,
-                question,
-            )
-            .await;
+            let reply = if let Some((session, run_id)) = run {
+                let late = LateVerdict {
+                    session: session.to_owned(),
+                    run_id: run_id.to_owned(),
+                    scope: scope.cloned(),
+                    owner: module.clone(),
+                    request_id: asked.request_id().to_owned(),
+                    extends_hold: question.get("hold_id").is_some(),
+                };
+                ask_for_run(
+                    self.provider.clone(),
+                    self.runner.get().cloned(),
+                    question,
+                    late,
+                )
+                .await
+            } else {
+                call(
+                    self.provider.as_ref(),
+                    scope,
+                    &module,
+                    wire::VERDICT,
+                    question,
+                )
+                .await
+            };
             Ok::<_, CallFailure>(Exchange::Reply(module, reply))
         })
         .await;
@@ -400,6 +470,37 @@ impl Relay {
         );
         self.budget_outage.observe("budget owner", answered);
         answered
+    }
+
+    /// Take back the approval that this module's question `request_id` put in front of the
+    /// person. Whether there still was one doesn't matter: either answer settles it.
+    pub(crate) async fn withdraw_card(
+        &self,
+        scope: Option<&SessionScope>,
+        owner: &str,
+        request_id: &str,
+    ) -> bool {
+        let ask = async |scope| {
+            let params = serde_json::to_value(WithdrawRequest::new(request_id))
+                .expect("withdraw request serializes");
+            call(self.provider.as_ref(), scope, owner, wire::WITHDRAW, params).await
+        };
+        let reply = tokio::time::timeout(WITHDRAW_WAIT, async {
+            match ask(scope).await {
+                // The scope can end together with the run. The approval belongs to this
+                // module, whichever scope it was asked under.
+                Err(CallFailure::ScopeUnavailable | CallFailure::ScopeEnded) => ask(None).await,
+                reply => reply,
+            }
+        })
+        .await;
+        matches!(
+            reply.map(|reply| decode_budget_reply::<WithdrawReply>(
+                reply,
+                wire::decode_withdraw_reply
+            )),
+            Ok(Ok(_) | Err(ReplyDecodeError::Refused { .. }))
+        )
     }
 }
 
@@ -579,7 +680,7 @@ mod tests {
         let ask = || {
             relay.budget_verdict(
                 None,
-                "run",
+                ("session", "run"),
                 &question,
                 Some(LEGACY_BUDGET_OWNER),
                 false,
@@ -622,7 +723,7 @@ mod tests {
         let ask = || {
             relay.budget_verdict(
                 None,
-                "run",
+                ("session", "run"),
                 &question,
                 Some(LEGACY_BUDGET_OWNER),
                 false,

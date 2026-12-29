@@ -51,7 +51,7 @@ impl Runner {
         let answer = relay
             .budget_verdict(
                 run.scope.as_ref(),
-                run_id,
+                (session, run_id),
                 &question,
                 None,
                 run.refuses_limit || run.provisional_model_step().is_some(),
@@ -116,7 +116,12 @@ impl Runner {
             .write(session, |tx| {
                 let mut run = match self.spend_current(tx, run_id, revision)? {
                     Ok(run) => run,
-                    Err(stop) => return Ok(Err(stop)),
+                    Err(stop) => {
+                        if let Some((BudgetDenial::Pending, _, Some(owner))) = &denial {
+                            self.take_back_unused_card(tx, &run, owner, question.request_id())?;
+                        }
+                        return Ok(Err(stop));
+                    }
                 };
                 // The step is kept with its question, so that an allowance goes to this step
                 // under whatever id the host asks for it again.

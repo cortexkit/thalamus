@@ -220,6 +220,17 @@ impl Restart {
             .or_else(|| self.unchecked_spend.as_deref().map(SpendPause::Unchecked))
     }
 
+    /// The approval that the paused step waits for, when the runner asked for it itself: who
+    /// was asked, and the question's id. An approval that routing asked for is routing's to
+    /// take back (`routing::account_release`).
+    pub(super) fn open_card(&self) -> Option<(&str, &str)> {
+        let pause = self.spend_pause()?;
+        let SpendPause::Verdict(verdict) = &pause else {
+            return None;
+        };
+        Some((pause.approval_owner()?, verdict.question.request_id()))
+    }
+
     pub(super) fn unchecked_spend(&self) -> Option<&UncheckedPause> {
         self.unchecked_spend.as_deref()
     }

@@ -1289,7 +1289,7 @@ async fn unheld_paid_step_waits_only_when_the_route_can_name_the_wait() {
         let answer = relay
             .budget_verdict(
                 None,
-                "new-run",
+                ("session", "new-run"),
                 &question,
                 None,
                 false,

@@ -1245,6 +1245,10 @@ pub(crate) fn retire_lifetime(
     // Erasure removes the run that owns the hold. Decide before the tombstone while
     // the last step can still show that the provider began its reply.
     for run in tx.live_runs_on::<RunRecord>(&session.lineage)? {
+        if let Some((owner, request_id)) = run.restart.as_ref().and_then(|pause| pause.open_card())
+        {
+            tx.owe_card_withdrawal(owner, request_id, run.scope.as_ref())?;
+        }
         let Some(hold) = &run.budget_hold else {
             continue;
         };

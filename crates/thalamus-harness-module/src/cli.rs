@@ -1046,6 +1046,7 @@ mod tests {
                     ("thalamus_submit_call_index", 1_u32),
                     ("thalamus_tool_result", 1_u32),
                     ("thalamus_late_dispatch_epoch", 1_u32),
+                    ("thalamus_card_withdrawal", 1_u32),
                     ("thalamus_call_recovery", 1_u32),
                     ("thalamus_idle_checks", 1_u32),
                     ("thalamus_closed_parts", 1_u32),

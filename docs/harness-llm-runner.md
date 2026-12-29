@@ -1617,6 +1617,16 @@ The same owner is told in `ended_run_id` that the run is over, so an approval fo
 A hold that is only replaced by another says nothing of the kind, and neither does a
 paused run or a restart.
 
+An approval that still waits for the person when the run ends is taken back. The runner
+saves this debt with the write that ends the run, and repeats `budget.withdraw` until the
+owner's answer can be read, also after a restart. `withdrawn: false` is such an answer:
+the person had already answered, or the approval had expired. The run's end doesn't wait
+for any of this, so the next run can start at once, and for a moment the person can see
+both approvals. A yes to the old one starts nothing. If a question's own answer comes only
+after the run has ended, the runner takes back the approval or returns the hold that came
+with it. An approval that routing asked for goes back through
+[`route.account_release`](#when-routing-doesnt-answer).
+
 The hosts stop the request in different places:
 
 - **OpenCode 2 and Pi** use the auth-plugin contract in
