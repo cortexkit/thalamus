@@ -93,14 +93,19 @@ impl Runner {
             let Ok(Some(session)) = runner.session(&reference) else {
                 return;
             };
-            // Pi's supervisor would start a listed chat again at once.
-            if session.harness == crate::runner::host::PI {
-                return;
-            }
             let (Some(launched), Ok(host)) = (&session.host, runner.host_for(&session)) else {
                 return;
             };
-            if let Err(error) = host.stop(&session.key, &launched.id).await {
+            // Stop only the process started on demand for this chat. Stopping
+            // one configured to run at startup would make its supervisor restart it.
+            let stopped = if host.supervises_idle_parking() {
+                host.stop_generation(&session.key, &launched.id, &launched.host.id.0)
+                    .await
+                    .map(|_| ())
+            } else {
+                host.stop(&session.key, &launched.id).await
+            };
+            if let Err(error) = stopped {
                 tracing::warn!(target: "runner", session = %reference, %error,
                     "a session that its chat has left still runs");
             }

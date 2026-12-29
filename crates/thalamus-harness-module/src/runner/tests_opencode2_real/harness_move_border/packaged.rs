@@ -310,6 +310,16 @@ async fn upload_photo(runner: &Runner, binding: &Binding) -> Value {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs OpenCode 2, Pi in PI_BIN, Node, the module image and python3; loopback models"]
 async fn real_harness_move_after_a_border_from_pi() {
+    from_private_pi(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2, Pi in PI_BIN, Node, the module image and python3; loopback models"]
+async fn real_harness_move_after_a_border_from_pi_stops_the_running_process() {
+    from_private_pi(false).await;
+}
+
+async fn from_private_pi(recover: bool) {
     let mc = Arc::new(Mc::default());
     // OpenCode 2's stand-in model and configuration. Its server starts again below, under the
     // runner that has both harnesses.
@@ -378,10 +388,28 @@ async fn real_harness_move_after_a_border_from_pi() {
         .await
         .unwrap();
     opencode.start_server().await.unwrap();
-    runner.background_recovery().await;
-
+    let leaving = runner
+        .session(&source.session_ref().unwrap())
+        .unwrap()
+        .unwrap();
+    let handle = leaving.host.unwrap();
+    let generation = handle.host.id.0;
+    let source_host = pi::host(&fixture);
+    assert!(source_host.serves_generation(&leaving.key, &handle.id, &generation));
+    // Startup recovery can park this Pi before the switch. Exercise that path
+    // separately so it cannot hide a missed stop on a live switch.
+    if recover {
+        runner.background_recovery().await;
+    }
     let moved = switch(&runner, &source, OPENCODE2, &model(), &plan, covered).await;
     assert_eq!(moved.list.source_harness, PI);
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while source_host.session_generation(&generation).is_some() {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the private Pi kept watching the chat that left");
     let requests = || -> Vec<Value> {
         let captures = rig.captures().into_iter();
         captures.map(|request| request["body"].clone()).collect()

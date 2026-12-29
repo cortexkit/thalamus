@@ -452,6 +452,65 @@ async fn pi_session_restart_stops_a_holder_with_a_partially_written_stdin_line()
 }
 
 #[tokio::test]
+async fn pi_session_restart_opens_admission_while_a_previous_chat_is_frozen() {
+    use rusqlite::params;
+
+    for left in [true, false] {
+        let rig = SessionRig::new();
+        let (first, pid, _) = rig.first_prompt().await;
+        rig.journal_prompt(&first, true).await;
+        let run = rig.status("first").await["run_id"].clone();
+        assert_eq!(
+            open_tests::run_end(&rig.runner, &rig.binding, &run).await["state"],
+            "completed"
+        );
+        let db = open_tests::sqlite(&rig.fixture);
+        db.with_conn_fenced(|tx| {
+            // A switch keeps its source frozen even after departure. The mark
+            // is on the sealed move, not the computer-to-computer cut.
+            tx.execute("INSERT INTO runner_move_cut VALUES ('a-switch','[]','none')", [])?;
+            tx.execute("INSERT INTO runner_move_freeze VALUES (?1,'a-switch',?2,'native-id')", params![rig.reference, rig.binding.identity.session])?;
+            tx.execute("INSERT INTO harness_runner_sealed_move(cut_id,move_id,source,left_at) VALUES ('a-switch','one',?1,?2)", params![rig.reference, left.then_some(1)])?;
+            Ok(())
+        }).unwrap();
+        let next = Restarted::new(&rig).await;
+        assert!(next.runner.is_held(&rig.reference));
+        assert_eq!(next.runner.has_left(&rig.reference), left);
+        let mut settings = next.settings(&rig);
+        settings.reask = Duration::from_millis(100);
+        let hosted = start_with(settings);
+        let supervisor = next.host.session_supervisor().unwrap();
+        tokio::time::timeout(WAIT, supervisor.await_startup())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!alive(pid));
+        assert!(!next.runner.session(&rig.reference).unwrap().unwrap().parked);
+        let reserved = || {
+            supervisor
+                .room
+                .lock()
+                .unwrap()
+                .settling
+                .contains(&first.request.key)
+        };
+        assert_eq!(reserved(), !left);
+        if !left {
+            db.with_conn_fenced(|tx| {
+                tx.execute(
+                    "UPDATE harness_runner_sealed_move SET left_at=2 WHERE cut_id='a-switch'",
+                    [],
+                )
+            })
+            .unwrap();
+            until(|| (!reserved()).then_some(())).await;
+        }
+        assert!(!next.runner.session(&rig.reference).unwrap().unwrap().parked);
+        hosted.shutdown().await;
+    }
+}
+
+#[tokio::test]
 async fn pi_session_restart_stops_idle_holder_and_sweeps_only_orphan_launch_folders() {
     let rig = SessionRig::new();
     let (first, pid, _) = rig.first_prompt().await;

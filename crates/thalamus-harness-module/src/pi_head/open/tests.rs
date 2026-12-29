@@ -4219,6 +4219,28 @@ async fn a_sends_entry_is_the_sends_turn() {
     }
 }
 
+#[tokio::test]
+async fn a_translated_prompt_cannot_land_a_new_delivery_of_the_same_words() {
+    let f = fixture();
+    let handed = handed_send(&f).await;
+    f.store.with_conn_fenced(|tx| {
+        tx.execute("INSERT INTO harness_runner_moved_message(session_ref,mid,written_at) VALUES(?1,'old',10)", [&handed.key])?;
+        Ok(())
+    }).unwrap();
+    assert!(!f
+        .endpoint
+        .land(&handed.key, "pi-one", vec![pi_user("old", 10, "hello")])
+        .unwrap());
+    assert!(f
+        .endpoint
+        .land(&handed.key, "pi-one", vec![pi_user("new", 30, "hello")])
+        .unwrap());
+    assert!(matches!(
+        receipt_of(&f, &handed.delivery).state,
+        thalamus_harness::ledger::ReceiptState::Landed { .. }
+    ));
+}
+
 /// A user message Pi stored that isn't the delivery given to it (one typed into Pi
 /// itself) lands nothing: core's delivery lands on its own entry in the same batch, and
 /// the typed entry and its reply are a run of their own, with no send. Both runs end.

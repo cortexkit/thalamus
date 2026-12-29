@@ -268,6 +268,13 @@ impl Runner {
         unlanded: &BTreeSet<String>,
     ) -> Result<(), Error> {
         let mut guard = Some(self.lock(reference).await);
+        // A departure leaves the old handle in a permanently frozen snapshot.
+        // Its process is gone, but parking the snapshot can never succeed and
+        // would hold up every new launch at startup. A temporary freeze still
+        // needs settlement if the move is cancelled.
+        if self.store.cuts.gate.closed(reference) || self.has_left(reference) {
+            return Ok(());
+        }
         let Some(session) = self
             .store
             .snapshot(reference, |tx| tx.session::<SessionRecord>())?

@@ -1164,7 +1164,7 @@ impl Endpoint {
                 .filter(|entry| entry["type"] == "message" && entry["message"]["role"] == "user")
                 .cloned()
                 .collect();
-            let landed = self.land(reference, session, &fresh)?;
+            let landed = self.land(reference, session, fresh)?;
             let batch = Batch {
                 historical: false,
                 lineage: batch_lineage,

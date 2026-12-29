@@ -15,9 +15,14 @@ const LANDED_TEXT_BATCH: i64 = 200;
 // `harness_send_notice_delivery`. The planner then scans every send record once per
 // receipt, which on a live store (37,000 receipts, 52,000 sends) held a core for minutes
 // per sweep. `the_receipt_worklist_searches_sends_by_index` pins the plan.
+// A move fences all three names on the writer. Exclude them before limiting
+// the batch, or frozen receipts can hold up every other chat indefinitely.
 macro_rules! receipt_text_not_in_use {
     () => {
         "NOT EXISTS (SELECT 1 FROM harness_agent_fence f WHERE f.session = d.session) \
+         AND d.session NOT IN (SELECT session_ref FROM runner_move_freeze \
+             UNION ALL SELECT runner_session FROM runner_move_freeze \
+             UNION ALL SELECT native_session FROM runner_move_freeze) \
          AND NOT EXISTS ( \
              SELECT 1 FROM harness_runner_send s INDEXED BY harness_send_notice_delivery \
              LEFT JOIN harness_runner_run r ON r.session_ref = s.session_ref \

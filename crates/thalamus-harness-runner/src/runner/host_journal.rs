@@ -72,6 +72,27 @@ pub enum LineCutDone {
 }
 
 impl Runner {
+    /// A translated prompt appears in the destination journal before its first
+    /// read, but cannot be the receipt of a new send with the same words.
+    pub fn journal_delivery_key(
+        &self,
+        reference: &str,
+        candidates: &mut Vec<Value>,
+    ) -> Result<Option<String>, crate::Error> {
+        self.store.snapshot(reference, |tx| {
+            let ids: Vec<_> = candidates
+                .iter()
+                .filter_map(|row| row["id"].as_str())
+                .collect();
+            let moved = tx.moved_times(&ids)?;
+            if !moved.is_empty() {
+                candidates
+                    .retain(|row| !row["id"].as_str().is_some_and(|id| moved.contains_key(id)));
+            }
+            Ok(tx.session::<SessionRecord>()?.map(|record| record.key))
+        })
+    }
+
     /// Re-seal the messages OpenCode rewrote under their existing ids, and report the
     /// earliest changed entry. The history version moves with the seals so cached
     /// session reads cannot continue to serve the old bodies.

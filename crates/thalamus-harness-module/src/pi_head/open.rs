@@ -1600,18 +1600,18 @@ impl Endpoint {
         &self,
         reference: &str,
         session: &str,
-        fresh: &[Value],
+        mut fresh: Vec<Value>,
     ) -> Result<bool, &'static str> {
         if fresh.is_empty() {
             return Ok(false);
         }
-        let record = self
+        let key = self
             .runner
-            .session(reference)
+            .journal_delivery_key(reference, &mut fresh)
             .map_err(|_| "shim_unavailable")?
             .ok_or("session_missing")?;
         self.host
-            .land_stored(&record.key, &SessionId(session.into()), fresh)
+            .land_stored(&key, &SessionId(session.into()), &fresh)
             .map_err(|why| match why.as_str() {
                 crate::pi_head::RECOVERING => crate::pi_head::RECOVERING,
                 _ => crate::bridge::shim_v4::STORE_BUSY,

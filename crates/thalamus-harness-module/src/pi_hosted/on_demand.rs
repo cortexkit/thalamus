@@ -523,6 +523,9 @@ struct Slot {
 #[derive(Default)]
 struct Room {
     slots: BTreeMap<String, Slot>,
+    /// Startup proved these processes gone, but their exit is not recorded yet.
+    /// Only the same session has to wait for that write.
+    settling: BTreeSet<String>,
     /// Dead holders no longer occupy room. Until their credential cleanup
     /// finishes they still fence their key and take a vault slot.
     cleaning: BTreeMap<String, Arc<Generation>>,
@@ -875,6 +878,9 @@ impl Supervisor {
                 }
                 if room.revision != revision {
                     continue;
+                }
+                if room.settling.contains(key) {
+                    return Err(error("host_unavailable"));
                 }
                 if let Some(slot) = room.slots.get(key) {
                     Decision::SameKey(slot.generation.clone())

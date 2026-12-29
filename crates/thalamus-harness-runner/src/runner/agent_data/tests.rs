@@ -294,6 +294,84 @@ async fn shutdown_seals_runs_after_a_frozen_move_source() {
 }
 
 #[tokio::test]
+async fn an_ended_private_host_does_not_block_startup_after_a_chat_left() {
+    use crate::runner::{held_ends::HOST_GONE_AT_START, store::sealed_moves};
+    let (f, _, frozen) = idle().await;
+    let reference = frozen.r#ref.as_str();
+    let record = f.runner.session(reference).unwrap().unwrap();
+    let generation = &record.host.as_ref().unwrap().host.id.0;
+    assert!(!record.parked);
+    let held = f
+        .runner
+        .store
+        .cuts
+        .gate
+        .reserve("departed", &[reference])
+        .ok()
+        .unwrap();
+    f.runner
+        .store
+        .cuts
+        .db
+        .with_conn_fenced(|tx| {
+            sealed_moves::begin(tx, "departed", "the-switch", reference)?;
+            sealed_moves::mark_left(tx, "departed", 1)
+        })
+        .unwrap();
+    assert!(f.runner.has_left(reference));
+    let settle = async || {
+        f.runner
+            .park_exited_generation(
+                reference,
+                &record.key,
+                generation,
+                HOST_GONE_AT_START,
+                &Default::default(),
+            )
+            .await
+    };
+    settle().await.unwrap();
+    let left = f.runner.session(reference).unwrap().unwrap();
+    assert!(!left.parked);
+    assert_eq!(&left.host.unwrap().host.id.0, generation);
+    assert!(f.runner.check_move_write(reference).is_err());
+    drop(held);
+    settle().await.unwrap();
+    assert!(f.runner.session(reference).unwrap().unwrap().parked);
+}
+
+#[tokio::test]
+async fn frozen_receipts_do_not_hold_up_other_chats() {
+    let (f, _, frozen) = idle().await;
+    // The stand-in gives the host a separate delivery name. The freeze
+    // must cover that name, as it does on the real host.
+    let mut record = f.runner.session(&frozen.r#ref).unwrap().unwrap();
+    let Some(ContentLocator::Pi { session, .. }) = &mut record.content else {
+        panic!("expected the idle fixture's file locator");
+    };
+    *session = record.host.as_ref().unwrap().id.0.clone();
+    f.runner
+        .store
+        .write(&frozen.r#ref, |tx| tx.put_session(&record, f.runner.now()))
+        .unwrap();
+    f.store.with_conn_fenced(|tx| {
+        tx.execute("INSERT INTO harness_delivery SELECT 'other-id','other-session',state,receipt,'other','other' FROM harness_delivery LIMIT 1", [])?;
+        Ok(())
+    }).unwrap();
+    freeze_opencode2_head(&f.runner, &frozen.r#ref);
+    assert!(f.store.with_read(|conn| conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM harness_delivery d JOIN runner_move_freeze f ON d.session=f.native_session WHERE f.session_ref=?1)",
+        [&frozen.r#ref], |row| row.get::<_, bool>(0))).unwrap());
+    assert_eq!(f.runner.store.scrub_landed_receipt_text().unwrap(), 1);
+    let other: String = f.store.with_read(|conn| conn.query_row(
+        "SELECT json_extract(receipt,'$.request.text') FROM harness_delivery WHERE id='other-id'", [], |row| row.get(0))).unwrap();
+    assert_eq!(other, "");
+    assert_eq!(f.runner.store.scrub_landed_receipt_text().unwrap(), 0);
+    cut(&f.runner, "abort", &frozen).await.unwrap();
+    assert_eq!(f.runner.store.scrub_landed_receipt_text().unwrap(), 1);
+}
+
+#[tokio::test]
 async fn an_idle_frozen_session_does_not_block_ending_the_shared_server() {
     use crate::runner::held_ends::{HeldHost, PLUGIN_REPLACED};
 

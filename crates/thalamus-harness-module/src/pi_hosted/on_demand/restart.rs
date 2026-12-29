@@ -377,26 +377,57 @@ impl Supervisor {
             }
         };
         if let Some(launch) = launch {
-            let mut halt = self.halt.clone();
-            loop {
-                match runner
-                    .park_exited_generation(
-                        &launch.session_ref,
-                        &pi.head,
-                        hash,
-                        reason,
-                        &BTreeSet::new(),
-                    )
-                    .await
-                {
-                    Ok(()) => break,
-                    Err(error) => {
-                        tracing::warn!(target: "pi_hosted", holder = %id, %error, "could not park the ended Pi session");
-                        if !supervise::pause(settings.reask, &mut halt).await {
+            if let Err(error) = runner
+                .park_exited_generation(
+                    &launch.session_ref,
+                    &pi.head,
+                    hash,
+                    reason,
+                    &BTreeSet::new(),
+                )
+                .await
+            {
+                // The holder is gone. A temporary freeze or a failed write must
+                // not keep the startup gate closed for every other Pi session.
+                tracing::warn!(target: "pi_hosted", holder = %id, %error, "could not park the ended Pi session");
+                supervise::unknown(
+                    settings,
+                    id,
+                    Some(format!("could not record the ended session: {error}")),
+                );
+                self.room.lock().unwrap().settling.insert(pi.head.clone());
+                let supervisor = Arc::downgrade(self);
+                let mut halt = self.halt.clone();
+                let reask = settings.reask;
+                let reference = launch.session_ref.clone();
+                let (key, hash, id) = (pi.head.clone(), hash.clone(), id.clone());
+                tokio::spawn(async move {
+                    while supervise::pause(reask, &mut halt).await {
+                        let Some(supervisor) = supervisor.upgrade() else {
+                            return;
+                        };
+                        let Some(runner) = supervisor.runner() else {
+                            return;
+                        };
+                        if runner
+                            .park_exited_generation(
+                                &reference,
+                                &key,
+                                &hash,
+                                reason,
+                                &BTreeSet::new(),
+                            )
+                            .await
+                            .is_ok()
+                        {
+                            supervisor.host().release_pi_hashed(&hash);
+                            supervise::unknown(&supervisor.settings, &id, None);
+                            supervisor.room.lock().unwrap().settling.remove(&key);
                             return;
                         }
                     }
-                }
+                });
+                return;
             }
         }
         self.host().release_pi_hashed(hash);

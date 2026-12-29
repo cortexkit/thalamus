@@ -347,6 +347,9 @@ impl Runner {
                     break;
                 }
                 Ok(Step::Stopped) => break,
+                // A move may have frozen the chat during the host read. It can
+                // stay frozen here for good. A later read can request a new fill.
+                Err(_) if self.store.cuts.gate.check(session_ref).is_err() => break,
                 Err(error) => {
                     tracing::warn!(target: "compaction", session = session_ref, %error,
                         retry_in_ms = RETRY.as_millis() as u64,
@@ -415,6 +418,9 @@ impl Runner {
     /// One step of `session_ref`'s fill: plan it in the store, read and count what it
     /// names, and store the rows.
     async fn number_fill_step(&self, session_ref: &str) -> Result<Step, String> {
+        if self.store.cuts.gate.check(session_ref).is_err() {
+            return Ok(Step::Stopped);
+        }
         let Some(session) = self.session(session_ref).map_err(|r| r.message)? else {
             return Ok(Step::Stopped);
         };
@@ -749,6 +755,28 @@ impl Runner {
 #[cfg(test)]
 mod queue_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_move_stops_numbering_until_the_chat_is_writable_again() {
+        use crate::runner::compaction::rig::{Rig, Shape};
+        let shape = Shape::Opencode2;
+        let rig = Rig::new(shape, shape.turns(0, 3, 1, 100)).await;
+        let key = rig.key.as_str();
+        let held = rig
+            .runner
+            .store
+            .cuts
+            .gate
+            .reserve("moving", &[key])
+            .ok()
+            .unwrap();
+        assert!(matches!(
+            rig.runner.number_fill_step(key).await,
+            Ok(Step::Stopped)
+        ));
+        drop(held);
+        rig.runner.number_fill_step(key).await.unwrap();
+    }
 
     #[test]
     fn number_fill_starts_only_one_background_worker() {
