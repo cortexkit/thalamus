@@ -626,6 +626,7 @@ async fn a_step_rides_cache_expired_only_when_the_clock_proves_it() {
             "cache_expired",
             "model_change",
             "effort_change",
+            "tier_change",
             "surface_change",
             "over_limit"
         ])
@@ -666,6 +667,7 @@ async fn an_unlisted_providers_session_never_detects_cache_expiry() {
             json!([
                 "model_change",
                 "effort_change",
+                "tier_change",
                 "surface_change",
                 "over_limit"
             ]),

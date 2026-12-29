@@ -623,6 +623,10 @@ LOCAL_HOST_BINARY = {
     # The real ChatGPT sign-in plugin meets the account's usage limit in the middle of a
     # turn: the turn waits for a saved reset and goes on, or ends when routing has no
     # account. Pi's WebSocket pair needs pi-openai-auth 1.32.1 or later.
+    "thalamus-harness-module runner::tests_opencode2_real::saved_reset::real_opencode2_chatgpt_priority_changes_take_the_new_view",
+    "thalamus-harness-module runner::tests_opencode2_real::saved_reset::real_opencode2_chatgpt_asks_for_an_account_with_a_newly_picked_model",
+    "thalamus-harness-module runner::tests_opencode2_real::saved_reset::real_opencode2_chatgpt_asks_again_when_a_picked_model_is_refused",
+    "thalamus-harness-module pi_hosted::tests::real::sign_in_plugins::saved_reset::real_hosted_pi_chatgpt_priority_changes_take_the_new_view",
     "thalamus-harness-module runner::tests_opencode2_real::saved_reset::real_opencode2_chatgpt_turn_waits_for_a_saved_reset_and_goes_on",
     "thalamus-harness-module runner::tests_opencode2_real::saved_reset::real_opencode2_chatgpt_turn_with_no_account_left_ends_on_its_limit",
     "thalamus-harness-module pi_hosted::tests::real::sign_in_plugins::saved_reset::real_hosted_pi_chatgpt_turn_waits_for_a_saved_reset_and_goes_on",

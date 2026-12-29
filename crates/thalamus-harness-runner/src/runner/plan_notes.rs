@@ -125,6 +125,8 @@ pub(crate) mod reasons {
     pub const ROUTE_CHANGED: &str = "route_changed";
     /// A different effort or thinking mode invalidated the cached prefix.
     pub const EFFORT_CHANGED: &str = "effort_change";
+    /// The provider request changes priority, including a return to Standard.
+    pub const TIER_CHANGED: &str = "tier_change";
     /// The session's cache had lapsed by the run's first request: its newest touch, on
     /// the model serving the session, is older than the lifetime the route reported for
     /// it (`Runner::cache_expired`). An unknown or implicit lifetime never counts.
@@ -892,9 +894,11 @@ impl Runner {
             .as_ref()
             .and_then(|mark| mark.route.clone());
         let route_changed = previous.is_some() && route.is_some() && previous.as_deref() != route;
-        let effort_rebuild = !requested
-            && !route_changed
-            && self.effort_rebuild_at_start(session_ref, &session, start, thinking)?;
+        let selection_rebuild = if !requested && !route_changed {
+            self.selection_rebuild_at_start(session_ref, &session, start, thinking)?
+        } else {
+            None
+        };
         let reason = match &session.change.pending {
             Some(pending)
                 if session.change.reconcile.is_none()
@@ -909,8 +913,8 @@ impl Runner {
             {
                 if route_changed {
                     Some(reasons::ROUTE_CHANGED)
-                } else if effort_rebuild {
-                    Some(reasons::EFFORT_CHANGED)
+                } else if selection_rebuild.is_some() {
+                    selection_rebuild
                 } else if self.cache_expired(session_ref, now) {
                     Some(reasons::CACHE_LAPSED)
                 } else {
@@ -985,23 +989,24 @@ impl Runner {
         if discovers && reason.is_some() {
             self.queue_tool_discovery(session_ref);
         }
-        Ok(discovers && (forced || route_changed || effort_rebuild))
+        Ok(discovers && (forced || route_changed || selection_rebuild.is_some()))
     }
 
-    pub(super) fn effort_rebuild_at_start(
+    pub(super) fn selection_rebuild_at_start(
         &self,
         session_ref: &str,
         session: &super::SessionRecord,
         start: RunStart,
         thinking: Option<super::ThinkingMode>,
-    ) -> Result<bool, Refusal> {
+    ) -> Result<Option<&'static str>, Refusal> {
+        use cortexkit_role_compaction::ride::RideCause;
         let Some(previous) = session
             .change
             .last_request
             .as_ref()
             .and_then(|mark| mark.selection.as_ref())
         else {
-            return Ok(false);
+            return Ok(None);
         };
         // Pi may still have the previous run active as the host starts its next.
         // Use the selection and fact from the new run whose prompt Pi already holds.
@@ -1027,14 +1032,28 @@ impl Runner {
             }
             None => self.request_model(session_ref, session)?,
         };
-        let Some(model) = model else { return Ok(false) };
+        let Some(mut model) = model else {
+            return Ok(None);
+        };
+        if let Some(run) = &run {
+            model.service_tier = run
+                .applied_tier
+                .and_then(|tier| super::service_tier::provider_value(tier, &model.provider))
+                .map(str::to_owned);
+        }
         let next = RequestSelection::new(&session.harness, model, thinking);
-        Ok(crate::neutral::rides::selection_change(
-            &previous.model,
-            &next.model,
-            previous.thinking.zip(next.thinking),
-            run.and_then(|run| run.effort_change_cache),
-        ) == Some(cortexkit_role_compaction::ride::RideCause::EffortChange))
+        Ok(
+            match crate::neutral::rides::selection_change(
+                &previous.model,
+                &next.model,
+                previous.thinking.zip(next.thinking),
+                run.and_then(|run| run.effort_change_cache),
+            ) {
+                Some(RideCause::EffortChange) => Some(reasons::EFFORT_CHANGED),
+                Some(RideCause::TierChange) => Some(reasons::TIER_CHANGED),
+                _ => None,
+            },
+        )
     }
 
     /// At a run's first model request, once the history it renders is known: a pending

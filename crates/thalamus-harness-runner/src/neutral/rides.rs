@@ -34,13 +34,13 @@ pub const REFUSAL_DEADLINE_MS: u64 = 30_000;
 ///   Anywhere else a guess would cost the provider a full rewrite of the history it
 ///   would otherwise keep cached.
 /// - `chain_reset`: the runner can't see an auth plugin restart an OpenAI request chain.
-/// - `tier_change`: the runner doesn't set a service tier.
 /// - `account_change`: on most hosts the runner doesn't know the account that will
 ///   serve a request when it plans that request's history. Claude Code's gateway does:
 ///   it asks routing for the account before the step, so its sessions list it.
-pub const DETECTS: [RideCause; 4] = [
+pub const DETECTS: [RideCause; 5] = [
     RideCause::ModelChange,
     RideCause::EffortChange,
+    RideCause::TierChange,
     RideCause::SurfaceChange,
     RideCause::OverLimit,
 ];
@@ -145,15 +145,18 @@ pub fn ride(before: &Before<'_>) -> Option<Ride> {
     if before.cache_expired {
         causes.push(RideCause::CacheExpired);
     }
-    if let Some(cause) = before.previous_model.and_then(|previous| {
-        selection_change(
+    if let Some(previous) = before.previous_model {
+        if let Some(cause) = model_or_effort_change(
             previous,
             before.model,
             before.thinking_modes,
             before.effort_change_cache,
-        )
-    }) {
-        causes.push(cause);
+        ) {
+            causes.push(cause);
+        }
+        if tier_changed(previous, before.model) {
+            causes.push(RideCause::TierChange);
+        }
     }
     if before.account_changed {
         causes.push(RideCause::AccountChange);
@@ -177,9 +180,26 @@ pub fn ride(before: &Before<'_>) -> Option<Ride> {
     })
 }
 
-/// The model or effort cause also decides whether a waiting plan can rebuild at the
-/// start of a run. A thinking-mode change loses the cache even without an effort change.
+/// A pending plan and the cost preview need only one reason to rebuild. A ride
+/// lists the priority change separately, even if the model also changed.
 pub(crate) fn selection_change(
+    previous: &ModelRef,
+    next: &ModelRef,
+    thinking_modes: Option<(ThinkingMode, ThinkingMode)>,
+    effort_change_cache: Option<bool>,
+) -> Option<RideCause> {
+    model_or_effort_change(previous, next, thinking_modes, effort_change_cache)
+        .or_else(|| tier_changed(previous, next).then_some(RideCause::TierChange))
+}
+
+fn tier_changed(previous: &ModelRef, next: &ModelRef) -> bool {
+    fn tier(model: &ModelRef) -> &str {
+        model.service_tier.as_deref().unwrap_or("standard")
+    }
+    tier(previous) != tier(next)
+}
+
+fn model_or_effort_change(
     previous: &ModelRef,
     next: &ModelRef,
     thinking_modes: Option<(ThinkingMode, ThinkingMode)>,

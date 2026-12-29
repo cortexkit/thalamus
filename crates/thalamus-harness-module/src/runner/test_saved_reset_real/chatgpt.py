@@ -4,6 +4,11 @@ The account answers the first request of a turn with one tool call. It refuses t
 request that carries the tool's result with its usage limit, and refuses every later one
 too, until POST /reset. From then on that request gets the whole text answer.
 
+POST /release-tool lets a turn whose prompt holds PRIORITY_PROBE_MID go on from its first
+tool call. Its next request gets a second tool call, and the one after that the answer.
+After POST /refuse-other, ChatGPT refuses the model gpt-5.6-other as one that the account
+doesn't have.
+
 The first argument names a JSON file with the refusal: `frame`, the text sent over a
 WebSocket, and `headers`, which go with the same error over HTTP. GET / lists every model
 request as it arrived, with its raw text.
@@ -25,6 +30,9 @@ with open(sys.argv[1], encoding="utf-8") as file:
 captures = []
 connections = 0
 limited = True
+release_tool = threading.Event()
+refuse_other = threading.Event()
+second_call = threading.Event()
 lock = threading.Lock()
 
 
@@ -110,6 +118,12 @@ class ChatGPT(BaseHTTPRequestHandler):
     def do_POST(self):
         global limited
         raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        if urlsplit(self.path).path == "/release-tool":
+            release_tool.set()
+            return self.reply({})
+        if urlsplit(self.path).path == "/refuse-other":
+            refuse_other.set()
+            return self.reply({})
         if urlsplit(self.path).path == "/reset":
             with lock:
                 limited = False
@@ -140,6 +154,15 @@ class ChatGPT(BaseHTTPRequestHandler):
             tools = body.get("tools") or [row for row in rows if row.get("type") == "additional_tools"]
             if not tools and "previous_response_id" not in body:
                 outcome = "side"
+            elif refuse_other.is_set() and body.get("model") == "gpt-5.6-other":
+                outcome = "no_such_model"
+            elif "PRIORITY_PROBE_MID" in raw and not release_tool.is_set():
+                outcome = "tool_call"
+            elif release_tool.is_set() and not second_call.is_set():
+                second_call.set()
+                outcome = "tool_call"
+            elif "PRIORITY_PROBE" in raw or release_tool.is_set():
+                outcome = "answered"
             elif not has_result:
                 outcome = "tool_call"
             else:
@@ -147,6 +170,10 @@ class ChatGPT(BaseHTTPRequestHandler):
             model = body.get("model")
             if outcome == "refused":
                 events = None
+            elif outcome == "no_such_model":
+                message = f"The '{model}' model is not supported when using Codex with a ChatGPT account."
+                events = [{"type": "error", "status": 400,
+                           "error": {"type": "invalid_request_error", "message": message}}]
             elif outcome == "tool_call":
                 events = list(tool_call(number, model))
             else:
@@ -156,7 +183,9 @@ class ChatGPT(BaseHTTPRequestHandler):
                              "authorization": self.headers.get("Authorization"),
                              "account": self.headers.get("ChatGPT-Account-Id"),
                              "outcome": outcome, "text": raw,
-                             "output": events[-1]["response"]["output"] if events else []})
+                             "output": events[-1]["response"]["output"] if events and "response" in events[-1] else []})
+        if outcome == "tool_call" and "PRIORITY_PROBE_MID" in raw:
+            assert release_tool.wait(75), "no selection arrived before the tool call"
         return events
 
     def websocket(self):

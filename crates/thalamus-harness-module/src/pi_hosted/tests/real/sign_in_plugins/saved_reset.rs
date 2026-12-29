@@ -9,9 +9,8 @@ use crate::runner::test_saved_reset_real::{Chat, Turn, PRELUDE, PROMPT};
 
 const MODEL: &str = "gpt-5.6-luna";
 
-/// Runs the turn in a Pi of its own, and keeps its evidence as `label`. `transport` is
-/// Pi's setting of that name; without it Pi uses a WebSocket.
-async fn turn_on(chat: &Chat, folder: &Path, label: &str, transport: Option<&str>) -> Turn {
+/// `transport` is Pi's setting of that name; without it Pi uses a WebSocket.
+async fn signed_in(chat: &Chat, folder: &Path, transport: Option<&str>) -> (Rig, Relay, Settings) {
     let rig = rig_with_commit("012345678".into()).await;
     std::fs::remove_file(rig.home.join(".pi/agent/settings.json")).unwrap();
     if let Some(transport) = transport {
@@ -45,6 +44,35 @@ async fn turn_on(chat: &Chat, folder: &Path, label: &str, transport: Option<&str
     );
     let runner = open_tests::runner(&rig.f);
     runner.set_routing(crate::routing::Relay::new(chat.routing.clone()));
+    (rig, relay, settings)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs real Pi (PI_BIN), Node, python3 and THALAMUS_TEST_PI_AUTH_PACKAGES"]
+async fn real_hosted_pi_chatgpt_priority_changes_take_the_new_view() {
+    let folder = tempfile::tempdir().unwrap();
+    let chat = Chat::for_priority(folder.path());
+    let (rig, _relay, settings) = signed_in(&chat, folder.path(), None).await;
+    let runner = open_tests::runner(&rig.f);
+    let mc = std::sync::Arc::new(crate::runner::test_providers::Mc::default());
+    crate::runner::test_providers::attach_to_runner(&runner, &open_tests::store(&rig.f), &mc);
+    let plan = open_tests::head_plan(true, false, false);
+    open_tests::set_attach_plan(&rig.f, plan.clone());
+    let hosted = start_with(settings);
+    until("the hosted head to attach", 60, &rig.stderr, || {
+        open_tests::attached(&rig.f, &rig.session)
+    })
+    .await;
+    rig.adopt_plan(&runner, plan.clone()).await;
+    chat.check_priority(&runner, &rig.core(), &mc, MODEL, plan, true)
+        .await;
+    hosted.shutdown().await;
+}
+
+async fn turn_on(chat: &Chat, folder: &Path, label: &str, transport: Option<&str>) -> Turn {
+    let (rig, _relay, settings) = signed_in(chat, folder, transport).await;
+    let runner = open_tests::runner(&rig.f);
+    let state = folder.join("sign-in-state");
     let hosted = start_with(settings);
     until("the hosted head to attach", 60, &rig.stderr, || {
         open_tests::attached(&rig.f, &rig.session)

@@ -155,6 +155,7 @@ impl Runner {
     ///   ([`Runner::steer_waits`]);
     /// - `structured_output`: the run has structured output;
     /// - `effort_change`: a compacted session's new effort loses its cache;
+    /// - `tier_change`: its outgoing service priority changes;
     /// - what [`Runner::step_asks`] names except `send` and `limit`: a send has no tool result
     ///   to ride at a run's start, and the surface already answers the cap.
     ///
@@ -198,14 +199,14 @@ impl Runner {
                 // Hosts can skip asking for an unchanged-model request. A new effort
                 // that loses its cache needs the module's ride before it can go out.
                 if session.compaction.is_some() {
-                    match self.effort_rebuild_at_start(
+                    match self.selection_rebuild_at_start(
                         session_ref,
                         &session,
                         super::plan_notes::RunStart::Host,
                         None,
                     ) {
-                        Ok(true) => return Some("effort_change"),
-                        Ok(false) => {}
+                        Ok(Some(reason)) => return Some(reason),
+                        Ok(None) => {}
                         Err(_) => return Some("unknown"),
                     }
                 }

@@ -457,6 +457,10 @@ fn selection(runner: &Runner, harness: &str, picked: &PlanModel) -> RequestSelec
         picked.model.clone(),
     );
     model.variant = picked.variant.clone();
+    model.service_tier = picked
+        .service_tier
+        .and_then(|tier| service_tier::provider_value(tier, &model.provider))
+        .map(str::to_owned);
     RequestSelection::new(harness, model, None)
 }
 

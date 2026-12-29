@@ -1898,6 +1898,79 @@ async fn routed_limits_size_compaction_and_carry_until_the_model_changes() {
 }
 
 #[tokio::test]
+async fn priority_changes_ride_once_in_each_direction_at_the_chosen_level() {
+    use super::rig::{Rig, Shape};
+    use crate::runner::{service_tier::ServiceTier, stand_in, RunRecord};
+    use serde_json::json;
+    for shape in [Shape::Opencode2, Shape::Pi] {
+        let mut rig = Rig::new(shape, shape.turns(1, 1, 1, 10_000_000)).await;
+        rig.mc
+            .unrecorded
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        let f = stand_in::fixture();
+        let owner = stand_in::owner();
+        f.call(
+            &owner,
+            "session.send",
+            json!({"prompt":"start", "send_id":"first",
+            "model":{"provider":"openai", "model":"gpt-5.5", "variant":"high"}}),
+        )
+        .await
+        .unwrap();
+        let mut run = f
+            .runner
+            .store
+            .read(&owner.session_ref().unwrap(), |tx| {
+                Ok(tx.live_runs::<RunRecord>()?.remove(0))
+            })
+            .unwrap();
+        run.lineage = rig.runner.session(&rig.key).unwrap().unwrap().lineage;
+        run.effort_change_cache = Some(true);
+        let save = |rig: &Rig, run: &RunRecord| {
+            rig.runner
+                .store
+                .write(&rig.key, |tx| tx.put_run(&run.run_id, run))
+                .unwrap();
+        };
+        save(&rig, &run);
+        rig.set_up("Frozen system text.", "[]").await;
+        run.requested_tier = ServiceTier::Ultrafast;
+        for (i, chosen) in [ServiceTier::Fast, ServiceTier::Standard]
+            .into_iter()
+            .enumerate()
+        {
+            run.applied_tier = Some(chosen);
+            save(&rig, &run);
+            rig.advance(1);
+            assert_eq!(rig.runner.run_start_asks(&rig.key), Some("tier_change"));
+            rig.step("Frozen system text.", "[]").await;
+            assert_ne!(rig.runner.run_start_asks(&rig.key), Some("tier_change"));
+            rig.step("Frozen system text.", "[]").await;
+            let calls = rig.mc.calls_to("compaction.ride");
+            assert_eq!(calls.len(), i + 1);
+            let params = &calls[i]["params"];
+            assert_eq!(params["causes"], json!(["tier_change"]));
+            assert_eq!(
+                params["conditions"]["model"].get("service_tier"),
+                (i == 0).then_some(&json!("priority"))
+            );
+            if std::env::var_os("THALAMUS_PRIORITY_SAMPLES").is_some() {
+                println!(
+                    "PRIORITY {} {i} {}",
+                    shape.harness(),
+                    json!({"method":"compaction.ride", "params":params})
+                );
+            }
+            if i == 0 {
+                rig.restart();
+                rig.step("Frozen system text.", "[]").await;
+                assert_eq!(rig.mc.calls_to("compaction.ride").len(), 1);
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn effort_change_wire_setup_and_ride_report_the_run_variant() {
     use super::rig::{Rig, Shape};
     use crate::runner::{stand_in, RunRecord};

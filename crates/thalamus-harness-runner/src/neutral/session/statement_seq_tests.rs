@@ -183,11 +183,11 @@ async fn setup_only_advertises_detectable_ride_causes() {
     let recorded = include_str!(
         "../../../../thalamus-harness-module/test-vectors/setup-detects-v1/after.json"
     );
-    // Keep the published sample unchanged; advertising the new cause is the only
+    // Keep the published sample unchanged; advertising the new causes is the only
     // byte difference this runner should add to that Setup.
     let expected = recorded.trim_end().replacen(
         r#""model_change","surface_change""#,
-        r#""model_change","effort_change","surface_change""#,
+        r#""model_change","effort_change","tier_change","surface_change""#,
         1,
     );
     assert_eq!(body, &expected);
@@ -197,6 +197,7 @@ async fn setup_only_advertises_detectable_ride_causes() {
         json!([
             "model_change",
             "effort_change",
+            "tier_change",
             "surface_change",
             "over_limit"
         ])

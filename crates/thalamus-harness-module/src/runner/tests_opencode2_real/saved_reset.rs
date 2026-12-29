@@ -13,18 +13,25 @@ use crate::runner::test_saved_reset_real::{Chat, Turn, PRELUDE, PROMPT};
 use std::time::Duration;
 
 const MODEL: &str = "gpt-5.6-luna";
+const OTHER: &str = "gpt-5.6-other";
 
 fn listed_model() -> Value {
-    json!({"openai": {"id": "openai", "name": "OpenAI", "env": [], "npm": "@ai-sdk/openai",
-        "models": {MODEL: {"id": MODEL, "name": MODEL, "release_date": "2026-07-09",
+    let model = |id: &str| {
+        json!({"id": id, "name": id, "release_date": "2026-07-09",
             "attachment": false, "reasoning": false, "tool_call": true, "temperature": false,
             "limit": {"context": 200_000, "output": 32_000},
-            "modalities": {"input": ["text"], "output": ["text"]}}}}})
+            "modalities": {"input": ["text"], "output": ["text"]}})
+    };
+    json!({"openai": {"id": "openai", "name": "OpenAI", "env": [], "npm": "@ai-sdk/openai",
+        "models": {MODEL: model(MODEL), OTHER: model(OTHER)}}})
 }
 
-/// Runs the turn on a server of its own, and keeps its evidence as `label`. The label is
-/// short because the vault relay's socket path, which has a length limit, holds it.
-async fn turn_on(chat: &Chat, label: &str) -> Turn {
+/// Keep the label short because the vault relay's socket path holds it.
+async fn signed_in(
+    chat: &Chat,
+    label: &str,
+    mc: Option<Arc<crate::runner::test_providers::Mc>>,
+) -> Rig {
     let packages = std::path::PathBuf::from(
         std::env::var_os("THALAMUS_TEST_OPENCODE_AUTH_PACKAGES")
             .expect("THALAMUS_TEST_OPENCODE_AUTH_PACKAGES holds openai-auth's install"),
@@ -56,7 +63,7 @@ async fn turn_on(chat: &Chat, label: &str) -> Turn {
     };
     let rig = Rig::start_configured_host(
         label,
-        None,
+        mc,
         hosts,
         false,
         Some(true),
@@ -95,7 +102,54 @@ async fn turn_on(chat: &Chat, label: &str) -> Turn {
     rig.running.host().restart_server().await.unwrap();
     rig.runner
         .set_routing(crate::routing::Relay::new(chat.routing.clone()));
+    rig
+}
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs real OpenCode, python3 and THALAMUS_TEST_OPENCODE_AUTH_PACKAGES"]
+async fn real_opencode2_chatgpt_priority_changes_take_the_new_view() {
+    let folder = crate::tests::scratch::scratch("oc2-speed-chatgpt");
+    let chat = Chat::for_priority(&folder);
+    let mc = Arc::new(crate::runner::test_providers::Mc::default());
+    let rig = signed_in(&chat, "oc2-speed", Some(mc.clone())).await;
+    let binding = rig.binding("ses_priority0001");
+    let mut managed = plan(&["aft"]);
+    managed["compaction_item"] = json!({"provider":"magic-context","preset":"head"});
+    chat.check_priority(&rig.runner, &binding, &mc, MODEL, managed, false)
+        .await;
+    rig.running.shutdown().await;
+}
+
+async fn change_model(label: &str, refuses: bool) {
+    let folder = crate::tests::scratch::scratch(&format!("{label}-chatgpt"));
+    let chat = Chat::for_models(&folder);
+    let rig = signed_in(&chat, label, None).await;
+    let binding = rig.binding("ses_models0001");
+    chat.check_model_change(
+        &rig.runner,
+        &binding,
+        (MODEL, OTHER),
+        plan(&["aft"]),
+        refuses,
+    )
+    .await;
+    rig.running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs real OpenCode, python3 and THALAMUS_TEST_OPENCODE_AUTH_PACKAGES"]
+async fn real_opencode2_chatgpt_asks_for_an_account_with_a_newly_picked_model() {
+    change_model("oc2-models", false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs real OpenCode, python3 and THALAMUS_TEST_OPENCODE_AUTH_PACKAGES"]
+async fn real_opencode2_chatgpt_asks_again_when_a_picked_model_is_refused() {
+    change_model("oc2-refuse", true).await;
+}
+
+async fn turn_on(chat: &Chat, label: &str) -> Turn {
+    let rig = signed_in(chat, label, None).await;
     let binding = rig.binding("ses_savedreset01");
     let send = json!({"send_id": "saved-reset", "prompt": PROMPT,
         "model": {"provider": "openai", "model": MODEL}, "plan": plan(&["aft"])});

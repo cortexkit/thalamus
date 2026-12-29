@@ -2409,16 +2409,17 @@ impl Runner {
             // Proven only where Setup lists `cache_expired`.
             cache_expired: facts.detects_cache_expiry && self.cache_expired(session_ref, now),
             model: &facts.model,
-            // On restart retain the comparison for effort on the same model. The
-            // usual model/surface comparison still uses the in-memory request.
-            previous_model: last.as_ref().map(|last| &last.model).or_else(|| {
-                previous_selection
-                    .filter(|previous| {
-                        previous.model.provider == selection.model.provider
-                            && previous.model.model == selection.model.model
-                    })
-                    .map(|previous| &previous.model)
-            }),
+            // A refused trial restores the durable selection, but the in-memory
+            // request still describes the refused model and priority. After a
+            // restart compare only effort and priority on the same model.
+            previous_model: previous_selection
+                .filter(|previous| {
+                    last.is_some()
+                        || (previous.model.provider == selection.model.provider
+                            && previous.model.model == selection.model.model)
+                })
+                .map(|previous| &previous.model)
+                .or_else(|| last.as_ref().map(|last| &last.model)),
             thinking_modes: previous_selection
                 .and_then(|previous| previous.thinking.zip(selection.thinking)),
             effort_change_cache,

@@ -391,6 +391,58 @@ fn asked_provider(router: &Scripted) -> String {
 }
 
 #[tokio::test]
+async fn service_tier_for_a_compacted_head_is_known_before_the_plugin_plans_history() {
+    use cortexkit_role_llm_runner::service_tier::ServiceTier;
+    for (chosen, expected) in [
+        (Some("fast"), ServiceTier::Fast),
+        (None, ServiceTier::Standard),
+    ] {
+        let f = super::super::stand_in::fixture();
+        f.runner.set_service_tier_for_test(true);
+        f.host
+            .compaction
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let mc = Arc::new(crate::runner::test_providers::Mc::default());
+        crate::runner::test_providers::attach_to_runner(&f.runner, &f.store, &mc);
+        let binding = super::super::stand_in::owner();
+        let session = binding.session_ref().unwrap();
+        let router = Arc::new(Scripted::default());
+        *router.capabilities.lock().unwrap() = Some(["service_tier".to_owned()].into());
+        let account = json!({"account_id":"selected","credential_id":"key","method":"chatgpt","provider":"openai"});
+        let mut answer = json!({"account":account});
+        if let Some(chosen) = chosen {
+            answer["service_tier_chosen"] = json!(chosen);
+        }
+        router.answers.lock().unwrap().push_back(Ok(answer));
+        f.runner.set_routing(Relay::new(router.clone()));
+        let mut plan = crate::runner::tests::worker_plan();
+        plan["compaction_item"] = json!({"provider":"magic-context","preset":"head"});
+        plan["model"] = json!({"provider":"openai","model":"gpt-5.5","service_tier":"ultrafast"});
+        f.call(
+            &binding,
+            "session.send",
+            json!({"send_id":"head", "prompt":"answer", "plan":plan}),
+        )
+        .await
+        .unwrap();
+        f.handover_finished(&session).await;
+        f.observe(&session).await;
+        let run = f
+            .runner
+            .store
+            .read(&session, |tx| Ok(tx.live_runs::<RunRecord>()?.remove(0)))
+            .unwrap();
+        assert_eq!(run.applied_tier, Some(expected));
+        let reply = f.runner.route_account_reply(&session, &json!({"op":"account_for","provider":"openai","model":"gpt-5.5","request_id":"ask","refusals":true,"candidates":{"accounts":[account]}})).await;
+        assert_eq!(reply["choice"]["account_id"], "selected", "{reply}");
+        assert_eq!(reply["service_tier_chosen"].as_str(), chosen);
+        let asked = router.asked.lock().unwrap();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0]["service_tier"], "ultrafast");
+    }
+}
+
+#[tokio::test]
 async fn service_tier_routing_sends_the_request_only_when_declared_and_applies_the_choice() {
     use cortexkit_role_llm_runner::service_tier::ServiceTier;
 

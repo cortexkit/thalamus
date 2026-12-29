@@ -4588,7 +4588,12 @@ impl Runner {
             return Ok(false);
         }
         let decision = send.route_decision_id.as_deref();
-        if decision.is_none() && !send.refuses_limit {
+        // A plugin can reuse the previous request before it asks for an account.
+        // Resolve an optional speed first: routing can choose a lower level, and
+        // the compaction provider needs the outgoing level, not the preference.
+        let needs_priority = session.compaction.is_some()
+            && !super::service_tier::starting(send, session).is_standard();
+        if decision.is_none() && !send.refuses_limit && !needs_priority {
             return Ok(true);
         }
         let ready = |stored: &SendRecord| {
@@ -4625,7 +4630,7 @@ impl Runner {
                 guard,
                 session,
                 &run,
-                send.model.as_ref(),
+                run.model.as_ref().or(send.model.as_ref()),
                 decision,
             )
             .await?

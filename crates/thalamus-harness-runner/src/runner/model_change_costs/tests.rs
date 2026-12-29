@@ -269,6 +269,24 @@ async fn same_selection_costs_nothing_and_yields_a_basis_for_its_run() {
 }
 
 #[tokio::test]
+async fn priority_alone_costs_the_cache_but_keeps_reasoning() {
+    let rig = Rig::start(host::OPENCODE2).await;
+    rig.update_run(|run| run.effort_change_cache = Some(true));
+    let mut model = picked(OLD, "low");
+    model["service_tier"] = json!("fast");
+    let reply = rig
+        .f
+        .call(&rig.owner, OP, json!({"model":model}))
+        .await
+        .unwrap();
+    assert_eq!(reply["ask"], true, "{reply}");
+    for when in ["next_step", "next_run"] {
+        assert!(has(&reply, when, CACHE_LOST), "{reply}");
+        assert!(!has(&reply, when, REASONING_LOST));
+    }
+}
+
+#[tokio::test]
 async fn an_effort_only_change_follows_the_frozen_ride_fact() {
     let rig = Rig::start(host::OPENCODE2).await;
     for keeps in [Some(true), Some(false), None] {

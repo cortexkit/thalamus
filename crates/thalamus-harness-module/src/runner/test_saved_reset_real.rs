@@ -269,6 +269,389 @@ fn usage_limit(resets_at: u64) -> Value {
 }
 
 impl Chat {
+    /// Keep a single account and vary only the speed chosen by routing.
+    pub(crate) fn for_priority(folder: &Path) -> Self {
+        let chat = Self::start(folder);
+        *chat.routing.capabilities.lock().unwrap() = Some(["service_tier".to_owned()].into());
+        for fast in [true, true, false, false, false, true, true, true] {
+            chat.will_answer(move || {
+                let mut answer = json!({"account": {"account_id": ACCOUNT, "credential_id": CREDENTIAL, "method":"chatgpt", "provider":"openai"}});
+                if fast {
+                    answer["service_tier_chosen"] = json!("fast");
+                }
+                Ok(answer)
+            });
+        }
+        chat
+    }
+
+    /// Use the real sign-in plugin and inspect the requests received by the
+    /// provider, not the picker or the plugin's account answers. A returned
+    /// view must already be in the first request with the changed priority.
+    pub(crate) async fn check_priority(
+        &self,
+        runner: &crate::runner::Runner,
+        binding: &crate::runner::Binding,
+        mc: &crate::runner::test_providers::Mc,
+        model: &str,
+        plan: Value,
+        adopted: bool,
+    ) {
+        use cortexkit_role_compaction::read::Role;
+        use cortexkit_role_compaction::view::{Edit, EditOp, InsertAt, InsertedMessage, View};
+        let call = async |method: &str, params: Value| {
+            let body = json!({"method":method,"params":params}).to_string();
+            let reply = Box::pin(runner.dispatch(binding, body.as_bytes())).await?;
+            Ok::<Value, crate::runner::Refusal>(serde_json::from_str(&reply).unwrap())
+        };
+        runner.set_service_tier_for_test(true);
+        runner.set_mid_run_model(true);
+        for (i, (tier, fast, rides)) in [
+            ("standard", false, 0),
+            ("fast", true, 1),
+            ("fast", true, 1),
+            ("standard", false, 2),
+            ("fast", false, 2),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let next = match i {
+                1 => Some(1),
+                3 => Some(2),
+                _ => None,
+            };
+            *mc.ride_view.lock().unwrap() = next.map(|v| {
+                let insert = EditOp::Insert {
+                    at: InsertAt::Start,
+                    message: InsertedMessage::new(
+                        "head",
+                        Role::User,
+                        vec![format!("VIEW_ON_PRIORITY_{v}")],
+                    ),
+                };
+                json!(View::seal(v, vec![Edit::new(v, insert)]))
+            });
+            let prompt = format!("PRIORITY_PROBE_{i}");
+            let mut send = json!({"prompt":prompt,"send_id":format!("priority-{i}"),
+                "model":{"provider":"openai","model":model},"service_tier":tier});
+            if !adopted && i == 0 {
+                send["plan"] = plan.clone();
+            }
+            let until = tokio::time::Instant::now() + Duration::from_secs(60);
+            let run = loop {
+                let answer = call("session.send", send.clone()).await;
+                match &answer {
+                    Ok(sent) if sent["run_id"].is_string() => break sent["run_id"].clone(),
+                    Err(error) if error.code != "transient" => panic!("{error:?}"),
+                    _ => assert!(tokio::time::Instant::now() < until, "{answer:?}"),
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            };
+            let statuses =
+                Turn::follow(async || call("run.status", json!({"run_id":run})).await.unwrap())
+                    .await;
+            assert_eq!(
+                statuses.last().unwrap().1["state"],
+                "completed",
+                "{statuses:?}"
+            );
+            let captures = self.requests();
+            let main: Vec<_> = captures.iter().filter(|r| r.outcome != "side").collect();
+            assert_eq!(main.len(), i + 1, "unexpected number of provider requests");
+            let body: Value = serde_json::from_str(&main[i].text).unwrap();
+            assert!(main[i].text.contains(&prompt));
+            assert_eq!(
+                body["service_tier"].as_str(),
+                fast.then_some("priority"),
+                "request {i}"
+            );
+            let calls = mc.calls_to("compaction.ride");
+            assert_eq!(calls.len(), rides, "request {i}: {calls:?}");
+            if let Some(v) = next {
+                let params = &calls.last().unwrap()["params"];
+                assert_eq!(params["causes"], json!(["tier_change"]));
+                assert_eq!(
+                    params["conditions"]["model"].get("service_tier"),
+                    fast.then_some(&json!("priority"))
+                );
+                assert_eq!(
+                    main[i]
+                        .text
+                        .matches(&format!("VIEW_ON_PRIORITY_{v}"))
+                        .count(),
+                    1,
+                    "request {i}, expected view {v}; ride {params}"
+                );
+                eprintln!("PRIORITY_RIDE {i} {params}");
+            }
+        }
+        // Hold the answer until a Fast selection is ready. The tool result
+        // then starts the first Fast request, and the next turn stays Fast.
+        let standard = json!({"provider":"openai", "model":model});
+        let fast = json!({"provider":"openai", "model":model, "service_tier":"fast"});
+        let refresh = |generation: u64, selection: &Value| {
+            let mut plan = plan.clone();
+            plan["model"] = selection.clone();
+            json!({"generation":generation, "policy":"on_history_rebuild", "plan":plan})
+        };
+        call("session.refresh", refresh(1, &standard))
+            .await
+            .unwrap();
+        let send = async |id: &str| {
+            let params = json!({"send_id":id,"prompt":id});
+            let until = tokio::time::Instant::now() + Duration::from_secs(60);
+            loop {
+                let sent = call("session.send", params.clone()).await.unwrap();
+                if sent["run_id"].is_string() {
+                    break sent["run_id"].clone();
+                }
+                assert!(tokio::time::Instant::now() < until, "{sent}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        let run = send("PRIORITY_PROBE_MID").await;
+        let until = tokio::time::Instant::now() + Duration::from_secs(60);
+        while !self.requests().iter().any(|r| r.outcome == "tool_call") {
+            assert!(
+                tokio::time::Instant::now() < until,
+                "the held request never arrived"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let costs = call("session.model_change_costs", json!({"model":fast}))
+            .await
+            .unwrap();
+        assert_eq!(costs["ask"], true, "{costs}");
+        let mut pick = refresh(2, &fast);
+        pick["model_from"] = json!("next_step");
+        pick["model_basis"] = costs["basis"].clone();
+        call("session.refresh", pick).await.unwrap();
+        let reference = binding.session_ref().unwrap();
+        while !runner
+            .run_models(&reference)
+            .unwrap()
+            .is_some_and(|m| m.offered.is_some())
+        {
+            assert!(tokio::time::Instant::now() < until, "no Fast offer");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let marker = InsertedMessage::new("head", Role::User, vec!["VIEW_ON_PRIORITY_MID".into()]);
+        *mc.ride_view.lock().unwrap() = Some(json!(View::seal(
+            3,
+            vec![Edit::new(
+                3,
+                EditOp::Insert {
+                    at: InsertAt::Start,
+                    message: marker
+                }
+            )]
+        )));
+        curl(&[
+            "-X",
+            "POST",
+            &format!("http://127.0.0.1:{}/release-tool", self.port),
+        ]);
+        let completed = async |id: Value| {
+            let statuses =
+                Turn::follow(async || call("run.status", json!({"run_id":id})).await.unwrap())
+                    .await;
+            assert_eq!(
+                statuses.last().unwrap().1["state"],
+                "completed",
+                "{statuses:?}"
+            );
+        };
+        completed(run).await;
+        *mc.ride_view.lock().unwrap() = None;
+        completed(send("PRIORITY_PROBE_NEXT").await).await;
+        let captures = self.requests();
+        let main: Vec<_> = captures.iter().filter(|r| r.outcome != "side").collect();
+        for (i, request) in main.iter().enumerate() {
+            let body: Value = serde_json::from_str(&request.text).unwrap();
+            eprintln!(
+                "wire {i} {} {} {} {}",
+                request.at_ms, request.transport, request.connection, body["service_tier"]
+            );
+        }
+        for (i, ask) in self.routing.account_requests().iter().enumerate() {
+            eprintln!(
+                "ask {i} {} {} {}",
+                ask["model"], ask["mode"], ask["service_tier"]
+            );
+        }
+        eprintln!(
+            "replies {:?}",
+            self.answers
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(at, v)| (*at, &v["service_tier_chosen"]))
+                .collect::<Vec<_>>()
+        );
+        eprintln!(
+            "questions {:?}",
+            self.plugin_rows("question")
+                .iter()
+                .map(|q| (&q["modelId"], &q["step"]))
+                .collect::<Vec<_>>()
+        );
+        for (request, speed) in
+            main[5..]
+                .iter()
+                .zip([None, Some("priority"), Some("priority"), Some("priority")])
+        {
+            let body: Value = serde_json::from_str(&request.text).unwrap();
+            assert_eq!(body["service_tier"].as_str(), speed);
+        }
+        assert_eq!(main.len(), 9);
+        assert_eq!(main[6].text.matches("VIEW_ON_PRIORITY_MID").count(), 1);
+        if !adopted {
+            // OpenCode's plugin keeps the account for the turn: it asks once per turn, once
+            // more when the speed changes, and not at the step that changes nothing. It
+            // opens a new connection when the speed changes, and only then.
+            let questions = self.plugin_rows("question");
+            assert_eq!(questions.len(), 8, "{questions:?}");
+            for question in &questions {
+                assert_eq!(question["step"], "main", "{question}");
+            }
+            assert_ne!(main[6].connection, main[5].connection);
+            for request in &main[7..] {
+                assert_eq!(request.connection, main[6].connection, "a new connection");
+            }
+        }
+        let calls = mc.calls_to("compaction.ride");
+        assert_eq!(calls.len(), 3, "{calls:?}");
+        let params = &calls[2]["params"];
+        assert_eq!(params["causes"], json!(["tier_change"]));
+        eprintln!("PRIORITY_RIDE mid {params}");
+    }
+
+    /// Every question gets the same account.
+    pub(crate) fn for_models(folder: &Path) -> Self {
+        let chat = Self::start(folder);
+        for _ in 0..6 {
+            chat.will_answer(|| {
+                Ok(
+                    json!({"account": {"account_id": ACCOUNT, "credential_id": CREDENTIAL,
+                    "method": "chatgpt", "provider": "openai"}}),
+                )
+            });
+        }
+        chat
+    }
+
+    /// Another model picked while the turn's first answer is under way: the plugin asks for
+    /// an account with the new model before its first request, and again with the earlier
+    /// one when ChatGPT refuses the new model.
+    pub(crate) async fn check_model_change(
+        &self,
+        runner: &crate::runner::Runner,
+        binding: &crate::runner::Binding,
+        (first, other): (&str, &str),
+        plan: Value,
+        refuses: bool,
+    ) {
+        let call = async |method: &str, params: Value| {
+            let body = json!({"method":method,"params":params}).to_string();
+            let reply = Box::pin(runner.dispatch(binding, body.as_bytes())).await?;
+            Ok::<Value, crate::runner::Refusal>(serde_json::from_str(&reply).unwrap())
+        };
+        let post = |path: &str| {
+            curl(&[
+                "-X",
+                "POST",
+                &format!("http://127.0.0.1:{}{path}", self.port),
+            ]);
+        };
+        runner.set_mid_run_model(true);
+        if refuses {
+            post("/refuse-other");
+        }
+        let on = |model: &str| {
+            let mut plan = plan.clone();
+            plan["model"] = json!({"provider": "openai", "model": model});
+            plan
+        };
+        let send = json!({"send_id": "models", "prompt": "PRIORITY_PROBE_MID", "plan": on(first)});
+        let until = tokio::time::Instant::now() + Duration::from_secs(90);
+        let run = loop {
+            let answer = call("session.send", send.clone()).await;
+            match &answer {
+                Ok(sent) if sent["run_id"].is_string() => break sent["run_id"].clone(),
+                Err(error) if error.code != "transient" => panic!("{error:?}"),
+                _ => assert!(tokio::time::Instant::now() < until, "{answer:?}"),
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        };
+        while !self.requests().iter().any(|r| r.outcome == "tool_call") {
+            assert!(
+                tokio::time::Instant::now() < until,
+                "the first request never arrived"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let next = json!({"provider": "openai", "model": other});
+        let costs = call("session.model_change_costs", json!({"model": next}))
+            .await
+            .unwrap();
+        call(
+            "session.refresh",
+            json!({"generation": 1, "plan": on(other), "policy": "on_history_rebuild",
+                "model_from": "next_step", "model_basis": costs["basis"]}),
+        )
+        .await
+        .unwrap();
+        let reference = binding.session_ref().unwrap();
+        while !runner
+            .run_models(&reference)
+            .unwrap()
+            .is_some_and(|models| models.offered.is_some())
+        {
+            assert!(tokio::time::Instant::now() < until, "no offer: {costs}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        post("/release-tool");
+        let statuses =
+            Turn::follow(async || call("run.status", json!({"run_id": run})).await.unwrap()).await;
+        let received = self.requests();
+        let main: Vec<_> = received.iter().filter(|r| r.outcome != "side").collect();
+        for request in &main {
+            let model = serde_json::from_str::<Value>(&request.text).unwrap()["model"].clone();
+            eprintln!(
+                "wire {model} {} connection {}",
+                request.outcome, request.connection
+            );
+        }
+        let questions = self.plugin_rows("question");
+        for question in &questions {
+            eprintln!("question {question}");
+        }
+        assert_eq!(
+            statuses.last().unwrap().1["state"],
+            "completed",
+            "{statuses:?}"
+        );
+        let sent: Vec<Value> = main
+            .iter()
+            .map(|r| serde_json::from_str::<Value>(&r.text).unwrap()["model"].clone())
+            .collect();
+        let asked: Vec<&Value> = questions
+            .iter()
+            .map(|question| &question["modelId"])
+            .collect();
+        if refuses {
+            assert_eq!(sent, [first, other, first, first]);
+            assert_eq!(asked, [first, other, first]);
+        } else {
+            assert_eq!(sent, [first, other, other]);
+            assert_eq!(asked, [first, other]);
+        }
+        for question in &questions {
+            assert_eq!(question["step"], "main", "{question}");
+        }
+    }
+
     /// `folder` is empty and the test's own.
     fn start(folder: &Path) -> Self {
         std::fs::create_dir_all(folder).unwrap();

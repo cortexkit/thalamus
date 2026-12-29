@@ -264,5 +264,37 @@ fn a_proven_expiry_rides_cache_expired() {
 fn a_tier_alone_is_not_a_model_change() {
     let opus = model("claude-opus-5-5");
     let priority = model("claude-opus-5-5").with_service_tier("priority");
-    assert_eq!(ride(&warm(&priority, &opus)), None);
+    let standard = opus.clone().with_service_tier("standard");
+    for default in [&opus, &standard] {
+        assert_eq!(
+            ride(&warm(&priority, default)).unwrap().causes,
+            [RideCause::TierChange]
+        );
+        assert_eq!(
+            ride(&warm(default, &priority)).unwrap().causes,
+            [RideCause::TierChange]
+        );
+        assert_eq!(ride(&warm(default, &opus)), None);
+    }
+    assert_eq!(ride(&warm(&priority, &priority)), None);
+    let other = model("another");
+    assert_eq!(
+        ride(&warm(&other, &priority)).unwrap().causes,
+        [RideCause::ModelChange, RideCause::TierChange]
+    );
+    let mut high = priority.clone();
+    high.variant = Some("high".into());
+    assert_eq!(
+        ride(&warm(&high, &opus)).unwrap().causes,
+        [RideCause::EffortChange, RideCause::TierChange]
+    );
+    assert_eq!(
+        ride(&Before {
+            effort_change_cache: Some(true),
+            ..warm(&high, &opus)
+        })
+        .unwrap()
+        .causes,
+        [RideCause::TierChange]
+    );
 }
