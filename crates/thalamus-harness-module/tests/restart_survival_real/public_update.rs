@@ -1,7 +1,8 @@
 //! The update from the last public version. That version's own program writes the chats, the
-//! settings and the store, and this build goes on with them. `THALAMUS_TEST_PUBLIC_MODULE` names
-//! the program as it was published, and `THALAMUS_TEST_PUBLIC_TREE` a checkout of its tag, for the
-//! plugins it loads into its hosts.
+//! settings and the store, and this build goes on with them. Then the public version goes on with
+//! what this build left, as after `ck upgrade --undo`, and this build once more.
+//! `THALAMUS_TEST_PUBLIC_MODULE` names the program as it was published, and
+//! `THALAMUS_TEST_PUBLIC_TREE` a checkout of its tag, for the plugins it loads into its hosts.
 use super::held_hosts::{active, hosted_pi, release_model};
 use super::staging_cases::config;
 use super::*;
@@ -85,6 +86,49 @@ async fn turn(rig: &Rig, mock: &Mock, harness: &str, session: &str, name: &str) 
     assert_eq!(status["state"], "completed", "{harness} {name}: {status}");
 }
 
+fn copy(from: &Path, to: &Path) {
+    let from = std::fs::File::open(from).unwrap();
+    thalamus_harness::test_support::write_executable(to, from).unwrap();
+}
+
+/// Puts `program` in the module's place, with a configuration that names the plugins of `tree`.
+async fn replace(rig: &mut Rig, way: Way, program: &Path, tree: &Path) {
+    let place = |rig: &Rig| {
+        let next = rig.root.join("bin/next");
+        copy(program, &next);
+        std::fs::rename(&next, &rig.module_exe).unwrap();
+        // The release's own configuration names the plugin that comes with it.
+        let file = rig.root.join("harness.json");
+        let mut harness: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        name_plugins(&mut harness, tree);
+        std::fs::write(&file, harness.to_string()).unwrap();
+    };
+    match way {
+        Way::WhileTheServiceRuns => {
+            let module = rig.module().await;
+            let mut control = rig.control().await;
+            let stop = json!({"op": "supervisor.stop_for_update", "module_id": MODULE_ID,
+                "within_ms": 1_800_000});
+            request_within(&mut control, 1, stop, Duration::from_secs(300))
+                .await
+                .unwrap();
+            let deadline = Instant::now() + MODULE_START;
+            while !proven_gone(&module) {
+                assert!(Instant::now() < deadline, "{}", logs(&rig.root));
+                sleep(Duration::from_millis(50)).await;
+            }
+            place(rig);
+            rig.set_enabled(true).await;
+            rig.wait_for_module_hello().await;
+        }
+        Way::WithTheService => {
+            rig.stop_daemon().await;
+            place(rig);
+            rig.restart_daemon().await;
+        }
+    }
+}
+
 async fn update(way: Way) {
     let public = staged("THALAMUS_TEST_PUBLIC_MODULE", PROGRAM);
     let tree = staged("THALAMUS_TEST_PUBLIC_TREE", TREE);
@@ -95,10 +139,6 @@ async fn update(way: Way) {
         .tempdir_in("/tmp")
         .unwrap();
     let old = root.path().join("ckdev-thalamus-harness-public");
-    let copy = |from: &Path, to: &Path| {
-        let from = std::fs::File::open(from).unwrap();
-        thalamus_harness::test_support::write_executable(to, from).unwrap();
-    };
     copy(&public, &old);
     let mut configuration = config(&mock);
     configuration["pi"] = pi_config()["pi"].clone();
@@ -134,40 +174,7 @@ async fn update(way: Way) {
         open.push(run);
     }
 
-    let replace = |rig: &Rig| {
-        let next = rig.root.join("bin/next");
-        copy(&new, &next);
-        std::fs::rename(&next, &rig.module_exe).unwrap();
-        // The release's own configuration names the plugin that comes with it.
-        let file = rig.root.join("harness.json");
-        let mut harness: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-        name_plugins(&mut harness, &repo());
-        std::fs::write(&file, harness.to_string()).unwrap();
-    };
-    match way {
-        Way::WhileTheServiceRuns => {
-            let module = rig.module().await;
-            let mut control = rig.control().await;
-            let stop = json!({"op": "supervisor.stop_for_update", "module_id": MODULE_ID,
-                "within_ms": 1_800_000});
-            request_within(&mut control, 1, stop, Duration::from_secs(300))
-                .await
-                .unwrap();
-            let deadline = Instant::now() + MODULE_START;
-            while !proven_gone(&module) {
-                assert!(Instant::now() < deadline, "{}", logs(&rig.root));
-                sleep(Duration::from_millis(50)).await;
-            }
-            replace(&rig);
-            rig.set_enabled(true).await;
-            rig.wait_for_module_hello().await;
-        }
-        Way::WithTheService => {
-            rig.stop_daemon().await;
-            replace(&rig);
-            rig.restart_daemon().await;
-        }
-    }
+    replace(&mut rig, way, &new, &repo()).await;
 
     // This chat is alone in its folder: no hook call of a turn at work has told the new program
     // that the plugin is loaded there, so it has to find that out from the kept server.
@@ -203,6 +210,28 @@ async fn update(way: Way) {
             assert_eq!(words.matches(once).count(), 1, "{harness} {once}: {words}");
         }
         eprintln!("PUBLIC_UPDATE {way:?} {harness}: {words}");
+    }
+
+    for (step, program, tree) in [("undone", &old, tree), ("updated-again", &new, repo())] {
+        let mut left = Vec::new();
+        for (harness, session) in chats {
+            left.push(told(&rig, harness, session).await);
+        }
+        replace(&mut rig, way, program, &tree).await;
+        for ((harness, session), left) in chats.iter().zip(left) {
+            turn(&rig, &mock, harness, session, step).await;
+            let now = told(&rig, harness, session).await;
+            assert_eq!(
+                now[..left.len()],
+                left[..],
+                "{harness}'s messages are {step}"
+            );
+            assert!(now.len() > left.len(), "{harness} {step}");
+            eprintln!(
+                "PUBLIC_UPDATE {way:?} {harness} {step}: {} messages",
+                now.len()
+            );
+        }
     }
     let health = rig.health().await.unwrap();
     eprintln!("PUBLIC_UPDATE {way:?} health: {health}");
