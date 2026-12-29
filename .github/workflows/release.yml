@@ -24,7 +24,7 @@ concurrency:
   cancel-in-progress: ${{ github.ref_type == 'branch' }}
 
 env:
-  # A version has all five targets. A rehearsal can leave out Windows, whose native test
+  # A version has all six targets. A rehearsal can leave out Windows, whose native test
   # suite takes the longest.
   THALAMUS_PUBLISH_WINDOWS: ${{ github.event_name == 'push' || inputs.windows == true }}
   # The oldest CortexKit core whose settings and update steps this module works with.
@@ -126,9 +126,13 @@ jobs:
       - name: Check the native runner platform
         run: |
           case "$RELEASE_TARGET:$RUNNER_OS:$RUNNER_ARCH" in
-            darwin-arm64:macOS:ARM64|linux-x64:Linux:X64|linux-arm64:Linux:ARM64|windows-x64:Windows:X64|windows-arm64:Windows:ARM64) ;;
+            darwin-arm64:macOS:ARM64|darwin-x64:macOS:X64|linux-x64:Linux:X64|linux-arm64:Linux:ARM64|windows-x64:Windows:X64|windows-arm64:Windows:ARM64) ;;
             *) echo "::error::$RELEASE_TARGET cannot build natively on $RUNNER_OS $RUNNER_ARCH"; exit 1 ;;
           esac
+
+      - name: Install the Intel macOS Rust target
+        if: matrix.target == 'darwin-x64'
+        run: rustup target add x86_64-apple-darwin
 
       - name: Install pinned Linux release tools
         if: runner.os == 'Linux'
@@ -153,6 +157,21 @@ jobs:
         env:
           RELEASE_BUILD_DIR: ${{ steps.shipping.outputs.directory }}
         run: bash scripts/release/check-glibc.sh "$RELEASE_BUILD_DIR"
+
+      - name: Check macOS links only to system libraries
+        if: runner.os == 'macOS'
+        env:
+          RELEASE_BUILD_DIR: ${{ steps.shipping.outputs.directory }}
+        run: |
+          otool -L "$RELEASE_BUILD_DIR/ck-thalamus-harness" | awk '
+            NR == 1 { next }
+            { print }
+            $1 !~ /^\/(usr\/lib|System)\// {
+              print "::error::Non-system macOS library: " $1
+              bad = 1
+            }
+            END { exit (bad || NR < 2) }
+          '
 
       # The same manifest, target, glibc floor and linker as release-build.sh. The Wasm
       # module in the host files holds only libraries the program links too, so they are
@@ -201,7 +220,7 @@ jobs:
       - name: Build, sign and notarize the macOS app
         if: runner.os == 'macOS'
         id: macos-app
-        uses: &macos-module-app cortexkit/commons/.github/actions/macos-module-app@2a49da2d650073a1203fb91aca8564516220c415
+        uses: &macos-module-app cortexkit/commons/.github/actions/macos-module-app@7496e7d39c2d47b0b9532eefeb94333fb994ec15
         with:
           mode: build
           module-id: thalamus-harness
@@ -294,8 +313,8 @@ jobs:
       - name: Check the native runner platform
         run: |
           case "$RELEASE_TARGET:$RUNNER_OS:$RUNNER_ARCH" in
-            darwin-arm64:macOS:ARM64|linux-x64:Linux:X64|linux-arm64:Linux:ARM64|windows-x64:Windows:X64|windows-arm64:Windows:ARM64) ;;
-            *) echo "::error::$RELEASE_TARGET cannot build natively on $RUNNER_OS $RUNNER_ARCH"; exit 1 ;;
+            darwin-arm64:macOS:ARM64|darwin-x64:macOS:X64|linux-x64:Linux:X64|linux-arm64:Linux:ARM64|windows-x64:Windows:X64|windows-arm64:Windows:ARM64) ;;
+            *) echo "::error::$RELEASE_TARGET cannot test natively on $RUNNER_OS $RUNNER_ARCH"; exit 1 ;;
           esac
 
       # An unoptimized test keeps more on its thread's stack on Windows than the 2 MiB that
@@ -414,10 +433,11 @@ jobs:
 
       - name: Check that the files are whole and of this commit
         run: |
+          targets=$(python3 scripts/release/assets.py matrix true | jq --raw-output '.include[].target')
           cd release-assets
-          for target in darwin-arm64 linux-x64 linux-arm64 windows-x64 windows-arm64; do
+          while IFS= read -r target; do
             sha256sum --check "ck-thalamus-harness-$target.zip.sha256"
-          done
+          done <<< "$targets"
           sha256sum --check module-thalamus-harness.md.sha256
           [[ $(jq --raw-output '.binaries["ck-thalamus-harness"].reports' release-manifest.json) == "$RELEASE_REVISION" ]]
           { echo '```'; cat ./*.zip.sha256; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

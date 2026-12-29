@@ -626,11 +626,11 @@ pub(crate) fn accepted_artifacts(
     platform: &str,
 ) -> &'static [(&'static str, &'static str)] {
     match (harness, platform) {
-        (Harness::ClaudeCode, "darwin-arm64" | "linux-x64" | "linux-arm64") => {
+        (Harness::ClaudeCode, "darwin-arm64" | "darwin-x64" | "linux-x64" | "linux-arm64") => {
             &[("tgz", "package/claude")]
         }
         (Harness::ClaudeCode, "win32-x64" | "win32-arm64") => &[("tgz", "package/claude.exe")],
-        (Harness::Antigravity, "darwin-arm64" | "linux-x64" | "linux-arm64") => {
+        (Harness::Antigravity, "darwin-arm64" | "darwin-x64" | "linux-x64" | "linux-arm64") => {
             &[("tar.gz", "antigravity")]
         }
         // Google's own releases are zips, the ones for the ACP registry bare programs.
@@ -641,7 +641,7 @@ pub(crate) fn accepted_artifacts(
             ("zip", "antigravity.exe"),
             ("file", "cli_windows_arm64.exe"),
         ],
-        (Harness::OpenCode, "darwin-arm64" | "linux-x64" | "linux-arm64") => {
+        (Harness::OpenCode, "darwin-arm64" | "darwin-x64" | "linux-x64" | "linux-arm64") => {
             &[("tgz", "package/bin/opencode")]
         }
         (Harness::OpenCode, "win32-x64" | "win32-arm64") => &[("tgz", "package/bin/opencode.exe")],

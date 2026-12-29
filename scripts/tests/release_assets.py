@@ -21,10 +21,11 @@ from scripts.release import assets, check_windows_pe
 BINARY = "ck-thalamus-harness"
 VERSION = "0.1.0"
 MACOS = "darwin-arm64"
+INTEL_MACOS = "darwin-x64"
 APP = "Agent Foundational Toolkit.app"
 APP_BINARY = f"{APP}/Contents/MacOS/{BINARY}"
 APP_NOTICES = f"{APP}/Contents/Resources/THIRD-PARTY-NOTICES.md"
-UNIX_TARGETS = [MACOS, "linux-x64", "linux-arm64"]
+UNIX_TARGETS = [MACOS, INTEL_MACOS, "linux-x64", "linux-arm64"]
 WINDOWS_TARGETS = ["windows-x64", "windows-arm64"]
 WASM = "opencode2-plugin/thalamus/vendor/compaction-view/compaction_view.wasm"
 PE_OPTIONAL = 0x98
@@ -166,7 +167,7 @@ print({reported!r})
                                        notices=listed))
         return self.built / f"{BINARY}-{target}.zip"
 
-    def app_zip(self, defect=None):
+    def app_zip(self, defect=None, *, target=MACOS):
         version = f"{BINARY} {VERSION} (commit {self.revision})"
         if defect == "wrong commit":
             version = f"{BINARY} {VERSION} (commit {'b' * 40})"
@@ -201,7 +202,7 @@ print({version!r})
         if defect == "wrong app":
             entries = [(name.replace(APP, "Wrong.app"), data, mode) for name, data, mode in entries]
         self.built.mkdir(exist_ok=True)
-        archive = self.built / f"{BINARY}-{MACOS}.zip"
+        archive = self.built / f"{BINARY}-{target}.zip"
         with ZipFile(archive, "w") as zipped:
             for name, data, mode in entries:
                 entry = ZipInfo(name)
@@ -220,7 +221,7 @@ print({version!r})
 
     def make_inventory(self, targets):
         for target in targets:
-            archive = self.app_zip() if target == MACOS else self.pack(target)
+            archive = self.app_zip(target=target) if target in (MACOS, INTEL_MACOS) else self.pack(target)
             archive.with_suffix(".zip.sha256").write_text(self.sidecar(archive))
 
     def assemble(self, *, publish_windows=False):
@@ -255,13 +256,21 @@ print({version!r})
         self.assertEqual(archive.with_suffix(".zip.sha256").read_text(), self.sidecar(archive))
 
     def test_macos_zip_runs_the_program_from_its_app(self):
-        archive = self.app_zip()
-        sidecar = archive.with_suffix(".zip.sha256")
-        sidecar.write_text(self.sidecar(archive))
-        with patch.object(assets, "probe_host_files") as host_probe:
-            self.verify(MACOS)
-        host_probe.assert_not_called()
-        self.assertEqual(sidecar.read_text(), self.sidecar(archive))
+        for target in (MACOS, INTEL_MACOS):
+            with self.subTest(target=target):
+                archive = self.app_zip(target=target)
+                sidecar = archive.with_suffix(".zip.sha256")
+                sidecar.write_text(self.sidecar(archive))
+                with patch.object(assets, "probe_host_files") as host_probe:
+                    self.verify(target)
+                host_probe.assert_not_called()
+                self.assertEqual(sidecar.read_text(), self.sidecar(archive))
+
+    def test_macos_targets_use_the_shared_packager(self):
+        for target in (MACOS, INTEL_MACOS):
+            with self.subTest(target=target):
+                with self.assertRaisesRegex(ValueError, "built by the macos-module-app action"):
+                    self.pack(target)
 
     def test_macos_verification_refuses_wrong_revision_or_checksum(self):
         archive = self.app_zip("wrong commit")
@@ -335,6 +344,25 @@ print({version!r})
     def test_matrix_names_the_rust_target_of_every_archive(self):
         self.assertEqual(assets.TRIPLES.keys(), assets.RUNNERS.keys())
 
+    def test_intel_macos_matrix_uses_the_native_runner_and_rust_target(self):
+        for publish_windows in (False, True):
+            with self.subTest(publish_windows=publish_windows):
+                matrix = json.loads(subprocess.check_output([
+                    sys.executable, "scripts/release/assets.py", "matrix", str(publish_windows).lower(),
+                ], cwd=assets.ROOT))
+                self.assertIn({"target": "darwin-x64", "runner": "macos-15-intel",
+                               "triple": "x86_64-apple-darwin"}, matrix["include"])
+
+    def test_assembly_waits_for_the_intel_macos_zip_and_sidecar(self):
+        self.make_inventory([MACOS, "linux-x64", "linux-arm64"])
+        with self.assertRaisesRegex(ValueError, r"missing .*darwin-x64\.zip.*darwin-x64\.zip\.sha256"):
+            self.assemble()
+        self.assertFalse(self.output.exists())
+        self.app_zip(target=INTEL_MACOS)
+        with self.assertRaisesRegex(ValueError, r"missing .*darwin-x64\.zip\.sha256"):
+            self.assemble()
+        self.assertFalse(self.output.exists())
+
     def test_windows_is_withheld_and_manifest_retains_installer_format(self):
         self.assertEqual(assets.targets(False), UNIX_TARGETS)
         self.make_inventory(UNIX_TARGETS)
@@ -366,7 +394,7 @@ print({version!r})
         self.assertEqual(json.loads((self.output / "release-manifest.json").read_text()),
                          {"binaries": {BINARY: {"reports": self.revision}}, "requires_core": "1.2.3",
                           "stores": self.stores, "formats": self.formats, "restore": self.restore})
-        self.assertEqual(len(list(self.output.glob("*.zip"))), 5)
+        self.assertEqual(len(list(self.output.glob("*.zip"))), 6)
         for target in WINDOWS_TARGETS:
             with ZipFile(self.output / f"{BINARY}-{target}.zip") as archive:
                 self.assertIn(f"{BINARY}.exe", archive.namelist())

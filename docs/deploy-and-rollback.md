@@ -18,12 +18,15 @@ rigs stop the runner or its host supervisor. Each supported target runs its nati
 tests in a job beside its build, and the version's files count only when both are
 green. On Linux, x86-64 and arm64 each build on their own
 architecture with pinned cargo-zigbuild and Zig, targeting glibc 2.28. Before
-packaging, the workflow rejects binaries that require a newer glibc. On macOS,
-the shared `macos-module-app` action signs `Agent Foundational Toolkit.app` (`io.cortexkit.code-tools`)
+packaging, the workflow rejects binaries that require a newer glibc. macOS packages build
+on their own architecture; the Intel runner is `macos-15-intel`. The build refuses links
+to libraries outside `/usr/lib` and `/System`, including Homebrew libraries.
+The shared `macos-module-app` action signs `Agent Foundational Toolkit.app` (`io.cortexkit.code-tools`)
 with a Developer ID Application certificate, the hardened runtime and no
 entitlements. It notarizes the app, staples the ticket and checks the finished ZIP.
 The workflow checks third-party notices and runs the extracted executable on every
-target. It loads the separately packaged host code on Linux and Windows. Each ZIP
+target. The Intel macOS ZIP must start on `macos-15-intel` before assembly. The workflow
+loads the separately packaged host code on Linux and Windows. Each ZIP
 has a SHA-256 sidecar. The installer reads `release-manifest.json`, whose `requires_core`
 comes from `THALAMUS_REQUIRES_CORE` in the Release workflow's top-level `env`.
 The workflow also attaches the module's page for the documentation site,
@@ -31,7 +34,7 @@ The workflow also attaches the module's page for the documentation site,
 name `module-thalamus-harness.md` with its own SHA-256 sidecar.
 
 A version is built once. Push its commit to the branch `release/v<version>`: the workflow
-builds, signs and tests the final files of all five targets and keeps them for 30 days as
+builds, signs and tests the final files of all six targets and keeps them for 30 days as
 the run's `release-assets`. Install and try exactly those files. Then land the commit on
 `main` and push the tag `v<version>` on it. The tag builds nothing. It takes the files of
 the newest green run of that branch for the same commit, checks them against their
@@ -52,7 +55,8 @@ if configuring a loader, copy it from the plugin's nested `loader/` folder
 (`opencode2-plugin/thalamus/loader/` or `pi-extension/thalamus/loader/`) to the
 configured loader path. No `node_modules` or test data ships in the ZIP.
 
-`ck-thalamus-harness-darwin-arm64.zip` contains only `Agent Foundational Toolkit.app`. Its executable
+The macOS ZIPs (`ck-thalamus-harness-darwin-arm64.zip` for Apple silicon and
+`ck-thalamus-harness-darwin-x64.zip` for Intel) each contain only `Agent Foundational Toolkit.app`. Its executable
 is at `Agent Foundational Toolkit.app/Contents/MacOS/ck-thalamus-harness` and its notices at
 `Agent Foundational Toolkit.app/Contents/Resources/THIRD-PARTY-NOTICES.md`. The executable carries
 the three host trees and writes them out for automatically managed hosts when needed.
@@ -64,9 +68,13 @@ including `ck-harness` for the `ck harness` command, can be a symbolic link into
 To rehearse without publishing, manually dispatch the workflow. To publish,
 use a `v<crate version>` tag on a commit that landed on the default branch (`main`) and passed push
 CI. The workflow uploads a draft, checks the uploaded bytes against its assets,
-then publishes. A tag builds and publishes all five targets. A run started by hand
+then publishes. A tag publishes the six targets built by the release branch. A run started by hand
 publishes nothing, and builds and tests both Windows targets only with its `windows`
 choice on.
+
+The Intel macOS release also needs a public signed harness version list that offers
+the Intel Antigravity artifact so the fresh-install test can pass. Publishing the
+module package does not enable Intel installs in CortexKit Setup.
 
 ## 1. Build
 

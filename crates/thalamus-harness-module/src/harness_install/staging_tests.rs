@@ -218,6 +218,10 @@ fn header(platform: ArtifactPlatform) -> Vec<u8> {
             bytes[..8].copy_from_slice(b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01");
             bytes[12] = 2;
         }
+        DarwinX64 => {
+            bytes[..8].copy_from_slice(b"\xcf\xfa\xed\xfe\x07\x00\x00\x01");
+            bytes[12] = 2;
+        }
         Win32X64 | Win32Arm64 => {
             bytes[..2].copy_from_slice(b"MZ");
             bytes[60] = 64;
@@ -246,10 +250,17 @@ struct Case {
 impl Case {
     fn platform(&self) -> ArtifactPlatform {
         use ArtifactPlatform::*;
-        [LinuxX64, LinuxArm64, DarwinArm64, Win32X64, Win32Arm64]
-            .into_iter()
-            .find(|p| p.as_str() == self.platform)
-            .unwrap()
+        [
+            LinuxX64,
+            LinuxArm64,
+            DarwinArm64,
+            DarwinX64,
+            Win32X64,
+            Win32Arm64,
+        ]
+        .into_iter()
+        .find(|p| p.as_str() == self.platform)
+        .unwrap()
     }
 
     fn harness(&self) -> Harness {
@@ -335,7 +346,7 @@ async fn artifact_staging_signed_archives_and_bare_files_cover_each_platform() {
         "../../tests/fixtures/harness-install/platform-artifacts.json"
     ))
     .unwrap();
-    assert_eq!(cases.len(), 10);
+    assert_eq!(cases.len(), 12);
     let mut listed = BTreeMap::<String, BTreeMap<String, Value>>::new();
     let mut digests = BTreeSet::new();
     let mut pending = Vec::new();
@@ -400,6 +411,21 @@ async fn artifact_staging_signed_archives_and_bare_files_cover_each_platform() {
             raw
         );
         job.abort().unwrap();
+    }
+}
+
+#[test]
+fn macos_artifact_headers_reject_the_other_cpu() {
+    use ArtifactPlatform::{DarwinArm64, DarwinX64};
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("executable");
+    for (actual, wrong) in [(DarwinX64, DarwinArm64), (DarwinArm64, DarwinX64)] {
+        fs::write(&path, header(actual)).unwrap();
+        actual.check_entry(&path).unwrap();
+        fail(
+            wrong.check_entry(&path),
+            &format!("executable header does not match {}", wrong.as_str()),
+        );
     }
 }
 

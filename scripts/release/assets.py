@@ -24,6 +24,7 @@ ROOT = Path(__file__).resolve().parents[2]
 BINARY = "ck-thalamus-harness"
 RUNNERS = {
     "darwin-arm64": "macos-latest",
+    "darwin-x64": "macos-15-intel",
     "linux-x64": "ubuntu-24.04",
     "linux-arm64": "ubuntu-24.04-arm",
     "windows-x64": "windows-latest",
@@ -32,11 +33,13 @@ RUNNERS = {
 # The Rust target each archive is built for, as the third-party notices name it.
 TRIPLES = {
     "darwin-arm64": "aarch64-apple-darwin",
+    "darwin-x64": "x86_64-apple-darwin",
     "linux-x64": "x86_64-unknown-linux-gnu",
     "linux-arm64": "aarch64-unknown-linux-gnu",
     "windows-x64": "x86_64-pc-windows-msvc",
     "windows-arm64": "aarch64-pc-windows-msvc",
 }
+MACOS_TARGETS = {"darwin-arm64", "darwin-x64"}
 # The license texts of everything in the archive, written by the shared
 # `third-party-notices` action before packaging and checked by it afterwards.
 NOTICES = "THIRD-PARTY-NOTICES.md"
@@ -110,7 +113,7 @@ def host_files(revision):
 
 
 def pack(args):
-    if args.target == "darwin-arm64":
+    if args.target in MACOS_TARGETS:
         raise ValueError("macOS release ZIPs are built by the macos-module-app action")
     name = member_name(args.target)
     files = host_files(args.revision)
@@ -147,7 +150,7 @@ def checksum(archive):
 
 
 def archive_members(archive, target, files):
-    if target == "darwin-arm64":
+    if target in MACOS_TARGETS:
         return macos_members(archive)
     binary = member_name(target)
     expected = {binary, NOTICES, *files}
@@ -244,7 +247,7 @@ def probe_host_files(scratch):
 
 def verify_target(args):
     validate_revision(args.revision)
-    macos = args.target == "darwin-arm64"
+    macos = args.target in MACOS_TARGETS
     files = [] if macos else host_files(args.revision)
     path = archive_path(args.directory, args.target)
     sidecar = path.with_suffix(".zip.sha256")
@@ -282,7 +285,7 @@ def core_floor():
 
 def assemble(args):
     validate_revision(args.revision)
-    files = host_files(args.revision) if any(target != "darwin-arm64" for target in args.targets) else []
+    files = host_files(args.revision) if any(target not in MACOS_TARGETS for target in args.targets) else []
     floor = core_floor()
     archives = {target: archive_path(args.directory, target) for target in args.targets}
     expected = {name for path in archives.values() for name in (path.name, f"{path.name}.sha256")}

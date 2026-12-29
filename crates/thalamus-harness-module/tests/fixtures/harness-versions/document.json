@@ -40,6 +40,7 @@
           "label": "verified",
           "artifacts": {
             "darwin-arm64": {"url":"http://127.0.0.1/agy-mac.tar.gz","kind":"tar.gz","sha256":"3333333333333333333333333333333333333333333333333333333333333333","entry":"antigravity"},
+            "darwin-x64": {"url":"http://127.0.0.1/agy-intel-mac.tar.gz","kind":"tar.gz","sha256":"3333333333333333333333333333333333333333333333333333333333333333","entry":"antigravity"},
             "linux-x64": {"url":"http://127.0.0.1/agy.tar.gz","kind":"tar.gz","sha256":"3333333333333333333333333333333333333333333333333333333333333333","entry":"antigravity"},
             "linux-arm64": {"url":"http://127.0.0.1/agy-linux-arm.tar.gz","kind":"tar.gz","sha256":"3333333333333333333333333333333333333333333333333333333333333333","entry":"antigravity"},
             "win32-x64": {"url":"http://127.0.0.1/agy-win.exe","kind":"file","sha256":"3333333333333333333333333333333333333333333333333333333333333333","entry":"cli_windows_x64.exe"},

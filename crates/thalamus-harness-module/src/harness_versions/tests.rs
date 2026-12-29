@@ -270,6 +270,7 @@ fn eligible_defaults_use_the_literal_platform_artifact_matrix_not_the_url() {
     let document = Document::parse(FIXTURE).unwrap();
     for (platform, claude_entry, agy_kind, agy_entry) in [
         ("darwin-arm64", "package/claude", "tar.gz", "antigravity"),
+        ("darwin-x64", "package/claude", "tar.gz", "antigravity"),
         ("linux-x64", "package/claude", "tar.gz", "antigravity"),
         ("linux-arm64", "package/claude", "tar.gz", "antigravity"),
         (
@@ -326,14 +327,37 @@ fn eligible_defaults_use_the_literal_platform_artifact_matrix_not_the_url() {
             refusal
         );
     }
-    for platform in ["darwin-x64", "freebsd-x64"] {
-        assert_eq!(
-            document
-                .eligible_default(ClaudeCode, platform, now)
-                .unwrap_err(),
-            DefaultRefusal::UnsupportedPlatform
-        );
-    }
+    assert_eq!(
+        document
+            .eligible_default(ClaudeCode, "freebsd-x64", now)
+            .unwrap_err(),
+        DefaultRefusal::UnsupportedPlatform
+    );
+}
+
+#[test]
+fn a_signed_list_can_name_a_future_antigravity_platform() {
+    let mut value = json_fixture();
+    value["seq"] = json!(2);
+    let artifacts = &mut value["harnesses"]["antigravity"]["versions"][0]["artifacts"];
+    artifacts["freebsd-x64"] = artifacts["linux-x64"].clone();
+    let signed = list_tests::envelope(&value.to_string());
+    let (dir, trust, now) = (
+        list_tests::data_dir(),
+        list_tests::active(),
+        list_tests::now(),
+    );
+    let mut list = list_tests::boot(dir.path(), &trust);
+    list.accept(&signed, Some(&trust), now).unwrap();
+
+    assert!(list
+        .eligible_default(Harness::Antigravity, "linux-x64", Some(&trust), now)
+        .is_ok());
+    assert_eq!(
+        list.eligible_default(Harness::Antigravity, "freebsd-x64", Some(&trust), now)
+            .unwrap_err(),
+        DefaultRefusal::UnsupportedPlatform
+    );
 }
 
 #[test]
@@ -444,6 +468,10 @@ fn update_availability_distinguishes_strictly_newer_from_false_and_absent() {
     );
     assert_eq!(
         document.update_available(ClaudeCode, "darwin-x64", Some("2.1.9"), now),
+        Some(true)
+    );
+    assert_eq!(
+        document.update_available(ClaudeCode, "freebsd-x64", Some("2.1.9"), now),
         None
     );
 }
@@ -511,7 +539,7 @@ fn opencode_list(versions: &[&str]) -> Value {
             let (unix, windows) = ("package/bin/opencode", "package/bin/opencode.exe");
             json!({"version": version, "label": "verified", "min_level": 2,
             "artifacts": {
-                "darwin-arm64": artifact(unix), "linux-x64": artifact(unix),
+                "darwin-arm64": artifact(unix), "darwin-x64": artifact(unix), "linux-x64": artifact(unix),
                 "linux-arm64": artifact(unix), "win32-x64": artifact(windows),
                 "win32-arm64": artifact(windows),
             },
@@ -532,6 +560,7 @@ fn an_opencode_entry_offers_the_program_with_its_sign_in_plugins() {
     let document = parse_changed(&opencode_list(&["2.6.7"])).unwrap();
     for (platform, entry) in [
         ("darwin-arm64", "package/bin/opencode"),
+        ("darwin-x64", "package/bin/opencode"),
         ("linux-x64", "package/bin/opencode"),
         ("linux-arm64", "package/bin/opencode"),
         ("win32-x64", "package/bin/opencode.exe"),
@@ -552,7 +581,7 @@ fn an_opencode_entry_offers_the_program_with_its_sign_in_plugins() {
     }
     assert_eq!(
         document
-            .eligible_default(Harness::OpenCode, "darwin-x64", now)
+            .eligible_default(Harness::OpenCode, "freebsd-x64", now)
             .unwrap_err(),
         DefaultRefusal::UnsupportedPlatform
     );
@@ -926,6 +955,7 @@ fn the_next_list_is_offered_whole() {
     let list = Document::parse(&std::fs::read_to_string(file).unwrap()).unwrap();
     let platforms = [
         "darwin-arm64",
+        "darwin-x64",
         "linux-x64",
         "linux-arm64",
         "win32-x64",

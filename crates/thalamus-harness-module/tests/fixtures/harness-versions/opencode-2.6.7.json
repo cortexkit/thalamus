@@ -13,6 +13,13 @@
             "bytes": 113754522,
             "entry": "package/bin/opencode"
           },
+          "darwin-x64": {
+            "url": "https://registry.npmjs.org/@opencode/cli-darwin-x64/-/cli-darwin-x64-2.6.7.tgz",
+            "kind": "tgz",
+            "sha256": "4e0bee2af3853ca4541ec154398deb5174846bde99f14c5359fe73430ddbeb32",
+            "bytes": 114002153,
+            "entry": "package/bin/opencode"
+          },
           "linux-x64": {
             "url": "https://registry.npmjs.org/@opencode/cli-linux-x64/-/cli-linux-x64-2.6.7.tgz",
             "kind": "tgz",

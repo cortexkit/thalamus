@@ -15,6 +15,7 @@ pub enum ArtifactPlatform {
     LinuxX64,
     LinuxArm64,
     DarwinArm64,
+    DarwinX64,
     Win32X64,
     Win32Arm64,
 }
@@ -25,6 +26,7 @@ impl ArtifactPlatform {
             ("linux", "x86_64") => Some(Self::LinuxX64),
             ("linux", "aarch64") => Some(Self::LinuxArm64),
             ("macos", "aarch64") => Some(Self::DarwinArm64),
+            ("macos", "x86_64") => Some(Self::DarwinX64),
             ("windows", "x86_64") => Some(Self::Win32X64),
             ("windows", "aarch64") => Some(Self::Win32Arm64),
             _ => None,
@@ -36,6 +38,7 @@ impl ArtifactPlatform {
             Self::LinuxX64 => "linux-x64",
             Self::LinuxArm64 => "linux-arm64",
             Self::DarwinArm64 => "darwin-arm64",
+            Self::DarwinX64 => "darwin-x64",
             Self::Win32X64 => "win32-x64",
             Self::Win32Arm64 => "win32-arm64",
         }
@@ -70,9 +73,14 @@ impl ArtifactPlatform {
                         && u32_at(&header, 20) == 1
                         && u16_at(&header, 52) == 64
                 }
-                Self::DarwinArm64 => {
+                Self::DarwinArm64 | Self::DarwinX64 => {
+                    let cpu = if self == Self::DarwinX64 {
+                        0x0100_0007
+                    } else {
+                        0x0100_000c
+                    };
                     u32_at(&header, 0) == 0xfeed_facf
-                        && u32_at(&header, 4) == 0x0100_000c
+                        && u32_at(&header, 4) == cpu
                         && u32_at(&header, 12) == 2
                 }
                 Self::Win32X64 | Self::Win32Arm64 => {

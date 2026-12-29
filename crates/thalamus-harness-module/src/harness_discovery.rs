@@ -812,6 +812,7 @@ mod tests {
         // executable architecture doesn't change its search name or location.
         for (target, platform) in [
             ("darwin-arm64", SearchPlatform::Unix),
+            ("darwin-x64", SearchPlatform::Unix),
             ("win32-x64", SearchPlatform::Windows),
             ("win32-arm64", SearchPlatform::Windows),
             ("linux-x64", SearchPlatform::Unix),
@@ -907,8 +908,8 @@ mod tests {
                 path_dirs[1].join("pi"),
                 home.join(".local/bin/pi"),
                 home.join(".pi/agent/bin/pi"),
-                shared_dirs[0].join("pi"),
-                shared_dirs[1].join("pi"),
+                PathBuf::from("/opt/homebrew/bin/pi"),
+                PathBuf::from("/usr/local/bin/pi"),
                 shared_dirs[2].join("pi"),
                 home.join(".npm-global/bin/pi"),
                 home.join(".volta/tools/image/packages/@earendil-works/pi-coding-agent/bin/pi"),

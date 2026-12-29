@@ -90,10 +90,18 @@ case "$platform" in
     suffix=.exe
     ;;
   *)
-    host=$(rustc -vV | sed -n 's/^host: //p')
-    CARGO_TARGET_DIR=target cargo build --locked --release --no-default-features \
-      --config "target.$host.rustflags=[${rust_flags%,}]" \
-      -p thalamus-harness-module --bin ck-thalamus-harness
+    if [[ "$platform" == Darwin && ${RELEASE_TARGET:-} == darwin-x64 ]]; then
+      target=x86_64-apple-darwin
+      CARGO_TARGET_DIR=target cargo build --locked --release --target "$target" --no-default-features \
+        --config "target.$target.rustflags=[${rust_flags%,}]" \
+        -p thalamus-harness-module --bin ck-thalamus-harness
+      build_dir="target/$target/release"
+    else
+      host=$(rustc -vV | sed -n 's/^host: //p')
+      CARGO_TARGET_DIR=target cargo build --locked --release --no-default-features \
+        --config "target.$host.rustflags=[${rust_flags%,}]" \
+        -p thalamus-harness-module --bin ck-thalamus-harness
+    fi
     ;;
 esac
 require_clean_source
@@ -101,6 +109,9 @@ require_clean_source
 built="$build_dir/ck-thalamus-harness$suffix"
 if [[ "$suffix" == .exe ]]; then
   python scripts/release/check_windows_pe.py "$RELEASE_TARGET" "$built"
+fi
+if [[ "$platform" == Darwin && ${RELEASE_TARGET:-} == darwin-x64 ]]; then
+  [[ $(lipo -archs "$built") == x86_64 ]] || die "expected only x86_64 in $built"
 fi
 check_release_binaries "$build_dir"
 for folder in "${build_folders[@]}"; do
