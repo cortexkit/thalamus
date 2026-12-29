@@ -4234,7 +4234,10 @@ impl Runner {
         if !listed && !session.eligible {
             return (Next::Gone, false);
         }
-        let display = if self.block_order_on(&session.harness) {
+        // A switch keeps its source frozen for undo. Retention can still release
+        // that copy, but display and upload expiry cannot write to it.
+        let moving = self.moves(session_ref).is_some();
+        let display = if !moving && self.block_order_on(&session.harness) {
             match self.expire_ordered_display(session_ref, self.now()) {
                 Ok(at) => Next::At(at),
                 Err(error) => {
@@ -4255,7 +4258,7 @@ impl Runner {
         if matches!(uploads_due, Ok((_, true))) {
             self.found_upload_copies(session_ref);
         }
-        if matches!(uploads_due, Ok((true, _))) {
+        if !moving && matches!(uploads_due, Ok((true, _))) {
             // A send holds its gate across the gap between checking file references and
             // committing them, even if it has to release the session's mutation lock.
             if let Ok(_send) = self.send_mutex(session_ref).try_lock_owned() {
@@ -4318,6 +4321,19 @@ impl Runner {
             // deleted up to a minute after Astrocyte allows it is deleted as surely. A
             // step that gets further writes the session, which brings the next try sooner.
             return (Next::At(Some(self.now().saturating_add(UNTIMED_MS))), false);
+        }
+        if moving {
+            // A write or the periodic backstop revisits the chat after a thaw.
+            // In particular, an idle host cannot be parked during the move.
+            if self.now().saturating_sub(session.last_activity)
+                >= WINDOW_KEPT_IDLE.as_millis() as u64
+            {
+                self.let_go_of_window(session_ref, &session).await;
+            }
+            let due = deadline
+                .map(|at| self.expiry_visit(session_ref, at))
+                .filter(|at| *at > self.now());
+            return (Next::At(due), false);
         }
         if self.recovery_ready(session_ref).is_err() {
             stats.reason("now/recovery");

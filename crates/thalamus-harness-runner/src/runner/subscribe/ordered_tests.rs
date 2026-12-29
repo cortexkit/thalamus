@@ -1527,6 +1527,27 @@ async fn block_order_terminal_run_waits_for_display_or_the_backstop() {
             Ok(())
         })
         .unwrap();
+    // A harness switch may leave this copy frozen past the display deadline.
+    // It must not stay on the active sweep list trying a forbidden write.
+    let freeze = f
+        .runner
+        .store
+        .cuts
+        .gate
+        .reserve("moving", &[&reference])
+        .unwrap_or_else(|_| panic!("the finished chat must be free to move"));
+    f.clock
+        .fetch_add(60_000, std::sync::atomic::Ordering::SeqCst);
+    for _ in 0..3 {
+        f.runner.sweep().await;
+    }
+    {
+        let sets = f.runner.sweep_sets.lock().unwrap();
+        assert!(sets.visits.contains_key(&reference));
+        assert!(!sets.active.contains(&reference));
+    }
+    assert_eq!(f.runner.block_order_display_end_timeouts(), 0);
+    drop(freeze);
     let _guard = f.runner.lock(&reference).await;
     assert_eq!(
         f.runner
