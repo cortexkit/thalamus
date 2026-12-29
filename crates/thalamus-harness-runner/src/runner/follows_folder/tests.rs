@@ -632,6 +632,77 @@ async fn follows_folder_checks_queued_send_at_its_own_run_boundary_not_during_th
 }
 
 #[tokio::test]
+async fn follows_folder_parked_chat_does_not_retry_the_missing_folder() {
+    for (delivery, from_app) in [
+        (json!("queue"), false),
+        (json!(["idle_start"]), false),
+        (json!(["steer", "idle_start"]), false),
+        (json!(["idle_start"]), true),
+    ] {
+        let f = fixture();
+        f.runner.set_follows_folder(true);
+        let root = tempfile::tempdir().unwrap();
+        let old = root.path().join("old");
+        let new = root.path().join("new");
+        std::fs::create_dir(&old).unwrap();
+        let mut route = owner();
+        route.set_folder(&old);
+        let reference = route.session_ref().unwrap();
+        let daemon = service(&f, &route);
+        let mut first = send("first input", "first");
+        if from_app {
+            first["plan"] = crate::runner::tests::worker_plan();
+            first["plan"]["senders"] = json!([{"module":"sender","idle_start":true}]);
+        }
+        f.call(&route, "session.send", first).await.unwrap();
+        f.handover_finished(&reference).await;
+        f.host.answer(&f.host.only(), "first answer");
+        f.observe(&reference).await;
+        let mut chat = f.runner.session(&reference).unwrap().unwrap();
+        std::fs::rename(&old, &new).unwrap();
+        f.runner
+            .relaunch_failed(&reference, &mut chat, "project_root_missing", None)
+            .unwrap();
+        if from_app {
+            // While the project is moving, the owner withdraws the folder.
+            // The first app message can precede the owner's next read.
+            let stamp = route.stamp.as_mut().unwrap();
+            stamp.scope_epoch += 1;
+            stamp.workdir = None;
+            f.call(&route, "session.head", json!({})).await.unwrap();
+        }
+        route.set_folder(&new);
+        route.stamp.as_mut().unwrap().scope_epoch += 1;
+        *daemon.answer.lock().unwrap() = Ok(Described {
+            live: route.stamp.clone(),
+            owner_synced: true,
+            owner_configured: true,
+            gone: false,
+        });
+        let mut next = send("next input", "next");
+        next["delivery"] = delivery.clone();
+        let mut app = crate::runner::stand_in::binding_as("sender");
+        app.identity.session.clone_from(&route.identity.session);
+        app.stamp = None;
+        let sender = if from_app { &app } else { &route };
+        let response = f.call(sender, "session.send", next).await.unwrap();
+        f.handover_finished(&reference).await;
+        assert_eq!(
+            f.host.delivery_offers.load(Ordering::SeqCst),
+            2,
+            "{delivery}: {response}"
+        );
+        let launches = f.host.launches.lock().unwrap();
+        assert_eq!(launches.len(), 2, "{delivery}: {response}");
+        assert_eq!(
+            launches[1].project_root,
+            new.to_str().unwrap(),
+            "{delivery}: {response}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn follows_folder_starts_in_the_new_folder_even_while_the_old_one_exists() {
     let f = fixture();
     f.runner.set_follows_folder(true);

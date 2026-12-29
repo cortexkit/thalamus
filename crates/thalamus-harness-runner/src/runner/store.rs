@@ -689,9 +689,8 @@ fn decode<T: DeserializeOwned>(text: &str) -> rusqlite::Result<T> {
 pub(crate) mod user_commands;
 
 impl<'a> Tx<'a> {
-    /// A handle on a transaction the store did not open: the removals journal's replay,
-    /// which runs while the store is being opened. It queues no events and admits
-    /// nothing to the high-water clocks, which are not open yet.
+    /// A handle on a transaction the runner did not open. At startup a restore
+    /// can end stale work and append events before the high-water clocks open.
     pub fn detached(tx: &'a Transaction<'a>, session_ref: &'a str) -> Self {
         Tx {
             launch_commits: None,
@@ -1684,11 +1683,28 @@ impl Tx<'_> {
     }
 
     fn next_event_batch(&self) -> rusqlite::Result<i64> {
-        self.tx
+        let last = self
+            .tx
             .prepare_cached(
-                "SELECT COALESCE(MAX(wal_seq),0)+1 FROM harness_runner_event WHERE session_ref=?1",
+                "SELECT COALESCE(MAX(wal_seq),0) FROM harness_runner_event WHERE session_ref=?1",
             )?
-            .query_row([self.session_ref], |r| r.get(0))
+            .query_row([self.session_ref], |r| read_u64(r, 0))?;
+        let family = crate::high_water::EVENT_LOG.name;
+        let floor = match self.high_water {
+            Some(handle) => handle.floor(family),
+            // Restore installs its floor before settling the incoming queue.
+            None if thalamus_harness::high_water::exists(self.tx, "high_water_floor")? => self
+                .tx
+                .query_row(
+                    "SELECT floor FROM high_water_floor WHERE family=?1",
+                    [family],
+                    |row| read_u64(row, 0),
+                )
+                .optional()?
+                .unwrap_or(0),
+            None => 0,
+        };
+        crate::high_water::next_batch_after(last.max(floor))
     }
 
     fn has_event_anchor(&self) -> bool {
@@ -1802,19 +1818,24 @@ impl Tx<'_> {
         if !self.events.iter().any(runs) {
             return Ok(Vec::new());
         }
+        if self
+            .events
+            .iter()
+            .skip(thalamus_high_water::EVENTS_PER_WRITE as usize)
+            .any(runs)
+        {
+            return Err(rusqlite::Error::ToSqlConversionFailure(
+                "turn event position exceeds one batch".into(),
+            ));
+        }
         let Some(session) = self.session::<super::SessionRecord>()? else {
             return Ok(Vec::new());
         };
-        let log_seq: i64 = self
-            .tx
-            .prepare_cached(
-                "SELECT COALESCE(MAX(wal_seq),0)+1 FROM harness_runner_event WHERE session_ref=?1",
-            )?
-            .query_row([self.session_ref], |r| r.get(0))?;
+        let log_seq = self.next_event_batch()?;
         Ok(super::turn_events::notices(
             &session,
             &self.events,
-            u64::try_from(log_seq).unwrap_or(0),
+            log_seq as u64,
             crate::now().0,
             |id| match self.run_state(id) {
                 Ok(run) => run,

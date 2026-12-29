@@ -23,6 +23,15 @@ pub const EVENT_LOG: thalamus_high_water::Family = thalamus_high_water::Family {
     unbounded: thalamus_high_water::Unbounded::WallClock,
 };
 
+pub(crate) fn next_batch_after(last: u64) -> rusqlite::Result<i64> {
+    if last >= thalamus_high_water::MAX_EVENT_BATCH {
+        return Err(rusqlite::Error::ToSqlConversionFailure(
+            "turn event sequence exhausted".into(),
+        ));
+    }
+    sql_i64(last + 1)
+}
+
 /// Render confirmations reserve a restore-safe sequence just like notices.
 /// The session record survives window replacement; a scrub raises its sequence
 /// above confirmations that a restored database may have forgotten.
@@ -123,10 +132,15 @@ fn repair_counters(
     let mut highest = 0;
     let mut highest_render = 0;
     if exists(tx, "harness_runner_session")? {
-        // The restore check needs only each session's lineage counters, so it reads just those
-        // fields. It never loads a transcript, even from an old development record that
-        // still carries one.
-        let mut q = tx.prepare("SELECT session_ref,json_extract(record,'$.lineage_no'),json_extract(record,'$.lineage_generation'),json_extract(record,'$.history_version') FROM harness_runner_session")?;
+        // Read counters only. Include chats we keep unchanged: a turn notice's
+        // key contains the batch number but nothing to distinguish two restores.
+        let mut q = tx.prepare(
+            "SELECT session_ref,json_extract(record,'$.lineage_no'),
+                    json_extract(record,'$.lineage_generation'),json_extract(record,'$.history_version'),
+                    (SELECT COALESCE(MAX(wal_seq),0) FROM harness_runner_event AS e
+                     WHERE e.session_ref=s.session_ref)
+             FROM harness_runner_session AS s",
+        )?;
         let rows = q
             .query_map([], |r| {
                 Ok((
@@ -134,10 +148,13 @@ fn repair_counters(
                     read_optional_u64(r, 1)?.unwrap_or(0),
                     read_optional_u64(r, 2)?.unwrap_or(0),
                     read_optional_u64(r, 3)?.unwrap_or(0),
+                    read_u64(r, 4)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        for (session, lineage_no, lineage_generation, history_version) in rows {
+        let highest_batch = rows.iter().map(|r| r.4).max().unwrap_or(0);
+        let floor = scrub.lift_floor(tx, EVENT_LOG.name, highest_batch)?;
+        for (session, lineage_no, lineage_generation, history_version, last_batch) in rows {
             let rendered: u64 = tx.query_row("SELECT COALESCE(json_extract(record,'$.render_seq'),0) FROM harness_runner_session WHERE session_ref=?1", [&session], |row| read_u64(row, 0))?;
             highest_render = highest_render.max(rendered);
             highest = highest
@@ -160,11 +177,7 @@ fn repair_counters(
             if retired(tx, &session)? {
                 continue;
             }
-            let wal: i64 = tx.query_row(
-                "SELECT COALESCE(MAX(wal_seq),0)+1 FROM harness_runner_event WHERE session_ref=?1",
-                [&session],
-                |r| r.get(0),
-            )?;
+            let wal = next_batch_after(last_batch.max(floor))?;
             tx.execute(
                 "INSERT INTO harness_runner_event VALUES (?1,?2,0,?3)",
                 params![

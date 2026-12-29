@@ -1364,24 +1364,37 @@ impl Runner {
             super::send_clock::mark("catch_up");
         }
         let parked = record.as_ref().is_some_and(SessionRecord::waits_for_wake);
-        if self.follows_folder() && parked && preflight.2.is_none() {
+        if self.follows_folder() && parked {
             let session = record.as_ref().expect("only a recorded chat can be parked");
-            let folder =
-                Box::pin(self.direct_workdir(&session_ref, &mut _guard, Some(binding), session))
-                    .await;
-            match folder {
-                Ok(Some(placed)) => record = Some(*placed),
-                Ok(None) => {}
-                Err(refusal) => {
-                    return Err(self.keep_folder_refusal(
-                        &session_ref,
-                        &send_id,
-                        &fields,
-                        refusal,
-                    )?)
+            // Waking the program in a missing folder would fail the send before
+            // the queue could check the folder and pass the prompt to the program.
+            // A queued message behind a running turn must not move that turn.
+            if preflight.2.is_none()
+                || (can_start_run(preflight.2.as_ref())
+                    && self.send_run_boundary(&session_ref, session)?.idle)
+            {
+                let folder = Box::pin(self.direct_workdir(
+                    &session_ref,
+                    &mut _guard,
+                    Some(binding),
+                    session,
+                ))
+                .await;
+                match folder {
+                    Ok(Some(placed)) => record = Some(*placed),
+                    Ok(None) => {}
+                    Err(refusal) => {
+                        return Err(self.keep_folder_refusal(
+                            &session_ref,
+                            &send_id,
+                            &fields,
+                            refusal,
+                        )?)
+                    }
                 }
+                // The queue checks again when it can start the turn.
+                looks.workdir_checked = preflight.2.is_none();
             }
-            looks.workdir_checked = true;
         }
         if catch_up || parked {
             let woken = self.awaken_guarded(&session_ref, &mut _guard).await?;

@@ -133,6 +133,109 @@ fn assert_recovered(f: &Fixture) {
 }
 
 #[tokio::test(start_paused = true)]
+async fn turn_event_numbers_skip_every_batch_the_lost_store_may_have_published() {
+    let mut f = stand_in::fixture();
+    first_turn(&f, None).await;
+    let latest = |f: &Fixture| {
+        f.store
+            .with_read(|db| {
+                db.query_row(
+                    "SELECT MAX(wal_seq) FROM harness_runner_event WHERE session_ref=?1",
+                    [key()],
+                    |row| crate::sqlite_integer::read_u64(row, 0),
+                )
+            })
+            .unwrap()
+    };
+    let before = latest(&f);
+    let high = lose_power(&mut f, None);
+    let family = crate::high_water::EVENT_LOG.name;
+    let lost = high
+        .report()
+        .families
+        .iter()
+        .find(|f| f.family == family)
+        .unwrap()
+        .raise;
+    let last_possible = lost.apply(before);
+    assert!(last_possible > before + 1);
+    assert!(
+        high.floor(family) >= last_possible,
+        "a chat absent from the copy must also skip lost batches"
+    );
+    let next = f
+        .runner
+        .store
+        .write(&key(), |tx| {
+            tx.first_event(json!({"event":"after_recovery"}))
+        })
+        .unwrap();
+    assert!(next > last_possible);
+    assert_eq!(next, latest(&f));
+    let absent = f
+        .runner
+        .store
+        .write("absent", |tx| tx.first_event(json!({"event":"new"})))
+        .unwrap();
+    assert!(absent > last_possible);
+    f.store
+        .with_conn_fenced(|tx| {
+            let mut detached = store::Tx::detached(tx, "incoming");
+            let next = detached.first_event(json!({"event":"settlement"}))?;
+            assert_eq!(next, high.floor(family) + 1);
+            detached.finish_detached()?;
+            let stored = tx.query_row(
+                "SELECT wal_seq FROM harness_runner_event WHERE session_ref='incoming'",
+                [],
+                |row| crate::sqlite_integer::read_u64(row, 0),
+            )?;
+            assert_eq!(stored, next);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn last_turn_number_fits_and_neither_counter_can_wrap() {
+    use thalamus_high_water::{EVENTS_PER_WRITE, MAX_EVENT_BATCH};
+
+    let f = stand_in::fixture();
+    first_turn(&f, None).await;
+    let publisher =
+        crate::session_events::Publisher::open(f.store.clone(), &crate::session_events::Unreported)
+            .unwrap();
+    f.runner.set_step_publisher(publisher.clone());
+    f.runner
+        .store
+        .write(&key(), |tx| {
+            tx.tx.execute(
+                "INSERT INTO harness_runner_event VALUES (?1,?2,0,'{}')",
+                rusqlite::params![key(), crate::sqlite_integer::sql_i64(MAX_EVENT_BATCH - 1)?],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let start_at = |index: u64| {
+        f.runner.store.write(&key(), |tx| {
+            for _ in 0..index {
+                tx.event(json!({"event":"other"}));
+            }
+            tx.event(json!({"event":"run_started", "run_id":"last-turn"}));
+            Ok(())
+        })
+    };
+    assert!(start_at(EVENTS_PER_WRITE).is_err());
+    start_at(EVENTS_PER_WRITE - 1).unwrap();
+    assert!(start_at(0).is_err());
+    let queued = tokio::time::timeout(Duration::from_secs(5), publisher.pending_for_test(1))
+        .await
+        .unwrap();
+    assert_eq!(queued.len(), 1);
+    let notice: Value = serde_json::from_str(&queued[0].body).unwrap();
+    assert_eq!(notice["seq"].as_u64(), Some(u64::MAX));
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_power_loss_starts_no_finished_chat() {
     let mut f = stand_in::fixture();
     first_turn(&f, None).await;

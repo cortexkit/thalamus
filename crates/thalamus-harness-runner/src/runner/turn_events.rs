@@ -9,6 +9,7 @@ use thalamus_harness::contract::{
     AdapterEvent, AdapterEventKind, FactSource, Quality, SessionId, TurnId, TurnOutcome,
 };
 use thalamus_harness::session_events::{self as contract, Observation, SessionBinding};
+use thalamus_high_water::EVENTS_PER_WRITE;
 
 /// Set to `false` while a reader still rejects the new turn-end references as unknown fields.
 const RUN_REFERENCES: bool = true;
@@ -125,10 +126,6 @@ pub fn notices_without_run_records(
 ) -> Vec<Notice> {
     notices_with_references(session, events, log_seq, now_ms, false, |_| None)
 }
-
-/// Positions reserved for one transaction's events in a notice's sequence: a write
-/// queues a handful of events, far fewer than this.
-const EVENTS_PER_WRITE: u64 = 4096;
 
 /// The run whose start or end the turn event `body` tells, from the session's event log, or
 /// from its send records once that log is erased. For a notice that was stored and is read

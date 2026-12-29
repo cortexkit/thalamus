@@ -68,6 +68,11 @@ pub struct Family {
     pub unbounded: Unbounded,
 }
 
+/// A turn notice uses the low twelve bits of its public u64 sequence for
+/// the position in this write. A restore must leave room for every position.
+pub const EVENTS_PER_WRITE: u64 = 4096;
+pub const MAX_EVENT_BATCH: u64 = u64::MAX / EVENTS_PER_WRITE;
+
 /// History-line generations are opaque identities, not prompt text. Gaps are legal;
 /// a small block bounds a crash's skipped generations without writing at every fork.
 pub const LINEAGES: Family = Family {
