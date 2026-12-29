@@ -8,6 +8,8 @@ import type { SessionContext } from "../host.ts";
 import { createModelChanges } from "../model-change.ts";
 import { createSends } from "../sends.ts";
 import { createThalamus } from "../index.ts";
+import { installRouting } from "../routing.ts";
+import type { RoutingAccessor } from "../routing.ts";
 import type { ModuleCall } from "../wire.ts";
 import { fake, offeredEvent } from "./fakes.ts";
 import type { Recorded } from "./fakes.ts";
@@ -107,4 +109,33 @@ test("only the newest request is on trial", async () => {
   await context(NEW);
   assert.deepEqual(await retry("provider.rate-limit"), { retry: false });
   assert.ok(!calls.some((call) => call.path === "/oc2/step/failed"));
+});
+
+test("a sign-in plugin reads the name of the model that this request goes out on", async () => {
+  let answer: object = { account_choice: "old" };
+  const { context, send } = rig(() => answer);
+  installRouting(fake<ModuleCall>(async () => ({})));
+  const accessor = (globalThis as Record<symbol, unknown>)[Symbol.for("cortexkit.routing")] as RoutingAccessor;
+  const choice = () => accessor("ses_1")!.account_choice();
+  await context(OLD);
+  assert.equal(choice(), "old");
+  answer = { account_choice: "new", model_trial: true };
+  await context(NEW);
+  assert.equal(choice(), "new", "known before the transport hooks run");
+  // The pick was taken back while OpenCode prepared the request: it isn't sent, and the
+  // request that follows names the model that counts now.
+  answer = { superseded: true };
+  await context(NEW);
+  await assert.rejects(send());
+  answer = { account_choice: "old" };
+  await context(OLD);
+  assert.equal(choice(), "old");
+  assert.equal(accessor("ses_2")!.account_choice(), null, "another session has none");
+  for (const unusable of [undefined, "", "x".repeat(257), 7]) {
+    answer = { account_choice: "old" };
+    await context(OLD);
+    answer = { account_choice: unusable };
+    await context(OLD);
+    assert.equal(choice(), null, "an older module, or an unusable name");
+  }
 });

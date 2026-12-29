@@ -11,6 +11,8 @@
 // answers the session's cache policy (`cache()`) and whether a plan tool call is running
 // (`tool_wait()`), which the auth plugins read to choose a cache lifetime and to keep the
 // cache warm, and takes their cache reports (`cache_touch`, `cache_warm_stopped`).
+// `account_choice()` names the model, effort and speed of the session's newest request, so
+// that a plugin that keeps one account for a whole turn asks again only when they change.
 //
 // A caller may pass a shorter deadline, `{ deadlineMs }`. No call waits longer than
 // MAX_DEADLINE_MS, because an account choice sits in front of the provider request. It
@@ -90,6 +92,7 @@ export type RoutingHandle = {
   turn_notes(): TurnNote[];
   cache(): CachePolicy | null;
   tool_wait(): { since: number } | null;
+  account_choice(): string | null;
 };
 // The accessor an auth plugin finds on the process.
 export type RoutingAccessor = (sessionId: unknown) => RoutingHandle | null;
@@ -102,11 +105,13 @@ export type RoutingAccessor = (sessionId: unknown) => RoutingHandle | null;
 const NOTES = Symbol.for("thalamus.opencode2.turnNotes");
 const CACHES = Symbol.for("thalamus.opencode2.cachePolicy");
 const TOOL_WAITS = Symbol.for("thalamus.opencode2.toolWaits");
+const ACCOUNT_CHOICES = Symbol.for("thalamus.opencode2.accountChoices");
 const ACCESSOR = Symbol.for("cortexkit.routing");
 const shared = globalThis as {
   [NOTES]?: Map<string, TurnNote[]>;
   [CACHES]?: Map<string, CachePolicy>;
   [TOOL_WAITS]?: Map<string, Set<{ since: number }>>;
+  [ACCOUNT_CHOICES]?: Map<string, string>;
   [ACCESSOR]?: RoutingAccessor;
 };
 function notesBySession() {
@@ -173,6 +178,18 @@ function validPolicy(policy: unknown): policy is CachePolicy {
 export function rememberCache(sessionId: string, policy: unknown) {
   if (validPolicy(policy)) cachesBySession().set(sessionId, copyPolicy(policy));
   else cachesBySession().delete(sessionId);
+}
+
+// Keeps the name of the model, effort and speed that `sessionId`'s request goes out on, for
+// the accessor's `account_choice()`. Called with each answer of the module to a request,
+// before OpenCode's transport hooks, where the auth plugins read it. A request that goes out
+// without asking the module changes none of the three. An answer without a usable name
+// clears the session's, so that the plugin asks once per turn, as it does when the module
+// is too old to send one.
+export function rememberAccountChoice(sessionId: string, choice: unknown) {
+  const sessions = shared[ACCOUNT_CHOICES] ??= new Map();
+  if (requestId(choice)) sessions.set(sessionId, choice);
+  else sessions.delete(sessionId);
 }
 
 // Counts a plan tool call of `sessionId` as running from `at` (now by default), until the
@@ -396,6 +413,11 @@ export function installRouting(call: ModuleCall) {
         const calls = toolWaits().get(sessionId);
         if (!calls?.size) return null;
         return { since: Math.min(...[...calls].map((started) => started.since)) };
+      },
+      // The name the module gave to the model, effort and speed of the session's newest
+      // request, or `null` when it gave none. Synchronous.
+      account_choice() {
+        return shared[ACCOUNT_CHOICES]?.get(sessionId) ?? null;
       },
     };
   };

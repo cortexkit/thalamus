@@ -40,7 +40,7 @@ import { carriesRides, leavesOutHostNotes, placePlanNotes, renderWithPlan, trace
 import type { FailedEdit, Message } from "./render.ts";
 import { conversionFor, restoreRow } from "./restore.ts";
 import type { Conversion } from "./restore.ts";
-import { installRouting, keptTurnNotes, rememberCache, rememberTurnNotes, toolCallStarted } from "./routing.ts";
+import { installRouting, keptTurnNotes, rememberAccountChoice, rememberCache, rememberTurnNotes, toolCallStarted } from "./routing.ts";
 import { installVaultOnce } from "./vault-accessor/index.ts";
 import { withLimits, withOutputCap } from "./limits.ts";
 import { clearChosenTier } from "./service-tier.ts";
@@ -1375,6 +1375,8 @@ export function createThalamus({
       lastAsked.delete(event.sessionID);
       return;
     }
+    // Whether the answer is short or full, and before the transport hooks read it.
+    rememberAccountChoice(event.sessionID, surface.account_choice);
     // An answer can change the list of messages a restart left behind: the first answer a
     // plugin started anew gets lists them all. The request is then built without the
     // messages the answer lists, before anything is rendered or kept. The module never

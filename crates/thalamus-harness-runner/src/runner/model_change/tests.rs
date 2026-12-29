@@ -1625,6 +1625,57 @@ async fn two_recovery_kicks_finish_a_settled_admission_only_once() {
     );
 }
 
+/// The name a sign-in plugin compares changes with the model and with the speed alone, and
+/// comes back with the old model when the new one refuses. What an account granted, and a
+/// request on the same model, leave it as it was.
+#[tokio::test]
+async fn the_account_choice_follows_the_model_and_speed_of_the_next_request() {
+    let turn = Turn::start(true, true).await;
+    let choice = || turn.runner().account_choice(&turn.reference).unwrap();
+    let set = |change: &dyn Fn(&mut RunRecord)| {
+        let mut run = turn.stored();
+        change(&mut run);
+        turn.runner()
+            .store
+            .write(&turn.reference, |tx| tx.put_run_state(&turn.run, &run))
+            .unwrap();
+    };
+    let old = choice().expect("a running turn has a choice");
+    assert!(old.len() <= 256);
+    assert_eq!(turn.main_request(OLD).await, ModelRequest::Unchanged);
+    assert_eq!(choice(), Some(old.clone()));
+
+    set(&|run| run.applied_tier = Some(ServiceTier::Fast));
+    assert_eq!(choice(), Some(old.clone()));
+    set(&|run| run.requested_tier = ServiceTier::Fast);
+    assert_ne!(choice(), Some(old.clone()));
+    set(&|run| {
+        run.requested_tier = ServiceTier::default();
+        run.applied_tier = None;
+    });
+    assert_eq!(choice(), Some(old.clone()));
+
+    turn.refresh(1, plan(NEW), Some(NEXT_STEP), Some(&turn.basis()))
+        .await;
+    turn.offer().await;
+    // Offered isn't sent: the name changes with the request that takes the offer.
+    assert_eq!(choice(), Some(old.clone()));
+    assert_eq!(turn.main_request(NEW).await, ModelRequest::Provisional);
+    assert_ne!(choice(), Some(old.clone()));
+    let causes = json!([super::super::causes::RunnerCause::NoAccountYet
+        .cause()
+        .to_json_value()]);
+    turn.runner()
+        .reject_run_model(&turn.reference, &turn.run, STEP, causes)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(choice(), Some(old));
+
+    let off = Turn::start(true, false).await;
+    assert_eq!(off.runner().account_choice(&off.reference).unwrap(), None);
+}
+
 #[tokio::test]
 async fn late_billing_rows_keep_the_tier_of_the_step_that_earned_them() {
     use crate::payer::report::{self, Read, Report};

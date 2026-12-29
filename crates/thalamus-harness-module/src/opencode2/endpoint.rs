@@ -1489,6 +1489,15 @@ impl Endpoint {
                 if trial {
                     surface["model_trial"] = json!(true);
                 }
+                if step {
+                    let choice = self
+                        .runner
+                        .account_choice(reference)
+                        .map_err(|_| "shim_unavailable")?;
+                    if let Some(choice) = choice {
+                        surface["account_choice"] = json!(choice);
+                    }
+                }
                 // After everything above that reads the tools as the plan offers them.
                 crate::runner::pre_tool::serve_waits(&mut surface);
                 Ok(surface)

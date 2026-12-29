@@ -126,6 +126,9 @@ export type Surface = {
   // What the request's model means when the turn's model changes (model-change.ts).
   model_trial?: true;
   superseded?: true;
+  // Names the model, effort and speed this request goes out on, for the routing accessor's
+  // `account_choice()` (routing.ts). Absent when a turn can't change its model.
+  account_choice?: string;
   generation?: number;
   system_text?: string | null;
   tools?: PlanTool[];

@@ -388,6 +388,20 @@ pub(super) fn model_basis_matches(basis: &str, run_id: &str, selection: &PlanMod
     model_basis_of(run_id, selection) == basis
 }
 
+/// Names a run's chosen model, effort and speed, whichever run it is.
+pub(super) fn choice_of(run: &RunRecord) -> Option<String> {
+    let model = run.model.as_ref()?;
+    let chosen = plan_model(
+        &model.provider,
+        &model.model,
+        model.variant.clone(),
+        // The speed that was asked for: the one an account granted can differ from it, and
+        // becomes known only once the account has answered.
+        run.requested_tier,
+    );
+    Some(model_basis_of("", &chosen))
+}
+
 pub(super) fn run_selection(run: &RunRecord) -> Option<PlanModel> {
     let model = run.model.as_ref()?;
     Some(plan_model(

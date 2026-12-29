@@ -2064,6 +2064,14 @@ reports from the plugin or gateway.
   (`session.fork_prepare`), which never warms its head's cache. On OpenCode 2 and Pi the
   handle's `tool_wait()` answers `{since}`, the time the oldest plan tool call of the
   session still running in the module was handed to it, or `null`.
+- **When the account is chosen again.** On OpenCode 2 the handle's synchronous
+  `account_choice()` answers a name for the model, effort and speed of the session's newest
+  request, 1 to 256 bytes, or `null`. A sign-in plugin that keeps one account for a whole
+  turn reads it before it sets the account's headers, and asks for an account again when the
+  name differs from the one it last asked with. The name changes on the request that first
+  uses a choice made during the turn, and changes back if that request is refused and the
+  turn returns to the earlier model. `null` means that the module can't change a turn's
+  model, or is too old to say so. The plugin then asks once per turn.
 - **Reports.** The auth plugin reports through the handle's `report`:
   `{kind: "cache_touch", at, ttl_ms, source}`, with the lifetime the provider applied in
   milliseconds or `"implicit"` and `source` `response` or `warm`, and

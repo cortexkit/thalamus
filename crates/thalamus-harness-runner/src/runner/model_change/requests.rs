@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use crate::bridge::shim_v4::{Batch, EventBatch};
 
-use super::super::model_change_costs::run_selection;
+use super::super::model_change_costs::{choice_of, run_selection};
 use super::super::store::entry_codec;
 use super::super::{Refusal, Runner, SessionRecord};
 use super::{ModelRequest, Stage};
@@ -92,6 +92,20 @@ impl Runner {
                 run_id: run.run_id,
             }
         }))
+    }
+
+    /// Names the model, effort and speed that the running run's next request goes out on, or
+    /// `None` when no run of the session can change its model.
+    ///
+    /// A sign-in plugin that keeps one account for a whole turn compares this name before each
+    /// request and asks for an account again when it differs from the one it last asked with.
+    /// The name doesn't include the run, because the plugin asks at the start of every turn
+    /// anyway.
+    pub fn account_choice(&self, reference: &str) -> Result<Option<String>, crate::Error> {
+        if !self.takes_mid_run_model() {
+            return Ok(None);
+        }
+        Ok(self.admitted_run(reference)?.as_ref().and_then(choice_of))
     }
 
     /// A main request of the run goes out on `selection`, one of [`Self::run_models`], or on
