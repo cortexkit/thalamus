@@ -40,6 +40,53 @@ fn persona_plan() -> Value {
     plan
 }
 
+#[tokio::test]
+async fn the_creating_send_replays_its_receipt_after_another_plan_takes_effect() {
+    let (f, _) = idle_session().await;
+    let mut first = send("hello", "first");
+    first["plan"] = worker_plan();
+    let receipt = f
+        .call(&owner(), "session.send", first.clone())
+        .await
+        .unwrap();
+    assert!(receipt["run_id"].is_string(), "{receipt}");
+    assert_eq!(receipt["baseline"]["applied_generation"], 0);
+    f.call(
+        &owner(),
+        "session.refresh",
+        json!({"plan": persona_plan(), "generation": 1, "policy": "immediately"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(applied_generation(&f).await, 1);
+
+    let replay = f
+        .call(&owner(), "session.send", first.clone())
+        .await
+        .unwrap();
+    // The receipt belongs to the send, but the baseline describes the session now.
+    let current = f
+        .call(&owner(), "session.baseline", json!({}))
+        .await
+        .unwrap();
+    let mut expected = receipt;
+    expected["baseline"] = current["baseline"].clone();
+    assert_eq!(replay, expected);
+    let mut other_model = worker_plan();
+    other_model["model"] = json!({"provider":"anthropic", "model":"claude-opus-5-5"});
+    for changed_plan in [other_model, program_plan(false, true), persona_plan()] {
+        let mut changed = first.clone();
+        changed["plan"] = changed_plan;
+        let refusal = f.call(&owner(), "session.send", changed).await.unwrap_err();
+        assert_eq!(refusal.code, errors::SEND_ID_REUSE);
+        assert_eq!(refusal.detail.unwrap()["field"], "plan");
+    }
+
+    first["send_id"] = json!("second");
+    let refusal = f.call(&owner(), "session.send", first).await.unwrap_err();
+    assert_eq!(refusal.code, errors::PLAN_DRIFT);
+}
+
 /// A deferred change, accepted and waiting, sent by `binding` to `runner`.
 async fn deferred_on(runner: &Runner, binding: &Binding, generation: u64) {
     let body = json!({"method": "session.refresh", "params":

@@ -86,7 +86,7 @@ cortexkit-role-agent-data = "=0.5.4"
 # The Claude Code gateway uses this protocol to serve history reads with message tags
 # it assigns.
 # `saved-output-files`: the writer of the files that keep a cut tool result whole.
-cortexkit-role-llm-runner = { version = "=0.10.108", features = ["saved-output-files", "causes"] }
+cortexkit-role-llm-runner = { version = "=0.10.113", features = ["saved-output-files", "causes"] }
 cortexkit-role-budget = "=0.1.29"
 cortexkit-role-routing = "=0.10.28"
 fusiform-protocol = "=0.110.0"
@@ -130,7 +130,7 @@ cortexkit-compaction-view = "=0.7.1"
 # From 0.5.10 secure_delete=FAST clears deleted content on pages SQLite writes anyway.
 cortexkit-store = "=0.5.14"
 cortexkit-store-types = "0.2.4"
-cortexkit-cli-output = "=0.1.0"
+cortexkit-cli-output = "=0.1.1"
 cortexkit-doctor = "=0.7.8"
 cortexkit-doctor-conformance = "=0.7.8"
 
