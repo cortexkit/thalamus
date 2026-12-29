@@ -657,6 +657,7 @@ The store's folder, which the daemon's storage descriptor names; by default
 | `imports/` | The list and mapped history for each imported chat. They are deleted with the chat, which can then be imported again. `imports/staging/` holds copies and metadata while an install is in progress or awaiting a retry. |
 | `hosted-heads/<name>.json` | One owner-only record per listed Pi head. |
 | `pi-heads/<name>/agent/` | A listed head's Pi agent folder. Pi's stdout is read as RPC, and its stderr goes to `pi-heads/<name>/pi.stderr` instead of the holder's `.host.log`. |
+| `pi-temp/` | The temp folder of every hosted Pi. Pi keeps its compiled plugins there, so that only the first start of a new plugin version compiles them. Safe to delete; files older than 90 days are removed at the module's start. |
 | `pi-sessions-agent/` | Shared agent folder prepared on demand for Pi processes started by a send, separate from listed heads' agent folders. |
 | `pi-sessions/<key>/session.jsonl` | Journal for an on-demand Pi session. Pi writes it for a new session; for an imported chat Thalamus first places an unchanged copy of the source journal here. Its first line gets another `cwd` when the chat's first start names another folder. The holder uses the same path after a park or idle stop. |
 | `pi/roots.json` | Billing folder declarations for send-started sessions, never listed heads. A declaration gets its native session id at attach and includes the byte cutoff for a received journal. |
@@ -1079,7 +1080,10 @@ module's route.
 connection, that it runs the released app. Subconscious stamps who opened a route and that
 proof (`peer-build/v1`), so nothing a phone sends counts for it. The person confirms an
 install on the phone, as the computer's safety level says: with a tap, or with "Verify it's
-you". `harness.remove` stays with the computer, and every other paired device or app gets
+you". `harness.remove` stays with the computer.
+
+The app on a paired computer may ask `harness.status` and nothing else here, so that it can show
+which agent programs the other computer has. Every other paired device or app gets
 `caller_forbidden`.
 
 A row of these three operations has `switched_off: true` while the user settings switch that

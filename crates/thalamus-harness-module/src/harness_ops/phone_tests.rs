@@ -126,8 +126,8 @@ async fn only_a_phone_that_proved_its_released_app_may_ask() {
             ),
         ),
         (
-            "an app",
-            changed("/identity/harness", json!(format!("fed-app:{FINGERPRINT}"))),
+            "an app without a fingerprint",
+            changed("/identity/harness", json!("fed-app:")),
         ),
         (
             "no fingerprint",
@@ -159,6 +159,37 @@ async fn only_a_phone_that_proved_its_released_app_may_ask() {
     for operation in ["agent_streams.restore", "session.retention_apply"] {
         call(&mut wire, CALL, operation, json!({})).await;
         refusal(&mut wire, CALL, "caller_forbidden").await;
+    }
+    assert_eq!(rig.store().job_state(CLAUDE).unwrap(), None);
+}
+
+#[tokio::test]
+async fn a_paired_computer_only_reads_the_status() {
+    let daemon = Daemon::new();
+    let rig = Rig::for_wire(None);
+    let (_control, mut wire) = running(&daemon, &rig);
+    // A computer can't prove which app it runs. A stamp that names a released app still leaves it
+    // with the status alone.
+    for proof in [None, Some("production")] {
+        let mut computer = phone();
+        computer["identity"]["harness"] = json!(format!("fed-app:{FINGERPRINT}"));
+        match proof {
+            Some(build) => computer["peer_build"] = json!(build),
+            None => drop(computer.as_object_mut().unwrap().remove("peer_build")),
+        }
+        bind_as(&mut wire, computer).await;
+        call(&mut wire, CALL, "harness.status", json!({})).await;
+        let status = answer(&mut wire, CALL, FrameType::Response).await;
+        assert!(status["result"]["harnesses"].is_array(), "{status}");
+        for (operation, params) in [
+            ("harness.install", claude()),
+            ("harness.remove", claude()),
+            ("agent_streams.choose_folder", json!({})),
+            ("agent_streams.restore", json!({})),
+        ] {
+            call(&mut wire, CALL, operation, params).await;
+            refusal(&mut wire, CALL, "caller_forbidden").await;
+        }
     }
     assert_eq!(rig.store().job_state(CLAUDE).unwrap(), None);
 }

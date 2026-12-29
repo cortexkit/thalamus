@@ -36,7 +36,7 @@ pub(crate) use health_check::{health_answer_for_test, settings_health_for_test};
 #[cfg(test)]
 pub(crate) mod move_samples;
 mod operator_confirm;
-mod paired_phone;
+mod paired_device;
 #[cfg(test)]
 mod retention_apply_tests;
 mod upgrade;
@@ -110,7 +110,7 @@ pub(crate) fn manifest_with_harnesses(
                 cortexkit_role_agent_data::PROVIDES.into(),
                 crate::doctor::PROVIDES.into(),
                 // Asks the daemon to say on a phone's route whether that phone proved that it
-                // runs the released app (`paired_phone`).
+                // runs the released app (`paired_device`).
                 subc_protocol::peer::PEER_BUILD_CAPABILITY.into(),
             ],
             requires: vec![],
@@ -2550,8 +2550,8 @@ async fn serve_control<R: AsyncRead + Unpin>(
     let mut runner_jobs = tokio::task::JoinSet::new();
     let confirmations = Arc::new(operator_confirm::Confirmations::default());
     let mut routes = std::collections::BTreeMap::<(u16, u32), RouteBinding>::new();
-    // The routes of paired phones; an entry counts only while `routes` still has its route.
-    let mut phones = std::collections::BTreeSet::<(u16, u32)>::new();
+    // The routes of paired devices; an entry counts only while `routes` still has its route.
+    let mut devices = std::collections::BTreeMap::<(u16, u32), paired_device::Device>::new();
     let mut readers = std::collections::BTreeMap::<(u16, u32), reader::Reader>::new();
     let mut event_jobs = tokio::task::JoinSet::new();
     // Reads of stored events and of current problems. They wait for a start that still runs,
@@ -2731,9 +2731,9 @@ async fn serve_control<R: AsyncRead + Unpin>(
                                             readers.retain(|(bound_channel, _), _| {
                                                 *bound_channel != channel
                                             });
-                                            phones.retain(|(bound_channel, _)| *bound_channel != channel);
-                                            if paired_phone::proven(&body) {
-                                                phones.insert((channel, epoch));
+                                            devices.retain(|(bound_channel, _), _| *bound_channel != channel);
+                                            if let Some(device) = paired_device::Device::of(&body) {
+                                                devices.insert((channel, epoch), device);
                                             }
                                             readers.insert((channel, epoch), reader::Reader::from_bind(&body));
                                             routes.insert(
@@ -3253,11 +3253,12 @@ async fn serve_control<R: AsyncRead + Unpin>(
                         .flatten()
                     {
                         let op = request.op.name();
-                        let phone = binding.is_some()
-                            && phones.contains(&(frame.header.channel, frame.header.epoch))
-                            && paired_phone::may_ask(op);
+                        let device = binding.is_some()
+                            && devices
+                                .get(&(frame.header.channel, frame.header.epoch))
+                                .is_some_and(|device| device.may_ask(op));
                         if let Err((code, message)) = admit_person(op, binding.as_ref()).or_else(|refused| {
-                            phone.then_some(()).ok_or(refused)
+                            device.then_some(()).ok_or(refused)
                         }) {
                             let caller = binding.as_ref().and_then(|(principal, ..)| principal.as_ref());
                             let scoped = binding.as_ref().is_some_and(|(_, _, stamp, _)| stamp.is_some());
