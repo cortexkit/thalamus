@@ -204,7 +204,14 @@ impl<'a> Rows<'a> {
             match (lost, row) {
                 (Some(stretch), _) => Numbered::Lost(stretch.high),
                 (None, Some((number_mid, numbers))) if number_mid == mid => {
-                    Numbered::Known(numbers)
+                    match self.history.unknown_prefix {
+                        Some((cut, checkpoint))
+                            if self.purpose == Purpose::Sealed && ordinal <= cut =>
+                        {
+                            Numbered::Lost(checkpoint)
+                        }
+                        _ => Numbered::Known(numbers),
+                    }
                 }
                 _ => {
                     return Err(refuse(

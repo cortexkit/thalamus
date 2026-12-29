@@ -189,7 +189,10 @@ impl Tx<'_> {
 
     /// The oldest row at or above `ordinal` that numbers a part: its ordinal and lowest
     /// number.
-    fn lowest_numbered_from(&self, ordinal: u64) -> rusqlite::Result<Option<(u64, u64)>> {
+    pub(in crate::runner) fn lowest_numbered_from(
+        &self,
+        ordinal: u64,
+    ) -> rusqlite::Result<Option<(u64, u64)>> {
         self.tx
             .query_row(
                 "SELECT ordinal, low FROM harness_runner_message_numbers

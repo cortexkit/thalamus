@@ -342,7 +342,8 @@ impl Runner {
         let (cut_at, cut) = cut.ok_or_else(past_cut)?;
         // Nothing of the source's own is cut yet when its view still cuts at the border it
         // moved here with, and that border may be used again.
-        let uncut = cut_at.is_none() && cut == border.ordinal;
+        let uncut = cut == border.ordinal
+            && (cut_at.is_none() || self.closed_history(reference).await?.lost_through(cut));
         if cut <= border.ordinal && !uncut {
             return Err(past_cut());
         }

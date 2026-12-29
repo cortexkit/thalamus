@@ -36,6 +36,9 @@ pub struct ClosedHistory {
     floor: u64,
     checkpoints: Vec<(u64, u64)>,
     move_cut: Option<u64>,
+    /// End ordinal and tag checkpoint of a full translation whose positional
+    /// count doesn't reach the checkpoint the original runner handed over.
+    unknown_prefix: Option<(u64, u64)>,
     model: Option<ModelRef>,
     #[cfg(test)]
     pub(in crate::runner) held: std::sync::Arc<Held>,
@@ -169,6 +172,7 @@ impl Runner {
             .map_err(|why| Refusal::transient(&why))?;
         let mut checkpoints = Vec::new();
         let mut move_cut = None;
+        let mut unknown_prefix = None;
         let mut floor = 0;
         let mut first = 1;
         if let Some(views) = views {
@@ -211,6 +215,34 @@ impl Runner {
                 add(&marker.through, marker.checkpoint, false)?;
             }
             if let Some(seed) = views.translated_seed.as_ref() {
+                // Before sealed moves, the translated prefix was numbered by
+                // position, but the retained reply kept its original tag. The
+                // converted messages can have more or fewer parts. If the count
+                // disagrees, the whole prefix loses its tags, not the retained reply.
+                if let (Some(cut), Some(moved), None) = (move_cut, &views.moved, &views.border) {
+                    if seed.cut == moved.through && seed.tail_ordinal == cut + 1 {
+                        let checkpoint = match seed.numbers {
+                            Some((low, _)) => low.checked_sub(1).ok_or_else(|| {
+                                message_refusal(cut, &seed.cut, "the first retained tag is zero")
+                            })?,
+                            None => moved.checkpoint,
+                        };
+                        let counted = self.store.read(session_ref, |tx| {
+                            let Some(at) = tx.entry_ordinal(&session.lineage, &seed.cut)? else {
+                                return Ok(None);
+                            };
+                            tx.numbers_through(at, Some(&seed.cut))
+                        })?;
+                        if counted.is_some_and(|high| high != checkpoint) {
+                            unknown_prefix = Some((cut, checkpoint));
+                            for (at, high) in &mut checkpoints {
+                                if *at == cut {
+                                    *high = checkpoint;
+                                }
+                            }
+                        }
+                    }
+                }
                 if let Some(above) = views.resumes_above(&seed.tail_mid) {
                     // An undo can have removed the message; its number then binds nothing.
                     if let Some(at) = self.store.read(session_ref, |tx| {
@@ -238,6 +270,7 @@ impl Runner {
             floor,
             checkpoints,
             move_cut,
+            unknown_prefix,
             model,
             #[cfg(test)]
             held: Default::default(),
@@ -406,6 +439,11 @@ pub(in crate::runner) fn name_by_position(message: &mut NeutralMessage) {
 }
 
 impl ClosedHistory {
+    /// Only a whole, hidden stretch can be left behind without its old tags.
+    pub(in crate::runner) fn lost_through(&self, cut: u64) -> bool {
+        self.unknown_prefix.is_some_and(|(last, _)| last == cut)
+    }
+
     /// The by-id reads used to place messages left behind by an OpenCode restart.
     /// Subsequent pages reuse those positions until the history changes.
     pub fn placement_probes(&self) -> usize {
@@ -509,7 +547,7 @@ impl ClosedHistory {
         } else if let Some(base) = base {
             base.tag
         } else {
-            let (tag, read_predecessor) = self.tag_before(runner, first)?;
+            let (tag, read_predecessor) = self.tag_before(runner, first, purpose)?;
             page.work.tag_predecessor = read_predecessor;
             tag
         };
@@ -583,7 +621,18 @@ impl ClosedHistory {
             .fold(self.floor, |floor, &(_, tag)| floor.max(tag))
     }
 
-    fn tag_before(&self, runner: &Runner, first: u64) -> Result<(u64, bool), Refusal> {
+    fn tag_before(
+        &self,
+        runner: &Runner,
+        first: u64,
+        purpose: Purpose,
+    ) -> Result<(u64, bool), Refusal> {
+        let unknown = self.unknown_prefix.filter(|_| purpose == Purpose::Sealed);
+        if let Some((cut, checkpoint)) = unknown {
+            if first <= cut + 1 {
+                return Ok((checkpoint, false));
+            }
+        }
         if first <= self.first {
             return Ok((self.floor_before(first), false));
         }
@@ -606,6 +655,7 @@ impl ClosedHistory {
             // carries that maximum in its checkpoint.
             let old = self
                 .move_cut
+                .filter(|_| unknown.is_none())
                 .filter(|&cut| cut < first)
                 .and_then(|cut| {
                     (self.first..=cut)

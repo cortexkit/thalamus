@@ -24,6 +24,8 @@ use thalamus_harness_archive::{
 
 #[cfg(test)]
 pub(super) mod tests;
+#[cfg(test)]
+mod translated_tests;
 
 use super::files::{blocking, part_name, ClosedFiles};
 use super::{closed_message_digest, message_size, ClosedBase, ClosedHistory};
@@ -528,6 +530,13 @@ impl Runner {
         let Some(_turn) = self.part_turn(&name) else {
             return Restart::Held;
         };
+        if !matches!(
+            self.store
+                .read(reference, |tx| tx.closed_part_is_only_ours(&closed.part)),
+            Ok(true)
+        ) {
+            return Restart::Held;
+        }
         if !undone {
             self.seals.queue().restarted.insert(reference.to_owned());
         }
@@ -604,6 +613,13 @@ impl Runner {
                 )));
             }
         }
+        if let Some(sealed) = &part.reference {
+            if self.positional_archive(&history, sealed).await? {
+                return Err(Stop::Broken(
+                    "the old archive numbered a translated prefix by position".into(),
+                ));
+            }
+        }
         if end(&part) > border {
             return Ok(());
         }
@@ -664,17 +680,25 @@ impl Runner {
     /// marker, the view and every read look the cut up among the messages in use. A call and
     /// its results stay together. Never before the border of the last change of harness.
     /// `None` when no message can stay behind.
+    #[cfg(test)]
     pub(in crate::runner) async fn closed_border(
         &self,
         reference: &str,
     ) -> Result<Option<u64>, Refusal> {
+        Ok(self.border_and_history(reference).await?.0)
+    }
+
+    async fn border_and_history(
+        &self,
+        reference: &str,
+    ) -> Result<(Option<u64>, Option<ClosedHistory>), Refusal> {
         let border: Result<_, Stop> = async {
             let Some(cut) = self.closed_cut(reference)? else {
                 let before = self.messages_before(reference)?;
-                return Ok((before > 0).then_some(before));
+                return Ok(((before > 0).then_some(before), None));
             };
             let history = self.closed_history(reference).await?;
-            self.group_before(&history, cut).await
+            Ok((self.group_before(&history, cut).await?, Some(history)))
         }
         .await;
         border.map_err(|stop| {
@@ -716,7 +740,8 @@ impl Runner {
 
     async fn sealed_now(&self, reference: &str) -> Result<ForMove, Refusal> {
         let closed = self.store.read(reference, |tx| tx.closed_session())?;
-        let Some(border) = self.closed_border(reference).await? else {
+        let (border, history) = self.border_and_history(reference).await?;
+        let Some(border) = border else {
             // Messages that were sealed once, or that a view cuts off, can't move as if they had
             // never been closed.
             let once = closed.as_ref().is_some_and(|closed| {
@@ -733,6 +758,24 @@ impl Runner {
         let part = closed.as_ref().map(|closed| &closed.part);
         if part.is_some_and(|part| part.damaged.is_some()) {
             return Ok(ForMove::Unable(reasons::DAMAGED));
+        }
+        // A freeze can arrive before the first background pass after upgrade.
+        // Never hand the destination a part written with the old positional tags.
+        if let (Some(history), Some(sealed)) =
+            (history, part.and_then(|part| part.reference.as_ref()))
+        {
+            if history.unknown_prefix.is_some() && sealed.through.ordinal == border {
+                match self.positional_archive(&history, sealed).await {
+                    Ok(true) => {
+                        return Ok(ForMove::Behind {
+                            done: 0,
+                            total: border,
+                        })
+                    }
+                    Ok(false) => (),
+                    Err(_) => return Ok(ForMove::Unable(reasons::UNSUPPORTED)),
+                }
+            }
         }
         // A chat that came from another module has its older messages in that module's parts.
         let earlier = closed.as_ref().and_then(|closed| closed.earlier.last());
@@ -751,8 +794,53 @@ impl Runner {
         })
     }
 
-    /// The message before the one that starts the tool turn of message `at`.
+    /// Before conversion adopted unknown stretches, a background copy could
+    /// already have been made from positional tags. Look at the first numbered
+    /// row only; its representation identifies which rule wrote the part.
+    async fn positional_archive(
+        &self,
+        history: &ClosedHistory,
+        part: &SealedPart,
+    ) -> Result<bool, Stop> {
+        let Some((cut, _)) = history.unknown_prefix else {
+            return Ok(false);
+        };
+        let indexed = self
+            .store
+            .read(&history.reference, |tx| tx.lowest_numbered_from(1))
+            .map_err(|why| Stop::Later(why.to_string()))?;
+        let Some(first) = indexed
+            .and_then(|(at, _)| history.line.mapped(at))
+            .filter(|&at| at <= cut && at <= part.through.ordinal)
+        else {
+            return Ok(false);
+        };
+        let files = self.closed_files.get().ok_or(Stop::Changed)?;
+        let reader = files.reader(part).await?;
+        let stored = blocking(move || async move { reader.rows(first, 1).await }).await?;
+        let row = stored.first().ok_or(Stop::Changed)?;
+        Ok(!row.closed.entry.numbers_unknown)
+    }
+
+    /// Usually the message before the one that starts the tool turn of `at`.
     async fn group_before(&self, history: &ClosedHistory, at: u64) -> Result<Option<u64>, Stop> {
+        // The last unknown message cannot travel in the active tail. Leave it
+        // in the part only if a message remains and no result is separated.
+        if history.lost_through(at) && at < history.last {
+            let next = self
+                .closed_page(history, at + 1, 1, usize::MAX, None)
+                .await?;
+            if next
+                .messages
+                .first()
+                .is_some_and(|row| row.results.is_empty())
+            {
+                return Ok(Some(at));
+            }
+            return Err(Stop::Never(
+                "the end of an unknown stretch splits a tool call".into(),
+            ));
+        }
         let mut start = at;
         while start > history.first {
             let page = self
@@ -761,6 +849,11 @@ impl Runner {
             let carries = page.messages.first().map(|found| !found.results.is_empty());
             match carries {
                 Some(true) => start -= 1,
+                Some(false) if history.unknown_prefix.is_some_and(|(cut, _)| start <= cut) => {
+                    return Err(Stop::Never(
+                        "the cut leaves an unknown stretch in use".into(),
+                    ));
+                }
                 Some(false) => return Ok(Some(start - 1)),
                 None => return Err(Stop::Changed),
             }

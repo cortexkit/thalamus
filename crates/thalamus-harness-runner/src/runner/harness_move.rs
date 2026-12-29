@@ -1921,7 +1921,9 @@ impl Runner {
                 return tx.highest_given();
             }
             let from = match tx.entry_ordinal(&session.lineage, &border.mid)? {
-                Some(at) => at,
+                // The border already gives the checkpoint through this row. Its old
+                // positional index can be higher than the original move checkpoint.
+                Some(at) => at.saturating_add(1),
                 None => tx.window_first(&session.lineage)?,
             };
             tx.highest_given_from(from)

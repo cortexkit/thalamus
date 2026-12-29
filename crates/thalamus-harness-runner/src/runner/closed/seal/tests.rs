@@ -60,7 +60,7 @@ impl Sealed {
     }
 
     /// Start the module again, in a deployment that seals the chats named in `only`.
-    fn restart_naming(&mut self, only: Option<BTreeSet<String>>) {
+    pub(super) fn restart_naming(&mut self, only: Option<BTreeSet<String>>) {
         self.rig.restart();
         self.rig.runner.set_closed_files(
             ClosedFiles::new(self.folder.path(), Arc::new(self.vault.clone())).only(only),
