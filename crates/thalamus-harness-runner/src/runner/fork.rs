@@ -812,6 +812,7 @@ pub fn fork_answer_row(fork: &ForkRecord, bill: ForkBill<'_>) -> crate::payer::r
         attempt_id: bill.run_id.to_owned(),
         request_kind: kinds::FORK_ANSWER.to_owned(),
         credential_id: bill.credential_id,
+        sign_in: None,
         account_id: bill.account_id,
         paid_credits: bill.paid_credits,
         admission_id: None,

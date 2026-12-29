@@ -455,7 +455,7 @@ fn reported_usage(sent: &ForkSent) -> Usage {
 
 fn payer_row(fork: &ForkRecord, run_id: &str, sent: &ForkSent) -> Row {
     let usage = sent.usage.reported().then(|| reported_usage(sent));
-    fork_answer_row(
+    let mut row = fork_answer_row(
         fork,
         ForkBill {
             harness: crate::payer::feed_name(crate::runner::host::CLAUDE_CODE)
@@ -474,7 +474,9 @@ fn payer_row(fork: &ForkRecord, run_id: &str, sent: &ForkSent) -> Row {
             provider_response_id: sent.message_id.clone(),
             usage,
         },
-    )
+    );
+    row.sign_in.clone_from(&sent.sign_in);
+    row
 }
 
 /// The payer row of the attempt's request, when the payer store is open and the provider got

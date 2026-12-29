@@ -1,0 +1,91 @@
+{
+  "vault-original": {
+    "kind": "billing",
+    "attempt_id": "synthetic-attempt-1",
+    "request_kind": "primary",
+    "credential_id": "oauth:vault-synthetic",
+    "provider": "anthropic",
+    "model": "claude-sonnet-5",
+    "outcome": "failed",
+    "account_id": "vault-account-synthetic",
+    "charge_basis": "subscription_included",
+    "sign_in": { "provider": "anthropic", "auth_method": "oauth" }
+  },
+  "vault-replacement": {
+    "kind": "billing",
+    "attempt_id": "synthetic-attempt-2",
+    "request_kind": "primary",
+    "credential_id": "oauth:vault-synthetic",
+    "provider": "anthropic",
+    "model": "claude-sonnet-5",
+    "outcome": "completed",
+    "account_id": "vault-account-synthetic",
+    "provider_response_id": "msg_synthetic_2",
+    "status": 200,
+    "charge_basis": "subscription_included",
+    "sign_in": { "auth_method": "antigravity" },
+    "usage": { "input": 8, "output": 2 }
+  },
+  "vault-keep-warm": {
+    "kind": "billing",
+    "attempt_id": "synthetic-attempt-3",
+    "request_kind": "keep_warm",
+    "credential_id": "oauth:vault-synthetic",
+    "provider": "anthropic",
+    "model": "claude-sonnet-5",
+    "outcome": "completed",
+    "account_id": "vault-account-synthetic",
+    "provider_response_id": "msg_synthetic_3",
+    "status": 200,
+    "charge_basis": "subscription_included",
+    "sign_in": { "provider": "anthropic" },
+    "usage": { "input": 8, "output": 2 },
+    "cache": {
+      "ttl_ms": 300000,
+      "warming": { "on": true },
+      "chain": { "continued": false, "reason": "not_chained" }
+    }
+  },
+  "vault-unknown": {
+    "kind": "billing",
+    "attempt_id": "synthetic-attempt-4",
+    "request_kind": "primary",
+    "credential_id": "oauth:vault-synthetic",
+    "provider": "anthropic",
+    "model": "claude-sonnet-5",
+    "outcome": "completed",
+    "account_id": "vault-account-synthetic",
+    "provider_response_id": "msg_synthetic_4",
+    "status": 200,
+    "charge_basis": "subscription_included",
+    "usage": { "input": 8, "output": 2 }
+  },
+  "local-oauth": {
+    "kind": "billing",
+    "attempt_id": "synthetic-attempt-5",
+    "request_kind": "primary",
+    "credential_id": "local-oauth-synthetic",
+    "provider": "anthropic",
+    "model": "claude-sonnet-5",
+    "outcome": "completed",
+    "account_id": "local-account-synthetic",
+    "provider_response_id": "msg_synthetic_5",
+    "status": 200,
+    "charge_basis": "subscription_included",
+    "usage": { "input": 8, "output": 2 }
+  },
+  "api-key": {
+    "kind": "billing",
+    "attempt_id": "synthetic-attempt-6",
+    "request_kind": "primary",
+    "credential_id": "api-key-synthetic",
+    "provider": "anthropic",
+    "model": "claude-sonnet-5",
+    "outcome": "completed",
+    "account_id": "local-account-synthetic",
+    "provider_response_id": "msg_synthetic_6",
+    "status": 200,
+    "charge_basis": "metered_api",
+    "usage": { "input": 8, "output": 2 }
+  }
+}

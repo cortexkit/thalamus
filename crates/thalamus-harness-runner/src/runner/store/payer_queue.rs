@@ -893,6 +893,7 @@ impl Tx<'_> {
             charge_basis,
             paid_credits: false,
             auth_selection,
+            sign_in: None,
             account_ref,
             admission_id: None,
             run_id: None,
@@ -1516,6 +1517,12 @@ impl Runner {
         admission_id: Option<&str>,
     ) {
         let session_ref = session_ref.to_owned();
+        // Only the in-process gateway supplies the credential selection with
+        // this report. A plugin's raw JSON cannot assert a different sign-in.
+        let sign_in = report.get("sign_in").and_then(|value| {
+            serde_json::from_value::<cortexkit_role_routing::sign_in::AttemptSignIn>(value.clone())
+                .ok()
+        });
         let (run_id, admission_id) = (run_id.map(str::to_owned), admission_id.map(str::to_owned));
         self.until_stored(move |runner| {
             runner
@@ -1524,6 +1531,7 @@ impl Runner {
                     &report,
                     run_id.as_deref(),
                     admission_id.as_deref(),
+                    sign_in.as_ref(),
                 )
                 .is_ok()
         });
@@ -1568,7 +1576,7 @@ impl Runner {
         report: &Value,
         gateway_run: Option<&str>,
     ) -> Result<bool, &'static str> {
-        self.store_billing_report(session_ref, report, gateway_run, None)
+        self.store_billing_report(session_ref, report, gateway_run, None, None)
     }
 
     fn store_billing_report(
@@ -1577,6 +1585,7 @@ impl Runner {
         report: &Value,
         gateway_run: Option<&str>,
         admission_id: Option<&str>,
+        sign_in: Option<&cortexkit_role_routing::sign_in::AttemptSignIn>,
     ) -> Result<bool, &'static str> {
         // Every billing report taken is logged with its attempt id, also the ones that
         // write no row: when a request ends up without a payer row, these lines say
@@ -1597,6 +1606,7 @@ impl Runner {
             }
             Read::Billing(mut report) => {
                 report.admission_id = admission_id.map(str::to_owned);
+                report.sign_in = sign_in.cloned();
                 report
             }
         };

@@ -327,6 +327,13 @@ deletion rule below.
   (NULL, 0 or 1). Routing's estimate goes in the first column and no provider
   supplies the second yet. NULL means unknown, not that the plan covered the
   request. This chain also leaves `payer_meta.schema_version` at `2`.
+  The `payer_sign_in` chain, enabled with those columns, adds nullable text
+  `sign_in_provider` and `sign_in_method` without changing that version. Each
+  describes the credential selected for that attempt: what the sign-in plugin's billing
+  report names in `sign_in` (`provider`, `auth_method`), or else what routing named with
+  the account. Neither is inferred from a credential name or the model provider. A missing fact stays NULL.
+  A repeated attempt keeps its first record, even if a later report has more
+  information about the sign-in.
 - **Incarnation.** A random id written when the store is created. The store has its
   own `store.high-water` beside it. With the intact sidecar from a terminal stop,
   detected row loss gives the restored payer store a new incarnation. The repair also

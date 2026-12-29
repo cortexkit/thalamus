@@ -122,12 +122,14 @@ impl Source {
             "SELECT r.seq, r.recorded_at_ms, r.attempt_id, r.harness, r.session, r.request_kind,
                 r.step_ref, r.provider, r.model, r.charge_basis, r.auth_selection, r.account_ref,
                 r.outcome, r.provider_request_id, r.provider_response_id, r.usage_json,
-                {}, {}, {}, {}, {}, s.owner_principal, s.declared_at_ms
+                 {}, {}, {}, {}, {}, s.owner_principal, s.declared_at_ms, {}, {}
              FROM payer_record r LEFT JOIN payer_session s USING(harness, session)
              WHERE r.seq > ?1 ORDER BY r.seq LIMIT ?2",
             column("admission_id"), column("run_id"), column("turn_id"),
             if paid_credits { column("paid_credits") } else { "NULL" },
             if paid_credits { column("provider_paid_credits") } else { "NULL" },
+            if paid_credits { column("sign_in_provider") } else { "NULL" },
+            if paid_credits { column("sign_in_method") } else { "NULL" },
         );
         Ok((
             Self {
@@ -221,6 +223,10 @@ impl CarriedRow {
                 model: row.get(8)?,
                 charge_basis: row.get(9)?,
                 auth_selection: row.get(10)?,
+                sign_in: cortexkit_role_routing::sign_in::AttemptSignIn::known(
+                    row.get(23)?,
+                    row.get(24)?,
+                ),
                 account_ref: row.get(11)?,
                 outcome: row.get(12)?,
                 provider_request_id: row.get(13)?,
@@ -246,6 +252,40 @@ impl CarriedRow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn payer_carry_preserves_each_available_sign_in_fact() {
+        for (provider, method) in [(true, true), (true, false), (false, true), (false, false)] {
+            let root = tempfile::tempdir().unwrap();
+            let path = super::super::path(root.path());
+            let (store, clock) = super::super::open_configured(&path, true).unwrap();
+            let snapshot = root.path().join("snapshot");
+            fs::create_dir(&snapshot).unwrap();
+            fs::write(snapshot.join("from.json"), br#"{"after_seq":0}"#).unwrap();
+            let db = Connection::open(snapshot.join(PAYER_FILE)).unwrap();
+            db.execute_batch(super::super::MIGRATIONS[0].statements)
+                .unwrap();
+            db.execute("INSERT INTO payer_record(attempt_id,harness,session,request_kind,recorded_at_ms,provider,model,auth_selection) VALUES ('trial','pi','source','main',10,'openai','model','old-name')", []).unwrap();
+            if provider {
+                db.execute_batch("ALTER TABLE payer_record ADD COLUMN sign_in_provider TEXT; UPDATE payer_record SET sign_in_provider='openai'").unwrap();
+            }
+            if method {
+                db.execute_batch("ALTER TABLE payer_record ADD COLUMN sign_in_method TEXT; UPDATE payer_record SET sign_in_method='chatgpt'").unwrap();
+            }
+            drop(db);
+            let (source, cutoff) = Source::open(&snapshot, true).unwrap();
+            assert_eq!(
+                source.take_batch(&store, &clock, cutoff, 1).unwrap(),
+                Some(1)
+            );
+            let pair: (Option<String>, Option<String>) = store.with_read(|db| db.query_row(
+                "SELECT sign_in_provider, sign_in_method FROM payer_record WHERE attempt_id='trial'", [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )).unwrap();
+            assert_eq!(pair.0.as_deref(), provider.then_some("openai"));
+            assert_eq!(pair.1.as_deref(), method.then_some("chatgpt"));
+        }
+    }
 
     #[test]
     fn payer_carry_restarts_after_a_committed_batch_and_reads_an_older_schema() {

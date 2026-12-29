@@ -894,6 +894,7 @@ async fn each_answered_fork_request_is_billed_once_under_the_forks_session() {
             charge_basis: Some("subscription_included".into()),
             paid_credits: false,
             auth_selection: "cred-head".into(),
+            sign_in: None,
             account_ref: Some("acct-head".into()),
             outcome: Some("completed".into()),
             provider_request_id: None,

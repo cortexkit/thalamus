@@ -69,6 +69,7 @@ impl Attempt {
                 model: run.model.clone(),
                 charge_basis: None,
                 auth_selection: account.credential_id.clone(),
+                sign_in: None,
                 account_ref: Some(account.account_id.clone()),
                 admission_id: admission_id.or_else(|| run.spend_admission_id.clone()),
                 run_id: Some(run.run_id.clone()),

@@ -90,12 +90,23 @@ ALTER TABLE payer_record ADD COLUMN provider_paid_credits INTEGER CHECK (provide
     "payer paid credits schema ahead",
 );
 
+const SIGN_IN_CHAIN: (&str, &[Migration], &str) = (
+    "payer_sign_in",
+    &[Migration {
+        version: 1,
+        statements: "ALTER TABLE payer_record ADD COLUMN sign_in_provider TEXT;
+ALTER TABLE payer_record ADD COLUMN sign_in_method TEXT;",
+    }],
+    "payer sign-in facts schema ahead",
+);
+
 fn payer_chains(
     paid_credits: bool,
 ) -> impl Iterator<Item = (&'static str, &'static [Migration], &'static str)> {
     PAYER_CHAINS
         .into_iter()
         .chain(paid_credits.then_some(PAID_CREDITS_CHAIN))
+        .chain(paid_credits.then_some(SIGN_IN_CHAIN))
 }
 
 /// One number for the payer store's schema that grows with every migration: its chains'
@@ -372,12 +383,20 @@ fn write_rows<'a>(
     let written = store.with_conn_fenced(|tx| {
         let mut written = 0;
         reused.clear();
-        for WriteRow { row, recorded_at_ms, declaration, provider_paid_credits } in rows.clone() {
-            if restored_at_ms.is_some() && tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM payer_record WHERE attempt_id=?1)",
-                [&row.attempt_id],
-                |r| r.get::<_, bool>(0),
-            )? {
+        for WriteRow {
+            row,
+            recorded_at_ms,
+            declaration,
+            provider_paid_credits,
+        } in rows.clone()
+        {
+            if restored_at_ms.is_some()
+                && tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM payer_record WHERE attempt_id=?1)",
+                    [&row.attempt_id],
+                    |r| r.get::<_, bool>(0),
+                )?
+            {
                 continue;
             }
             let new = tx.execute(
@@ -410,14 +429,30 @@ fn write_rows<'a>(
             written += new;
             if new == 0 {
                 reused.extend(other_request(tx, row)?);
-            } else if paid_credits && (row.paid_credits || provider_paid_credits.is_some()) {
+            } else if paid_credits
+                && (row.paid_credits || provider_paid_credits.is_some() || row.sign_in.is_some())
+            {
+                let sign_in = row.sign_in.as_ref();
                 tx.execute(
-                    "UPDATE payer_record SET paid_credits=?1, provider_paid_credits=?2 WHERE seq=?3",
-                    params![row.paid_credits.then_some(1), provider_paid_credits, tx.last_insert_rowid()],
+                    "UPDATE payer_record SET paid_credits=?1, provider_paid_credits=?2,
+                     sign_in_provider=?3, sign_in_method=?4 WHERE seq=?5",
+                    params![
+                        row.paid_credits.then_some(1),
+                        provider_paid_credits,
+                        sign_in.and_then(|s| s.provider.as_deref()),
+                        sign_in.and_then(|s| s.auth_method.as_deref()),
+                        tx.last_insert_rowid()
+                    ],
                 )?;
             }
             if let Some(session) = declaration.filter(|_| new > 0) {
-                keep_declaration(tx, &row.harness, &row.session, session.owner.as_deref(), session.at_ms)?;
+                keep_declaration(
+                    tx,
+                    &row.harness,
+                    &row.session,
+                    session.owner.as_deref(),
+                    session.at_ms,
+                )?;
             }
         }
         if written > 0 {

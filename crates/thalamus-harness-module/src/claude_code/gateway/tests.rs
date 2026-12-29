@@ -2151,6 +2151,8 @@ async fn a_request_that_met_a_usage_limit_goes_out_again_on_the_account_routing_
     let rig = rig().await;
     let mut first = login("acct-1", ONE);
     first.paid_credits = true;
+    first.provider = Some("anthropic".into());
+    first.method = Some("oauth".into());
     rig.sessions.answer([Admission::Chosen(first.clone())]);
     rig.sessions
         .continued
@@ -2217,6 +2219,12 @@ async fn a_request_that_met_a_usage_limit_goes_out_again_on_the_account_routing_
     })
     .await;
     for row in &billed {
+        if row["paid_credits"] == true {
+            assert_eq!(
+                row["sign_in"],
+                json!({"provider":"anthropic","auth_method":"oauth"})
+            );
+        }
         assert_eq!(
             row.get("paid_credits"),
             (row["credential_id"] == ONE && row["outcome"] == "failed")

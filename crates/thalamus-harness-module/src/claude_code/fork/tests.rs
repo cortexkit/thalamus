@@ -25,6 +25,7 @@ fn sent(finish: ReplyFinish, usage: ReplyUsage) -> ForkSent {
         credential_id: "oauth:anthropic:one".into(),
         account_id: "acct-1".into(),
         paid_credits: false,
+        sign_in: None,
         request_id: Some("req_1".into()),
         message_id: Some("msg_1".into()),
         outcome: crate::payer::report::names::COMPLETED,
@@ -48,7 +49,13 @@ fn usage() -> ReplyUsage {
 /// the cache writes split by lifetime as the reply split them. It states no charge basis.
 #[test]
 fn a_request_is_billed_under_the_forks_session_with_its_cache_writes_split() {
-    let row = payer_row(&fork(), "fork_run_1", &sent(ReplyFinish::EndTurn, usage()));
+    let mut attempt = sent(ReplyFinish::EndTurn, usage());
+    attempt.sign_in = cortexkit_role_routing::sign_in::AttemptSignIn::known(
+        Some("anthropic".into()),
+        Some("oauth".into()),
+    );
+    let row = payer_row(&fork(), "fork_run_1", &attempt);
+    assert_eq!(row.sign_in, attempt.sign_in);
     assert_eq!(row.request_kind, "fork_answer");
     assert_eq!(row.harness, "claude-code");
     assert_eq!(row.session, "cc-fork-1");

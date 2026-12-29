@@ -668,9 +668,8 @@ impl Runner {
         let payer = self.payer()?;
         // Declared before its first row, should the prepare's declaration have failed.
         payer.observe_fork(fork);
-        let account = flight
-            .admitted()
-            .map(|admitted| admitted.account.account_id);
+        let choice = flight.admitted().map(|admitted| admitted.account);
+        let account = choice.as_ref().map(|choice| choice.account_id.clone());
         let Some(billed) = payer.head_billing("pi", &fork.head, account.as_deref()) else {
             if self
                 .pi_forks()
@@ -697,6 +696,9 @@ impl Runner {
                 .unwrap_or_else(|p| p.into_inner())
                 .contains(id)
         });
+        if let Some(choice) = &choice {
+            row.record_sign_in(choice);
+        }
         Some(row)
     }
 

@@ -88,10 +88,21 @@ pub(super) fn warm(
     if answered {
         report[names::CACHE] = json!({"ttl_ms": ttl_ms, "warming": {"on": true}});
     }
-    if lease.account.paid_credits() {
+    mark(&mut report, &lease.account);
+    report
+}
+
+fn mark(report: &mut Value, account: &super::credential::Account) {
+    if account.paid_credits() {
         report["paid_credits"] = Value::Bool(true);
     }
-    report
+    if let Some(sign_in) = account
+        .routing
+        .as_ref()
+        .and_then(|choice| choice.plan_sign_in())
+    {
+        report["sign_in"] = json!(sign_in);
+    }
 }
 
 /// Anthropic's `usage` member as a billing report's counts.
@@ -210,9 +221,7 @@ fn attempt(
         names::MODEL: model,
         names::ATTEMPT: 1,
     });
-    if chosen.lease.account.paid_credits() {
-        report["paid_credits"] = Value::Bool(true);
-    }
+    mark(&mut report, &chosen.lease.account);
     if let Some(token) = step_token {
         report[names::STEP_TOKEN] = token.into();
     }

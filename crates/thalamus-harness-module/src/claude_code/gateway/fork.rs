@@ -161,6 +161,7 @@ pub(crate) struct ForkSent {
     pub credential_id: String,
     pub account_id: String,
     pub paid_credits: bool,
+    pub sign_in: Option<cortexkit_role_routing::sign_in::AttemptSignIn>,
     /// The provider's `request-id` header and the reply's message id.
     pub request_id: Option<String>,
     pub message_id: Option<String>,
@@ -480,6 +481,11 @@ impl ForkLane {
             credential_id: account.credential_id.clone(),
             account_id: account.account_id.clone(),
             paid_credits: lease.account.paid_credits(),
+            sign_in: lease
+                .account
+                .routing
+                .as_ref()
+                .and_then(|choice| choice.plan_sign_in()),
             request_id: None,
             message_id: None,
             outcome: names::FAILED,

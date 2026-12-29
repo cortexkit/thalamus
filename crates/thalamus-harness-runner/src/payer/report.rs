@@ -174,6 +174,9 @@ pub struct Report {
     pub request_kind: String,
     /// The vault record id of the login the request went out on.
     pub credential_id: String,
+    /// Evidence fixed when this attempt's credential was selected, not its model provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in: Option<cortexkit_role_routing::sign_in::AttemptSignIn>,
     #[serde(
         default,
         deserialize_with = "crate::routing::read_paid_credits",
@@ -308,6 +311,18 @@ fn warn_cache(attempt_id: &str, field: &str) {
         "a billing report's cache facts were left out");
 }
 
+/// The sign-in that a plugin names for the login of this request. A fact that is missing or
+/// unusable is left out, and never makes the bill itself unreadable.
+fn read_sign_in(value: &Value) -> Option<cortexkit_role_routing::sign_in::AttemptSignIn> {
+    let fact = |name: &str| {
+        value[name]
+            .as_str()
+            .filter(|text| !text.is_empty() && text.len() <= 256)
+            .map(str::to_owned)
+    };
+    cortexkit_role_routing::sign_in::AttemptSignIn::known(fact("provider"), fact("auth_method"))
+}
+
 impl Report {
     /// Read `report`, a routing report the plugin sent.
     pub fn read(report: &Value) -> Read {
@@ -376,6 +391,7 @@ impl Report {
                 billing_exhausted: report["billing_exhausted"] == true,
                 request_kind: text(names::REQUEST_KIND)?,
                 credential_id: text(names::CREDENTIAL_ID)?,
+                sign_in: read_sign_in(&report["sign_in"]),
                 paid_credits: report["paid_credits"] == true,
                 account_id: optional(names::ACCOUNT_ID),
                 admission_id: None,
@@ -516,6 +532,8 @@ pub struct Row {
     pub charge_basis: Option<String>,
     pub auth_selection: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in: Option<cortexkit_role_routing::sign_in::AttemptSignIn>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admission_id: Option<String>,
@@ -538,6 +556,21 @@ pub struct Row {
 pub const NO_COUNTS: &str = r#"{"usage":{}}"#;
 
 impl Row {
+    /// A sign-in that the plugin's own report named stands. Otherwise only the choice made
+    /// for this attempt can name it: a fork may instead have billed a fallback account, or
+    /// an older head's credential.
+    pub fn record_sign_in(&mut self, choice: &crate::routing::Choice) {
+        if self.sign_in.is_none()
+            && self.auth_selection == choice.credential_id
+            && self
+                .account_ref
+                .as_ref()
+                .is_none_or(|a| a == &choice.account_id)
+        {
+            self.sign_in = choice.plan_sign_in();
+        }
+    }
+
     pub(crate) fn record_applied_tier(&mut self, tier: &str) -> rusqlite::Result<()> {
         let mut usage: Map<String, Value> = self
             .usage_json
@@ -562,6 +595,7 @@ impl Row {
             model: report.model.clone(),
             charge_basis: report.charge_basis.clone(),
             auth_selection: report.credential_id.clone(),
+            sign_in: report.sign_in.clone(),
             account_ref: report.account_id.clone(),
             admission_id: None,
             run_id: None,
@@ -625,6 +659,29 @@ impl Row {
         row.admission_id = report.admission_id.clone();
         row.usage_json = Some(usage);
         row
+    }
+}
+
+impl crate::routing::Choice {
+    /// Only direct plan providers can charge these extras. The served model's
+    /// catalog name and a company gateway's provider are not sign-in evidence.
+    pub fn plan_sign_in(&self) -> Option<cortexkit_role_routing::sign_in::AttemptSignIn> {
+        let provider = self.provider.as_deref().filter(|name| !name.is_empty());
+        let method = self
+            .method
+            .as_deref()
+            .filter(|name| !name.is_empty() && *name != "unknown");
+        match (provider, method) {
+            (Some("anthropic"), Some("oauth") | None)
+            | (Some("openai"), Some("chatgpt") | None)
+            | (None, Some("oauth" | "chatgpt")) => {
+                cortexkit_role_routing::sign_in::AttemptSignIn::known(
+                    provider.map(str::to_owned),
+                    method.map(str::to_owned),
+                )
+            }
+            _ => None,
+        }
     }
 }
 

@@ -386,6 +386,7 @@ async fn bill_like_head(
             charge_basis: Some("subscription_included".into()),
             paid_credits: false,
             auth_selection: "c".into(),
+            sign_in: None,
             account_ref: Some("a".into()),
             outcome: Some("completed".into()),
             provider_request_id: None,
