@@ -1,5 +1,41 @@
 use super::*;
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the pinned OpenCode 2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_deployment_turn_with_placed_and_bundled_plugins() {
+    use crate::config::{Deployment, LaunchConfig};
+
+    for (label, override_plugin) in [("oc2-placed", true), ("oc2-bundled", false)] {
+        let rig = Rig::start_configured_host(
+            label,
+            None,
+            Default::default(),
+            false,
+            None,
+            (None, None),
+            |root, config| {
+                let mut file = json!({"format": 2, "opencode2": {"executable": config.executable}});
+                if override_plugin {
+                    file["opencode2"]["plugin"] = json!(config.plugin);
+                }
+                let deployment = Deployment::parse(file.to_string().as_bytes()).unwrap();
+                let resolved = LaunchConfig::resolve(root, deployment, Default::default());
+                config.plugin = resolved.opencode2.unwrap().plugin;
+            },
+        )
+        .await;
+        let binding = rig.binding("ses_deployment_plugin");
+        let status = rig
+            .turn(
+                &binding,
+                json!({"prompt":"Say hello", "send_id":"one", "model":model()}),
+            )
+            .await;
+        assert_eq!(status["state"], "completed", "{label}: {status}");
+        rig.running.shutdown().await;
+    }
+}
+
 const LOADER: &str = r#"
 import {readFileSync, closeSync, appendFileSync} from 'node:fs';
 const windowsReaderEntry = './windows-token.ts';

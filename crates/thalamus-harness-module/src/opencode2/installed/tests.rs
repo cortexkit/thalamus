@@ -27,7 +27,7 @@ struct Rig {
 }
 
 fn found(root: &Path) -> LaunchConfig {
-    LaunchConfig::resolve(Deployment::default(), Default::default())
+    LaunchConfig::resolve(root, Deployment::default(), Default::default())
         .beside(&root.join("config/thalamus-harness.jsonc"))
 }
 
@@ -296,7 +296,7 @@ fn by_deployment_file(root: &Path, installed: &Installed) -> LaunchConfig {
         },
     });
     let deployment = Deployment::parse(file.to_string().as_bytes()).unwrap();
-    LaunchConfig::resolve(deployment, Default::default())
+    LaunchConfig::resolve(root, deployment, Default::default())
 }
 
 /// Each name and value of the installed way, against a deployment file written out here.
@@ -729,7 +729,7 @@ fn a_list_of_providers_in_the_settings_replaces_the_whole_offer() {
     let settings =
         crate::settings::parse(r#"{"opencode2":{"enabled_providers":["openai","deepseek"]}}"#)
             .unwrap();
-    let config = LaunchConfig::resolve(Deployment::default(), settings);
+    let config = LaunchConfig::resolve(Path::new("/data"), Deployment::default(), settings);
     assert!(config.warnings.is_empty(), "{:?}", config.warnings);
     let found = config.found_opencode2(Path::new("/data")).unwrap();
     assert_eq!(

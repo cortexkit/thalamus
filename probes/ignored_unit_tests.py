@@ -668,9 +668,11 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module opencode2::servers::tests::real_opencode2_enabling_workers_keeps_the_held_heads_server",
     "thalamus-harness-module runner::tests_opencode2_real::plugin_loader::real_opencode2_plugin_loader_keeps_the_host_and_names_the_new_version",
     "thalamus-harness-module runner::tests_opencode2_real::plugin_loader::real_opencode2_plugin_loader_starts_with_the_vault_relay_on",
+    "thalamus-harness-module runner::tests_opencode2_real::plugin_loader::real_opencode2_deployment_turn_with_placed_and_bundled_plugins",
     "thalamus-harness-module runner::tests_opencode2_real::plugin_loader::real_opencode2_plugin_loader_failed_location_is_not_delivered_as_host_unavailable",
     "thalamus-harness-module runner::tests_opencode2_real::plugin_loader::real_opencode2_plugin_loader_refuses_a_fork_question_without_an_active_loader",
     "thalamus-harness-module pi_hosted::tests::real::plugin_loader::real_hosted_pi_plugin_loader_launches_the_fixed_entry_and_runs_a_turn",
+    "thalamus-harness-module pi_hosted::tests::real::plugin_loader::real_hosted_pi_deployment_turn_with_placed_and_bundled_extensions",
     "thalamus-harness-module runner::tests_opencode2_real::photo_below_fresh_marker::real_opencode2_first_request_after_a_marker_on_a_fresh_server_keeps_the_photo",
     "thalamus-harness-module runner::tests_opencode2_real::plugin_loader_versions::real_opencode2_a_photo_below_a_marker_survives_a_fresh_server_and_a_plugin_switch",
     "thalamus-harness-module runner::tests_opencode2_real::plugin_loader_versions::real_opencode2_real_loader_switch_between_turns_preserves_requests",
@@ -1228,6 +1230,7 @@ LOCAL_HOST_BINARY = {
     # resumes a session after a module restart, and serves the history Claude Code's
     # session file holds. No real account or quota.
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_runs_a_plan_tool_and_serves_what_the_model_was_sent",
+    "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_deployment_turn_with_placed_and_bundled_plugins",
     "thalamus-harness-module runner::tests_claude_code_real::send_answers_early::real_claude_code_first_send_answers_pending_before_cold_start_then_runs_the_turn",
     "thalamus-harness-module runner::tests_claude_code_real::send_answers_early::real_claude_code_hold_wins_a_delayed_handover_then_wakes_one_turn",
     "thalamus-harness-module runner::tests_claude_code_real::spend_limit::real_claude_code_spend_limit_pauses_then_resumes_or_cancels",

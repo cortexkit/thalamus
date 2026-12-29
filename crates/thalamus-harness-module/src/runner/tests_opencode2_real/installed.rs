@@ -189,7 +189,7 @@ impl Computer {
             "CORTEXKIT_OPENAI_AUTH_CODEX_ENDPOINT": format!("{origin}/codex/responses"),
         }}});
         let settings = crate::settings::parse(&settings.to_string()).unwrap();
-        let config = LaunchConfig::resolve(Deployment::default(), settings)
+        let config = LaunchConfig::resolve(Path::new(""), Deployment::default(), settings)
             .beside(&root.join("config/thalamus-harness.jsonc"));
         assert!(config.warnings.is_empty());
         let trust = "2a".repeat(16);

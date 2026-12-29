@@ -60,6 +60,7 @@ pub(super) fn pi_config(root: &Path, port: u16, commit: &str) -> HostedHeadsConf
     .unwrap();
     HostedHeadsConfig {
         found: None,
+        extension_choice: Default::default(),
         loader: None,
         pi,
         node: node.parent().unwrap().to_owned(),

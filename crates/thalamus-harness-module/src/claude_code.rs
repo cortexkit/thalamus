@@ -128,8 +128,8 @@ mod tests {
         assert!(relative.check().unwrap_err().contains("executable"));
     }
 
-    /// A plugin Claude Code can't load (none set, a relative path, or a folder without
-    /// `hooks/hooks.json`) never stops the module: the configuration still loads, and
+    /// An invalid override (a relative path or a folder without `hooks/hooks.json`)
+    /// never stops the module: the configuration still loads, and
     /// the problem is named for the host to refuse its sessions with.
     #[test]
     fn a_plugin_claude_code_cannot_load_is_named_and_never_refuses_the_configuration() {
@@ -155,9 +155,10 @@ mod tests {
         };
         let problem = |plugin: Option<&str>| load(plugin).plugin_problem();
         assert!(load(None).fork_tools);
-        assert!(problem(None)
-            .unwrap()
-            .contains("claude_code.plugin isn't set"));
+        assert_eq!(
+            load(None).plugin,
+            Some(crate::runtime_trees::RuntimeTree::ClaudeCode.folder(root.path()))
+        );
         assert!(problem(Some("claude-code-plugin"))
             .unwrap()
             .contains("absolute"));

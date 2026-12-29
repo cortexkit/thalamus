@@ -574,6 +574,7 @@ pub(super) fn settings(layout: &Layout, home: &Path, commit: Option<&str>) -> Se
         secrets: layout.secrets.clone(),
         hosted: HostedHeadsConfig {
             found: None,
+            extension_choice: Default::default(),
             loader: None,
             pi: layout.root.join("bin/pi"),
             node: layout.root.join("node"),
@@ -610,8 +611,7 @@ pub(super) fn settings(layout: &Layout, home: &Path, commit: Option<&str>) -> Se
     }
 }
 
-/// A start uses the extension placed for this build's commit and the anthropic-auth the
-/// shared settings name, and refuses by name when either is missing.
+/// A start prefers the placed extension when it can serve both sessions and the catalog.
 #[test]
 #[cfg(unix)]
 fn a_start_resolves_this_builds_extension_and_anthropic_auth() {
@@ -619,24 +619,21 @@ fn a_start_resolves_this_builds_extension_and_anthropic_auth() {
     let (_home_dir, home) = home_with(json!(["../../auth/@cortexkit/pi-anthropic-auth"]));
     let head = check(&layout.data, "demo", &layout.session_file).unwrap();
 
-    let error = launch_for(&head, &settings(&layout, &home, None), "token").unwrap_err();
-    assert!(error.contains("names no commit"), "{error}");
-    let error =
-        launch_for(&head, &settings(&layout, &home, Some("012345678")), "token").unwrap_err();
-    assert!(
-        error.contains(
-            &layout
-                .data
-                .join("pi-extension-012345678")
-                .display()
-                .to_string()
-        ),
-        "{error}"
-    );
+    let bundled = crate::runtime_trees::RuntimeTree::Pi
+        .folder(&layout.data)
+        .join("index.ts");
+    for commit in [None, Some("012345678")] {
+        let launch = launch_for(&head, &settings(&layout, &home, commit), "token").unwrap();
+        assert_eq!(launch.extensions[0], bundled);
+    }
 
     let extension = layout.data.join("pi-extension-012345678");
     std::fs::create_dir_all(&extension).unwrap();
     std::fs::write(extension.join("index.ts"), "export default () => {};\n").unwrap();
+    let incomplete =
+        launch_for(&head, &settings(&layout, &home, Some("012345678")), "token").unwrap();
+    assert_eq!(incomplete.extensions[0], bundled);
+    std::fs::write(extension.join("catalog.ts"), "export default () => {};\n").unwrap();
     let launch = launch_for(
         &head,
         &settings(&layout, &home, Some("012345678")),
@@ -702,6 +699,7 @@ fn pi_sign_in_plugins_set_launch_order_and_identity_without_user_settings() {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, "stand-in").unwrap();
     }
+    std::fs::write(extension.with_file_name("catalog.ts"), "stand-in").unwrap();
     let plugins = ["pi-openai-auth", "pi-anthropic-auth", "pi-antigravity-auth"]
         .map(|name| layout.root.join("@cortexkit").join(name));
     for package in &plugins {
@@ -1960,6 +1958,11 @@ done
     async fn a_start_replaces_only_the_head_whose_extension_differs() {
         use thalamus_harness::process_identity::proven_gone;
         let (layout, bin, _home_dir, home) = head_with(SERVING_PI);
+        std::fs::write(
+            layout.data.join("pi-extension-012345678/catalog.ts"),
+            "catalog",
+        )
+        .unwrap();
         std::fs::write(bin.join("serve"), "").unwrap();
         let other = layout
             .root
@@ -2022,9 +2025,18 @@ done
         // The configuration the next build's digests are measured from, as its start reads
         // it: the heads' Pi, Node and variables.
         std::fs::write(layout.data.join("config.json"), heads_config.to_string()).unwrap();
+        let mut config = crate::config::tests::at(&layout.data);
+        std::sync::Arc::make_mut(&mut config)
+            .pi
+            .as_mut()
+            .unwrap()
+            .hosted_heads
+            .as_mut()
+            .unwrap()
+            .extension_choice = Default::default();
         let expected = crate::holder_launch::digest::expected_with(
             &layout.data,
-            &crate::config::tests::at(&layout.data),
+            &config,
             Some(&home),
             Some("012345678"),
         )

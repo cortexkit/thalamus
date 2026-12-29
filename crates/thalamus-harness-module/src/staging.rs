@@ -178,6 +178,7 @@ pub fn run(args: Vec<std::ffi::OsString>, user_path: &Path) -> i32 {
     }
     let root = Path::new(data);
     let config = match crate::config::LaunchConfig::read_for_offline(
+        root,
         &crate::config::config_path(root),
         user_path,
     ) {

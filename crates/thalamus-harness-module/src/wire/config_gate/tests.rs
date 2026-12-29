@@ -510,7 +510,7 @@ async fn a_declaration_the_daemon_already_has_goes_on_to_the_settings() {
         answer(FrameType::Response, reply).await;
     };
     let deployment = root.path().join("config.json");
-    let (loaded, ()) = tokio::join!(replies.load(&tx, &deployment, &user), daemon);
+    let (loaded, ()) = tokio::join!(replies.load(&tx, root.path(), &deployment, &user), daemon);
     assert!(!loaded.unwrap().config.settings.carry_containment);
 }
 

@@ -582,6 +582,7 @@ fn cached_paths_are_applied_at_start_only_when_enabled_and_available() {
     });
     let config = |card: &Value| {
         Arc::new(LaunchConfig::resolve(
+            root,
             Deployment::parse(&serde_json::to_vec(card).unwrap()).unwrap(),
             Default::default(),
         ))

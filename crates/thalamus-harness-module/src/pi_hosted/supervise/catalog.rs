@@ -666,7 +666,7 @@ mod tests {
         }
         let catalog = version.join("catalog.ts");
         let fixed = loader.join("index.ts");
-        for entry in [&catalog, &fixed] {
+        for entry in [&catalog, &fixed, &version.join("index.ts")] {
             std::fs::write(entry, "export default () => {};").unwrap();
         }
         settings.hosted.loader = Some(loader);
@@ -714,7 +714,12 @@ mod tests {
         assert!(head().err().unwrap().contains("has no index.ts"));
         assert!(probe().is_ok(), "a catalog must not need the loader");
         std::fs::remove_file(catalog).unwrap();
-        assert!(probe().err().unwrap().contains("catalog.ts is missing"));
+        assert_eq!(
+            probe().unwrap().extensions[0],
+            crate::runtime_trees::RuntimeTree::Pi
+                .folder(&layout.data)
+                .join("catalog.ts"),
+        );
     }
 
     pub(super) fn pi_list(state: &State) -> Value {

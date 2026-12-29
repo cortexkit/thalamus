@@ -151,6 +151,7 @@ impl Replies {
     pub(super) async fn load(
         &self,
         tx: &mpsc::Sender<Frame>,
+        root: &Path,
         deployment: &Path,
         user_path: &Path,
     ) -> Result<Loaded, Error> {
@@ -204,7 +205,7 @@ impl Replies {
             // on the built-in defaults and never on the unapproved file, until the
             // person approves a view on the approving device.
             return Ok(Loaded {
-                config: LaunchConfig::resolve(deployment, settings::Settings::default())
+                config: LaunchConfig::resolve(root, deployment, settings::Settings::default())
                     .beside(user_path),
                 report: None,
                 unapproved: Some(match selected.refused {
@@ -222,7 +223,7 @@ impl Replies {
             });
         };
         Ok(Loaded {
-            config: LaunchConfig::resolve(deployment, settings).beside(user_path),
+            config: LaunchConfig::resolve(root, deployment, settings).beside(user_path),
             report: selected.report,
             unapproved: selected.refused.map(|reason| {
                 (

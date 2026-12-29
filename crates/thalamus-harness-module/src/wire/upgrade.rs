@@ -146,14 +146,15 @@ async fn load_settings(
     tx: &mpsc::Sender<Frame>,
     replies: &config_gate::Replies,
     ack: &ModuleHelloAckBody,
+    root: &Path,
     deployment: &Path,
     user: &Path,
 ) -> Result<config_gate::Loaded, Error> {
     if config_gate::enabled(ack) {
-        replies.load(tx, deployment, user).await
+        replies.load(tx, root, deployment, user).await
     } else {
         Ok(config_gate::Loaded {
-            config: LaunchConfig::read(deployment, user)?,
+            config: LaunchConfig::read(root, deployment, user)?,
             report: None,
             unapproved: None,
         })
@@ -231,6 +232,7 @@ pub(super) struct Control<'a> {
     path: &'a Path,
     #[cfg(not(windows))]
     manifest: ModuleManifest,
+    root: &'a Path,
     deployment: &'a Path,
     user: &'a Path,
     health: Arc<Health>,
@@ -257,6 +259,7 @@ impl<'a> Control<'a> {
     pub(super) fn new(
         #[cfg(not(windows))] path: &'a Path,
         #[cfg(not(windows))] manifest: ModuleManifest,
+        root: &'a Path,
         deployment: &'a Path,
         user: &'a Path,
         stream: Box<dyn ModuleStream>,
@@ -304,6 +307,7 @@ impl<'a> Control<'a> {
             path,
             #[cfg(not(windows))]
             manifest,
+            root,
             deployment,
             user,
             health,
@@ -331,7 +335,7 @@ impl<'a> Control<'a> {
         loop {
             let ended = tokio::select! {
                 result = &mut self.wire.task => result,
-                loaded = load_settings(&self.wire.tx, &self.wire.replies, &self.ack, self.deployment, self.user) => {
+                loaded = load_settings(&self.wire.tx, &self.wire.replies, &self.ack, self.root, self.deployment, self.user) => {
                     return Ok(loaded.map(|mut loaded| {
                         self.pending_report = loaded.report.take();
                         loaded
@@ -421,7 +425,7 @@ impl<'a> Control<'a> {
     ) -> Result<(), Result<Result<(), Error>, tokio::task::JoinError>> {
         let loaded = tokio::select! {
             ended = &mut self.wire.task => return Err(ended),
-            loaded = load_settings(&self.wire.tx, &self.wire.replies, &self.ack, self.deployment, self.user) => loaded,
+            loaded = load_settings(&self.wire.tx, &self.wire.replies, &self.ack, self.root, self.deployment, self.user) => loaded,
         };
         let loaded = match loaded {
             Ok(loaded) => loaded,
@@ -556,7 +560,7 @@ impl<'a> Control<'a> {
         if let Some((retained, ready)) = settings {
             let loaded = tokio::select! {
                 result = &mut self.wire.task => return Err(result.map_err(Error::from).and_then(|result| result)),
-                loaded = load_settings(&self.wire.tx, &self.wire.replies, &self.ack, self.deployment, self.user) => loaded.map_err(Err)?,
+                loaded = load_settings(&self.wire.tx, &self.wire.replies, &self.ack, self.root, self.deployment, self.user) => loaded.map_err(Err)?,
             };
             let matches = retained.same_settings(&loaded.config);
             if !matches {

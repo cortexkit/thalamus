@@ -34,6 +34,31 @@ fn plugin_loader_version_is_measured_once_and_off_answers_are_unchanged() {
 }
 
 #[test]
+fn plugin_loader_recovers_when_its_version_folder_appears() {
+    let dir = tempfile::tempdir().unwrap();
+    let version = dir.path().join("version");
+    let reports = Reports::configured(Some(dir.path()), &version);
+    let answer = || reports.answer((StatusCode::OK, json!({"managed":true})));
+    assert_eq!(answer().1, json!({"error":"plugin_unavailable"}));
+    assert!(reports.health().0[0].contains(version.to_str().unwrap()));
+
+    std::fs::create_dir(&version).unwrap();
+    let entry = version.join("index.ts");
+    std::fs::write(&entry, "export default {};").unwrap();
+    reports.desired.as_ref().unwrap().lock().unwrap().retry_at = Instant::now() + RETRY_DELAY;
+    assert_eq!(answer().0, StatusCode::SERVICE_UNAVAILABLE);
+
+    reports.desired.as_ref().unwrap().lock().unwrap().retry_at = Instant::now();
+    let (status, body) = answer();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body["plugin"]["entry"],
+        json!(entry.canonicalize().unwrap())
+    );
+    assert!(reports.health().0.is_empty());
+}
+
+#[test]
 fn plugin_loader_reports_accumulate_failures_and_only_old_versions_are_info() {
     let (_dir, reports) = configured();
     reports.hear("/one", &[]);

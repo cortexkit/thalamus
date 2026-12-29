@@ -942,14 +942,12 @@ async fn start_pi(
         // run's cache only during its tool waits when the run asks so.
         runner.declare_cache_tool_waits(crate::pi_head::HARNESS);
     }
-    if let Some(loader) = config
-        .hosted_heads
-        .as_ref()
-        .and_then(|hosted| hosted.loader.as_deref())
-    {
-        let commit = crate::pi_hosted::build_commit()
-            .ok_or("a Pi loader needs this build's extension commit")?;
-        endpoint.configure_loader(loader, &root.join(format!("pi-extension-{commit}")), health);
+    if let Some(hosted) = &config.hosted_heads {
+        if let Some(loader) = &hosted.loader {
+            let commit = crate::pi_hosted::build_commit();
+            let extension = hosted.extension(root, commit.as_deref())?;
+            endpoint.configure_loader(loader, &extension, health);
+        }
     }
     if found {
         // A chat that is stored here is one somebody goes on with.
@@ -1440,6 +1438,7 @@ async fn run_inner(
         &connection_file_path,
         #[cfg(not(windows))]
         manifest,
+        root,
         &deployment,
         &user_path,
         stream,
@@ -1495,6 +1494,10 @@ async fn run_inner(
         .map(|(detail, summary, cause)| (Some(detail), summary, Some(cause)))
         .unwrap_or_default();
     health.settings(unapproved, summary, warnings, cause);
+    for (component, reason) in &config.plugin_fallbacks {
+        tracing::warn!(target: "plugin", component, %reason, "using the bundled runtime tree");
+    }
+    health.plugin_fallbacks(config.plugin_fallbacks.clone());
     hold.over();
     let opening = async {
         let mut hold = start_hold::Hold::new(&health, &serving, &drain);
@@ -1554,6 +1557,15 @@ async fn run_inner(
     // Set once the connection has ended: a start that waits for its next attempt then ends.
     let (connection_ended, mut ending) = tokio::sync::watch::channel(false);
     let starting_hosts = async {
+        // The data folder exists now, and the loaders need their entries before a host attaches.
+        let plugin_data = opened.root.clone();
+        if let Err(error) = tokio::task::spawn_blocking(move || {
+            crate::runtime_trees::prepare_at_start(&plugin_data);
+        })
+        .await
+        {
+            tracing::warn!(target: "plugin", %error, "could not prepare bundled runtime trees");
+        }
         // Whether the daemon keeps this module's containment, and its held hosts, across
         // a restart: it decides what the stop does on a drain `restart` (`crate::drain`).
         let carry_containment = config.settings.carry_containment;

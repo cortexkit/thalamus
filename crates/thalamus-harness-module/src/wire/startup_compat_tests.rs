@@ -601,6 +601,7 @@ async fn windows_pi_starts_its_hosted_supervisor_without_a_listed_head() {
     let config = crate::config::PiConfig {
         hosted_heads: Some(crate::config::HostedHeadsConfig {
             found: None,
+            extension_choice: Default::default(),
             pi: root.join("cli.js"),
             node: root.join("node"),
             loader: None,

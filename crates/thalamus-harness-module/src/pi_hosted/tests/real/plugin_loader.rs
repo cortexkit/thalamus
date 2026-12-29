@@ -1,6 +1,42 @@
 use super::*;
 use crate::tests::loader_versions::{request_bodies, Versions};
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the pinned Pi in PI_BIN, Node and python3; loopback stand-in model"]
+async fn real_hosted_pi_deployment_turn_with_placed_and_bundled_extensions() {
+    for placed in [true, false] {
+        let rig = rig_with_commit("012345678".into()).await;
+        if !placed {
+            std::fs::remove_file(rig.data.join("pi-extension-012345678")).unwrap();
+        }
+        let settings = rig.settings(open_tests::host(&rig.f));
+        let hosted = start_with(settings);
+        until("the Pi head to attach", 60, &rig.stderr, || {
+            open_tests::attached(&rig.f, &rig.session)
+        })
+        .await;
+        let runner = open_tests::runner(&rig.f);
+        let core = rig.core();
+        rig.adopt(&runner, false).await;
+        let turn = open_tests::went_out(
+            &runner,
+            &core,
+            &json!({"send_id":"deployment-first",
+            "prompt":"PI_DEPLOYMENT_TURN", "model":{"provider":"probe", "model":"probe"}}),
+        )
+        .await;
+        let status = open_tests::run_end(&runner, &core, &turn["run_id"]).await;
+        assert_eq!(status["state"], "completed", "placed={placed}: {status}");
+        if !placed {
+            assert!(crate::runtime_trees::RuntimeTree::Pi
+                .folder(&rig.data)
+                .join("index.ts")
+                .is_file());
+        }
+        hosted.shutdown().await;
+    }
+}
+
 struct RealLoader {
     rig: Rig,
     versions: Versions,

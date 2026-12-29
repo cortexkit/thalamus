@@ -12,7 +12,7 @@ const CLAUDE: DiscoverableHarness = DiscoverableHarness::ClaudeCode;
 
 /// Where this host's program and plugin come from.
 pub(super) enum Source {
-    /// `config.json` names both, and the program has to be a release this build knows.
+    /// `config.json` names the program, and it has to be a release this build knows.
     Configured(super::super::Config),
     /// The copy on this computer now, with the plugin this build carries.
     Installed(Arc<Programs>),
@@ -28,7 +28,7 @@ impl ClaudeCodeHost {
     /// Why Claude Code can't load the module's plugin, if it can't.
     pub(super) fn plugin_problem(&self) -> Option<String> {
         match &self.source {
-            Source::Configured(config) => config.plugin_problem(),
+            Source::Configured(config) => self.plugin().err().or_else(|| config.plugin_problem()),
             Source::Installed(_) => self.plugin().err(),
         }
     }
@@ -36,13 +36,20 @@ impl ClaudeCodeHost {
     /// The folder of the plugin a process loads now. The plugin this build carries is checked
     /// each time, and written again if a file of it changed.
     pub(super) fn plugin(&self) -> Result<Option<PathBuf>, String> {
-        match &self.source {
-            Source::Configured(config) => Ok(config.plugin.clone()),
-            Source::Installed(programs) => RuntimeTree::ClaudeCode
-                .prepare(programs.root())
-                .map(Some)
-                .map_err(|error| format!("Claude Code's plugin can't be written: {error}")),
-        }
+        let tree = RuntimeTree::ClaudeCode;
+        let root = match &self.source {
+            Source::Configured(config) => {
+                let root = self.folder.parent().expect("Claude Code's data folder");
+                if config.plugin.as_deref() != Some(tree.folder(root).as_path()) {
+                    return Ok(config.plugin.clone());
+                }
+                root
+            }
+            Source::Installed(programs) => programs.root(),
+        };
+        tree.prepare(root)
+            .map(Some)
+            .map_err(|error| format!("Claude Code's plugin can't be written: {error}"))
     }
 
     /// The program for a process started now.

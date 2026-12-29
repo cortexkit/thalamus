@@ -315,6 +315,17 @@ impl Rig {
         executable: PathBuf,
         fork_tools: bool,
     ) -> Self {
+        Self::start_configured_with(root, hook, plans, executable, fork_tools, |_, _| {}).await
+    }
+
+    async fn start_configured_with(
+        root: PathBuf,
+        hook: Option<&str>,
+        plans: &Value,
+        executable: PathBuf,
+        fork_tools: bool,
+        configure: impl FnOnce(&Path, &mut crate::claude_code::Config),
+    ) -> Self {
         let level = std::env::var("THALAMUS_TEST_LOG_LEVEL")
             .ok()
             .and_then(|level| level.parse().ok())
@@ -356,12 +367,13 @@ impl Rig {
         } else {
             repo().join("claude-code-plugin/thalamus")
         };
-        let config = crate::claude_code::Config {
+        let mut config = crate::claude_code::Config {
             fork_tools,
             executable,
             version: crate::claude_code::process::PINNED_VERSION.into(),
             plugin: Some(plugin),
         };
+        configure(&root, &mut config);
         let provider = FakeProvider::with_modules(&["prefrontal-core"]);
         provider
             .texts
@@ -591,6 +603,48 @@ fn entries(page: &Value) -> Vec<Value> {
         .as_array()
         .unwrap_or_else(|| panic!("not a page: {page}"))
         .clone()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs the pinned Claude Code in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_deployment_turn_with_placed_and_bundled_plugins() {
+    use crate::config::{Deployment, LaunchConfig};
+
+    let executable = PathBuf::from(std::env::var_os("THALAMUS_CLAUDE_CODE_BIN").unwrap());
+    for (label, override_plugin) in [("cc-placed", true), ("cc-bundled", false)] {
+        let rig = Rig::start_configured_with(
+            crate::tests::scratch::scratch(label),
+            None,
+            &json!({}),
+            executable.clone(),
+            false,
+            |root, config| {
+                let mut file = json!({"format": 2, "claude_code": {
+                    "executable": config.executable, "version": config.version
+                }});
+                if override_plugin {
+                    file["claude_code"]["plugin"] = json!(config.plugin);
+                }
+                let deployment = Deployment::parse(file.to_string().as_bytes()).unwrap();
+                let resolved = LaunchConfig::resolve(root, deployment, Default::default());
+                config.plugin = resolved.claude_code.unwrap().plugin;
+            },
+        )
+        .await;
+        let binding = rig.binding("deployment-plugin");
+        let status = rig
+            .turn(
+                &binding,
+                json!({"prompt":"Say hello", "send_id":"one",
+            "model": model(), "plan": plan()}),
+            )
+            .await;
+        assert_eq!(status["state"], "completed", "{label}: {status}");
+        rig.host.shutdown().await;
+        rig.watcher.abort();
+        rig.mcp.abort_calls();
+        rig.host.release_test_tool_lane();
+    }
 }
 
 /// A turn that calls a plan tool runs to its answer, and the session's history serves

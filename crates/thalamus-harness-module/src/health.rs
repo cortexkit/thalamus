@@ -58,6 +58,7 @@ struct Readiness {
     /// beside the other components but kept out of the aggregate verdict: each host is
     /// served, and a degraded report could drive a restart that cuts its turns.
     held_settings: Option<String>,
+    plugin_fallbacks: std::collections::BTreeMap<&'static str, String>,
     host_errors: std::collections::BTreeMap<String, (String, HarnessCause)>,
     pi_billing_kept_folders: Option<usize>,
     released_pi_heads: Option<Vec<String>>,
@@ -110,6 +111,7 @@ impl Default for Health {
                 restore_retention: None,
                 routing_outbox: None,
                 held_settings: None,
+                plugin_fallbacks: Default::default(),
                 host_errors: Default::default(),
                 pi_billing_kept_folders: None,
                 released_pi_heads: None,
@@ -133,6 +135,10 @@ impl crate::session_events::Registry for Health {
 }
 
 impl Health {
+    pub(crate) fn plugin_fallbacks(&self, notes: std::collections::BTreeMap<&'static str, String>) {
+        self.readiness.write().unwrap().plugin_fallbacks = notes;
+    }
+
     pub(crate) fn daemon_features(&self, missing_ops: Vec<&'static str>) {
         self.readiness.write().unwrap().missing_daemon_ops = missing_ops;
     }
@@ -639,6 +645,10 @@ impl Health {
             "sealed_history":component(&archive_space),
         },"sessions":r.sessions,"observations":0,
             "bus_unreachable_age_ms":bus_unreachable_age_ms});
+        // A bundled fallback still works; it must not drive a restart.
+        for (name, reason) in &r.plugin_fallbacks {
+            metrics["components"][*name] = json!({"ready":true,"reason":reason});
+        }
         if let Some(stopped) = r.agent_streams.upgrade() {
             let reason = stopped.lock().unwrap_or_else(|p| p.into_inner());
             metrics["components"]["agent_streams"] = component(&reason);

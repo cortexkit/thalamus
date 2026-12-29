@@ -531,7 +531,8 @@ the file itself may be missing. The format-2 file has only these keys:
 | Key | Meaning |
 |---|---|
 | `format` | Must be `2`. |
-| `opencode2.executable`, `opencode2.plugin` | The OpenCode 2 executable and Thalamus plugin folder. Required in the `opencode2` section. The section replaces the search for OpenCode as a whole. |
+| `opencode2.executable` | The OpenCode 2 executable. Required in the `opencode2` section. |
+| `opencode2.plugin` | Optional Thalamus plugin folder. The module uses its bundled plugin if this key is omitted. If the named folder does not exist, the module uses the bundled plugin and names the missing folder in health. |
 | `opencode2.loader` | Loader folder for the carried OpenCode 2 server. |
 | `opencode2.providers` | Deployment-written object passed to OpenCode's provider settings as-is (for example, `provider` or `model` for a test rig). `enabled_providers` is refused here; it belongs in the user file. |
 | `opencode2.hosts.plugins` | Further plugins loaded before the Thalamus plugin, such as auth plugins. |
@@ -544,7 +545,7 @@ the file itself may be missing. The format-2 file has only these keys:
 | `pi.hosted_heads.loader`, `pi.hosted_heads.node`, `pi.hosted_heads.pi` | The loader folder, Node binary's folder, and Pi entry point (executable on Unix, npm `cli.js` on Windows) for hosted heads (§3.2). |
 | `pi.hosted_heads.cache_policy`, `pi.hosted_heads.env` | Cache policy providers and deployment variables for hosted heads. |
 | `claude_code.executable`, `claude_code.version` | The Claude Code executable and version. Required in the `claude_code` section, which is optional. |
-| `claude_code.plugin` | Absolute path to the Claude Code plugin folder containing `hooks/hooks.json`. A missing or invalid plugin path leaves the module's other hosts available, but Claude Code sessions are refused. |
+| `claude_code.plugin` | Optional absolute path to the Claude Code plugin folder containing `hooks/hooks.json`. The module uses its bundled plugin if this key is omitted. If the named folder does not exist, the module uses the bundled plugin and names the missing folder in health. |
 | `antigravity.executable`, `antigravity.version`, `antigravity.enabled` | The Antigravity executable and version, required in the `antigravity` section, which is optional. `enabled` is off by default here: a section without `"enabled": true` keeps Antigravity off, also when a copy is on this computer. |
 
 Unknown deployment keys are refused. The OpenCode 2 server runs with a private home,
@@ -662,7 +663,8 @@ The store's folder, which the daemon's storage descriptor names; by default
 | `pi/roots.json` | Billing folder declarations for send-started sessions, never listed heads. A declaration gets its native session id at attach and includes the byte cutoff for a received journal. |
 | `hosted-heads-processes/` | Process records of running hosted heads. |
 | `hosts/pi/` | The person's own Pi as CortexKit runs it ([§3.5](#35-a-persons-own-pi)): `set-up.json`, a folder `own-<version>-<digest>` per copy and `sign-ins-<revision>-<digest>` per set of sign-in plugins. Absent until something needs Pi. |
-| `pi-extension-<commit>/` | The Pi extension placed for a build, named by the first nine hex digits of its commit. |
+| `host-plugins/` | The bundled plugin trees the module writes out at startup. |
+| `pi-extension-<commit>/` | An optional Pi extension override, named by the first nine hex digits of the build's commit. |
 
 #### Saved tool outputs
 
@@ -787,21 +789,19 @@ For each listed head, the module runs
 <pi> --mode rpc --session <session file> --no-extensions -e <extension>/index.ts -e <sign-in package> ...
 ```
 
-where `<extension>` is `<data>/pi-extension-<commit>` when Pi loads the extension
-directly, and the configured `pi.hosted_heads.loader` folder when a loader is set. With a
-loader, Pi loads the loader, and the loader loads the extension version the module names,
-`<data>/pi-extension-<commit>/index.ts`, switching to a newly named version only at the
-start of a run, so a new extension version doesn't replace the Pi process. Pi runs in
+The module uses `<data>/pi-extension-<commit>` if it contains both `index.ts` and
+`catalog.ts`. Otherwise it uses its bundled extension, including on builds without a
+commit. It logs an incomplete placed folder by name. When `pi.hosted_heads.loader`
+is set, Pi loads that folder instead of the extension directly. The loader switches
+to the extension the module selects at the start of a run, so a new extension version
+doesn't replace the Pi process. Pi runs in
 the working directory the session file's header records, under a holder: the
 module's own image in its holder mode, which keeps Pi's stdin and stdout, records Pi
 and its keeper in `holders/pi-<name>.json` (with the SHA-256 of Pi's launch token, never
 the token) and writes Pi's process record. A module start that finds a head's holder
 running adopts it and starts no second Pi; one whose holder doesn't answer leaves the
-head Unknown, named on health and asked again. A build that names no commit (a modified
-tree) starts no head, with or without a loader, and logs why; so does one whose
-`<extension>` folder has no `index.ts`. With a loader but no extension folder placed for
-the build, Pi starts, but its loader finds no version to load, and Pi shuts down when its
-session starts. Listed heads and on-demand sessions load `pi.plugins` in order after
+head Unknown, named on health and asked again. Listed heads and on-demand sessions
+load `pi.plugins` in order after
 Thalamus's extension. The launch's vault relay gives each recognized sign-in package
 access to its provider's accounts. Hosted Pi gets the model facts path when enabled. The paths,
 order and package contents are part of the launch identity. A configured list, even

@@ -113,8 +113,7 @@ fn walk(
 
 /// The digests this build's configuration in the module data folder `root` gives each host
 /// it would hold, by host id: the shared OpenCode 2 server's, and each listed hosted Pi
-/// head's. A configured host whose digests can't both be computed now (its executable
-/// missing, no extension placed for this build) is left out; [`expectations`] keeps it,
+/// head's. A configured host whose digests can't both be computed now is left out; [`expectations`] keeps it,
 /// with the reason.
 pub(crate) fn expected(
     root: &Path,
@@ -192,7 +191,7 @@ fn expectations_with(
 ) -> BTreeMap<String, Expectation> {
     let mut expectations = BTreeMap::new();
     if let Some(opencode2) = &config.opencode2 {
-        let expectation = opencode2_expectation(config, opencode2);
+        let expectation = opencode2_expectation(root, config, opencode2);
         if crate::opencode2::expects_workers(root, opencode2) {
             expectations.insert(
                 crate::opencode2::held::WORKERS_HOST_ID.to_owned(),
@@ -219,7 +218,7 @@ pub fn expectation_of(source: &Source, host: &str) -> Option<Expectation> {
             .config
             .opencode2
             .as_ref()
-            .map(|opencode2| opencode2_expectation(&source.config, opencode2));
+            .map(|opencode2| opencode2_expectation(&source.root, &source.config, opencode2));
     }
     if host == crate::opencode2::held::WORKERS_HOST_ID {
         return source
@@ -227,7 +226,7 @@ pub fn expectation_of(source: &Source, host: &str) -> Option<Expectation> {
             .opencode2
             .as_ref()
             .filter(|config| crate::opencode2::expects_workers(&source.root, config))
-            .map(|opencode2| opencode2_expectation(&source.config, opencode2));
+            .map(|opencode2| opencode2_expectation(&source.root, &source.config, opencode2));
     }
     crate::pi_hosted::launch_digests(
         &source.root,
@@ -245,6 +244,7 @@ pub fn expectation_of(source: &Source, host: &str) -> Option<Expectation> {
 
 /// Measure the shared OpenCode 2 server's launch and plugin independently.
 fn opencode2_expectation(
+    root: &Path,
     launch: &crate::config::LaunchConfig,
     config: &crate::opencode2::Config,
 ) -> Expectation {
@@ -252,14 +252,15 @@ fn opencode2_expectation(
     let launch = crate::opencode2::launch_facts(config, true)
         .map(|facts| launch_digest(&facts))
         .map_err(|error| format!("the OpenCode 2 server's launch can't be read: {error}"));
-    let plugin = match found {
-        true => Ok(crate::opencode2::installed::plugin_digest()),
-        false => content_digest(config.loaded_plugin()).map_err(|error| {
-            format!(
-                "the OpenCode 2 plugin folder {}: {error}",
-                config.loaded_plugin().display()
-            )
-        }),
+    let bundled = crate::runtime_trees::RuntimeTree::OpenCode2;
+    let loaded = config.loaded_plugin();
+    let plugin = if found {
+        Ok(crate::opencode2::installed::plugin_digest())
+    } else if loaded == bundled.folder(root) {
+        Ok(bundled.content_digest().into())
+    } else {
+        content_digest(loaded)
+            .map_err(|error| format!("the OpenCode 2 plugin folder {}: {error}", loaded.display()))
     };
     Expectation {
         algorithm: ALGORITHM.into(),
@@ -673,6 +674,7 @@ pub fn run(args: Vec<std::ffi::OsString>, user_path: &Path) -> i32 {
         }
     };
     let config = match crate::config::LaunchConfig::read_for_offline(
+        &root,
         &crate::config::config_path(&root),
         user_path,
     ) {

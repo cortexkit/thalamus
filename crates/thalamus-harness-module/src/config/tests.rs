@@ -3,7 +3,7 @@ use serde_json::Value;
 
 pub(crate) fn at(root: &Path) -> std::sync::Arc<LaunchConfig> {
     std::sync::Arc::new(
-        LaunchConfig::read(&root.join("config.json"), &root.join("user.jsonc")).unwrap(),
+        LaunchConfig::read(root, &root.join("config.json"), &root.join("user.jsonc")).unwrap(),
     )
 }
 
@@ -53,6 +53,69 @@ fn installed() -> serde_json::Value {
 }
 
 #[test]
+fn deployment_uses_bundled_plugins_when_paths_are_omitted() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut card = installed();
+    card["opencode2"].as_object_mut().unwrap().remove("plugin");
+    std::fs::write(root.join("config.json"), card.to_string()).unwrap();
+    let config = at(root);
+    assert_eq!(
+        config.opencode2.as_ref().unwrap().plugin,
+        RuntimeTree::OpenCode2.folder(root)
+    );
+    assert_eq!(
+        config.claude_code.as_ref().unwrap().plugin,
+        Some(RuntimeTree::ClaudeCode.folder(root))
+    );
+    assert!(config.plugin_fallbacks.is_empty());
+}
+
+#[test]
+fn deployment_reports_missing_plugin_overrides_without_degrading_health() {
+    use std::fs;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut card = installed();
+    let open = root.join("open-override");
+    let claude = root.join("claude-override");
+    card["opencode2"]["plugin"] = json!(open);
+    card["claude_code"]["plugin"] = json!(claude);
+    fs::write(root.join("config.json"), card.to_string()).unwrap();
+
+    let config = at(root);
+    assert_eq!(
+        config.opencode2.as_ref().unwrap().plugin,
+        RuntimeTree::OpenCode2.folder(root)
+    );
+    assert_eq!(
+        config.claude_code.as_ref().unwrap().plugin,
+        Some(RuntimeTree::ClaudeCode.folder(root))
+    );
+    let health = crate::health::Health::default();
+    health.connected(true);
+    health.storage(None);
+    health.plugin_fallbacks(config.plugin_fallbacks.clone());
+    let (status, _, metrics) = health.report();
+    assert_eq!(status, subc_protocol::session::HealthStatus::Ok);
+    for (component, path) in [("opencode2_plugin", &open), ("claude_code_plugin", &claude)] {
+        let report = &metrics["components"][component];
+        assert_eq!(report["ready"], true);
+        assert!(report["reason"]
+            .as_str()
+            .unwrap()
+            .contains(path.to_str().unwrap()));
+        fs::create_dir(path).unwrap();
+    }
+
+    let config = at(root);
+    assert_eq!(config.opencode2.as_ref().unwrap().plugin, open);
+    assert_eq!(config.claude_code.as_ref().unwrap().plugin, Some(claude));
+    assert!(config.plugin_fallbacks.is_empty());
+}
+
+#[test]
 fn claude_code_deployment_accepts_only_supported_releases() {
     for version in [
         "2.1.330", "2.1.331", "2.1.332", "2.1.335", "2.1.336", "2.1.337", "2.1.341", "2.1.346",
@@ -93,6 +156,7 @@ fn deployment_sections_cannot_be_positional_arrays() {
 
 fn resolve(card: &serde_json::Value, settings: Settings) -> LaunchConfig {
     LaunchConfig::resolve(
+        Path::new(""),
         Deployment::parse(card.to_string().as_bytes()).unwrap(),
         settings,
     )

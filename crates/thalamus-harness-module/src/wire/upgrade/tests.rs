@@ -110,6 +110,7 @@ impl Daemon {
         let control = Control::new(
             &self.path,
             manifest(None),
+            self.deployment.parent().unwrap(),
             &self.deployment,
             &self.user,
             Box::new(module),
@@ -217,7 +218,7 @@ async fn announced_daemon_upgrade_resumes_the_same_runner_and_takes_up_a_held_to
         });
         let daemon = Daemon::new();
         let (mut control, mut old) = daemon.running(runner.daemon_upgrade.clone(), serving.clone());
-        let config = LaunchConfig::resolve(Default::default(), Default::default());
+        let config = LaunchConfig::resolve(Path::new(""), Default::default(), Default::default());
         let (end, ()) = tokio::join!(control.wait(Some((&config, true))), async {
             announce(&mut old, WINDOW).await;
             timeout(Duration::from_secs(1), async {
@@ -321,7 +322,8 @@ async fn a_hint_at_approved_settings_is_answered_and_the_process_goes_on() {
                 .push(CONFIG_GATE_CAPABILITY.into());
             let (serving, _) = watch::channel(Serving::Unavailable);
             let (mut control, mut stream) = daemon.running(Default::default(), serving);
-            let config = LaunchConfig::resolve(Default::default(), Default::default());
+            let config =
+                LaunchConfig::resolve(Path::new(""), Default::default(), Default::default());
             let daemon_side = async {
                 let hint = subc_protocol::config::ConfigChanged::new(1, vec![]);
                 send(&mut stream, FrameType::Push, 0, hint).await;
@@ -384,7 +386,8 @@ async fn resumed_settings_ack_only_when_the_retained_settings_match() {
             let daemon = Daemon::new();
             let (serving, _) = watch::channel(Serving::Unavailable);
             let (mut control, mut old) = daemon.running(Default::default(), serving.clone());
-            let config = LaunchConfig::resolve(Default::default(), Default::default());
+            let config =
+                LaunchConfig::resolve(Path::new(""), Default::default(), Default::default());
             let (end, ()) = tokio::join!(control.wait(Some((&config, true))), async {
                 announce(&mut old, WINDOW).await;
                 drop(old);

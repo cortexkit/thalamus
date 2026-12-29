@@ -50,7 +50,7 @@ public, a tag publishes nothing.
 
 The Linux and Windows ZIPs have the executable at the root alongside
 `opencode2-plugin/thalamus/`, `pi-extension/thalamus/` and `claude-code-plugin/thalamus/`. The OpenCode and Pi
-trees include their vendored Wasm. Stage the host folders as described in §3.1;
+trees include their vendored Wasm. You can stage these folders as overrides (§3.1);
 if configuring a loader, copy it from the plugin's nested `loader/` folder
 (`opencode2-plugin/thalamus/loader/` or `pi-extension/thalamus/loader/`) to the
 configured loader path. No `node_modules` or test data ships in the ZIP.
@@ -59,8 +59,8 @@ The macOS ZIPs (`ck-thalamus-harness-darwin-arm64.zip` for Apple silicon and
 `ck-thalamus-harness-darwin-x64.zip` for Intel) each contain only `Agent Foundational Toolkit.app`. Its executable
 is at `Agent Foundational Toolkit.app/Contents/MacOS/ck-thalamus-harness` and its notices at
 `Agent Foundational Toolkit.app/Contents/Resources/THIRD-PARTY-NOTICES.md`. The executable carries
-the three host trees and writes them out for automatically managed hosts when needed.
-For a manually configured host, stage its tree from the release commit (§3.1).
+the three host trees. All builds write their bundled trees under `host-plugins/` in
+the module's data folder, including when a deployment file is present.
 Use the intact app to stage, install or roll back the macOS release: copying out,
 renaming or hard-linking just the executable breaks the signature. A path in `bin/`,
 including `ck-harness` for the `ck harness` command, can be a symbolic link into the app.
@@ -87,8 +87,8 @@ target/release/ck-thalamus-harness --version
 ```
 
 The version line names the commit (`ck-thalamus-harness <version> (commit <sha>)`). A
-build from a modified tree prints `(dirty)`; do not deploy it. The module starts
-hosted Pi heads only for a build that names its commit.
+build from a modified tree prints `(dirty)`; do not deploy it. A build without a
+commit uses the bundled Pi extension.
 
 ## 2. Two checks
 
@@ -208,7 +208,7 @@ The check opens the store read-only, so it is safe against a live store. Its rul
 
 ### 2.2 The live hosts' compatibility
 
-First place any manually configured host code the staged build expects (§3.1), then
+First place any plugin overrides the staged build should use (§3.1), then
 ask the staged build what it would do with each host the running module keeps:
 
 ```sh
@@ -232,13 +232,14 @@ one JSON object whose `placement` is:
 - `restart`: the staged build serves every kept host's protocols, so a restart keeps the
   hosts (§3.2). It compares, by content, the folder each host loaded and the settings it
   was launched with against what the staged build would launch it with:
-  - Hosts whose loaded folder differs from the staged build's, or whose digests were
+  - Hosts whose loaded content differs from the staged build's, or whose digests were
     computed with another digest algorithm, are listed in `replaced`: at the restart the staged build
     stops each of them alone, through its holder, and starts it fresh. Those hosts' turns
     end at the restart (their runs end `interrupted` with `plugin_replaced`); every
     other host's turns go on. The loaded folder is the loader folder when one is
     configured (`opencode2.loader`, `pi.hosted_heads.loader`), and otherwise the plugin
-    itself: the `opencode2.plugin` folder, or a Pi head's `pi-extension-<commit>` folder.
+    itself. The check uses the same plugin as startup. Moving identical files to a
+    different folder does not replace a host.
   - Hosts whose loaded folder matches but whose launch settings differ (a newer auth
     package, Pi or Node, say) are listed in `flagged`, with the prefix
     `drains, then replaced: `. The staged build adopts each of them, holds every send
@@ -315,14 +316,14 @@ terminal (§3.3).
    holds only what is installed, and the module refuses a file with any other key and
    doesn't start. Never enable the module's setting alone: it would leave hosts for the
    daemon to stop while their turns are still recorded as running.
-2. If you configure a host manually, place the host code the build expects beside
-   what the running module uses, never over it: a running OpenCode 2 server reloads
-   its plugin when the plugin's files change.
+2. No separate Thalamus plugin placement is required. If you want to override a
+   bundled plugin, place the override beside what the running module uses, never
+   over it: a running OpenCode 2 server reloads its plugin when the files change.
 
    - The OpenCode 2 plugin: a new folder, named in `opencode2.plugin` of the deployment
      file the staged build will start with.
    - The extension for hosted Pi processes: `pi-extension/thalamus/` as `<module data folder>/pi-extension-<first
-     nine hex digits of the commit>/`, a folder of its own for each commit.
+     nine hex digits of the commit>/`. It must contain both `index.ts` and `catalog.ts`.
    - In `pi.plugins`, list the absolute paths to the installed Pi sign-in packages, in
      the order they should load after Thalamus. For each sign-in release listed in
      `opencode2.hosts.plugins`, use its sibling `@cortexkit/pi-<name>` package when
@@ -333,17 +334,18 @@ terminal (§3.3).
      Antigravity's non-secret `google` placeholder (`{"type":"api_key", "key":"antigravity-vault-custody"}`)
      from `<module data folder>/pi-sessions-agent/auth.json` if present. The old build
      accepts only the `anthropic` placeholder there.
-   - If Claude Code is enabled, stage `claude-code-plugin/thalamus/` and name its
-     absolute path in `claude_code.plugin`. The module refuses Claude Code sessions
-     without the plugin. Claude Code loads it at process launch; the held-host
-     compatibility check does not cover it.
+   - For a Claude Code override, stage `claude-code-plugin/thalamus/` and name its
+     absolute path in `claude_code.plugin`. Claude Code loads its plugin at process
+     launch; the held-host compatibility check does not cover it.
+
+   If a named OpenCode 2 or Claude Code folder does not exist, the module uses the
+   bundled plugin and names the missing folder in health.
 
    OpenCode 2 and Pi load their plugin or extension directly when no loader is
    configured. With a loader configured (`opencode2.loader` for OpenCode 2,
    `pi.hosted_heads.loader` for the Pi heads), the host loads the loader folder's
-   `index.ts` instead, and the loader loads the version the module names: the
-   `opencode2.plugin` folder, or the Pi extension folder of the module's commit. Stage
-   each version the same way, in a folder of its own; leave the loader folder as it is,
+   `index.ts` instead, and the loader loads the plugin the module selects. If you
+   stage an override, give each version its own folder. Leave the loader folder as it is,
    since a change to its content replaces the hosts that load it (§2.2).
 
 For held hosts, the build compares the content of Thalamus's own plugin or extension,

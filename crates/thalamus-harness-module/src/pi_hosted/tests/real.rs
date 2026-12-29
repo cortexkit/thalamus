@@ -577,6 +577,7 @@ impl Rig {
             secrets: self.secrets.clone(),
             hosted: HostedHeadsConfig {
                 found: None,
+                extension_choice: Default::default(),
                 loader: None,
                 pi: self.pi.clone(),
                 node: self.node.clone(),

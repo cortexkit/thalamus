@@ -53,7 +53,7 @@ async fn real_opencode2_import_goes_on_once_opencode_is_installed() {
     }}});
     let settings = crate::settings::parse(&env.to_string()).unwrap();
     let config = Arc::new(
-        LaunchConfig::resolve(Deployment::default(), settings)
+        LaunchConfig::resolve(Path::new(""), Deployment::default(), settings)
             .beside(&root.join("config/thalamus-harness.jsonc")),
     );
     let programs = Programs::new(Arc::new(StatusReader::stored(root.clone())));

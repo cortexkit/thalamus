@@ -149,6 +149,7 @@ impl Rig {
         };
         let config = HostedHeadsConfig {
             found: None,
+            extension_choice: Default::default(),
             loader,
             pi,
             node: node.parent().unwrap().to_owned(),

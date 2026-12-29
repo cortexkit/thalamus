@@ -2,14 +2,50 @@
 
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub(crate) struct Reports {
-    desired: Option<Result<Value, String>>,
+    desired: Option<Mutex<Desired>>,
     state: Mutex<State>,
+}
+
+struct Desired {
+    folder: PathBuf,
+    measured: Result<Value, String>,
+    retry_at: Instant,
+}
+
+const RETRY_DELAY: Duration = Duration::from_secs(3);
+
+impl Desired {
+    fn new(folder: &Path) -> Self {
+        Self {
+            folder: folder.to_owned(),
+            measured: Self::measure(folder),
+            retry_at: Instant::now() + RETRY_DELAY,
+        }
+    }
+
+    fn measure(folder: &Path) -> Result<Value, String> {
+        let entry = std::fs::canonicalize(folder.join("index.ts"))
+            .map_err(|error| format!("plugin entry {}: {error}", folder.display()))?;
+        let digest = crate::holder_launch::digest::content_digest(folder)
+            .map_err(|error| format!("plugin version {}: {error}", folder.display()))?;
+        Ok(json!({"version": digest, "entry": entry}))
+    }
+
+    fn measured(&mut self) -> &Result<Value, String> {
+        // A deployment may finish placing the folder after we start. Once measured, the
+        // version stays fixed so editing its files cannot change the advertised digest.
+        if self.measured.is_err() && Instant::now() >= self.retry_at {
+            self.measured = Self::measure(&self.folder);
+            self.retry_at = Instant::now() + RETRY_DELAY;
+        }
+        &self.measured
+    }
 }
 
 struct State {
@@ -40,13 +76,7 @@ struct Report {
 impl Reports {
     pub(crate) fn configured(loader: Option<&Path>, version: &Path) -> Arc<Self> {
         Arc::new(Self {
-            desired: loader.map(|_| {
-                let entry = std::fs::canonicalize(version.join("index.ts"))
-                    .map_err(|error| format!("plugin entry {}: {error}", version.display()))?;
-                let digest = crate::holder_launch::digest::content_digest(version)
-                    .map_err(|error| format!("plugin version {}: {error}", version.display()))?;
-                Ok(json!({"version": digest, "entry": entry}))
-            }),
+            desired: loader.map(|_| Mutex::new(Desired::new(version))),
             state: Mutex::default(),
         })
     }
@@ -62,7 +92,7 @@ impl Reports {
         mut answer: (hyper::StatusCode, Value),
     ) -> (hyper::StatusCode, Value) {
         if let Some(desired) = &self.desired {
-            match desired {
+            match desired.lock().unwrap().measured() {
                 Ok(plugin) => {
                     answer.1["plugin"] = plugin.clone();
                 }
@@ -151,20 +181,22 @@ impl Reports {
     }
 
     pub(crate) fn health(&self) -> (Vec<String>, Value) {
-        let state = self.state.lock().unwrap();
         let mut errors = Vec::new();
-        if let Some(Err(error)) = &self.desired {
-            errors.push(error.clone());
-        }
-        let wanted = self
-            .desired
-            .as_ref()
-            .and_then(|v| v.as_ref().ok())
-            .map(|v| &v["version"]);
+        let wanted =
+            self.desired
+                .as_ref()
+                .and_then(|desired| match desired.lock().unwrap().measured() {
+                    Ok(plugin) => Some(plugin["version"].clone()),
+                    Err(error) => {
+                        errors.push(error.clone());
+                        None
+                    }
+                });
+        let state = self.state.lock().unwrap();
         let reports: Vec<Value> = state.reports.iter().map(|(location, report)| {
             for failed in &report.failed { errors.push(format!("{location}: plugin version {failed} failed")); }
             let old = state.started.elapsed() >= Duration::from_secs(3600)
-                && wanted.is_some_and(|v| v != &report.version);
+                && wanted.as_ref().is_some_and(|v| v != &report.version);
             json!({"location": location, "loader": report.loader, "version": report.version,
                 "failed": report.failed, "last_heard": report.heard_ms,
                 "level": if old { "info" } else { "ok" },

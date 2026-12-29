@@ -1,10 +1,11 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::runtime_trees::RuntimeTree;
 use crate::settings::{self, pointer, Env, FileProblem, Problem, Settings};
 
 pub(crate) const fn default_drain_max_minutes() -> u32 {
@@ -62,6 +63,16 @@ pub struct HostedHeadsConfig {
     /// once it is set up (`crate::pi_program`), and empty before.
     #[serde(skip)]
     pub found: Option<FoundPi>,
+    #[serde(skip)]
+    pub(crate) extension_choice: PiExtension,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PiExtension {
+    #[default]
+    LookUp,
+    Bundled,
+    Placed(PathBuf),
 }
 
 /// What a Pi without a section gets instead of the files that belong to a deployment.
@@ -109,17 +120,66 @@ impl HostedHeadsConfig {
         }
     }
 
-    /// The folder of the extension that belongs to this build. A deployment places it by the
-    /// build's `commit`.
+    /// The same extension supplies both the session and the model catalog.
     pub(crate) fn extension(&self, data: &Path, commit: Option<&str>) -> Result<PathBuf, String> {
-        match (&self.found, commit) {
-            (Some(found), _) => Ok(found.extension.clone()),
-            (None, Some(commit)) => Ok(data.join(format!("pi-extension-{commit}"))),
-            (None, None) => Err(
-                "this build names no commit (it isn't a clean build), so no extension folder belongs to it"
-                    .into(),
-            ),
+        if let Some(found) = &self.found {
+            return Ok(found.extension.clone());
         }
+        if let Some(placed) = self.placed_extension(data, commit) {
+            return Ok(placed);
+        }
+        RuntimeTree::Pi
+            .prepare(data)
+            .map_err(|error| format!("Pi's bundled extension can't be prepared: {error}"))
+    }
+
+    /// An offline compatibility check measures the bundled files without writing the
+    /// new build's extension into the running module's data folder.
+    pub(crate) fn plugin_digest(
+        &self,
+        data: &Path,
+        commit: Option<&str>,
+    ) -> Result<String, String> {
+        let folder = self
+            .loader
+            .clone()
+            .or_else(|| self.found.as_ref().map(|found| found.extension.clone()))
+            .or_else(|| self.placed_extension(data, commit));
+        let Some(folder) = folder else {
+            return Ok(RuntimeTree::Pi.content_digest().into());
+        };
+        crate::holder_launch::digest::content_digest(&folder)
+            .map_err(|error| format!("the extension folder {}: {error}", folder.display()))
+    }
+
+    fn placed_extension(&self, data: &Path, commit: Option<&str>) -> Option<PathBuf> {
+        match &self.extension_choice {
+            PiExtension::LookUp => {
+                pi_override(data, commit).filter(|path| pi_extension_complete(path))
+            }
+            PiExtension::Bundled => None,
+            PiExtension::Placed(path) => Some(path.clone()),
+        }
+    }
+
+    fn select_extension(&mut self, data: &Path, notes: &mut BTreeMap<&'static str, String>) {
+        // Keep preflight, the loader and fresh launches on the same extension, even if a
+        // deployment adds a placed folder between those steps.
+        let placed = pi_override(data, crate::pi_hosted::build_commit().as_deref());
+        if let Some(path) = placed {
+            if pi_extension_complete(&path) {
+                self.extension_choice = PiExtension::Placed(path);
+                return;
+            }
+            notes.insert(
+                "pi_plugin",
+                format!(
+                    "{} lacks index.ts or catalog.ts; using the bundled extension",
+                    path.display()
+                ),
+            );
+        }
+        self.extension_choice = PiExtension::Bundled;
     }
 
     /// The file that the Claude sign-in's settings and state are in, for a person whose home
@@ -164,6 +224,43 @@ impl HostedHeadsConfig {
     }
 }
 
+fn pi_override(data: &Path, commit: Option<&str>) -> Option<PathBuf> {
+    commit.map(|commit| data.join(format!("pi-extension-{commit}")))
+}
+
+fn pi_extension_complete(path: &Path) -> bool {
+    path.join("index.ts").is_file() && path.join("catalog.ts").is_file()
+}
+
+// Keep reporting malformed or unreadable overrides rather than masking them as absence.
+fn folder_missing(path: &Path) -> bool {
+    std::fs::metadata(path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+}
+
+fn uses_override(tree: RuntimeTree, path: &Path) -> bool {
+    // Keep an invalid Claude Code path so the host can report that it must be absolute.
+    (tree == RuntimeTree::ClaudeCode && !path.is_absolute()) || !folder_missing(path)
+}
+
+fn deployment_plugin(
+    plugin: Option<PathBuf>,
+    tree: RuntimeTree,
+    data: &Path,
+    component: &'static str,
+    notes: &mut BTreeMap<&'static str, String>,
+) -> PathBuf {
+    if let Some(plugin) = plugin {
+        if uses_override(tree, &plugin) {
+            return plugin;
+        }
+        notes.insert(
+            component,
+            format!("{} is missing; using the bundled plugin", plugin.display()),
+        );
+    }
+    tree.folder(data)
+}
+
 /// Only deployment facts belong in format 2; runtime configuration is assembled separately.
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -203,7 +300,8 @@ where
 #[serde(deny_unknown_fields)]
 pub(crate) struct OpenCodeDeployment {
     pub executable: PathBuf,
-    pub plugin: PathBuf,
+    #[serde(default, deserialize_with = "present")]
+    pub plugin: Option<PathBuf>,
     pub loader: Option<PathBuf>,
     #[serde(default)]
     pub providers: serde_json::Map<String, serde_json::Value>,
@@ -419,11 +517,16 @@ impl Deployment {
             )
     }
 
-    /// Check every named folder, even when the deployment is currently disabled.
+    /// Check named folders even when the deployment is disabled, except an absent
+    /// override that would not be used.
     pub(crate) fn artifact_folders(&self) -> BTreeSet<&Path> {
         let mut paths = BTreeSet::new();
         if let Some(host) = &self.opencode2 {
-            paths.insert(host.plugin.as_path());
+            paths.extend(
+                host.plugin
+                    .as_deref()
+                    .filter(|path| uses_override(RuntimeTree::OpenCode2, path)),
+            );
             paths.extend(host.loader.as_deref());
             paths.extend(host.hosts.plugins.iter().map(PathBuf::as_path));
         }
@@ -436,7 +539,11 @@ impl Deployment {
             paths.extend(host.plugins.iter().flatten().map(PathBuf::as_path));
         }
         if let Some(host) = &self.claude_code {
-            paths.extend(host.plugin.as_deref());
+            paths.extend(
+                host.plugin
+                    .as_deref()
+                    .filter(|path| uses_override(RuntimeTree::ClaudeCode, path)),
+            );
         }
         paths
     }
@@ -512,6 +619,7 @@ pub(crate) struct LaunchConfig {
     /// The same as `finds_claude_code`, for Antigravity.
     pub finds_antigravity: bool,
     pub warnings: Vec<Problem>,
+    pub plugin_fallbacks: BTreeMap<&'static str, String>,
 }
 
 impl LaunchConfig {
@@ -533,8 +641,9 @@ impl LaunchConfig {
     /// program and the sign-in plugins, which each start looks up. `None` with a section.
     pub(crate) fn found_opencode2(&self, root: &Path) -> Option<crate::opencode2::Config> {
         self.finds_opencode2.then(|| {
-            let section = crate::opencode2::installed::section(root, &self.user_folder);
-            resolve_opencode2(section, &self.settings, &mut Vec::new())
+            let mut section = crate::opencode2::installed::section(root, &self.user_folder);
+            let plugin = section.plugin.take().expect("installed plugin path");
+            resolve_opencode2(section, plugin, &self.settings, &mut Vec::new())
         })
     }
 
@@ -605,32 +714,50 @@ impl LaunchConfig {
             && self.model_facts_enabled == other.model_facts_enabled
     }
 
-    pub(crate) fn read(deployment: &Path, user: &Path) -> Result<Self, FileProblem> {
+    pub(crate) fn read(data: &Path, deployment: &Path, user: &Path) -> Result<Self, FileProblem> {
         let deployment = Deployment::read(deployment)?;
         let (settings, left_out) = settings::read_known(user)?;
-        let mut config = Self::resolve(deployment, settings).beside(user);
+        let mut config = Self::resolve(data, deployment, settings).beside(user);
         config.warnings.extend(left_out);
         Ok(config)
     }
 
     /// Measure what startup would use without converting either file on disk.
-    pub(crate) fn read_for_offline(deployment: &Path, user: &Path) -> Result<Self, FileProblem> {
+    pub(crate) fn read_for_offline(
+        data: &Path,
+        deployment: &Path,
+        user: &Path,
+    ) -> Result<Self, FileProblem> {
         let (deployment, settings) = converter::preview(deployment, user)?;
-        Ok(Self::resolve(deployment, settings).beside(user))
+        Ok(Self::resolve(data, deployment, settings).beside(user))
     }
 
-    pub(crate) fn resolve(deployment: Deployment, settings: Settings) -> Self {
+    pub(crate) fn resolve(data: &Path, deployment: Deployment, settings: Settings) -> Self {
         let mut warnings = Vec::new();
+        let mut plugin_fallbacks = BTreeMap::new();
         let finds_opencode2 = settings.opencode2.enabled && deployment.opencode2.is_none();
         if finds_opencode2 {
             // Its paths come with the program; what the settings add is checked here, once.
-            let nowhere = crate::opencode2::installed::section(Path::new(""), Path::new(""));
-            resolve_opencode2(nowhere, &settings, &mut warnings);
+            let mut nowhere = crate::opencode2::installed::section(Path::new(""), Path::new(""));
+            let plugin = nowhere.plugin.take().expect("installed plugin path");
+            resolve_opencode2(nowhere, plugin, &settings, &mut warnings);
         }
         let opencode2 = deployment
             .opencode2
-            .map(|section| resolve_opencode2(section, &settings, &mut warnings))
+            .map(|mut section| {
+                let plugin = deployment_plugin(
+                    section.plugin.take(),
+                    RuntimeTree::OpenCode2,
+                    data,
+                    "opencode2_plugin",
+                    &mut plugin_fallbacks,
+                );
+                resolve_opencode2(section, plugin, &settings, &mut warnings)
+            })
             .filter(|_| settings.opencode2.enabled);
+        if opencode2.is_none() {
+            plugin_fallbacks.remove("opencode2_plugin");
+        }
         let pi_with = |hosted_heads| PiConfig {
             fork_tools: settings.pi.fork_tools,
             drain_max_minutes: settings.pi.drain_max_minutes,
@@ -641,6 +768,7 @@ impl LaunchConfig {
         let pi = settings.pi.enabled.then(|| match deployment.pi {
             Some(config) => pi_with(config.hosted_heads.map(|mut hosted| {
                 hosted.plugins = config.plugins;
+                hosted.select_extension(data, &mut plugin_fallbacks);
                 hosted.env = join_env("/pi/env", &settings.pi.env, hosted.env, &mut warnings);
                 hosted
             })),
@@ -652,13 +780,19 @@ impl LaunchConfig {
         let finds_claude_code = settings.claude_code.enabled && deployment.claude_code.is_none();
         let claude_code = deployment
             .claude_code
+            .filter(|_| settings.claude_code.enabled)
             .map(|config| crate::claude_code::Config {
                 executable: config.executable,
-                plugin: config.plugin,
+                plugin: Some(deployment_plugin(
+                    config.plugin,
+                    RuntimeTree::ClaudeCode,
+                    data,
+                    "claude_code_plugin",
+                    &mut plugin_fallbacks,
+                )),
                 version: config.version,
                 fork_tools: settings.claude_code.fork_tools,
-            })
-            .filter(|_| settings.claude_code.enabled);
+            });
         // A section that switches it off keeps it off.
         let finds_antigravity = settings.antigravity.enabled && deployment.antigravity.is_none();
         let antigravity = deployment
@@ -682,6 +816,7 @@ impl LaunchConfig {
             antigravity,
             finds_antigravity,
             warnings,
+            plugin_fallbacks,
         }
     }
 
@@ -711,6 +846,7 @@ impl LaunchConfig {
 /// file, or [`crate::opencode2::installed::section`]) and the person's settings.
 fn resolve_opencode2(
     config: OpenCodeDeployment,
+    plugin: PathBuf,
     settings: &Settings,
     warnings: &mut Vec<Problem>,
 ) -> crate::opencode2::Config {
@@ -742,7 +878,7 @@ fn resolve_opencode2(
     }
     crate::opencode2::Config {
         executable: config.executable,
-        plugin: config.plugin,
+        plugin,
         loader: config.loader,
         providers: serde_json::Value::Object(providers),
         hosts: crate::opencode2::Hosts {
@@ -814,7 +950,7 @@ fn worker_server_resolves_from_old_and_new_approved_views() {
                 .cloned()
                 .unwrap_or(json!(false)),
         );
-        LaunchConfig::resolve(deployment, settings)
+        LaunchConfig::resolve(Path::new(""), deployment, settings)
             .opencode2
             .unwrap()
             .worker_server

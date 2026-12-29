@@ -173,6 +173,7 @@ fn a_heads_digests_ignore_the_build_commit_and_change_with_its_launch() {
         let folder = root.join(format!("pi-extension-{commit}"));
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("index.ts"), "the extension").unwrap();
+        std::fs::write(folder.join("catalog.ts"), "its catalog").unwrap();
     }
     let record = crate::pi_hosted::HeadRecord {
         name: "demo".into(),
@@ -181,6 +182,7 @@ fn a_heads_digests_ignore_the_build_commit_and_change_with_its_launch() {
     };
     let hosted = crate::config::HostedHeadsConfig {
         found: None,
+        extension_choice: Default::default(),
         loader: None,
         pi: root.join("pi/node_modules/pi/dist/cli.js"),
         node: root.join("node"),
@@ -194,6 +196,10 @@ fn a_heads_digests_ignore_the_build_commit_and_change_with_its_launch() {
         crate::pi_hosted::head_digests(record, hosted, &home, false, root, Some(commit)).unwrap()
     };
     let before = digests(&record, &hosted, "aaaaaaaaa");
+    assert_ne!(
+        before.plugin,
+        crate::runtime_trees::RuntimeTree::Pi.content_digest()
+    );
     assert_eq!(
         before,
         digests(&record, &hosted, "bbbbbbbbb"),
@@ -378,7 +384,7 @@ fn a_same_build_restart_predicts_a_sign_in_only_update_will_keep_the_server() {
     assert_eq!(plan[0].fate, "kept", "{plan:?}");
 }
 
-/// A configured host whose own plugin digest this build can't compute (its plugin folder is
+/// A configured host whose own plugin digest this build can't compute (its loader folder is
 /// missing) never refuses the start: it is left unadopted and named. A restart into this
 /// build keeps the hosts: the next start leaves that host unadopted by the same
 /// measurement, and every other host goes on. The next ask measures it
@@ -389,6 +395,11 @@ async fn a_host_whose_plugin_cant_be_measured_is_left_and_measured_again_at_the_
     let data = tempfile::tempdir().unwrap();
     let root = data.path();
     let plugin = configured_opencode2(root);
+    let path = root.join("config.json");
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    config["opencode2"]["loader"] = json!(root.join("plugin"));
+    std::fs::write(path, config.to_string()).unwrap();
     let (dir, record) = live_opencode2_holder(root, "sha256:launched-with-other-settings", &plugin);
     std::fs::rename(root.join("plugin"), root.join("plugin-away")).unwrap();
 

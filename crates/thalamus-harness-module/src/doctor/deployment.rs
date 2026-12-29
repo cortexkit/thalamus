@@ -124,7 +124,8 @@ pub(super) fn check(
     }
     versions.report(out, "host.version_unsupported");
     cards::check(paths, &deployment, mode, out);
-    let config = settings.map(|settings| LaunchConfig::resolve(deployment, settings.clone()));
+    let config =
+        settings.map(|settings| LaunchConfig::resolve(paths.root(), deployment, settings.clone()));
     // The switched-on agents that need no install file, and whether a copy is here.
     let found: Vec<_> = config
         .iter()

@@ -101,7 +101,7 @@ pub(crate) fn section(root: &Path, user_folder: &Path) -> OpenCodeDeployment {
     OpenCodeDeployment {
         executable: PathBuf::new(),
         loader: Some(plugin.join(LOADER)),
-        plugin,
+        plugin: Some(plugin),
         // Thinking models can stay silent this long before their first byte (Google) or
         // between two chunks (OpenAI).
         providers: json!({"provider": {

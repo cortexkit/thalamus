@@ -15,6 +15,14 @@ impl Opencode2Host {
     /// deleted. Its error is the reply to a launch.
     pub(super) async fn launch_config(&self) -> Result<installed::Found, Value> {
         let Some(source) = &self.installed else {
+            let tree = crate::runtime_trees::RuntimeTree::OpenCode2;
+            if self.config.plugin == tree.folder(&self.data_root) {
+                let root = self.data_root.clone();
+                tokio::task::spawn_blocking(move || tree.prepare(&root))
+                    .await
+                    .map_err(|error| refusal("plugin_unavailable", error))?
+                    .map_err(|error| refusal("plugin_unavailable", error))?;
+            }
             return Ok(installed::Found {
                 config: self.config.clone(),
                 pin: None,

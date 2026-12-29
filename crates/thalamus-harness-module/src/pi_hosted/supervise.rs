@@ -74,8 +74,8 @@ pub(crate) struct Settings {
     pub persons: Option<Arc<crate::pi_program::PersonsPi>>,
     /// `HOME` for each Pi and the location of the legacy sign-in configuration.
     pub home: PathBuf,
-    /// The first nine hex digits of this build's commit, which name the extension folder
-    /// the staging script placed for it; `None` for a build that names no commit.
+    /// The first nine hex digits of this build's commit, used to find an optional
+    /// placed extension folder.
     pub commit: Option<String>,
     pub poll: Duration,
     /// Limits from the approved Pi configuration this module started with.
@@ -578,20 +578,20 @@ fn pi_launch_for(
     token: &str,
     purpose: LaunchPurpose,
 ) -> Result<host::SessionLaunch, String> {
-    let extension_folder = hosted.extension(&settings.data, settings.commit.as_deref())?;
-    let extension = match purpose {
-        LaunchPurpose::Session => hosted
-            .loader
-            .as_ref()
-            .unwrap_or(&extension_folder)
-            .join("index.ts"),
-        LaunchPurpose::Catalog => extension_folder.join("catalog.ts"),
+    let extension = match (&purpose, &hosted.loader) {
+        (LaunchPurpose::Session, Some(loader)) => loader.join("index.ts"),
+        _ => hosted
+            .extension(&settings.data, settings.commit.as_deref())?
+            .join(match purpose {
+                LaunchPurpose::Session => "index.ts",
+                LaunchPurpose::Catalog => "catalog.ts",
+            }),
     };
     if !extension.is_file() {
         return Err(match purpose {
             LaunchPurpose::Session => format!(
-                "no extension is placed for this build: {} has no index.ts",
-                extension_folder.display()
+                "the Pi extension folder {} has no index.ts",
+                extension.parent().unwrap_or(&extension).display()
             ),
             LaunchPurpose::Catalog => format!(
                 "no Pi catalog entry is placed for this build: {} is missing",
@@ -797,8 +797,7 @@ fn head_facts(
 }
 
 /// The digests a launch of `record`'s head records, and a start expects of it held: its
-/// launch facts' digest, and the content of the extension folder `data` holds for this
-/// build's `commit`.
+/// launch facts' digest, and the content of the loader or extension it would load.
 pub(crate) fn head_digests(
     record: &HeadRecord,
     hosted: &HostedHeadsConfig,
@@ -807,15 +806,12 @@ pub(crate) fn head_digests(
     data: &Path,
     commit: Option<&str>,
 ) -> Result<crate::holder_launch::compat::Digests, String> {
-    let extension = hosted.extension(data, commit)?;
-    let extension = hosted.loader.clone().unwrap_or(extension);
     Ok(crate::holder_launch::compat::Digests {
         algorithm: crate::holder_launch::digest::ALGORITHM.into(),
         launch: crate::holder_launch::digest::launch_digest(&launch_facts(
             record, hosted, home, relay,
         )?),
-        plugin: crate::holder_launch::digest::content_digest(&extension)
-            .map_err(|error| format!("the extension folder {}: {error}", extension.display()))?,
+        plugin: hosted.plugin_digest(data, commit)?,
     })
 }
 
@@ -853,11 +849,7 @@ pub(crate) fn launch_digests(
     for (name, record) in listed() {
         let launch = launch_facts(&record, hosted, home, true)
             .map(|facts| crate::holder_launch::digest::launch_digest(&facts));
-        let plugin = hosted.extension(root, commit).and_then(|extension| {
-            let extension = hosted.loader.clone().unwrap_or(extension);
-            crate::holder_launch::digest::content_digest(&extension)
-                .map_err(|error| format!("the extension folder {}: {error}", extension.display()))
-        });
+        let plugin = hosted.plugin_digest(root, commit);
         for error in [&launch, &plugin]
             .into_iter()
             .filter_map(|digest| digest.as_ref().err())

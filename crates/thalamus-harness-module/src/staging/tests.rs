@@ -36,6 +36,50 @@ fn save(dir: &Path, record: &HolderRecord) {
 }
 
 #[test]
+fn staging_keeps_an_opencode_host_when_the_same_plugin_becomes_bundled() {
+    use crate::{config::LaunchConfig, runtime_trees::RuntimeTree};
+    use std::{fs, sync::Arc};
+
+    let (dir, mut record, _) = fixture();
+    let root = dir.path();
+    let plugin = RuntimeTree::OpenCode2.prepare(root).unwrap();
+    let placed = root.join("previous-version");
+    fs::rename(&plugin, &placed).unwrap();
+    let executable = root.join("opencode");
+    fs::write(&executable, b"test executable").unwrap();
+    let deployment = root.join("deployment.json");
+    let mut card = json!({"format": 2, "opencode2": {"executable": executable, "plugin": placed}});
+    let read = |card: &serde_json::Value| {
+        fs::write(&deployment, card.to_string()).unwrap();
+        LaunchConfig::read_for_offline(root, &deployment, &root.join("user.jsonc")).unwrap()
+    };
+    let old = read(&card);
+    let digests = crate::opencode2::launch_digests(old.opencode2.as_ref().unwrap(), true).unwrap();
+    record.launch_digest = digests.launch;
+    record.plugin.digest = digests.plugin;
+    record.plugin.path = Some(placed);
+    record.relay_provisioned = true;
+    let holders = root.join("holders");
+    fs::create_dir(&holders).unwrap();
+    save(&holders, &record);
+
+    card["opencode2"].as_object_mut().unwrap().remove("plugin");
+    let candidate = Arc::new(read(&card));
+    assert_eq!(candidate.opencode2.as_ref().unwrap().plugin, plugin);
+    let compat = crate::wire::start_compat(root, candidate);
+    let decision = check(&holders, &compat).unwrap();
+    assert_eq!(decision.placement, Placement::Restart);
+    assert!(
+        decision.flagged.is_empty() && decision.replaced.is_empty(),
+        "{decision:?}"
+    );
+    assert!(
+        !plugin.exists(),
+        "offline compatibility must not extract the tree"
+    );
+}
+
+#[test]
 fn staging_reports_an_unmarked_relay_host_as_replaced_after_draining() {
     let (dir, mut record, mut compat) = fixture();
     compat.source = Some(crate::holder_launch::digest::source(

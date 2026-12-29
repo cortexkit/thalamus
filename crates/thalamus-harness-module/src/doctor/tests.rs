@@ -310,7 +310,7 @@ fn named_folders_missing_and_altered_are_separate_and_only_full_hashes() {
     );
     let findings = deployment_findings(&paths, Mode::Quick);
     assert_eq!(ids(&findings), ["plugin.folder_missing"]);
-    assert_eq!(value(&findings[0], "count"), &count(3));
+    assert_eq!(value(&findings[0], "count"), &count(2));
     for folder in [&plugin, &loader, &signin] {
         fs::create_dir(folder).unwrap();
     }
