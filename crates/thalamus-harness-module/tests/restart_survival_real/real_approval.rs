@@ -1,10 +1,41 @@
-//! A private Spending Tracker under the pinned daemon, with real Claude Code and Routing.
+//! Spending Tracker under the pinned daemon, with real Claude Code and Routing.
 use super::routing_rig::{self, lines, plan, write_json, HOST, MODEL, SESSION};
 use super::*;
 use rusqlite::{params, types::ValueRef, Connection, OpenFlags, OptionalExtension};
 
 const LIMIT: i64 = 1_000_000_000;
 const PLACEMENT: i64 = 160_000_000;
+
+pub(super) fn staged_tracker() -> PathBuf {
+    staged(
+        "THALAMUS_TRACKER_BIN",
+        "the staged Spending Tracker (ck-astrocyte or ckdev-approval)",
+    )
+}
+
+fn check_tracker_bundle(tracker: &Path, manifest: &Value) {
+    let bundle = tracker.parent().unwrap();
+    if tracker.file_name().and_then(|name| name.to_str()) == Some("ck-astrocyte") {
+        // The installer manifest describes the stores, not the registration JSON
+        // printed by the executable. Check each against the release it describes.
+        let release: Value =
+            serde_json::from_slice(&std::fs::read(bundle.join("release-manifest.json")).unwrap())
+                .unwrap();
+        assert_eq!(release["stores"]["store.db"], 124);
+        assert_eq!(manifest["module_version"], "0.1.3");
+        assert!(
+            manifest["provenance"]["build_git_sha"]
+                .as_str()
+                .is_some_and(|revision| revision.starts_with("bb27d186")),
+            "wrong public Tracker build: {manifest}"
+        );
+    } else {
+        let expected: Value =
+            serde_json::from_slice(&std::fs::read(bundle.join("approval-manifest.json")).unwrap())
+                .unwrap();
+        assert_eq!(manifest, &expected, "wrong private Tracker build");
+    }
+}
 
 pub(super) struct Trial {
     pub(super) rig: Rig,
@@ -43,7 +74,7 @@ impl Trial {
     }
 
     async fn start_trial(label: &str, keys: Value, mode: Mode) -> Self {
-        let tracker = staged("THALAMUS_TRACKER_BIN", "the private ckdev-approval build");
+        let tracker = staged_tracker();
         let approvals = ckdev_binary(staged(
             "THALAMUS_APPROVALS_BIN",
             "the real-routing build of harness-native-fixture (controlled Approvals)",
@@ -75,10 +106,7 @@ impl Trial {
             String::from_utf8_lossy(&output.stderr)
         );
         let manifest: Value = serde_json::from_slice(&output.stdout).unwrap();
-        let expected: Value =
-            serde_json::from_slice(&std::fs::read(bundle.join("approval-manifest.json")).unwrap())
-                .unwrap();
-        assert_eq!(manifest, expected, "wrong private Tracker build");
+        check_tracker_bundle(&tracker, &manifest);
         assert_eq!(manifest["module_id"], "astrocyte");
         assert_eq!(manifest["registration_channel"], true);
         for cap in [
@@ -694,7 +722,7 @@ pub(super) fn released(row: &Value) -> bool {
 }
 
 #[tokio::test]
-#[ignore = "needs Linux, the private Tracker, controlled Approvals, pinned daemon, Routing and Claude Code"]
+#[ignore = "needs Linux, Spending Tracker, controlled Approvals, pinned daemon, Routing and Claude Code"]
 async fn one_verified_yes_covers_two_priced_steps_of_the_turn() {
     let trial = Trial::start("approval-one-yes").await;
     let (run, card, pending) = trial.start_paused(false).await;
@@ -702,7 +730,7 @@ async fn one_verified_yes_covers_two_priced_steps_of_the_turn() {
 }
 
 #[tokio::test]
-#[ignore = "needs Linux, the private Tracker, controlled Approvals, pinned daemon, Routing and Claude Code"]
+#[ignore = "needs Linux, Spending Tracker, controlled Approvals, pinned daemon, Routing and Claude Code"]
 async fn the_next_turn_in_the_same_chat_needs_its_own_card() {
     let trial = Trial::start("approval-next-turn").await;
     let (run, card, pending) = trial.start_paused(false).await;
@@ -738,7 +766,7 @@ async fn the_next_turn_in_the_same_chat_needs_its_own_card() {
 }
 
 #[tokio::test]
-#[ignore = "needs Linux, the private Tracker, controlled Approvals, pinned daemon, Routing and Claude Code"]
+#[ignore = "needs Linux, Spending Tracker, controlled Approvals, pinned daemon, Routing and Claude Code"]
 async fn a_no_leaves_the_run_paused_and_sends_no_priced_step() {
     let trial = Trial::start("approval-no").await;
     let (run, card, pending) = trial.start_paused(false).await;
@@ -768,7 +796,7 @@ async fn a_no_leaves_the_run_paused_and_sends_no_priced_step() {
 }
 
 #[tokio::test]
-#[ignore = "needs Linux, the private Tracker, controlled Approvals, pinned daemon, Routing and Claude Code"]
+#[ignore = "needs Linux, Spending Tracker, controlled Approvals, pinned daemon, Routing and Claude Code"]
 async fn restarting_the_runner_keeps_the_open_card_and_replays_once() {
     let trial = Trial::start("approval-restart").await;
     let (run, card, pending) = trial.start_paused(false).await;
@@ -849,7 +877,7 @@ async fn restarting_the_runner_keeps_the_open_card_and_replays_once() {
 }
 
 #[tokio::test]
-#[ignore = "needs Linux, the private Tracker, controlled Approvals, pinned daemon, Routing and Claude Code"]
+#[ignore = "needs Linux, Spending Tracker, controlled Approvals, pinned daemon, Routing and Claude Code"]
 async fn finishing_the_turn_releases_its_hold_and_retires_its_approval() {
     let trial = Trial::start("approval-terminal-release").await;
     let (run, card, pending) = trial.start_paused(false).await;
@@ -859,7 +887,7 @@ async fn finishing_the_turn_releases_its_hold_and_retires_its_approval() {
 }
 
 #[tokio::test]
-#[ignore = "needs Linux, the private Tracker, controlled Approvals, pinned daemon, Routing and Claude Code"]
+#[ignore = "needs Linux, Spending Tracker, controlled Approvals, pinned daemon, Routing and Claude Code"]
 async fn exchanging_a_hold_does_not_retire_the_open_turns_approval() {
     let trial =
         Trial::start_with_keys("approval-exchanged-hold", json!(["initial", "approved"])).await;
@@ -955,7 +983,7 @@ async fn exchanging_a_hold_does_not_retire_the_open_turns_approval() {
 }
 
 #[tokio::test]
-#[ignore = "needs Linux, the private Tracker, controlled Approvals, pinned daemon, Routing and Claude Code"]
+#[ignore = "needs Linux, Spending Tracker, controlled Approvals, pinned daemon, Routing and Claude Code"]
 async fn without_staging_the_turn_waits_for_each_answer_before_sending() {
     let trial =
         Trial::start_configured("approval-ordinary-placement", json!(["initial"]), false).await;

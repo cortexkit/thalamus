@@ -83,7 +83,10 @@ impl Fixture {
         let name = body["method"].as_str().or_else(|| body["name"].as_str())?;
         let (ty, answer) = match name {
             "credential.list_scoped" => (FrameType::Response, self.list()),
-            "credential.get_scoped" => self.get(&body["params"]["credential_id"]),
+            "credential.get_scoped" => (
+                FrameType::Response,
+                self.get(&body["params"]["credential_id"]),
+            ),
             "credential.report_auth_failure" => (FrameType::Response, json!({"reported": false})),
             "catalog.get" | "catalog.status" | "plan.prices" | "quality.grades" => {
                 self.catalog(name, &body["arguments"])
@@ -130,7 +133,7 @@ impl Fixture {
         json!({"view":keys.to_string(),"credentials":credentials})
     }
 
-    fn get(&self, id: &Value) -> (FrameType, Value) {
+    fn get(&self, id: &Value) -> Value {
         if let Some(name) = self
             .read("keys.json")
             .as_array()
@@ -142,16 +145,11 @@ impl Fixture {
             })
         {
             let token = format!("fixture-token-{name}");
-            return (
-                FrameType::Response,
-                json!({"account_id":id,"credential_id":id,
-                "record_version":1,"payload":token.as_bytes()}),
-            );
+            return json!({"account_id":id,"credential_id":id,
+                "record_version":1,"payload":token.as_bytes()});
         }
-        (
-            FrameType::Error,
-            json!({"code":"not_found","message":"The synthetic login was replaced"}),
-        )
+        // The real vault reports a missing credential in the response, not an error frame.
+        json!({"error":{"class":"permanent","code":"not_found"}})
     }
 
     fn catalog(&self, name: &str, args: &Value) -> (FrameType, Value) {

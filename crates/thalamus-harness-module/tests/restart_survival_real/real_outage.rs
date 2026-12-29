@@ -1,5 +1,5 @@
 //! Spending Tracker outages under the pinned daemon, with real Striatum and Claude Code.
-use super::real_approval::{released, Rows, Trial};
+use super::real_approval::{released, staged_tracker, Rows, Trial};
 use super::routing_rig::{lines, plan, HOST, MODEL};
 use super::*;
 use subc_client_rs::{CapabilityProvider, SubcConsumer};
@@ -285,7 +285,7 @@ impl Outage {
     }
 
     fn tracker_process(&self) -> Option<ProcessIdentity> {
-        let exe = staged("THALAMUS_TRACKER_BIN", "the private ckdev-approval build");
+        let exe = staged_tracker();
         processes_running(&exe)
             .into_iter()
             .find_map(|(id, parent)| (parent == self.trial.rig.daemon_pid()).then_some(id))
@@ -405,7 +405,7 @@ async fn first_question(restart_runner: bool) {
 }
 
 #[tokio::test]
-#[ignore = "needs Linux x64, the private Tracker and Routing, pinned daemon and Claude Code"]
+#[ignore = "needs Linux x64, Spending Tracker, Routing, pinned daemon and Claude Code"]
 async fn first_question_waits_and_resumes_once() {
     timeout(CASE_LIMIT, first_question(false))
         .await
@@ -413,7 +413,7 @@ async fn first_question_waits_and_resumes_once() {
 }
 
 #[tokio::test]
-#[ignore = "needs Linux x64, the private Tracker and Routing, pinned daemon and Claude Code"]
+#[ignore = "needs Linux x64, Spending Tracker, Routing, pinned daemon and Claude Code"]
 async fn runner_restart_preserves_the_first_questions_deadline() {
     timeout(CASE_LIMIT, first_question(true))
         .await
@@ -421,7 +421,7 @@ async fn runner_restart_preserves_the_first_questions_deadline() {
 }
 
 #[tokio::test]
-#[ignore = "needs Linux x64, the private Tracker and Routing, pinned daemon and Claude Code"]
+#[ignore = "needs Linux x64, Spending Tracker, Routing, pinned daemon and Claude Code"]
 async fn first_question_expires_without_a_request_card_or_hold() {
     timeout(CASE_LIMIT, async {
         let outage = Outage::start("outage-first-question-expires", false, true).await;
@@ -514,7 +514,7 @@ async fn held_step(case: HeldCase) {
 }
 
 #[tokio::test]
-#[ignore = "needs Linux x64, the private Tracker and Routing, pinned daemon and Claude Code"]
+#[ignore = "needs Linux x64, Spending Tracker, Routing, pinned daemon and Claude Code"]
 async fn held_step_resumes_inside_the_open_gateway_request() {
     timeout(CASE_LIMIT, held_step(HeldCase::Short))
         .await
@@ -522,7 +522,7 @@ async fn held_step_resumes_inside_the_open_gateway_request() {
 }
 
 #[tokio::test]
-#[ignore = "needs Linux x64, the private Tracker and Routing, pinned daemon and Claude Code"]
+#[ignore = "needs Linux x64, Spending Tracker, Routing, pinned daemon and Claude Code"]
 async fn held_step_resumes_after_the_gateway_request_ends() {
     timeout(CASE_LIMIT, held_step(HeldCase::Long))
         .await
@@ -530,7 +530,7 @@ async fn held_step_resumes_after_the_gateway_request_ends() {
 }
 
 #[tokio::test]
-#[ignore = "needs Linux x64, the private Tracker and Routing, pinned daemon and Claude Code"]
+#[ignore = "needs Linux x64, Spending Tracker, Routing, pinned daemon and Claude Code"]
 async fn held_step_with_refuse_expires_but_keeps_its_first_step() {
     timeout(CASE_LIMIT, held_step(HeldCase::Refuse))
         .await
@@ -538,7 +538,7 @@ async fn held_step_with_refuse_expires_but_keeps_its_first_step() {
 }
 
 #[tokio::test]
-#[ignore = "needs Linux x64, the private Tracker and Routing, pinned daemon and Claude Code"]
+#[ignore = "needs Linux x64, Spending Tracker, Routing, pinned daemon and Claude Code"]
 async fn wait_switch_alone_uses_the_released_routing_behavior() {
     timeout(CASE_LIMIT, async {
         let outage = Outage::start("outage-legacy-route", false, false).await;
@@ -561,7 +561,7 @@ async fn wait_switch_alone_uses_the_released_routing_behavior() {
 }
 
 #[tokio::test]
-#[ignore = "needs Linux x64, the private Tracker and Routing, pinned daemon and Claude Code"]
+#[ignore = "needs Linux x64, Spending Tracker, Routing, pinned daemon and Claude Code"]
 async fn tracker_process_crash_recovers_the_paid_turn() {
     timeout(CASE_LIMIT, async {
         let outage = Outage::start("outage-tracker-crash", true, true).await;

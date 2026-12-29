@@ -405,6 +405,13 @@ async fn run_case(case: Case) {
             test.evidence()
         );
         if case == Case::DirectVerdictAfterLease {
+            assert_eq!(status["state"], "error", "{status}");
+            assert_eq!(status["error"]["class"], "transient", "{status}");
+            assert_eq!(
+                status["error"]["provider_code"], "account_selection_refused",
+                "{status}"
+            );
+            assert_eq!(test.model_calls(false), before, "{}", test.evidence());
             test.observe_next().await;
         }
         return;
