@@ -1,8 +1,7 @@
 //! A reader's declarations belong to a route, not to the session it reads.
+use cortexkit_role_llm_runner::SESSION_NEUTRAL_ROLES_CAPABILITY as NEUTRAL_ROLES;
 use serde_json::Value;
 use std::collections::BTreeMap;
-
-const NEUTRAL_ROLES: &str = "session-neutral-roles/v1";
 
 pub(super) struct Reader {
     pub role_versions: Option<BTreeMap<String, String>>,

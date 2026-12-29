@@ -532,25 +532,26 @@ impl Runner {
                 ForMove::Behind { .. } => return self.not_idle(reference, &session),
                 ForMove::Unable(reason) if depends => return Err(cannot_seal(reason)),
                 ForMove::Unable(_) => None,
-                ForMove::Nothing => Some(FreezeSealedAnswer::new(
-                    Vec::new(),
-                    self.fits(reference, sealed.input_limit).await?,
-                )),
-                ForMove::Sealed(border) => Some(FreezeSealedAnswer::new(
-                    self.parts_through(reference, &border)?,
-                    self.fits(reference, sealed.input_limit).await?,
-                )),
+                ForMove::Nothing => Some((Vec::new(), sealed.input_limit)),
+                ForMove::Sealed(border) => {
+                    Some((self.parts_through(reference, &border)?, sealed.input_limit))
+                }
             },
         };
         let sealed = match sealed {
             None => None,
-            // Without the names the coordinator couldn't tell whether the destination can read the
-            // chat, and would give the move up.
-            Some(sealed) => Some(sealed.with_formats(
-                self.sealed_formats(reference).await.ok_or_else(|| {
+            Some((parts, limit)) => {
+                let size = self.last_request_size(reference).await?;
+                let fits = size.zip(limit).is_some_and(|(size, limit)| size <= limit);
+                let mut answer = FreezeSealedAnswer::new(parts, fits);
+                if let Some(tokens) = size {
+                    answer = answer.with_size(tokens);
+                }
+                let formats = self.sealed_formats(reference).await.ok_or_else(|| {
                     Refusal::transient("the chat's sealed messages can't be read right now")
-                })?,
-            )),
+                })?;
+                Some(answer.with_formats(formats))
+            }
         };
         let mut answer = FreezeAnswer::new(true, 0);
         answer.through = self.newest(reference).await?;
@@ -702,18 +703,18 @@ impl Runner {
         Ok(parts)
     }
 
-    /// Whether the chat's last model request went out under the view that applies now and was
-    /// no larger than `limit`. `false` whenever that isn't known.
-    async fn fits(&self, reference: &str, limit: Option<u64>) -> Result<bool, Refusal> {
-        let (Some(limit), Some(compaction)) = (limit, self.compaction()) else {
-            return Ok(false);
+    /// Only the last request under the current view can tell the coordinator
+    /// how much input the chat used. Never substitute an older measurement.
+    async fn last_request_size(&self, reference: &str) -> Result<Option<u64>, Refusal> {
+        let Some(compaction) = self.compaction() else {
+            return Ok(None);
         };
         if !compaction
             .sessions
             .last_request_under_applied(reference)
             .map_err(unavailable)?
         {
-            return Ok(false);
+            return Ok(None);
         }
         let history = self.closed_history(reference).await?;
         let last = history.last();
@@ -732,9 +733,9 @@ impl Runner {
                 .usage
                 .as_ref()
                 .and_then(|usage| usage.prompt_tokens);
-            return Ok(size.is_some_and(|size| size <= limit));
+            return Ok(size);
         }
-        Ok(false)
+        Ok(None)
     }
 
     async fn export_move(&self, binding: &Binding, params: Value) -> Result<Value, Refusal> {

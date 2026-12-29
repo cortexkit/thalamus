@@ -1354,6 +1354,26 @@ async fn the_freeze_says_whether_the_messages_in_use_fit() {
             let answer = until_idle(&rig.runner, &owner, request).await.unwrap();
             let case = format!("{limit:?} stepped {stepped} restarted {restarted}");
             assert_eq!(answer["sealed"]["fits"], fits, "{case}");
+            assert_eq!(
+                answer["sealed"].get("size"),
+                stepped.then_some(json!(123_000)).as_ref(),
+                "{case}"
+            );
+            if restarted {
+                if let Some(dir) = std::env::var_os("THALAMUS_FREEZE_SIZE_SAMPLES") {
+                    let name = match (stepped, limit, fits) {
+                        (false, _, _) => "unmeasured",
+                        (_, None, _) => "no-limit",
+                        (_, _, true) => "fits",
+                        _ => "too-large",
+                    };
+                    std::fs::write(
+                        std::path::Path::new(&dir).join(format!("{name}.json")),
+                        serde_json::to_vec_pretty(&answer).unwrap(),
+                    )
+                    .unwrap();
+                }
+            }
         }
     }
 }

@@ -17,6 +17,7 @@ async fn a_measured_request_before_the_first_view_can_fit_after_a_restart() {
         let request = freeze_request("young", "young/freeze", CLAUDE_CODE, limit);
         let answer = until_idle(&rig.runner, &owner, request).await.unwrap();
         assert_eq!(answer["sealed"]["fits"], expected, "{limit:?}: {answer}");
+        assert_eq!(answer["sealed"]["size"], 123_000);
         assert_eq!(answer["sealed"]["parts"], json!([]));
     }
 }
