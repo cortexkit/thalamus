@@ -99,6 +99,23 @@ fn resolve(card: &serde_json::Value, settings: Settings) -> LaunchConfig {
 }
 
 #[test]
+#[cfg(not(windows))]
+fn legacy_closed_history_does_not_change_deployment() {
+    let default = resolve(&json!({"format": 2}), Settings::default());
+    for section in [
+        json!({"enabled": true, "sessions": ["one-chat"]}),
+        json!({"enabled": false}),
+        json!({"ignored": [null, 1]}),
+    ] {
+        let legacy = resolve(
+            &json!({"format": 2, "closed_history": section}),
+            Settings::default(),
+        );
+        assert!(legacy.same_settings(&default));
+    }
+}
+
+#[test]
 fn pi_sign_in_plugins_are_deployment_paths_in_order() {
     let exe = std::env::current_exe().unwrap();
     let mut card = json!({"format": 2, "pi": {"hosted_heads": {

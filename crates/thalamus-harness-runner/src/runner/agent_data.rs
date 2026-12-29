@@ -393,7 +393,7 @@ impl Runner {
         match &request {
             Request::Describe(_) => {
                 let mut formats = data::receive::formats(self.move_receiver.get()).await;
-                if self.moves_sealed_parts() {
+                if self.closed_files().is_some() {
                     let kind = parts::REF_KIND.to_owned();
                     formats.writes.insert(kind, parts::write_format());
                     formats.reads.extend(parts::read_formats());
@@ -407,8 +407,7 @@ impl Runner {
                 )))
             }
             Request::Diverged(req) => {
-                let moves = self.moves_sealed_parts();
-                return data::receive::diverged(cuts, self.move_receiver.get(), req, moves).await;
+                return data::receive::diverged(cuts, self.move_receiver.get(), req).await;
             }
             _ => {}
         }
@@ -549,10 +548,9 @@ impl Runner {
         let cuts = &self.store.cuts;
         // Nobody works in a sealed part: what a seal step adds waits for the move. It is idle
         // here also after it was deleted, because the driver asks before it brings a chat back.
-        let moves = self.moves_sealed_parts();
         let sessions = refs
             .iter()
-            .map(|reference| match moves && parts::is_part(reference) {
+            .map(|reference| match parts::is_part(reference) {
                 true => Ok(None),
                 false => self.move_session(reference).map(Some),
             })
@@ -606,11 +604,10 @@ impl Runner {
         req: &CutRequest,
         others: Option<&Refs>,
     ) -> rusqlite::Result<Result<(), ErrorBody>> {
-        let moves = self.moves_sealed_parts();
         for reference in req.refs.iter() {
             if parts::is_part(reference) {
                 let store = self.store.reading(tx, "");
-                if !moves || store.closed_part_at(&reference.r#ref)?.is_none() {
+                if store.closed_part_at(&reference.r#ref)?.is_none() {
                     return Ok(Err(parts::send::unknown_part(reference)));
                 }
                 continue;
@@ -618,7 +615,7 @@ impl Runner {
             // A session that isn't held here is refused where the others are read.
             if let Ok((key, _)) = self.read_move_session(tx, reference)? {
                 let session = self.store.reading(tx, &key);
-                let whole = parts::send::check_complete(&session, moves, &req.refs, others)?;
+                let whole = parts::send::check_complete(&session, &req.refs, others)?;
                 if let Err(refusal) = whole {
                     return Ok(Err(refusal));
                 }

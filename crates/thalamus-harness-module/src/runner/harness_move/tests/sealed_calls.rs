@@ -427,8 +427,7 @@ struct World {
     folder: tempfile::TempDir,
     mc: Arc<crate::runner::test_providers::Mc>,
     tools: Arc<FakeProvider>,
-    /// Whether the deployment keeps sealed history.
-    sealed: bool,
+    available_archive_bytes: Option<u64>,
     /// The sessions on Claude Code, whose facts the runner looks up beside their rows.
     claude: Vec<String>,
     /// The session on Antigravity and its rows, which the runner reads from the agent's store.
@@ -445,6 +444,10 @@ impl World {
 
     /// A new runner on the store, as after a restart of the module.
     fn runner(&self) -> Arc<Runner> {
+        self.open_runner(true)
+    }
+
+    fn open_runner(&self, with_archive: bool) -> Arc<Runner> {
         let ledger = thalamus_harness::ledger::Ledger::open(
             self.store.clone(),
             thalamus_harness::ledger::HoldLimit(60_000),
@@ -480,11 +483,12 @@ impl World {
         }
         runner.set_harness_move_root(self.root());
         runner.set_package_source(self.other.clone());
-        if self.sealed {
-            runner.set_closed_files(ClosedFiles::new(
-                &self.root().join("closed-history"),
-                self.vault.clone(),
-            ));
+        if with_archive {
+            let files = ClosedFiles::new(&self.root().join("closed-history"), self.vault.clone());
+            if let Some(bytes) = self.available_archive_bytes {
+                files.set_available_space_for_test(bytes);
+            }
+            runner.set_closed_files(files);
         }
         runner
     }
@@ -527,7 +531,7 @@ async fn around(mut rig: Rig) -> (World, Rig) {
         folder: tempfile::tempdir().unwrap(),
         mc: rig.mc.clone(),
         tools: FakeProvider::with_modules(&["prefrontal-core"]),
-        sealed: true,
+        available_archive_bytes: None,
         claude: (shape == Shape::ClaudeCode)
             .then(|| rig.key.clone())
             .into_iter()
@@ -1591,6 +1595,110 @@ async fn a_chat_that_cannot_be_sealed_moves_only_when_it_never_did() {
 }
 
 #[tokio::test]
+async fn sealed_freeze_refuses_low_archive_space_before_holding_the_chat() {
+    const FLOOR: u64 = 5 * 1024 * 1024 * 1024;
+    let (mut world, mut rig) = usual(Shape::Opencode2).await;
+    world.available_archive_bytes = Some(FLOOR - 1);
+    rig.runner = world.runner();
+    let owner = owner_of(&rig);
+    let refused = freeze(&rig.runner, &owner, "low-space", CLAUDE_CODE)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "sealed_history_unavailable");
+    assert_eq!(refused.detail, Some(json!({"reason": "not_enough_space"})));
+    rig.runner.check_move_intake(&rig.key).unwrap();
+
+    let health = crate::health::Health::default();
+    health.runner(&rig.runner);
+    let (_, _, metrics) = health.report();
+    let sealed = &metrics["components"]["sealed_history"];
+    assert_eq!(sealed["ready"], false);
+    assert!(sealed["reason"].as_str().unwrap().contains("5 GiB"));
+
+    world.available_archive_bytes = Some(FLOOR);
+    rig.runner = world.runner();
+    let answer = freeze(&rig.runner, &owner, "low-space", CLAUDE_CODE)
+        .await
+        .unwrap();
+    assert_eq!(answer["idle"], true);
+    let parts = sealed_parts(&answer);
+    assert!(!parts.is_empty());
+    call(
+        &rig.runner,
+        &owner,
+        ABORT,
+        json!({"move_id": "low-space", "request_key": "abort"}),
+    )
+    .await
+    .unwrap();
+
+    world.available_archive_bytes = Some(FLOOR - 1);
+    rig.runner = world.runner();
+    let answer = freeze(&rig.runner, &owner, "already-sealed", CLAUDE_CODE)
+        .await
+        .unwrap();
+    assert_eq!(answer["idle"], true);
+    assert_eq!(sealed_parts(&answer), parts);
+}
+
+#[tokio::test]
+async fn sealed_chat_reopened_without_an_archive_keeps_its_live_messages() {
+    let (system, tools) = surface();
+    let (mut world, mut first) = usual(Shape::Opencode2).await;
+    let moved = move_chat(&mut world, &mut first, "one", CLAUDE_CODE).await;
+    let border = border_of(&moved.frozen);
+    let mut second = chat_at(
+        &world,
+        &first,
+        Shape::ClaudeCode,
+        &moved.intent,
+        &moved.view,
+    );
+    second.step(&system, &tools).await;
+    let owner = owner_of(&second);
+
+    // Older builds can reopen the same store without wiring the archive.
+    second.runner = world.open_runner(false);
+    let recent = dispatch(&second.runner, &owner, "session.read", json!({"limit": 5}))
+        .await
+        .unwrap();
+    let messages = recent["messages"].as_array().unwrap();
+    assert!(!messages.is_empty());
+    assert!(messages
+        .iter()
+        .all(|row| row["ordinal"].as_u64().unwrap() > border));
+    let refused = dispatch(
+        &second.runner,
+        &owner,
+        "session.read",
+        json!({"from_ordinal": 1, "limit": 1}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused.code, "sealed_history_not_requested");
+    let refused = dispatch(
+        &second.runner,
+        &owner,
+        "session.read",
+        json!({"from_ordinal": 1, "limit": 1, "include_sealed": true}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused.code, "invalid_params");
+    assert_eq!(refused.detail.unwrap()["field"], "include_sealed");
+    let refused = freeze(&second.runner, &owner, "after-rollback", OPENCODE2)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "invalid_request");
+
+    second.runner = world.runner();
+    assert_eq!(
+        closed_messages(&second.runner, &owner, border).await.len() as u64,
+        border
+    );
+}
+
+#[tokio::test]
 async fn a_freeze_waits_for_an_agent_data_cut() {
     let (world, mut rig) = usual(Shape::Opencode2).await;
     let owner = owner_of(&rig);
@@ -1978,101 +2086,51 @@ async fn a_left_sessions_retention_clock_stands_still() {
     assert_eq!(rig.runner.expiry(&rig.key, &session), None);
 }
 
-/// Without the deployment's switch the new members get the answers they always got.
 #[tokio::test]
-async fn without_sealed_history_a_move_id_is_an_unknown_member() {
-    let (mut world, mut rig) = usual(Shape::Opencode2).await;
-    world.sealed = false;
-    rig.runner = world.runner();
+async fn role_describe_advertises_sealed_history() {
+    let (_world, rig) = usual(Shape::Opencode2).await;
     let owner = owner_of(&rig);
-    for method in [FREEZE, ABORT] {
-        let request = freeze_request("one", "k", CLAUDE_CODE, None);
-        let refused = call(&rig.runner, &owner, method, request)
-            .await
-            .unwrap_err();
-        assert_eq!(refused.code, "invalid_request");
-        assert!(refused.message.starts_with("unknown field"), "{refused:?}");
-    }
-    assert!(!rig.runner.serves_sealed_history());
-    let describe = dispatch(&rig.runner, &owner, "role.describe", json!({}))
+    let answer = dispatch(&rig.runner, &owner, "role.describe", json!({}))
         .await
         .unwrap();
-    let mut sealed = world;
-    sealed.sealed = true;
-    let runner = sealed.runner();
-    let mut with = dispatch(&runner, &owner, "role.describe", json!({}))
-        .await
-        .unwrap();
-    assert_ne!(with, describe);
-    cortexkit_role_llm_runner::describe::check_describe(&with).unwrap();
+    cortexkit_role_llm_runner::describe::check_describe(&answer).unwrap();
     let readable = thalamus_harness_archive::readable_formats();
     assert_eq!(
-        with["sealed_history"],
+        answer["sealed_history"],
         json!({"store": "thalamus-harness", "reads": ["thalamus-harness", "broca"],
             "formats": {"thalamus-harness": readable, "broca": readable}})
     );
-    // Without sealed history no chat goes to another runner or comes from one.
     let four = json!([OPENCODE2, CLAUDE_CODE, PI, ANTIGRAVITY]);
-    let moves = with["harness_move"].as_object_mut().unwrap();
     for direction in ["exports", "imports"] {
-        assert_eq!(describe["harness_move"][direction], json!([]));
-        assert_eq!(
-            moves.insert(direction.into(), json!([])),
-            Some(four.clone())
-        );
+        assert_eq!(answer["harness_move"][direction], four);
     }
-    let within = with["harness_move"]["within"].as_array_mut().unwrap();
-    let to_pi = within.split_off(within.len() - 2);
-    assert_eq!(
-        json!(to_pi),
-        json!([{"from": OPENCODE2, "to": PI}, {"from": CLAUDE_CODE, "to": PI}])
-    );
     crate::runner::causes::without_causes_for_test(async {
-        let legacy = dispatch(&rig.runner, &owner, "role.describe", json!({}))
+        let answer = dispatch(&rig.runner, &owner, "role.describe", json!({}))
             .await
             .unwrap();
-        let legacy_sealed = dispatch(&runner, &owner, "role.describe", json!({}))
-            .await
-            .unwrap();
-        record_describes(&legacy, &legacy_sealed);
+        record_describe(&answer);
     })
     .await;
-    // Only these pairs, the group, its member and the operations were added.
-    with.as_object_mut().unwrap().remove("sealed_history");
-    let groups = with["capabilities"].as_array_mut().unwrap();
-    groups.retain(|group| group != "sealed_history");
-    let ops = with["majors"][0]["ops"].as_array_mut().unwrap();
-    ops.truncate(describe["majors"][0]["ops"].as_array().unwrap().len());
-    assert_eq!(with, describe);
 }
 
-/// The two answers as other modules read them. With `THALAMUS_DESCRIBE_SAMPLE_DIR` they are
-/// written there instead of compared. The module's own version, which every release raises, isn't
-/// compared.
-fn record_describes(without: &Value, with: &Value) {
-    let samples = [
-        (
-            "without-sealed-history.json",
-            without,
-            include_str!("../../../../test-vectors/thalamus-sealed-history-describe-v5.5/without-sealed-history.json"),
-        ),
-        (
-            "with-sealed-history.json",
-            with,
-            include_str!("../../../../test-vectors/thalamus-sealed-history-describe-v5.5/with-sealed-history.json"),
-        ),
-    ];
-    for (name, answer, recorded) in samples {
-        if let Some(folder) = std::env::var_os("THALAMUS_DESCRIBE_SAMPLE_DIR") {
-            let text = serde_json::to_string_pretty(answer).unwrap();
-            std::fs::write(Path::new(&folder).join(name), format!("{text}\n")).unwrap();
-            continue;
-        }
-        let mut recorded: Value = serde_json::from_str(recorded).unwrap();
-        assert_eq!(answer["implementation_version"], env!("CARGO_PKG_VERSION"));
-        recorded["implementation_version"] = answer["implementation_version"].clone();
-        assert_eq!(*answer, recorded, "{name}");
+/// A release changes the implementation version, not the shape of the recorded answer.
+fn record_describe(answer: &Value) {
+    if let Some(folder) = std::env::var_os("THALAMUS_DESCRIBE_SAMPLE_DIR") {
+        let text = serde_json::to_string_pretty(answer).unwrap();
+        std::fs::write(
+            Path::new(&folder).join("role-describe.json"),
+            format!("{text}\n"),
+        )
+        .unwrap();
+        return;
     }
+    let mut recorded: Value = serde_json::from_str(include_str!(
+        "../../../../test-vectors/thalamus-sealed-history-describe-v5.6/role-describe.json"
+    ))
+    .unwrap();
+    assert_eq!(answer["implementation_version"], env!("CARGO_PKG_VERSION"));
+    recorded["implementation_version"] = answer["implementation_version"].clone();
+    assert_eq!(*answer, recorded);
 }
 
 /// A file of the contract's recorded samples.

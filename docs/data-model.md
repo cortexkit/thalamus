@@ -272,6 +272,11 @@ the module and carry runs and messages newer than the restored store. Stop the m
 with a terminal stop (`ck module stop thalamus-harness`), which ends its hosts, then run
 the restore again; a restart-mode stop is not enough.
 
+Sealed history is written under `closed-history/` using the session-storage key from the vault.
+The session store records which parts hold a chat's earlier messages. A backup needs both the
+session store and the archive, and a restore needs access to the same key. A move to another
+computer carries the parts the chat needs; temporary arrivals are not backed up.
+
 ## 5. The rollback floor
 
 Migrations are one-way. Once a new build raises a chain the previous build also

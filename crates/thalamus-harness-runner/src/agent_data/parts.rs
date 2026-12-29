@@ -24,11 +24,6 @@ pub(crate) mod send;
 pub mod stops;
 pub(crate) mod stream;
 
-/// Whether this build moves sealed parts to another computer. While it doesn't, `describe`
-/// leaves their reference kind out, a cut that names one is refused as one with any unknown kind,
-/// and a chat that needs its parts doesn't move.
-pub const MOVES_SEALED_PARTS: bool = false;
-
 /// The reference kind of this module's parts. The reference is the part's locator.
 pub const REF_KIND: &str = "thalamus-sealed-part";
 /// The kind of the parts that Model Runner wrote, which it moves itself.

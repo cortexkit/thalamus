@@ -126,7 +126,7 @@ async fn a_full_translation_keeps_its_real_numbers_across_seal_pages_and_restart
         assert!(
             matches!(reader.row_by_tag(checkpoint+1).await.unwrap(), Numbered::Row(row) if row.closed.entry.ordinal==103)
         );
-        chat.restart_naming(None);
+        chat.restart();
         chat.seal().await;
         assert_eq!(chat.part().reference, Some(part));
     }

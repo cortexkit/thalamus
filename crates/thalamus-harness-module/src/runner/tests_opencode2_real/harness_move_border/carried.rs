@@ -178,7 +178,6 @@ impl Computer {
             Some(root.join("translated-moved-views")),
         );
         runner.set_harness_move_root(root.to_owned());
-        runner.set_moves_sealed_parts(true);
         let services = native.serve(destination, &runner, ledger).await;
         Self {
             runner,

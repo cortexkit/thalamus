@@ -1,8 +1,10 @@
 //! The files that hold closed messages, and the key they are written under.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::future::Future;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use thalamus_harness_archive::{
@@ -29,12 +31,15 @@ pub(crate) fn arriving_root(data: &Path) -> PathBuf {
 const READERS: usize = 32;
 /// Of how many parts the format names are kept.
 const NAMED: usize = 1024;
+const SPACE_FLOOR: u64 = 5 << 30;
+pub(in crate::runner) const LOW_SPACE: &str = "the sealed history disk has less than 5 GiB free";
 
 /// The parts of closed history on this computer: this module's own, which it also writes, and
 /// Model Runner's, which it only reads. Making this reads nothing.
 pub struct ClosedFiles {
     /// This module's data folder.
     data: PathBuf,
+    root: PathBuf,
     store: Arc<Store>,
     keys: Arc<dyn ClosedKeys>,
     /// The newest reader of each part, by the part's store and locator. A reader keeps the
@@ -43,8 +48,9 @@ pub struct ClosedFiles {
     /// The format names of parts, by store, locator and position. A part at one position never
     /// changes.
     formats: Mutex<HashMap<[String; 3], Arc<[String]>>>,
-    /// The chats to start sealing, by the harness's session name. `None` for all of them.
-    only: Option<BTreeSet<String>>,
+    low_space: AtomicBool,
+    #[cfg(any(test, feature = "test-seams"))]
+    test_available: std::sync::atomic::AtomicU64,
 }
 
 impl ClosedFiles {
@@ -53,23 +59,59 @@ impl ClosedFiles {
         let own = part_folders(data, HARNESSES);
         Self {
             data: data.to_owned(),
+            root: own[0].clone(),
             store: Arc::new(Store::open(&own[0], no_keys())),
             keys,
             readers: Mutex::default(),
             formats: Mutex::default(),
-            only: None,
+            low_space: AtomicBool::new(false),
+            #[cfg(any(test, feature = "test-seams"))]
+            test_available: std::sync::atomic::AtomicU64::new(u64::MAX),
         }
     }
 
-    /// Start sealing only the chats named in `sessions`, when it is given.
-    pub fn only(mut self, sessions: Option<BTreeSet<String>>) -> Self {
-        self.only = sessions;
-        self
+    pub(in crate::runner) fn space_for_sealing(&self) -> io::Result<bool> {
+        let available = self.available_space()?;
+        let low = available < SPACE_FLOOR;
+        let was_low = self.low_space.swap(low, Ordering::Relaxed);
+        if low && !was_low {
+            tracing::warn!(target: "closed", available_bytes = available, minimum_bytes = SPACE_FLOOR,
+                "closed messages can't be sealed: {LOW_SPACE}");
+        } else if !low && was_low {
+            tracing::info!(target: "closed", "the sealed history disk has room again; sealing can go on");
+        }
+        Ok(!low)
     }
 
-    /// Whether a chat without a part may get one.
-    pub(super) fn starts(&self, session: &str) -> bool {
-        self.only.as_ref().is_none_or(|only| only.contains(session))
+    fn available_space(&self) -> io::Result<u64> {
+        #[cfg(any(test, feature = "test-seams"))]
+        {
+            let available = self.test_available.load(Ordering::Relaxed);
+            if available != u64::MAX {
+                return Ok(available);
+            }
+        }
+        // The archive may be on a separate mount. Before its directory is made, it will
+        // be on the existing parent volume. Propagate errors other than an absent path.
+        for folder in self.root.ancestors() {
+            match thalamus_harness::background::available_bytes(folder) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                answer => return answer,
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "the archive disk was not found",
+        ))
+    }
+
+    pub(in crate::runner) fn space_warning(&self) -> Option<&'static str> {
+        self.low_space.load(Ordering::Relaxed).then_some(LOW_SPACE)
+    }
+
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn set_available_space_for_test(&self, bytes: u64) {
+        self.test_available.store(bytes, Ordering::Relaxed);
     }
 
     /// Continue part `name`, which starts at message `first` of the chat, or create its files.

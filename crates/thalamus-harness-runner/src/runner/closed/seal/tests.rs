@@ -1,4 +1,3 @@
-use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -37,11 +36,6 @@ impl Sealed {
     /// An agent's own chat of `turns` turns with tool calls, whose files go to a temporary
     /// folder.
     pub async fn new(turns: usize) -> Self {
-        Self::naming(turns, None).await
-    }
-
-    /// The same chat in a deployment that seals the chats named in `only`.
-    async fn naming(turns: usize, only: Option<BTreeSet<String>>) -> Self {
         let mut rig = Rig::new(Shape::Pi, Shape::Pi.turns(0, turns, 2, 1_000)).await;
         rig.index();
         rig.rewrite(|session| {
@@ -55,16 +49,17 @@ impl Sealed {
         let folder = tempfile::tempdir().unwrap();
         let vault = Arc::<Vault>::default();
         rig.runner
-            .set_closed_files(ClosedFiles::new(folder.path(), Arc::new(vault.clone())).only(only));
+            .set_closed_files(ClosedFiles::new(folder.path(), Arc::new(vault.clone())));
         Self { rig, folder, vault }
     }
 
-    /// Start the module again, in a deployment that seals the chats named in `only`.
-    pub(super) fn restart_naming(&mut self, only: Option<BTreeSet<String>>) {
+    /// Start with the same store and vault, but no cached keys or readers.
+    pub(super) fn restart(&mut self) {
         self.rig.restart();
-        self.rig.runner.set_closed_files(
-            ClosedFiles::new(self.folder.path(), Arc::new(self.vault.clone())).only(only),
-        );
+        self.rig.runner.set_closed_files(ClosedFiles::new(
+            self.folder.path(),
+            Arc::new(self.vault.clone()),
+        ));
         self.rig.index();
     }
 
@@ -82,6 +77,10 @@ impl Sealed {
 
     pub async fn seal(&self) {
         self.rig.runner.queue_sealing(&self.rig.key, true);
+        self.wait_for_sealing().await;
+    }
+
+    async fn wait_for_sealing(&self) {
         tokio::time::timeout(Duration::from_secs(60), async {
             while !self.rig.runner.seals.idle() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -338,38 +337,6 @@ async fn files_that_a_later_step_replaced_go_after_a_day_also_when_the_chat_rest
     assert_eq!(left, [chat.part().part]);
 }
 
-#[tokio::test]
-async fn a_deployment_that_names_its_chats_seals_those_and_the_ones_with_a_part() {
-    let named = |name: &str| Some(BTreeSet::from([name.to_owned()]));
-    let mut chat = Sealed::naming(16, named("another-chat")).await;
-    let key = chat.rig.key.clone();
-    chat.cut(30).await;
-    chat.seal().await;
-    let runner = chat.rig.runner.clone();
-    let part = runner.store.read(&key, |tx| tx.closed_session()).unwrap();
-    assert_eq!(part, None);
-    assert_eq!(
-        runner.sealed_for_move(&key).await.unwrap(),
-        ForMove::Unable(reasons::UNSUPPORTED)
-    );
-
-    let own = runner.session(&key).unwrap().unwrap().session;
-    drop(runner);
-    chat.restart_naming(named(&own));
-    let border = chat.cut(20).await;
-    chat.seal().await;
-    chat.holds(border).await;
-
-    chat.restart_naming(named("another-chat"));
-    let border = chat.cut(10).await;
-    chat.seal().await;
-    chat.holds(border).await;
-    assert!(matches!(
-        chat.rig.runner.sealed_for_move(&key).await.unwrap(),
-        ForMove::Sealed(through) if through.ordinal == border
-    ));
-}
-
 /// The names are said for a chat that can be sealed, whether or not it has a part yet. While they
 /// can't be read, nothing is said: a list that lacks one would let a move start that can't end.
 #[tokio::test]
@@ -383,7 +350,7 @@ async fn a_chat_says_which_formats_it_needs_only_when_it_can_tell() {
     chat.seal().await;
     assert_eq!(chat.rig.runner.sealed_formats(&key).await, expected);
 
-    chat.restart_naming(None);
+    chat.restart();
     chat.vault.0.store(true, Ordering::SeqCst);
     assert_eq!(chat.rig.runner.sealed_formats(&key).await, None);
     chat.vault.0.store(false, Ordering::SeqCst);
@@ -393,13 +360,8 @@ async fn a_chat_says_which_formats_it_needs_only_when_it_can_tell() {
     std::fs::remove_dir_all(files).unwrap();
     // The names of a part are read once.
     assert_eq!(chat.rig.runner.sealed_formats(&key).await, expected);
-    chat.restart_naming(None);
+    chat.restart();
     assert_eq!(chat.rig.runner.sealed_formats(&key).await, None);
-
-    let another = Some(BTreeSet::from(["another-chat".to_owned()]));
-    let never = Sealed::naming(6, another).await;
-    let runner = &never.rig.runner;
-    assert_eq!(runner.sealed_formats(&never.rig.key).await, None);
 }
 
 #[tokio::test]
@@ -420,6 +382,73 @@ async fn a_new_view_starts_the_job_and_a_locked_vault_stops_no_chat() {
     chat.vault.0.store(false, Ordering::SeqCst);
     chat.seal().await;
     chat.holds(cut).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn low_space_stops_new_parts_and_pages_until_the_worker_retries() {
+    const FLOOR: u64 = 5 * 1024 * 1024 * 1024;
+    let mut chat = Sealed::new(12).await;
+    let runner = chat.rig.runner.clone();
+    let files = runner.closed_files().unwrap();
+    let key = chat.rig.key.clone();
+    files.set_available_space_for_test(FLOOR - 1);
+    let paused = runner.seals.progress.notified();
+    tokio::pin!(paused);
+    paused.as_mut().enable();
+    let first = chat.cut(20).await;
+    paused.await;
+    assert_eq!(
+        runner.sealed_for_move(&key).await.unwrap(),
+        ForMove::LowSpace
+    );
+    assert_eq!(
+        runner.store.read(&key, |tx| tx.closed_session()).unwrap(),
+        None
+    );
+    assert_eq!(files_below(chat.folder.path()), 0);
+
+    files.set_available_space_for_test(FLOOR);
+    tokio::time::advance(RETRY + TURN).await;
+    chat.wait_for_sealing().await;
+    chat.holds(first).await;
+    assert_eq!(runner.sealed_history_space_warning(), None);
+
+    files.set_available_space_for_test(FLOOR - 1);
+    let paused = runner.seals.progress.notified();
+    tokio::pin!(paused);
+    paused.as_mut().enable();
+    let second = chat.cut(10).await;
+    paused.await;
+    assert!(second > first);
+    assert_eq!(
+        runner.sealed_for_move(&key).await.unwrap(),
+        ForMove::LowSpace
+    );
+    assert_eq!(chat.part().through().unwrap().ordinal, first);
+    assert_eq!(
+        runner.sealed_history_space_warning(),
+        Some(super::super::files::LOW_SPACE)
+    );
+
+    files.set_available_space_for_test(FLOOR);
+    tokio::time::advance(RETRY + TURN).await;
+    chat.wait_for_sealing().await;
+    chat.holds(second).await;
+}
+
+#[test]
+fn forty_chats_share_one_sealing_worker() {
+    let seals = Seals::default();
+    let chats: Vec<_> = (0..40).map(|i| format!("agent-chat-{i}")).collect();
+    for (i, chat) in chats.iter().enumerate() {
+        assert_eq!(seals.ask(chat, false), i == 0);
+    }
+    for chat in &chats {
+        assert_eq!(seals.take().as_ref(), Some(chat));
+        assert!(!seals.hurried(chat), "initial backfill uses the paced path");
+        seals.ended(chat, false);
+    }
+    assert_eq!(seals.take(), None);
 }
 
 /// A chat with closed messages that aren't sealed yet, and the border that they end at.
@@ -708,7 +737,7 @@ async fn after_a_border(turns: usize) -> Sealed {
         session.lineage = lineage.into();
         session.lineage_generation = 100;
     });
-    chat.restart_naming(None);
+    chat.restart();
     assert_eq!(numbers(&chat).await[0].0, BORDER + 1);
     chat
 }

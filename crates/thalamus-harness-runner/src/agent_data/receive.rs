@@ -312,8 +312,7 @@ impl Receiver {
         req: &CutRequest,
     ) -> Result<Value, ErrorBody> {
         let id = req.cut_id.as_str();
-        let moves = runner.moves_sealed_parts();
-        let is_part = |reference: &&Ref| moves && parts::is_part(reference);
+        let is_part = |reference: &&Ref| parts::is_part(reference);
         let mut refs = Vec::with_capacity(req.refs.len());
         for reference in req.refs.iter().filter(|reference| !is_part(reference)) {
             let kind = check_ref(reference)?;
@@ -2279,11 +2278,10 @@ pub(crate) async fn diverged(
     cuts: &Cuts,
     receiver: Option<&Receiver>,
     req: &CutRequest,
-    moves: bool,
 ) -> Result<Value, ErrorBody> {
     let mut entries = Vec::with_capacity(req.refs.len());
     for reference in req.refs.as_slice() {
-        if moves && parts::is_part(reference) {
+        if parts::is_part(reference) {
             // `import` compares every file of the part before anything of the chat is live here,
             // and refuses one that this computer has otherwise. Until then neither it nor
             // `activate` replaces anything, so nothing here can be lost.

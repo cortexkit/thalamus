@@ -471,7 +471,9 @@ the [data model](docs/data-model.md) and [deploy and roll back](docs/deploy-and-
   the removals journal, checking high-water, then opening the ledger); pin the executable
   for host launches; write the backup catalog; open the runner, session events, routing and compaction
   (sessions a restore affected start a new history line, so no cursor or number handed
-  out before the restore is used again); open the vault relay; start the enabled,
+  out before the restore is used again); set up the sealed-history archive and open the vault
+  relay. One background worker copies closed messages into the archive. It pauses for the
+  vault key or when the archive disk has less than 5 GiB free. Start the enabled,
   installed hosts: the Pi attach endpoint, after registering every hosted Pi head an
   earlier instance left under its holder as recovering (its attach waits, `503 recovering`,
   until its holder is adopted), then OpenCode 2, whose server is adopted from its holder

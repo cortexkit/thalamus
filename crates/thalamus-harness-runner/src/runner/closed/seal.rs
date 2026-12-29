@@ -64,7 +64,7 @@ pub struct Seals {
     queue: Mutex<Queue>,
     /// Woken after each page and at each chat's end.
     pub(crate) progress: tokio::sync::Notify,
-    /// Woken when a change of harness waits, also while the job pauses for the key.
+    /// Woken when a change of harness waits, also while the job pauses for the key or disk.
     asked: tokio::sync::Notify,
     /// Held while a chat is sealed and while replaced files are deleted. A part has one writer
     /// at a time, and the other would be refused.
@@ -138,11 +138,11 @@ impl Seals {
         queue.active.clone()
     }
 
-    /// The active chat's try is over. One that stopped for want of the key stays first.
-    fn ended(&self, reference: &str, locked: bool) {
+    /// The active chat's try is over. A shared blocker stops the worker, not just this chat.
+    fn ended(&self, reference: &str, paused: bool) {
         let mut queue = self.queue();
         queue.active = None;
-        if locked {
+        if paused {
             queue.again = false;
             queue.waiting.push_front(reference.to_owned());
         } else if std::mem::take(&mut queue.again) {
@@ -216,6 +216,8 @@ enum Stop {
     Yield,
     /// The vault gives no key. No other chat can be sealed either.
     Locked,
+    /// The archive disk is too full to create or grow a part.
+    LowSpace,
     /// The chat is held for a move, which can end without taking it away.
     Held,
     /// Something that can pass: the harness or the disk.
@@ -276,8 +278,16 @@ pub(in crate::runner) enum ForMove {
     Behind { done: u64, total: u64 },
     /// Nothing of the chat is closed yet: it moves whole.
     Nothing,
+    /// A page still needs to be written, or the whole chat would have to be copied.
+    LowSpace,
     /// The messages can't be sealed, for this contract reason.
     Unable(&'static str),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Blocked {
+    Key,
+    Disk,
 }
 
 async fn worker(runner: Weak<Runner>) {
@@ -289,21 +299,23 @@ async fn worker(runner: Weak<Runner>) {
         let Some(reference) = current.seals.take() else {
             return;
         };
-        let locked = {
+        let blocked = {
             let _writing = current.seals.writing.lock().await;
             current.seal_chat(&reference).await
         };
-        current.seals.ended(&reference, locked);
-        current.seals.locked(locked);
+        current.seals.ended(&reference, blocked.is_some());
+        if blocked != Some(Blocked::Disk) {
+            current.seals.locked(blocked == Some(Blocked::Key));
+        }
         current.seals.progress.notify_waiters();
         drop(current);
-        if locked && !pause(&runner).await {
+        if blocked.is_some() && !pause(&runner).await {
             return;
         }
     }
 }
 
-/// Wait before the key is asked for again. `false` when the runner is gone.
+/// Wait before trying a shared blocker again. `false` when the runner is gone.
 async fn pause(runner: &Weak<Runner>) -> bool {
     let until = tokio::time::Instant::now() + RETRY;
     while tokio::time::Instant::now() < until {
@@ -380,6 +392,13 @@ impl Runner {
         self.closed_files.get()
     }
 
+    pub fn sealed_history_space_warning(&self) -> Option<&'static str> {
+        let files = self.closed_files()?;
+        files.space_warning()?;
+        let _ = files.space_for_sealing();
+        files.space_warning()
+    }
+
     /// Queue every chat that can have closed messages: what a start does.
     pub(crate) fn start_sealing(&self) {
         if self.closed_files.get().is_none() {
@@ -427,27 +446,28 @@ impl Runner {
         }
     }
 
-    /// Seal one chat, and answer whether the job has to wait for the key.
-    async fn seal_chat(&self, reference: &str) -> bool {
+    /// Seal one chat, and say whether to pause the whole queue before trying again.
+    async fn seal_chat(&self, reference: &str) -> Option<Blocked> {
         for _ in 0..3 {
             let stop = match self.seal_to_border(reference).await {
                 Ok(()) => {
                     self.seals.queue().failed.remove(reference);
-                    return false;
+                    return None;
                 }
                 Err(stop) => stop,
             };
             let undone = matches!(stop, Stop::Undone(_));
             match stop {
-                Stop::Locked => return true,
+                Stop::Locked => return Some(Blocked::Key),
+                Stop::LowSpace => return Some(Blocked::Disk),
                 Stop::Changed => {}
                 Stop::Yield => {
                     self.queue_sealing(reference, false);
-                    return false;
+                    return None;
                 }
                 Stop::Held => {
                     self.seal_later(reference);
-                    return false;
+                    return None;
                 }
                 Stop::Later(why) => {
                     *self
@@ -460,29 +480,29 @@ impl Runner {
                         retry_in_ms = RETRY.as_millis() as u64,
                         "a chat's closed messages couldn't be sealed now");
                     self.seal_later(reference);
-                    return false;
+                    return None;
                 }
                 Stop::Undone(why) | Stop::Broken(why) => {
                     match self.restart_part(reference, &why, undone).await {
                         Restart::Done => {}
                         Restart::Held => {
                             self.seal_later(reference);
-                            return false;
+                            return None;
                         }
                         Restart::Refused => {
                             self.stop_sealing(reference, reasons::DAMAGED, why);
-                            return false;
+                            return None;
                         }
                     }
                 }
                 Stop::Never(why) => {
                     self.stop_sealing(reference, reasons::UNSUPPORTED, why);
-                    return false;
+                    return None;
                 }
             }
         }
         // The chat keeps changing. Its next view asks again.
-        false
+        None
     }
 
     fn seal_later(&self, reference: &str) {
@@ -552,21 +572,6 @@ impl Runner {
         }
     }
 
-    /// Whether this deployment seals the chat. It can name the chats to start with. A chat that
-    /// has a part goes on with it, whatever name a change of harness gave its session.
-    pub(super) fn may_seal(&self, files: &ClosedFiles, reference: &str) -> Result<bool, Refusal> {
-        if self
-            .session(reference)?
-            .is_some_and(|session| files.starts(&session.session))
-        {
-            return Ok(true);
-        }
-        Ok(self
-            .store
-            .read(reference, |tx| tx.closed_session())?
-            .is_some())
-    }
-
     /// Seal the chat's messages up to its border.
     async fn seal_to_border(&self, reference: &str) -> Result<(), Stop> {
         let Some(files) = self.closed_files.get() else {
@@ -575,7 +580,7 @@ impl Runner {
         let sealed = self.session(reference)?.is_some_and(|session| {
             session.compaction.is_some() && crate::agent_streams::is_agent_head(&session)
         });
-        if !sealed || self.has_left(reference) || !self.may_seal(files, reference)? {
+        if !sealed || self.has_left(reference) {
             return Ok(());
         }
         // The store takes no write of a chat that is held for a move, so what is sealed now
@@ -627,10 +632,13 @@ impl Runner {
         let from = end(&part);
         // Taken before the writer, so that a move finds the files at rest once it is given back.
         let turn = self.part_turn(&part.part).ok_or(Stop::Held)?;
+        files.writing_key().await?;
+        require_space(files)?;
         let mut writer = files
             .writer(&part.part, part.first, part.tag_before)
             .await?;
         while end(&part) <= border {
+            require_space(files)?;
             let from = end(&part);
             let mut digests = HashMap::new();
             // Files that already reach further were sealed before a stop, and only have to be
@@ -645,6 +653,9 @@ impl Runner {
                     .await?;
             }
             go_on(&turn)?;
+            if writer.pending_step().is_some() {
+                require_space(files)?;
+            }
             let (kept, sealed) = blocking(move || async move {
                 let sealed = match writer.pending_step() {
                     Some(_) => writer.seal(crate::now().0).await?,
@@ -716,10 +727,19 @@ impl Runner {
         let Some(files) = self.closed_files.get() else {
             return Ok(ForMove::Unable(reasons::UNSUPPORTED));
         };
-        if !self.may_seal(files, reference)? {
-            return Ok(ForMove::Unable(reasons::UNSUPPORTED));
-        }
         let state = self.sealed_now(reference).await?;
+        let out_of_space = |state: &ForMove| -> Result<bool, Refusal> {
+            if !matches!(state, ForMove::Behind { .. }) {
+                return Ok(false);
+            }
+            files
+                .space_for_sealing()
+                .map(|enough| !enough)
+                .map_err(|why| Refusal::transient(&why.to_string()))
+        };
+        if out_of_space(&state)? {
+            return Ok(ForMove::LowSpace);
+        }
         if !matches!(state, ForMove::Behind { .. }) {
             return Ok(state);
         }
@@ -732,6 +752,9 @@ impl Runner {
             let _ = tokio::time::timeout(ASKED, progress).await;
         }
         let state = self.sealed_now(reference).await?;
+        if out_of_space(&state)? {
+            return Ok(ForMove::LowSpace);
+        }
         Ok(match (self.seals.unable(reference), state) {
             (Some(reason), ForMove::Behind { .. }) => ForMove::Unable(reason),
             (_, state) => state,
@@ -909,6 +932,7 @@ impl Runner {
             })?;
         let (first, tag_before) =
             border.map_or((1, 0), |border| (border.ordinal + 1, border.tag_checkpoint));
+        require_space(self.closed_files.get().ok_or(Stop::Changed)?)?;
         let name = format!("part_{}", uuid::Uuid::new_v4().simple());
         self.store
             .write(reference, |tx| {
@@ -973,6 +997,7 @@ impl Runner {
                 .await?;
             base = next;
             go_on(turn)?;
+            require_space(self.closed_files.get().ok_or(Stop::Changed)?)?;
             let started = Instant::now();
             let (kept, written) = blocking(move || async move {
                 let messages = messages
@@ -1136,6 +1161,14 @@ impl Runner {
 
 /// Stop when a move waits for the part's files. What is written so far stays: the next step
 /// goes on from there.
+fn require_space(files: &ClosedFiles) -> Result<(), Stop> {
+    match files.space_for_sealing() {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(Stop::LowSpace),
+        Err(error) => Err(Stop::Later(error.to_string())),
+    }
+}
+
 fn go_on(turn: &Turn) -> Result<(), Stop> {
     if turn.is_wanted() {
         Err(Stop::Held)

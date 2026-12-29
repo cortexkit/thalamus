@@ -496,7 +496,7 @@ pub(super) async fn leaving(harness: &'static str, rows: Vec<Value>, kept: usize
         folder: tempfile::tempdir().unwrap(),
         mc: rig.mc.clone(),
         tools: FakeProvider::with_modules(&["prefrontal-core"]),
-        sealed: true,
+        available_archive_bytes: None,
         claude: Vec::new(),
         antigravity: (harness == ANTIGRAVITY).then(|| (rig.key.clone(), rig.host.clone())),
         clock: Arc::new(std::sync::atomic::AtomicU64::new(rig.runner.now())),
@@ -978,12 +978,11 @@ async fn an_import_refuses_a_package_that_changed_since_its_export() {
     assert_eq!(world.moves.opencode.lock().unwrap().len(), 1);
 }
 
-/// Only an import with a package reads these harnesses. Today's calls refuse them as before,
-/// and so does the new freeze without sealed history.
+/// A move from one of these harnesses needs a package and a request that can name sealed history.
 #[tokio::test]
 async fn the_older_calls_still_refuse_these_sources() {
     for from in [ANTIGRAVITY, PI] {
-        let (mut world, mut rig) = sample(from).await;
+        let (_world, rig) = sample(from).await;
         let owner = owner_of(&rig);
         let old = call(&rig.runner, &owner, FREEZE, json!({}))
             .await
@@ -1006,13 +1005,6 @@ async fn the_older_calls_still_refuse_these_sources() {
             let refused = rig.runner.translate(translate).await.unwrap_err();
             assert_eq!(refused.code, "harness_move_not_supported", "{from} to {to}");
         }
-        world.sealed = false;
-        rig.runner = world.runner();
-        let request = freeze_request("one", "k", OPENCODE2, None);
-        let refused = call(&rig.runner, &owner, FREEZE, request)
-            .await
-            .unwrap_err();
-        assert_eq!(refused.code, "invalid_request", "{from}");
     }
 }
 

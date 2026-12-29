@@ -293,6 +293,9 @@ root, then uses the `agent_data` transfer service to export the session and its 
 The second root must refuse the import without the storage key before accepting the same cut
 with the key in place.
 
+The production module wires the archive on every start. The runner's `closed/seal.rs` owns
+the background queue, and `agent_data/parts/` carries sealed parts between computers.
+
 ### What the probes guard
 
 | Probe | Refuses |

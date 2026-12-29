@@ -43,10 +43,6 @@ impl Runner {
         let Some(files) = self.closed_files() else {
             return Ok(None);
         };
-        let refused = |refusal: super::super::Refusal| refusal.message;
-        if !self.may_seal(files, reference).map_err(refused)? {
-            return Ok(None);
-        }
         let closed = self.store.read(reference, |tx| tx.closed_session());
         let mut parts = Vec::new();
         if let Some(closed) = closed.map_err(|error| error.to_string())? {

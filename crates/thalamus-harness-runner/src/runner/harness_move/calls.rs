@@ -172,6 +172,15 @@ fn cannot_seal(reason: &str) -> Refusal {
     )
 }
 
+const NOT_ENOUGH_SPACE: &str = "not_enough_space";
+
+fn not_enough_space() -> Refusal {
+    refusal(
+        SealedHistoryRefusal::sealed_history_unavailable(NOT_ENOUGH_SPACE),
+        crate::runner::closed::files::LOW_SPACE,
+    )
+}
+
 /// Decode one strict request. The refusal names the member when serde does.
 pub(super) fn strict<T: DeserializeOwned>(params: Value) -> Result<T, Refusal> {
     serde_json::from_value(params).map_err(|error| {
@@ -241,6 +250,10 @@ fn ends_call(refusal: &Refusal) -> bool {
         errors::HARNESS_MOVE_NUMBERING_DIFFERS,
     ];
     FINAL.contains(&refusal.code.as_ref())
+        // Freeing space can make the very same freeze request succeed.
+        && !(refusal.code == errors::SEALED_HISTORY_UNAVAILABLE
+            && refusal.detail.as_ref().and_then(|detail| detail["reason"].as_str())
+                == Some(NOT_ENOUGH_SPACE))
         && !errors::is_retryable_with_detail(&refusal.code, refusal.detail.as_ref())
 }
 
@@ -497,10 +510,15 @@ impl Runner {
                 .await?;
         }
         if !self.held_by_move(reference, &request.move_id)? && request.sealed.is_some() {
-            if let ForMove::Behind { done, total } = self.sealed_for_move(reference).await? {
-                let mut answer = FreezeAnswer::new(false, self.queued(reference, &session)?);
-                answer.sealing = Some(SealingProgress::new(done, total));
-                return Ok(answer);
+            match self.sealed_for_move(reference).await? {
+                ForMove::Behind { done, total } => {
+                    let mut answer = FreezeAnswer::new(false, self.queued(reference, &session)?);
+                    answer.sealing = Some(SealingProgress::new(done, total));
+                    return Ok(answer);
+                }
+                ForMove::LowSpace => return Err(not_enough_space()),
+                ForMove::Unable(_) if !depends => self.check_copy_space()?,
+                _ => {}
             }
         }
         let blocker = self
@@ -530,8 +548,12 @@ impl Runner {
             Some(sealed) => match self.sealed_for_move(reference).await? {
                 // The last turn moved the border on.
                 ForMove::Behind { .. } => return self.not_idle(reference, &session),
+                ForMove::LowSpace => return Err(not_enough_space()),
                 ForMove::Unable(reason) if depends => return Err(cannot_seal(reason)),
-                ForMove::Unable(_) => None,
+                ForMove::Unable(_) => {
+                    self.check_copy_space()?;
+                    None
+                }
                 ForMove::Nothing => Some((Vec::new(), sealed.input_limit)),
                 ForMove::Sealed(border) => {
                     Some((self.parts_through(reference, &border)?, sealed.input_limit))
@@ -601,6 +623,15 @@ impl Runner {
             Some(false) => self.not_idle(reference, &session),
             None => Err(moving()),
         }
+    }
+
+    fn check_copy_space(&self) -> Result<(), Refusal> {
+        if let Some(files) = self.closed_files() {
+            if !files.space_for_sealing().map_err(unavailable)? {
+                return Err(not_enough_space());
+            }
+        }
+        Ok(())
     }
 
     fn not_idle(&self, reference: &str, session: &SessionRecord) -> Result<FreezeAnswer, Refusal> {

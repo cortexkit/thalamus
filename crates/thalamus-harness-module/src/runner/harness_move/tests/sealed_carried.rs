@@ -89,7 +89,6 @@ impl Computer {
 
     fn set_up(&mut self) {
         let runner = &self.rig.runner;
-        runner.set_moves_sealed_parts(true);
         let root = self.world.root();
         let receiver = Receiver::new(
             &root,
@@ -629,36 +628,19 @@ async fn a_cut_without_every_part_is_refused_and_freezes_nothing() {
 }
 
 #[tokio::test]
-async fn with_the_switch_off_the_kind_is_unknown_and_the_chat_stays() {
-    let (mut here, _there, _, parts) = two().await;
+async fn agent_data_describe_advertises_sealed_parts() {
+    let (mut here, _there, _, _) = two().await;
     here.at_rest();
-    let on = here.call("describe", json!({})).await.unwrap();
-    assert_eq!(on["features"], json!(["prepare_others"]));
-    assert!(on["ref_kinds"]
+    let describe = here.call("describe", json!({})).await.unwrap();
+    assert_eq!(describe["features"], json!(["prepare_others"]));
+    assert!(describe["ref_kinds"]
         .as_array()
         .unwrap()
         .contains(&json!(REF_KIND)));
-    let format = on["formats"]["writes"][REF_KIND].clone();
+    let format = describe["formats"]["writes"][REF_KIND].clone();
     assert!(format.as_str().unwrap().starts_with("broca-sessions/"));
-    let reads = on["formats"]["reads"].as_array().unwrap();
+    let reads = describe["formats"]["reads"].as_array().unwrap();
     assert!(reads.contains(&format) && reads.contains(&json!("broca-sessions/1")));
-
-    here.rig.runner.set_moves_sealed_parts(false);
-    let off = here.call("describe", json!({})).await.unwrap();
-    assert_eq!(off.get("features"), None);
-    assert!(!off.to_string().contains("sealed"), "{off}");
-    let refs = refs_of(&here.rig.key, &parts);
-    let whole = json!({"refs": refs, "cutId": cut(1), "others": []});
-    let refused = here.call("prepare", whole).await.unwrap_err();
-    assert_eq!(reason(&refused), "sealed_history_not_carried");
-    for op in ["busy", "prepare"] {
-        let mut params = json!({"refs": part_refs(&parts)});
-        if op == "prepare" {
-            params["cutId"] = json!(cut(1));
-        }
-        let refused = here.call(op, params).await.unwrap_err();
-        assert_eq!(refused.code, RefusalCode::UnknownRef, "{op}");
-    }
 }
 
 #[tokio::test]

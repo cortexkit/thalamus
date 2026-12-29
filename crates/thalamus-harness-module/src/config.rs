@@ -171,8 +171,9 @@ pub(crate) struct Deployment {
     format: u32,
     #[serde(default)]
     model_facts: ModelFactsDeployment,
-    #[serde(default)]
-    closed_history: ClosedHistory,
+    // Accept old deployment files without asking owners to edit them before a rollback.
+    #[serde(default, rename = "closed_history")]
+    _closed_history: Option<serde::de::IgnoredAny>,
     #[serde(default, deserialize_with = "present")]
     opencode2: Option<OpenCodeDeployment>,
     #[serde(default, deserialize_with = "present")]
@@ -188,17 +189,6 @@ pub(crate) struct Deployment {
 struct ModelFactsDeployment {
     #[serde(default)]
     enabled: bool,
-}
-
-/// Whether closed messages are copied into sealed files in the background, and of which chats.
-#[derive(Clone, Default, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct ClosedHistory {
-    #[serde(default)]
-    pub enabled: bool,
-    /// The harness's names of the chats to seal; without it, every agent's chat.
-    #[serde(default, deserialize_with = "present")]
-    pub sessions: Option<BTreeSet<String>>,
 }
 
 fn present<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
@@ -475,7 +465,6 @@ fn deployment_objects(json: &serde_json::Value) -> Result<(), Problem> {
         "/claude_code",
         "/antigravity",
         "/model_facts",
-        "/closed_history",
     ] {
         let Some(value) = json.pointer(at) else {
             continue;
@@ -504,7 +493,6 @@ fn deployment_objects(json: &serde_json::Value) -> Result<(), Problem> {
 pub(crate) struct LaunchConfig {
     pub settings: Settings,
     pub model_facts_enabled: bool,
-    pub closed_history: ClosedHistory,
     /// The OpenCode 2 that `config.json` names, while it is switched on. In the copy that
     /// [`Self::with_installed`] makes, also the installed one.
     pub opencode2: Option<crate::opencode2::Config>,
@@ -615,7 +603,6 @@ impl LaunchConfig {
             && self.antigravity == other.antigravity
             && self.finds_antigravity == other.finds_antigravity
             && self.model_facts_enabled == other.model_facts_enabled
-            && self.closed_history == other.closed_history
     }
 
     pub(crate) fn read(deployment: &Path, user: &Path) -> Result<Self, FileProblem> {
@@ -686,7 +673,6 @@ impl LaunchConfig {
             settings,
             // An installed OpenCode has no model list of its own.
             model_facts_enabled: deployment.model_facts.enabled || finds_opencode2,
-            closed_history: deployment.closed_history,
             opencode2,
             finds_opencode2,
             user_folder: PathBuf::new(),

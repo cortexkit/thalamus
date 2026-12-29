@@ -56,24 +56,22 @@ groups to the lists above and to Antigravity's lists below:
 Every host's description also carries a `harness_move` member (llm-runner §9.29). It
 lists the moves between this runner's own harnesses that the module makes with its
 `harness_move` operations: OpenCode 2 to Claude Code and back, and OpenCode 2 or Claude
-Code to Antigravity. Its `exports` and `imports` lists are empty unless the deployment
-keeps sealed history: only then a chat goes to another runner or comes from one, as a
-package. Agent Coordination offers a destination harness only when the pair is listed.
+Code to Antigravity. Its `exports` and `imports` list the harnesses that can send and
+receive a chat as a package. Agent Coordination offers a destination harness only when
+the pair is listed.
 
-While the deployment keeps sealed history (`closed_history.enabled`), the description
-also carries `sealed_history: {store: "thalamus-harness", reads: ["thalamus-harness", "broca"]}`
+The description carries `sealed_history: {store: "thalamus-harness", reads: ["thalamus-harness", "broca"]}`
 with its group: it also opens the sealed files that Model Runner wrote. Its `formats` names
 every format that this version can read in each store, and `session.head` (`sealed_formats`)
 and the freeze answer name those that a chat's own files need. They leave the names out when
 the files can't be read just now, and Agent Coordination then offers no move to another
-runner. `exports` and
-`imports` then name OpenCode 2, Claude Code, Pi and Antigravity
-([both answers as recorded](../crates/thalamus-harness-module/test-vectors/thalamus-sealed-history-describe-v5.5/)).
+runner. `exports` and `imports` name OpenCode 2, Claude Code, Pi and Antigravity
+([recorded answer](../crates/thalamus-harness-module/test-vectors/thalamus-sealed-history-describe-v5.6/)).
 It lists `harness_move.freeze`, `harness_move.export`,
 `harness_move.import`, `harness_move.abort`, `harness_move.package_page`,
 `harness_move.media_page`, `harness_move.release_package`, `sealed_history.leave`,
 `sealed_history.release_part` and `session.install_view`. They serve the pairs in `within`,
-which then also holds OpenCode 2 to Pi and Claude Code to Pi: Pi takes a chat only when its
+which includes OpenCode 2 to Pi and Claude Code to Pi: Pi takes a chat only when its
 closed messages stay in sealed files. They also serve Antigravity to OpenCode 2, Claude Code
 or Pi and Pi to all three, which `within` doesn't list yet;
 see [the module surface](module-surface.md#moves-that-leave-sealed-messages-behind).

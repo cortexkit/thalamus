@@ -135,8 +135,8 @@ support is separate from
 The manifest and `role.describe` advertise `agent-data/v1`. Its `agent-data` service
 uses the internal bulk transport and only admits the daemon-stamped Entorhinal
 principal. The service's own `describe` names the ref kinds and formats the destination
-can import: OpenCode 2, hosted Pi, Claude Code and Antigravity, subject to the installed
-host and the format recorded in the cut (the sealed move snapshot). A chat
+can import: OpenCode 2, hosted Pi, Claude Code, Antigravity and `thalamus-sealed-part`.
+The chat's harness version and the formats recorded in the cut still have to match. A chat
 goes on under the release that wrote it last. A computer also takes one that an older Pi, Claude
 Code or Antigravity wrote, because these go on with their chats whenever they are updated; of
 Antigravity only the releases whose steps this build knows. A chat of a newer release, and one of
@@ -539,8 +539,7 @@ the file itself may be missing. The format-2 file has only these keys:
 | `opencode2.hosts.cache_policy` | Cache policy providers for the server. |
 | `opencode2.hosts.env` | Variables supplied by the deployment, such as auth plugin state folders. |
 | `model_facts.enabled` | Off by default, but always on for an OpenCode without an `opencode2` section. When `true`, use [catalog model facts](model-facts.md) for OpenCode 2 servers and hosted Pi processes. `opencode2.hosts.env.OPENCODE_MODELS_PATH` becomes the base file for rendering OpenCode's list. The [catalog's trust state](model-facts.md#trust) is checked with the switch off too. |
-| `closed_history.enabled` | Off by default. When `true`, the messages of an agent's chat that its applied compaction view no longer sends are copied into encrypted files under `<data>/closed-history/`, in the background. The chat still reads its harness. Needs read access to the vault's session-storage key; without it nothing is copied. |
-| `closed_history.sessions` | The harness's session names of the chats to copy. Without it, every agent's chat is copied. A chat that has sealed files goes on being copied after it changed its harness. Any other chat changes its harness as if `closed_history` were off. |
+| `closed_history` | Old deployment files may still contain this section. The module ignores it. |
 | `pi.plugins` | Ordered list of absolute sign-in package folders for hosted heads and on-demand Pi. An empty list loads none; an omitted list uses the legacy Anthropic fallback (§3.2). |
 | `pi.hosted_heads.loader`, `pi.hosted_heads.node`, `pi.hosted_heads.pi` | The loader folder, Node binary's folder, and Pi entry point (executable on Unix, npm `cli.js` on Windows) for hosted heads (§3.2). |
 | `pi.hosted_heads.cache_policy`, `pi.hosted_heads.env` | Cache policy providers and deployment variables for hosted heads. |
@@ -673,8 +672,8 @@ digests: the folder's of the harness and session that the call's tool route carr
 file's of the call's key. The same call again replaces its own file. Folders are 0700 and
 files 0600; on Windows only the person's account can open them.
 
-A file isn't encrypted, because the tool that reads it can't decrypt it, also when the
-deployment keeps sealed history. It is no store: the backup catalog doesn't name it, and no
+A file isn't encrypted because the tool that reads it can't decrypt it. It is not part
+of sealed history. The backup catalog doesn't name it, and no
 move carries it. The module removes a file after seven days, and the oldest ones earlier when
 its folder is over 200,000,000 bytes. It looks at its start and after each file it writes. A
 session's folder goes when the session's rows are erased. If that fails, the module logs a
@@ -1521,11 +1520,16 @@ prefrontal start and adopt it. A repeated reset before translating again reports
 
 #### Moves that leave sealed messages behind
 
-While the deployment keeps sealed history (`closed_history.enabled`), prefrontal can move a
-chat between the harnesses of this module without copying its closed messages. They stay in
-the chat's sealed part, and only the messages after the border move. The requests and answers
-are those of §9.29 and §9.31.4 in `cortexkit-role-llm-runner`'s CONTRACT.md. A request without `move_id` is the call
-described above, and without the setting each of these requests is refused as unknown.
+Agent Coordination can move a chat between harnesses without copying its closed messages.
+They stay in the chat's sealed part, and only the messages after the border move. See §9.29
+and §9.31.4 of the `cortexkit-role-llm-runner` contract. A request without `move_id` uses the
+older call described above.
+
+The module seals in the background and needs the session-storage key from the vault. If the
+key is unavailable, a move can copy the whole chat only if the harness still holds it all.
+Below 5 GiB free on the archive disk, sealing pauses and health names the cause. A freeze
+that needs another sealed page or would fall back to a full copy refuses with
+`sealed_history_unavailable` and reason `not_enough_space`. Free space and retry.
 
 A chat can go from OpenCode 2 to Claude Code and back, and from either to Antigravity. From
 Antigravity it can go to OpenCode 2 or Claude Code, and from Pi to any of the three. Out of

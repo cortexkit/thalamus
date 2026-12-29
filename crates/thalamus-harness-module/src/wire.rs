@@ -1664,11 +1664,9 @@ async fn run_inner(
             if let Some(folder) = storage.data_folder() {
                 runner.save_outputs_below(folder);
             }
-            if config.closed_history.enabled {
-                let keys = crate::archive_key::ArchiveKeys::new(resolver.clone());
-                let files = crate::runner::closed::files::ClosedFiles::new(&root, Arc::new(keys));
-                runner.set_closed_files(files.only(config.closed_history.sessions.clone()));
-            }
+            let keys = crate::archive_key::ArchiveKeys::new(resolver.clone());
+            let files = crate::runner::closed::files::ClosedFiles::new(&root, Arc::new(keys));
+            runner.set_closed_files(files);
             drain.set_runner(&runner);
             observe(&runner, &serving);
             #[cfg(any(unix, windows))]
@@ -3150,9 +3148,7 @@ async fn serve_control<R: AsyncRead + Unpin>(
                         });
                         continue;
                     }
-                    // The move calls of a deployment that keeps sealed history. Only the runner
-                    // knows whether it does; without it the answer is the one for an operation
-                    // that this module doesn't know.
+                    // The calls that move a chat with its sealed history.
                     if let Some(operation) = (own && !frame.header.flags.is_binary())
                         .then(|| crate::runner::harness_move::calls::operation(&frame.body))
                         .flatten()
@@ -3175,9 +3171,6 @@ async fn serve_control<R: AsyncRead + Unpin>(
                         let (runner, egress) = (serving.clone(), tx.clone());
                         event_jobs.spawn(async move {
                             let response = match served_once_started(runner).await {
-                                Ok((runner, _, _)) if !runner.serves_sealed_history() => {
-                                    error(&frame, "invalid_request", unknown_method(&frame))
-                                }
                                 Ok((runner, _, _)) => match crate::runner::harness_move::calls::serve(
                                     &runner,
                                     operation,

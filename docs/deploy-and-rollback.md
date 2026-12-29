@@ -500,6 +500,19 @@ display facts of its imported messages. A build from before those words goes on 
 chat after a rollback, but can refuse to move it to another computer. Move the chat after
 rolling forward again.
 
+### Rolling back sealed history to 0.1.4
+
+Sealing uses the same store tables and archive format as 0.1.4. No store conversion is
+needed for this change. Finish or abort any in-flight move carrying parts before rolling
+back. 0.1.4 can open the store, but it does not carry parts to another computer.
+
+With 0.1.4's defaults, a chat still shows the messages held by its current harness. A read
+that seeks sealed messages is refused: the default reader does not accept `include_sealed`.
+It also will not let the chat change harness without the parts it needs. Keep the archive
+and vault key when restoring a backup or rolling back. Rolling forward enables access to
+sealed messages again.
+The new build does not rewrite the old deployment section.
+
 Before reverting to a build without `thalamus_import_deletion`, leave the current module
 running until re-imports and releases of never-started imports finish, then retry the
 check. Completed imports do not prevent rollback.

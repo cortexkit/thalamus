@@ -4,8 +4,6 @@
 //! Nothing is sealed, collected or deleted here. The freeze that takes the live session takes
 //! the parts too ([`super::hold`]), and what a seal step had begun travels as it stands.
 
-use std::sync::atomic::Ordering;
-
 use cortexkit_role_agent_data::{
     errors::{Detail, ErrorBody, UnknownRefDetail},
     prepare::PreparedItem,
@@ -29,7 +27,6 @@ pub(crate) const NOT_CARRIED: &str = "sealed_history_not_carried";
 /// request's own references, `others` the rest of the cut.
 pub(crate) fn check_complete(
     tx: &Tx<'_>,
-    moves: bool,
     refs: &Refs,
     others: Option<&Refs>,
 ) -> rusqlite::Result<Result<(), ErrorBody>> {
@@ -39,9 +36,6 @@ pub(crate) fn check_complete(
         (Behind::Unknown, _) => refused(
             "This chat's older messages can't be moved: its records don't name all of their files.",
         ),
-        (Behind::Parts(_), _) if !moves => {
-            refused("This chat's older messages can't be moved to another computer yet.")
-        }
         // A caller that doesn't say what else is in the cut is too old to know of parts.
         (Behind::Parts(_), None) => refused(
             "This chat's older messages aren't in the move: Agents and Projects is too old.",
@@ -70,16 +64,6 @@ pub(crate) fn unknown_part(reference: &Ref) -> ErrorBody {
 }
 
 impl Runner {
-    /// Whether this runner moves sealed parts to and from other computers.
-    pub(crate) fn moves_sealed_parts(&self) -> bool {
-        self.moves_sealed_parts.load(Ordering::Relaxed) && self.closed_files().is_some()
-    }
-
-    #[cfg(any(test, feature = "test-seams"))]
-    pub fn set_moves_sealed_parts(&self, moves: bool) {
-        self.moves_sealed_parts.store(moves, Ordering::Relaxed);
-    }
-
     /// Fill the container of the held part that `reference` names, for `cut`.
     pub(crate) async fn send_part(
         &self,

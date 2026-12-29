@@ -2930,8 +2930,6 @@ pub struct Runner {
     /// files. Not set: nothing is sealed.
     seals: closed::seal::Seals,
     closed_files: std::sync::OnceLock<closed::files::ClosedFiles>,
-    /// [`crate::agent_data::parts::MOVES_SEALED_PARTS`], which a test can turn on.
-    pub(crate) moves_sealed_parts: std::sync::atomic::AtomicBool,
     /// Held while the container of a sealed part is discarded.
     pub(crate) part_discards: tokio::sync::Mutex<()>,
     folder_look: std::sync::RwLock<send::folder::FolderLook>,
@@ -3403,7 +3401,6 @@ impl Runner {
             number_fill: Default::default(),
             seals: Default::default(),
             closed_files: std::sync::OnceLock::new(),
-            moves_sealed_parts: crate::agent_data::parts::MOVES_SEALED_PARTS.into(),
             part_discards: Default::default(),
             folder_look: std::sync::RwLock::new(send::folder::not_there),
             switched_off: Default::default(),
