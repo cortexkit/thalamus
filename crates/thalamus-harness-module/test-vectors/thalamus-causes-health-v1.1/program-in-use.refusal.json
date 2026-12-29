@@ -1,0 +1,18 @@
+{
+  "code": "busy",
+  "detail": {
+    "causes": [
+      {
+        "code": "program_in_use",
+        "group": "wait",
+        "module": "thalamus-harness",
+        "values": {
+          "program": {
+            "id": "claude-code"
+          }
+        }
+      }
+    ]
+  },
+  "message": "private install state is in use"
+}

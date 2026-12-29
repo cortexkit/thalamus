@@ -300,7 +300,7 @@ async fn record_thalamus_health_and_program_causes() {
 
     let output = std::env::var_os("THALAMUS_HEALTH_CAUSES_VECTOR_OUTPUT");
     let pinned =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("test-vectors/thalamus-causes-health-v1");
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("test-vectors/thalamus-causes-health-v1.1");
     if let Some(output) = &output {
         fs::create_dir(output).unwrap();
     }

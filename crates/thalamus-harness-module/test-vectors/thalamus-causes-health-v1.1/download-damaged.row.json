@@ -1,0 +1,23 @@
+{
+  "can_install": true,
+  "causes": [
+    {
+      "code": "download_damaged",
+      "group": "connection",
+      "module": "thalamus-harness",
+      "values": {
+        "program": {
+          "id": "claude-code"
+        }
+      }
+    }
+  ],
+  "harness": "claude-code",
+  "reason": "downloaded bytes did not match the listed SHA-256",
+  "reason_code": "checksum_mismatch",
+  "received_bytes": 0,
+  "sign_ins": [
+    "oauth:anthropic"
+  ],
+  "state": "failed"
+}

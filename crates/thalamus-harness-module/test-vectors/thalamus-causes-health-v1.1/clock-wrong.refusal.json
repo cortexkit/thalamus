@@ -1,0 +1,16 @@
+{
+  "code": "clock_wrong",
+  "detail": {
+    "causes": [
+      {
+        "code": "clock_wrong",
+        "group": "settings",
+        "module": "thalamus-harness",
+        "values": {
+          "shown": 2206699200000
+        }
+      }
+    ]
+  },
+  "message": "This computer's clock seems to be wrong: it says 5 December 2039."
+}
