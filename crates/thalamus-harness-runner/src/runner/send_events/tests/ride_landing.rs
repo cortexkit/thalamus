@@ -18,6 +18,7 @@ struct Statements {
     steer_insert: usize,
     notice_send_read: usize,
     run_write: usize,
+    call_rewrites: usize,
 }
 
 thread_local! {
@@ -39,6 +40,9 @@ fn trace(event: TraceEvent<'_>) {
         if sql.starts_with("INSERT INTO harness_runner_run(session_ref") {
             count.run_write += 1;
         }
+        if sql.starts_with("DELETE FROM harness_runner_call WHERE") {
+            count.call_rewrites += 1;
+        }
         STATEMENTS.set(count);
     }
 }
@@ -54,6 +58,8 @@ enum Case {
     RunChange,
     ReceiptChange,
     MismatchedRun,
+    MismatchedWithQuestion,
+    OpenQuestion,
 }
 
 fn admit_receipt(f: &Fixture) {
@@ -105,13 +111,26 @@ async fn land(case: Case) -> (Fixture, Statements) {
     };
     let mut run: RunRecord = serde_json::from_value(json!({
         "run_id": RUN, "lineage": session.lineage, "send_id": "first",
-        "state": if matches!(case, Case::RunChange | Case::MismatchedRun) { "pending" } else { "active" },
+        "state": if matches!(case, Case::RunChange | Case::MismatchedRun | Case::MismatchedWithQuestion) { "pending" } else { "active" },
         "steers": prior, "calls": if case == Case::ManySteers { vec![
             cortexkit_role_llm_runner::tool_calls::RunToolCall::new("read", "read", json!({"path":"synthetic"}), "completed", 2)
         ] } else { Vec::new() },
         "call_cursors": { "synthetic-cursor": 5 }
     }))
     .unwrap();
+    if case == Case::OpenQuestion {
+        run.calls = (0..1500)
+            .map(|i| {
+                cortexkit_role_llm_runner::tool_calls::RunToolCall::new(
+                    format!("read-{i}"),
+                    "read",
+                    json!({"path":"synthetic"}),
+                    "completed",
+                    2,
+                )
+            })
+            .collect();
+    }
     let send: SendRecord = serde_json::from_value(json!({
         "send_id": "landing", "sender": "aft", "lineage": session.lineage, "fields": {},
         "run_id": RUN, "delivery_id": "delivery-landing", "delivery": "", "state": "accepted",
@@ -172,10 +191,16 @@ async fn land(case: Case) -> (Fixture, Statements) {
                     [],
                 )?;
             }
-            if case == Case::MismatchedRun {
+            if matches!(case, Case::MismatchedRun | Case::MismatchedWithQuestion) {
                 tx.execute(
                     "UPDATE harness_runner_run SET record=json_set(record,'$.state','active')",
                     [],
+                )?;
+            }
+            if matches!(case, Case::OpenQuestion | Case::MismatchedWithQuestion) {
+                tx.execute(
+                    "UPDATE harness_runner_run SET summary=json_set(summary,'$.open_account_questions',json(?1))",
+                    [json!({"ask":{"module":"router","repeat_after_ms":123}}).to_string()],
                 )?;
             }
             Ok(())
@@ -262,7 +287,43 @@ async fn ride_landing_reprojects_only_the_landing_and_the_missing_position() {
             steer_insert: 1,
             notice_send_read: 2,
             run_write: 0,
+            call_rewrites: 0,
         }
+    );
+}
+
+#[tokio::test]
+async fn ride_landing_keeps_open_account_questions_without_rewriting_past_calls() {
+    let (f, statements) = land(Case::OpenQuestion).await;
+    assert_eq!(statements.call_rewrites, 0, "{statements:?}");
+    assert_eq!(statements.run_write, 0);
+    assert_eq!(statements.steer_insert, 1);
+    let summary: Value = f
+        .runner
+        .store
+        .read(SESSION, |tx| tx.run_summary(RUN))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        summary["open_account_questions"],
+        json!({"ask":{"module":"router","repeat_after_ms":123}})
+    );
+}
+
+#[tokio::test]
+async fn ride_landing_still_repairs_a_stale_state_beside_an_open_question() {
+    let (f, statements) = land(Case::MismatchedWithQuestion).await;
+    assert_eq!(statements.run_write, 1);
+    let summary: Value = f
+        .runner
+        .store
+        .read(SESSION, |tx| tx.run_summary(RUN))
+        .unwrap()
+        .unwrap();
+    assert_eq!(summary["state"], "active");
+    assert_eq!(
+        summary["open_account_questions"],
+        json!({"ask":{"module":"router","repeat_after_ms":123}})
     );
 }
 

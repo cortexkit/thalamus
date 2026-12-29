@@ -2037,14 +2037,17 @@ impl Tx<'_> {
         carrying: Option<&str>,
         sends: &mut [crate::runner::SendRecord],
     ) -> rusqlite::Result<()> {
-        // Only a modern, consistent active header makes this a pure append. Keep the
-        // ordinary run write and its notice fan-out for pending or legacy headers,
-        // including a record whose projection differs from its stored summary.
+        // Routing tracks unanswered questions only in the summary. They do not
+        // affect delivery notices. Any other difference still requires a full
+        // run write to repair the summary and update earlier notices.
         let append_only = match carrying {
             Some(id) => {
                 self.tx
                     .prepare_cached(
-                        "SELECT record IS summary AND json_extract(record,'$.calls_external') IS 1
+                        "SELECT (record IS summary OR
+                           (json_type(summary,'$.open_account_questions') IS 'object'
+                            AND record IS json_remove(summary,'$.open_account_questions')))
+                     AND json_extract(record,'$.calls_external') IS 1
                      AND json_extract(record,'$.state') IS 'active'
                      AND json_extract(record,'$.run_id') IS run_id
                  FROM harness_runner_run WHERE session_ref=?1 AND run_id=?2",
