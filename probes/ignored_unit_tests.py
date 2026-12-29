@@ -1063,6 +1063,9 @@ LOCAL_HOST_BINARY = {
     # A switch that leaves the closed messages behind, there and back: the messages in use
     # reach both models, and an earlier cut brings covered ones back.
     "thalamus-harness-module runner::tests_opencode2_real::harness_move_border::real_harness_move_after_a_border_there_and_back",
+    "thalamus-harness-module runner::tests_opencode2_real::harness_move_border::directions::real_switch_via_claude_and_pi",
+    "thalamus-harness-module runner::tests_opencode2_real::harness_move_border::directions::real_switch_via_pi_and_antigravity",
+    "thalamus-harness-module runner::tests_opencode2_real::harness_move_border::directions::real_switch_via_antigravity_and_claude",
     "thalamus-harness-module runner::tests_opencode2_real::harness_move_border::real_harness_move_after_a_border_between_two_prompts",
     "thalamus-harness-module runner::tests_opencode2_real::harness_move_border::real_harness_move_after_a_border_from_claude_code",
     "thalamus-harness-module runner::tests_opencode2_real::harness_move_border::real_harness_move_after_a_border_to_antigravity",

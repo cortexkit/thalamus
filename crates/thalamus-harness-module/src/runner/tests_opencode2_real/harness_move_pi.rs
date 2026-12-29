@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 /// The person's own Pi settings under `home`: a sign-in plugin that does nothing, since the
 /// stand-in model needs none.
-fn person_settings(home: &Path) {
+pub(super) fn person_settings(home: &Path) {
     let agent = home.join(".pi/agent");
     let name = "@cortexkit/pi-anthropic-auth";
     let package = agent.join(name);
@@ -37,7 +37,7 @@ fn person_settings(home: &Path) {
 }
 
 /// The pinned Pi, with the stand-in model on `port` as its only one.
-fn pi_config(root: &Path, port: u16, commit: &str) -> HostedHeadsConfig {
+pub(super) fn pi_config(root: &Path, port: u16, commit: &str) -> HostedHeadsConfig {
     let pi = std::env::var_os("PI_BIN").expect("set PI_BIN to the pinned Pi");
     let pi = std::fs::canonicalize(pi).unwrap();
     let node = std::process::Command::new("which")

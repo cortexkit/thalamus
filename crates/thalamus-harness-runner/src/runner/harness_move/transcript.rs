@@ -245,8 +245,10 @@ pub struct Finished {
 /// that the row holds, when it holds more than one ([`Transcript::finish_placed`]).
 pub const MOVED_PIECES: &str = "movedPieces";
 
-/// A journal marked `journalScopedIds` disambiguates identical messages on
-/// separate visits to Claude Code. The request hash itself stays unchanged.
+/// Identical messages can appear on separate visits to Claude Code. The
+/// occurrence count starts over in each file, but sealed messages keep the
+/// earlier file's IDs. Add the journal ID only to the message ID, never to
+/// the hash used to match a request.
 pub fn journal_suffix(session: Uuid) -> String {
     format!(".m{}", session.simple())
 }
@@ -341,7 +343,10 @@ impl<'a, W: Write> Transcript<'a, W> {
                     }
                 }
                 let hash = self.hosts.claude_message_hash(&entry.message());
-                let mid = self.list.messages.identify(&hash)?;
+                let mut mid = self.list.messages.identify(&hash)?;
+                if self.list.first > 1 {
+                    mid.push_str(&journal_suffix(self.id));
+                }
                 if !entry.cuts.is_empty() {
                     self.record_cuts(&entry, &mid)?;
                 }
@@ -396,7 +401,7 @@ impl<'a, W: Write> Transcript<'a, W> {
                 at,
                 &spool::Prefix(&self.list.messages),
                 &self.format,
-                self.list.detailed(),
+                self.list.detailed().then_some(self.list.first),
             )?;
         }
         self.prefix_count = 0;
@@ -548,7 +553,7 @@ impl<'a, W: Write> Transcript<'a, W> {
                     at,
                     &spool::Prefix(&self.list.messages),
                     &self.format,
-                    self.list.detailed(),
+                    None,
                 )?;
             }
             self.write_boundary(at, checkpoint)?;
@@ -562,7 +567,7 @@ impl<'a, W: Write> Transcript<'a, W> {
                 at,
                 &[pending.hash],
                 &self.format,
-                false,
+                None,
             )?;
             let newest = self
                 .list
@@ -635,7 +640,7 @@ impl<'a, W: Write> Transcript<'a, W> {
         at: u64,
         tail: &impl Serialize,
         format: &ClaudeJournalFormat,
-        moved_after_border: bool,
+        first_after_border: Option<u64>,
     ) -> io::Result<()> {
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
@@ -654,6 +659,9 @@ impl<'a, W: Write> Transcript<'a, W> {
             /// Claude Code puts an effort control among them, which must take no number.
             #[serde(skip_serializing_if = "std::ops::Not::not")]
             moved_after_border: bool,
+            /// Earlier translated files keep their original, unqualified ids.
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
+            journal_scoped_ids: bool,
         }
         let row = Request {
             kind: "api-request",
@@ -665,7 +673,8 @@ impl<'a, W: Write> Transcript<'a, W> {
             base: None,
             keep: 0,
             tail,
-            moved_after_border,
+            moved_after_border: first_after_border.is_some(),
+            journal_scoped_ids: first_after_border.is_some_and(|first| first > 1),
         };
         bounded_json(&mut *out, &row, format.line_limit - 1)?;
         out.write_all(b"\n")

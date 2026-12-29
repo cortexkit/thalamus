@@ -570,7 +570,7 @@ async fn harness_move_split_rows_keep_their_senders() {
     }
 }
 
-/// The published samples (`test-vectors/thalamus-move-list-v2.5`) are the lists of the chats
+/// The published samples (`test-vectors/thalamus-move-list-v2.6`) are the lists of the chats
 /// above, as staging writes them. With `THALAMUS_PRINT_MOVE_LISTS` set the test prints them
 /// instead, one line each, for a new version of the set.
 #[tokio::test]
@@ -579,25 +579,25 @@ async fn harness_move_lists_match_the_published_samples() {
         (
             "opencode2-to-claude-code.json",
             include_str!(
-                "../../../../test-vectors/thalamus-move-list-v2.5/opencode2-to-claude-code.json"
+                "../../../../test-vectors/thalamus-move-list-v2.6/opencode2-to-claude-code.json"
             ),
         ),
         (
             "claude-code-to-opencode2.json",
             include_str!(
-                "../../../../test-vectors/thalamus-move-list-v2.5/claude-code-to-opencode2.json"
+                "../../../../test-vectors/thalamus-move-list-v2.6/claude-code-to-opencode2.json"
             ),
         ),
         (
             "opencode2-to-antigravity.json",
             include_str!(
-                "../../../../test-vectors/thalamus-move-list-v2.5/opencode2-to-antigravity.json"
+                "../../../../test-vectors/thalamus-move-list-v2.6/opencode2-to-antigravity.json"
             ),
         ),
         (
             "claude-code-to-antigravity.json",
             include_str!(
-                "../../../../test-vectors/thalamus-move-list-v2.5/claude-code-to-antigravity.json"
+                "../../../../test-vectors/thalamus-move-list-v2.6/claude-code-to-antigravity.json"
             ),
         ),
     ];
@@ -1182,7 +1182,11 @@ async fn harness_move_prompts_in_a_row_stay_apart_when_claude_code_sends_them_as
         let after = read(&journal);
         assert_eq!(after[..moved.len()], moved[..], "covered={covered}");
         assert_eq!(after.len(), moved.len() + 1, "covered={covered}");
-        assert_eq!(after.last().unwrap().0, hash, "covered={covered}");
+        assert_eq!(
+            after.last().unwrap().0,
+            format!("{hash}.m00000000000000000000000000000007"),
+            "covered={covered}"
+        );
 
         // The step before the request learns where to take each message apart.
         let pieces = journal.moved_pieces(&sent);

@@ -347,11 +347,20 @@ async fn harness_move_after_a_border_is_the_tail_of_the_whole_move() {
             .unwrap();
         let first = rows[from]["entry"].as_i64().unwrap();
         let by = first - (border.ordinal as i64 + 1);
-        assert_eq!(
-            json!(shifted(&rows[from..], by, first - 1)),
-            tail.list["messages"],
-            "{case}"
-        );
+        let mut expected = shifted(&rows[from..], by, first - 1);
+        // The full translation has no earlier file. The partial one qualifies
+        // every hash id with the destination journal, including new prompts.
+        let qualify = |row: &mut Value, field: &str| {
+            if direction == Direction::ToClaude {
+                if let Some(mid) = row[field].as_str() {
+                    row[field] = json!(format!("{mid}.m00000000000000000000000000000007"));
+                }
+            }
+        };
+        for row in &mut expected {
+            qualify(row, "mid");
+        }
+        assert_eq!(json!(expected), tail.list["messages"], "{case}");
         assert_eq!(
             tail.list["messages"][0]["entry"],
             border.ordinal + 1,
@@ -407,11 +416,11 @@ async fn harness_move_after_a_border_is_the_tail_of_the_whole_move() {
                 })
                 .collect()
         };
-        for (at, (whole, tail)) in without_step(&whole.rows[first as usize - 1..])
-            .iter()
-            .zip(&without_step(&tail.rows))
-            .enumerate()
-        {
+        let mut expected = without_step(&whole.rows[first as usize - 1..]);
+        for row in &mut expected {
+            qualify(row, "id");
+        }
+        for (at, (whole, tail)) in expected.iter().zip(&without_step(&tail.rows)).enumerate() {
             for member in [
                 "id", "type", "role", "message", "content", "text", "parts", "time",
             ] {

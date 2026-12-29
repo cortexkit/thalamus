@@ -23,6 +23,8 @@ mod beside;
 #[cfg(unix)]
 mod carried;
 #[cfg(unix)]
+mod directions;
+#[cfg(unix)]
 mod packaged;
 #[cfg(unix)]
 mod returned;
@@ -456,7 +458,8 @@ pub(super) async fn switch(
     plan: &Value,
     covered: u64,
 ) -> Moved {
-    let id = format!("switch-to-{to}");
+    // A round trip can visit the same harness twice. The visits are separate moves.
+    let id = format!("switch-{covered}-to-{to}");
     let request = json!({"move_id": id, "request_key": format!("{id}/freeze"),
         "sealed": {"to": {"harness": to, "model": model}}});
     let reference = source.session_ref().unwrap();

@@ -24,6 +24,10 @@ pub(crate) static PLAN_TEXTS: Mutex<std::collections::BTreeMap<String, String>> 
 pub(crate) static CONTINUATIONS: Mutex<std::collections::BTreeMap<String, u32>> =
     Mutex::new(std::collections::BTreeMap::new());
 
+/// A completed turn alone does not prove that the gateway recognized its prompt.
+pub(crate) static UNMATCHED_PROMPTS: Mutex<std::collections::BTreeSet<String>> =
+    Mutex::new(std::collections::BTreeSet::new());
+
 /// For tests: sessions whose follower keys every entry by its content hash
 /// ([`super::journal::EntryRef::hash_mid`]), by session reference, as builds before
 /// provider message ids did, so a test can hold the history such a build stored.

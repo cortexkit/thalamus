@@ -67,6 +67,8 @@ impl ClaudeCodeHost {
                 return Ok(missing_tools());
             }
             Landed::TimedOut => {
+                #[cfg(test)]
+                UNMATCHED_PROMPTS.lock().unwrap().insert(reference.clone());
                 tracing::warn!(target: "claude_code", session = %reference, landed_us,
                     "a run's prompt didn't land in time; its first request waits on no plan change");
                 return Ok(missing_tools());
