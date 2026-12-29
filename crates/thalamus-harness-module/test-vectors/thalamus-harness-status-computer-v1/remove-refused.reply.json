@@ -1,0 +1,4 @@
+{
+  "code": "caller_forbidden",
+  "message": "harness.remove is the operator's: call it unscoped, as ck does"
+}

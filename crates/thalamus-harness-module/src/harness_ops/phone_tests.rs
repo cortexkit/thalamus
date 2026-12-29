@@ -6,6 +6,9 @@ const VECTORS: &str = "test-vectors/thalamus-harness-install-phone-v1.1";
 const OUTPUT: &str = "THALAMUS_HARNESS_INSTALL_PHONE_VECTOR_OUTPUT";
 const FINGERPRINT: &str = "5eb94746bbabfdb0835f9ea91fe36f6c";
 
+const COMPUTER_VECTORS: &str = "test-vectors/thalamus-harness-status-computer-v1";
+const COMPUTER_OUTPUT: &str = "THALAMUS_HARNESS_STATUS_COMPUTER_VECTOR_OUTPUT";
+
 /// The stamps of a phone that proved its released app, as in Connected Devices' recorded
 /// `phone_production` bind. This module declares no `scope-federated`, so it gets no scope.
 pub(super) fn phone() -> Value {
@@ -31,7 +34,15 @@ impl Phone {
     }
 
     async fn reply(&mut self, case: &str, ty: FrameType) -> Value {
-        let reply = answer(&mut self.wire, CALL, ty).await;
+        self.reply_of(case, ty, None).await
+    }
+
+    /// Records the paths of `rig`'s programs under `/fixture`.
+    async fn reply_of(&mut self, case: &str, ty: FrameType, rig: Option<&Rig>) -> Value {
+        let mut reply = answer(&mut self.wire, CALL, ty).await;
+        if let Some(root) = rig.map(|rig| rig.path("")) {
+            samples::remap_paths(&mut reply, root.to_str().unwrap().trim_end_matches('/'));
+        }
         self.capture.body(case, "reply", &reply);
         reply
     }
@@ -163,33 +174,59 @@ async fn only_a_phone_that_proved_its_released_app_may_ask() {
     assert_eq!(rig.store().job_state(CLAUDE).unwrap(), None);
 }
 
+/// The stamps of the app on a paired computer. A computer can't prove which app it runs.
+fn computer() -> Value {
+    let mut bind = phone();
+    bind["identity"]["harness"] = json!(format!("fed-app:{FINGERPRINT}"));
+    bind.as_object_mut().unwrap().remove("peer_build");
+    bind
+}
+
 #[tokio::test]
 async fn a_paired_computer_only_reads_the_status() {
     let daemon = Daemon::new();
-    let rig = Rig::for_wire(None);
+    let rig = Rig::for_wire_with_list(samples::list("http://127.0.0.1/claude.tgz"));
+    rig.seed_for_wire();
+    rig.script("bin/agy.exe", "exit 4");
     let (_control, mut wire) = running(&daemon, &rig);
-    // A computer can't prove which app it runs. A stamp that names a released app still leaves it
-    // with the status alone.
-    for proof in [None, Some("production")] {
-        let mut computer = phone();
-        computer["identity"]["harness"] = json!(format!("fed-app:{FINGERPRINT}"));
-        match proof {
-            Some(build) => computer["peer_build"] = json!(build),
-            None => drop(computer.as_object_mut().unwrap().remove("peer_build")),
-        }
-        bind_as(&mut wire, computer).await;
-        call(&mut wire, CALL, "harness.status", json!({})).await;
-        let status = answer(&mut wire, CALL, FrameType::Response).await;
-        assert!(status["result"]["harnesses"].is_array(), "{status}");
-        for (operation, params) in [
-            ("harness.install", claude()),
-            ("harness.remove", claude()),
-            ("agent_streams.choose_folder", json!({})),
-            ("agent_streams.restore", json!({})),
-        ] {
-            call(&mut wire, CALL, operation, params).await;
-            refusal(&mut wire, CALL, "caller_forbidden").await;
-        }
+    bind_as(&mut wire, computer()).await;
+    let mut app = Phone {
+        wire,
+        capture: Capture::default(),
+    };
+
+    app.ask("status", "harness.status", json!({})).await;
+    let status = app
+        .reply_of("status", FrameType::Response, Some(&rig))
+        .await;
+    let rows = status["result"]["harnesses"].as_array().unwrap();
+    let states: Vec<_> = rows.iter().map(|row| row["state"].clone()).collect();
+    assert_eq!(
+        json!(states),
+        json!(["ready", "failed", "not_installed", "not_installed"]),
+        "{status}"
+    );
+
+    for (case, operation, params) in [
+        ("install-refused", "harness.install", claude()),
+        ("remove-refused", "harness.remove", claude()),
+        (
+            "choose-folder-refused",
+            "agent_streams.choose_folder",
+            json!({}),
+        ),
+        ("restore-refused", "agent_streams.restore", json!({})),
+    ] {
+        app.ask(case, operation, params).await;
+        let refused = app.reply(case, FrameType::Error).await;
+        assert_eq!(refused["code"], "caller_forbidden", "{case}");
     }
-    assert_eq!(rig.store().job_state(CLAUDE).unwrap(), None);
+
+    // A stamp that names a released app doesn't give a computer more.
+    let mut stamped = computer();
+    stamped["peer_build"] = json!("production");
+    bind_as(&mut app.wire, stamped).await;
+    call(&mut app.wire, CALL, "harness.install", claude()).await;
+    refusal(&mut app.wire, CALL, "caller_forbidden").await;
+    app.capture.finish(COMPUTER_VECTORS, COMPUTER_OUTPUT);
 }

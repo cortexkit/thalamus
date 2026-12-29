@@ -1,0 +1,55 @@
+{
+  "result": {
+    "harnesses": [
+      {
+        "can_install": true,
+        "harness": "claude-code",
+        "label": "not_verified_yet",
+        "path": "/fixture/harnesses/claude-code/2.1.401/package/claude",
+        "sign_ins": [
+          "oauth:anthropic"
+        ],
+        "source": "thalamus",
+        "state": "ready",
+        "update_available": false,
+        "version": "2.1.401"
+      },
+      {
+        "can_install": true,
+        "causes": [
+          {
+            "code": "program_does_not_start",
+            "group": "other",
+            "module": "thalamus-harness",
+            "values": {
+              "program": {
+                "id": "antigravity"
+              }
+            }
+          }
+        ],
+        "harness": "antigravity",
+        "path": "/fixture/bin/agy.exe",
+        "reason": "--version exited unsuccessfully: exit status: 4",
+        "reason_code": "doesnt_start",
+        "sign_ins": [
+          "antigravity:google"
+        ],
+        "source": "person",
+        "state": "failed"
+      },
+      {
+        "can_install": false,
+        "harness": "opencode",
+        "sign_ins": [],
+        "state": "not_installed"
+      },
+      {
+        "can_install": false,
+        "harness": "pi",
+        "sign_ins": [],
+        "state": "not_installed"
+      }
+    ]
+  }
+}

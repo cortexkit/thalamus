@@ -1,0 +1,4 @@
+{
+  "code": "caller_forbidden",
+  "message": "agent_streams.choose_folder is the operator's: call it unscoped, as ck does"
+}
