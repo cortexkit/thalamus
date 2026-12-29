@@ -373,6 +373,36 @@ async fn an_adopted_handoff_lands_on_a_branch_that_left_the_stored_entry() {
 }
 
 #[tokio::test]
+async fn a_delayed_journal_read_after_release_cannot_consume_the_adopters_evidence() {
+    let mut f = fixture();
+    let text = "handed on another branch";
+    let handed = handed_after_history(&f, text).await;
+    let old = f.endpoint.clone();
+    let body = replace_endpoint(&mut f, &handed.key);
+    let entry = append(&f, "branch-user", "old-user", &crate::pi_head::to_pi(text));
+    // A state change scheduled a delayed read in the previous module. Run it
+    // after Pi wrote the prompt but before the new module examines the tail.
+    let late = old.take_in(&handed.key, false).await;
+    let (status, opened) = f
+        .endpoint
+        .exchange(&f.endpoint.boot, shim_v4::PI_OPEN, body)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{opened}");
+    let landed = receipt(&f, &handed);
+    assert!(
+        matches!(landed.state, ReceiptState::Landed { .. }),
+        "{landed:?}, old read: {late:?}"
+    );
+    assert_eq!(landed.host_metadata.unwrap().message_id.0, "branch-user");
+    intake(&f, &opened, &[entry]).await;
+    assert_eq!(
+        runs_of(&f, &handed.key, &["branch-user"]),
+        [Some(handed.run)]
+    );
+    assert_eq!(given_to_pi(&f, 2).await.len(), 2);
+}
+
+#[tokio::test]
 async fn adoption_reads_only_the_journal_tail_after_the_stored_entry() {
     let mut f = fixture();
     let handed = handed_after_history(&f, "tail only").await;

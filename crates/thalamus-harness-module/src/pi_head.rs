@@ -381,6 +381,8 @@ struct Attached {
     /// With no stored cursor yet, the first intake, not an unbounded journal scan,
     /// supplies the evidence for adopted handoffs.
     adopting_intake: bool,
+    /// Only the next module instance may consume new prompts in this journal.
+    released_to_holder: bool,
     /// The order of the next delivery handed to the bound Pi ([`Handed::order`]).
     next_order: u64,
     /// Held while a delivery is handed to Pi, so deliveries reach Pi one at a time, in the
@@ -863,6 +865,7 @@ impl PiHeadHost {
                 rpc: None,
                 handed,
                 adopting_intake: false,
+                released_to_holder: false,
                 next_order,
                 handing: Arc::default(),
                 stops: Arc::default(),
@@ -1160,6 +1163,7 @@ impl PiHeadHost {
                 })
                 .map(|current| {
                     current.rpc = None;
+                    current.released_to_holder = !abandon;
                     current.stops = Arc::default();
                     (
                         current.reference.clone(),
@@ -1310,6 +1314,7 @@ impl PiHeadHost {
                 return Err(SESSION_BOUND);
             }
             current.rpc = Some((token.to_owned(), rpc.clone()));
+            current.released_to_holder = false;
             current.cwd = cwd.to_owned();
             current.folder = folder;
             current.reference.clone()
@@ -1711,6 +1716,11 @@ impl PiHeadHost {
             else {
                 return Ok(false);
             };
+            // A delayed read can finish after the holder took over. Advancing the
+            // journal cursor without the handoffs hides the prompt from adoption.
+            if current.released_to_holder {
+                return Err(RECOVERING.into());
+            }
             for entry in entries {
                 if entry["type"] != "message" || entry["message"]["role"] != "user" {
                     continue;

@@ -1598,7 +1598,10 @@ impl Endpoint {
             .ok_or("session_missing")?;
         self.host
             .land_stored(&record.key, &SessionId(session.into()), fresh)
-            .map_err(|_| crate::bridge::shim_v4::STORE_BUSY)
+            .map_err(|why| match why.as_str() {
+                crate::pi_head::RECOVERING => crate::pi_head::RECOVERING,
+                _ => crate::bridge::shim_v4::STORE_BUSY,
+            })
     }
 
     /// After the runner stored a batch of Pi's entries, it looks at the session's runs
