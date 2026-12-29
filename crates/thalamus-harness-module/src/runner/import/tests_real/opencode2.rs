@@ -348,7 +348,7 @@ fn fixture(mids: &[String]) -> Vec<Value> {
 
 async fn scenario(source: &Path, inline: bool) {
     let writer = fs::canonicalize(std::env::var_os("THALAMUS_OPENCODE2_COMPARE_BIN").expect(
-        "set THALAMUS_OPENCODE2_COMPARE_BIN to the source writer (an OpenCode 2.4.x or 2.5.x)",
+        "set THALAMUS_OPENCODE2_COMPARE_BIN to the source writer (OpenCode 2.4.x through 2.7.x)",
     ))
     .unwrap();
     let target = fs::canonicalize(
@@ -540,7 +540,7 @@ async fn real_opencode2_imports_inline_parts_unchanged() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.6.0, 2.6.1, 2.6.2, 2.6.3, 2.6.4, 2.6.5, 2.6.6 or 2.6.7 in THALAMUS_OPENCODE2_BIN and the holder image"]
+#[ignore = "needs OpenCode 2.6.0 through 2.6.7 or 2.7.0 in THALAMUS_OPENCODE2_BIN and the holder image"]
 async fn real_opencode2_260_import_replays_signed_thinking_and_names_blob_refusal() {
     let Some(source) = isolated("runner::import::tests_real::opencode2::real_opencode2_260_import_replays_signed_thinking_and_names_blob_refusal", "XDG_DATA_HOME") else { return };
     let binary = fs::canonicalize(std::env::var_os("THALAMUS_OPENCODE2_BIN").unwrap()).unwrap();
@@ -555,7 +555,7 @@ async fn real_opencode2_260_import_replays_signed_thinking_and_names_blob_refusa
     assert!(
         matches!(
             writer.as_str(),
-            "2.6.0" | "2.6.1" | "2.6.2" | "2.6.3" | "2.6.4" | "2.6.5" | "2.6.6" | "2.6.7"
+            "2.6.0" | "2.6.1" | "2.6.2" | "2.6.3" | "2.6.4" | "2.6.5" | "2.6.6" | "2.6.7" | "2.7.0"
         ),
         "got OpenCode {writer}"
     );

@@ -113,7 +113,7 @@ struct Rig {
 
 /// Run either side of the real two-host restore test on its shared data directory.
 pub(super) async fn turn_in_carried_claude_chat(root: &std::path::Path, after_restore: bool) {
-    let rig = Rig::start_at(root.to_owned(), None, &json!({})).await;
+    let mut rig = Rig::start_at(root.to_owned(), None, &json!({})).await;
     let binding = rig.binding("carry-claude");
     let mut send = json!({"prompt":"The first Claude message.", "send_id":"first"});
     if after_restore {
@@ -133,6 +133,11 @@ pub(super) async fn turn_in_carried_claude_chat(root: &std::path::Path, after_re
     assert_eq!(done["state"], "completed", "{done}");
     rig.host.shutdown().await;
     rig.watcher.abort();
+    let _ = (&mut rig.watcher).await;
+    rig.mcp.abort_calls();
+    crate::native_tools::end_late_feeds(&rig.ledger);
+    // The host owns the tool lane, which holds the runner and thus the host.
+    rig.host.release_test_tool_lane();
 }
 
 #[cfg(windows)]

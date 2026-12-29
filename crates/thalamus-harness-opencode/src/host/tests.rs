@@ -793,7 +793,7 @@ fn launch_disables_automations_using_the_versions_config_schema() {
     assert_eq!(older["experimental"]["automations"], false);
     for version in [
         "2.4.1", "2.4.2", "2.4.3", "2.4.4", "2.4.5", "2.4.6", "2.5.0", "2.5.1", "2.6.0", "2.6.1",
-        "2.6.2", "2.6.3", "2.6.4", "2.6.5", "2.6.6", "2.6.7",
+        "2.6.2", "2.6.3", "2.6.4", "2.6.5", "2.6.6", "2.6.7", "2.7.0",
     ] {
         let newer = launch_settings(None, version).unwrap();
         assert_eq!(newer["experimental"]["automations"], false);
@@ -805,7 +805,7 @@ fn launch_disables_automations_using_the_versions_config_schema() {
 fn launch_keeps_assistant_parts_inline_from_2_3_on() {
     for version in [
         "2.3.2", "2.4.1", "2.4.2", "2.4.3", "2.4.4", "2.4.5", "2.4.6", "2.5.0", "2.5.1", "2.6.0",
-        "2.6.1", "2.6.2", "2.6.3", "2.6.4", "2.6.5", "2.6.6", "2.6.7", "2.6.8", "2.99.0",
+        "2.6.1", "2.6.2", "2.6.3", "2.6.4", "2.6.5", "2.6.6", "2.6.7", "2.6.8", "2.7.0", "2.99.0",
     ] {
         let settings = launch_settings(None, version).unwrap();
         assert_eq!(settings["experimental"]["part_rows"], false, "{version}");
@@ -831,6 +831,7 @@ fn launch_pins_inline_media_and_catalog_window_from_2_6_on() {
         "2.6.5",
         "2.6.6",
         "2.6.7",
+        "2.7.0",
         "2.10.0",
         "2.99.0-preview.1",
     ] {
@@ -882,9 +883,11 @@ fn version_output_is_read_only_in_its_measured_form_and_from_the_oldest_known_re
     assert_eq!(parse("opencode v2.6.5\n").unwrap(), "2.6.5");
     assert_eq!(parse("opencode v2.6.6\n").unwrap(), "2.6.6");
     assert_eq!(parse("opencode v2.6.7\n").unwrap(), "2.6.7");
-    // Newer than any this build was checked with.
+    assert_eq!(parse("opencode v2.7.0\n").unwrap(), "2.7.0");
+    assert!(accepted("2.7.0"));
+    // Versions outside the tested set still run.
     for newer in [
-        "2.4.7", "2.5.2", "2.6.8", "2.10.0", "2.99.0", "3.0.0", "4.1.2",
+        "2.4.7", "2.5.2", "2.6.8", "2.7.1", "2.10.0", "2.99.0", "3.0.0", "4.1.2",
     ] {
         assert_eq!(parse(&format!("opencode v{newer}\n")).unwrap(), newer);
         assert!(!accepted(newer) && unsupported(newer).is_none());

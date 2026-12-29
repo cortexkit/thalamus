@@ -1203,7 +1203,7 @@ impl ClaudeCodeHost {
         *self.tools.write().unwrap_or_else(|p| p.into_inner()) = Some(tools);
     }
 
-    #[cfg(all(test, windows))]
+    #[cfg(test)]
     pub(crate) fn release_test_tool_lane(&self) {
         self.tools.write().unwrap_or_else(|p| p.into_inner()).take();
     }

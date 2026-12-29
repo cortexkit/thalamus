@@ -150,7 +150,14 @@ impl Server for WatchedReturnServer {
 }
 
 async fn opencode_move_and_return(rebuild_reader: Option<RebuildReader>, named: bool) {
-    opencode_move_with_backup(rebuild_reader, named, None, false).await;
+    // Keep the two-server scenario out of the wrapper's stack frame.
+    Box::pin(opencode_move_with_backup(
+        rebuild_reader,
+        named,
+        None,
+        false,
+    ))
+    .await;
 }
 
 use crate::agent_streams::round_trip::RestoreStory;
@@ -1207,6 +1214,17 @@ async fn real_opencode2_session_comes_back_on_another_computer() {
 async fn real_restore_keeps_both_local_opencode_and_claude_chats() {
     use crate::runner::tests_claude_code_real::turn_in_carried_claude_chat;
 
+    // Each host runs in its own fixture, but they share the store. Wait for the
+    // previous fixture's background tasks to release it before the next open.
+    async fn released(here: &std::path::Path) {
+        let path = here.join("store.db");
+        tokio::task::spawn_blocking(move || {
+            crate::tests::await_lease(&path, std::time::Duration::from_secs(10));
+        })
+        .await
+        .unwrap();
+    }
+
     let root = crate::tests::scratch::scratch("restore-keeps-two-hosts");
     let here = root.join("here");
     let turn = |here: std::path::PathBuf, after_restore| async move {
@@ -1227,9 +1245,14 @@ async fn real_restore_keeps_both_local_opencode_and_claude_chats() {
         let done = rig.turn(&binding, send).await;
         assert_eq!(done["state"], "completed", "{done}");
         rig.running.shutdown().await;
+        rig._watcher.abort();
+        let _ = rig._watcher.await;
+        crate::native_tools::end_late_feeds(&rig.ledger);
     };
     turn(here.clone(), false).await;
+    released(&here).await;
     turn_in_carried_claude_chat(&here, false).await;
+    released(&here).await;
     let old = root.join("old");
     std::fs::create_dir(&old).unwrap();
     drop(crate::tests::open(&old.join("store.db")));
@@ -1244,6 +1267,7 @@ async fn real_restore_keeps_both_local_opencode_and_claude_chats() {
         0
     );
     turn(here.clone(), true).await;
+    released(&here).await;
     turn_in_carried_claude_chat(&here, true).await;
 }
 

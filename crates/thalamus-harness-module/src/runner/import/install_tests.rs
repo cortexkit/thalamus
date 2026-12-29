@@ -2689,9 +2689,15 @@ async fn import_install_opencode_excludes_children_and_its_own_db_and_refuses_un
         rig.serve_prepared("child", "child").await.unwrap_err().code,
         "not_found"
     );
-    for (index, version) in [None, Some("2.3.8"), Some("2.4.6-a"), Some("2.7.0")]
-        .into_iter()
-        .enumerate()
+    for (index, version) in [
+        None,
+        Some("2.3.8"),
+        Some("2.4.6-a"),
+        Some("2.7.0-rc"),
+        Some("2.8.0"),
+    ]
+    .into_iter()
+    .enumerate()
     {
         conn.execute(
             "UPDATE session_v2 SET version=?1 WHERE id=?2",

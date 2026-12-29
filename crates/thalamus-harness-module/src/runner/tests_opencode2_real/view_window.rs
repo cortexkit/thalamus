@@ -228,18 +228,20 @@ async fn real_opencode2_an_undo_behind_the_cut_refuses_the_view_and_the_next_vie
         .transcript_reads_from_start
         .load(Ordering::Relaxed);
     // The person undoes from the message before the cut on: the cut's message goes too.
-    server_api(
+    let staged = server_api(
         &rig,
         "POST",
         &format!("/api/session/{native}/revert/stage"),
         Some(&json!({"messageID": all[4].mid})),
     );
-    server_api(
+    assert!(staged.get("data").is_some(), "undo stage: {staged}");
+    let committed = server_api(
         &rig,
         "POST",
         &format!("/api/session/{native}/revert/commit"),
         None,
     );
+    assert!(committed.is_null(), "undo commit: {committed}");
     rig.running.host().bring_in(&native).await.unwrap();
     let refused = |mc: &super::super::test_providers::Mc| {
         mc.calls_to("compaction.notice")

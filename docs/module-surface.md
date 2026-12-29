@@ -1192,11 +1192,11 @@ Thalamus can copy a person's OpenCode or Pi chat into a hosted session without
 changing the source. It reads OpenCode's `opencode/opencode.db` under `$XDG_DATA_HOME`
 (default `~/.local/share`) or Pi's `sessions/` under `$PI_CODING_AGENT_DIR`
 (default `~/.pi/agent`). The caller names the chat by harness and native session id,
-not by file path. Import supports main chats written by OpenCode 2.4.x, 2.5.x and 2.6.x releases,
+not by file path. Import supports main chats written by stable OpenCode releases from 2.4.x through 2.7.x,
 and version 3 Pi journals with entry types known to Pi 1.12.0 (unchanged from 1.8.0
 through 1.11.0).
 
-OpenCode 2.6 can store attachment bytes outside a chat, even in a chat started on
+OpenCode 2.6 and later can store attachment bytes outside a chat, even in a chat started on
 an older release. Thalamus cannot copy those attachments. Listing checks the first
 message in OpenCode's attachment index for each chat. Preparation and direct install
 check every message in the selected chat. A `media:` attachment reference stops the

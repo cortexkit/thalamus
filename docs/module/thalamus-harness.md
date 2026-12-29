@@ -303,7 +303,7 @@ Pi is looked for in the same way, in these folders after `PATH`: `~/.local/bin`,
 
 ### Supported versions
 
-- **OpenCode 2:** 2.5.1 for new Linux deployments and rollback. 2.6.0 to 2.6.7 can be staged explicitly. Of the person's own, 2.3.2 and every later one runs, whatever its main version; one this build wasn't checked with is labelled `not_verified_yet`.
+- **OpenCode 2:** The Linux staging script defaults to 2.5.1. You can also stage 2.6.0 through 2.6.7 or 2.7.0. Your own copy can be 2.3.2 or later. If [CortexKit’s signed list of harness versions](https://models.cortexkit.io/v1/harness-versions) does not name your version, `ck harness status` shows “not verified yet”.
 - **Pi:** 1.6.0 and every later one, whatever its main version. Tested are 1.6.0, 1.6.1, 1.7.0, 1.8.0, 1.9.0, 1.9.1, 1.10.0, 1.11.0 and 1.12.0; a newer one runs and is labelled `not_verified_yet`, unless the signed version list calls it broken. Pi 1.12.0 needs Node 22.19 or newer.
 - **Claude Code:** the pin is 2.1.358, with 2.1.357 for rollback. A deployment can also name one of the older releases that this build lists, back to 2.1.330.
 - **Antigravity:** a deployment names 1.6.1, or 1.5.32 or 1.5.29 for rollback.

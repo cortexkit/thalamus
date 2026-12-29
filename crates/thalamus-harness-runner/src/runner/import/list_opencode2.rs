@@ -262,7 +262,7 @@ fn sessions(
 
 /// Thalamus knows how these stable OpenCode releases store messages and how to map their
 /// parts to the numbers the model sees. Prereleases and other versions are unproven.
-const PROVEN_RELEASES: [&str; 3] = ["2.4.", "2.5.", "2.6."];
+const PROVEN_RELEASES: [&str; 4] = ["2.4.", "2.5.", "2.6.", "2.7."];
 
 pub fn classify_native(writer_version: Option<&str>) -> Result<(), Unsupported> {
     if writer_version.is_some_and(|version| {
