@@ -2150,7 +2150,7 @@ impl Runner {
                     guard,
                     // A first admission has no saved epoch to reject an old route
                     // against. Confirm the current folder with the service.
-                    self.folder_at_start(scope.as_ref(), None, None),
+                    self.folder_at_start(folder.as_deref(), scope.as_ref(), None, None),
                 )
                 .await?;
             match rule {

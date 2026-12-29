@@ -3498,6 +3498,7 @@ impl Runner {
             (self.takes_session_holds(), groups::SESSION_HOLD),
             (self.takes_spend_limit_refusals(), groups::ON_SPEND_LIMIT),
             (self.serves_turn_end_stamps(), groups::TURN_END_STAMP),
+            (self.follows_folder(), groups::FOLLOWS_FOLDER),
         ] {
             if served {
                 description = with_group(description, group);

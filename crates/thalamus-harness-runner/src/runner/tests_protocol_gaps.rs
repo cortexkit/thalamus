@@ -20,7 +20,6 @@ const HARNESSES: [(char, &str); 4] = [
 const WITH_THE_HOST: &str =
     "declared for a session or by a setting, so the module's own answer doesn't have it";
 const NOBODY_ASKS: &str = "nothing sends or reads it yet";
-const NEXT_VERSION: &str = "built, and declared once its readers have passed the samples";
 
 /// Groups that the module's own `role.describe` lacks for these harnesses.
 const GROUPS_NOT_DECLARED: &[(&str, &str, &str)] = &[
@@ -47,7 +46,6 @@ const GROUPS_NOT_DECLARED: &[(&str, &str, &str)] = &[
         "Google serves each effort of a model as a model of its own, so a question at another \
          effort would miss the chat's cached prefix, which the group must keep",
     ),
-    ("follows_folder", "OPCA", NEXT_VERSION),
     (
         capabilities::BILLING_OWNER,
         "OPCA",
@@ -58,8 +56,6 @@ const GROUPS_NOT_DECLARED: &[(&str, &str, &str)] = &[
         "OPCA",
         "the previous public version must leave guarded retries unsent on rollback",
     ),
-    (capabilities::SPEND_CHECK_WAIT, "OPCA", NEXT_VERSION),
-    (capabilities::SPENDING_UNSETTLED, "OPCA", NEXT_VERSION),
     (
         capabilities::DECISION_ACCOUNTS_ONLY,
         "OPCA",
@@ -171,6 +167,9 @@ async fn each_part_of_the_contract_is_served_or_has_a_reason() {
         runner.set_session_holds(true);
         runner.set_spend_limit_refusals(true);
         runner.set_turn_end_stamps(true);
+        runner.set_follows_folder(true);
+        runner.set_spend_check_waits(true);
+        runner.set_spending_unsettled(true);
         let mut binding = stand_in::owner();
         binding.identity = subc_protocol::BindIdentity::new(harness, "s1");
         let description = fixture

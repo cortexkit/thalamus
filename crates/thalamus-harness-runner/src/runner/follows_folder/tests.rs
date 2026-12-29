@@ -321,14 +321,14 @@ async fn follows_folder_restore_forgets_only_the_replaced_copy() {
     assert!(restored.detached && restored.needs_folder && restored.workdir.is_none());
     assert_eq!(
         f.runner
-            .folder_at_start(Some(&first.scope), Some(&restored), None)
+            .folder_at_start(None, Some(&first.scope), Some(&restored), None)
             .await
             .0,
         FolderRule::Unknown
     );
     assert_eq!(
         f.runner
-            .folder_at_start(Some(&first.scope), Some(&restored), Some(&route))
+            .folder_at_start(None, Some(&first.scope), Some(&restored), Some(&route))
             .await
             .0,
         FolderRule::Here(dir.path().to_str().unwrap().into())
@@ -380,13 +380,13 @@ async fn follows_folder_keeps_the_newest_epoch_and_uses_it_while_the_owner_is_si
 
     let (here, mut seen) = f
         .runner
-        .folder_at_start(Some(&scope), None, Some(&route))
+        .folder_at_start(None, Some(&scope), None, Some(&route))
         .await;
     assert_eq!(here, FolderRule::Here(new.path().to_str().unwrap().into()));
     assert_eq!(daemon.questions.load(Ordering::Relaxed), 0);
     let (here, stale) = f
         .runner
-        .folder_at_start(Some(&scope), seen.as_ref(), None)
+        .folder_at_start(None, Some(&scope), seen.as_ref(), None)
         .await;
     assert_eq!(here, FolderRule::Here(new.path().to_str().unwrap().into()));
     stale.unwrap().remember(&mut seen);
@@ -394,13 +394,16 @@ async fn follows_folder_keeps_the_newest_epoch_and_uses_it_while_the_owner_is_si
     *daemon.answer.lock().unwrap() = Err(NoAnswer::Failed);
     assert_eq!(
         f.runner
-            .folder_at_start(Some(&scope), seen.as_ref(), None)
+            .folder_at_start(None, Some(&scope), seen.as_ref(), None)
             .await
             .0,
         here
     );
     assert_eq!(
-        f.runner.folder_at_start(Some(&scope), None, None).await.0,
+        f.runner
+            .folder_at_start(None, Some(&scope), None, None)
+            .await
+            .0,
         FolderRule::Unknown
     );
 
@@ -410,14 +413,14 @@ async fn follows_folder_keeps_the_newest_epoch_and_uses_it_while_the_owner_is_si
     *daemon.answer.lock().unwrap() = live(unstamped.clone());
     let (rule, without_path) = f
         .runner
-        .folder_at_start(Some(&scope), seen.as_ref(), None)
+        .folder_at_start(None, Some(&scope), seen.as_ref(), None)
         .await;
     assert_eq!(rule, FolderRule::Unknown);
     without_path.unwrap().remember(&mut seen);
     *daemon.answer.lock().unwrap() = Err(NoAnswer::Failed);
     assert_eq!(
         f.runner
-            .folder_at_start(Some(&scope), seen.as_ref(), None)
+            .folder_at_start(None, Some(&scope), seen.as_ref(), None)
             .await
             .0,
         FolderRule::Unknown
@@ -425,13 +428,19 @@ async fn follows_folder_keeps_the_newest_epoch_and_uses_it_while_the_owner_is_si
     // This scope is a worker. Without an earlier path it keeps its own rules.
     *daemon.answer.lock().unwrap() = live(unstamped.clone());
     assert_eq!(
-        f.runner.folder_at_start(Some(&scope), None, None).await.0,
+        f.runner
+            .folder_at_start(None, Some(&scope), None, None)
+            .await
+            .0,
         FolderRule::NoRule
     );
     unstamped.kind = subc_protocol::scope::ScopeKind::Head;
     *daemon.answer.lock().unwrap() = live(unstamped);
     assert_eq!(
-        f.runner.folder_at_start(Some(&scope), None, None).await.0,
+        f.runner
+            .folder_at_start(None, Some(&scope), None, None)
+            .await
+            .0,
         FolderRule::Unknown
     );
     *daemon.answer.lock().unwrap() = Ok(Described {
@@ -442,7 +451,7 @@ async fn follows_folder_keeps_the_newest_epoch_and_uses_it_while_the_owner_is_si
     });
     assert_eq!(
         f.runner
-            .folder_at_start(Some(&scope), seen.as_ref(), None)
+            .folder_at_start(None, Some(&scope), seen.as_ref(), None)
             .await
             .0,
         FolderRule::Ended
@@ -451,7 +460,7 @@ async fn follows_folder_keeps_the_newest_epoch_and_uses_it_while_the_owner_is_si
     f.runner.set_follows_folder(false);
     assert_eq!(
         f.runner
-            .folder_at_start(Some(&scope), seen.as_ref(), None)
+            .folder_at_start(None, Some(&scope), seen.as_ref(), None)
             .await
             .0,
         FolderRule::NoRule
@@ -811,6 +820,46 @@ async fn follows_folder_starts_in_the_new_folder_even_while_the_old_one_exists()
     );
 }
 
+/// Agent Coordination sends the canonical path, and an older record can name a link to it.
+#[cfg(unix)]
+#[tokio::test]
+async fn follows_folder_another_spelling_of_the_same_folder_moves_nothing() {
+    let f = fixture();
+    f.runner.set_follows_folder(true);
+    let root = tempfile::tempdir().unwrap();
+    let (real, link) = (root.path().join("real"), root.path().join("link"));
+    std::fs::create_dir(&real).unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let mut route = owner();
+    route.set_folder(&link);
+    let reference = route.session_ref().unwrap();
+    service(&f, &route);
+    let sent = f.call(&route, "session.send", send("first input", "first"));
+    let first_send = sent.await.unwrap();
+    f.handover_finished(&reference).await;
+    let first = f.runner.session(&reference).unwrap().unwrap();
+    let native = first.host.as_ref().unwrap().id.0.clone();
+    f.host.answer(&native, "first answer");
+    f.observe(&reference).await;
+    let run = json!({"run_id": first_send["run_id"]});
+    let ended = f.call(&route, "run.result", run).await.unwrap();
+    assert_eq!(ended["state"], "completed", "{ended}");
+
+    route.set_folder(&real);
+    route.stamp.as_mut().unwrap().scope_epoch += 1;
+    let sent = f.call(&route, "session.send", send("next input", "next"));
+    sent.await.unwrap();
+    f.handover_finished(&reference).await;
+    let next = f.runner.session(&reference).unwrap().unwrap();
+    assert_eq!(next.project_root, link.to_str().unwrap());
+    assert_eq!(next.host.unwrap().id.0, native);
+    assert_eq!(
+        f.host.launches.lock().unwrap().len(),
+        1,
+        "the program was started again for the same folder"
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn follows_folder_requires_a_directory_the_process_can_open() {
@@ -832,7 +881,7 @@ async fn follows_folder_requires_a_directory_the_process_can_open() {
     let scope = scope_of(route.stamp.as_ref().unwrap());
     let (answer, _) = f
         .runner
-        .folder_at_start(Some(&scope), None, Some(&route))
+        .folder_at_start(None, Some(&scope), None, Some(&route))
         .await;
     fs::set_permissions(&inaccessible, fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(answer, expected);

@@ -228,9 +228,12 @@ impl Runner {
     }
 
     /// Ask without a session lock. Only an owner-opened route can replace the daemon question.
-    /// Return the live stamp even if its directory cannot be opened.
+    /// Return the live stamp even if its directory cannot be opened. `recorded` is the chat's
+    /// folder so far: if the scope only spells that same folder another way, for example through
+    /// a link, the answer keeps the recorded spelling, and nothing moves.
     pub(super) async fn folder_at_start(
         &self,
+        recorded: Option<&str>,
         scope: Option<&SessionScope>,
         stored: Option<&EpochFolder>,
         owner_route: Option<&Binding>,
@@ -273,8 +276,10 @@ impl Runner {
                 FolderRule::Unknown
             }
             None => FolderRule::NoRule,
-            Some(path) if opens_directory(path).await => FolderRule::Here(path.to_owned()),
-            Some(path) => FolderRule::Missing(path.to_owned()),
+            Some(path) => match open_folder(path, recorded).await {
+                Some(path) => FolderRule::Here(path),
+                None => FolderRule::Missing(path.to_owned()),
+            },
         };
         (rule, seen)
     }
@@ -349,6 +354,7 @@ impl Runner {
                 reference,
                 guard,
                 self.folder_at_start(
+                    Some(&session.launch.project_root),
                     session.launch.scope.as_ref(),
                     session.live_folder.as_ref(),
                     binding,
@@ -603,13 +609,20 @@ pub(super) enum FolderStart {
     Unknown,
 }
 
-async fn opens_directory(path: &str) -> bool {
-    let path = path.to_owned();
-    let open = tokio::task::spawn_blocking(move || std::fs::read_dir(path).is_ok());
-    matches!(
-        tokio::time::timeout(super::send::folder::LOOK_TIME, open).await,
-        Ok(Ok(true))
-    )
+/// `path` if it opens as a folder, or `recorded` if that names the same one.
+async fn open_folder(path: &str, recorded: Option<&str>) -> Option<String> {
+    let (path, recorded) = (path.to_owned(), recorded.map(str::to_owned));
+    let open = tokio::task::spawn_blocking(move || {
+        std::fs::read_dir(&path).ok()?;
+        let same = |recorded: &String| {
+            *recorded == path
+                || std::fs::canonicalize(&path)
+                    .is_ok_and(|place| std::fs::canonicalize(recorded).is_ok_and(|at| at == place))
+        };
+        Some(recorded.filter(same).unwrap_or(path))
+    });
+    let looked = tokio::time::timeout(super::send::folder::LOOK_TIME, open).await;
+    looked.ok()?.ok()?
 }
 
 fn placement_failed(reference: &str, why: crate::Error) -> Refusal {

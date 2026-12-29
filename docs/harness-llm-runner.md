@@ -51,7 +51,7 @@ groups to the lists above and to Antigravity's lists below:
 | Common additions | Declared names |
 |---|---|
 | Additional operation | `session.hold` |
-| Additional capabilities | `wait_for_account`, `session_hold`, `on_spend_limit`, `turn_end_stamp`, `mid_run_model` |
+| Additional capabilities | `wait_for_account`, `session_hold`, `on_spend_limit`, `turn_end_stamp`, `mid_run_model`, `spend_check_wait`, `spending_unsettled`, `follows_folder` |
 
 Every host's description also carries a `harness_move` member (llm-runner §9.29). It
 lists the moves between this runner's own harnesses that the module makes with its
@@ -525,6 +525,14 @@ Reader samples: [`thalamus-tag-read-history-v1`](../crates/thalamus-harness-modu
   the chat's folder isn't there. Nothing of the message is kept, and it can be sent again once
   the folder is back. A message that joins a running turn goes out, and a send that was
   recorded before is answered from its record.
+- **A project folder that moved** (llm-runner §9.37, group `follows_folder`, every host).
+  Before each turn the runner takes the `workdir` of the scope's newest epoch. If that is
+  another folder, the chat goes on there: its program stops, its files move along, and the
+  turn starts in the new folder. A turn that is running stays where it began. Another
+  spelling of the same folder, for example through a link, moves nothing. While the scope's
+  folder isn't known, a message to an idle chat gets `transient`, and a queued one waits. A
+  new folder that can't be opened is refused as above, with its `path`
+  ([samples](../crates/thalamus-harness-module/test-vectors/thalamus-follows-folder-v1.1/)).
 - **A model that no turn can run on** (llm-runner §12.1, every host). A message is refused as
   `provider_not_signed_in {provider, model}` when the credential vault answered and holds no
   active key or sign-in that the host would use for the provider, and as
@@ -1578,9 +1586,9 @@ It gets the run in `run_id` with every question, and a side question names its o
 saved question doesn't have it.
 
 `allow` lets the step proceed. `refuse` and `pending` pause the run. A `pending` answer
-can put an approval card in the paused run's `spend_limit.card_id`. Without a usable
-answer from the budget owner, a step that is still current goes out unchecked. A stopped
-step is neither sent nor billed.
+can put an approval card in the paused run's `spend_limit.card_id`. A stopped step is
+neither sent nor billed. When no usable answer comes, see
+[When spending can't be checked](#when-spending-cant-be-checked).
 
 The pause is durable. The run stays open with the same `run_id`. Its readers show the
 pause as follows:
@@ -1627,7 +1635,40 @@ after the run has ended, the runner takes back the approval or returns the hold 
 with it. An approval that routing asked for goes back through
 [`route.account_release`](#when-routing-doesnt-answer).
 
-The hosts stop the request in different places:
+### When spending can't be checked
+
+A limit also holds while the Spending Tracker is away, for example while it restarts.
+Thalamus remembers whether any limit was set when the Tracker last answered. If none was,
+or no Tracker runs on the computer because it isn't installed or was switched off, the step
+goes out. If one was set, or that isn't known, the step waits:
+
+- **A run that has finished a step** pauses, without an end time, and goes on by itself when
+  the Tracker answers.
+- **The first step of a run,** and every step of a run with `on_spend_limit: "refuse"`,
+  waits for up to 60 seconds. Then the run ends `error` with `spend_check_unavailable`. A send
+  that wasn't handed to the host yet ends `not_delivered` with the same word.
+- **A side question** waits for up to 60 seconds, or as long as its caller waits.
+- **Keeping a prompt cache warm** is left out until its next time.
+
+The Tracker can also answer that it still adds up earlier charges, for example right after a
+restart. Thalamus then repeats the same question for up to 30 seconds. After that the run ends
+`error` with `spending_unsettled`, also when it had finished steps.
+
+While a run waits, its state is `paused` with the reason `spend_check` or `spending_unsettled`,
+and `awaits` has the same reason and, where the wait has an end, `deadline_ms`. There is no
+`spend_limit` member, because no limit was reached. A restart of the module keeps the wait and
+its end time. Claude Code and Antigravity keep the open request for up to 20 seconds of it, so
+that a short interruption doesn't stop their step.
+
+If the sign-in, the price or the model of the waiting step has changed by the time the
+Tracker's answer comes, AI Model Routing can refuse the step for good. The run then ends with
+`spending_placement_changed`, and a new message starts with the new values.
+
+Routing takes part in both only if it lists `account_continue_billing`. With an older version,
+the question that chooses a run's account doesn't wait, and Routing never refuses a waiting step
+for good. Later steps wait all the same, because Thalamus asks the Tracker about those itself.
+
+### Where the hosts stop a request
 
 - **OpenCode 2 and Pi** use the auth-plugin contract in
   [Spending limits](#spending-limits). The plugin receives a final refusal. It sends and
