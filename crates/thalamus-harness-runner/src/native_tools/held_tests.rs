@@ -846,6 +846,24 @@ async fn late_results_held_waiter_keeps_reading_even_without_the_ops_declaration
 }
 
 #[tokio::test(start_paused = true)]
+async fn retiring_a_late_session_preserves_a_waiter_on_the_same_route() {
+    let (_root, ledger) = tests::freeze_ledger();
+    let provider = Arc::new(ScopedProvider::default());
+    let feed = late_feed(&ledger, "aft");
+    let source = provider.source(1);
+    keep_late_source(&ledger, "aft", "head", || source.clone());
+    let waiter = feed.wait("held", source);
+
+    retire_late_session(&ledger, "head");
+    assert_eq!(feed.state().sources.len(), 1);
+    provider.feed.add("held", "terminal", "settled");
+    tokio::time::timeout(LATE_SLOW, waiter.woken())
+        .await
+        .unwrap();
+    assert_eq!(provider.feed.acks(), vec![1]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn late_results_stored_cursor_keeps_reading_even_without_the_ops_declaration() {
     let (_root, ledger) = tests::freeze_ledger();
     let provider = provider_without_late_results();

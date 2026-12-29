@@ -2247,22 +2247,27 @@ impl LedgerFeeds {
 type Feeds = HashMap<usize, LedgerFeeds>;
 static FEEDS: std::sync::OnceLock<std::sync::Mutex<Feeds>> = std::sync::OnceLock::new();
 
-/// End every feed of the module whose ledger is `ledger`, as its process exiting does: each
-/// poller stops at once instead of reading on until its sources lapse. A test that starts
-/// the module again in-process needs the old instance's ledger, and with it the store's
-/// lease, let go.
-#[cfg(any(test, feature = "test-seams"))]
-pub fn end_late_feeds(ledger: &SharedLedger) {
-    let feeds: Vec<Arc<LateFeed>> = FEEDS
-        .get_or_init(Default::default)
+fn existing_late_feeds(ledger: &SharedLedger) -> Vec<Arc<LateFeed>> {
+    let Some(feeds) = FEEDS.get() else {
+        return Vec::new();
+    };
+    feeds
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .get(&(Arc::as_ptr(ledger) as usize))
         .into_iter()
         .flat_map(|feeds| feeds.providers.values())
         .filter_map(Weak::upgrade)
-        .collect();
-    for feed in feeds {
+        .collect()
+}
+
+/// End every feed of the module whose ledger is `ledger`, as its process exiting does: each
+/// poller stops at once instead of reading on until its sources lapse. A test that starts
+/// the module again in-process needs the old instance's ledger, and with it the store's
+/// lease, let go.
+#[cfg(any(test, feature = "test-seams"))]
+pub fn end_late_feeds(ledger: &SharedLedger) {
+    for feed in existing_late_feeds(ledger) {
         let mut state = feed.state();
         state.sources.clear();
         state.lease = None;
@@ -2351,6 +2356,20 @@ pub(crate) fn keep_late_source(
     }
     if changed {
         feed.kick.notify_waiters();
+    }
+}
+
+/// Stop offering a departed session's background routes. Calls waiting on the same
+/// feeds keep their own sources, even when they use the same bind or scope.
+pub(crate) fn retire_late_session(ledger: &SharedLedger, key: &str) {
+    let key = format!("session:{key}");
+    for feed in existing_late_feeds(ledger) {
+        let mut state = feed.state();
+        if state.sources.remove(&key).is_some() {
+            feed.discard_stale_lease(&mut state);
+            drop(state);
+            feed.kick.notify_waiters();
+        }
     }
 }
 

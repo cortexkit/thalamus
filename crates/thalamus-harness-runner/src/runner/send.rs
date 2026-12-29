@@ -2774,6 +2774,7 @@ impl Runner {
                 None
             };
             let mut rejected = None;
+            let mut departed = None;
             let write = || {
                 self.store.write(session_ref, |tx| {
                     tx.activate_setup_lifetime(&session.lineage)?;
@@ -2784,7 +2785,7 @@ impl Runner {
                     {
                         crate::agent_data::receive::take_pending(tx.tx, session_ref)?;
                         if let Some((intent, _)) = &translated {
-                            super::harness_move::commit(tx.tx, intent)?;
+                            departed = super::harness_move::commit(tx.tx, intent)?;
                         }
                         tx.session::<SessionRecord>()?
                             .ok_or(rusqlite::Error::InvalidQuery)?
@@ -2821,6 +2822,9 @@ impl Runner {
                 self.abandon_launch(session_ref, guard, selected_host, &session.key, &undo)
                     .await;
                 return Err(rejected.unwrap_or_else(|| error.into()));
+            }
+            if let Some(source) = departed {
+                crate::native_tools::retire_late_session(&self.ledger, &source);
             }
             if let Some((intent, ready)) = &translated {
                 self.drop_started_list(intent, ready.as_ref());

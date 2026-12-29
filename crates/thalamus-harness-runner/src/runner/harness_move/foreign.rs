@@ -549,6 +549,7 @@ impl Runner {
         if let Some(reservation) = reservation {
             reservation.committed();
             gate.returned(reference);
+            crate::native_tools::retire_late_session(&self.ledger, reference);
             // The senders of what was still waiting hear that it is never delivered.
             self.wake.notify_one();
         }

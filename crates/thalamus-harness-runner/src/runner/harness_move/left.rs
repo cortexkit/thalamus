@@ -327,11 +327,11 @@ pub(super) fn unjoin(tx: &Connection, intent: &Intent) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// The destination of `intent` starts: from this transaction on its source is left, and what
-/// still waits there is never delivered.
-pub(super) fn mark(tx: &Transaction<'_>, intent: &Intent) -> rusqlite::Result<()> {
+/// Mark the source left when its destination starts, and return the departed session reference.
+/// What still waits there is never delivered.
+pub(super) fn mark(tx: &Transaction<'_>, intent: &Intent) -> rusqlite::Result<Option<String>> {
     let Some((found, border)) = with_parts(tx, intent)? else {
-        return Ok(());
+        return Ok(None);
     };
     let now = crate::now().0;
     // The move's fence keeps the frozen source's rows as they are, and these are some of them.
@@ -341,7 +341,8 @@ pub(super) fn mark(tx: &Transaction<'_>, intent: &Intent) -> rusqlite::Result<()
     }
     waiting::end(tx, &found.source, now)?;
     crate::agent_data::fences::install(tx, &found.cut)?;
-    sealed_moves::mark_left(tx, &found.cut, now)
+    sealed_moves::mark_left(tx, &found.cut, now)?;
+    Ok(Some(found.source))
 }
 
 /// The recorded move and the border of `intent`, when it leaves messages in sealed parts.

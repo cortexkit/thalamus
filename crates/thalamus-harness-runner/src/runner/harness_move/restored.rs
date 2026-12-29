@@ -266,6 +266,7 @@ impl Runner {
         self.open_after_abort(reference, &found.cut, returning);
         for next in newer {
             gate.returned(next);
+            crate::native_tools::retire_late_session(&self.ledger, next);
             self.stop_left(next);
         }
         self.wake.notify_one();

@@ -363,6 +363,9 @@ impl Runner {
         let (Some(plans), Some(scope)) = (&self.plans, scope) else {
             return;
         };
+        if providers.is_empty() || self.has_left(session_ref) {
+            return;
+        }
         for provider in providers {
             crate::native_tools::keep_late_source(&self.ledger, provider, session_ref, || {
                 let bind = crate::native_tools::SessionBind {
@@ -376,6 +379,11 @@ impl Runner {
                     scope.clone(),
                 ))
             });
+        }
+        // A destination can commit a move while the source offers its routes. If the
+        // move retired the offers before the loop finished, remove the new ones too.
+        if self.has_left(session_ref) {
+            crate::native_tools::retire_late_session(&self.ledger, session_ref);
         }
     }
 

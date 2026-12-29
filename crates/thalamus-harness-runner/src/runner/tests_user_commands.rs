@@ -1,6 +1,7 @@
 //! Late results a session's tool providers keep for the module.
 use super::*;
 use crate::runner::stand_in::{fixture, owner, Fixture};
+use std::time::Duration;
 
 /// A plan whose tool items name `providers`, each with no tools.
 fn plan(providers: &[&str]) -> Value {
@@ -124,6 +125,150 @@ async fn a_hosted_sessions_provider_feeds_are_drained_with_nothing_waiting() {
             "an entry nobody waits for is stored until it expires"
         );
     }
+}
+
+const LATE_PROVIDER: &str = "magic-context";
+
+async fn start_late_provider_head(f: &Fixture, session: &str, providers: &[&str]) -> Binding {
+    let mut binding = owner();
+    binding.identity.session = session.into();
+    let stamp = binding.stamp.as_mut().unwrap();
+    stamp.kind = subc_protocol::scope::ScopeKind::Head;
+    stamp.scope_ref = session.into();
+    stamp.owner_authorized = true;
+    stamp.attributes.agent_id = Some(session.into());
+    f.call(
+        &binding,
+        HOST_START_EXTENSION,
+        json!({"send_id": "start", "plan": plan(providers),
+            "model": {"provider": "anthropic", "model": "claude-opus-5-5"}}),
+    )
+    .await
+    .unwrap();
+    binding
+}
+
+async fn leave_restored_head(f: &Fixture, binding: &Binding) {
+    super::from_backup::record_restored_sessions(&f.store).unwrap();
+    let method = ops::SEALED_HISTORY_LEAVE;
+    let body = json!({"method": method, "params": {"move_id": "moved", "request_key": "leave"}});
+    super::harness_move::calls::serve(
+        &f.runner,
+        method,
+        binding.principal.as_ref(),
+        Some(binding),
+        body.to_string().as_bytes(),
+    )
+    .await
+    .unwrap();
+    assert!(f.runner.has_left(&binding.session_ref().unwrap()));
+}
+
+async fn offer_late_provider_head(f: &Fixture, binding: &Binding) {
+    let reference = binding.session_ref().unwrap();
+    let _guard = f.runner.lock(&reference).await;
+    let session = f.runner.session(&reference).unwrap().unwrap();
+    f.runner
+        .poll_user_commands(&reference, &session)
+        .await
+        .unwrap();
+}
+
+fn late_route_sessions(f: &Fixture) -> Vec<String> {
+    f.provider
+        .opened
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(provider, _, _)| provider == LATE_PROVIDER)
+        .filter_map(|(_, session, _)| session.clone())
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn departed_head_retires_its_delayed_idle_read_on_the_shared_feed() {
+    let f = fixture();
+    describe(&f, LATE_PROVIDER, &["late_results", "late_results.ack"]);
+    let source = start_late_provider_head(&f, "departed", &[LATE_PROVIDER]).await;
+    let neighbour = start_late_provider_head(&f, "neighbour", &[LATE_PROVIDER]).await;
+    f.provider.opened.lock().unwrap().clear();
+    f.provider.requests.lock().unwrap().clear();
+    let opening = Arc::new(tokio::sync::Semaphore::new(0));
+    *f.provider.command_open_gate.lock().unwrap() = Some(opening.clone());
+    offer_late_provider_head(&f, &source).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        late_route_sessions(&f).as_slice(),
+        std::slice::from_ref(&source.identity.session)
+    );
+
+    // Both sessions now offer the same feed, with the old session's open still pending.
+    offer_late_provider_head(&f, &neighbour).await;
+    leave_restored_head(&f, &source).await;
+    offer_late_provider_head(&f, &source).await;
+    *f.provider.command_open_gate.lock().unwrap() = None;
+    opening.add_permits(1);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        !f.provider
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, body)| body["name"] == "late_results"),
+        "the delayed open read late results through the departed session"
+    );
+
+    tokio::time::sleep(Duration::from_secs(65)).await;
+    assert_eq!(
+        late_route_sessions(&f),
+        [source.identity.session, neighbour.identity.session],
+        "the neighbour should still read the feed without reopening the departed route"
+    );
+    assert!(f
+        .provider
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(provider, body)| { provider == LATE_PROVIDER && body["name"] == "late_results" }));
+}
+
+#[tokio::test(start_paused = true)]
+async fn departed_head_is_not_offered_to_the_idle_feed_by_the_startup_sweep() {
+    const DEPARTED_ONLY: &str = "aft";
+    let mut f = fixture();
+    for provider in [LATE_PROVIDER, DEPARTED_ONLY] {
+        describe(&f, provider, &["late_results", "late_results.ack"]);
+    }
+    // The second provider has no other route to use if the departed session is offered.
+    let source = start_late_provider_head(&f, "departed", &[LATE_PROVIDER, DEPARTED_ONLY]).await;
+    let neighbour = start_late_provider_head(&f, "neighbour", &[LATE_PROVIDER]).await;
+    leave_restored_head(&f, &source).await;
+    f.restart();
+    assert!(f.runner.has_left(&source.session_ref().unwrap()));
+    f.provider.opened.lock().unwrap().clear();
+    f.provider.requests.lock().unwrap().clear();
+
+    f.runner.sweep().await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let stream = crate::native_tools::late_stream_snapshot(&f.ledger);
+    assert!(
+        stream["providers"][DEPARTED_ONLY].is_null(),
+        "the startup sweep started a feed for the departed session: {stream}"
+    );
+    assert_eq!(
+        late_route_sessions(&f),
+        [neighbour.identity.session],
+        "the startup sweep should offer only the live neighbour"
+    );
+    assert!(f
+        .provider
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(provider, body)| { provider == LATE_PROVIDER && body["name"] == "late_results" }));
 }
 
 /// The hour that a command's result is waited for can pass while the computer sleeps, with the

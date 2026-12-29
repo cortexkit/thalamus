@@ -636,7 +636,7 @@ pub fn stage(
 
 /// A durable point of no return, in the same commit that makes the imported history a
 /// live runner session. Later expiry of the new head does not reopen the switch.
-pub fn commit(tx: &Transaction<'_>, intent: &Intent) -> rusqlite::Result<()> {
+pub fn commit(tx: &Transaction<'_>, intent: &Intent) -> rusqlite::Result<Option<String>> {
     let record: Recorded = tx.query_row(
         "SELECT reply FROM runner_move_reply WHERE cut_id=?1 AND op=?2",
         params![intent.cut_id(), intent.op()],
