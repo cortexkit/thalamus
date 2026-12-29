@@ -844,7 +844,8 @@ async fn own_program(prefix: &Path, person: &Path) {
     row(&computer).await;
     tokio::time::sleep(Duration::from_secs(2)).await;
     std::fs::copy(std::env::var_os("THALAMUS_OPENCODE2_BIN").unwrap(), &entry).unwrap();
-    assert_eq!(row(&computer).await["version"], "2.6.7");
+    let newer = super::binary_versions::executable_version(&entry);
+    assert_eq!(row(&computer).await["version"], newer);
     tokio::time::sleep(Duration::from_secs(5)).await;
     assert_eq!(computer.pid().await, Some(pid), "the turn's server went");
     computer.upstream.release();
@@ -858,7 +859,7 @@ async fn own_program(prefix: &Path, person: &Path) {
         .await;
     let second = program(computer.pid().await.unwrap());
     assert!(
-        second.to_string_lossy().contains("own-2.6.7-"),
+        second.to_string_lossy().contains(&format!("own-{newer}-")),
         "{second:?}"
     );
     computer
