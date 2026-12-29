@@ -1903,6 +1903,32 @@ impl Runner {
             .map_err(unavailable)
     }
 
+    /// Candidate rows for a continuation of an already checked marker read. Only
+    /// the ordinary window starting at the applied cut has a direct host range.
+    /// The caller must match every shared row against the first page's window;
+    /// otherwise it must run the full read, including numbering and view checks.
+    pub async fn continued_marker_rows(&self, session_ref: &str, marker: &str) -> Option<Vec<Row>> {
+        let session = self.session(session_ref).ok()??;
+        let views = self.compaction()?.sessions.views(session_ref).ok()?;
+        let cut = views
+            .applied
+            .as_ref()
+            .and_then(crate::neutral::views::cut_through)?;
+        if views.pending.is_some()
+            || &views.base.as_ref()?.through != cut
+            || views.window_at_border(cut).is_some()
+        {
+            return None;
+        }
+        let mut rows = self
+            .host_rows(session_ref, &session, Some(cut))
+            .await
+            .ok()??;
+        let end = rows.iter().position(|row| row["id"] == marker)?;
+        rows.truncate(end);
+        Some(rows)
+    }
+
     /// The host's stored messages below compaction marker `marker` that the applied
     /// view keeps: after its cut (all of them when it has none), oldest first. The host
     /// builds a request only from its newest marker on, so its plugin rebuilds these.
@@ -1910,7 +1936,7 @@ impl Runner {
         &self,
         session_ref: &str,
         marker: &str,
-    ) -> Result<Vec<Value>, Refusal> {
+    ) -> Result<Vec<Row>, Refusal> {
         let session = self
             .session(session_ref)?
             .ok_or_else(|| Refusal::invalid("session_id"))?;
@@ -1954,10 +1980,9 @@ impl Runner {
                 .map_or(0, |at| at + 1),
             None => 0,
         };
-        Ok(rows[start..end]
-            .iter()
-            .map(|row| Value::clone(row))
-            .collect())
+        rows.truncate(end);
+        rows.drain(..start);
+        Ok(rows)
     }
 
     /// Whether host message `marker` was written no later than message `through`, by the

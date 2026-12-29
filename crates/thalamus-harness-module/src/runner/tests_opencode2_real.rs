@@ -9623,6 +9623,35 @@ async fn real_opencode2_writes_a_marker_at_a_cut_and_requests_keep_their_message
         "{answer}"
     );
     assert_eq!(row_reads(), reads.1, "the kept row texts were read again");
+    // Request a suffix of the page as a continuation. A small fixture need not
+    // fill four MiB to exercise the exact same request from the plugin.
+    let passes = || {
+        crate::opencode2::endpoint::MARKER_WINDOW_PASSES
+            .lock()
+            .unwrap()[&native]
+    };
+    let before = passes();
+    let mut set = Value::Null;
+    for from in [0, 1] {
+        let page = rig
+            .running
+            .plugin_request(
+                &session.key,
+                &reference,
+                &native,
+                crate::opencode2::endpoint::ROWS,
+                json!({"session_id":native,"marker":marker["id"],"page":{"from":from,"set":set}}),
+            )
+            .await
+            .unwrap();
+        let original = answer["row_texts"].as_array().unwrap();
+        assert!(original.len() > 1);
+        assert_eq!(page["row_texts"], json!(&original[from..]));
+        assert!(page["set"].is_string());
+        set = page["set"].clone();
+    }
+    assert_eq!(passes() - before, 1, "a continuation rebuilt the window");
+    assert_eq!(row_reads(), reads.1);
     // The next notice reports the marker.
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
     while !mc
