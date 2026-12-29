@@ -2,6 +2,55 @@ use super::*;
 use crate::tests::payer_refusal::{self, Replay, Shape};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2 in THALAMUS_OPENCODE2_BIN and python3; loopback stand-in model"]
+async fn real_opencode2_content_refusal_keeps_the_security_subject() {
+    use crate::claude_code::gateway::tests::{provider, Reply};
+
+    let upstream = provider().await;
+    let words =
+        "This content was flagged for possible cybersecurity risk. Try a different request.";
+    upstream.replies.lock().unwrap().push_back(Reply {
+        status: 400,
+        headers: vec![("content-type", "application/json".into())],
+        body: serde_json::to_vec(&json!({"error":{
+            "type":"invalid_request_error", "code":"cyber_policy", "message":words
+        }}))
+        .unwrap(),
+    });
+    let rig = Rig::start_configured(
+        "oc2-content-refusal",
+        None,
+        Default::default(),
+        false,
+        None,
+        (None, None),
+        |_, providers| {
+            providers["provider"]["probe"]["options"]["baseURL"] =
+                json!(format!("http://{}/v1", upstream.authority));
+        },
+    )
+    .await;
+    let binding = rig.binding("ses_content_refusal");
+    let status = rig.turn(&binding, json!({
+        "prompt":"Observe a provider refusal.", "send_id":"content-refusal", "model":model(),
+        "plan":plan(&["prefrontal-core"]),
+    })).await;
+    let error = &status["error"];
+    assert_eq!(status["state"], "error", "{status}");
+    assert_eq!(error["class"], "permanent", "{status}");
+    assert_eq!(error["provider_code"], "content_filter", "{status}");
+    assert!(
+        error["message"].as_str().unwrap().contains(words),
+        "{status}"
+    );
+    let cause = &error["detail"]["causes"][0];
+    assert_eq!(cause["code"], "content_refused", "{status}");
+    assert_eq!(cause["values"]["about"], "security", "{status}");
+    assert_eq!(upstream.received.lock().unwrap().len(), 1);
+    rig.running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN and python3; loopback Anthropic stream"]
 async fn real_opencode2_records_payer_refusal_fallback() {
     for case in payer_refusal::CASES {

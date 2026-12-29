@@ -323,7 +323,7 @@ pub fn pi_host_error(message: &str) -> Option<RunError> {
 /// delay, `Server requested Ns retry delay`, when its cap is exceeded.
 fn pi_error(message: &str) -> Option<Value> {
     let mut data = json!({"message": message, "pi_ai_1_6": true});
-    if let Some((status, body)) = pi_ai_error_envelope(message) {
+    if let Some((status, body)) = crate::neutral::content_refusal::pi_ai_error_envelope(message) {
         data["status"] = json!(status);
         // Pi keeps no response body of its own: the envelope's text is the only body there
         // is, and [`host_error`] reads an auth plugin's runner error from it.
@@ -350,24 +350,6 @@ fn pi_error(message: &str) -> Option<Value> {
         data["retry_after_ms"] = json!(seconds.saturating_mul(1_000));
     }
     Some(json!({"name":"ProviderError","data":data}))
-}
-
-/// The HTTP status and body of the two envelopes pi-ai 1.6.0 writes. No other number in
-/// the provider's prose is status evidence.
-fn pi_ai_error_envelope(message: &str) -> Option<(u16, &str)> {
-    if let Some((status, body)) = message.split_once(": ") {
-        if !status.is_empty() && status.bytes().all(|byte| byte.is_ascii_digit()) {
-            if let Ok(status) = status.parse::<u16>() {
-                return Some((status, body));
-            }
-        }
-    }
-    let (prefix, body) = message.split_once("): ")?;
-    let (name, status) = prefix.rsplit_once(" (")?;
-    if name.is_empty() || status.is_empty() || !status.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    Some((status.parse::<u16>().ok()?, body))
 }
 
 /// An OpenCode 2 row as served by its API: id, type and time at the top level, an
@@ -558,6 +540,9 @@ pub fn provider_status_error(
 /// the response body ([`plugin_runner_error`]), or in the whole message of an error its
 /// hook threw ([`thrown_runner_error`]), is the run's error.
 pub fn host_error(error: &Value) -> RunError {
+    use crate::neutral::content_refusal;
+    use cortexkit_role_llm_runner::errors::provider_codes as codes;
+
     let name = error["name"].as_str().unwrap_or("error");
     let message = error["data"]["message"].as_str().unwrap_or(name).to_owned();
     let status = error["data"]["status"]
@@ -608,7 +593,16 @@ pub fn host_error(error: &Value) -> RunError {
             return RunError::new(runner_error_class(code), message, code);
         }
     }
-    if !length_refused && error["data"]["pi_ai_1_6"] == true {
+    // Only inspect provider failures that could be refusals of the answer or prompt.
+    // A tool failure, quota error or sign-in error can quote any text.
+    let content_refused = !length_refused
+        && !found_no_connection
+        && (name == "ProviderError"
+            || matches!(name, "provider.invalid-request" | "provider.unknown"))
+        && matches!(status, None | Some(400 | 422))
+        && (content_refusal::parse(&message).is_some()
+            || body.and_then(content_refusal::provider_body).is_some());
+    if !length_refused && !content_refused && error["data"]["pi_ai_1_6"] == true {
         let retry = error["data"]["retry_after_ms"].as_u64();
         if status.is_some() || retry.is_some() {
             let detail = error["data"]["provider_detail_code"]
@@ -622,13 +616,20 @@ pub fn host_error(error: &Value) -> RunError {
             return run;
         }
     }
-    let mut run = if length_refused {
-        let mut run = RunError::new(
-            "permanent",
-            message,
-            cortexkit_role_llm_runner::errors::provider_codes::CONTEXT_OVERFLOW,
+    let mut run = if length_refused || content_refused {
+        let code = if length_refused {
+            codes::CONTEXT_OVERFLOW
+        } else {
+            codes::CONTENT_FILTER
+        };
+        let mut run = RunError::new("permanent", message, code);
+        run.provider_detail_code = Some(
+            error["data"]["provider_detail_code"]
+                .as_str()
+                .filter(|_| content_refused)
+                .unwrap_or(name)
+                .to_owned(),
         );
-        run.provider_detail_code = Some(name.to_owned());
         run
     } else {
         let Some((class, code)) = opencode2_error_kind(name) else {
@@ -4593,6 +4594,66 @@ mod loop_tests {
             assert_eq!(error.limit_window.as_deref(), want_window);
             assert_eq!(error.status, Some(429));
         }
+    }
+
+    #[test]
+    fn provider_safety_refusal_words_in_an_answer_do_not_fail_the_run() {
+        let text = "Claude refused this request (stop_reason: refusal, category: bio).";
+        for row in [
+            json!({"id":"msg_answer","type":"assistant","time":{"created":1,"completed":2},
+                "content":[{"type":"text","text":text}],"finish":"stop"}),
+            json!({"id":"pi-answer","type":"message","timestamp":"2026-11-04T10:15:41.765Z",
+                "message":{"role":"assistant","content":[{"type":"text","text":text}],
+                    "timestamp":1_793_787_339_000u64,"stopReason":"stop"}}),
+        ] {
+            let answer = answer(&row, "latest-user");
+            assert_eq!(
+                outcome(&[&answer], false, Some("latest-user")),
+                Some(("completed".into(), None)),
+                "{row}"
+            );
+        }
+    }
+
+    #[test]
+    fn provider_safety_refusal_is_permanent_without_losing_provider_diagnostics() {
+        let bio = "Claude refused this request (stop_reason: refusal, category: bio).";
+        let pi = pi_host_error(bio).unwrap();
+        assert_eq!(
+            (pi.class.as_str(), pi.provider_code.as_str()),
+            ("permanent", "content_filter")
+        );
+        assert_eq!(pi.message, bio);
+        assert_eq!(pi.provider_detail_code.as_deref(), Some("ProviderError"));
+
+        let body = r#"{"error":{"type":"invalid_request_error","code":"content_filter","message":"This request was filtered."}}"#;
+        let message = format!("OpenAI API error (400): {body}");
+        let pi = pi_host_error(&message).unwrap();
+        assert_eq!(
+            (pi.class.as_str(), pi.provider_code.as_str()),
+            ("permanent", "content_filter")
+        );
+        assert_eq!(pi.message, message);
+        assert_eq!(pi.status, Some(400));
+        assert_eq!(
+            pi.provider_detail_code.as_deref(),
+            Some("invalid_request_error")
+        );
+
+        for (name, status, code) in [
+            ("provider.auth", 401, "provider.auth"),
+            ("provider.quota", 429, "billing_exhausted"),
+            ("tool.execution", 400, "tool.execution"),
+        ] {
+            let error = host_error(&json!({"name":name, "data":{
+                "status":status,"message":bio,"response_body":body
+            }}));
+            assert_eq!(error.provider_code, code, "{name}: {error:?}");
+        }
+        let length = host_error(&json!({"name":"provider.invalid-request", "data":{
+            "status":400,"message":"prompt is too long: 213456 tokens > 200000 maximum","response_body":body
+        }}));
+        assert_eq!(length.provider_code, "context_overflow");
     }
 
     /// A model provider's length refusal ends the run `permanent` / `context_overflow`

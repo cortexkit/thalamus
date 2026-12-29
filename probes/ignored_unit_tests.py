@@ -88,6 +88,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module antigravity::host::tests_real::long_history::real_antigravity_a_long_chat_goes_on_by_the_agents_own_checkpoint",
     "thalamus-harness-module antigravity::host::tests_real::outages::real_antigravity_says_that_it_waits_for_google_and_goes_on",
     "thalamus-harness-module antigravity::host::tests_real::outages::real_antigravity_ends_a_refused_run_with_google_s_reason_and_goes_on",
+    "thalamus-harness-module antigravity::host::tests_real::outages::real_antigravity_content_refusal_in_the_stream_ends_the_run_once",
     "thalamus-harness-module antigravity::host::tests_real::outages::real_antigravity_gives_up_on_google_with_a_reason",
     "thalamus-harness-module antigravity::host::tests_real::outages::real_antigravity_waits_for_a_late_first_word",
     "thalamus-harness-module antigravity::host::tests_real::account_wait::real_antigravity_waits_for_an_account_before_and_in_the_middle_of_a_turn",
@@ -599,6 +600,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_hosted::tests::real::turn_end::real_hosted_pi_head_a_taken_steer_stays_with_the_ending_run",
     "thalamus-harness-module pi_hosted::tests::real::turn_end::real_hosted_pi_handled_input_ends_a_listed_head_send",  # Needs real Pi, Node, and Python.
     "thalamus-harness-module pi_hosted::tests::real::turn_end::real_pi_turn_ended_run_references_match_session_read",
+    "thalamus-harness-module pi_hosted::tests::real::turn_end::real_hosted_pi_content_refusal_keeps_the_biology_subject",
     "thalamus-harness-module pi_hosted::tests::real::turn_end::real_hosted_pi_handled_input_ends_an_on_demand_worker_send",  # Needs real Pi, Node, and Python.
     "thalamus-harness-module pi_hosted::tests::real::turn_end::real_hosted_pi_handled_input_refuses_a_steer_and_a_steer_replayed_after_stop",  # Needs real Pi, Node, and Python.
     "thalamus-harness-module pi_hosted::tests::real::turn_end::real_hosted_pi_head_extension_abort_does_not_end_its_process",  # Needs real Pi, Node, and Python.
@@ -991,6 +993,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_billing_reports_match_their_stored_rows_in_the_payer_store",
     "thalamus-harness-module runner::tests_opencode2_real::payer_refusal_fallback::real_opencode2_records_payer_refusal_fallback",
     "thalamus-harness-module runner::tests_opencode2_real::payer_refusal_fallback::real_opencode2_records_payer_refusal_fallback_2_18_0",
+    "thalamus-harness-module runner::tests_opencode2_real::payer_refusal_fallback::real_opencode2_content_refusal_keeps_the_security_subject",
     # A stand-in auth plugin asking routing for each request's account: a refused request
     # it sends anyway completes, or keeps the host's error when it fails; a limit it reports
     # for the run's admission ends the run as an account wait.
@@ -1240,6 +1243,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_resumes_after_a_module_restart",
     "thalamus-harness-module runner::tests_claude_code_real::not_delivered::real_claude_code_no_stdin_twice_reads_not_delivered_and_never_writes_the_prompt",
     "thalamus-harness-module runner::tests_claude_code_real::refusal_fallback_probe::real_claude_code_refusal_fallback_probe",
+    "thalamus-harness-module runner::tests_claude_code_real::refusal_fallback_probe::real_claude_code_content_refusal_at_the_end_of_a_turn_fails_the_run",
     # THALAMUS_PAYER_REFUSAL_SAMPLES names the output directory for an unedited Claude Code
     # transcript and the payer rows from its refusal and retry against a loopback model.
     "thalamus-harness-module runner::tests_claude_code_real::payer_refusal_sample::real_claude_code_records_refusal_and_retry_payer_sample",

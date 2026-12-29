@@ -113,6 +113,9 @@ pub(super) fn refusal_error(status: StatusCode, body: &[u8], retry: Option<Durat
     let payload: Value = serde_json::from_slice(body).unwrap_or_default();
     let words = payload["error"]["message"].as_str().unwrap_or("").trim();
     let too_long = crate::neutral::length_refusal::parse(words).is_some();
+    let content_refused = !too_long
+        && status == StatusCode::BAD_REQUEST
+        && crate::neutral::content_refusal::parse(words).is_some();
     let meaning = match status {
         _ if too_long => "The chat is too long for this model.",
         StatusCode::TOO_MANY_REQUESTS => "Google is limiting this account's requests right now.",
@@ -136,6 +139,9 @@ pub(super) fn refusal_error(status: StatusCode, body: &[u8], retry: Option<Durat
         payload["error"]["status"].as_str().map(str::to_owned),
         too_long.then_some("prompt_too_long"),
     );
+    if content_refused {
+        error.provider_code = provider_codes::CONTENT_FILTER.into();
+    }
     error.retry_after_secs = retry.map(|wait| wait.as_secs_f64());
     error
 }

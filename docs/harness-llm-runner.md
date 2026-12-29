@@ -184,8 +184,9 @@ These work as on the other hosts, with what is particular to Antigravity:
 - **When Google can't answer.** The gateway asks again itself after a lost connection, an HTTP
   408, 429 or 5xx: up to eight times over two and a half minutes, or at the time Google names
   if that is at most two minutes away. The run shows this as a provider retry wait. After the last
-  try, or at once for any other refusal, the run ends with Google's status and words. An
-  answer that Google's safety rules block ends it with `content_filter`. Google has eleven
+  try, or at once for any other refusal, the run ends with Google's status and words. Across
+  all four harnesses, a provider safety refusal that ends the run is `permanent` with code
+  `content_filter`; its `content_refused` cause names the subject when known. Google has eleven
   minutes from the end of the upload to its first byte. A request that it left without an
   answer for so long isn't sent again, nor to a second host, and its billing row has no counts.
   A connection that breaks is another matter: the request is asked again even if all of it had

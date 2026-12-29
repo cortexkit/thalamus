@@ -98,6 +98,33 @@ async fn a_refused_request_ends_the_run_at_once_with_google_s_words() {
     }
 }
 
+#[tokio::test]
+async fn google_http_content_safety_refusal_ends_the_run_at_once() {
+    let words = "The response was blocked by content safety filters.";
+    let fixture = Fixture::new(
+        vec![refusal(400, "FAILED_PRECONDITION", words)],
+        IdentityRender,
+    )
+    .await;
+    assert_eq!(fixture.generate(planner()).await.0.as_u16(), 400);
+    assert_eq!(fixture.upstream.seen.lock().unwrap().len(), 1);
+    assert!(fixture.services.waits_told.lock().unwrap().is_empty());
+    let error = terminal(&fixture).expect("the run goes on");
+    assert_eq!(
+        (error.class.as_str(), error.provider_code.as_str()),
+        ("permanent", "content_filter")
+    );
+    assert_eq!(error.status, Some(400));
+    assert_eq!(
+        error.provider_detail_code.as_deref(),
+        Some("FAILED_PRECONDITION")
+    );
+    assert_eq!(
+        error.message,
+        format!("Google refused the request. Google says: {words}")
+    );
+}
+
 /// The connection broke in the middle of a refusal. Google's reason is lost, so the request goes
 /// out again instead of ending the run for a reason that nobody read.
 #[tokio::test]

@@ -2,6 +2,70 @@ use super::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs Pi 1.12.0 in PI_BIN, Node and python3; loopback stand-in model"]
+async fn real_hosted_pi_content_refusal_keeps_the_biology_subject() {
+    use crate::claude_code::gateway::tests::{provider, Reply};
+
+    let upstream = provider().await;
+    let explanation = "Claude refused this request (stop_reason: refusal, category: bio).";
+    let events = [
+        json!({"type":"message_start","message":{"id":"msg_refused","type":"message",
+            "role":"assistant","model":"probe","content":[],"stop_reason":null,"stop_sequence":null,
+            "usage":{"input_tokens":10,"output_tokens":0}}}),
+        json!({"type":"message_delta","delta":{"stop_reason":"refusal","stop_sequence":null,
+            "stop_details":{"type":"refusal","category":"bio","explanation":explanation}},
+            "usage":{"output_tokens":1}}),
+        json!({"type":"message_stop"}),
+    ];
+    upstream.replies.lock().unwrap().push_back(Reply {
+        status: 200,
+        headers: vec![("content-type", "text/event-stream".into())],
+        body: events
+            .iter()
+            .map(|event| {
+                format!(
+                    "event: {}\ndata: {event}\n\n",
+                    event["type"].as_str().unwrap()
+                )
+            })
+            .collect::<String>()
+            .into_bytes(),
+    });
+    let rig = rig_with_commit("012345678".into()).await;
+    let mut models = probe_models(rig.mock.1);
+    models["providers"]["probe"]["api"] = json!("anthropic-messages");
+    models["providers"]["probe"]["baseUrl"] = json!(format!("http://{}/v1", upstream.authority));
+    std::fs::write(
+        agent_folder(&rig.data, "demo").join("models.json"),
+        models.to_string(),
+    )
+    .unwrap();
+    let hosted = rig.start().await;
+    let runner = open_tests::runner(&rig.f);
+    let core = rig.core();
+    rig.adopt(&runner, false).await;
+    let turn = open_tests::went_out(
+        &runner,
+        &core,
+        &json!({
+            "send_id":"content-refusal", "prompt":"Observe a provider refusal."
+        }),
+    )
+    .await;
+    let status = open_tests::run_end(&runner, &core, &turn["run_id"]).await;
+    let error = &status["error"];
+    assert_eq!(status["state"], "error", "{status}");
+    assert_eq!(error["class"], "permanent", "{status}");
+    assert_eq!(error["provider_code"], "content_filter", "{status}");
+    assert_eq!(error["message"], explanation, "{status}");
+    let cause = &error["detail"]["causes"][0];
+    assert_eq!(cause["code"], "content_refused", "{status}");
+    assert_eq!(cause["values"]["about"], "biology", "{status}");
+    assert_eq!(upstream.received.lock().unwrap().len(), 1);
+    hosted.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs Pi 1.12.0 in PI_BIN, Node and python3; loopback stand-in model"]
 async fn real_pi_turn_ended_run_references_match_session_read() {
     use crate::runner::turn_reference_samples as samples;
 

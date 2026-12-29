@@ -546,6 +546,65 @@ async fn measure(label: &str, sdk: bool, aliases: bool, choice: Option<&str>) ->
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs pinned Claude Code in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[cfg(unix)]
+async fn real_claude_code_content_refusal_at_the_end_of_a_turn_fails_the_run() {
+    let root = crate::tests::scratch::scratch("real-cc-content-refusal");
+    let executable = executable_tap(&root, false, false, None);
+    let rig = Rig::start_running(root, None, &json!({}), executable).await;
+    let routed = rig.route_through_gateway().await;
+    let binding = rig.binding("cc-content-refusal");
+    let model = "claude-opus-5-5";
+    routed.answer(
+        [
+            "refused",
+            "refused_again",
+            "refused_third",
+            "refused_fourth",
+        ]
+        .map(|id| {
+            reply(
+                id,
+                Answer::Refuse {
+                    model,
+                    category: "bio",
+                    token: None,
+                },
+            )
+        })
+        .into_iter()
+        .chain([reply("ordinary", Answer::Normal(model))]),
+    );
+    let ended = turn(&rig, &binding, "content-refusal", Some((plan(), model))).await;
+    let result_event = frames(&rig.root, "stdout")
+        .iter()
+        .map(|row| serde_json::from_str::<Value>(row["line"].as_str().unwrap()).unwrap())
+        .find(|event| event["type"] == "result")
+        .unwrap_or(Value::Null);
+    let error = &ended["result"]["error"];
+    let cause = &error["detail"]["causes"][0];
+    let requests = received(&routed).len();
+    assert_eq!(
+        result_event["stop_reason"], "refusal",
+        "{requests} requests: {result_event}: {ended}"
+    );
+    assert_eq!(
+        ended["status"]["state"], "error",
+        "{requests} requests: {result_event}: {ended}"
+    );
+    assert_eq!(error["class"], "permanent", "{ended}");
+    assert_eq!(error["provider_code"], "content_filter", "{ended}");
+    assert_eq!(error["message"], result_event["result"], "{ended}");
+    assert_eq!(cause["code"], "content_refused", "{ended}");
+    assert_eq!(cause["values"]["about"], "biology", "{ended}");
+    // Claude Code makes its own safety continuations before reporting the refusal.
+    assert_eq!(requests, 3, "{result_event}");
+    println!("Claude terminal refusal after {requests} request(s): {result_event}");
+    rig.host.shutdown().await;
+    rig.watcher.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs Claude Code 2.1.330 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 #[cfg(unix)]
 async fn real_claude_code_refusal_fallback_probe() {

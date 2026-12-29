@@ -21,6 +21,7 @@ use cortexkit_role_compaction::view::AppliedView;
 
 pub mod antigravity;
 pub mod claude_code;
+pub mod content_refusal;
 pub mod counts;
 pub mod length_refusal;
 pub mod mapping;

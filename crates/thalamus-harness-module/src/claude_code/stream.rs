@@ -172,8 +172,8 @@ fn event_value(value: &Value) -> Event {
     }
 }
 
-/// How a `result` event says its turn ended. `success` without an error is a turn that
-/// ran to its answer; a `terminal_reason` starting `aborted` (`aborted_streaming` when
+/// How a `result` event says its turn ended. `success` without an error or a refusal
+/// is a turn that ran to its answer; a `terminal_reason` starting `aborted` (`aborted_streaming` when
 /// the interrupt came while the model was answering, `aborted_tools` while a tool ran) is
 /// one that was stopped; anything else failed. A turn that failed on an API error gets
 /// the class the runner contract gives that error ([`api_error`]); any other failure keeps
@@ -181,7 +181,11 @@ fn event_value(value: &Value) -> Event {
 pub fn ending(result: &Value) -> TurnEnding {
     let subtype = result["subtype"].as_str().unwrap_or_default();
     let reason = result["terminal_reason"].as_str().unwrap_or_default();
-    if subtype == "success" && result["is_error"] != true {
+    // A refusal followed by a successful continuation has `end_turn` here. Do not
+    // judge by an earlier assistant frame or change Claude Code's fallback behavior.
+    let refused =
+        crate::neutral::content_refusal::anthropic_terminal_refusal(result["stop_reason"].as_str());
+    if subtype == "success" && result["is_error"] != true && !refused {
         return TurnEnding::Completed;
     }
     if reason.starts_with("aborted") {
@@ -203,6 +207,15 @@ pub fn ending(result: &Value) -> TurnEnding {
             cortexkit_role_llm_runner::errors::provider_codes::CONTEXT_OVERFLOW,
         );
         error.provider_detail_code = Some(BLOCKING_LIMIT.to_owned());
+        return TurnEnding::Failed(Box::new(error));
+    }
+    if refused {
+        let mut error = cortexkit_role_llm_runner::run::RunError::new(
+            "permanent",
+            message,
+            cortexkit_role_llm_runner::errors::provider_codes::CONTENT_FILTER,
+        );
+        error.provider_detail_code = Some("refusal".into());
         return TurnEnding::Failed(Box::new(error));
     }
     TurnEnding::Failed(Box::new(cortexkit_role_llm_runner::run::RunError::new(
@@ -338,6 +351,25 @@ mod tests {
 
     /// The `result` events 2.1.318 printed in the host's captures: a finished turn and an
     /// interrupted one.
+    #[test]
+    fn claude_code_content_refusal_requires_the_terminal_stop_reason() {
+        let text = "Stand-in declined.";
+        let result = json!({"type":"result", "subtype":"success", "is_error":false,
+            "stop_reason":"refusal", "result":text});
+        let TurnEnding::Failed(error) = ending(&result) else {
+            panic!("a terminal refusal did not fail the run");
+        };
+        assert_eq!(error.class, "permanent");
+        assert_eq!(error.provider_code, "content_filter");
+        assert_eq!(error.message, text);
+        assert_eq!(error.provider_detail_code.as_deref(), Some("refusal"));
+
+        let mut continued = result;
+        continued["stop_reason"] = "end_turn".into();
+        continued["result"] = "Cyber safeguards flagged this message.".into();
+        assert_eq!(ending(&continued), TurnEnding::Completed);
+    }
+
     #[test]
     fn results_map_to_turn_endings() {
         let done = json!({"type": "result", "subtype": "success", "is_error": false,

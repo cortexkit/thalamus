@@ -117,6 +117,30 @@ async fn real_antigravity_ends_a_refused_run_with_google_s_reason_and_goes_on() 
     module.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+async fn real_antigravity_content_refusal_in_the_stream_ends_the_run_once() {
+    let rig = Rig::new();
+    let module = rig.start().await;
+    let binding = rig.binding();
+    let run = module
+        .start_run(
+            &binding,
+            "content-refusal",
+            "ANTIGRAVITY_ENDS:SAFETY:text:always",
+        )
+        .await;
+    let error = error_of(&module, &binding, &run, 45).await;
+    assert_eq!(error["class"], "permanent", "{error}");
+    assert_eq!(error["provider_code"], "content_filter", "{error}");
+    assert_eq!(error["provider_detail_code"], "SAFETY", "{error}");
+    let cause = &error["detail"]["causes"][0];
+    assert_eq!(cause["code"], "content_refused", "{error}");
+    assert_eq!(cause["values"]["about"], "other", "{error}");
+    assert_eq!(requests_seen(&rig), 1);
+    module.stop().await;
+}
+
 /// Trouble that stays: after the last try the run ends with what Google said last, or with
 /// that there is no connection. The agent waits all that time on its one request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

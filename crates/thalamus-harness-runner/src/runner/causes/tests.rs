@@ -105,6 +105,34 @@ fn runner_causes_use_structured_reasons_not_provider_words() {
 }
 
 #[test]
+fn content_refusal_cause_recovers_the_subject_without_leaking_the_message() {
+    let cyber = "Provider blocked the response: Cyber safeguards flagged this message. Private explanation.";
+    let bio = "Claude refused this request (stop_reason: refusal, category: bio).";
+    for (provider_code, message, about) in [
+        ("content_filter", cyber, "security"),
+        ("content_filter", bio, "biology"),
+        ("content_filter", "Unrecognized provider wording.", "other"),
+        ("cyber_policy", bio, "security"),
+        ("bio_policy", cyber, "biology"),
+        ("misalignment_policy_violation", cyber, "other"),
+    ] {
+        let error = json!({"provider_code":provider_code, "message":message});
+        let entry = run_cause(&error, None, None).unwrap().cause();
+        assert_eq!(entry.code, "content_refused", "{error}");
+        assert_eq!(
+            serde_json::to_value(entry.values).unwrap(),
+            json!({"about":about}),
+            "{error}"
+        );
+    }
+    let invalid = json!({"provider_code":"provider_error", "status":400, "message":cyber});
+    assert_eq!(
+        run_cause(&invalid, None, None).unwrap().cause().code,
+        "provider_refused"
+    );
+}
+
+#[test]
 fn runner_causes_say_that_a_spending_limit_is_used_up_only_when_it_is() {
     for (reason, used_up) in [
         (None, true),

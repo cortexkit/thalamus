@@ -268,6 +268,10 @@ pub(in crate::runner) fn run_cause(
                 about: Some(match code {
                     "cyber_policy" => Content::Security,
                     "bio_policy" => Content::Biology,
+                    "content_filter" => error["message"]
+                        .as_str()
+                        .and_then(crate::neutral::content_refusal::parse)
+                        .unwrap_or(Content::Other),
                     _ => Content::Other,
                 }),
             }
