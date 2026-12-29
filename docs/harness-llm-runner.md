@@ -1239,7 +1239,10 @@ there is one, and otherwise places the note according to the provider's message-
   was retesting. Unknown capabilities or missing ids leave the plain attempt unchanged;
   a report after the run ends sends no attempt. Reports reuse their event id on replay,
   so routing applies a completed reply only once; a different reply on the same admission
-  has its own report sequence and event id. When present, headers
+  has its own event id even when a restart resets the report counter. The runner
+  pairs the counter with the model request id, or with the plugin delivery id if
+  the report has no model request id. Only the former identifies a model request.
+  When present, headers
   have lowercased names and carry the known upstream origin. If the plugin served another
   account, the attempt names the reported account and credential (when supplied), but
   carries no headers or origin; a limit or refused-key report for another account is

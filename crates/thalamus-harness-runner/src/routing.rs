@@ -517,6 +517,7 @@ pub struct RateLimited {
 /// subscription. The admission must name both this account and the gateway auth method.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GatewayCredentialRefused {
+    pub request_id: String,
     pub account: Choice,
     pub status: GatewayAuthRefusal,
     /// The provider's structured code, never its free-form error message.
@@ -3681,14 +3682,6 @@ impl Relay {
         );
     }
 
-    pub(crate) fn report(&self, session: &str, sequence: u64, report: &Value) {
-        if report["kind"] == "model_retired" {
-            self.report_model_retirement(session, report);
-            return;
-        }
-        self.report_inner(session, &sequence.to_string(), report, false, None);
-    }
-
     pub(crate) fn report_gateway_signed_out(
         &self,
         session: &str,
@@ -3699,7 +3692,7 @@ impl Relay {
     ) {
         self.report_inner(
             session,
-            &sequence.to_string(),
+            &request_reports::report_key(&sequence.to_string(), request_id),
             &json!({"outcome":"signed_out","account_id":account,"credential_id":credential,
                 "request_id":request_id}),
             true,
@@ -4333,7 +4326,7 @@ impl Relay {
         self.store_starts();
         self.observe(
             &admission,
-            &sequence.to_string(),
+            &request_reports::report_key(&sequence.to_string(), id),
             "account_limit_exhausted",
             fields,
         );
@@ -4379,7 +4372,7 @@ impl Relay {
         self.store_starts();
         self.observe(
             &admission,
-            &sequence.to_string(),
+            &request_reports::report_key(&sequence.to_string(), Some(&refusal.request_id)),
             "credential_refused",
             refusal
                 .provider_code

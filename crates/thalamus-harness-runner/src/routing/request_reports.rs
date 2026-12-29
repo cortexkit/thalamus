@@ -8,6 +8,42 @@ pub(crate) fn request_id(value: &Value) -> Option<&str> {
     value.as_str().filter(|id| (1..=256).contains(&id.len()))
 }
 
+/// A producer can restart at sequence one while the run still holds its
+/// original admission. Keep the report stable on replay without exposing the
+/// producer's request ID. Preserve the existing key for a bare sequence.
+pub(super) fn report_key(sequence: &str, request: Option<&str>) -> String {
+    match request {
+        Some(id) => super::request_uuid(["account-report", id, sequence]),
+        None => sequence.to_owned(),
+    }
+}
+
+impl super::Relay {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub(crate) fn report(&self, session: &str, sequence: u64, report: &Value) {
+        self.report_envelope(session, sequence, &serde_json::json!({"report":report}));
+    }
+
+    pub(crate) fn report_envelope(&self, session: &str, sequence: u64, envelope: &Value) {
+        let report = &envelope["report"];
+        if report["kind"] == "model_retired" {
+            self.report_model_retirement(session, report);
+            return;
+        }
+        // A plugin can omit the model request ID. The transport still names
+        // this delivery across retries. Never use it to identify an account.
+        let sequence = sequence.to_string();
+        let key = match (
+            request_id(&report["request_id"]),
+            request_id(&envelope["request_id"]),
+        ) {
+            (None, Some(delivery)) => super::request_uuid(["report-delivery", delivery, &sequence]),
+            (model, _) => report_key(&sequence, model),
+        };
+        self.report_inner(session, &key, report, false, None);
+    }
+}
+
 pub(super) fn report_time(value: &Value, now: u64) -> Option<u64> {
     value
         .as_u64()

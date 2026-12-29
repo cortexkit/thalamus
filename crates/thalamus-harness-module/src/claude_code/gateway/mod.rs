@@ -2102,7 +2102,7 @@ async fn step(
         let sessions = state.sessions.clone();
         let session_ref = hosted.session_ref.clone();
         if chosen.lease.upstream.gateway() && matches!(status.as_u16(), 401 | 403) {
-            let refusal = gateway_auth_refusal(&chosen, status, provider_code);
+            let refusal = gateway_auth_refusal(&chosen, status, provider_code, &request_id);
             // Deliver before the response can end the run and release its admission.
             sessions
                 .gateway_credential_refused(&session_ref, sequence, refusal)
@@ -2309,8 +2309,10 @@ fn gateway_auth_refusal(
     chosen: &credential::Chosen,
     status: StatusCode,
     provider_code: Option<String>,
+    request_id: &str,
 ) -> crate::routing::GatewayCredentialRefused {
     crate::routing::GatewayCredentialRefused {
+        request_id: request_id.to_owned(),
         account: chosen
             .lease
             .account

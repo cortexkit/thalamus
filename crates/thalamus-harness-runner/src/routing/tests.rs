@@ -3588,6 +3588,56 @@ async fn a_restarted_relay_finishes_admissions_for_a_run_already_terminal_at_ope
 }
 
 #[tokio::test]
+async fn reports_without_model_request_ids_keep_their_delivery_identity_across_retries() {
+    let fake = Fake::new();
+    let relay = admit_served_sample(&fake).await;
+    for delivery in ["first", "first", "second"] {
+        let envelope = json!({"request_id":delivery, "report":{
+            "account_id":"a", "credential_id":"c", "outcome":"served"
+        }});
+        relay.report_envelope("s", 1, &envelope);
+        holding(&relay, 0).await;
+    }
+    let ids = sent_event_ids(&fake);
+    assert_eq!(ids.len(), 4);
+    assert_eq!(ids[1], ids[2]);
+    assert_ne!(ids[2], ids[3]);
+    assert!(!ids[1].contains("first"));
+}
+
+#[tokio::test]
+async fn two_replies_across_a_restart_on_one_approved_hold_are_distinct_observations() {
+    let fake = Fake::new();
+    let store = scratch_store("routing-restart-approved-step");
+    let (relay, _) = admitted(&fake, &store, None).await;
+    let id = admission_id(&fake);
+    let served = |request: &str| {
+        json!({
+            "account_id":"a", "credential_id":"c", "outcome":"served", "request_id":request
+        })
+    };
+    relay.report("s", 1, &served("before-restart"));
+    holding(&relay, 0).await;
+    let before = sent_event_ids(&fake);
+    assert_eq!(before.len(), 2);
+    drop(relay);
+
+    let next = Fake::new();
+    let relay = Relay::open(next.clone(), store, None).unwrap();
+    assert!(relay.allowed_choice("s", "r", &id, "c", None).is_some());
+    // The restarted gateway's local report counter begins at one again.
+    relay.report("s", 1, &served("after-restart"));
+    holding(&relay, 0).await;
+    let after = sent_event_ids(&next);
+    assert_eq!(after.len(), 1);
+    assert_ne!(before[1], after[0]);
+    assert!(!after[0].contains("after-restart"));
+    relay.report("s", 1, &served("after-restart"));
+    holding(&relay, 0).await;
+    assert_eq!(sent_event_ids(&next), [after[0].clone(), after[0].clone()]);
+}
+
+#[tokio::test]
 async fn a_restarted_relay_attributes_a_delayed_served_report() {
     let fake = Fake::new();
     let store = scratch_store("routing-restart-served-report");
@@ -4681,6 +4731,7 @@ async fn typed_gateway_credential_refusal_requires_the_matching_live_gateway_adm
             .account_for("s", "r", "anthropic", "opus", None, || 100)
             .await;
         let refused = GatewayCredentialRefused {
+            request_id: "gateway-attempt".into(),
             account: Choice {
                 account_id: "a".into(),
                 credential_id: "c".into(),
@@ -4709,9 +4760,10 @@ async fn typed_gateway_credential_refusal_requires_the_matching_live_gateway_adm
         let observations = &observations[1..];
         if method == "gateway" {
             let admission = observations[0]["admission_id"].as_str().unwrap();
+            let key = request_uuid(["account-report", "gateway-attempt", "3"]);
             assert_eq!(
                 observations[0],
-                json!({"kind":"credential_refused", "admission_id":admission, "event_id":format!("{admission}:3:credential_refused"), "provider_code":"authentication_error"})
+                json!({"kind":"credential_refused", "admission_id":admission, "event_id":format!("{admission}:{key}:credential_refused"), "provider_code":"authentication_error"})
             );
         }
         assert_eq!(observations.last().unwrap()["kind"], "run_finished");

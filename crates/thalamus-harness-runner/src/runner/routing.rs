@@ -312,7 +312,7 @@ impl Runner {
                 if let (Some(relay), Some(sequence)) =
                     (relay, value["sequence"].as_u64().filter(|s| *s > 0))
                 {
-                    relay.report(session, sequence, &value["report"]);
+                    relay.report_envelope(session, sequence, value);
                 }
                 Value::Null
             }
