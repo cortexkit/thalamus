@@ -294,6 +294,7 @@ pub(crate) fn start(
         tracing::warn!(target: "pi_hosted", "HOME is not set; hosted Pi is not started");
         return Hosted::idle();
     };
+    super::compiled::sweep(&data, std::time::SystemTime::now());
     let serves = runner.upgrade().map(|runner| runner.serves.clone());
     start_with_catalog(
         Settings {
@@ -623,6 +624,14 @@ fn pi_launch_for(
     ];
     if !hosted.env.contains_key("PI_OFFLINE") {
         env.push((super::MODEL_LISTS_ENV.into(), "online".into()));
+    }
+    match super::compiled::temp_folder(&settings.data) {
+        Ok(folder) => env.push((super::compiled::TEMP_ENV.into(), folder.into())),
+        Err(error) => tracing::warn!(
+            target: "pi_hosted",
+            %error,
+            "Pi's compiled plugins stay in the computer's temp folder"
+        ),
     }
     env.extend(
         crate::vault_relay::host_environment(&hosted.env, settings.vault_relay.as_ref())

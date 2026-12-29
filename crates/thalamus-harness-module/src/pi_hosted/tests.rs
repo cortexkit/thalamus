@@ -670,6 +670,10 @@ fn a_start_resolves_this_builds_extension_and_anthropic_auth() {
             ),
             (MODEL_LISTS_ENV.to_owned(), OsString::from("online")),
             (
+                compiled::TEMP_ENV.to_owned(),
+                OsString::from(layout.data.join("pi-temp"))
+            ),
+            (
                 "CLAUSTRUM_SUBC_CONNECTION".to_owned(),
                 OsString::from("/vault/connection.json")
             ),
@@ -889,9 +893,11 @@ fn a_head_preparation_drops_vault_settings_and_does_not_yet_carry_a_bearer() {
             "PI_ANTHROPIC_AUTH_FILE",
             "PI_OFFLINE",
             "THALAMUS_HEAD_LAUNCH",
+            "TMPDIR",
         ]
     );
     assert_eq!(env["CORTEXKIT_VAULT_HOST"], "thalamus");
+    assert_eq!(env["TMPDIR"], layout.data.join("pi-temp"));
 
     // Pi is started with `--offline` either way, so only this lets its extension look for models.
     settings.hosted.env.remove("PI_OFFLINE");
