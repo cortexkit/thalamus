@@ -162,9 +162,11 @@ async fn call(args: &Args, sessions: &[SessionRef], counts: &mut Counts) -> Resu
 
 /// Print the outcomes from every completed batch. Exit 2 if the command cannot finish.
 pub fn run(args: Vec<OsString>) -> i32 {
+    use cortexkit_cli_output::{errln, outln, write_all};
+
     if crate::cli::contains_help(&args) {
         if let Some(usage) = crate::cli::command_usage(SUBCOMMAND) {
-            println!("{usage}");
+            outln!("{usage}");
             return 0;
         }
     }
@@ -179,13 +181,22 @@ pub fn run(args: Vec<OsString>) -> i32 {
             ..Counts::default()
         };
         let result = runtime.block_on(call(&args, &sessions, &mut counts));
-        println!("{}", serde_json::to_string(&counts).expect("counts encode"));
-        result
+        let json = serde_json::to_string(&counts).expect("counts encode");
+        let written = write_all(format!("{json}\n").as_bytes());
+        if let Err(error) = &written {
+            let scope = if result.is_ok() {
+                "the command finished"
+            } else {
+                "some batches may have completed"
+            };
+            errln!("{SUBCOMMAND}: {scope}, but couldn't write the counts: {error}");
+        }
+        result.map(|()| if written.is_ok() { 0 } else { 2 })
     });
     match result {
-        Ok(()) => 0,
+        Ok(status) => status,
         Err(error) => {
-            eprintln!("{SUBCOMMAND}: {error}");
+            errln!("{SUBCOMMAND}: {error}");
             2
         }
     }

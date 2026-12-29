@@ -80,18 +80,20 @@ pub(crate) fn parse(args: Vec<OsString>) -> Result<Args, String> {
 
 /// Run the subcommand; answers the process exit code.
 pub fn run(args: Vec<OsString>) -> i32 {
+    use cortexkit_cli_output::{errln, outln};
+
     if crate::cli::contains_help(&args) {
         if let Some(usage) = crate::cli::command_usage(SUBCOMMAND) {
-            println!("{usage}");
+            outln!("{usage}");
             return 0;
         }
     }
     let args = match parse(args) {
         Ok(args) => args,
         Err(error) => {
-            eprintln!("{SUBCOMMAND}: {error}");
+            errln!("{SUBCOMMAND}: {error}");
             if !error.contains("Try '") {
-                eprintln!("{}", crate::cli::try_help(SUBCOMMAND));
+                errln!("{}", crate::cli::try_help(SUBCOMMAND));
             }
             return 2;
         }
@@ -105,7 +107,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
         Ok(_) => 0,
         Err(error) => {
             let _ = out.flush();
-            eprintln!("{SUBCOMMAND}: {error}");
+            errln!("{SUBCOMMAND}: {error}");
             1
         }
     }

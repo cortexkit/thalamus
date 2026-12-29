@@ -14,6 +14,7 @@ test-support = []
 # transaction, so this uses the same cortexkit-store and bundled rusqlite as every
 # other table in that store. No thalamus crate is a dependency: both the harness module
 # and the gateway open their stores through this crate.
+cortexkit-cli-output = { workspace = true }
 cortexkit-store = { workspace = true }
 cortexkit-restore = { workspace = true }
 rusqlite = { workspace = true, features = ["backup", "hooks"] }

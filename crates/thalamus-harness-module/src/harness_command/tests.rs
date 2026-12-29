@@ -139,6 +139,7 @@ async fn ran(
         err: &mut err,
         terminal: how == How::Terminal,
         json: how == How::Json,
+        output_error: None,
         unattended: how == How::Unattended,
     };
     let code = match action {
@@ -947,6 +948,7 @@ async fn cortexkits_copy_of_pi_is_removed_when_the_persons_own_is_already_gone()
                 err: &mut err,
                 terminal: false,
                 json: as_json,
+                output_error: None,
                 unattended: false,
             };
             let code = flow::remove(&service, "pi", &mut screen).await;

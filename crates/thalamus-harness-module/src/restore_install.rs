@@ -199,7 +199,7 @@ pub fn run_restore(args: impl IntoIterator<Item = OsString>) -> i32 {
     let args: Vec<OsString> = args.into_iter().collect();
     let usage = crate::cli::command_usage(command::RESTORE).unwrap_or_default();
     if crate::cli::contains_help(&args) {
-        println!("{usage}");
+        cortexkit_cli_output::outln!("{usage}");
         return 0;
     }
     let module = module(PathBuf::from(cortexkit_store_types::module_data_dir(
@@ -212,12 +212,14 @@ pub fn run_restore(args: impl IntoIterator<Item = OsString>) -> i32 {
 
 /// Run `ck-thalamus-harness restore-install <args>` and return the exit code.
 pub fn run(args: impl IntoIterator<Item = OsString>) -> i32 {
+    use cortexkit_cli_output::{errln, outln};
+
     let args: Vec<OsString> = args.into_iter().collect();
     if crate::cli::contains_help(&args) {
         if let Some(usage) =
             crate::cli::command_usage(thalamus_high_water::restore_install::SUBCOMMAND)
         {
-            println!("{usage}");
+            outln!("{usage}");
             return 0;
         }
     }
@@ -235,7 +237,7 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> i32 {
             continue;
         };
         if source != Source::Unspecified {
-            eprintln!("{BINARY} restore-install: use exactly one of --from-backup and --rollback-snapshot\n{}", crate::cli::try_help(thalamus_high_water::restore_install::SUBCOMMAND));
+            errln!("{BINARY} restore-install: use exactly one of --from-backup and --rollback-snapshot\n{}", crate::cli::try_help(thalamus_high_water::restore_install::SUBCOMMAND));
             return 2;
         }
         source = mode;
@@ -244,13 +246,13 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> i32 {
         restore_install::parse(shared.iter().cloned(), &module.default_dir),
         Ok(restore_install::Parsed::Help)
     ) {
-        println!("{BINARY} restore-install: use --from-backup for an Engram restore or --rollback-snapshot for a local rollback");
+        outln!("{BINARY} restore-install: use --from-backup for an Engram restore or --rollback-snapshot for a local rollback");
     }
     if let Ok(restore_install::Parsed::Install(request)) =
         restore_install::parse(shared.iter().cloned(), &module.default_dir)
     {
         if let Err(refusal) = holders::check(&request.into) {
-            eprintln!("{BINARY} restore-install: refused: hosts-may-be-alive: {refusal}");
+            errln!("{BINARY} restore-install: refused: hosts-may-be-alive: {refusal}");
             return 1;
         }
     }
@@ -291,7 +293,7 @@ fn stage_closed_history(restored: &Path, incoming: &Path) -> Result<(), restore_
     match restored_closed_history(restored) {
         Some(from) => restore_install::stage_tree(incoming, &from, CLOSED_HISTORY_LOCAL),
         None => {
-            println!(
+            cortexkit_cli_output::outln!(
                 "{BINARY} restore-install: no {RESTORED_CLOSED_HISTORY} folder beside {RESTORED_STORE}, so the {} folder in the data directory stays as it is",
                 restore_install::CLOSED_HISTORY
             );

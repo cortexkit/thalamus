@@ -52,12 +52,20 @@ pub fn silent() -> SharedReporter {
     Arc::new(Mutex::new(Silent))
 }
 
-/// A reporter writing progress JSON lines to standard output, flushed at once.
-pub fn json_lines() -> SharedReporter {
+/// A reporter writing JSON lines to stdout, and a way to take its first error after the work.
+pub(super) fn json_lines() -> (SharedReporter, impl FnOnce() -> Option<io::Error>) {
     let started = Instant::now();
-    Arc::new(Mutex::new(LineReporter::new(io::stdout(), move || {
+    let reporter = Arc::new(Mutex::new(LineReporter::new(io::stdout(), move || {
         started.elapsed()
-    })))
+    })));
+    let shared = reporter.clone();
+    (shared, move || {
+        reporter
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .error
+            .take()
+    })
 }
 
 /// Formats and throttles progress lines. Takes its output and clock so tests can drive
@@ -68,6 +76,7 @@ pub struct LineReporter<W: Write, C: FnMut() -> Duration> {
     what: &'static str,
     total: Option<u64>,
     last: Option<(Duration, u64)>,
+    error: Option<io::Error>,
 }
 
 impl<W: Write, C: FnMut() -> Duration> LineReporter<W, C> {
@@ -78,17 +87,24 @@ impl<W: Write, C: FnMut() -> Duration> LineReporter<W, C> {
             what: BYTES,
             total: None,
             last: None,
+            error: None,
         }
     }
 
     fn emit(&mut self, done: u64) {
+        if self.error.is_some() {
+            return;
+        }
         let mut progress = json!({"what": self.what, "done": done});
         if let Some(total) = self.total {
             progress["total"] = json!(total);
         }
         let line = json!({"progress": progress});
-        let _ = writeln!(self.out, "{line}");
-        let _ = self.out.flush();
+        self.error = self
+            .out
+            .write_all(format!("{line}\n").as_bytes())
+            .and_then(|()| self.out.flush())
+            .err();
     }
 }
 

@@ -130,16 +130,18 @@ fn parse(args: Vec<OsString>) -> Result<Command, String> {
 }
 
 pub fn run(args: Vec<OsString>) -> i32 {
+    use cortexkit_cli_output::{errln, outln};
+
     if crate::cli::contains_help(&args) {
         if let Some(usage) = crate::cli::command_usage(SUBCOMMAND) {
-            println!("{usage}");
+            outln!("{usage}");
             return 0;
         }
     }
     let command = match parse(args) {
         Ok(args) => args,
         Err(error) => {
-            eprintln!(
+            errln!(
                 "{SUBCOMMAND}: {error}\n{}",
                 crate::cli::try_help(SUBCOMMAND)
             );
@@ -156,7 +158,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
             return match call_online(connection, request, &mut out) {
                 Ok(status) => status,
                 Err(error) => {
-                    eprintln!("{SUBCOMMAND}: {error}");
+                    errln!("{SUBCOMMAND}: {error}");
                     2
                 }
             };
@@ -166,7 +168,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
         Ok(()) => 0,
         Err(error) => {
             let _ = out.flush();
-            eprintln!("{SUBCOMMAND}: {error}");
+            errln!("{SUBCOMMAND}: {error}");
             1
         }
     }
@@ -204,9 +206,20 @@ fn call_online(
         Err(CallError::Module(body)) => (serde_json::to_vec(&body)?, 1),
         Err(error) => return Err(error.into()),
     };
-    out.write_all(&body)?;
-    if !body.ends_with(b"\n") {
-        writeln!(out)?;
+    let written = (|| {
+        out.write_all(&body)?;
+        if !body.ends_with(b"\n") {
+            out.write_all(b"\n")?;
+        }
+        out.flush()
+    })();
+    if let Err(error) = written {
+        if status == 0 {
+            return Err(
+                format!("the request completed, but couldn't write its reply: {error}").into(),
+            );
+        }
+        cortexkit_cli_output::errln!("{SUBCOMMAND}: the module refused the request and its reply couldn't be written: {error}");
     }
     Ok(status)
 }

@@ -330,7 +330,7 @@ impl UndoCarry {
         let remove = |path: &Path, result: io::Result<()>| {
             if let Err(error) = result {
                 if error.kind() != io::ErrorKind::NotFound {
-                    eprintln!(
+                    cortexkit_cli_output::errln!(
                         "Could not remove the staged billing snapshot at {}: {error}",
                         path.display()
                     );
@@ -383,7 +383,7 @@ pub(super) fn stage_undo(
     })();
     let payer_seq = cutoff
         .map_err(|error: Refusal| {
-            eprintln!(
+            cortexkit_cli_output::errln!(
                 "Could not record the payer cutoff for {}: {error}",
                 payer.display()
             );
@@ -401,7 +401,7 @@ pub(super) fn stage_undo(
     ) {
         Ok(bytes) => bytes,
         Err(error) => {
-            eprintln!("Undo is continuing without copying all billing rows from {}: {error}. Inspect the payer store set aside by this undo.", from.display());
+            cortexkit_cli_output::errln!("Undo is continuing without copying all billing rows from {}: {error}. Inspect the payer store set aside by this undo.", from.display());
             published
                 .iter()
                 .filter_map(|path| tree_size(path, &[]).ok())

@@ -12,6 +12,116 @@ fn staged_harness() -> std::path::PathBuf {
     ckdev_binary(env!("CARGO_BIN_EXE_ck-thalamus-harness"))
 }
 
+#[cfg(unix)]
+fn closed_reader() -> std::io::PipeWriter {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    writer
+}
+
+#[cfg(unix)]
+#[test]
+fn help_with_an_already_closed_reader_exits_successfully() {
+    let output = Command::new(staged_harness())
+        .env_clear()
+        .arg("--help")
+        .stdout(closed_reader())
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty(), "{output:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn version_and_doctor_help_with_an_already_closed_reader_exit_successfully() {
+    let binary = staged_harness();
+    let home = tempfile::tempdir().unwrap();
+    for args in [
+        &["--version"][..],
+        &["doctor", "--help"],
+        &["restore", "--help"],
+    ] {
+        let output = Command::new(&binary)
+            .env_clear()
+            .env("HOME", home.path())
+            .env("XDG_DATA_HOME", home.path().join("data"))
+            .env("XDG_CONFIG_HOME", home.path().join("config"))
+            .args(args)
+            .stdout(closed_reader())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0), "{args:?}: {output:?}");
+        assert!(output.stderr.is_empty(), "{args:?}: {output:?}");
+    }
+    assert!(std::fs::read_dir(home.path()).unwrap().next().is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn help_reports_a_stdout_error_other_than_a_broken_pipe() {
+    let full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let output = Command::new(staged_harness())
+        .env_clear()
+        .arg("--help")
+        .stdout(full)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("output could not be written"), "{error}");
+    assert!(!error.contains("panicked"), "{error}");
+}
+
+#[cfg(unix)]
+#[test]
+fn required_documents_fail_cleanly_with_an_already_closed_reader() {
+    let binary = staged_harness();
+    let home = tempfile::tempdir().unwrap();
+    for args in [
+        &["--manifest"][..],
+        &["--migration-chains"],
+        &["--causes"],
+        &["doctor", "manifest"],
+        &["harness", "--ck-domain"],
+    ] {
+        let output = Command::new(&binary)
+            .env_clear()
+            .env("HOME", home.path())
+            .env("XDG_DATA_HOME", home.path().join("data"))
+            .env("XDG_CONFIG_HOME", home.path().join("config"))
+            .args(args)
+            .stdout(closed_reader())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!error.contains("panicked"), "{args:?}: {error}");
+    }
+    assert!(std::fs::read_dir(home.path()).unwrap().next().is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_usage_error_keeps_its_code_with_an_already_closed_stderr_reader() {
+    let output = Command::new(staged_harness())
+        .env_clear()
+        .args(["harness", "--unknown-flag"])
+        .stderr(closed_reader())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(output.stdout.is_empty());
+}
+
 #[test]
 fn manifest_flag_prints_registration_json_without_touching_home() {
     let home = tempfile::tempdir().unwrap();
@@ -482,6 +592,47 @@ fn restore_json_progress_lines_come_before_the_answer_and_never_after() {
     assert_eq!(wrong.status.code(), Some(2));
     assert!(wrong.stdout.is_empty(), "{:?}", wrong.stdout);
     assert!(!wrong.stderr.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn restore_with_an_already_closed_json_reader_finishes_placement_but_reports_delivery_failure() {
+    let binary = staged_harness();
+    let root = tempfile::tempdir().unwrap();
+    let backup = root.path().join("backup");
+    let data = root.path().join("data");
+    write_baseline_store(&backup.join("thalamus-harness_store/store.db"));
+
+    let run = |backup: &std::path::Path| {
+        Command::new(&binary)
+            .env_clear()
+            .arg("restore")
+            .arg(backup)
+            .args(["--json", "--into"])
+            .arg(&data)
+            .stdout(closed_reader())
+            .output()
+            .unwrap()
+    };
+    let output = run(&backup);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(data.join("store.db").is_file());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("completed, but couldn't write the JSON output"),
+        "{error}"
+    );
+    assert!(!error.contains("panicked"), "{error}");
+
+    let output = run(&root.path().join("missing"));
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("restore: refused:"), "{error}");
+    assert!(
+        error.contains("refused, but couldn't write the JSON output"),
+        "{error}"
+    );
+    assert!(!error.contains("panicked"), "{error}");
 }
 
 #[test]

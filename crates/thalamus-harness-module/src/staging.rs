@@ -148,14 +148,16 @@ fn decide(decision: Decision) -> Decision {
 /// host. Exit 1 means the candidate can't measure what it would place on, 2 that the held
 /// records can't be read; both restart and terminal decisions exit 0.
 pub fn run(args: Vec<std::ffi::OsString>, user_path: &Path) -> i32 {
+    use cortexkit_cli_output::{errln, outln, write_all};
+
     if crate::cli::contains_help(&args) {
         if let Some(usage) = crate::cli::command_usage(SUBCOMMAND) {
-            println!("{usage}");
+            outln!("{usage}");
             return 0;
         }
     }
     let [holders_flag, holders, data_flag, data] = args.as_slice() else {
-        eprintln!(
+        errln!(
             "--holders <folder> is required\n{}",
             crate::cli::try_help(SUBCOMMAND)
         );
@@ -167,7 +169,7 @@ pub fn run(args: Vec<std::ffi::OsString>, user_path: &Path) -> i32 {
         } else {
             data_flag
         };
-        eprintln!(
+        errln!(
             "unknown argument: {}\n{}",
             unknown.to_string_lossy(),
             crate::cli::try_help(SUBCOMMAND)
@@ -181,7 +183,7 @@ pub fn run(args: Vec<std::ffi::OsString>, user_path: &Path) -> i32 {
     ) {
         Ok(config) => config,
         Err(error) => {
-            eprintln!("refusing: {error}");
+            errln!("refusing: {error}");
             return 1;
         }
     };
@@ -196,21 +198,22 @@ pub fn run(args: Vec<std::ffi::OsString>, user_path: &Path) -> i32 {
         .and_then(|(_, facts)| Some((Path::new(holders).parent()?.to_owned(), facts)));
     match check(Path::new(holders), &compat) {
         Ok(decision) => {
-            println!(
-                "{}",
-                serde_json::to_string(&decision).expect("decision is JSON")
-            );
+            let json = serde_json::to_string(&decision).expect("decision is JSON");
+            let written = write_all(format!("{json}\n").as_bytes());
+            if let Err(error) = &written {
+                errln!("{SUBCOMMAND}: couldn't write the placement decision: {error}");
+            }
             if decision.placement == Placement::Refused {
-                eprintln!(
+                errln!(
                     "refusing: the candidate can't compute its own plugin digest for a held host"
                 );
                 1
             } else {
-                0
+                i32::from(written.is_err())
             }
         }
         Err(error) => {
-            eprintln!("refusing: cannot measure held compatibility: {error}");
+            errln!("refusing: cannot measure held compatibility: {error}");
             2
         }
     }

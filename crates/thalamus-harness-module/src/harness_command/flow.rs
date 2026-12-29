@@ -51,24 +51,48 @@ pub(super) struct Screen<'a> {
     /// `out` is a terminal, where a line can be written over.
     pub terminal: bool,
     pub json: bool,
+    pub output_error: Option<std::io::Error>,
     /// Nobody types here: the command has no terminal to read from.
     pub unattended: bool,
 }
 
 impl Screen<'_> {
-    // A reader that went away, as `| head` does, is no reason to end an install's report.
     fn line(&mut self, text: &str) {
         if !self.json {
-            let _ = writeln!(self.out, "{text}");
-            let _ = self.out.flush();
+            self.write(format_args!("{text}\n"));
         }
     }
 
     fn reply(&mut self, reply: &Value) {
         if self.json {
-            let _ = writeln!(self.out, "{reply}");
-            let _ = self.out.flush();
+            self.write(format_args!("{reply}\n"));
         }
+    }
+
+    fn write(&mut self, text: std::fmt::Arguments<'_>) {
+        if self.output_error.is_none() {
+            self.output_error = self
+                .out
+                .write_all(text.to_string().as_bytes())
+                .and_then(|()| self.out.flush())
+                .err();
+        }
+    }
+
+    pub(super) fn output_status(&mut self, status: i32) -> i32 {
+        if let Some(error) = &self.output_error {
+            let outcome = if status == 0 {
+                "completed"
+            } else {
+                "ended unsuccessfully"
+            };
+            let output = if self.json { "JSON output" } else { "report" };
+            self.problem(&format!(
+                "harness: {outcome}, but couldn't write the {output}: {error}"
+            ));
+            return status.max(1);
+        }
+        status
     }
 
     pub(super) fn problem(&mut self, text: &str) {
@@ -80,6 +104,9 @@ impl Screen<'_> {
         match why {
             Failed::Refused(body) if self.json => {
                 self.reply(&serde_json::to_value(body).expect("a refusal encodes"));
+                if self.output_error.is_some() {
+                    self.problem(&texts::failed(asked, why));
+                }
             }
             why => self.problem(&texts::failed(asked, why)),
         }
@@ -261,8 +288,8 @@ fn ended(row: &Row, screen: &mut Screen<'_>) -> i32 {
         say_switched_off(row, screen);
         return 0;
     }
-    // With `--json` the row that says so has been printed.
-    if !screen.json {
+    // A JSON reader that got the row already has the failure details.
+    if !screen.json || screen.output_error.is_some() {
         screen.problem(&texts::not_installed(row));
     }
     1
@@ -326,8 +353,7 @@ impl Progress {
         if screen.terminal {
             // Spaces cover the rest of a longer line. An older Windows console doesn't know
             // the escape sequence that erases it.
-            let _ = write!(screen.out, "\r{text:<width$}", width = self.width);
-            let _ = screen.out.flush();
+            screen.write(format_args!("\r{text:<width$}", width = self.width));
             self.width = text.chars().count();
             return;
         }
@@ -344,8 +370,7 @@ impl Progress {
 
     fn clear(&mut self, screen: &mut Screen<'_>) {
         if self.width > 0 {
-            let _ = write!(screen.out, "\r{:width$}\r", "", width = self.width);
-            let _ = screen.out.flush();
+            screen.write(format_args!("\r{:width$}\r", "", width = self.width));
             self.width = 0;
         }
     }

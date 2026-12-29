@@ -1,5 +1,6 @@
 use super::{append_page, cache, Snapshot};
 use crate::Error;
+use cortexkit_cli_output::{errln, out, outln};
 use fusiform_protocol::CatalogGetResponse;
 use std::{
     collections::BTreeSet,
@@ -25,13 +26,13 @@ pub fn run(args: Vec<OsString>) -> i32 {
             Some(name) if name == "render" => crate::cli::subcommand_usage(SUBCOMMAND, "render"),
             _ => crate::cli::command_usage(SUBCOMMAND),
         };
-        print!("{}", usage.unwrap());
+        out!("{}", usage.unwrap());
         return 0;
     }
     match parse(args).and_then(|args| render(&args)) {
         Ok(()) => 0,
         Err(error) => {
-            eprintln!("{SUBCOMMAND}: {error}");
+            errln!("{SUBCOMMAND}: {error}");
             1
         }
     }
@@ -103,7 +104,7 @@ pub(super) fn read_snapshot(dir: &Path) -> Result<Snapshot, Error> {
             return Err(format!("repeated catalog plane: {}/{}", key.0, key.1).into());
         }
         if !snapshot.planes.contains_key(&key) {
-            eprintln!(
+            errln!(
                 "{SUBCOMMAND}: skipping undisclosed catalog plane {}/{} ({})",
                 key.0,
                 key.1,
@@ -124,12 +125,12 @@ fn render(args: &Render) -> Result<(), Error> {
     let paths = cache::publish(&dir, &snapshot, Some(&models), None)?;
     if args.diff {
         for line in snapshot.changes(&base, &models) {
-            println!("{line}");
+            outln!("{line}");
         }
     }
-    println!("{}", paths.facts.display());
+    outln!("{}", paths.facts.display());
     if let Some(path) = paths.models {
-        println!("{}", path.display());
+        outln!("{}", path.display());
     }
     Ok(())
 }

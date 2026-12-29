@@ -125,23 +125,32 @@ pub(crate) fn parse(args: Vec<OsString>) -> Result<Args, String> {
 
 /// Run the subcommand; answers the process exit code.
 pub fn run(args: Vec<OsString>) -> i32 {
+    use cortexkit_cli_output::{errln, outln, write_all};
+
     if crate::cli::contains_help(&args) {
         if let Some(usage) = crate::cli::command_usage(SUBCOMMAND) {
-            println!("{usage}");
+            outln!("{usage}");
             return 0;
         }
     }
     let result = parse(args).and_then(|args| move_sessions(&args).map_err(|e| e.to_string()));
     match result {
         Ok(report) => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&report).unwrap_or_default()
-            );
-            0
+            let written = (|| {
+                let json = serde_json::to_string_pretty(&report)?;
+                write_all(format!("{json}\n").as_bytes())?;
+                Ok::<_, crate::Error>(())
+            })();
+            match written {
+                Ok(()) => 0,
+                Err(error) => {
+                    errln!("move-sessions: move or dry run finished, but couldn't write the report: {error}");
+                    2
+                }
+            }
         }
         Err(error) => {
-            eprintln!("move-sessions: {error}");
+            errln!("move-sessions: {error}");
             2
         }
     }

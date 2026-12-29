@@ -182,26 +182,39 @@ fn print_reply(reply: Result<Vec<u8>, CallError>, mut out: impl Write) -> Result
         Err(CallError::Module(body)) => (serde_json::to_vec(&body).map_err(|e| e.to_string())?, 1),
         Err(error) => return Err(error.to_string()),
     };
-    out.write_all(&body).map_err(|e| e.to_string())?;
-    if !body.ends_with(b"\n") {
-        out.write_all(b"\n").map_err(|e| e.to_string())?;
+    let written = (|| {
+        out.write_all(&body)?;
+        if !body.ends_with(b"\n") {
+            out.write_all(b"\n")?;
+        }
+        out.flush()
+    })();
+    if let Err(error) = written {
+        if status == 0 {
+            return Err(format!(
+                "the request completed, but couldn't write its reply: {error}"
+            ));
+        }
+        cortexkit_cli_output::errln!("{SUBCOMMAND}: the module refused the request and its reply couldn't be written: {error}");
     }
     Ok(status)
 }
 
 /// Print the module's JSON reply to stdout. Exit 1 for a refusal or 2 for a local error.
 pub fn run(args: Vec<OsString>) -> i32 {
+    use cortexkit_cli_output::{errln, outln};
+
     if let Some(first) = args.first().and_then(|arg| arg.to_str()) {
         if crate::cli::is_subcommand(SUBCOMMAND, first) && crate::cli::contains_help(&args[1..]) {
             if let Some(usage) = crate::cli::subcommand_usage(SUBCOMMAND, first) {
-                println!("{usage}");
+                outln!("{usage}");
                 return 0;
             }
         }
     }
     if crate::cli::contains_help(&args) {
         if let Some(usage) = crate::cli::command_usage(SUBCOMMAND) {
-            println!("{usage}");
+            outln!("{usage}");
             return 0;
         }
     }
@@ -215,7 +228,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
     match result {
         Ok(status) => status,
         Err(error) => {
-            eprintln!("{SUBCOMMAND}: {error}");
+            errln!("{SUBCOMMAND}: {error}");
             2
         }
     }

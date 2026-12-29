@@ -645,9 +645,11 @@ pub fn report_of(digests: BTreeMap<String, Digests>) -> serde_json::Value {
 /// Run `launch-digests` with `args`, the arguments after the subcommand. Launches nothing
 /// and writes nothing.
 pub fn run(args: Vec<std::ffi::OsString>, user_path: &Path) -> i32 {
+    use cortexkit_cli_output::{errln, outln, write_all};
+
     if crate::cli::contains_help(&args) {
         if let Some(usage) = crate::cli::command_usage(SUBCOMMAND) {
-            println!("{usage}");
+            outln!("{usage}");
             return 0;
         }
     }
@@ -655,7 +657,7 @@ pub fn run(args: Vec<std::ffi::OsString>, user_path: &Path) -> i32 {
     let root = match (args.next(), args.next(), args.next()) {
         (Some(flag), Some(root), None) if flag == "--data" => PathBuf::from(root),
         (Some(flag), _, _) if flag.to_str().is_some_and(|s| s.starts_with('-')) => {
-            eprintln!(
+            errln!(
                 "unknown argument: {}\n{}",
                 flag.to_string_lossy(),
                 crate::cli::try_help(SUBCOMMAND)
@@ -663,7 +665,7 @@ pub fn run(args: Vec<std::ffi::OsString>, user_path: &Path) -> i32 {
             return 2;
         }
         _ => {
-            eprintln!(
+            errln!(
                 "--data <module data folder> is required\n{}",
                 crate::cli::try_help(SUBCOMMAND)
             );
@@ -676,12 +678,17 @@ pub fn run(args: Vec<std::ffi::OsString>, user_path: &Path) -> i32 {
     ) {
         Ok(config) => config,
         Err(error) => {
-            eprintln!("refusing: {error}");
+            errln!("refusing: {error}");
             return 1;
         }
     };
-    println!("{}", report(&root, config));
-    0
+    match write_all(format!("{}\n", report(&root, config)).as_bytes()) {
+        Ok(()) => 0,
+        Err(error) => {
+            errln!("{SUBCOMMAND}: couldn't write the digests: {error}");
+            1
+        }
+    }
 }
 
 #[cfg(test)]

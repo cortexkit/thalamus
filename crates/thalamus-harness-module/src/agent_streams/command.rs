@@ -59,18 +59,20 @@ pub fn parse(args: Vec<OsString>) -> Result<Args, String> {
 /// Run the command; the process exit code. 0: every session listed was present or was
 /// rebuilt; 1: the module refused one; 2: the command couldn't run.
 pub fn run(args: Vec<OsString>) -> i32 {
+    use cortexkit_cli_output::{errln, outln, write_all};
+
     if crate::cli::contains_help(&args) {
         if let Some(usage) = crate::cli::command_usage(SUBCOMMAND) {
-            println!("{usage}");
+            outln!("{usage}");
             return 0;
         }
     }
     let args = match parse(args) {
         Ok(args) => args,
         Err(error) => {
-            eprintln!("{error}");
+            errln!("{error}");
             if !error.contains("Try '") {
-                eprintln!("{}", crate::cli::try_help(SUBCOMMAND));
+                errln!("{}", crate::cli::try_help(SUBCOMMAND));
             }
             return 2;
         }
@@ -81,7 +83,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
     {
         Ok(runtime) => runtime,
         Err(error) => {
-            eprintln!("restore-agents: {error}");
+            errln!("restore-agents: {error}");
             return 2;
         }
     };
@@ -94,7 +96,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
         {
             Ok(consumer) => consumer,
             Err(error) => {
-                eprintln!("restore-agents: daemon connect: {error}");
+                errln!("restore-agents: daemon connect: {error}");
                 return 2;
             }
         };
@@ -134,24 +136,28 @@ pub fn run(args: Vec<OsString>) -> i32 {
         let plan = match call(true).await {
             Ok(plan) => plan,
             Err(error) => {
-                eprintln!("restore-agents: {error}");
+                errln!("restore-agents: {error}");
                 return 2;
             }
         };
-        println!("{}", serde_json::json!({"plan": plan}));
+        let report = serde_json::json!({"plan": plan});
+        if let Err(error) = write_all(format!("{report}\n").as_bytes()) {
+            errln!("{SUBCOMMAND}: couldn't write the plan; no rebuild was requested: {error}");
+            return 2;
+        }
         let rebuilds = plan["sessions"]
             .as_array()
             .is_some_and(|sessions| sessions.iter().any(|entry| entry["action"] == "rebuild"));
-        let result = if args.dry_run || !rebuilds {
-            plan
+        let (result, written) = if args.dry_run || !rebuilds {
+            (plan, Ok(()))
         } else {
             match call(false).await {
                 Ok(result) => {
-                    println!("{}", serde_json::json!({"restored": result}));
-                    result
+                    let report = serde_json::json!({"restored": result});
+                    (result, write_all(format!("{report}\n").as_bytes()))
                 }
                 Err(error) => {
-                    eprintln!("restore-agents: {error}");
+                    errln!("restore-agents: {error}");
                     return 2;
                 }
             }
@@ -159,6 +165,10 @@ pub fn run(args: Vec<OsString>) -> i32 {
         let refused = result["sessions"]
             .as_array()
             .is_some_and(|sessions| sessions.iter().any(|entry| entry.get("refused").is_some()));
+        if let Err(error) = written {
+            errln!("{SUBCOMMAND}: the rebuild request finished, but couldn't write its result: {error}");
+            return if refused { 1 } else { 2 };
+        }
         i32::from(refused)
     })
 }

@@ -623,20 +623,24 @@ pub fn command_with_marker(
 ) -> i32 {
     let request = match parse(args, &module.default_dir) {
         Ok(Parsed::Help) => {
-            println!("{}", usage(module.binary));
+            cortexkit_cli_output::outln!("{}", usage(module.binary));
             return 0;
         }
         Ok(Parsed::Install(request)) => request,
         Err(refusal) => {
-            eprintln!("{}", refusal_line(module.binary, &refusal));
-            eprintln!("{}", usage(module.binary));
-            eprintln!("Try '{} {} --help' for usage.", module.binary, SUBCOMMAND);
+            cortexkit_cli_output::errln!("{}", refusal_line(module.binary, &refusal));
+            cortexkit_cli_output::errln!("{}", usage(module.binary));
+            cortexkit_cli_output::errln!(
+                "Try '{} {} --help' for usage.",
+                module.binary,
+                SUBCOMMAND
+            );
             return 2;
         }
     };
     match install_with_marker(module, &request, Fault::None, marker) {
         Ok(placed) => {
-            println!(
+            cortexkit_cli_output::outln!(
                 "{} {SUBCOMMAND}: placed {} as {}; the previous {} are in {}; {SIDECAR_FILE} was left in place, so the module's next start runs restore detection",
                 module.binary,
                 request.scratch.display(),
@@ -649,13 +653,13 @@ pub fn command_with_marker(
                 placed.undo.display(),
             );
             if placed.closed_history {
-                println!(
+                cortexkit_cli_output::outln!(
                     "{} {SUBCOMMAND}: the backup's {CLOSED_HISTORY} folder was placed with it",
                     module.binary
                 );
             }
             if let Some(detail) = &placed.live_unreadable {
-                println!(
+                cortexkit_cli_output::outln!(
                     "{} {SUBCOMMAND}: the live store could not be read ({detail}); its files are in {}",
                     module.binary,
                     placed.undo.display()
@@ -664,7 +668,7 @@ pub fn command_with_marker(
             0
         }
         Err(refusal) => {
-            eprintln!("{}", refusal_line(module.binary, &refusal));
+            cortexkit_cli_output::errln!("{}", refusal_line(module.binary, &refusal));
             1
         }
     }

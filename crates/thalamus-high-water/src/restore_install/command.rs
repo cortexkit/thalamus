@@ -7,13 +7,14 @@
 //! entry, named after it.
 
 use super::{Backup, Fault, Module, Placed, Refusal, Request, Seen, STORE_FILE};
+use cortexkit_cli_output::{errln, outln, write_all};
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 
 pub const RESTORE: &str = "restore";
@@ -199,12 +200,12 @@ pub fn run(
     let mut parsed = match parse(args, &module.default_dir) {
         Ok(parsed) => parsed,
         Err(refusal) => {
-            eprintln!(
+            errln!(
                 "{} {RESTORE}: refused: {}: {refusal}",
                 module.binary,
                 refusal.code()
             );
-            eprintln!("{usage}");
+            errln!("{usage}");
             return 2;
         }
     };
@@ -223,8 +224,8 @@ pub fn run(
                 may_replace = allowed.unreadable_confirmed;
             }
             Err(refusal) => {
-                refused(module, &refusal, &seen, true, as_json);
-                return 1;
+                let result = refused(module, &refusal, &seen, true, as_json);
+                return output_status(module, 1, result);
             }
         }
     }
@@ -247,10 +248,11 @@ pub fn run(
         confirm: Some(&still_allowed),
         ..module.clone()
     };
-    let reporter = if as_json {
-        super::progress::json_lines()
+    let (reporter, progress_error) = if as_json {
+        let (reporter, error) = super::progress::json_lines();
+        (reporter, Some(error))
     } else {
-        super::progress::silent()
+        (super::progress::silent(), None)
     };
     enum Outcome {
         Placed(Option<Placed>, bool),
@@ -271,7 +273,7 @@ pub fn run(
                     Ok(())
                 };
                 if let Err(error) = read() {
-                    eprintln!(
+                    errln!(
                         "{} {RESTORE}: the store here can't be read: {error}",
                         module.binary
                     );
@@ -307,7 +309,7 @@ pub fn run(
             } => {
                 let mut located = locate(module, entries, folder)?;
                 if let Some(path) = &located.missing_closed_history {
-                    eprintln!(
+                    errln!(
                         "{} restore: the backup names {}, but it has no folder there; the {} folder in the data directory stays as it is",
                         module.binary,
                         path.display(),
@@ -337,36 +339,66 @@ pub fn run(
             }
         }
     })();
-    match result {
-        Ok(Outcome::Placed(placed, undone)) => {
-            answered(module, placed.as_ref(), undone, &seen, computer, as_json);
-            0
-        }
-        Ok(Outcome::Nothing) => {
-            answered_nothing(&seen, as_json, matches!(parsed.asked, Asked::Here));
-            0
-        }
+    let progress = progress_error.and_then(|take| take()).map_or(Ok(()), Err);
+    let (status, written) = match result {
+        Ok(Outcome::Placed(placed, undone)) => (
+            0,
+            progress
+                .and_then(|()| answered(module, placed.as_ref(), undone, &seen, computer, as_json)),
+        ),
+        Ok(Outcome::Nothing) => (
+            0,
+            progress.and_then(|()| {
+                answered_nothing(&seen, as_json, matches!(parsed.asked, Asked::Here))
+            }),
+        ),
         Err(refusal) => {
             seen.unreadable |= matches!(refusal, Refusal::HereUnreadable(_));
-            refused(module, &refusal, &seen, parsed.run.is_some(), as_json);
-            1
+            let answer = refused(
+                module,
+                &refusal,
+                &seen,
+                parsed.run.is_some(),
+                as_json && progress.is_ok(),
+            );
+            (1, progress.and(answer))
         }
-    }
+    };
+    output_status(module, status, written)
 }
 
-fn refused(module: &Module<'_>, refusal: &Refusal, seen: &Seen, in_run: bool, as_json: bool) {
-    eprintln!(
+fn output_status(module: &Module<'_>, status: i32, written: io::Result<()>) -> i32 {
+    if let Err(error) = written {
+        let outcome = if status == 0 { "completed" } else { "refused" };
+        errln!(
+            "{} {RESTORE}: {outcome}, but couldn't write the JSON output: {error}",
+            module.binary
+        );
+        return 1;
+    }
+    status
+}
+
+fn refused(
+    module: &Module<'_>,
+    refusal: &Refusal,
+    seen: &Seen,
+    in_run: bool,
+    as_json: bool,
+) -> io::Result<()> {
+    errln!(
         "{} {RESTORE}: refused: {}: {refusal}",
         module.binary,
         refusal.code()
     );
     if as_json {
-        print_json(
+        return print_json(
             json!({"result": "refused", "code": answer_code(refusal, in_run),
             "sentence": refusal.sentence()}),
             seen,
         );
     }
+    Ok(())
 }
 
 /// The code of a refusal in `restore`'s JSON answer: underscores, never hyphens, and
@@ -392,7 +424,7 @@ fn answered(
     seen: &Seen,
     computer: Option<String>,
     as_json: bool,
-) {
+) -> io::Result<()> {
     let sentence = sentence(placed.is_some(), undone, seen, computer.as_deref());
     if as_json {
         // The codes stand for the sentence, so that an app can say it in its own words.
@@ -406,27 +438,27 @@ fn answered(
             (None, _) => json!({"result": "would_place", "code": "would_place",
                 "sentence": sentence}),
         };
-        print_json(answer, seen);
-        return;
+        return print_json(answer, seen);
     }
-    println!("{sentence}");
+    outln!("{sentence}");
     if let Some(placed) = placed {
-        println!(
+        outln!(
             "{} {RESTORE}: the files from before are in {folder}; to go back, stop the module and run: {} {RESTORE} --undo {folder}",
             module.binary,
             module.binary,
             folder = placed.undo.display(),
         );
         if let Some(detail) = &placed.live_unreadable {
-            println!(
+            outln!(
                 "{} {RESTORE}: the store from before could not be read ({detail})",
                 module.binary
             );
         }
     }
+    Ok(())
 }
 
-fn answered_nothing(seen: &Seen, as_json: bool, here: bool) {
+fn answered_nothing(seen: &Seen, as_json: bool, here: bool) -> io::Result<()> {
     let sentence = if here && seen.unreadable {
         "The chats on this computer can't be read. A restore would put them aside."
     } else if here {
@@ -435,19 +467,19 @@ fn answered_nothing(seen: &Seen, as_json: bool, here: bool) {
         "There is nothing from a restore to put back."
     };
     if as_json {
-        print_json(
+        return print_json(
             json!({"result": "nothing", "code": "nothing", "sentence": sentence}),
             seen,
         );
     } else {
-        println!("{sentence}");
+        outln!("{sentence}");
     }
+    Ok(())
 }
 
 /// Always the last line, on one line.
-fn print_json(answer: serde_json::Value, seen: &Seen) {
-    println!("{}", with_what_was_seen(answer, seen));
-    let _ = io::stdout().flush();
+fn print_json(answer: serde_json::Value, seen: &Seen) -> io::Result<()> {
+    write_all(format!("{}\n", with_what_was_seen(answer, seen)).as_bytes())
 }
 
 fn with_what_was_seen(mut answer: serde_json::Value, seen: &Seen) -> serde_json::Value {

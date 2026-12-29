@@ -412,7 +412,7 @@ pub(super) fn clear_pointer_for(dir: &Path, folder: &Path) {
 /// Log why a pointer whose folder is gone or unreadable holds a start, and what
 /// settles it.
 pub(super) fn note_lost_external(dir: &Path, named: &Path, detail: &str) {
-    eprintln!(
+    cortexkit_cli_output::errln!(
         "restore: {EXTERNAL_UNDO_FILE} names an undo folder {} that {detail}; store.db is {} in {} and files may be half exchanged; a new restore or an undo of a whole folder settles them",
         named.display(),
         if present(&dir.join(STORE_FILE)) {
@@ -525,7 +525,7 @@ pub(super) fn recover(
             .filter(|name| present(&undo.join(name)))
             .collect();
         put_back(dir, &undo, &plan)?;
-        eprintln!(
+        cortexkit_cli_output::errln!(
             "{binary} {SUBCOMMAND}: an earlier install stopped part-way; put {} back from {}",
             if back.is_empty() {
                 "nothing".to_string()
@@ -556,7 +556,7 @@ fn recover_external_pointer(
     let external = match found {
         Ok(path) => path,
         Err(why) => {
-            eprintln!(
+            cortexkit_cli_output::errln!(
                 "{binary} {SUBCOMMAND}: {} cannot be read ({why}); a new restore or undo clears it once it places a whole set",
                 dir.join(EXTERNAL_UNDO_FILE).display()
             );
@@ -576,7 +576,7 @@ fn recover_external_pointer(
             // files left in `incoming` are not needed, and the caller's folder stays.
             put_back(dir, &external, &plan)?;
             clean_incoming(&external);
-            eprintln!(
+            cortexkit_cli_output::errln!(
                 "{binary} {SUBCOMMAND}: an earlier install into {} stopped part-way; put the previous files back",
                 dir.display()
             );

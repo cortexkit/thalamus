@@ -444,7 +444,7 @@ pub(crate) fn lines_at(
 pub fn run(args: Vec<OsString>) -> i32 {
     if crate::cli::contains_help(&args) {
         if let Some(usage) = crate::cli::command_usage(SUBCOMMAND) {
-            println!("{usage}");
+            cortexkit_cli_output::outln!("{usage}");
             return 0;
         }
     }
@@ -452,7 +452,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
         .and_then(|args| install(&folder(&args.data), &args.session, &args.from));
     match result {
         Ok((path, checked)) => {
-            println!(
+            cortexkit_cli_output::outln!(
                 "{} waits in {}; the session's next pass takes it in",
                 serde_json::json!({"lines": checked.lines, "first": checked.first, "last": checked.last}),
                 path.display()
@@ -460,7 +460,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
             0
         }
         Err(error) => {
-            eprintln!("install-moved-rows: {error}");
+            cortexkit_cli_output::errln!("install-moved-rows: {error}");
             2
         }
     }

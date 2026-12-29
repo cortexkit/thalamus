@@ -4,6 +4,9 @@ use subc_protocol::manifest::{
     build_provenance_from_source, BuildGitShaSource, GitTreeState, ManifestProvenance,
 };
 
+// The conformance probe builds the shipping entry point against this library.
+pub use cortexkit_cli_output as output;
+
 /// One flag a usage lists, with its one-line description.
 #[derive(Debug, Clone, Copy)]
 pub struct HelpOption {

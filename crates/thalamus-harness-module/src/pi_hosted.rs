@@ -685,17 +685,19 @@ fn parse(args: Vec<OsString>) -> Result<Action, String> {
 
 /// Run the subcommand; answers the process exit code.
 pub fn run(args: Vec<OsString>) -> i32 {
+    use cortexkit_cli_output::{errln, outln, write_all};
+
     if let Some(first) = args.first().and_then(|arg| arg.to_str()) {
         if crate::cli::is_subcommand(SUBCOMMAND, first) && crate::cli::contains_help(&args[1..]) {
             if let Some(usage) = crate::cli::subcommand_usage(SUBCOMMAND, first) {
-                println!("{usage}");
+                outln!("{usage}");
                 return 0;
             }
         }
     }
     if crate::cli::contains_help(&args) {
         if let Some(usage) = crate::cli::command_usage(SUBCOMMAND) {
-            println!("{usage}");
+            outln!("{usage}");
             return 0;
         }
     }
@@ -723,27 +725,33 @@ pub fn run(args: Vec<OsString>) -> i32 {
         Action::List { data } => {
             let (records, problems) = read_records(&folder(&data));
             for problem in problems {
-                eprintln!("pi-head: {problem}");
+                errln!("pi-head: {problem}");
             }
             for name in released::saved(&folder(&data), &records) {
-                eprintln!("pi-head: {}", released::hint(&name));
+                errln!("pi-head: {}", released::hint(&name));
             }
-            Ok(records
+            let lines = records
                 .values()
-                .map(|record| serde_json::to_string(record).unwrap_or_default())
-                .collect::<Vec<_>>()
-                .join("\n"))
+                .map(serde_json::to_string)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| format!("couldn't encode the head list: {error}"))?
+                .join("\n");
+            if !lines.is_empty() {
+                write_all(format!("{lines}\n").as_bytes())
+                    .map_err(|error| format!("couldn't write the head list: {error}"))?;
+            }
+            Ok(String::new())
         }
     });
     match result {
         Ok(out) => {
             if !out.is_empty() {
-                println!("{out}");
+                outln!("{out}");
             }
             0
         }
         Err(error) => {
-            eprintln!("pi-head: {error}");
+            errln!("pi-head: {error}");
             2
         }
     }

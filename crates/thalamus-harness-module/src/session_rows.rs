@@ -304,28 +304,34 @@ fn file_rows(
 }
 
 pub fn run(args: Vec<OsString>) -> i32 {
+    use cortexkit_cli_output::{errln, outln};
+    use std::io::Write;
+
     if crate::cli::contains_help(&args) {
         if let Some(usage) = crate::cli::command_usage(SUBCOMMAND) {
-            println!("{usage}");
+            outln!("{usage}");
             return 0;
         }
     }
     let args = match parse(args) {
         Ok(args) => args,
         Err(error) => {
-            eprintln!("session-rows: {error}");
+            errln!("session-rows: {error}");
             return 2;
         }
     };
-    match read(&args) {
-        Ok(lines) => {
-            for line in lines {
-                println!("{line}");
-            }
-            0
+    let result = read(&args).and_then(|lines| {
+        let mut out = std::io::stdout().lock();
+        for line in lines {
+            out.write_all(format!("{line}\n").as_bytes())
+                .map_err(|error| error.to_string())?;
         }
+        out.flush().map_err(|error| error.to_string())
+    });
+    match result {
+        Ok(()) => 0,
         Err(error) => {
-            eprintln!("session-rows: {error}");
+            errln!("session-rows: {error}");
             1
         }
     }

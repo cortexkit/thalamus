@@ -283,6 +283,67 @@ fn an_install_ends_with_the_version_and_zero() {
     assert!(output.stderr.is_empty());
 }
 
+#[cfg(unix)]
+#[test]
+fn install_with_an_already_closed_json_reader_follows_the_install_to_completion() {
+    let folder = super::scratch::scratch("harness-install-closed-reader");
+    let daemon = daemon(
+        &folder,
+        vec![
+            installed(json!({"state": "installing", "received_bytes": 0})),
+            status(ready()),
+        ],
+    );
+    daemon.answer.send(()).unwrap();
+    let output = Command::new(second_name(&folder))
+        .env_clear()
+        .args(["install", "claude-code", "--json", "--subc"])
+        .arg(&daemon.connection)
+        .stdin(Stdio::null())
+        .stdout(super::closed_reader())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(
+        *daemon.methods.lock().unwrap(),
+        ["harness.install", "harness.status"]
+    );
+    let error = text(&output.stderr);
+    assert!(
+        error.contains("completed, but couldn't write the JSON output"),
+        "{error}"
+    );
+    assert!(!error.contains("panicked"), "{error}");
+}
+
+#[cfg(unix)]
+#[test]
+fn install_with_an_already_closed_report_reader_keeps_the_install_result() {
+    let folder = super::scratch::scratch("harness-install-closed-report");
+    let daemon = daemon(
+        &folder,
+        vec![
+            installed(json!({"state": "installing", "received_bytes": 0})),
+            status(ready()),
+        ],
+    );
+    daemon.answer.send(()).unwrap();
+    let output = Command::new(second_name(&folder))
+        .env_clear()
+        .args(["install", "claude-code", "--subc"])
+        .arg(&daemon.connection)
+        .stdin(Stdio::null())
+        .stdout(super::closed_reader())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(
+        *daemon.methods.lock().unwrap(),
+        ["harness.install", "harness.status"]
+    );
+    assert!(output.stderr.is_empty(), "{output:?}");
+}
+
 #[test]
 fn a_refused_confirmation_is_a_sentence_and_one() {
     let (output, methods) = run(&["install", "claude-code"], vec![nobody_to_ask()]);

@@ -1,7 +1,10 @@
 #![forbid(unsafe_code)]
 
 use thalamus_harness_module::{
-    cli::{parse, top_usage, Command},
+    cli::{
+        output::{outln, write_all},
+        parse, top_usage, Command,
+    },
     wire, Error,
 };
 
@@ -29,13 +32,15 @@ fn run(args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), Error> {
     // Parse the entire argument list before even creating the runtime: an unknown
     // flag must not consume the inherited nonce or touch the daemon's files.
     match parse(args)? {
-        Command::Version => println!("{}", thalamus_harness_module::cli::version()),
+        Command::Version => outln!("{}", thalamus_harness_module::cli::version()),
         Command::MigrationChains => {
-            println!("{}", thalamus_harness_module::cli::migration_chains())
+            write_all(format!("{}\n", thalamus_harness_module::cli::migration_chains()).as_bytes())?
         }
-        Command::Manifest => println!("{}", thalamus_harness_module::cli::printed_manifest()?),
-        Command::Causes => print!("{}", include_str!("../causes/thalamus-harness.json")),
-        Command::Help => println!("{}", top_usage()),
+        Command::Manifest => write_all(
+            format!("{}\n", thalamus_harness_module::cli::printed_manifest()?).as_bytes(),
+        )?,
+        Command::Causes => write_all(include_bytes!("../causes/thalamus-harness.json"))?,
+        Command::Help => outln!("{}", top_usage()),
         Command::RestoreInstall(args) => {
             std::process::exit(thalamus_harness_module::restore_install::run(args))
         }

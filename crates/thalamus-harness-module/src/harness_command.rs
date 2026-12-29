@@ -193,27 +193,43 @@ fn handshake(args: &[OsString]) -> Option<&'static str> {
 /// Run the command and answer its exit code: 0 when it did what was asked, 1 when it
 /// didn't, 2 for wrong arguments.
 pub fn run(args: Vec<OsString>) -> i32 {
+    use cortexkit_cli_output::{errln, outln, write_all, Report};
+
     if let Some(headline) = handshake(&args) {
-        println!("{headline}");
-        return 0;
+        return match write_all(format!("{headline}\n").as_bytes()) {
+            Ok(()) => 0,
+            Err(error) => {
+                errln!("{SUBCOMMAND}: couldn't write the command identity: {error}");
+                1
+            }
+        };
     }
     if let Some(usage) = help(&args) {
-        println!("{}", spoken(&usage));
+        outln!("{}", spoken(&usage));
         return 0;
     }
     let args = match parse(args) {
         Ok(args) => args,
         Err(error) => {
-            eprintln!("{error}\n{}", spoken(&crate::cli::try_help(SUBCOMMAND)));
+            errln!("{error}\n{}", spoken(&crate::cli::try_help(SUBCOMMAND)));
             return 2;
         }
     };
-    let (mut out, mut err) = (io::stdout(), io::stderr());
+    let (mut stdout, mut err) = (io::stdout(), io::stderr());
+    let terminal = stdout.is_terminal();
+    let mut report;
+    let out: &mut dyn io::Write = if args.json {
+        &mut stdout
+    } else {
+        report = Report::new(stdout);
+        &mut report
+    };
     let mut screen = Screen {
-        terminal: out.is_terminal(),
-        out: &mut out,
+        terminal,
+        out,
         err: &mut err,
         json: args.json,
+        output_error: None,
         unattended: !io::stdin().is_terminal(),
     };
     let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -226,7 +242,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
             return 1;
         }
     };
-    runtime.block_on(async {
+    let status = runtime.block_on(async {
         let named = args.connection.as_deref();
         let Ok(found) = connection_file::discover_reachable(named) else {
             return flow::no_service(named, &mut screen);
@@ -244,7 +260,8 @@ pub fn run(args: Vec<OsString>) -> i32 {
             }
             Action::Remove(harness) => flow::remove(&module, harness, &mut screen).await,
         }
-    })
+    });
+    screen.output_status(status)
 }
 
 /// Ends when the person presses Ctrl-C.
