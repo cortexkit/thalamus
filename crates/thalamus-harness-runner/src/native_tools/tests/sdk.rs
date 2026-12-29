@@ -25,6 +25,15 @@ pub async fn opened_with<F>(
 where
     F: std::future::Future<Output = OpenedRoute>,
 {
+    open_with_client(|provider| open(provider)).await
+}
+
+pub(super) async fn open_with_client<F>(
+    open: impl FnOnce(Arc<SubcProvider>) -> F,
+) -> (OpenedRoute, TcpStream, Value, tempfile::TempDir)
+where
+    F: std::future::Future<Output = OpenedRoute>,
+{
     let dir = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let info = ConnectionInfo {

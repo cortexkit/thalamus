@@ -733,6 +733,18 @@ the log line `a tool call's wait for its provider ended` with the provider, the 
 milliseconds waited, how it ended, and the code, state, `expected_back` and reason of the
 last refusal.
 
+### Waiting for a running tool
+
+When a provider advertises `call-keepalive/v1` and the runner opts in on the route,
+the provider reports progress at least every 30 seconds. Only progress on the call
+itself counts. After 90 seconds of silence the runner cancels the request and reports
+`outcome_unknown`. It never repeats a call on that evidence.
+
+For a tool without a declared reply limit, the hard limit is 24 hours with this
+agreement and two minutes without it. Progress never extends an explicit limit or
+a side question's deadline. If the provider replies that it has kept the call to
+finish later, this wait ends. The separate rules for late results then apply.
+
 ### Plan changes (`session_change`)
 
 The owner changes a session's plan with `session.refresh {plan, policy, generation}`.

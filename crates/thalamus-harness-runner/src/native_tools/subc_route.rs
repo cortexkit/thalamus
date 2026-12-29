@@ -3,7 +3,8 @@
 //! because abandoning a local future alone would leave its command running.
 use super::*;
 use cortexkit_role_tool_provider::{
-    CALL_YIELD_V1, HELD_RELEASE_V1, HELD_REPLY_V1, TOOL_RESULT_V1_CAPABILITY,
+    CALL_KEEPALIVE_CAPABILITY, CALL_YIELD_V1, HELD_RELEASE_V1, HELD_REPLY_V1,
+    TOOL_RESULT_V1_CAPABILITY,
 };
 use std::{path::Path, sync::atomic::Ordering};
 use subc_client_rs::{CatalogEntry, CatalogState};
@@ -137,6 +138,32 @@ fn spawn_identity(row: &Value) -> Option<(&str, u64)> {
 }
 
 impl CatalogCache {
+    fn keepalive(&self, generation: u64, module_id: &str) -> bool {
+        let Ok(slot) = self.watched.try_lock() else {
+            return false;
+        };
+        let Some(watch) = slot
+            .as_ref()
+            .filter(|watch| watch.generation == generation && watch.watched.has_changed().is_ok())
+        else {
+            return false;
+        };
+        let snapshot = watch.watched.borrow();
+        let Some(Ok(catalog)) = snapshot.as_ref() else {
+            return false;
+        };
+        catalog["modules"].as_array().is_some_and(|rows| {
+            rows.iter().any(|row| {
+                row["module_id"] == module_id
+                    && row["capabilities"]["provides"]
+                        .as_array()
+                        .is_some_and(|names| {
+                            names.iter().any(|name| name == CALL_KEEPALIVE_CAPABILITY)
+                        })
+            })
+        })
+    }
+
     pub(super) fn tool_provider_listed(&self, generation: u64, module_id: &str) -> Option<bool> {
         // An idle feed must not wait for discovery or use a listing from a closed watch.
         let slot = self.watched.try_lock().ok()?;
@@ -349,6 +376,7 @@ struct Transport {
     /// Requests on this route that haven't settled yet ([`InFlight`]).
     in_flight: Arc<std::sync::atomic::AtomicUsize>,
     tool_result_v1: bool,
+    call_keepalive: bool,
 }
 
 /// Counts one request on a route while it waits for its answer. A route's connection
@@ -418,6 +446,9 @@ impl Route for Transport {
     fn declares_tool_result_v1(&self) -> bool {
         self.tool_result_v1
     }
+    fn call_keepalive(&self) -> bool {
+        self.call_keepalive
+    }
     async fn request_model_tool(
         &self,
         body: Value,
@@ -486,20 +517,42 @@ impl Transport {
         let handle = self.handle;
         let body = serde_json::to_vec(&body).map_err(|_| Outcome::unavailable())?;
         let (answer, waiting) = oneshot::channel();
+        let progress = tool && self.call_keepalive;
         tokio::spawn(async move {
-            let (cancel, reply) = consumer.request_cancellable(
-                &handle,
-                body,
-                subc_client_rs::CallOptions {
-                    timeout: budget,
-                    ..Default::default()
+            // The caller enforces the hard deadline. Keep the request
+            // registered long enough to send CANCEL when the deadline expires.
+            let options = subc_client_rs::CallOptions {
+                timeout: if tool {
+                    budget + Duration::from_secs(2)
+                } else {
+                    budget
                 },
-            );
+                ..Default::default()
+            };
+            if progress {
+                let (cancel, frames, reply) =
+                    consumer.request_cancellable_with_progress(&handle, body, false, options);
+                tokio::pin!(reply);
+                let received = tokio::select! {
+                    biased;
+                    result = &mut reply => Some(result),
+                    _ = progress::silence(frames) => None,
+                    _ = cancellation => None,
+                };
+                let stop = received.is_none();
+                let _ = answer
+                    .send(received.map(|result| result.map(subc_client_rs::CallReply::into_body)));
+                if stop {
+                    let _ = timeout(Duration::from_secs(2), cancel.cancel()).await;
+                }
+                return;
+            }
+            let (cancel, reply) = consumer.request_cancellable(&handle, body, options);
             tokio::pin!(reply);
             tokio::select! {
                 result = &mut reply => {
                     let deadline = result.as_ref().err().is_some_and(|error| error.outcome_cause() == Some(subc_client_rs::consumer::OutcomeUnknownCause::Deadline));
-                    let _ = answer.send(result);
+                    let _ = answer.send(Some(result));
                     if deadline {
                         cancel.cancel().await;
                     }
@@ -518,6 +571,12 @@ impl Transport {
             }
         })?;
         cancel_on_drop.0.take();
+        let Some(result) = result else {
+            return Err(Outcome::unknown(
+                "deadline_exceeded",
+                json!({"cause":"deadline"}),
+            ));
+        };
         if result.as_ref().err().is_some_and(|error| {
             error.outcome_cause() == Some(subc_client_rs::consumer::OutcomeUnknownCause::RouteEnded)
         }) {
@@ -611,8 +670,10 @@ pub(super) const RELEASE_CAPABILITIES: &[&str] = &[
 ];
 pub(super) const FORK_CAPABILITIES: &[&str] = &[TOOL_RESULT_V1_CAPABILITY];
 
+mod progress;
+
 pub(super) async fn open(
-    connection: &Path,
+    provider: &SubcProvider,
     module_id: &str,
     bind: Option<&BindIdentity>,
     scope: Option<&crate::management::SessionScope>,
@@ -623,7 +684,7 @@ pub(super) async fn open(
     let open_by = tokio::time::Instant::now() + Duration::from_millis(DISCOVERY_MS);
     let result = tokio::time::timeout_at(open_by, async {
         let consumer = Arc::new(
-            subc_client_rs::SubcConsumer::connect(connection, Default::default())
+            subc_client_rs::SubcConsumer::connect(&provider.connection_file, Default::default())
                 .await
                 .map_err(|_| Outcome::unavailable_for(module_id))?,
         );
@@ -644,6 +705,15 @@ pub(super) async fn open(
                 .with_consumer_capability(capability)
                 .expect("static tool capability");
         }
+        let generation = provider.upgrade.generation();
+        let keepalive = consumer_capabilities != RELEASE_CAPABILITIES
+            && provider.upgrade.catalog.keepalive(generation, module_id)
+            && !provider.upgrade.cut_off(generation);
+        if keepalive {
+            options = options
+                .with_consumer_capability(CALL_KEEPALIVE_CAPABILITY)
+                .expect("static tool capability");
+        }
         let handle = consumer
             .open_route_scoped(
                 RouteTarget::ToolProvider {
@@ -661,6 +731,7 @@ pub(super) async fn open(
             module_id.to_owned(),
             scope.epoch,
             consumer_capabilities.contains(&TOOL_RESULT_V1_CAPABILITY),
+            keepalive,
         )
     })
     .await
@@ -727,6 +798,7 @@ fn start(
     module_id: String,
     scope_epoch: u64,
     tool_result_v1: bool,
+    call_keepalive: bool,
 ) -> Result<OpenedRoute, Outcome> {
     let mut events = consumer.push_events(&handle).map_err(call_failure)?;
     let (tx, pushes) = mpsc::channel(64);
@@ -760,6 +832,7 @@ fn start(
     Ok(OpenedRoute {
         route: Arc::new(Transport {
             tool_result_v1,
+            call_keepalive,
             module_id,
             scope_epoch,
             consumer,
@@ -774,6 +847,21 @@ fn start(
 #[cfg(test)]
 mod open_failure_tests {
     use super::*;
+
+    #[test]
+    fn keepalive_requires_a_current_provider_declaration() {
+        let catalog = CatalogCache::default();
+        let watch = catalog.watch_for_test();
+        assert!(!catalog.keepalive(0, "tools"));
+        watch.send_replace(Some(Ok(json!({"modules":[{
+            "module_id":"tools", "capabilities":{"provides":[CALL_KEEPALIVE_CAPABILITY]}
+        }]}))));
+        assert!(catalog.keepalive(0, "tools"));
+        assert!(!catalog.keepalive(1, "tools"));
+        assert!(!catalog.keepalive(0, "other"));
+        drop(watch);
+        assert!(!catalog.keepalive(0, "tools"));
+    }
 
     #[test]
     fn an_open_refusal_keeps_the_daemon_code_and_detail_and_the_old_outcome() {

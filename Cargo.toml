@@ -72,9 +72,9 @@ repository = "https://github.com/cortexkit/thalamus"
 # tree hash at the old and new revs rather than the full tree, since the consumed
 # code can be identical while docs differ.
 #
-subc-protocol = "=0.40.25"
-subc-transport = "=0.20.4"
-subc-client-rs = "=0.52.43"
+subc-protocol = "=0.40.26"
+subc-transport = "=0.20.5"
+subc-client-rs = "=0.52.44"
 subc-config = "=0.2.19"
 subc-jsonc = "=0.1.8"
 subc-os = "=0.1.100"
@@ -205,8 +205,8 @@ rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", 
 # before the containment change is placed.
 [workspace.metadata.subc-test-daemon]
 repository = "cortexkit/subconscious"
-rev = "07bca28a586e4c661d7577992eefa93d25366127"
-subc-daemon = "0.82.0"
+rev = "af0d4d883aa106f87f05e2a5f20c694606fb4bb9"
+subc-daemon = "0.82.1"
 
 # The production build this line's first card (a staged executable/configuration
 # deployment) rolls back to. Update when production moves; the ancestry boundary,

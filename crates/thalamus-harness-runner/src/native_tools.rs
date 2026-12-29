@@ -4,7 +4,9 @@ use crate::tool_result;
 use async_trait::async_trait;
 use cortexkit_role_llm_runner::tool_routes::{ToolRoute, ToolRoutes};
 use cortexkit_role_tool_provider::{
-    catalog::{check_reply, reply_deadline_ms, CatalogAnswer, CatalogRequest, CatalogTool},
+    catalog::{
+        check_reply, reply_deadline_ms_with_keepalive, CatalogAnswer, CatalogRequest, CatalogTool,
+    },
     errors::{is_transient, withdraw_retry_delay_ms, WITHDRAW_PENDING},
     result::ResultFormat,
     withdraw::{CompletedResult, StartedOutcome, WithdrawAnswer, WithdrawArguments},
@@ -271,6 +273,10 @@ pub trait Route: Send + Sync {
     }
     /// Whether this route was opened with the `tool-result/v1` consumer capability.
     fn declares_tool_result_v1(&self) -> bool {
+        false
+    }
+    /// The provider and runner both opted into progress and cancellation on this route.
+    fn call_keepalive(&self) -> bool {
         false
     }
     /// Execute a tool for a model. The answer still has to pass the result's hooks and the
@@ -632,8 +638,7 @@ impl SubcProvider {
                 .scopes
                 .open(scope, epoch_refused, |scope| async move {
                     let scope = scope.as_ref();
-                    subc_route::open(&self.connection_file, module_id, bind, scope, capabilities)
-                        .await
+                    subc_route::open(self, module_id, bind, scope, capabilities).await
                 })
         };
         if !self.upgrade.ready().await {
@@ -3848,9 +3853,12 @@ impl OwnerLane {
             .map_err(RouteOpenError::withdraw_outcome)
     }
     fn deadline(tool: &CatalogTool, args: &Value) -> u64 {
+        Self::reply_limit(tool, args, false)
+    }
+    fn reply_limit(tool: &CatalogTool, args: &Value, keepalive: bool) -> u64 {
         // reply_deadline_ms takes the greater of its result and the fallback.
         // Pass zero for declared tools so a short deadline is not extended.
-        reply_deadline_ms(
+        reply_deadline_ms_with_keepalive(
             tool.reply.as_ref(),
             args,
             if tool.reply.is_some() {
@@ -3858,6 +3866,7 @@ impl OwnerLane {
             } else {
                 UNDECLARED_REPLY_MS
             },
+            keepalive,
         )
     }
     /// The lane's route to this module, opened on demand and reused across tool calls.
@@ -4092,7 +4101,14 @@ impl OwnerLane {
             Outcome::Cancelled.into()
         } else {
             let pin = tool.schema_pin().encode().expect("validated frozen pin");
-            let deadline = tokio::time::Instant::now() + budget;
+            // Discovery and recovery keep the ordinary budget. Only a live
+            // provider request with its own progress stream can wait longer.
+            let started = tokio::time::Instant::now();
+            let limit = |route: &dyn Route| {
+                started
+                    + Duration::from_millis(Self::reply_limit(tool, &args, route.call_keepalive()))
+            };
+            let mut deadline = limit(route.as_ref());
             let mut policy = Policy::with(
                 Format::at_dispatch(route.as_ref(), tool.result_format.as_ref()),
                 identity.cut.on_route(&self.bind.identity),
@@ -4198,6 +4214,12 @@ impl OwnerLane {
                 };
                 match reopened {
                     Some(Ok(open)) if tokio::time::Instant::now() < deadline => {
+                        // A replacement may not support keepalives. Never start
+                        // a fresh clock or dispatch after its budget expired.
+                        deadline = deadline.min(limit(open.as_ref()));
+                        if tokio::time::Instant::now() >= deadline {
+                            break original;
+                        }
                         if !proved && open.scope_epoch() != route.scope_epoch() {
                             // The old route may have sent the call. A retry in a different
                             // epoch would leave two possible dispatch identities for this key.

@@ -52,6 +52,12 @@ const ASK_LATE_AGAIN: Duration = Duration::from_secs(5);
 const OUTCOME_COMMIT_RETRY: Duration = Duration::from_millis(250);
 const OUTCOME_COMMIT_ATTEMPTS: usize = 3;
 
+/// A live call can outlast the deadline saved for recovery. Give `write_outcome`
+/// time for its two retries without extending a shutdown or repeating the call.
+fn live_write_deadline(deadline: Instant) -> Instant {
+    deadline.max(Instant::now() + OUTCOME_COMMIT_RETRY * OUTCOME_COMMIT_ATTEMPTS as u32)
+}
+
 async fn write_outcome<T>(
     key: &str,
     deadline: Instant,
@@ -378,30 +384,34 @@ impl CallLog for RecordLog {
 
     async fn withdrawal(&self, answer: &Value, outcome: Option<&Intake>) {
         let body = outcome.map(Intake::recorded);
-        write_outcome(&self.key, self.deadline + WITHDRAW_GRACE, || {
-            if let Some(body) = &body {
-                self.runner.settle_withdrawal(
-                    &self.reference,
-                    &self.key,
-                    &self.incarnation,
-                    self.dispatches,
-                    answer,
-                    CallAnswer {
-                        outcome: body,
-                        cut: outcome.and_then(|intake| intake.cut),
-                        hooked: outcome.and_then(|intake| intake.hooked.as_ref()),
-                    },
-                )
-            } else {
-                self.runner.record_withdrawal(
-                    &self.reference,
-                    &self.key,
-                    &self.incarnation,
-                    self.dispatches,
-                    answer,
-                )
-            }
-        })
+        write_outcome(
+            &self.key,
+            live_write_deadline(self.deadline + WITHDRAW_GRACE),
+            || {
+                if let Some(body) = &body {
+                    self.runner.settle_withdrawal(
+                        &self.reference,
+                        &self.key,
+                        &self.incarnation,
+                        self.dispatches,
+                        answer,
+                        CallAnswer {
+                            outcome: body,
+                            cut: outcome.and_then(|intake| intake.cut),
+                            hooked: outcome.and_then(|intake| intake.hooked.as_ref()),
+                        },
+                    )
+                } else {
+                    self.runner.record_withdrawal(
+                        &self.reference,
+                        &self.key,
+                        &self.incarnation,
+                        self.dispatches,
+                        answer,
+                    )
+                }
+            },
+        )
         .await;
     }
 
@@ -423,7 +433,7 @@ impl CallLog for RecordLog {
 
     async fn yielded(&self, call: &HandedBack, intake: &Intake) -> Option<NoticeDone> {
         let outcome = intake.recorded();
-        match write_outcome(&self.key, self.deadline, || {
+        match write_outcome(&self.key, live_write_deadline(self.deadline), || {
             self.runner.settle_yielded_answer(
                 &self.reference,
                 &self.key,
@@ -1407,20 +1417,24 @@ impl HeadTools {
             } else {
                 Runner::settle_tool_answer
             };
-            let committed = write_outcome(&sent.key, publish_by.unwrap_or(sent.deadline), || {
-                settle(
-                    &runner,
-                    &sent.reference,
-                    &sent.key,
-                    &sent.incarnation,
-                    sent.dispatches,
-                    CallAnswer {
-                        outcome: &outcome,
-                        cut,
-                        hooked: intake.hooked.as_ref(),
-                    },
-                )
-            })
+            let committed = write_outcome(
+                &sent.key,
+                publish_by.unwrap_or_else(|| live_write_deadline(sent.deadline)),
+                || {
+                    settle(
+                        &runner,
+                        &sent.reference,
+                        &sent.key,
+                        &sent.incarnation,
+                        sent.dispatches,
+                        CallAnswer {
+                            outcome: &outcome,
+                            cut,
+                            hooked: intake.hooked.as_ref(),
+                        },
+                    )
+                },
+            )
             .await;
             if sent.hooks.any() {
                 if let Ok(Some(record)) = runner.tool_call_record(&sent.reference, &sent.key) {
