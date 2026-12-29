@@ -22,7 +22,7 @@ runner-crash-hooks = []
 test-seams = ["dep:rustix", "dep:tracing-subscriber"]
 
 [dependencies]
-broca-protocol = { git = "https://github.com/cortexkit/broca.git", rev = "6909d6ea35af8fe1bc9afa6f2148c37898540ccb" }
+broca-protocol = { git = "https://github.com/cortexkit/broca.git", rev = "49c5855c2666e99b0d8d4585b0fee4e6dcddd79c" }
 cortexkit-causes = "=0.1.2"
 cortexkit-role-agent-data = { workspace = true }
 cortexkit-role-compaction = { workspace = true }
@@ -45,7 +45,7 @@ cortexkit-role-step-transform-provider = { workspace = true }
 cortexkit-paths = { workspace = true }
 # Inline events retain the content digest required by routing's durable reader.
 cortexkit-bus-client = "0.7"
-cortexkit-bus-naming = "=0.5.29"
+cortexkit-bus-naming = "=0.5.33"
 cortexkit-bus-nats = "=0.5.9"
 async-nats = "=0.50.0"
 futures-util = "0.3"
@@ -89,7 +89,7 @@ rustix = { version = "1", features = ["time"], optional = true }
 libc = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-broca-owner-only = { git = "https://github.com/cortexkit/broca.git", rev = "6909d6ea35af8fe1bc9afa6f2148c37898540ccb" }
+broca-owner-only = { git = "https://github.com/cortexkit/broca.git", rev = "49c5855c2666e99b0d8d4585b0fee4e6dcddd79c" }
 
 [dev-dependencies]
 cortexkit-role-agent-data = { workspace = true, features = ["test-vectors"] }

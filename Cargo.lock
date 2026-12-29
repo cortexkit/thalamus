@@ -392,13 +392,13 @@ checksum = "dc0b364ead1874514c8c2855ab558056ebfeb775653e7ae45ff72f28f8f3166c"
 
 [[package]]
 name = "broca-memory-relief"
-version = "0.4.285"
-source = "git+https://github.com/cortexkit/broca.git?rev=6909d6ea35af8fe1bc9afa6f2148c37898540ccb#6909d6ea35af8fe1bc9afa6f2148c37898540ccb"
+version = "0.4.297"
+source = "git+https://github.com/cortexkit/broca.git?rev=49c5855c2666e99b0d8d4585b0fee4e6dcddd79c#49c5855c2666e99b0d8d4585b0fee4e6dcddd79c"
 
 [[package]]
 name = "broca-neutral"
-version = "0.4.285"
-source = "git+https://github.com/cortexkit/broca.git?rev=6909d6ea35af8fe1bc9afa6f2148c37898540ccb#6909d6ea35af8fe1bc9afa6f2148c37898540ccb"
+version = "0.4.297"
+source = "git+https://github.com/cortexkit/broca.git?rev=49c5855c2666e99b0d8d4585b0fee4e6dcddd79c#49c5855c2666e99b0d8d4585b0fee4e6dcddd79c"
 dependencies = [
  "base64 0.22.1",
  "broca-protocol",
@@ -415,8 +415,8 @@ dependencies = [
 
 [[package]]
 name = "broca-owner-only"
-version = "0.4.285"
-source = "git+https://github.com/cortexkit/broca.git?rev=6909d6ea35af8fe1bc9afa6f2148c37898540ccb#6909d6ea35af8fe1bc9afa6f2148c37898540ccb"
+version = "0.4.297"
+source = "git+https://github.com/cortexkit/broca.git?rev=49c5855c2666e99b0d8d4585b0fee4e6dcddd79c#49c5855c2666e99b0d8d4585b0fee4e6dcddd79c"
 dependencies = [
  "subc-os",
  "windows-sys 0.61.2",
@@ -424,8 +424,8 @@ dependencies = [
 
 [[package]]
 name = "broca-protocol"
-version = "0.4.285"
-source = "git+https://github.com/cortexkit/broca.git?rev=6909d6ea35af8fe1bc9afa6f2148c37898540ccb#6909d6ea35af8fe1bc9afa6f2148c37898540ccb"
+version = "0.4.297"
+source = "git+https://github.com/cortexkit/broca.git?rev=49c5855c2666e99b0d8d4585b0fee4e6dcddd79c#49c5855c2666e99b0d8d4585b0fee4e6dcddd79c"
 dependencies = [
  "cortexkit-anthropic-policy",
  "cortexkit-bus-naming",
@@ -444,8 +444,8 @@ dependencies = [
 
 [[package]]
 name = "broca-records"
-version = "0.4.285"
-source = "git+https://github.com/cortexkit/broca.git?rev=6909d6ea35af8fe1bc9afa6f2148c37898540ccb#6909d6ea35af8fe1bc9afa6f2148c37898540ccb"
+version = "0.4.297"
+source = "git+https://github.com/cortexkit/broca.git?rev=49c5855c2666e99b0d8d4585b0fee4e6dcddd79c#49c5855c2666e99b0d8d4585b0fee4e6dcddd79c"
 dependencies = [
  "broca-owner-only",
  "broca-protocol",
@@ -456,8 +456,8 @@ dependencies = [
 
 [[package]]
 name = "broca-session-store"
-version = "0.4.285"
-source = "git+https://github.com/cortexkit/broca.git?rev=6909d6ea35af8fe1bc9afa6f2148c37898540ccb#6909d6ea35af8fe1bc9afa6f2148c37898540ccb"
+version = "0.4.297"
+source = "git+https://github.com/cortexkit/broca.git?rev=49c5855c2666e99b0d8d4585b0fee4e6dcddd79c#49c5855c2666e99b0d8d4585b0fee4e6dcddd79c"
 dependencies = [
  "broca-memory-relief",
  "broca-owner-only",
@@ -710,9 +710,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-bus-naming"
-version = "0.5.29"
+version = "0.5.33"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d62b0288dc8c70d5f010dd38804fa6c04c4fa011cab7cb302f1c5aa464fbb118"
+checksum = "1f05d12332fe345d1b1cc8ecd7cf83dea765acdd4827897faf4ca0c95882a8b6"
 
 [[package]]
 name = "cortexkit-bus-nats"

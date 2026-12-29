@@ -475,14 +475,17 @@ fn notes_are_placed_as_the_gateway_places_them_on_any_request() {
     let notes = [
         Note {
             after: "u0".into(),
+            request_after: None,
             texts: vec!["plan changed".into()],
         },
         Note {
             after: "u1".into(),
+            request_after: None,
             texts: vec!["also".into()],
         },
         Note {
             after: "gone".into(),
+            request_after: None,
             texts: vec!["lost".into()],
         },
     ];
@@ -531,6 +534,7 @@ fn a_plan_note_before_another_prompt_ends_its_own_message() {
     let mut out = outs(&raw, &[Some("u0"), Some("u1"), Some("msg_a")]);
     let notes = [Note {
         after: "u0".into(),
+        request_after: None,
         texts: vec!["plan changed".into()],
     }];
     let (missing, unplaced) = place_notes(&mut out, &notes, &[]).unwrap();

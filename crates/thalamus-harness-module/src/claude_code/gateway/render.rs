@@ -56,7 +56,11 @@ pub const PLAN_TEXT_MISSING: &str = "plan_text_missing";
 /// texts in order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Note {
+    /// History ID for the view renderer and for reporting a missing note.
     pub after: String,
+    /// Only the raw request renderer counts repeats anew after compaction.
+    /// A note from before the marker cannot follow a later identical prompt.
+    pub request_after: Option<String>,
     pub texts: Vec<String>,
 }
 
@@ -235,7 +239,9 @@ pub(super) fn render(
             for note in &rendering.notes {
                 let found = ids
                     .iter()
-                    .position(|(id, role)| id.as_str() == note.after && role.as_str() == "user")
+                    .position(|(id, role)| {
+                        Some(id) == note.request_after.as_ref() && role == "user"
+                    })
                     .filter(|at| *at < messages.len());
                 match found {
                     Some(at) => follow(&mut placed, at, note.texts.iter().map(String::as_str)),
@@ -1467,6 +1473,7 @@ mod tests {
         );
         let note = Note {
             after: id(&prompt),
+            request_after: Some(id(&prompt)),
             texts: vec!["The plan changed.".into(), "Tool x was removed.".into()],
         };
         let (out, missing) = rendered(&body, &rendering(LAUNCH, vec![note])).unwrap();
@@ -1500,6 +1507,7 @@ mod tests {
             );
             let note = Note {
                 after: id(&prompt),
+                request_after: Some(id(&prompt)),
                 texts: vec!["n".into()],
             };
             let (out, _) = rendered(&body, &rendering(LAUNCH, vec![note])).unwrap();
@@ -1519,6 +1527,7 @@ mod tests {
         let body = format!(r#"{{"system":{launch},"messages":[{first},{second},{answer}]}}"#);
         let note = Note {
             after: id(&first),
+            request_after: Some(id(&first)),
             texts: vec!["n".into()],
         };
         let (out, _) = rendered(&body, &rendering(LAUNCH, vec![note])).unwrap();
@@ -1550,6 +1559,7 @@ mod tests {
         let launch = serde_json::to_string(LAUNCH).unwrap();
         let note = Note {
             after: id(&second),
+            request_after: Some(id(&second)),
             texts: vec!["n1".into(), "n2".into()],
         };
         let body = format!(r#"{{"system":{launch},"messages":[{}]}}"#, list(&messages));
@@ -1580,6 +1590,28 @@ mod tests {
         super::super::outbound::check(out.as_bytes()).unwrap();
     }
 
+    #[test]
+    fn a_note_before_a_marker_cannot_follow_the_same_prompt_after_it() {
+        let plain = json!({"role":"user","content":"same"});
+        let body = json!({"system": LAUNCH, "messages": [plain]}).to_string();
+        let notes = vec![
+            Note {
+                after: id(&plain),
+                request_after: None,
+                texts: vec!["earlier note".into()],
+            },
+            Note {
+                after: format!("{}.1", id(&plain)),
+                request_after: Some(id(&plain)),
+                texts: vec!["later note".into()],
+            },
+        ];
+        let (out, missing) = rendered(&body, &rendering(LAUNCH, notes)).unwrap();
+        assert_eq!(missing, [id(&plain)]);
+        assert!(!out.contains("earlier note"));
+        assert!(out.contains("later note"));
+    }
+
     /// A note names its message by entry id: the content hash Claude Code's journal
     /// gives it, cache markers aside, with `.<n>` for the n-th repeat of an identical
     /// earlier message. A note whose message the request doesn't carry is left out and
@@ -1595,10 +1627,12 @@ mod tests {
         let notes = vec![
             Note {
                 after: format!("{}.1", id(&plain)),
+                request_after: Some(format!("{}.1", id(&plain))),
                 texts: vec!["second".into()],
             },
             Note {
                 after: "gone".into(),
+                request_after: Some("gone".into()),
                 texts: vec!["lost".into()],
             },
         ];
@@ -1623,6 +1657,7 @@ mod tests {
             LAUNCH,
             vec![Note {
                 after: id(&first),
+                request_after: Some(id(&first)),
                 texts: vec![plain.into()],
             }],
         );
@@ -1638,6 +1673,7 @@ mod tests {
 
         rendering.notes.push(Note {
             after: id(&second),
+            request_after: Some(id(&second)),
             texts: vec![moved.into()],
         });
         let (after, missing) = rendered(&body, &rendering).unwrap();

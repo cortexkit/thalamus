@@ -325,6 +325,11 @@ fn display_facts(
             .map(|stamp| json!({"dialect": stamp.dialect, "catalog_digest": stamp.catalog_digest}));
         add(&mut served, "rich_ui", stamp);
         add(&mut served, "reply_method", facts.reply_method.as_deref());
+        add(
+            &mut served,
+            "turn_end_word",
+            facts.reply().turn_end_word.as_ref(),
+        );
         let model = broca_neutral::reply_model(&stored.message, facts);
         add(&mut served, "reply_model", model);
     }

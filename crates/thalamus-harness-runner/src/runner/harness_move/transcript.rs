@@ -252,6 +252,12 @@ pub struct Finished {
 /// that the row holds, when it holds more than one ([`Transcript::finish_placed`]).
 pub const MOVED_PIECES: &str = "movedPieces";
 
+/// A journal marked `journalScopedIds` disambiguates identical messages on
+/// separate visits to Claude Code. The request hash itself stays unchanged.
+pub fn journal_suffix(session: Uuid) -> String {
+    format!(".m{}", session.simple())
+}
+
 pub struct Transcript<'a, W> {
     out: W,
     hosts: &'a dyn MoveHosts,

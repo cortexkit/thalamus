@@ -1696,17 +1696,18 @@ impl ClaudeCodeHost {
     ) -> Landed {
         let deadline = Instant::now() + JOURNAL_WAIT;
         loop {
-            if runner.active_run_start(&session.reference).as_deref() == Some(prompt) {
+            let mid = session.journal.lock().await.request_user_mid(prompt);
+            if runner.active_run_start(&session.reference).as_deref() == Some(&mid) {
                 return Landed::Started;
             }
-            if Self::continues_turn(session, prompt).await {
+            if Self::continues_turn(session, &mid).await {
                 return Landed::Continues;
             }
             if Instant::now() >= deadline || session.closed.load(Ordering::SeqCst) {
                 return Landed::TimedOut;
             }
             self.sync(session).await;
-            if runner.active_run_start(&session.reference).as_deref() == Some(prompt) {
+            if runner.active_run_start(&session.reference).as_deref() == Some(&mid) {
                 return Landed::Started;
             }
             tokio::time::sleep(KEY_POLL).await;
@@ -1826,11 +1827,12 @@ impl ClaudeCodeHost {
                 }
             }
         };
+        let result = session.journal.lock().await.request_user_mid(&fresh.result);
         Some(crate::runner::request_rides::RequestCarrier {
             call_key: format!("{mid}/{}", fresh.tool_use),
             mid,
             part: fresh.part,
-            result: (fresh.result, fresh.result_part),
+            result: (result, fresh.result_part),
         })
     }
 

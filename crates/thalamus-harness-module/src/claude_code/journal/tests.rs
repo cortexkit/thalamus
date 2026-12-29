@@ -579,6 +579,118 @@ fn request(id: &str, base: Option<&str>, keep: usize, tail: &[&Value]) -> String
 }
 
 #[test]
+fn a_moved_answer_keeps_its_request_identity_and_times_when_the_next_request_appends_it() {
+    let ask = json!({"role":"user","content":[{"type":"text","text":"again"}]});
+    let same = json!({"role":"assistant","content":[{"type":"text","text":"same"}]});
+    let mut moved: Value = serde_json::from_str(&request("move", None, 0, &[&ask, &same])).unwrap();
+    moved["sessionId"] = json!(uuid::Uuid::from_u128(1));
+    moved["querySource"] = json!(MOVE_IN_REQUEST_SOURCE);
+    moved["movedAfterBorder"] = json!(true);
+    moved["journalScopedIds"] = json!(true);
+    let mut rows = vec![blob(&ask), blob(&same), moved.to_string()];
+    let dir = tempfile::tempdir().unwrap();
+    for (n, keep) in [(1, 2), (2, 3), (3, 5)] {
+        let id = format!("r{n}");
+        let base = if n == 1 {
+            "move".to_owned()
+        } else {
+            format!("r{}", n - 1)
+        };
+        let mut req: Value = serde_json::from_str(&request(
+            &id,
+            Some(&base),
+            keep,
+            &if n == 1 {
+                vec![&ask]
+            } else {
+                vec![&same, &ask]
+            },
+        ))
+        .unwrap();
+        req["timestamp"] = json!(format!("2026-01-01T00:00:0{n}.000Z"));
+        rows.push(req.to_string());
+        rows.push(
+            json!({"type":"assistant", "requestRef":id,
+            "timestamp":format!("2026-01-01T00:00:0{n}.125Z"),
+            "message":{"id":format!("msg_{n}"),"role":"assistant","model":"model",
+                "stop_reason":"end_turn","content":same["content"]}})
+            .to_string(),
+        );
+        let journal = whole(&dir, &(rows.join("\n") + "\n"));
+        let entries = journal.entries(true).unwrap();
+        assert!(entries[1].mid.starts_with(&message_hash(&same)));
+        for i in 1..=n {
+            let mid = &entries[1 + 2 * i].mid;
+            assert_eq!(mid, &format!("msg_{i}"), "request {n}");
+            let timing = journal.entry_facts(mid).unwrap().step_timing.unwrap();
+            assert_eq!(timing.finished_at_ms - timing.started_at_ms, 125);
+        }
+    }
+    // A branch that replaces even the last prompt is not a continuation.
+    rows.push(request("branch", Some("r3"), 6, &[&same, &ask]));
+    let branch = whole(&dir, &(rows.join("\n") + "\n"));
+    assert!(branch.entries(false).unwrap()[6]
+        .mid
+        .starts_with(&message_hash(&same)));
+}
+
+#[test]
+fn identical_messages_on_two_visits_do_not_share_an_id() {
+    let message = json!({"role":"user","content":[{"type":"text","text":"ok"}]});
+    let hash = message_hash(&message);
+    let read = |visit: u128, scoped: bool| {
+        let dir = tempfile::tempdir().unwrap();
+        let mut first: Value = serde_json::from_str(&request("r1", None, 0, &[&message])).unwrap();
+        first["sessionId"] = json!(uuid::Uuid::from_u128(visit));
+        first["querySource"] = json!(MOVE_IN_REQUEST_SOURCE);
+        first["movedAfterBorder"] = json!(true);
+        if scoped {
+            first["journalScopedIds"] = json!(true);
+        }
+        let text = [
+            blob(&message),
+            first.to_string(),
+            request("r2", Some("r1"), 1, &[&message]),
+        ]
+        .join("\n")
+            + "\n";
+        let mut journal = whole(&dir, &text);
+        let entries = journal.entries(false).unwrap();
+        assert_eq!(entries.len(), 2);
+        let names = [&entries[0].mid, &entries[1].mid];
+        assert_ne!(names[0], names[1]);
+        let known = journal.known(false, &[hash.clone(), hash.clone()]).unwrap();
+        let sent = json!({"messages": [message, message]});
+        let prompt = crate::claude_code::gateway::turn_prompt(&sent).unwrap();
+        assert_eq!(journal.request_user_mid(&prompt), *names[1]);
+        assert_eq!(
+            journal.request_note_anchor(names[1]).as_ref(),
+            Some(&prompt)
+        );
+        assert_eq!(journal.request_user_mid(&hash), *names[0]);
+        for (i, name) in names.into_iter().enumerate() {
+            assert_eq!(known[i].as_ref().unwrap().mid, *name);
+            assert_eq!(
+                journal.history(false).unwrap().position_of_mid(name),
+                Some(i)
+            );
+            assert_eq!(journal.bodies(&[name]).unwrap()[name]["content"], "ok");
+        }
+        let mut reopened = Journal::new(dir.path().join("session.jsonl"));
+        reopened.refresh().unwrap();
+        assert_eq!(reopened.entries(false).unwrap(), entries);
+        entries.into_iter().map(|item| item.mid).collect::<Vec<_>>()
+    };
+    let first = read(1, true);
+    let second = read(2, true);
+    let legacy = read(3, false);
+    assert_eq!(legacy, [hash.clone(), format!("{hash}.1")]);
+    assert!(first
+        .iter()
+        .all(|id| !second.contains(id) && !legacy.contains(id)));
+}
+
+#[test]
 fn a_repeated_message_takes_its_place_in_the_id() {
     let ok = json!({"role": "user", "content": [{"type": "text", "text": "ok"}]});
     let done = json!({"role": "assistant", "content": [{"type": "text", "text": "Done."}]});

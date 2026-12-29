@@ -433,8 +433,9 @@ impl gateway::GatewaySessions for ClaudeCodeHost {
             return unavailable("no launch of the session's process is known");
         };
         let checks_us = lap();
-        let run_start = gateway::turn_prompt(request.sent).is_some();
-        if let Some(prompt) = gateway::turn_prompt(request.sent) {
+        let prompt = gateway::turn_prompt(request.sent);
+        let run_start = prompt.is_some();
+        if let Some(prompt) = prompt {
             match self
                 .run_start_plan(&runner, &session, request, &launched, &prompt)
                 .await
@@ -465,12 +466,20 @@ impl gateway::GatewaySessions for ClaudeCodeHost {
         // The text Claude Code sends for the plan: its own record of it, the session
         // file's prompt snapshot, once it wrote one, and before that what this launch
         // was given.
-        let (plan_text, plan_text_from) = {
+        let (notes, (plan_text, plan_text_from)) = {
             let journal = match session.refreshed_journal().await {
                 Ok(journal) => journal,
                 Err(error) => return unavailable(&error.to_string()),
             };
-            match journal.prompt_snapshot() {
+            let notes = notes
+                .into_iter()
+                .map(|note| Note {
+                    request_after: journal.request_note_anchor(&note.after),
+                    after: note.after,
+                    texts: note.texts,
+                })
+                .collect();
+            let plan = match journal.prompt_snapshot() {
                 None => (launched.system, "the launch's --system-prompt-file"),
                 Some(Some([text])) => (text.clone(), "the session file's prompt snapshot"),
                 Some(texts) => {
@@ -482,7 +491,8 @@ impl gateway::GatewaySessions for ClaudeCodeHost {
                         texts.map_or(0, <[String]>::len)
                     ));
                 }
-            }
+            };
+            (notes, plan)
         };
         let journal_us = lap();
         #[cfg(test)]
@@ -525,13 +535,7 @@ impl gateway::GatewaySessions for ClaudeCodeHost {
                 .unwrap_or_default()
                 .to_owned(),
             tools: definitions,
-            notes: notes
-                .into_iter()
-                .map(|note| Note {
-                    after: note.after,
-                    texts: note.texts,
-                })
-                .collect(),
+            notes,
             sends,
             answers,
             max_tokens: limits.max_output_tokens,

@@ -196,6 +196,11 @@ fn record_facts(ordinal: u64, tag_base: u64, run: &str) -> Record {
         send_id: (ordinal % 4 == 1).then(|| format!("send-{run}")),
         kept_notice: None,
         reply_method: None,
+        turn_end_word: match ordinal {
+            4 => Some("sent".into()),
+            8 => Some("".into()),
+            _ => None,
+        },
         imported_display: None,
         changed_by: Vec::new(),
     }))
@@ -599,6 +604,26 @@ async fn model_runners_part_is_read_from_a_folder_that_cant_be_written() {
     let reader = open_part(&data, &key(), &part).await.unwrap();
     let rows = reader.rows(1, 500).await.unwrap();
     assert_eq!(rows.len(), 156);
+    // The marker can carry a word, explicitly say that there was none, or
+    // be absent on a reply recorded before the marker was introduced.
+    for (index, word) in [(3, Some(json!("sent"))), (7, Some(json!(null))), (11, None)] {
+        let row = &rows[index];
+        let display = json!(display_row(row, None).unwrap());
+        let read = read_row(row, |_| true, MediaMode::Blocks, false)
+            .unwrap()
+            .unwrap();
+        let older = read_row(
+            row,
+            |name| name != "turn_end_word",
+            MediaMode::Blocks,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(display.get("turn_end_word"), word.as_ref());
+        assert_eq!(read.get("turn_end_word"), word.as_ref());
+        assert!(older.get("turn_end_word").is_none());
+    }
     let turn = &rows[4..8];
     let roles: Vec<_> = turn.iter().map(|row| &row.message["role"]).collect();
     assert_eq!(roles, ["user", "assistant", "tool", "assistant"]);

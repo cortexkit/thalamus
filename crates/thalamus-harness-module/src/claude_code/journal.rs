@@ -1163,6 +1163,22 @@ impl Journal {
         }
         if entry["querySource"] == MOVE_IN_REQUEST_SOURCE && entry["movedAfterBorder"] == true {
             self.moved_after_border = true;
+            if entry["journalScopedIds"] == true {
+                let Ok(session) = serde_json::from_value(entry["sessionId"].clone()) else {
+                    self.settled = Err(JournalError::Unresolved(
+                        "a translated request has no session id".into(),
+                    ));
+                    return;
+                };
+                let suffix = crate::runner::harness_move::transcript::journal_suffix(session);
+                if !self.index.journal_suffix.is_empty() && self.index.journal_suffix != suffix {
+                    self.settled = Err(JournalError::Unresolved(
+                        "the translated session id changed".into(),
+                    ));
+                    return;
+                }
+                self.index.journal_suffix = suffix;
+            }
         }
         let tail = tail.unwrap_or_default();
         if let Some(at) = timestamp_ms(entry) {
@@ -1180,6 +1196,27 @@ impl Journal {
                     .last_request()
                     .is_some_and(|last| last.id == base)
             });
+        // A translated answer has no provider ID. When a new answer says
+        // exactly the same thing, its own requestRef still identifies it if
+        // the next request keeps its whole parent and appends that answer.
+        // Do not change the names already issued by older journal formats.
+        let appended = if extends
+            && !self.index.journal_suffix.is_empty()
+            && self.latest.as_ref().is_ok_and(|path| path.len() == keep)
+        {
+            base.and_then(|base| {
+                let key = self.index.reply(base)?;
+                let hash = self.index.hash(key);
+                let mid = self.index.reply_mid(base)?;
+                (tail.first() == Some(hash)
+                    && self.unlinked_blobs.contains(hash)
+                    && !self.open_index.by_mid.contains_key(&mid)
+                    && !self.settled_index.at.contains_key(&mid))
+                .then_some((key, mid))
+            })
+        } else {
+            None
+        };
         let latest_index = self.index.request_count();
         let request = RequestRef {
             id,
@@ -1231,6 +1268,11 @@ impl Journal {
                 self.latest_mids = self.segment_mids(&shown, self.index.reply_id(id));
                 let kept = self.shown_before(path, self.boundaries.len(), kept);
                 self.latest_mids[..kept].clone_from_slice(&previous[..kept]);
+                if let Some((key, mid)) = appended {
+                    if shown.get(kept) == Some(self.index.hash(key)) {
+                        self.latest_mids[kept] = self.index.mid_text(mid).into_owned();
+                    }
+                }
                 let carried = self
                     .index
                     .last_request()
@@ -1245,10 +1287,10 @@ impl Journal {
             }
             return;
         }
-        self.update_open_index(kept, id);
+        self.update_open_index(kept, id, appended);
     }
 
-    fn update_open_index(&mut self, keep: usize, id: &str) {
+    fn update_open_index(&mut self, keep: usize, id: &str, appended: Option<(MessageKey, Mid)>) {
         let hidden = self
             .latest
             .as_ref()
@@ -1279,12 +1321,15 @@ impl Journal {
             .index
             .last_request()
             .and_then(|last| last.started_at_ms);
-        for key in suffix {
+        for (at, key) in suffix.into_iter().enumerate() {
             let occurrence = self.settled_count(key) + self.open_index.positions(key).len();
             let unseen = remaining.get_mut(&key).unwrap();
             let total = occurrence + *unseen;
             *unseen -= 1;
-            let mid = self.assistant_mid(key, occurrence, total, exclude);
+            let mid = match appended {
+                Some((reply, mid)) if at == 0 && key == reply => Some(mid),
+                _ => self.assistant_mid(key, occurrence, total, exclude),
+            };
             let entry = Index::kept(key, occurrence, mid);
             if let (true, Some(at)) = (occurrence > 0, carried) {
                 self.repeat_carried_at.entry(entry.hash_mid()).or_insert(at);
@@ -1752,6 +1797,33 @@ impl Journal {
         self.settled_places(key).len()
     }
 
+    /// A request counts repeats only since Claude Code's last compaction
+    /// marker. History counts earlier messages too. If a chat arrives with
+    /// shared history, new message IDs include the journal ID so identical
+    /// prompts on separate visits to Claude Code stay distinct.
+    /// The newest prompt or result need not have reached the file yet.
+    pub(super) fn request_user_mid(&self, local: &str) -> String {
+        let Some((hash, repeats)) = index::hash_mid(local) else {
+            return local.to_owned();
+        };
+        let before = self
+            .index
+            .find(&hash)
+            .map_or(0, |key| self.settled_count(key));
+        self.index.repeat_id(&hash, before + repeats as usize)
+    }
+
+    /// Only the renderer without a view needs the inverse mapping. A view
+    /// places its notes by history ID, even for messages before a marker.
+    pub(super) fn request_note_anchor(&self, mid: &str) -> Option<String> {
+        let (hash, repeats) = self.index.hash_mid(mid)?;
+        let before = self
+            .index
+            .find(&hash)
+            .map_or(0, |key| self.settled_count(key));
+        Some(repeat_id(&hash, (repeats as usize).checked_sub(before)?))
+    }
+
     /// A user message blob holding `content`, whose hash is `hash`: when it is the first
     /// message Claude Code sent after a marker, the message it holds without the marker and
     /// the command's records is indexed under its own hash, read from the blob.
@@ -1822,7 +1894,7 @@ impl Journal {
     /// Index the newest request's messages anew, from the first on.
     fn reindex_open(&mut self) {
         if let Some(id) = self.index.last_request().map(|last| last.id.to_owned()) {
-            self.update_open_index(0, &id);
+            self.update_open_index(0, &id, None);
         }
     }
 
@@ -2001,7 +2073,7 @@ impl Journal {
                     .find(hash)
                     .and_then(|key| self.assistant_mid(key, *occurrence, totals[hash], exclude))
                     .map_or_else(
-                        || repeat_id(hash, *occurrence),
+                        || self.index.repeat_id(hash, *occurrence),
                         |mid| self.index.mid_text(mid).into_owned(),
                     );
                 *occurrence += 1;
@@ -2077,7 +2149,7 @@ impl Journal {
                     let key = self.index.find(hash);
                     key.map_or(0, |key| self.settled_count(key))
                 });
-                let mid = repeat_id(hash, *repeats);
+                let mid = self.index.repeat_id(hash, *repeats);
                 *repeats += 1;
                 mid
             })
@@ -2109,9 +2181,7 @@ impl Journal {
     #[cfg(test)]
     fn kept(&self, hash: &Hash, mid: &str, hash_mid: &str) -> Kept {
         let key = self.index.find(hash).expect("the message was read");
-        let repeats = hash_mid
-            .split_once('.')
-            .map_or(0, |(_, n)| n.parse().unwrap());
+        let repeats = self.index.hash_mid(hash_mid).unwrap().1 as usize;
         Index::kept(key, repeats, self.index.find_mid(mid))
     }
 
@@ -2153,21 +2223,21 @@ impl Journal {
             _ => 0,
         };
         let repeats = before + shown[..at].iter().filter(|other| *other == hash).count();
-        repeat_id(hash, repeats)
+        self.index.repeat_id(hash, repeats)
     }
 
     fn hash_for_mid(&self, mid: &str) -> Option<Hash> {
         self.index
             .answer_body(mid)
             .copied()
-            .or_else(|| hash_of_mid(mid))
+            .or_else(|| self.index.hash_mid(mid).map(|(hash, _)| hash))
     }
 
     fn row_spans(&self, mid: &str) -> Option<&[Span]> {
         if let Some(spans) = self.index.rows_of_answer(mid) {
             return Some(spans);
         }
-        let hash = hash_of_mid(mid)?;
+        let (hash, _) = self.index.hash_mid(mid)?;
         if self.unlinked_blobs.contains(&hash) || self.index.answers_of(&hash).len() > 1 {
             return None;
         }
@@ -2673,7 +2743,11 @@ impl Journal {
             }
         }
         let created = created.or_else(|| {
-            if entry.hash_mid.contains('.') {
+            if self
+                .index
+                .hash_mid(&entry.hash_mid)
+                .is_some_and(|(_, repeats)| repeats > 0)
+            {
                 // A repeat that no request carried yet answers the newest request.
                 let newest = || self.index.last_request()?.started_at_ms;
                 let own = self
@@ -3639,7 +3713,7 @@ impl HistoryView<'_> {
     /// content is the same under every name.
     fn position_of_earlier_mid(&self, mid: &str) -> Option<usize> {
         let index = &self.journal.index;
-        let (hash, repeats) = match index::hash_mid(mid) {
+        let (hash, repeats) = match index.hash_mid(mid) {
             Some((hash, repeats)) => (hash, Some(repeats as usize)),
             None => (*index.answer_body(mid)?, None),
         };

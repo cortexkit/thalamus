@@ -7,26 +7,26 @@ use super::*;
 
 /// The id of the entry at position `at` of `path`: its hash, and for a repeat of an
 /// identical earlier message, how many came before it.
-fn mid_at(path: &[Hash], at: usize) -> String {
+fn mid_at(path: &[Hash], at: usize, suffix: &str) -> String {
     let hash = &path[at];
     let repeats = path[..at].iter().filter(|other| *other == hash).count();
     if repeats == 0 {
-        hex(hash)
+        format!("{}{suffix}", hex(hash))
     } else {
-        format!("{}.{repeats}", hex(hash))
+        format!("{}.{repeats}{suffix}", hex(hash))
     }
 }
 
 /// The ids of every entry of `path`, in order.
-fn mids_of(path: &[Hash]) -> Vec<String> {
+fn mids_of(path: &[Hash], suffix: &str) -> Vec<String> {
     let mut seen: HashMap<&Hash, usize> = HashMap::new();
     path.iter()
         .map(|hash| {
             let repeats = seen.entry(hash).or_default();
             let mid = if *repeats == 0 {
-                hex(hash)
+                format!("{}{suffix}", hex(hash))
             } else {
-                format!("{}.{repeats}", hex(hash))
+                format!("{}.{repeats}{suffix}", hex(hash))
             };
             *repeats += 1;
             mid
@@ -115,7 +115,7 @@ impl Journal {
         whole.extend_from_slice(&path);
         let mut mids = self.latest_mids.clone();
         if mids.len() < path.len() {
-            mids.push(mid_at(&whole, whole.len() - 1));
+            mids.push(mid_at(&whole, whole.len() - 1, &self.index.journal_suffix));
         }
         if with_reply {
             if let Some(mid) = self.latest_request().and_then(|id| self.index.reply_id(id)) {
@@ -124,7 +124,7 @@ impl Journal {
                 }
             }
         }
-        let hash_mids = mids_of(&whole).split_off(settled.len());
+        let hash_mids = mids_of(&whole, &self.index.journal_suffix).split_off(settled.len());
         Ok(path
             .into_iter()
             .zip(mids)
@@ -154,9 +154,9 @@ impl Journal {
         };
         let repeats = before + shown[..at].iter().filter(|other| *other == hash).count();
         if repeats == 0 {
-            hex(hash)
+            format!("{}{}", hex(hash), self.index.journal_suffix)
         } else {
-            format!("{}.{repeats}", hex(hash))
+            format!("{}.{repeats}{}", hex(hash), self.index.journal_suffix)
         }
     }
 
@@ -168,7 +168,7 @@ impl Journal {
         let mut seen = HashMap::<Hash, usize>::new();
         let mut candidates = HashMap::<Hash, Vec<&str>>::new();
         path.iter()
-            .zip(mids_of(path))
+            .zip(mids_of(path, &self.index.journal_suffix))
             .map(|(hash, fallback)| {
                 let occurrence = seen.entry(*hash).or_default();
                 let mid = if self.unlinked_blobs.contains(hash) {

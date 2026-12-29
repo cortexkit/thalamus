@@ -86,6 +86,7 @@ pub fn display_row(row: &ClosedRow, limits: Option<&Limits>) -> Result<DisplayRo
     shown.changed_by = fact(row, facts, "changed_by")?.unwrap_or_default();
     shown.rich_ui = fact(row, facts, "rich_ui")?;
     shown.reply_method = fact(row, facts, "reply_method")?;
+    shown.turn_end_word = fact(row, facts, "turn_end_word")?;
     shown.model_fallback = fact(row, facts, "model_fallback")?;
     shown.runner_entry = fact(row, facts, "runner_entry")?;
     Ok(shown)

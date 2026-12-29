@@ -398,6 +398,10 @@ fn a_prompt_after_the_marker_lands_in_its_own_entry() {
     let repeated = tempfile::tempdir().unwrap();
     let journal = file.journal(&repeated);
     let repeat = format!("{}.1", hash(&first));
+    let prompt = crate::claude_code::gateway::turn_prompt(&json!({"messages": [m]})).unwrap();
+    assert_eq!(journal.request_user_mid(&prompt), repeat);
+    assert_eq!(journal.request_note_anchor(&repeat), Some(prompt));
+    assert_eq!(journal.request_note_anchor(&hash(&first)), None);
     assert_eq!(journal.entries(false).unwrap()[3].mid, repeat);
     assert_eq!(
         journal.landing("p2", "the same words", &[]).unwrap(),

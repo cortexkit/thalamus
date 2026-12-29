@@ -422,6 +422,8 @@ pub(super) struct RequestRef<'a> {
 
 #[derive(Default)]
 pub(super) struct Index {
+    /// Empty for original sessions and translations made before per-file ids.
+    pub(super) journal_suffix: String,
     hashes: Hashes,
     names: Names,
     /// By the hash's number.
@@ -622,15 +624,25 @@ impl Index {
     pub(super) fn mid(&mut self, mid: &str) -> Mid {
         match self.find_mid(mid) {
             Some(mid) => mid,
-            None => match hash_mid(mid) {
+            None => match self.hash_mid(mid) {
                 Some((hash, repeats)) => Mid(self.key(&hash).0, repeats),
                 None => Mid(self.names.number(mid), STORED),
             },
         }
     }
 
+    pub(super) fn hash_mid(&self, mid: &str) -> Option<(Hash, u32)> {
+        hash_mid(mid.strip_suffix(&self.journal_suffix)?)
+    }
+
+    pub(super) fn repeat_id(&self, hash: &Hash, repeats: usize) -> String {
+        let mut id = super::repeat_id(hash, repeats);
+        id.push_str(&self.journal_suffix);
+        id
+    }
+
     pub(super) fn find_mid(&self, mid: &str) -> Option<Mid> {
-        match hash_mid(mid) {
+        match self.hash_mid(mid) {
             Some((hash, repeats)) => Some(Mid(self.hashes.find(&hash)?, repeats)),
             None => Some(Mid(self.names.find(mid)?, STORED)),
         }
@@ -642,7 +654,7 @@ impl Index {
             Cow::Borrowed(self.names.get(number))
         } else {
             let hash = &self.hashes.list[number as usize];
-            Cow::Owned(super::repeat_id(hash, repeats as usize))
+            Cow::Owned(self.repeat_id(hash, repeats as usize))
         }
     }
 
