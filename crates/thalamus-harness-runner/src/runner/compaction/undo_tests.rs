@@ -31,7 +31,7 @@ impl UndoWitness for Listed {
 
 /// Remove the host's newest `n` rows, as a person's undo does, and cut them from the end
 /// of the runner's history line.
-pub(super) async fn undo(rig: &Rig, n: usize) {
+pub(in crate::runner) async fn undo(rig: &Rig, n: usize) {
     let ids: Vec<String> = {
         let mut rows = rig.host.rows.lock().unwrap();
         let keep = rows.len() - n;

@@ -52,6 +52,19 @@ use thalamus_harness_archive::{Medium, ResultPlace, SealedThrough as Border};
 const PAGE: usize = 64;
 const PAGE_BYTES: usize = 64 << 20;
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static SAMPLE_PACKAGE_ID: &'static str;
+}
+
+fn package_id() -> String {
+    #[cfg(test)]
+    if let Ok(id) = SAMPLE_PACKAGE_ID.try_with(|id| (*id).to_owned()) {
+        return id;
+    }
+    format!("pkg_{}", uuid::Uuid::new_v4().simple())
+}
+
 /// What the caller knows about the package and the source can't tell itself.
 #[derive(Clone, Debug)]
 pub struct HeaderFacts {
@@ -195,7 +208,7 @@ async fn write_from(
         source = source.with_session(&session.session);
     }
     let mut header = Header::new(
-        format!("pkg_{}", uuid::Uuid::new_v4().simple()),
+        package_id(),
         source,
         facts.through,
         draft.count,

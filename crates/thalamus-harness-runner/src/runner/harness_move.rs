@@ -14,6 +14,8 @@ mod leaving;
 mod left;
 pub mod mapping;
 pub mod move_in;
+#[cfg(test)]
+mod numbers_gap;
 mod package;
 pub mod package_route;
 pub mod pi;

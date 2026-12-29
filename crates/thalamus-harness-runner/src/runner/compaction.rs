@@ -3958,7 +3958,7 @@ mod surface_tests;
 #[cfg(test)]
 mod tag_lookup_tests;
 #[cfg(test)]
-mod undo_tests;
+pub(in crate::runner) mod undo_tests;
 #[cfg(test)]
 mod view_window_tests;
 mod waits;

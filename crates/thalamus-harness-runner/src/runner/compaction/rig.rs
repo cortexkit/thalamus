@@ -1055,6 +1055,8 @@ pub struct WindowHost {
     starts_sessions: bool,
     prefers_off_host_summarizers: bool,
     pub rows: Mutex<Vec<Value>>,
+    /// Let a fixture supply the same rows to the ordinary OpenCode 2 export path.
+    pub exports: std::sync::atomic::AtomicBool,
     /// The rows the last read handed out. A row unchanged since is handed out again as
     /// the same shared row, as a host that keeps its rows does (the OpenCode 2 host's
     /// kept transcript, the Pi journal reader's served rows); a changed or new one as a
@@ -1118,6 +1120,38 @@ impl WindowHost {
 
 #[async_trait::async_trait]
 impl crate::runner::host::Host for WindowHost {
+    async fn export(
+        &self,
+        _key: &str,
+        session: &thalamus_harness::contract::SessionId,
+        _content: Option<&crate::runner::store::harness_content::ContentLocator>,
+        _newest: Option<&str>,
+        mut file: crate::runner::export::ExportFile,
+    ) -> Result<
+        (
+            crate::runner::export::ExportFile,
+            crate::runner::host::HostExport,
+        ),
+        crate::runner::host::ExportError,
+    > {
+        use crate::runner::host::{ExportCount, ExportError, HostExport};
+
+        if !self.exports.load(Ordering::Relaxed) {
+            return Err(ExportError::Unsupported);
+        }
+        let rows = self.rows.lock().unwrap();
+        let document = json!({"info": {"id": session.0}, "messages": *rows});
+        file.write_all(document.to_string().as_bytes())
+            .map_err(|error| ExportError::Unavailable(error.to_string()))?;
+        Ok((
+            file,
+            HostExport {
+                extension: "json",
+                count: ExportCount::Messages(rows.len() as u64),
+            },
+        ))
+    }
+
     fn starts_sessions(&self) -> bool {
         self.starts_sessions
     }
