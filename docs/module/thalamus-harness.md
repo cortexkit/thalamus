@@ -350,7 +350,7 @@ The settings are in `<config home>/cortexkit/thalamus-harness.jsonc`, where `<co
 }
 ```
 
-- A missing file, or `{}`, uses every default, and a setting left out keeps its default. Unknown fields and explicit `null` values are refused.
+- A missing file, or `{}`, uses every default, and a setting left out keeps its default. A setting that this version doesn't know, for example one from a newer version, is left out alone and named in the health report. A known setting with a wrong value, and an explicit `null`, are refused.
 - An invalid settings or deployment file leaves the module degraded: it starts no host and refuses runner requests until the file is corrected, and then starts by itself within a few seconds. Health names the file and the setting, never the value. Warnings, such as a variable the deployment overrides, are logged and don't degrade health.
 - On a computer whose settings need approval, a changed file applies once it is approved on the approving device; until then the last approved settings stay in force. Before the first approval the module runs on the defaults and reports `NoApprovedConfig`.
 - Variable names in `opencode2.env` and `pi.env` use uppercase letters, digits and underscores and start with a letter. Names that select executable code, belong to the launcher, look like credentials, or name vault connections or enrollment files are refused, as are values with a NUL character or a `{env:` or `{file:` token. For Pi, `PATH`, `HOME`, `PI_CODING_AGENT_DIR`, `PI_ANTHROPIC_AUTH_FILE` and names starting with `THALAMUS_` belong to the launcher, and on Windows also `USERPROFILE`, `SystemRoot`, `TEMP` and `TMP`, in any letter case. If the deployment sets the same variable, its value wins.

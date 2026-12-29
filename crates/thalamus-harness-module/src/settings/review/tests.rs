@@ -149,12 +149,12 @@ fn review_refuses_undeclared_keys_in_sections_and_maps() {
     refuses(
         r#"{"pi":{"other":1}}"#,
         "/pi/other",
-        "unknown field or invalid variable name",
+        "this version doesn't know this setting",
     );
     refuses(
         r#"{"opencode2":{"env":{"lower":"value"}}}"#,
         "/opencode2/env/lower",
-        "unknown field or invalid variable name",
+        "invalid variable name",
     );
 }
 

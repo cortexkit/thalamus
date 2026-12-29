@@ -23,7 +23,7 @@ pub(super) fn preview(
     user: &Path,
 ) -> Result<(Deployment, Settings), FileProblem> {
     let Some(bytes) = read_if_present(deployment)? else {
-        return Ok((Deployment::default(), settings::read(user)?));
+        return Ok((Deployment::default(), settings::read_known(user)?.0));
     };
     let parse =
         |bytes: &[u8]| Deployment::parse(bytes).map_err(|p| FileProblem::new(deployment, p));
@@ -32,7 +32,7 @@ pub(super) fn preview(
             let (settings, _) = select_user(user, &document(&plan.user))?;
             Ok((parse(document(&plan.deployment).as_bytes())?, settings))
         }
-        None => Ok((parse(&bytes)?, settings::read(user)?)),
+        None => Ok((parse(&bytes)?, settings::read_known(user)?.0)),
     }
 }
 
@@ -111,7 +111,8 @@ fn select_user(path: &Path, generated: &str) -> Result<(Settings, Option<Vec<u8>
         }
         None => generated,
     };
-    let settings = settings::parse(text).map_err(|problem| FileProblem::new(path, problem))?;
+    let (settings, _) =
+        settings::parse_known(text).map_err(|problem| FileProblem::new(path, problem))?;
     Ok((settings, existing))
 }
 

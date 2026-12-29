@@ -303,6 +303,43 @@ fn missing_empty_and_sparse_jsonc_settings_resolve_without_writing() {
 }
 
 #[test]
+fn a_setting_this_version_does_not_know_is_left_out_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("user.jsonc");
+    let write = |text: &str| std::fs::write(&path, text).unwrap();
+    write(
+        r#"{
+            // A newer version wrote these two.
+            "a_later_part": {"on": true},
+            "pi": {"enabled": false, "a/later~one": 1}
+        }"#,
+    );
+    let (settings, left_out) = read_known(&path).unwrap();
+    assert!(!settings.pi.enabled);
+    assert_eq!(settings.opencode2, Settings::default().opencode2);
+    let mut left_out: Vec<_> = left_out.into_iter().map(|p| p.pointer).collect();
+    left_out.sort();
+    assert_eq!(left_out, ["/a_later_part", "/pi/a~1later~0one"]);
+    // Whoever says what is wrong with the file still names it.
+    assert!(read(&path).is_err());
+
+    // A wrong value of a known setting isn't unknown, also beside one that is.
+    for wrong in [
+        r#"{"pi":{"drain_max_minutes":61}}"#,
+        r#"{"a_later_part":1,"pi":{"drain_max_minutes":61}}"#,
+        r#"{"pi":{"env":{"lower":"value"}}}"#,
+        r#"{"a_later_part":1,"pi":{"env":{"NODE_OPTIONS":"value"}}}"#,
+    ] {
+        write(wrong);
+        let error = read_known(&path).unwrap_err();
+        assert!(
+            error.problem.pointer.starts_with("/pi/"),
+            "{wrong}: {error}"
+        );
+    }
+}
+
+#[test]
 fn malformed_and_null_settings_never_resolve_as_defaults() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("user.jsonc");

@@ -433,14 +433,14 @@ async fn settings_refused_through_the_gate_are_named_and_asked_for_again() {
                 corr = daemon.get().await;
             }
         }
-        let sentence = "Third-Party Harnesses can't use its settings: /pi/enabeld in user.jsonc: unknown field or invalid variable name. It starts by itself once this is corrected.";
+        let sentence = "Third-Party Harnesses can't use its settings: /pi/enabeld in user.jsonc: this version doesn't know this setting. It starts by itself once this is corrected.";
         assert_eq!(refusal(&mut daemon.control, sentence).await["code"], "transient");
         let report = health(&mut daemon.control).await;
         assert_eq!(report["summary"], sentence);
         let detail = report["detail"].as_str().unwrap();
         assert!(
             detail.contains("(value_invalid): thalamus-harness: /pi/enabeld;")
-                && detail.contains("user.jsonc at \"/pi/enabeld\": unknown field"),
+                && detail.contains("user.jsonc at \"/pi/enabeld\": this version doesn't know"),
             "{detail}"
         );
 

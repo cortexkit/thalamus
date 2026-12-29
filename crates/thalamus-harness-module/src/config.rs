@@ -619,7 +619,11 @@ impl LaunchConfig {
     }
 
     pub(crate) fn read(deployment: &Path, user: &Path) -> Result<Self, FileProblem> {
-        Ok(Self::resolve(Deployment::read(deployment)?, settings::read(user)?).beside(user))
+        let deployment = Deployment::read(deployment)?;
+        let (settings, left_out) = settings::read_known(user)?;
+        let mut config = Self::resolve(deployment, settings).beside(user);
+        config.warnings.extend(left_out);
+        Ok(config)
     }
 
     /// Measure what startup would use without converting either file on disk.

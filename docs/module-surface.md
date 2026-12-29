@@ -330,8 +330,9 @@ Edit `<config home>/cortexkit/thalamus-harness.jsonc`, where `<config home>` is
 `$XDG_CONFIG_HOME`, or `~/.config` when that is unset. No override selects a different
 settings file. Changes take effect on module restart. A missing file or `{}` uses
 all defaults; with a format-2 deployment the module does not create a missing settings
-file. Omitted sections and fields take their defaults independently. Unknown fields
-and explicit `null` are refused. See the
+file. Omitted sections and fields take their defaults independently. A setting that this
+version doesn't know is left out alone, and health names it. A known setting with a wrong
+value and an explicit `null` are refused. See the
 [settings schema](../crates/thalamus-harness-module/settings/thalamus-harness.schema.json)
 for the full shape.
 

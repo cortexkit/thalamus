@@ -365,7 +365,22 @@ pub(crate) fn schema() -> Value {
     schema
 }
 
+/// The person's settings, refused as a whole for the first thing that is wrong in the file.
 pub(crate) fn read(path: &Path) -> Result<Settings, FileProblem> {
+    read_as(path, parse)
+}
+
+/// The person's settings and what the file has that this version doesn't know, which is left
+/// out. A newer version, which this computer has gone back from, can have written it, and it
+/// must not keep every agent from starting. A known setting with a wrong value still does.
+pub(crate) fn read_known(path: &Path) -> Result<(Settings, Vec<Problem>), FileProblem> {
+    read_as(path, parse_known)
+}
+
+fn read_as<T: Default>(
+    path: &Path,
+    parse: impl FnOnce(&str) -> Result<T, Problem>,
+) -> Result<T, FileProblem> {
     if !path.is_absolute() {
         return Err(FileProblem::new(
             path,
@@ -374,11 +389,39 @@ pub(crate) fn read(path: &Path) -> Result<Settings, FileProblem> {
     }
     let result = match std::fs::read_to_string(path) {
         Ok(text) => parse(&text),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
         Err(_) => Err(Problem::new("", "cannot read user settings as UTF-8")),
     };
     result.map_err(|problem| FileProblem::new(path, problem))
 }
+
+pub(crate) fn parse_known(text: &str) -> Result<(Settings, Vec<Problem>), Problem> {
+    match parse(text) {
+        Err(problem) if problem.reason == UNKNOWN => {}
+        settings => return settings.map(|settings| (settings, Vec::new())),
+    }
+    let mut value = document(text)?;
+    let mut left_out = Vec::new();
+    while let Err(problem) = validate(&value) {
+        if problem.reason != UNKNOWN || remove(&mut value, &problem.pointer).is_none() {
+            return Err(problem);
+        }
+        left_out.push(Problem::new(problem.pointer, LEFT_OUT));
+    }
+    let settings = serde_json::from_value(value)
+        .map_err(|_| Problem::new("", "invalid or repeated settings field"))?;
+    check(&settings)?;
+    Ok((settings, left_out))
+}
+
+fn document(text: &str) -> Result<Value, Problem> {
+    let invalid = |_| Problem::new("", "invalid JSONC");
+    let json = subc_jsonc::jsonc_to_json(text).map_err(|_| invalid(()))?;
+    serde_json::from_str(&json).map_err(|_| invalid(()))
+}
+
+const UNKNOWN: &str = "this version doesn't know this setting";
+const LEFT_OUT: &str = "this version doesn't know this setting and leaves it out";
 
 pub(crate) fn parse(text: &str) -> Result<Settings, Problem> {
     parse_layer(text).map(|(_, settings)| settings)
@@ -498,7 +541,12 @@ pub(crate) fn validate(value: &Value) -> Result<(), Problem> {
         match error.kind() {
             ValidationErrorKind::UnevaluatedProperties { unexpected } => Problem::new(
                 pointer(&at, &unexpected[0]),
-                "unknown field or invalid variable name",
+                // The one list whose names the person makes up themselves.
+                if at.ends_with("/env") {
+                    "invalid variable name"
+                } else {
+                    UNKNOWN
+                },
             ),
             ValidationErrorKind::UniqueItems => Problem::new(at, "list entries must be unique"),
             _ => Problem::new(at, "does not match the settings schema"),
