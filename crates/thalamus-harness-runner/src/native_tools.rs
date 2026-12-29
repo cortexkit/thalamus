@@ -4404,7 +4404,12 @@ impl OwnerLane {
                             },
                         }
                     } else {
-                        if failure.unknown().is_some() {
+                        // A pure tool may omit a direct reply from its late feed
+                        // (tool-provider §7.1). Held replies and withdrawals have
+                        // their own paths above and still need their outcomes.
+                        if failure.unknown().is_some()
+                            && !cortexkit_role_tool_provider::reply_custody::is_pure(tool)
+                        {
                             self.watch_late(
                                 &route,
                                 &session,

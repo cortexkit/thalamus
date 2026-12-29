@@ -652,6 +652,39 @@ async fn custody_does_not_wait_for_scope_end_pure_tools_or_a_kept_host_restart()
     }
 }
 
+/// The direct reply was lost. A pure call cannot expect a second copy, but an
+/// unclassified call still needs the notice even without reply custody.
+#[tokio::test(start_paused = true)]
+async fn a_lost_direct_pure_reply_leaves_no_late_notice_waiter() {
+    for (mode, watches) in [(None, true), (Some("pure"), false)] {
+        let rig = rig(&[(
+            "aft",
+            Module {
+                execution_mode: mode,
+                ..declaring(json!({"late_results":true,"call_key":true}))
+            },
+        )])
+        .await;
+        let lost = closed_by(RouteEndReason::ConnectionLost);
+        rig.provider.reply(Reply::Close(lost.clone()));
+        let outcome = rig.start("bash", "msg/lost", false).await.unwrap();
+        assert_eq!(json!(outcome), json!(lost));
+        // The notice task takes ownership of a target before it can poll the feed.
+        assert_eq!(
+            Arc::strong_count(&rig.notices),
+            1 + usize::from(watches),
+            "{mode:?}"
+        );
+        rig.provider.finish("msg/lost", "a later copy");
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(
+            rig.notices.0.lock().unwrap().len(),
+            usize::from(watches),
+            "{mode:?}"
+        );
+    }
+}
+
 /// A provider that doesn't declare `reply_custody` keeps today's behaviour exactly: its
 /// call route opens without the opt-in, and a route close ends the call at once with the
 /// unchanged outcome, even when its feed holds an entry for the call.
