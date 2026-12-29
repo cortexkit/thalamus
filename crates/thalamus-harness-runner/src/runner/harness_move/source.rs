@@ -274,6 +274,10 @@ struct Rows {
     /// Where each result of the newest reply stands among the reply's results, by the message
     /// that stores it and the place there.
     open: BTreeMap<(u64, u64), usize>,
+    /// The last reply has results for all its calls, and only its results or
+    /// empty closing rows of the same turn have followed it.
+    exchange_run: Option<String>,
+    closed_exchange: bool,
 }
 
 impl Rows {
@@ -286,6 +290,8 @@ impl Rows {
             keeps: Some(target).filter(|target| target.provider == "anthropic"),
             at_ms: u64::try_from(started_ms).unwrap_or_default(),
             open: BTreeMap::new(),
+            exchange_run: None,
+            closed_exchange: false,
         }
     }
 
@@ -299,6 +305,13 @@ impl Rows {
             self.at_ms = at;
         }
         let answered = self.answers(&source, message);
+        let run = entry.facts.as_ref().and_then(|facts| facts.run.as_ref());
+        if !(entry.parts.is_empty()
+            && (answered || entry.role == Role::Assistant)
+            && run.is_some_and(|run| Some(&run.run_id) == self.exchange_run.as_ref()))
+        {
+            self.exchange_run = None;
+        }
         let rows = match entry.role {
             Role::User | Role::Tool => {
                 let (blocks, parts) = user_blocks(message);
@@ -314,6 +327,9 @@ impl Rows {
             }
             Role::Assistant => {
                 let reply = self.reply(message);
+                if !reply.results.is_empty() && closed_calls(&entry.parts, reply.results.len()) {
+                    self.exchange_run = run.map(|run| run.run_id.clone());
+                }
                 if reply.blocks.is_empty() {
                     None
                 } else {
@@ -324,6 +340,9 @@ impl Rows {
             // anybody in the chat.
             _ => None,
         };
+        self.closed_exchange = self.exchange_run.is_some()
+            && self.open.is_empty()
+            && run.is_some_and(|run| run.is_final);
         match rows {
             Some(rows) => Ok(rows),
             None if answered => {
@@ -612,7 +631,7 @@ impl Runner {
         (direction, target): (Direction, &super::move_in::Model),
         mut destination: Destination<'_, W>,
         border: &Border,
-    ) -> Result<Finished, Refusal> {
+    ) -> Result<(Finished, bool), Refusal> {
         let cut = match chat.head {
             Some(head) => {
                 let line = self.whole_line(chat.reference, &head.session).await?;
@@ -672,8 +691,35 @@ impl Runner {
         for row in rows.finish() {
             destination.row(row)?;
         }
-        super::whole(destination.finish(None)?)
+        let translated = super::whole(destination.finish(None)?)?;
+        let complete = chat.head.is_none()
+            && rows.closed_exchange
+            && translated.tail_has_tools
+            && translated.after_border.is_some()
+            && translated.list.newest.is_some()
+            && chat.newest == Some(header.through.mid.as_str());
+        Ok((translated, complete))
     }
+}
+
+/// A closing exchange must identify each call and its result unambiguously.
+/// Earlier turns can be followed by another answer; the last one has no such proof.
+fn closed_calls(parts: &[Part], answers: usize) -> bool {
+    let mut ids = std::collections::BTreeSet::new();
+    let mut places = std::collections::BTreeSet::new();
+    for part in parts {
+        if let Part::Tool(tool) = part {
+            if !ids.insert(&tool.call_id) || tool.omitted || tool.status == ToolStatus::Running {
+                return false;
+            }
+            match (tool.result_entry, tool.result_index) {
+                (Some(entry), Some(index)) if places.insert((entry, index)) => {}
+                (None, None) => {}
+                _ => return false,
+            }
+        }
+    }
+    ids.len() == answers
 }
 
 /// Who sent each message of another module's chat, its times, its run and its other display

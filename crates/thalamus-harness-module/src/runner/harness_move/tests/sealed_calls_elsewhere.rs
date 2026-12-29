@@ -19,6 +19,96 @@ const THEIR_SESSION: &str = "ses_Their own-name:7";
 /// Fewer bytes than are asked for, so that every package has several pages.
 const PAGE_BYTES: usize = 3_000;
 
+/// A tool result can end the imported turn, but only when the package
+/// proves that every call ended and identifies the same finished turn.
+#[tokio::test]
+async fn a_final_tool_result_needs_a_complete_exchange() {
+    for case in [
+        "finished",
+        "not-final",
+        "other-turn",
+        "no-turn",
+        "running",
+        "duplicate",
+        "unpaired",
+    ] {
+        let (mut world, rig, original) = from_there(Shape::Opencode2).await;
+        let (header, _) = decoded(&made_by_hand(&original).bytes);
+        let mut header = json!(header);
+        let border = header["sealed"]["parts"][0]["through"]["ordinal"]
+            .as_u64()
+            .unwrap();
+        header["through"] = json!({"mid":"result","source_entry":border+3});
+        header["entries"] = json!(3);
+        header["media"] = json!({"count":0,"bytes":0});
+        let run = json!({"run_id":"turn","episode":"turn","final":false});
+        let user = json!({"source_entry":border+1,"source_mid":"prompt","role":"user",
+            "parts":[{"id":"p","kind":"text","text":"Check this."}],"facts":{"written_at":101,"run":run}});
+        let tool = json!({"kind":"tool","id":"c","call_id":"check-1","name":"check","input":{},
+            "status":"completed","output_format":"text","output":"Checked.","output_bytes":8,
+            "result_entry":border+3,"result_index":0});
+        let mut reply = json!({"source_entry":border+2,"source_mid":"reply","role":"assistant",
+            "parts":[{"id":"p","kind":"text","text":"Checking."},tool],"facts":{"written_at":102,"run":run}});
+        let mut result = json!({"source_entry":border+3,"source_mid":"result","role":"tool","parts":[],
+            "facts":{"written_at":103,"run":run}});
+        result["facts"]["run"]["final"] = json!(true);
+        match case {
+            "not-final" => result["facts"]["run"]["final"] = json!(false),
+            "other-turn" => result["facts"]["run"]["run_id"] = json!("other"),
+            "no-turn" => {
+                result["facts"].as_object_mut().unwrap().remove("run");
+            }
+            "running" => reply["parts"][1]["status"] = json!("running"),
+            "duplicate" => {
+                let mut other = tool;
+                other["id"] = json!("other");
+                other["result_index"] = json!(1);
+                reply["parts"].as_array_mut().unwrap().push(other);
+            }
+            "unpaired" => reply["parts"][1]["result_entry"] = json!(border + 4),
+            "finished" => {}
+            _ => unreachable!(),
+        }
+        let package = Package {
+            bytes: format!("{header}\n{user}\n{reply}\n{result}\n").into_bytes(),
+            media: BTreeMap::new(),
+        };
+        let request = serve_theirs(&world, package, case, OPENCODE2);
+        let route = import_route(&rig, case, OPENCODE2);
+        let answer = call(&rig.runner, &route, IMPORT, request).await;
+        if case != "finished" {
+            let refusal = answer.unwrap_err();
+            assert!(
+                matches!(
+                    refusal.code.as_str(),
+                    "harness_move_package_invalid"
+                        | "harness_move_newest_has_tools"
+                        | "harness_move_newest_not_standalone"
+                ),
+                "{case}: {refusal:?}"
+            );
+            continue;
+        }
+        let imported = answer.unwrap();
+        let (intent, _) = rig
+            .runner
+            .test_staged_at(imported["session_ref_new"].as_str().unwrap())
+            .unwrap();
+        let list = list_of(&world, &intent);
+        cortexkit_role_compaction::move_list::check(&list).unwrap();
+        assert_eq!(list.source_newest.mid, "result");
+        let (intent, view) = start(&mut world, &rig, &imported, FirstCut::Border).await;
+        let mut second = chat_at(&world, &rig, Shape::Opencode2, &intent, &view);
+        let (system, tools) = surface();
+        second.step(&system, &tools).await;
+        let rows = rows_in_use(&second, border).await;
+        let messages: String = rows.iter().map(|row| row["message"].to_string()).collect();
+        for text in ["Check this.", "Checking.", "Checked."] {
+            assert_eq!(messages.matches(text).count(), 1, "{rows:?}");
+        }
+    }
+}
+
 type OnPage = Box<dyn Fn(usize) -> Option<PageError> + Send + Sync>;
 
 /// The other runner: the packages it serves, by id, and what it does at each page.

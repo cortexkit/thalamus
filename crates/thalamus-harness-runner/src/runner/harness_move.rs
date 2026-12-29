@@ -1752,7 +1752,7 @@ impl Runner {
             self.move_hosts.as_ref(),
         )?;
         let package = import.and_then(|import| import.package.as_ref());
-        let mut translated = match (package, border) {
+        let (mut translated, complete_exchange) = match (package, border) {
             (Some(package), Some(border)) => {
                 self.map_package(
                     chat,
@@ -1768,12 +1768,17 @@ impl Runner {
                 let head = chat
                     .head
                     .ok_or_else(|| unavailable("the other module's package has no messages"))?;
-                self.map_translation(reference, head, destination, numbers, border)
-                    .await?
+                (
+                    self.map_translation(reference, head, destination, numbers, border)
+                        .await?,
+                    false,
+                )
             }
         };
-        if let Some(refusal) = tail_refusal(chat.newest, &translated) {
-            return Err(refusal);
+        if !complete_exchange {
+            if let Some(refusal) = tail_refusal(chat.newest, &translated) {
+                return Err(refusal);
+            }
         }
         // After a border the rows themselves say how they are numbered.
         let (numbers, checkpoint) = match &translated.after_border {
