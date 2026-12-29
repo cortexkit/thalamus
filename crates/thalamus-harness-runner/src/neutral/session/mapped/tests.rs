@@ -309,12 +309,24 @@ fn kept_windows_stay_within_their_bounds() {
         .iter()
         .map(|row| 2 * super::approximate_bytes(row))
         .sum();
-    // A window larger than a session may keep is mapped afresh each time.
-    let small = MappedWindows::with_limits(bytes - 1, bytes * 10);
+    // Nothing fits, so the whole window must be mapped afresh each time.
+    let small = MappedWindows::with_limits(1, bytes * 10);
     through(&small, &scope(), &rows, &known);
     assert_eq!(small.kept(), (0, 0));
     let (_, mapped) = through(&small, &scope(), &rows, &known);
     assert_eq!(mapped, rows.len());
+    // One byte over budget must not evict the entire window. Both limits
+    // apply even if the machine can keep less than one session's allowance.
+    for (session, total) in [(bytes - 1, bytes * 10), (bytes, bytes - 1)] {
+        let partial = MappedWindows::with_limits(session, total);
+        let expected = bytes - 2 * super::approximate_bytes(rows.last().unwrap());
+        for count in [rows.len(), 1] {
+            let (entries, mapped) = through(&partial, &scope(), &rows, &known);
+            assert_eq!(entries, afresh(&rows, &known));
+            assert_eq!(partial.kept(), (expected, 1));
+            assert_eq!(mapped, count);
+        }
+    }
     // Two sessions' windows fit together, a third's pushes out the one read longest ago.
     let kept = MappedWindows::with_limits(bytes, bytes * 2);
     for session in ["a", "b", "c"] {
@@ -337,6 +349,19 @@ fn kept_windows_stay_within_their_bounds() {
     );
 }
 
+#[test]
+fn an_uncached_edit_renumbers_later_kept_entries() {
+    let mut rows = rows();
+    rows[1] = step("m2", &"x".repeat(32_000));
+    let kept = MappedWindows::with_limits(16_000, 32_000);
+    let known = Known::default();
+    through(&kept, &scope(), &rows, &known);
+    rows[1]["content"].as_array_mut().unwrap().remove(0);
+    let (entries, mapped) = through(&kept, &scope(), &rows, &known);
+    assert_eq!(entries, afresh(&rows, &known));
+    assert_eq!(mapped, 1);
+}
+
 /// A Pi row at second `at`.
 fn pi_row(id: &str, at: u32, message: Value) -> Value {
     json!({"type": "message", "id": id, "parentId": null,
@@ -347,7 +372,7 @@ fn pi_row(id: &str, at: u32, message: Value) -> Value {
 /// mapped again when its result arrives, though its own row didn't change.
 #[test]
 fn a_pi_call_is_mapped_again_when_its_result_arrives() {
-    let kept = MappedWindows::default();
+    let kept = MappedWindows::with_limits(16_000, 32_000);
     let known = Known::default();
     let mut rows = vec![
         pi_row(
@@ -393,6 +418,11 @@ fn a_pi_call_is_mapped_again_when_its_result_arrives() {
     ));
     assert_eq!(read(&rows), 2, "the call and its result are mapped");
     assert_eq!(read(&rows), 0);
+    // The small call row also keeps the large result as an input. Neither
+    // fits in the cache, but the preceding user message still does.
+    rows[2]["message"]["content"][0]["text"] = json!("x".repeat(16_000));
+    assert_eq!(read(&rows), 2);
+    assert_eq!(kept.kept(), (2 * super::approximate_bytes(&rows[0]), 1));
 }
 
 /// A call Pi will never answer takes Pi's `No result provided` once a user row follows

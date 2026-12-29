@@ -36,8 +36,8 @@ use crate::neutral::views::WindowBase;
 use crate::neutral::Unreadable;
 use crate::runner::store::harness_content::Row;
 
-/// The most a session's kept window may take, by [`approximate_bytes`]: a larger window
-/// is mapped afresh at every request rather than kept.
+/// The most a session's kept window may take, by [`approximate_bytes`]. Rows that
+/// do not fit are mapped again without displacing earlier rows that still fit.
 pub const SESSION_BYTES: usize = 32 << 20;
 
 /// The most all sessions' kept windows together may take, by [`approximate_bytes`], on a
@@ -350,6 +350,7 @@ impl MappedWindows {
         let mut entries = Vec::with_capacity(rows.len());
         let mut sizes = Vec::with_capacity(rows.len());
         let mut by_mid = HashMap::with_capacity(rows.len());
+        let budget = self.limits.0.min(self.limits.1);
         let mut bytes = 0;
         let mut next = checkpoint;
         for (index, row) in rows.iter().enumerate() {
@@ -404,13 +405,21 @@ impl MappedWindows {
                     let mut entry = map(index, row, ordinal)?;
                     number(next, entry.as_mut());
                     let inputs = inputs(id.unwrap_or_default(), entry.as_ref()).to_owned();
+                    // A call can retain a separate result even when the row
+                    // containing that result does not fit in the kept window.
+                    let results: usize = inputs
+                        .calls
+                        .iter()
+                        .filter_map(|(_, result)| result.as_ref())
+                        .map(approximate_bytes)
+                        .sum();
                     Arc::new(Mapped {
                         row: row.clone(),
                         inputs,
                         entry,
                         from: next,
-                        // The row, and an entry of about the same size.
-                        bytes: 2 * approximate_bytes(row),
+                        // The row and results, and an entry of about the same size.
+                        bytes: 2 * (approximate_bytes(row) + results),
                         part_bytes: OnceLock::new(),
                     })
                 }
@@ -423,11 +432,17 @@ impl MappedWindows {
                 sizes.push(mapped.clone());
             }
             if let Some(id) = id {
+                if mapped.bytes > budget - bytes {
+                    continue;
+                }
                 bytes += mapped.bytes;
                 if let Some(replaced) = by_mid.insert(id.to_owned(), mapped) {
                     bytes -= replaced.bytes;
                 }
             }
+        }
+        if by_mid.len() < rows.len() / 2 {
+            by_mid.shrink_to_fit();
         }
         self.keep(session_ref, scope, by_mid, bytes);
         Ok((entries, PartSizes(sizes)))
@@ -445,7 +460,7 @@ impl MappedWindows {
         if let Some(window) = kept.windows.remove(session_ref) {
             kept.bytes -= window.bytes;
         }
-        if bytes > self.limits.0 {
+        if by_mid.is_empty() {
             return;
         }
         kept.reads += 1;
