@@ -1,0 +1,37 @@
+{
+  "awaits": {
+    "party": "nobody",
+    "since_ms": 1798582609310
+  },
+  "error": {
+    "class": "permanent",
+    "detail": {
+      "causes": [
+        {
+          "code": "content_refused",
+          "group": "provider",
+          "module": "llm-runner",
+          "started": "unknown",
+          "values": {
+            "about": "other",
+            "provider": {
+              "id": "google"
+            }
+          }
+        }
+      ]
+    },
+    "message": "Google's safety rules blocked the answer (SAFETY). Try to say it differently.",
+    "provider_code": "content_filter",
+    "provider_detail_code": "SAFETY"
+  },
+  "final_step_finish_reason": "content-filter",
+  "finish": "content_filter",
+  "state": "error",
+  "undelivered_steers": [],
+  "usage": {
+    "by_model": [],
+    "steps": 0,
+    "unreported_steps": 0
+  }
+}

@@ -1,0 +1,48 @@
+{
+  "awaits": {
+    "party": "nobody",
+    "since_ms": 1798582609374
+  },
+  "error": {
+    "class": "permanent",
+    "detail": {
+      "causes": [
+        {
+          "code": "content_refused",
+          "group": "provider",
+          "module": "llm-runner",
+          "started": "yes",
+          "values": {
+            "about": "biology",
+            "provider": {
+              "id": "probe"
+            }
+          }
+        }
+      ]
+    },
+    "message": "Claude refused this request (stop_reason: refusal, category: bio).",
+    "provider_code": "content_filter",
+    "provider_detail_code": "ProviderError"
+  },
+  "final_step_finish_reason": "error",
+  "finish": "error",
+  "state": "error",
+  "undelivered_steers": [],
+  "usage": {
+    "by_model": [
+      {
+        "input_tokens": 10,
+        "model": "probe",
+        "provider": "probe",
+        "steps": 0,
+        "stopped_steps": 1,
+        "unreported_steps": 0
+      }
+    ],
+    "input_tokens": 10,
+    "steps": 0,
+    "stopped_steps": 1,
+    "unreported_steps": 0
+  }
+}

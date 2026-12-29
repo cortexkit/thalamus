@@ -1,0 +1,38 @@
+{
+  "awaits": {
+    "party": "nobody",
+    "since_ms": 1798582613275
+  },
+  "error": {
+    "class": "permanent",
+    "detail": {
+      "causes": [
+        {
+          "code": "content_refused",
+          "group": "provider",
+          "module": "llm-runner",
+          "started": "yes",
+          "values": {
+            "about": "security",
+            "provider": {
+              "id": "probe"
+            }
+          }
+        }
+      ]
+    },
+    "message": "This content was flagged for possible cybersecurity risk. Try a different request.",
+    "provider_code": "content_filter",
+    "provider_detail_code": "provider.content-filter",
+    "status": 400
+  },
+  "final_step_finish_reason": "error",
+  "finish": "error",
+  "state": "error",
+  "undelivered_steers": [],
+  "usage": {
+    "by_model": [],
+    "steps": 0,
+    "unreported_steps": 0
+  }
+}
