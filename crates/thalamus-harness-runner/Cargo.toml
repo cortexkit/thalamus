@@ -22,7 +22,7 @@ runner-crash-hooks = []
 test-seams = ["dep:rustix", "dep:tracing-subscriber"]
 
 [dependencies]
-broca-protocol = { git = "https://github.com/cortexkit/broca.git", rev = "6909d6ea35af8fe1bc9afa6f2148c37898540ccb" }
+broca-protocol = { git = "https://github.com/cortexkit/broca.git", rev = "49c5855c2666e99b0d8d4585b0fee4e6dcddd79c" }
 cortexkit-causes = "=0.1.3"
 cortexkit-role-agent-data = { workspace = true }
 cortexkit-role-compaction = { workspace = true }

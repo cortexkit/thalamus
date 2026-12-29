@@ -16,6 +16,21 @@ pub(crate) use thalamus_harness_runner::tests::{
 #[cfg(feature = "test-support")]
 pub(crate) mod tool_media_refs;
 
+/// With `THALAMUS_RECORD_REFUSALS` naming a folder, relative to the repository's root, a test
+/// with a real program writes down how a turn ended whose reply the provider's safety rules
+/// blocked. Readers of that ending replay the files.
+pub(crate) fn record_refusal(harness: &str, status: &serde_json::Value) {
+    let Some(folder) = std::env::var_os("THALAMUS_RECORD_REFUSALS") else {
+        return;
+    };
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    let text = serde_json::to_string_pretty(status).unwrap() + "\n";
+    std::fs::write(folder.join(format!("{harness}.run-status.json")), text).unwrap();
+}
+
 pub(crate) fn open(path: &Path) -> (Arc<SqliteStore>, SharedLedger) {
     let (store, ledger, _) = wire::open_ledger(&ack(path)).unwrap();
     (store, ledger)

@@ -52,6 +52,7 @@ async fn real_hosted_pi_content_refusal_keeps_the_biology_subject() {
     )
     .await;
     let status = open_tests::run_end(&runner, &core, &turn["run_id"]).await;
+    crate::tests::record_refusal("pi", &status);
     let error = &status["error"];
     assert_eq!(status["state"], "error", "{status}");
     assert_eq!(error["class"], "permanent", "{status}");

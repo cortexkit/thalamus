@@ -349,8 +349,6 @@ mod tests {
         assert_eq!(line["message"]["content"], json!([png]));
     }
 
-    /// The `result` events 2.1.318 printed in the host's captures: a finished turn and an
-    /// interrupted one.
     #[test]
     fn claude_code_content_refusal_requires_the_terminal_stop_reason() {
         let text = "Stand-in declined.";
@@ -370,6 +368,8 @@ mod tests {
         assert_eq!(ending(&continued), TurnEnding::Completed);
     }
 
+    /// The `result` events 2.1.318 printed in the host's captures: a finished turn and an
+    /// interrupted one.
     #[test]
     fn results_map_to_turn_endings() {
         let done = json!({"type": "result", "subtype": "success", "is_error": false,
