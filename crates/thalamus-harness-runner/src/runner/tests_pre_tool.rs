@@ -708,8 +708,9 @@ async fn cost(rig: &Rig) -> (usize, usize) {
 
 /// What one call of a plan without `pre_tool` costs the store: the call's own statements, and one
 /// for each of the four write fences that its rows pass. Hooks that the plan lacks add none.
-/// One of the reads is whether the call's run was stopped.
-const COST_WITHOUT_HOOKS: (usize, usize) = (11, 33 + 4);
+/// One of the reads is whether the call's run was stopped. One of the statements forgets which
+/// scope epoch an earlier dispatch of the call belonged to.
+const COST_WITHOUT_HOOKS: (usize, usize) = (11, 34 + 4);
 
 #[tokio::test]
 async fn a_plan_without_these_hooks_costs_no_request_and_no_store_access_more() {

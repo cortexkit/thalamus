@@ -286,8 +286,9 @@ async fn the_last_request_counts_only_under_the_view_that_applies() {
             .unwrap();
         assert_eq!(answer["answer"], "accepted", "{answer}");
     };
+    assert!(!counts(), "no request went out yet");
     request().await;
-    assert!(!counts(), "no view applies");
+    assert!(counts(), "no view applies, and the last request had none");
     set_view(1).await;
     assert!(!counts(), "the first view waits");
     assert_eq!(request().await, Some(1));

@@ -61,6 +61,16 @@ const GROUPS_NOT_DECLARED: &[(&str, &str, &str)] = &[
     (capabilities::SPEND_CHECK_WAIT, "OPCA", NEXT_VERSION),
     (capabilities::SPENDING_UNSETTLED, "OPCA", NEXT_VERSION),
     (
+        capabilities::DECISION_ACCOUNTS_ONLY,
+        "OPCA",
+        "not built: a run isn't yet held to the accounts of the caller's own decision",
+    ),
+    (
+        capabilities::OTHER_KEY_AT_LIMIT,
+        "OPCA",
+        "not built: at one key's own spending limit the run waits, though another key has room",
+    ),
+    (
         "adopt_import",
         "OPCA",
         "harness.host_start gives an imported chat its plan at the end of the import",

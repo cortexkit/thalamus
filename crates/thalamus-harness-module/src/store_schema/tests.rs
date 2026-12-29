@@ -856,6 +856,8 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
                 || name.starts_with("harness_runner_legacy_discard")
                 || name.starts_with("harness_runner_stream_discard")
                 || name.starts_with("harness_runner_held_step")
+                || name.starts_with("harness_runner_card_withdrawal")
+                || name.ends_with("_late_dispatch_epoch")
                 || name.starts_with("harness_runner_stopped_step")
                 || name.starts_with("harness_runner_client_message")
                 || name.starts_with("harness_runner_step_picture")
@@ -913,6 +915,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
             "harness_delivery_session",
             "harness_runner_budget_release_due",
             "harness_runner_call_message",
+            "harness_runner_card_withdrawal_due",
             "harness_runner_closed_part_collect",
             "harness_runner_closed_part_locator",
             "harness_runner_closed_session_part",
@@ -952,6 +955,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
             "harness_runner_bring_back",
             "harness_runner_bring_back_owed",
             "harness_runner_budget_release",
+            "harness_runner_card_withdrawal",
             "harness_runner_client_message",
             "harness_runner_closed_part",
             "harness_runner_closed_session",
@@ -959,6 +963,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
             "harness_runner_imported_display",
             "harness_runner_imported_media",
             "harness_runner_journal_position",
+            "harness_runner_late_dispatch_epoch",
             "harness_runner_legacy_discard",
             "harness_runner_limits_word",
             "harness_runner_live_name",
@@ -994,6 +999,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
             "thalamus_import_preparation",
             "thalamus_import_range",
             "thalamus_import_receipt",
+            "harness_runner_drop_late_dispatch_epoch",
             "harness_runner_post_tool_drop",
             "harness_runner_tool_result_drop_proof",
             "runner_retirement_erase_before_activation",

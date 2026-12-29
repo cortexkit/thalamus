@@ -419,7 +419,9 @@ async fn budget_check_restarts_with_identical_parameters_and_changes_id_for_new_
     );
     assert_eq!(lost.await.unwrap()["choice"]["credential_id"], "key-a");
     assert_eq!(started.elapsed(), VERDICT_WAIT);
-    assert!(release.send(()).is_err());
+    release
+        .send(())
+        .expect("a late answer is still taken in, or a card in it would stay open");
 
     rig.pricing.version.store(42, SeqCst);
     rig.restart(true);
@@ -595,7 +597,9 @@ async fn budget_check_a_slow_selection_shares_the_plugin_deadline_with_the_owner
     let reply = checked.await.unwrap();
     assert_eq!(reply["choice"]["credential_id"], "key-a");
     assert_eq!(now.elapsed(), Duration::from_millis(100));
-    assert!(release.send(()).is_err());
+    release
+        .send(())
+        .expect("a late answer is still taken in, or a card in it would stay open");
     *rig.fake.verdict_reply.lock().unwrap() = Ok(pending());
     let paused = rig.main("two").await;
     assert_eq!(paused["refused"]["routing_code"], "spend_limit");

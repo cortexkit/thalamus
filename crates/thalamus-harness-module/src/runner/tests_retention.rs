@@ -549,6 +549,10 @@ async fn a_pi_head_refuses_a_sends_retention_before_anything_is_done_for_it() {
     runner
         .intake_ended_for_test(&core.session_ref().unwrap())
         .await;
+    // The owner's first call records who pays for the chat, whatever it asks.
+    pi::call_as(&runner, &core, "session.head", json!({}))
+        .await
+        .unwrap();
     let before = stored(&runner, &core);
     refused_by_name(pi::call_as(&runner, &core, "session.send", retained()).await);
     let hooked = mc.calls_to("transform.hook");

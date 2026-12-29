@@ -186,6 +186,13 @@ pub const TABLES: &[(&str, Treatment, CarryTreatment, SnapshotTreatment)] = {
             Leave("the restored spending tracker does not own those holds"),
             Local,
         ),
+        // Only the module that filed an approval can take it back.
+        (
+            "harness_runner_card_withdrawal",
+            NotMoved("approvals of ended runs that the source module still has to withdraw"),
+            Leave("the restored spending tracker did not file those approvals"),
+            Local,
+        ),
         // Asked anew where the chat goes on, and no fact of any chat.
         (
             "harness_runner_limits_word",
