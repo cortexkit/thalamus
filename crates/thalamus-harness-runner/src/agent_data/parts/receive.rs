@@ -283,6 +283,12 @@ impl Runner {
                     "storage key {id} can't be read now"
                 )));
             }
+            // Placement takes the writer lease. Reading the arriving files doesn't
+            // select a writing key on a computer that has never sealed a chat.
+            files
+                .writing_key()
+                .await
+                .map_err(|error| data::unavailable(error.to_string()))?;
             self.store.cuts.parts.at_rest(locator).await;
             let beside = files.beside(&files.arriving().join(cut).join(&container));
             let (archive, header) = (files.archive(), arrived.header.clone());

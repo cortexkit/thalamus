@@ -52,14 +52,15 @@ struct Vault {
 
 #[async_trait::async_trait]
 impl ClosedKeys for Vault {
-    async fn load(&self, ring: &DeploymentKey, _every: bool) -> Result<(), String> {
+    async fn load(&self, ring: &DeploymentKey, every: bool) -> Result<(), String> {
         while self.slow.load(Ordering::SeqCst) {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         if self.locked.load(Ordering::SeqCst) {
             return Err("locked".into());
         }
-        add_key(ring, 1, &[7; 32], true);
+        // Listing readable keys does not select a key for the writer.
+        add_key(ring, 1, &[7; 32], !every);
         Ok(())
     }
 }

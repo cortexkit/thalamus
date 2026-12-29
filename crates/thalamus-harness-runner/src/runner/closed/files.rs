@@ -237,7 +237,7 @@ impl ClosedFiles {
         self.readers.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    async fn writing_key(&self) -> Result<(), ArchiveError> {
+    pub(crate) async fn writing_key(&self) -> Result<(), ArchiveError> {
         if self.store.keys().is_loaded() {
             return Ok(());
         }
