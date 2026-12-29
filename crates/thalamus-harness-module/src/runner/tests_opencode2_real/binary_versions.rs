@@ -171,6 +171,8 @@ fn is_exact_responses_pair(first: &str, second: &str) -> bool {
             | ("2.6.6", "2.6.5")
             | ("2.6.6", "2.6.7")
             | ("2.6.7", "2.6.6")
+            | ("2.6.7", "2.7.0")
+            | ("2.7.0", "2.6.7")
     ) || is_rollback_pair(first, second)
 }
 
@@ -553,6 +555,15 @@ async fn real_opencode2_responses_replays_tool_calls_without_changing_request_by
         "no completed tool replay: {control}"
     );
     assert_eq!(control, changed, "OpenCode {a} reopened by {a} versus {b}");
+    if matches!(
+        (a.as_str(), b.as_str()),
+        ("2.6.7", "2.7.0") | ("2.7.0", "2.6.7")
+    ) {
+        let control = responses_after_reopen(&primary, &primary, true).await;
+        let changed = responses_after_reopen(&primary, &other, true).await;
+        assert!(control.contains("input_image"));
+        assert_eq!(control, changed, "image replay from OpenCode {a} to {b}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -92,6 +92,18 @@ test("OpenCode's own notes are left out; effort markers and stored messages stay
   assert.equal(withoutHostNotes(clean), clean);
 });
 
+test("OpenCode 2.7 gives both the catalog note and effort marker an id", () => {
+  const messages = fake<Message[]>([
+    { id: "note", role: "system", content: "Code Mode catalog updated. This catalog replaces the previous one:" },
+    { id: "switch", role: "system", content: [{ type: "effort", effort: "high", previous: "low" }] },
+    { id: "user", role: "user", content: "Code Mode catalog updated." },
+  ]);
+  const kept = withoutHostNotes(messages);
+  assert.deepEqual(kept, messages.slice(1));
+  assert.deepEqual(trace(kept.slice(0, 1), fake<StoredRow[]>([{ id: "switch", type: "model-switched" }])),
+    [{ owner: "switch", ids: [null], message: messages[1] }]);
+});
+
 test("notes are left out from the host-notes epoch on, and always without a compaction plan", () => {
   assert.equal(leavesOutHostNotes(true, RENDER_EPOCH_EFFORT_MARKERS), false);
   assert.equal(leavesOutHostNotes(true, UNRECORDED_RENDER_EPOCH), false);

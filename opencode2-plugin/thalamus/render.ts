@@ -213,12 +213,10 @@ function isEffortChange(message: Message) {
   return Array.isArray(message.content) && message.content.length === 1 && message.content[0]?.type === "effort";
 }
 
-// One of OpenCode's own notes: a system message without an id that is no effort marker.
-// OpenCode builds these from its `system` rows, for example a new day's "Today's date is
-// now ...", or OpenCode 2.4.5's note that its Code Mode tool catalog changed, written when
-// a session first runs on a new OpenCode version.
+// OpenCode 2.7 gives its system notes and effort markers stored IDs. Only
+// effort markers belong in the plan. Our own plan notes are inserted later.
 const isHostNote = (message: Message) =>
-  message.role === "system" && typeof message.id !== "string" && !isEffortChange(message);
+  message.role === "system" && !isEffortChange(message);
 
 // Whether a request leaves out OpenCode's own notes. A session with a compaction plan
 // leaves them out from its view's render epoch `RENDER_EPOCH_HOST_NOTES` on, so a view
@@ -314,7 +312,7 @@ export function trace(messages: readonly Message[], rows: readonly StoredRow[]):
       owner = row.id;
       if (row.type === "assistant") ids = assistantIds(row, message);
       else if (row.type === "user") ids = userIds(row, message);
-      else if (row.type === "compaction") ids = new Array(count).fill(null);
+      else if (row.type === "compaction" || row.type === "model-switched") ids = new Array(count).fill(null);
       else ids = new Array(count).fill("text");
     } else if (typeof message.id === "string") {
       // OpenCode's own compaction summary leads the request; any other unknown message is
@@ -331,9 +329,8 @@ export function trace(messages: readonly Message[], rows: readonly StoredRow[]):
       owner = found[0]!.owner;
       ids = found.map((call) => call!.id);
     } else if (message.role === "system" && isEffortChange(message)) {
-      // A model switch that changes only the effort level, within one model, is sent as
-      // an effort marker (`to-llm-message.ts` `modelSwitched`), a system message with no
-      // id. It belongs to the next model switch row after the message before it: rows
+      // Earlier OpenCode versions send an effort marker without an id.
+      // It belongs to the next model switch row after the message before it: rows
       // between the two (agent switches, idle markers) render nothing.
       const from = previous === null ? 0 : (at.get(previous) ?? -1) + 1;
       nextSwitch ??= nextOfType(rows, "model-switched");
