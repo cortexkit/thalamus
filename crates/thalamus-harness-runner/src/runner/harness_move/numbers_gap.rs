@@ -478,10 +478,10 @@ async fn source_rows(rig: &Rig) -> Vec<ClosedMessage> {
 #[tokio::test]
 async fn numbers_gap_records_the_same_source_in_both_move_forms() {
     let rig = chat().await;
-    let data = tempfile::tempdir().unwrap();
+    let data = crate::tests::module_data_dir();
     rig.runner
         .set_closed_files(ClosedFiles::new(data.path(), Arc::new(SampleKey)));
-    let generated = tempfile::tempdir().unwrap();
+    let generated = crate::tests::module_data_dir();
     let sample = committed();
     let chosen = std::env::var_os(RECORD).map(|folder| PathBuf::from(folder).join(SET));
     let output = chosen.as_deref().unwrap_or(generated.path());
@@ -559,7 +559,7 @@ async fn numbers_gap_records_the_same_source_in_both_move_forms() {
 #[tokio::test]
 async fn numbers_gap_reads_every_recorded_row_and_tag_lookup() {
     let sample = committed();
-    let data = tempfile::tempdir().unwrap();
+    let data = crate::tests::module_data_dir();
     unpack(&sample, data.path());
     assert_eq!(
         fs::read_to_string(sample.join("SHA256SUMS")).unwrap(),
