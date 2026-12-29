@@ -852,7 +852,7 @@ async fn retiring_a_late_session_preserves_a_waiter_on_the_same_route() {
     let feed = late_feed(&ledger, "aft");
     let source = provider.source(1);
     keep_late_source(&ledger, "aft", "head", || source.clone());
-    let waiter = feed.wait("held", source);
+    let waiter = feed.wait("held", source, None);
 
     retire_late_session(&ledger, "head");
     assert_eq!(feed.state().sources.len(), 1);
