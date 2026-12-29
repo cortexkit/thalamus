@@ -6,7 +6,7 @@ const VECTORS: &str = "test-vectors/thalamus-harness-install-phone-v1.1";
 const OUTPUT: &str = "THALAMUS_HARNESS_INSTALL_PHONE_VECTOR_OUTPUT";
 const FINGERPRINT: &str = "5eb94746bbabfdb0835f9ea91fe36f6c";
 
-const COMPUTER_VECTORS: &str = "test-vectors/thalamus-harness-status-computer-v1";
+const COMPUTER_VECTORS: &str = "test-vectors/thalamus-harness-status-computer-v1.1";
 const COMPUTER_OUTPUT: &str = "THALAMUS_HARNESS_STATUS_COMPUTER_VECTOR_OUTPUT";
 
 /// The stamps of a phone that proved its released app, as in Connected Devices' recorded
@@ -34,15 +34,7 @@ impl Phone {
     }
 
     async fn reply(&mut self, case: &str, ty: FrameType) -> Value {
-        self.reply_of(case, ty, None).await
-    }
-
-    /// Records the paths of `rig`'s programs under `/fixture`.
-    async fn reply_of(&mut self, case: &str, ty: FrameType, rig: Option<&Rig>) -> Value {
-        let mut reply = answer(&mut self.wire, CALL, ty).await;
-        if let Some(root) = rig.map(|rig| rig.path("")) {
-            samples::remap_paths(&mut reply, root.to_str().unwrap().trim_end_matches('/'));
-        }
+        let reply = answer(&mut self.wire, CALL, ty).await;
         self.capture.body(case, "reply", &reply);
         reply
     }
@@ -185,7 +177,7 @@ fn computer() -> Value {
 #[tokio::test]
 async fn a_paired_computer_only_reads_the_status() {
     let daemon = Daemon::new();
-    let rig = Rig::for_wire_with_list(samples::list("http://127.0.0.1/claude.tgz"));
+    let rig = Rig::for_wire_with_list(samples::list("http://127.0.0.1/claude.tgz")).at_home();
     rig.seed_for_wire();
     rig.script("bin/agy.exe", "exit 4");
     let (_control, mut wire) = running(&daemon, &rig);
@@ -196,9 +188,7 @@ async fn a_paired_computer_only_reads_the_status() {
     };
 
     app.ask("status", "harness.status", json!({})).await;
-    let status = app
-        .reply_of("status", FrameType::Response, Some(&rig))
-        .await;
+    let status = app.reply("status", FrameType::Response).await;
     let rows = status["result"]["harnesses"].as_array().unwrap();
     let states: Vec<_> = rows.iter().map(|row| row["state"].clone()).collect();
     assert_eq!(
@@ -206,6 +196,7 @@ async fn a_paired_computer_only_reads_the_status() {
         json!(["ready", "failed", "not_installed", "not_installed"]),
         "{status}"
     );
+    assert_eq!(rows[1]["path"], "~/bin/agy.exe");
 
     for (case, operation, params) in [
         ("install-refused", "harness.install", claude()),

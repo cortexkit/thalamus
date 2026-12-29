@@ -39,7 +39,7 @@ fn open_db(path: &Path) -> Arc<SqliteStore> {
     )
 }
 
-fn database(name: &str) -> (PathBuf, Arc<SqliteStore>, Store) {
+pub(crate) fn database(name: &str) -> (PathBuf, Arc<SqliteStore>, Store) {
     let path = crate::tests::scratch::scratch(name).join("store.db");
     let db = open_db(&path);
     let store = Store::open(db.clone()).unwrap();

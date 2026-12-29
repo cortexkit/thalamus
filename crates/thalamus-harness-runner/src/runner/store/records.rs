@@ -1627,38 +1627,27 @@ impl Tx<'_> {
 
     /// What a recovered session's `resume` event lists: the ids of the sends still holding
     /// their prompt, oldest first, and of the calls left `indeterminate`, in run and call
-    /// order, exactly as decoding every send and run would find them. Read in SQL, so no
-    /// send, run or call is decoded into the runner; SQLite still reads each send and call
-    /// row of the session, so the cost follows the session's length, at a small constant.
+    /// order. Every session is asked at a start, so both come from the indexes of what isn't
+    /// settled: reading a long session's sends and calls from the disk took ten seconds. Each
+    /// query repeats the condition its index was made with, or SQLite can't use the index.
     pub(crate) fn resume_lists(&self) -> rusqlite::Result<(Vec<String>, Vec<String>)> {
-        let unhanded = self
-            .tx
-            .prepare(
-                "SELECT json_extract(record,'$.send_id') FROM harness_runner_send \
-                 WHERE session_ref=?1 AND json_type(record,'$.prompt')='text' ORDER BY seq",
-            )?
-            .query_map([self.session_ref], |row| row.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        // A run's calls are in the call table once its record says so (every run this
-        // build writes); a record from before then holds them inline.
-        let indeterminate = self
-            .tx
-            .prepare(
-                "SELECT id FROM (\
-                 SELECT r.seq AS seq, c.slot AS slot, json_extract(c.record,'$.tool_call_id') AS id, \
-                 json_extract(c.record,'$.outcome') AS outcome \
-                 FROM harness_runner_run r JOIN harness_runner_call c \
-                 ON c.session_ref=r.session_ref AND c.run_id=r.run_id \
-                 WHERE r.session_ref=?1 AND json_extract(r.record,'$.calls_external')=1 \
-                 UNION ALL \
-                 SELECT r.seq, CAST(j.key AS INTEGER), json_extract(j.value,'$.tool_call_id'), \
-                 json_extract(j.value,'$.outcome') \
-                 FROM harness_runner_run r, json_each(r.record,'$.calls') j \
-                 WHERE r.session_ref=?1 AND json_extract(r.record,'$.calls_external') IS NOT 1) \
-                 WHERE outcome='indeterminate' ORDER BY seq, slot",
-            )?
-            .query_map([self.session_ref], |row| row.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let ids = |sql: &str| -> rusqlite::Result<Vec<String>> {
+            self.tx
+                .prepare(sql)?
+                .query_map([self.session_ref], |row| row.get(0))?
+                .collect()
+        };
+        let unhanded = ids("SELECT json_extract(record,'$.send_id')
+             FROM harness_runner_send INDEXED BY harness_runner_live_send
+             WHERE session_ref=?1 AND json_extract(record,'$.state')='accepted'
+               AND (COALESCE(json_extract(record,'$.delivered.as'),'pending')='pending'
+                    OR json_extract(record,'$.reconcile_deadline_ms') IS NOT NULL)
+               AND json_type(record,'$.prompt')='text' ORDER BY seq")?;
+        let indeterminate = ids("SELECT json_extract(c.record,'$.tool_call_id')
+             FROM harness_runner_call c INDEXED BY harness_runner_call_live
+             JOIN harness_runner_run r ON r.session_ref=c.session_ref AND r.run_id=c.run_id
+             WHERE c.session_ref=?1 AND c.outcome IN ('pending','indeterminate')
+               AND c.outcome='indeterminate' ORDER BY r.seq, c.slot")?;
         Ok((unhanded, indeterminate))
     }
 

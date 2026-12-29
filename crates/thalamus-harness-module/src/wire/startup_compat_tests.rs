@@ -721,11 +721,11 @@ async fn a_start_goes_on_by_itself_once_the_settings_are_corrected_and_the_vault
     let data = crate::tests::module_data_dir();
     let root = data.path();
     std::fs::write(root.join("config.json"), r#"{"format":2,"unknown":1}"#).unwrap();
-    std::fs::write(root.join("user.jsonc"), r#"{"pi":{"enabeld":false}}"#).unwrap();
+    std::fs::write(root.join("user.jsonc"), r#"{"pi":{"enabled":"no"}}"#).unwrap();
     let (listener, task, mut control, key, daemon_id, version) = start_control(root).await;
     refusal(&mut control, "/unknown in config.json").await;
     std::fs::write(root.join("config.json"), r#"{"format":2}"#).unwrap();
-    refusal(&mut control, "/pi/enabeld in user.jsonc").await;
+    refusal(&mut control, "/pi/enabled in user.jsonc").await;
     std::fs::write(root.join("user.jsonc"), NO_HOSTS).unwrap();
     let waiting = crate::wire::start_hold::WAITING_FOR_VAULT;
     let refused = refusal(&mut control, waiting).await;

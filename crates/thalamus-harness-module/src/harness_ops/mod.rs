@@ -605,6 +605,11 @@ impl StatusReader {
         }
     }
 
+    /// The person's home folder, where the search for their own programs looks.
+    pub(crate) fn home(&self) -> Option<PathBuf> {
+        self.search_environment().home
+    }
+
     fn search_environment(&self) -> SearchEnvironment {
         let environment = SearchEnvironment::read();
         #[cfg(test)]

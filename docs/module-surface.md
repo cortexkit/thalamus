@@ -1086,6 +1086,9 @@ The app on a paired computer may ask `harness.status` and nothing else here, so 
 which agent programs the other computer has. Every other paired device or app gets
 `caller_forbidden`.
 
+For a paired phone or computer, `path` and `reason` in a program's row have `~` instead of the
+home folder, because its name is that of the person's account on this computer.
+
 A row of these three operations has `switched_off: true` while the user settings switch that
 harness off, and lacks the member otherwise. `state` still says what is on the computer, and
 an install still installs. The

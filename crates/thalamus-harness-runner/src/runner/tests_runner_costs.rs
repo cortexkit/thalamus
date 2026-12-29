@@ -184,9 +184,9 @@ async fn startup_recovery_decodes_no_send_or_run_for_its_resume_event() {
     assert_eq!(long, short, "sends, runs and calls decoded");
 }
 
-/// The `resume` event's lists are what decoding every send and run found: the sends
-/// still holding their prompt, and the calls left `indeterminate`, in run order, from
-/// any run of any state.
+/// The `resume` event's lists are what decoding every send and run would find: the sends
+/// still holding their prompt, which no host has taken, and the calls left
+/// `indeterminate`, in run order, from any run of any state.
 #[tokio::test]
 async fn the_resume_lists_match_the_decoded_records() {
     let rig = stand_in::fixture();
@@ -231,6 +231,7 @@ async fn the_resume_lists_match_the_decoded_records() {
             let mut sends: Vec<SendRecord> = tx.sends()?;
             let mut send = sends.remove(1);
             send.prompt = Some("kept".into());
+            send.delivered = None;
             tx.put_send(&send.send_id.clone(), &send)
         })
         .unwrap();

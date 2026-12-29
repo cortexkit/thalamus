@@ -5,7 +5,7 @@
         "can_install": true,
         "harness": "claude-code",
         "label": "not_verified_yet",
-        "path": "/fixture/harnesses/claude-code/2.1.401/package/claude",
+        "path": "~/harnesses/claude-code/2.1.401/package/claude",
         "sign_ins": [
           "oauth:anthropic"
         ],
@@ -29,7 +29,7 @@
           }
         ],
         "harness": "antigravity",
-        "path": "/fixture/bin/agy.exe",
+        "path": "~/bin/agy.exe",
         "reason": "--version exited unsuccessfully: exit status: 4",
         "reason_code": "doesnt_start",
         "sign_ins": [

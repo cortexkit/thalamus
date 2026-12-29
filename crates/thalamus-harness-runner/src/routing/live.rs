@@ -7,23 +7,28 @@ use subc_client_rs::{
 };
 use subc_protocol::{BindIdentity, RouteTarget};
 
+/// Only a router that lists this gets [`ENDS_ON_FINAL_REFUSAL`]. While AI Model Routing 0.1.2 starts,
+/// it can price a step wrongly and answer an unchanged question with a final refusal, which would
+/// end the run. No version with that fault lists this group.
+use cortexkit_role_routing::capabilities::ACCOUNT_CONTINUE_BILLING as PRICES_FROM_THE_START;
 /// Tells routing that a run which comes back from a pause ends on a refusal that no later answer
 /// can change. Routing sends such a refusal only on a route that names it.
 use cortexkit_role_routing::ACCOUNT_FINAL_ON_RESUME_CONSUMER as ENDS_ON_FINAL_REFUSAL;
-/// Off until those who read how a turn ended treat `spending_placement_changed` right: Agent
-/// Coordination and Magic Context must not ask again by themselves, and Chat Views and the apps
-/// need the words for it.
-const NAMES_FINAL_REFUSALS: bool = false;
+/// How long account questions wait to learn what the router lists. It's read once for each
+/// connection. A router that doesn't say it in time counts as an older one.
+const LISTING_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// A trial names a file here and removes it to run as an older runner that can't end a run on
+/// such a refusal.
 #[cfg(feature = "test-support")]
-fn test_names_final_refusals() -> bool {
+fn trial_names_final_refusals() -> bool {
     std::env::var_os("THALAMUS_TEST_ROUTING_FINAL_REFUSALS")
-        .is_some_and(|path| PathBuf::from(path).is_file())
+        .is_none_or(|path| PathBuf::from(path).is_file())
 }
 
 #[cfg(not(feature = "test-support"))]
-fn test_names_final_refusals() -> bool {
-    false
+fn trial_names_final_refusals() -> bool {
+    true
 }
 
 #[derive(Debug)]
@@ -372,7 +377,8 @@ pub(super) struct Live {
     /// harness name on the bind.
     module_id: &'static str,
     attested: bool,
-    /// Whether routes name [`ENDS_ON_FINAL_REFUSAL`].
+    /// Whether a route to a router that lists [`PRICES_FROM_THE_START`] names
+    /// [`ENDS_ON_FINAL_REFUSAL`]. Only tests switch it off.
     names_final_refusals: bool,
     spend_check_waits: AtomicBool,
     spending_unsettled: AtomicBool,
@@ -382,6 +388,14 @@ pub(super) struct Live {
     discovering: tokio::sync::Mutex<()>,
     scoped: pool::Pool,
     scopes: Arc<crate::scope_epochs::ScopeEpochs>,
+}
+
+/// The consumer capabilities that depend on the router and on the kind of question.
+#[derive(Clone, Copy, Default)]
+struct AccountWords {
+    final_refusals: bool,
+    waits: bool,
+    unsettled: bool,
 }
 
 // The relay's whole-call timeout cancels discovery or the call future. Treat
@@ -409,7 +423,7 @@ impl Live {
         Self {
             module_id,
             attested: nonce.is_some() || subc_os::registration_channel::supervised(),
-            names_final_refusals: NAMES_FINAL_REFUSALS,
+            names_final_refusals: true,
             spend_check_waits: Default::default(),
             spending_unsettled: Default::default(),
             scopes: upgrade.scopes.clone(),
@@ -421,14 +435,27 @@ impl Live {
         }
     }
 
-    fn names_final_refusals(&self) -> bool {
-        self.names_final_refusals || test_names_final_refusals()
+    fn names_final_refusals(&self, listed: Option<&BTreeSet<String>>) -> bool {
+        self.names_final_refusals
+            && trial_names_final_refusals()
+            && listed.is_some_and(|names| names.contains(PRICES_FROM_THE_START))
     }
 
-    fn names_wait_with(&self, final_refusals: bool) -> bool {
-        // The account's paid credential can change during the wait. Only readers
-        // of final refusals can act on Routing's answer when that happens.
-        final_refusals && self.spend_check_waits.load(Ordering::Relaxed)
+    /// What an account question names on its route to the router `module`.
+    async fn account_words(&self, module: &str, can_wait: bool) -> AccountWords {
+        if !self.names_final_refusals {
+            return AccountWords::default();
+        }
+        let listed = advertisement::listed_within(self, module, LISTING_WAIT).await;
+        let final_refusals = self.names_final_refusals(listed.as_ref());
+        // The account's paid credential can change during a wait. Only a reader of final
+        // refusals can act on the router's answer when that happens.
+        let waits = final_refusals && self.spend_check_waits.load(Ordering::Relaxed);
+        AccountWords {
+            final_refusals,
+            waits,
+            unsettled: waits && can_wait && self.spending_unsettled.load(Ordering::Relaxed),
+        }
     }
 
     async fn connection(&self) -> Result<Arc<dyn Connection>, Failure> {
@@ -576,7 +603,10 @@ impl Provider for Live {
     }
 
     fn names_spend_check_waits(&self) -> bool {
-        self.names_wait_with(self.names_final_refusals())
+        let cached = self.cached.lock().unwrap_or_else(|p| p.into_inner());
+        let provider = cached.provider.as_deref();
+        let listed = provider.and_then(|module| cached.advertisement.cached_for(module));
+        self.spend_check_waits.load(Ordering::Relaxed) && self.names_final_refusals(listed.as_ref())
     }
 
     fn set_spending_unsettled(&self, enabled: bool) {
@@ -625,7 +655,7 @@ impl Provider for Live {
     }
 
     async fn call(&self, module: &str, method: &str, params: Value) -> Result<Value, CallFailure> {
-        self.call_unscoped_request(module, method, params, false)
+        self.call_unscoped_request(module, method, params, AccountWords::default())
             .await
     }
 
@@ -636,7 +666,7 @@ impl Provider for Live {
         method: &str,
         params: Value,
     ) -> Result<Value, CallFailure> {
-        self.call_scoped_request(scope, module, method, params, false)
+        self.call_scoped_request(scope, module, method, params, AccountWords::default())
             .await
     }
 
@@ -648,13 +678,14 @@ impl Provider for Live {
         can_wait: bool,
     ) -> Result<Value, CallFailure> {
         let method = "route.account_for";
+        let words = self.account_words(module, can_wait).await;
         match scope {
             Some(scope) => {
-                self.call_scoped_request(scope, module, method, params, can_wait)
+                self.call_scoped_request(scope, module, method, params, words)
                     .await
             }
             None => {
-                self.call_unscoped_request(module, method, params, can_wait)
+                self.call_unscoped_request(module, method, params, words)
                     .await
             }
         }
@@ -667,7 +698,7 @@ impl Live {
         module: &str,
         method: &str,
         params: Value,
-        can_wait: bool,
+        words: AccountWords,
     ) -> Result<Value, CallFailure> {
         if !self.attested {
             return Err(CallFailure::Unreachable);
@@ -682,7 +713,7 @@ impl Live {
             armed: true,
         };
         let result = self
-            .request(connection.as_ref(), None, module, method, params, can_wait)
+            .request(connection.as_ref(), None, module, method, params, words)
             .await;
         flight.armed = matches!(&result, Err(Failure::Transport));
         self.answer(None, module, result)
@@ -694,7 +725,7 @@ impl Live {
         module: &str,
         method: &str,
         params: Value,
-        can_wait: bool,
+        words: AccountWords,
     ) -> Result<Value, CallFailure> {
         if !self.attested {
             return Err(CallFailure::Unreachable);
@@ -712,7 +743,7 @@ impl Live {
                     module,
                     method,
                     params,
-                    can_wait,
+                    words,
                 )
                 .await;
             if !matches!(&result, Err(Failure::Transport)) {
@@ -746,7 +777,7 @@ impl Live {
         module: &str,
         method: &str,
         params: Value,
-        can_wait: bool,
+        words: AccountWords,
     ) -> Result<Vec<u8>, Failure> {
         let mut options = CallOptions {
             scope: scope.map(SessionScope::selector),
@@ -758,32 +789,24 @@ impl Live {
                 .with_consumer_capability("causes/v1")
                 .expect("a static capability");
         }
-        let final_refusals = self.names_final_refusals();
-        let capability = match method {
-            cortexkit_role_budget::VERDICT if self.spend_check_waits.load(Ordering::Relaxed) => {
-                Some(cortexkit_role_budget::LIMITS_KNOWN_CONSUMER)
-            }
-            "route.account_for" if self.names_wait_with(final_refusals) => {
-                Some(crate::runner::spend_wait::ROUTING_CAPABILITY)
-            }
-            _ => None,
-        };
-        if let Some(capability) = capability {
-            options = options
-                .with_consumer_capability(capability)
-                .expect("a static capability");
-            if self.spending_unsettled.load(Ordering::Relaxed)
-                && (method == cortexkit_role_budget::VERDICT || can_wait)
-            {
+        let verdict_waits = method == cortexkit_role_budget::VERDICT
+            && self.spend_check_waits.load(Ordering::Relaxed);
+        let unsettled =
+            words.unsettled || verdict_waits && self.spending_unsettled.load(Ordering::Relaxed);
+        for (named, capability) in [
+            (verdict_waits, cortexkit_role_budget::LIMITS_KNOWN_CONSUMER),
+            (words.waits, crate::runner::spend_wait::ROUTING_CAPABILITY),
+            (
+                unsettled,
+                cortexkit_role_budget::SPENDING_UNSETTLED_CONSUMER,
+            ),
+            (words.final_refusals, ENDS_ON_FINAL_REFUSAL),
+        ] {
+            if named {
                 options = options
-                    .with_consumer_capability(cortexkit_role_budget::SPENDING_UNSETTLED_CONSUMER)
+                    .with_consumer_capability(capability)
                     .expect("a static capability");
             }
-        }
-        if final_refusals {
-            options = options
-                .with_consumer_capability(ENDS_ON_FINAL_REFUSAL)
-                .expect("a static capability");
         }
         connection
             .call(

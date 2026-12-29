@@ -87,6 +87,14 @@ impl Rig {
         Self::with_bundle(&decisions::signed_bundle(harnesses)).isolate_wire()
     }
 
+    /// The person's home is the folder of this rig.
+    pub(crate) fn at_home(mut self) -> Self {
+        let home = self.path("");
+        let reader = Arc::get_mut(&mut self.reader).unwrap();
+        reader.search.as_mut().unwrap().home = Some(home);
+        self
+    }
+
     fn isolate_wire(mut self) -> Self {
         Arc::get_mut(&mut self.reader).unwrap().search = Some(SearchEnvironment {
             platform: SearchPlatform::Windows, // Restrict discovery to the fixture PATH.

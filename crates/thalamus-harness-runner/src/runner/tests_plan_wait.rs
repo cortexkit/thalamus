@@ -949,7 +949,9 @@ async fn the_switches_control_discovery_for_every_host() {
 
 #[tokio::test]
 async fn wait_for_account_recorded_reader_sequence() {
-    super::causes::without_causes_for_test(wait_for_account_reader_sequence()).await;
+    // Three whole chats in one future: a build without optimization needs more than a test
+    // thread's stack for it when it stands in the frame.
+    super::causes::without_causes_for_test(Box::pin(wait_for_account_reader_sequence())).await;
 }
 
 async fn wait_for_account_reader_sequence() {

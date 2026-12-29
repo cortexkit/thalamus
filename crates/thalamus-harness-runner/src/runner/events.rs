@@ -655,6 +655,7 @@ impl Runner {
             }
             runner.delete_changed_lines().await;
             runner.start_event_prune().await;
+            runner.check_message_counts().await;
         }
     }
 

@@ -167,9 +167,6 @@ impl Trial {
                 modules["aft"]["env"]["FIXTURE_APPROVAL_TOOL_GATE"] = json!(root);
             }
             if let Mode::Outage { final_refusals, .. } = mode {
-                let marker = root.join("spend-check-waits");
-                std::fs::write(&marker, "").unwrap();
-                modules[MODULE_ID]["env"]["THALAMUS_TEST_SPEND_CHECK_WAITS"] = json!(marker);
                 if !final_refusals {
                     std::fs::remove_file(root.join("name-final-refusals")).unwrap();
                 }

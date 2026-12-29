@@ -178,15 +178,23 @@ fn live(connections: Vec<Result<Arc<dyn Connection>, Failure>>) -> (Arc<Live>, A
         calls,
     )
 }
+/// A relay that found a router whose `role.describe` lists `groups`.
+async fn found_router(names_final_refusals: bool, groups: &[&str]) -> (Arc<Fake>, Arc<Live>) {
+    let fake = Fake::new("router");
+    fake.describe_answer.lock().unwrap().as_mut().unwrap()["capabilities"] = json!(groups);
+    let (mut live, _) = live(vec![Ok(fake.clone())]);
+    Arc::get_mut(&mut live).unwrap().names_final_refusals = names_final_refusals;
+    assert_eq!(live.discover().await.as_deref(), Ok("router"));
+    (fake, live)
+}
+
 fn refused(code: &str) -> Failure {
     Failure::Refusal(json!({"code":code,"detail":{"until_ms":5000}}))
 }
 
 #[tokio::test]
 async fn spending_unsettled_capabilities_distinguish_covered_and_legacy_routes() {
-    let fake = Fake::new("router");
-    let (mut live, _) = live(vec![Ok(fake.clone())]);
-    Arc::get_mut(&mut live).unwrap().names_final_refusals = true;
+    let (fake, live) = found_router(true, &[PRICES_FROM_THE_START]).await;
     let params = json!({"provider":"anthropic","model":"opus","admission_id":"first"});
     live.set_spending_unsettled(true);
     live.call_account(None, "router", params.clone(), true)
@@ -1266,11 +1274,14 @@ async fn unheld_paid_step_waits_only_when_the_route_can_name_the_wait() {
     use crate::runner::spend_check::Question;
     use cortexkit_role_budget::{Kind, VerdictRequest};
 
-    for (spend_wait, final_refusal, waits) in [
-        (false, false, false),
-        (true, false, false),
-        (false, true, false),
-        (true, true, true),
+    const NEW: &[&str] = &[PRICES_FROM_THE_START];
+    for (spend_wait, final_refusal, router, waits) in [
+        (false, false, Some(NEW), false),
+        (true, false, Some(NEW), false),
+        (false, true, Some(NEW), false),
+        (true, true, Some(NEW), true),
+        (true, true, Some(&[] as &[&str]), false),
+        (true, true, None, false),
     ] {
         let catalog = Arc::new(Listed {
             budget: Some(BudgetCatalog::Away),
@@ -1278,6 +1289,11 @@ async fn unheld_paid_step_waits_only_when_the_route_can_name_the_wait() {
         });
         let (mut live, _) = live(vec![Ok(catalog)]);
         Arc::get_mut(&mut live).unwrap().names_final_refusals = final_refusal;
+        if let Some(listed) = router {
+            let mut cached = live.cached.lock().unwrap();
+            cached.provider = Some("router".into());
+            cached.advertisement.learn("router", listed);
+        }
         let relay = Relay::new(live);
         relay.set_spend_check_waits(spend_wait);
         relay
@@ -1301,7 +1317,8 @@ async fn unheld_paid_step_waits_only_when_the_route_can_name_the_wait() {
                 (waits, answer),
                 (true, BudgetAnswer::Wait) | (false, BudgetAnswer::GoOn)
             ),
-            "wrong unheld verdict with wait={spend_wait} and final refusal={final_refusal}"
+            "wrong unheld verdict with wait={spend_wait}, final refusal={final_refusal} and a \
+             router that lists {router:?}"
         );
     }
 }
@@ -1405,54 +1422,73 @@ fn a_router_that_restarts_or_has_stopped_is_away_and_not_absent() {
 
 /// Routing is told that a run waits for the check of its spending only together with the word for
 /// its final refusals. A wait can outlive the key that was checked, and only that word lets
-/// routing end the run then.
+/// routing end the run then. A router that doesn't list the group is told neither: as it starts,
+/// AI Model Routing 0.1.2 can refuse an unchanged question for good.
 #[tokio::test]
-async fn a_route_names_the_wait_for_a_spending_check_only_with_final_refusals() {
-    for both in [false, true] {
-        let fake = Fake::new("router");
-        let (mut live, _) = live(vec![Ok(fake.clone())]);
-        Arc::get_mut(&mut live).unwrap().names_final_refusals = both;
+async fn a_route_names_the_wait_and_final_refusals_only_together_and_to_a_newer_router() {
+    for (on, groups, named) in [
+        (true, &[PRICES_FROM_THE_START] as &[&str], true),
+        (true, &["account_continue"], false),
+        (false, &[PRICES_FROM_THE_START], false),
+    ] {
+        let (fake, live) = found_router(on, groups).await;
         live.set_spend_check_waits(true);
         live.set_spending_unsettled(true);
         live.call_account(None, "router", json!({}), true)
             .await
             .unwrap();
-        let named = fake.requests.lock().unwrap()[0]
-            .options
-            .consumer_capabilities()
-            .to_vec();
+        // A report about an account is no question that a run waits for.
+        live.call("router", "route.report", json!({}))
+            .await
+            .unwrap();
+        let requests = fake.requests.lock().unwrap();
         for word in [
             crate::runner::spend_wait::ROUTING_CAPABILITY,
             cortexkit_role_budget::SPENDING_UNSETTLED_CONSUMER,
             ENDS_ON_FINAL_REFUSAL,
         ] {
-            assert_eq!(named.iter().any(|name| name == word), both, "{word}");
+            let has = |index: usize| {
+                let words = requests[index].options.consumer_capabilities();
+                words.iter().any(|name| name == word)
+            };
+            assert_eq!(
+                has(0),
+                named,
+                "{word}, switched on: {on}, router: {groups:?}"
+            );
+            assert!(!has(1), "{word}");
         }
     }
 }
 
-/// Routing sends a paused run its final refusal only on a route that names this. It's named only
-/// once the readers of such an ending are ready for it.
-#[tokio::test]
-async fn a_route_names_final_refusals_only_when_that_is_switched_on() {
-    for on in [false, true] {
-        let fake = Fake::new("router");
-        let (mut live, _) = live(vec![Ok(fake.clone())]);
-        Arc::get_mut(&mut live).unwrap().names_final_refusals = on;
-        assert_eq!(live.discover().await.as_deref(), Ok("router"));
-        let refused = Reply::Fail(refused("account_hold"));
-        fake.replies.lock().unwrap().push_back(refused);
-        let _ = live.call("router", "route.account_for", json!({})).await;
-        let options = fake.requests.lock().unwrap()[0].options.clone();
-        let mut expected = CallOptions::default();
-        if on {
-            expected = expected
-                .with_consumer_capability("account-final-on-resume/v1")
-                .unwrap();
-        }
-        let expected = expected.with_consumer_capability("causes/v1").unwrap();
-        assert_eq!(options.reverse_requests, expected.reverse_requests);
-    }
-    // The word goes to routing with the version that brings the readers.
-    const { assert!(!NAMES_FINAL_REFUSALS) };
+/// A router that never says what it lists gets the question all the same, as an older one.
+#[tokio::test(start_paused = true)]
+async fn a_router_that_doesnt_say_what_it_lists_delays_a_question_only_briefly() {
+    let (fake, live) = found_router(true, &[PRICES_FROM_THE_START]).await;
+    describe_finished(&live).await;
+    live.cached.lock().unwrap().advertisement.disconnect();
+    *fake.describe_release.lock().unwrap() = Some(Arc::default());
+    let start = tokio::time::Instant::now();
+    live.call_account(None, "router", json!({}), true)
+        .await
+        .unwrap();
+    let waited = start.elapsed();
+    assert!(
+        waited <= LISTING_WAIT && waited > LISTING_WAIT / 2,
+        "{waited:?}"
+    );
+    let requests = fake.requests.lock().unwrap();
+    let words = requests[0].options.consumer_capabilities();
+    assert!(!words.iter().any(|name| name == ENDS_ON_FINAL_REFUSAL));
+}
+
+/// The released module has the switch on.
+#[test]
+fn the_module_names_final_refusals_to_a_newer_router() {
+    let upgrade = Arc::new(Upgrade::default());
+    let live = Live::new(PathBuf::new(), None, "thalamus-harness", upgrade);
+    let listed = |name: &str| [name.to_owned()].into();
+    assert!(live.names_final_refusals(Some(&listed(PRICES_FROM_THE_START))));
+    assert!(!live.names_final_refusals(Some(&listed("account_continue"))));
+    assert!(!live.names_final_refusals(None));
 }

@@ -783,6 +783,8 @@ pub(crate) fn open_runner(
     runner.set_plan_waits(true);
     runner.set_session_holds(true);
     runner.set_spend_limit_refusals(true);
+    runner.set_spend_check_waits(true);
+    runner.set_spending_unsettled(true);
     runner.set_turn_end_stamps(true);
     runner.set_mid_run_model(true);
     runner.set_package_source(Arc::new(
@@ -814,12 +816,6 @@ pub(crate) fn open_runner(
     )?;
     routing.attach_events(&route_events);
     runner.set_routing(routing.clone());
-    #[cfg(feature = "test-support")]
-    if std::env::var_os("THALAMUS_TEST_SPEND_CHECK_WAITS")
-        .is_some_and(|path| std::path::PathBuf::from(path).is_file())
-    {
-        runner.set_spend_check_waits(true);
-    }
     runner.start_budget_release_worker(routing.clone());
     let routes = crate::compaction::client::SubcRoutes::new(
         connection_file_path.to_path_buf(),
@@ -3303,7 +3299,14 @@ async fn serve_control<R: AsyncRead + Unpin>(
                                     None
                                 };
                                 match request.serve(management.as_deref(), runner.as_deref()).await {
-                                    Ok(value) => reply(&frame, FrameType::Response, value?),
+                                    Ok(value) => {
+                                        let mut value = value?;
+                                        if device {
+                                            let home = management.as_deref().and_then(harness_ops::StatusReader::home);
+                                            paired_device::without_home(&mut value, home.as_deref());
+                                        }
+                                        reply(&frame, FrameType::Response, value)
+                                    }
                                     Err(refusal) => refusal_frame(&frame, &refusal),
                                 }
                             }).await;

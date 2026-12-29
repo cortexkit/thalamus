@@ -284,6 +284,7 @@ pub mod harness_content;
 pub mod lifetime_numbers;
 pub(crate) mod media;
 pub mod media_backfill;
+mod message_counts;
 pub mod message_numbers;
 pub(crate) mod model_digest;
 pub mod moved_messages;
@@ -1920,13 +1921,12 @@ impl Store {
         })?;
         let content = Arc::new(harness_content::ContentSources::new(adapters));
         store.with_conn(|conn| {
-            let invalid: bool = conn.query_row("SELECT EXISTS(
-                SELECT 1 FROM harness_runner_lineage l LEFT JOIN harness_runner_window w USING(session_ref,lineage)
-                WHERE (w.session_ref IS NOT NULL OR NOT EXISTS(SELECT 1 FROM harness_runner_session s WHERE s.session_ref=l.session_ref))
-                AND (COALESCE(w.row_count,entry_count) != (SELECT COUNT(*) FROM harness_runner_entry e WHERE e.session_ref=l.session_ref AND e.lineage=l.lineage)
-                    OR (entry_count>COALESCE(first_ordinal,0) AND (
-                        (SELECT MAX(ordinal) FROM harness_runner_entry e WHERE e.session_ref=l.session_ref AND e.lineage=l.lineage)!=entry_count-1
-                        OR (SELECT MIN(ordinal) FROM harness_runner_entry e WHERE e.session_ref=l.session_ref AND e.lineage=l.lineage)!=COALESCE(first_ordinal,0)))))", [], |r| r.get(0))?;
+            // Where each chat's messages begin and end. How many lie between is counted after
+            // the start ([`message_counts`]).
+            let invalid: bool = conn.query_row(&format!("SELECT EXISTS(SELECT 1 {}
+                AND entry_count>COALESCE(first_ordinal,0) AND (
+                    (SELECT MAX(ordinal) FROM harness_runner_entry e WHERE e.session_ref=l.session_ref AND e.lineage=l.lineage) IS NOT entry_count-1
+                    OR (SELECT MIN(ordinal) FROM harness_runner_entry e WHERE e.session_ref=l.session_ref AND e.lineage=l.lineage) IS NOT COALESCE(first_ordinal,0)))", message_counts::READ_LINES), [], |r| r.get(0))?;
             if invalid { return Err(rusqlite::Error::InvalidQuery); }
             Ok(())
         })?;

@@ -30,6 +30,13 @@ impl Default for Advertisement {
 }
 
 impl Advertisement {
+    #[cfg(test)]
+    pub(super) fn learn(&mut self, module: &str, names: &[&str]) {
+        self.module = Some(module.to_owned());
+        self.known = Some(names.iter().map(|name| name.to_string()).collect());
+        self.current = true;
+    }
+
     pub(super) fn cached_for(&self, module: &str) -> Option<BTreeSet<String>> {
         (self.module.as_deref() == Some(module))
             .then(|| self.known.clone())
@@ -158,6 +165,25 @@ pub(super) async fn card_capabilities(live: &Live, module: &str) -> Option<BTree
         return Some(names);
     }
     wait_for(live, module, true).await
+}
+
+/// What the router lists on this connection. A read that is under way is waited for until `limit`
+/// after its start, so one that hangs delays the questions of that time and no later ones.
+pub(super) async fn listed_within(
+    live: &Live,
+    module: &str,
+    limit: Duration,
+) -> Option<BTreeSet<String>> {
+    if let Some(names) = read_for(live, module, Instant::now(), true) {
+        return Some(names);
+    }
+    let started = {
+        let cached = live.cached.lock().unwrap_or_else(|p| p.into_inner());
+        cached.advertisement.attempted?
+    };
+    let left = limit.saturating_sub(started.elapsed());
+    let listed = tokio::time::timeout(left, wait_for(live, module, true)).await;
+    listed.ok().flatten()
 }
 
 async fn wait_for(live: &Live, module: &str, require_current: bool) -> Option<BTreeSet<String>> {
