@@ -73,53 +73,57 @@ const RUNS_MIGRATIONS: &[Migration] = &[Migration {
 ALTER TABLE payer_record ADD COLUMN turn_id TEXT;",
 }];
 
-const PAYER_CHAINS: [(&str, &[Migration], &str); 2] = [
+// What the Spending Tracker reads beside the columns above. Each chain only adds columns that may
+// be empty, so an older build still opens and writes the store.
+const PAID_CREDITS_NAMESPACE: &str = "payer_paid_credits";
+const PAID_CREDITS_MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    statements: "ALTER TABLE payer_record ADD COLUMN paid_credits INTEGER CHECK (paid_credits = 1);
+ALTER TABLE payer_record ADD COLUMN provider_paid_credits INTEGER CHECK (provider_paid_credits IN (0, 1));",
+}];
+const SIGN_IN_NAMESPACE: &str = "payer_sign_in";
+const SIGN_IN_MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    statements: "ALTER TABLE payer_record ADD COLUMN sign_in_provider TEXT;
+ALTER TABLE payer_record ADD COLUMN sign_in_method TEXT;",
+}];
+
+const PAYER_CHAINS: [(&str, &[Migration], &str); 4] = [
     (NAMESPACE, MIGRATIONS, "payer store schema ahead"),
     (RUNS_NAMESPACE, RUNS_MIGRATIONS, "payer runs schema ahead"),
+    (
+        PAID_CREDITS_NAMESPACE,
+        PAID_CREDITS_MIGRATIONS,
+        "payer paid credits schema ahead",
+    ),
+    (
+        SIGN_IN_NAMESPACE,
+        SIGN_IN_MIGRATIONS,
+        "payer sign-in facts schema ahead",
+    ),
 ];
 
-// Enable only after the Spending Tracker can read the payer-paid-credits-v1 samples.
-pub(super) const WRITE_PAID_CREDITS: bool = false;
-const PAID_CREDITS_CHAIN: (&str, &[Migration], &str) = (
-    "payer_paid_credits",
-    &[Migration {
-        version: 1,
-        statements: "ALTER TABLE payer_record ADD COLUMN paid_credits INTEGER CHECK (paid_credits = 1);
-ALTER TABLE payer_record ADD COLUMN provider_paid_credits INTEGER CHECK (provider_paid_credits IN (0, 1));",
-    }],
-    "payer paid credits schema ahead",
-);
+/// The payer store's number in the first public release, 0.1.0, whose `payer` chain ended at
+/// version 2.
+const FIRST_RELEASED_STORE: u32 = 3;
 
-const SIGN_IN_CHAIN: (&str, &[Migration], &str) = (
-    "payer_sign_in",
-    &[Migration {
-        version: 1,
-        statements: "ALTER TABLE payer_record ADD COLUMN sign_in_provider TEXT;
-ALTER TABLE payer_record ADD COLUMN sign_in_method TEXT;",
-    }],
-    "payer sign-in facts schema ahead",
-);
-
-fn payer_chains(
-    paid_credits: bool,
-) -> impl Iterator<Item = (&'static str, &'static [Migration], &'static str)> {
-    PAYER_CHAINS
-        .into_iter()
-        .chain(paid_credits.then_some(PAID_CREDITS_CHAIN))
-        .chain(paid_credits.then_some(SIGN_IN_CHAIN))
-}
-
-/// One number for the payer store's schema that grows with every migration: its chains'
-/// versions added up.
+/// The number that the release names for the payer store. As for `store.db`, it rises only with
+/// a later version of a chain, which an older program can't open, not with a new chain.
 pub fn schema_number() -> u32 {
-    payer_chains(WRITE_PAID_CREDITS)
-        .filter_map(|(_, chain, _)| Some(chain.last()?.version))
-        .sum()
+    let later_versions: u32 = PAYER_CHAINS
+        .iter()
+        .map(|(name, chain, _)| {
+            let first = if *name == NAMESPACE { 2 } else { 1 };
+            chain.last().map_or(0, |last| last.version - first)
+        })
+        .sum();
+    FIRST_RELEASED_STORE + later_versions
 }
 
 /// Highest supported versions for the chains applied when the payer store opens.
 pub fn chain_versions() -> impl Iterator<Item = (&'static str, u32)> {
-    payer_chains(WRITE_PAID_CREDITS)
+    PAYER_CHAINS
+        .into_iter()
         .map(|(name, chain, _)| (name, chain))
         .chain([
             (
@@ -161,13 +165,6 @@ pub fn path(module_root: &Path) -> std::path::PathBuf {
 /// A restore of an older copy gives the store a new incarnation, so Astrocyte reads it
 /// again from the lowest `seq` instead of skipping the rows the copy reuses numbers for.
 pub fn open(path: &Path) -> Result<(Arc<SqliteStore>, Arc<HighWater>), crate::Error> {
-    open_configured(path, WRITE_PAID_CREDITS)
-}
-
-pub(super) fn open_configured(
-    path: &Path,
-    paid_credits: bool,
-) -> Result<(Arc<SqliteStore>, Arc<HighWater>), crate::Error> {
     let directory = path.parent().ok_or("payer store path has no parent")?;
     #[cfg(unix)]
     std::fs::create_dir_all(directory)?;
@@ -190,7 +187,7 @@ pub(super) fn open_configured(
         },
     })?);
     crate::removals::flush_checkpoints_fully(&store)?;
-    for (name, chain, refused) in payer_chains(paid_credits) {
+    for (name, chain, refused) in PAYER_CHAINS {
         if store.migrate(name, chain)?.store_ahead() {
             return Err(refused.into());
         }
@@ -214,7 +211,7 @@ pub(super) fn open_configured(
         tracing::warn!(target: "payer", path = %path.display(), report = ?handle.report(),
             "payer store restored from an older copy, or its restore check found an anomaly");
     }
-    carried::take_over(directory, &store, &handle, paid_credits);
+    carried::take_over(directory, &store, &handle);
     Ok((store, handle))
 }
 
@@ -340,16 +337,6 @@ pub fn insert(
     rows: &[Row],
     now_ms: u64,
 ) -> Result<Inserted, crate::Error> {
-    insert_configured(store, high_water, rows, now_ms, WRITE_PAID_CREDITS)
-}
-
-pub(super) fn insert_configured(
-    store: &SqliteStore,
-    high_water: &HighWater,
-    rows: &[Row],
-    now_ms: u64,
-    paid_credits: bool,
-) -> Result<Inserted, crate::Error> {
     write_rows(
         store,
         high_water,
@@ -359,7 +346,6 @@ pub(super) fn insert_configured(
             declaration: None,
             provider_paid_credits: None,
         }),
-        paid_credits,
         None,
     )
 }
@@ -375,7 +361,6 @@ fn write_rows<'a>(
     store: &SqliteStore,
     high_water: &HighWater,
     rows: impl Iterator<Item = WriteRow<'a>> + Clone,
-    paid_credits: bool,
     restored_at_ms: Option<i64>,
 ) -> Result<Inserted, crate::Error> {
     let mut failure = None;
@@ -429,9 +414,7 @@ fn write_rows<'a>(
             written += new;
             if new == 0 {
                 reused.extend(other_request(tx, row)?);
-            } else if paid_credits
-                && (row.paid_credits || provider_paid_credits.is_some() || row.sign_in.is_some())
-            {
+            } else if row.paid_credits || provider_paid_credits.is_some() || row.sign_in.is_some() {
                 let sign_in = row.sign_in.as_ref();
                 tx.execute(
                     "UPDATE payer_record SET paid_credits=?1, provider_paid_credits=?2,

@@ -2,6 +2,14 @@
 //! are answered with.
 use super::*;
 
+fn fork_decision_refused() -> Refusal {
+    Refusal::new(
+        "routing_decision_refused",
+        "routing did not grant an account under the head's decision",
+        Some(json!({"reason":"unknown_decision"})),
+    )
+}
+
 use crate::runner::program_refusal::Wanted;
 
 impl Runner {
@@ -49,10 +57,32 @@ impl Runner {
             .map(|handle| handle.id.0.clone())
             .ok_or_else(|| base_unavailable("the session has sent no model request"))?;
         // A head that stores no message has sent no request a fork could be based on.
-        let at = self
-            .store
-            .read(&session_ref, |tx| tx.newest_host_mid(&session.lineage))?
-            .ok_or_else(|| base_unavailable("the session has sent no model request"))?;
+        let strict = crate::runner::routing::gateway_owns_accounts(binding.harness());
+        let (at, base_run) = self.store.snapshot(&session_ref, |tx| {
+            let at = tx.newest_host_mid(&session.lineage)?;
+            let base_run = if let Some(at) = at.as_deref().filter(|_| strict) {
+                match tx
+                    .entry_index_by_mid(&session.lineage, at)?
+                    .and_then(|entry| entry.run_id)
+                {
+                    Some(run) => tx.run_state::<RunRecord>(&run)?,
+                    None => None,
+                }
+            } else {
+                None
+            };
+            Ok((at, base_run))
+        })?;
+        let at = at.ok_or_else(|| base_unavailable("the session has sent no model request"))?;
+        // A send may be admitted after the request used as the fork's base. Its
+        // decision cannot replace the decision of the request we are forking.
+        let route_decision_id = match base_run {
+            Some(run) => run.route_decision_id,
+            None if strict => self
+                .gateway_request_run(&session_ref)?
+                .and_then(|run| run.route_decision_id),
+            None => None,
+        };
         // The base is the newest request the head has sent by this moment. It is taken
         // before anything below waits, so a request the head sends meanwhile is not it.
         let based_at_ms = crate::now().0;
@@ -77,7 +107,10 @@ impl Runner {
             .clone();
         // The head's account is the one routing admitted last for the head. Admitted for
         // another route than the head's model, it isn't the account the base was sent on.
-        let account = match relay.and_then(|relay| relay.latest_admission(&session_ref)) {
+        let account = match relay
+            .filter(|_| route_decision_id.is_none())
+            .and_then(|relay| relay.latest_admission(&session_ref))
+        {
             // The host names a company gateway's model by the provider it serves. Routing is
             // asked with the gateway's own name, as for the head.
             Some((choice, admitted_provider, admitted_model))
@@ -117,6 +150,7 @@ impl Runner {
             model,
             base: FormerBase::default(),
             account,
+            route_decision_id,
             catalog: self.host_for_harness(binding.harness())?.catalog_now(),
             prepared_at_ms: now,
             active_at_ms: now,
@@ -917,7 +951,30 @@ impl Runner {
             "system_text": surface["system_text"],
             "tools": surface["tools"],
         });
-        let flight = Flight::of(fork, ask_id, record, step, tools);
+        let mut flight = Flight::of(fork, ask_id, record, step, tools);
+        if flight.route_decision_id.is_none() {
+            if let Some(session) = session
+                .as_ref()
+                .filter(|session| crate::runner::routing::gateway_owns_accounts(&session.harness))
+            {
+                // Older fork records may lack the base run's routing decision.
+                // Recover it from the frozen base entry before asking for an account.
+                match self.store.snapshot(&fork.session_ref, |tx| {
+                    let Some(run) = tx
+                        .entry_index_by_mid(&session.lineage, &fork.at)?
+                        .and_then(|entry| entry.run_id)
+                    else {
+                        return Ok(None);
+                    };
+                    Ok(tx
+                        .run_state::<RunRecord>(&run)?
+                        .and_then(|run| run.route_decision_id))
+                }) {
+                    Ok(decision) => flight.route_decision_id = decision,
+                    Err(_) => flight.refuse(fork_decision_refused()),
+                }
+            }
+        }
         Arc::new(flight.with_effort(record.effort_change.clone()))
     }
 
@@ -972,6 +1029,7 @@ impl Runner {
         if let Some(refusal) = flight.refusal().filter(|refusal| {
             spending::is_budget_refusal(refusal)
                 || crate::runner::spend_wait::is_wait_error(&refusal.code)
+                || refusal.code == "routing_decision_refused"
         }) {
             return json!({"managed": true, "refused": refusal.code, "detail": refusal.detail});
         }
@@ -999,6 +1057,17 @@ impl Runner {
             }
             (None, None)
         } else {
+            if flight.route_decision_id.is_some()
+                && flight.admitted().is_none_or(|admitted| {
+                    admitted
+                        .decision_lease_until_ms
+                        .is_none_or(|until| self.now() >= until)
+                })
+            {
+                let refusal = fork_decision_refused();
+                flight.refuse(refusal.clone());
+                return json!({"managed": true, "refused": refusal.code, "detail":refusal.detail});
+            }
             let admission = flight.admitted().map(|admitted| admitted.admission_id);
             match self.check_fork_spend(&flight, run.deadline).await {
                 Ok(hold) => (hold, admission),
@@ -1148,6 +1217,13 @@ impl Runner {
     /// last request, there is nothing to pin, and routing's own choice is taken: a fork never
     /// goes out on an account of the plugin's choice while there is a router.
     pub(super) async fn fork_admit(&self, flight: &Flight) -> Result<(), Refusal> {
+        if let Some(refusal) = flight
+            .refusal()
+            .filter(|refusal| refusal.code == "routing_decision_refused")
+        {
+            return Err(refusal);
+        }
+        let decision = flight.route_decision_id.as_deref();
         let relay = self
             .store
             .routing
@@ -1155,7 +1231,11 @@ impl Runner {
             .unwrap_or_else(|p| p.into_inner())
             .clone();
         let Some(relay) = relay else {
-            return Ok(());
+            return if decision.is_some() {
+                Err(fork_decision_refused())
+            } else {
+                Ok(())
+            };
         };
         let Some((mut provider, model)) = flight.route() else {
             return Err(held(None));
@@ -1199,10 +1279,18 @@ impl Runner {
                     requested: requested.as_ref(),
                 },
                 flight.spend_deadline.get().copied(),
+                decision,
             )
             .await;
         match answer {
             crate::routing::ForkAdmission::Admitted(admitted) => {
+                if admitted
+                    .decision_lease_until_ms
+                    .is_some_and(|until| self.now() >= until)
+                {
+                    relay.fork_release(&admitted.module, &admitted.admission_id, &flight.run_id);
+                    return Err(fork_decision_refused());
+                }
                 // OpenCode 2 heads take only the standard tier, which routing names by
                 // leaving its choice out.
                 let differs = |own: fn(&FrozenAccount) -> &str, given: &str| {
@@ -1278,6 +1366,9 @@ impl Runner {
             }
             crate::routing::ForkAdmission::Refused(error) => {
                 let code = error["code"].as_str().unwrap_or_default();
+                if decision.is_some() && code == "unknown_decision" {
+                    return Err(fork_decision_refused());
+                }
                 if self.takes_spend_check_waits() && crate::runner::spend_wait::is_wait_error(code)
                 {
                     return Err(crate::runner::spend_wait::refusal(
@@ -1301,6 +1392,9 @@ impl Runner {
                 tracing::warn!(target: "runner", fork = %flight.fork_id, %reason,
                     "routing didn't answer a fork's account question; the fork is held");
                 Err(held(None))
+            }
+            crate::routing::ForkAdmission::NoRouter if decision.is_some() => {
+                Err(fork_decision_refused())
             }
             crate::routing::ForkAdmission::NoRouter => Ok(()),
         }

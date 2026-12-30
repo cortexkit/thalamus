@@ -53,6 +53,8 @@ struct State {
     accepting: bool,
     active: usize,
     counts: Counts,
+    /// When each running call was admitted, by the session that made it.
+    running: HashMap<String, Vec<Instant>>,
 }
 
 #[derive(Default)]
@@ -81,11 +83,26 @@ impl Calls {
             return None;
         }
         state.active += 1;
+        let began = Instant::now();
+        if let Some(session) = session {
+            state
+                .running
+                .entry(session.to_owned())
+                .or_default()
+                .push(began);
+        }
         Some(Dispatch {
             calls: self.clone(),
             session: session.map(str::to_owned),
+            began,
             settled: None,
         })
+    }
+
+    /// Since when the longest running call of `session` is out.
+    pub(super) fn oldest_call(&self, session: &str) -> Option<Instant> {
+        let state = self.state.lock().unwrap();
+        state.running.get(session)?.iter().min().copied()
     }
 
     /// Refuse session `session`'s new calls, and answer those still waiting as unknown,
@@ -153,6 +170,7 @@ enum Settlement {
 pub(crate) struct Dispatch {
     calls: Arc<Calls>,
     session: Option<String>,
+    began: Instant,
     settled: Option<Settlement>,
 }
 
@@ -223,6 +241,16 @@ impl Drop for Dispatch {
     fn drop(&mut self) {
         let mut state = self.calls.state.lock().unwrap();
         state.active -= 1;
+        if let Some(session) = &self.session {
+            if let Some(calls) = state.running.get_mut(session) {
+                if let Some(at) = calls.iter().position(|began| *began == self.began) {
+                    calls.swap_remove(at);
+                }
+                if calls.is_empty() {
+                    state.running.remove(session);
+                }
+            }
+        }
         if !state.fenced {
             return;
         }

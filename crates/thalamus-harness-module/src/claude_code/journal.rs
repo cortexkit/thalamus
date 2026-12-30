@@ -56,6 +56,35 @@ use std::time::{Duration, Instant};
 
 type Hash = [u8; 32];
 
+const ANSWER_CHECK_TAIL: usize = 16;
+
+fn answer_check_suffix(messages: &[Value], hash: impl FnMut(&Value) -> Hash) -> Vec<Hash> {
+    messages[messages.len().saturating_sub(ANSWER_CHECK_TAIL)..]
+        .iter()
+        .map(hash)
+        .collect()
+}
+
+#[test]
+fn answer_check_hashes_only_the_same_tail_in_short_and_long_chats() {
+    let tail: Vec<_> = (0..ANSWER_CHECK_TAIL)
+        .map(|id| serde_json::json!({"role":"user","content":id}))
+        .collect();
+    let hashed = |size| {
+        let mut messages = vec![Value::Null; size - tail.len()];
+        messages.extend_from_slice(&tail);
+        let mut count = 0;
+        let hashes = answer_check_suffix(&messages, |message| {
+            count += 1;
+            unhex(&message_hash(message)).unwrap()
+        });
+        (count, hashes)
+    };
+    let short = hashed(20);
+    assert_eq!(short.0, ANSWER_CHECK_TAIL);
+    assert_eq!(short, hashed(20_000));
+}
+
 /// Identifies the synthetic request that seeds the open segment of a translated head.
 pub(crate) const MOVE_IN_REQUEST_SOURCE: &str = "thalamus-harness-move";
 
@@ -3140,6 +3169,29 @@ impl Journal {
         Ok(known)
     }
 
+    /// Identify the native request's last entry without opening journal bodies.
+    pub(super) fn answer_check_through(
+        &self,
+        messages: &[Value],
+    ) -> Result<Option<crate::runner::AnswerCheckRequest>, JournalError> {
+        let wanted = answer_check_suffix(messages, |message| {
+            unhex(&message_hash(message)).expect("the message hash is hex")
+        });
+        let history = self.history(true)?;
+        let Some(end) = history.unique_end(&wanted) else {
+            return Ok(None);
+        };
+        let first = history.settled_len();
+        // A native compaction boundary leaves the old journal entries intact, but
+        // the model receives only the new segment and its summary.
+        Ok(
+            (end >= first).then(|| crate::runner::AnswerCheckRequest::Through {
+                first: (first > 0).then(|| history.mid(first).into_owned()),
+                last: history.mid(end).into_owned(),
+            }),
+        )
+    }
+
     /// The messages of the history from after message `cut` (from its start when `None`)
     /// up to the compaction marker `marker`, oldest first, each in the bytes Claude Code
     /// sends it in when it isn't a request's last message ([`Self::wire_bytes`]). Empty
@@ -3866,6 +3918,64 @@ pub struct HistoryView<'a> {
 }
 
 impl HistoryView<'_> {
+    /// Try the least repeated message of the suffix, so a common closing word
+    /// does not make the lookup walk through a long history.
+    fn unique_end(&self, wanted: &[Hash]) -> Option<usize> {
+        let index = &self.journal.index;
+        let occurrences = |key| {
+            let settled = self.journal.settled_places(key);
+            let open = self.journal.open_index.positions(key);
+            let reply = self
+                .reply
+                .as_ref()
+                .filter(|reply| reply.message() == key)
+                .map(|_| self.len() - 1);
+            (settled, open, reply)
+        };
+        let original: Vec<_> = wanted
+            .iter()
+            .map(|hash| {
+                self.journal
+                    .restart_continuations
+                    .as_ref()
+                    .map_or(*hash, |aliases| aliases.original(*hash))
+            })
+            .collect();
+        let (offset, settled, open, reply) = original
+            .iter()
+            .enumerate()
+            .map(|(offset, hash)| {
+                let key = index.find(hash)?;
+                let (settled, open, reply) = occurrences(key);
+                Some((offset, settled, open, reply))
+            })
+            .collect::<Option<Vec<_>>>()?
+            .into_iter()
+            .min_by_key(|(_, settled, open, reply)| {
+                settled.len() + open.len() + usize::from(reply.is_some())
+            })?;
+        if settled.len() + open.len() + usize::from(reply.is_some()) > ANSWER_CHECK_TAIL {
+            return None;
+        }
+        let starts = settled
+            .iter()
+            .map(|&at| at as usize)
+            .chain(open.iter().map(|&at| self.settled.len() + at as usize))
+            .chain(reply);
+        let mut matches = starts.filter_map(|at| {
+            let start = at.checked_sub(offset)?;
+            let end = start + original.len();
+            (end <= self.len()
+                && original
+                    .iter()
+                    .enumerate()
+                    .all(|(at, hash)| self.hash(start + at) == hash))
+            .then_some(end - 1)
+        });
+        let end = matches.next()?;
+        matches.next().is_none().then_some(end)
+    }
+
     /// How many entries the history holds.
     pub fn len(&self) -> usize {
         self.settled.len() + self.segment.len() + usize::from(self.reply.is_some())

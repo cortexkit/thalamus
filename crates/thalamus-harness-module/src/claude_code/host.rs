@@ -322,6 +322,7 @@ struct State {
     /// Whether this run has sent a main-thread model request through our gateway,
     /// excluding Claude Code's side requests (such as token counting).
     gateway_seen: bool,
+    answer_check: bool,
     /// A policy refusal must also end an unsent prompt as failed, not interrupted.
     policy_refusal: Option<String>,
     /// The newest turn whose rows the runner holds: a whole pass over the file, begun once

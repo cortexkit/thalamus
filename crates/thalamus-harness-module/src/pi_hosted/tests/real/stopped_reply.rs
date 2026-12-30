@@ -78,6 +78,115 @@ fn sent(rig: &Rig, text: &str) -> (Vec<String>, String) {
     (roles, json!(messages).to_string())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs pinned Pi in PI_BIN, Node, python3"]
+async fn real_pi_answer_check_steer_follows_the_reply_that_did_not_see_it() {
+    use thalamus_harness::ledger::ReceiptState;
+
+    let rig = rig_with_commit("012345678".into()).await;
+    let runner = open_tests::runner(&rig.f);
+    let core = rig.core();
+    let mut plan = crate::tests::say_live::plan(&open_tests::provider(&rig.f));
+    let reminder = "Check whether the latest question received a reply.";
+    crate::tests::say_live::answer_check(&mut plan, "say", reminder);
+    open_tests::set_attach_plan(&rig.f, plan.clone());
+    let hosted = rig.start().await;
+    rig.adopt_plan(&runner, plan).await;
+    let first = "HOLD_TURN SAY_LIVE_TURN earlier answer";
+    let next = "the later question";
+    let started = open_tests::went_out(
+        &runner,
+        &core,
+        &json!({"send_id":"earlier", "prompt":first}),
+    )
+    .await;
+    rig.requested(first).await;
+    assert!(!sent(&rig, first).1.contains(next));
+    let steer = call(
+        &runner,
+        &core,
+        "session.send",
+        json!({"send_id":"later", "prompt": next, "delivery":"steer"}),
+    )
+    .await;
+    assert_eq!(steer["run_id"], started["run_id"], "{steer}");
+    let host = open_tests::host(&rig.f);
+    until(
+        "the steer to reach Pi while the reply is held",
+        20,
+        &rig.stderr,
+        || {
+            receipt_holding(&rig, &host, next).is_some_and(|receipt| {
+                matches!(
+                    receipt.state,
+                    ReceiptState::HandedToHost | ReceiptState::Landed { .. }
+                )
+            })
+        },
+    )
+    .await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while pi_state(&rig, &runner).await["pendingMessageCount"]
+        .as_u64()
+        .unwrap_or(0)
+        == 0
+    {
+        if receipt_holding(&rig, &host, next)
+            .is_some_and(|receipt| matches!(receipt.state, ReceiptState::Landed { .. }))
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Pi did not take the steer before release"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    open_tests::release_held_reply(rig.mock.1);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !open_tests::captures(rig.mock.1)
+        .iter()
+        .any(|r| r["body"]["messages"].to_string().contains(next))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the next request did not carry the steer"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let session = runner.session(&rig.reference()).unwrap().unwrap();
+    let Some(crate::runner::store::harness_content::ContentLocator::Pi { file, .. }) =
+        &session.content
+    else {
+        panic!("the head has no journal");
+    };
+    let journal = std::fs::read_to_string(file).unwrap();
+    let entries: Vec<Value> = journal
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let start = entries
+        .iter()
+        .position(|row| row["message"]["content"].to_string().contains(first))
+        .unwrap();
+    let steer = entries
+        .iter()
+        .position(|row| row["message"]["content"].to_string().contains(next))
+        .unwrap();
+    assert!(
+        start < steer
+            && entries[start + 1..steer]
+                .iter()
+                .any(|row| row["message"]["role"] == "assistant"
+                    && row["message"]["content"].to_string().contains("call_say")),
+        "Pi must store the in-flight tool call before the steer"
+    );
+    let status = open_tests::run_end(&runner, &core, &started["run_id"]).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    rig.requested(reminder).await;
+    hosted.shutdown().await;
+}
+
 /// `text`, what the model or a reader gets, holds nothing of the stopped reply and no word
 /// about the stop.
 fn assert_unmentioned(text: &str) {

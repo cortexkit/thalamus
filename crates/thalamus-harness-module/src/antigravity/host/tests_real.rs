@@ -46,6 +46,57 @@ mod slash_words;
 mod steers;
 mod step_events;
 mod stopped_reply;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image, python3"]
+async fn real_antigravity_answer_check_aborts_the_native_retry_before_ending() {
+    let rig = Rig::new();
+    let mut plan = crate::tests::say_live::plan(&rig.provider);
+    let reminder = "ANTIGRAVITY_REMINDER_WAIT";
+    crate::tests::say_live::answer_check(&mut plan, "say", reminder);
+    let module = rig.start().await;
+    let binding = rig.binding();
+    let run = module
+        .start_run_planned(&binding, "question", "The question", plan)
+        .await;
+    let status = settle(&module.runner, &binding, &run, 45).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    crate::tests::say_live::native_turn_over(&module.runner, &binding).await;
+    assert_eq!(
+        rig.requests()
+            .iter()
+            .filter(|request| request.to_string().contains(reminder))
+            .count(),
+        1
+    );
+    module.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image, python3"]
+async fn real_antigravity_answer_check_prompts_the_tool_in_the_same_run() {
+    let rig = Rig::new();
+    let mut plan = plan();
+    rig.provider
+        .probe_tools(&mut plan, "prefrontal-core", &["probe.search_code"]);
+    rig.provider.tool_replies.lock().unwrap().insert(
+        ("prefrontal-core".into(), "probe.search_code".into()),
+        json!({"content":[{"type":"text","text":"sent"}]}),
+    );
+    crate::tests::say_live::answer_check(&mut plan, "probe.search_code", "DOTTED_TOOL_PROBE");
+    let module = rig.start().await;
+    let binding = rig.binding();
+    let run = module
+        .start_run_planned(&binding, "question", "The question", plan)
+        .await;
+    let status = settle(&module.runner, &binding, &run, 45).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let calls = module
+        .call(&binding, "run.tool_calls", json!({"run_id":run}))
+        .await;
+    assert_eq!(calls["calls"][0]["name"], "probe.search_code", "{calls}");
+    module.stop().await;
+}
 mod through_a_proxy;
 mod thrown_away_reply;
 mod tool_lists;

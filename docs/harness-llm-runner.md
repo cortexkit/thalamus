@@ -1,8 +1,8 @@
 # The llm-runner surface
 
 The `thalamus-harness` module serves the CortexKit `llm-runner/v1` role, as defined by
-`cortexkit-role-llm-runner` (pinned at `=0.10.10` in `Cargo.toml`), for OpenCode 2,
-Pi, and Claude Code sessions. This document says what it declares to each harness's
+`cortexkit-role-llm-runner` (pinned at `=0.10.114` in `Cargo.toml`), for OpenCode 2,
+Pi, Claude Code, and Antigravity sessions. This document says what it declares to each harness's
 sessions and how this runner behaves where the contract leaves a choice; the contract
 crate defines every op, member and code.
 
@@ -24,11 +24,23 @@ from that harness's lists in `runner.rs`, and the `role.describe` tests pin them
 
 ## What `role.describe` declares
 
+Two optional groups describe how a runner handles spending:
+
+- `card_withdrawal` is not declared. It would promise that when a run ends at a
+  spending limit, the runner takes back its open approval question even after
+  a restart. Cancelling does not have to wait for the card to disappear.
+- `decision_accounts_only` (Claude Code and Antigravity): A run sent with
+  `route_decision_id` can use only an account that routing granted for that run
+  and decision. The runner can use a
+  recorded grant until it expires. If routing is unavailable, the runner waits or ends
+  the run without sending the request. OpenCode 2 and Pi do not declare this
+  group. Their sign-in plugins can choose a login of their own.
+
 | Member | OpenCode 2 sessions | Pi heads |
 |---|---|---|
 | major | `llm-runner/v1`, stability `alpha` | the same |
 | ops | `role.describe`, `session.baseline`, `session.send`, `session.send_status`, `send.status`, `session.read`, `session.plan_view`, `session.history`, `session.head`, `session.release`, `run.result`, `run.status`, `run.cancel`, `session.retract`, `session.subscribe`, `session.user_command`, `session.user_command_status`, `session.adopt`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix`, `session.upload_begin`, `session.upload_append`, `session.upload_status`, `session.upload_commit`, `session.media_read`, `session.output_refs`, `session.output_ref_read`, `run.tool_calls`, `session.export`, `session.stop_all`, `session.promote`, `session.fork_prepare`, `session.fork_ask`, `session.fork_end` | `session.retract`, `session.user_command`, `session.user_command_status`, `role.describe`, `session.baseline`, `session.adopt`, `session.send`, `session.send_status`, `send.status`, `run.status`, `run.result`, `session.read`, `session.plan_view`, `session.head`, `session.release`, `session.history`, `session.subscribe`, `run.cancel`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix`, `run.tool_calls`, `session.export`, `session.stop_all`, `session.promote`, `session.upload_begin`, `session.upload_append`, `session.upload_status`, `session.upload_commit`, `session.media_read`, `session.output_refs`, `session.output_ref_read`, `session.fork_prepare`, `session.fork_ask`, `session.fork_end` |
-| capabilities | `tool_routes`, `session_retention`, `structured_output`, `submit_streamed_siblings`, `plans`, `adopt`, `queue`, `steer`, `interrupt`, `interrupt_reason`, `retract`, `retract_own_send`, `send_status`, `run_status`, `run_awaits`, `held_calls`, `run_ops`, `run_usage`, `session_usage`, `finish_reason`, `step_events`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `template_datetime`, `head_sender`, `sender_succession`, `app_readers`, `transcript_reads`, `host_history`, `history_display`, `read_display_facts`, `client_message_id`, `streaming`, `live_events`, `message_senders`, `send_ids`, `call_identity`, `run_tool_calls`, `attachments`, `media_only_send`, `media_refs`, `output_refs`, `saved_output`, `max_steps`, `max_output_tokens`, `temperature`, `no_tools`, `turn_directives`, `user_commands`, `rich_ui_stamp`, `system_text_default`, `retention`, `session_change`, `tool_versions`, `refresh_relaunch`, `plan_notes`, `plan_view`, `turn_end_word`, `head_selection`, `notices`, `message_marks`, `notice_with_speaks_for`, `notice_keep`, `tag_read`, `tag_read_history`, `history_intake`, `call_yield`, `notice_yield`, `held_release`, `scope_end_wait`, `stop_all`, `send_promote`, `fork_answer`, `admission_reports`, `tool_media_refs`, `fork_effort`, `block_order`, `reply_method`, `stopped_reply`, `hook_plan_id`, `hook_structured`, `hooks_at_acceptance`, `pre_user_replace`, `serves`, `agent-data/v1`, `harness_move`, `ordered_hook_phases`, `causes`, `service_tier` | `tool_routes`, `plan_notes`, `head_sender`, `turn_directives`, `rich_ui_stamp`, `system_text_default`, `run_usage`, `session_usage`, `retract`, `retract_own_send`, `interrupt`, `user_commands`, `streaming`, `retention`, `session_retention`, `max_steps`, `max_output_tokens`, `temperature`, `no_tools`, `plans`, `adopt`, `queue`, `attachments`, `media_only_send`, `media_refs`, `send_status`, `run_status`, `run_awaits`, `held_calls`, `run_ops`, `transcript_reads`, `host_history`, `history_display`, `app_readers`, `sender_succession`, `read_display_facts`, `client_message_id`, `finish_reason`, `step_events`, `structured_output`, `submit_streamed_siblings`, `live_events`, `live_ids`, `message_senders`, `send_ids`, `steer`, `send_promote`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `template_datetime`, `session_change`, `tool_versions`, `refresh_relaunch`, `call_identity`, `run_tool_calls`, `notices`, `message_marks`, `notice_with_speaks_for`, `notice_keep`, `tag_read`, `tag_read_history`, `head_selection`, `call_yield`, `notice_yield`, `held_release`, `scope_end_wait`, `stop_all`, `admission_reports`, `interrupt_reason`, `fork_answer`, `plan_view`, `turn_end_word`, `tool_media_refs`, `output_refs`, `saved_output`, `fork_effort`, `block_order`, `reply_method`, `stopped_reply`, `hook_plan_id`, `hook_structured`, `hooks_at_acceptance`, `pre_user_replace`, `serves`, `agent-data/v1`, `harness_move`, `ordered_hook_phases`, `causes`, `service_tier` |
+| capabilities | `tool_routes`, `session_retention`, `structured_output`, `submit_streamed_siblings`, `plans`, `adopt`, `queue`, `steer`, `interrupt`, `interrupt_reason`, `retract`, `retract_own_send`, `send_status`, `run_status`, `run_awaits`, `held_calls`, `run_ops`, `run_usage`, `session_usage`, `finish_reason`, `step_events`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `template_datetime`, `head_sender`, `sender_succession`, `app_readers`, `transcript_reads`, `host_history`, `history_display`, `read_display_facts`, `client_message_id`, `streaming`, `live_events`, `message_senders`, `send_ids`, `call_identity`, `run_tool_calls`, `attachments`, `media_only_send`, `media_refs`, `output_refs`, `saved_output`, `max_steps`, `max_output_tokens`, `temperature`, `no_tools`, `turn_directives`, `user_commands`, `rich_ui_stamp`, `system_text_default`, `retention`, `session_change`, `tool_versions`, `refresh_relaunch`, `plan_notes`, `plan_view`, `turn_end_word`, `head_selection`, `notices`, `message_marks`, `notice_with_speaks_for`, `notice_keep`, `tag_read`, `tag_read_history`, `history_intake`, `call_yield`, `notice_yield`, `held_release`, `scope_end_wait`, `stop_all`, `send_promote`, `fork_answer`, `admission_reports`, `tool_media_refs`, `fork_effort`, `block_order`, `reply_method`, `stopped_reply`, `answer_check`, `hook_plan_id`, `hook_structured`, `hooks_at_acceptance`, `pre_user_replace`, `serves`, `agent-data/v1`, `harness_move`, `ordered_hook_phases`, `causes`, `service_tier` | `tool_routes`, `plan_notes`, `head_sender`, `turn_directives`, `rich_ui_stamp`, `system_text_default`, `run_usage`, `session_usage`, `retract`, `retract_own_send`, `interrupt`, `user_commands`, `streaming`, `retention`, `session_retention`, `max_steps`, `max_output_tokens`, `temperature`, `no_tools`, `plans`, `adopt`, `queue`, `attachments`, `media_only_send`, `media_refs`, `send_status`, `run_status`, `run_awaits`, `held_calls`, `run_ops`, `transcript_reads`, `host_history`, `history_display`, `app_readers`, `sender_succession`, `read_display_facts`, `client_message_id`, `finish_reason`, `step_events`, `structured_output`, `submit_streamed_siblings`, `live_events`, `live_ids`, `message_senders`, `send_ids`, `steer`, `send_promote`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `template_datetime`, `session_change`, `tool_versions`, `refresh_relaunch`, `call_identity`, `run_tool_calls`, `notices`, `message_marks`, `notice_with_speaks_for`, `notice_keep`, `tag_read`, `tag_read_history`, `head_selection`, `call_yield`, `notice_yield`, `held_release`, `scope_end_wait`, `stop_all`, `admission_reports`, `interrupt_reason`, `fork_answer`, `plan_view`, `turn_end_word`, `tool_media_refs`, `output_refs`, `saved_output`, `fork_effort`, `block_order`, `reply_method`, `stopped_reply`, `answer_check`, `hook_plan_id`, `hook_structured`, `hooks_at_acceptance`, `pre_user_replace`, `serves`, `agent-data/v1`, `harness_move`, `ordered_hook_phases`, `causes`, `service_tier` |
 | `delivery_order_modes` | `tool_result`, `turn_system_cleared`, `steer`, `idle_start` (`turn_system` in place of `turn_system_cleared` only with `runner::TURN_SYSTEM_CLEARED` off; see Sends and runs) | the same |
 | `service_tiers` | `openai.chatgpt_responses`: `fast`, `ultrafast`; served level `unknown` | the same |
 | `service_tiers_by_provider` | `openai`: as above; `openai-platform` on `openai.responses`: `fast`, `ultrafast`; `anthropic-platform` on `anthropic.messages`: `fast`; served level `unknown` | the same |
@@ -53,6 +65,7 @@ lists above and to Antigravity's lists below:
 | Additional operation | `session.hold` |
 | Additional capabilities | `wait_for_account`, `session_hold`, `on_spend_limit`, `turn_end_stamp` |
 | Since 0.1.5 | `mid_run_model` with the operation `session.model_change_costs`, `spend_check_wait`, `spending_unsettled`, `follows_folder` |
+| Spending groups on Claude Code and Antigravity | `decision_accounts_only` |
 
 Every host's description also carries a `harness_move` member (llm-runner §9.29). It
 lists the moves between this runner's own harnesses that the module makes with its
@@ -67,7 +80,7 @@ every format that this version can read in each store, and `session.head` (`seal
 and the freeze answer name those that a chat's own files need. They leave the names out when
 the files can't be read just now, and Agent Coordination then offers no move to another
 runner. `exports` and `imports` name OpenCode 2, Claude Code, Pi and Antigravity
-([recorded answer](../crates/thalamus-harness-module/test-vectors/thalamus-sealed-history-describe-v5.6/)).
+([recorded answer](../crates/thalamus-harness-module/test-vectors/thalamus-sealed-history-describe-v5.7/)).
 It lists `harness_move.freeze`, `harness_move.export`,
 `harness_move.import`, `harness_move.abort`, `harness_move.package_page`,
 `harness_move.media_page`, `harness_move.release_package`, `sealed_history.leave`,
@@ -146,7 +159,7 @@ capabilities are `tool_routes`, `plans`, `adopt`, `structured_output`,
 `turn_directives`, `user_commands`, `tag_read`, `tag_read_history`,
 `admission_reports`, `retention`, `session_retention`, `fork_answer`, `attachments`,
 `media_only_send`, `media_refs`, `tool_media_refs`, `output_refs`, `saved_output`,
-`reply_method`, `stopped_reply`, `block_order`, `hooks_at_acceptance`, `hook_plan_id`,
+`reply_method`, `stopped_reply`, `answer_check`, `block_order`, `hooks_at_acceptance`, `hook_plan_id`,
 `hook_structured`, `pre_user_replace`, `ordered_hook_phases`, `serves`, `agent-data/v1` and
 `harness_move` and `causes`. With `app_readers`, the modules a plan
 names in `readers` (Chat Views, say) may read the session's head, its raw and display pages, a
@@ -2410,6 +2423,20 @@ asks no host or provider.
   Readers following a live turn start with `last_run_reply_method` at the head's cursor
   and follow `run_started` and `reply_method_changed`. A pending plan never changes
   the method. The method is for display only and does not change model requests.
+- Where `role.describe` declares `answer_check`, a plan may name an answer tool
+  and reminder text: `"answer_check": {"tool": "say", "text": "Answer with say."}`.
+  The runner checks the applied plan when a run ends on its own. It checks only
+  an offered tool and only a person's message the model had in a request. The
+  ending plan decides who is a person, including a named sender's predecessor
+  or successor. A successful call must come from a request that carried the
+  message itself, not just its summary.
+  If there is no answer, the runner sends the reminder once in the same run.
+  It goes out as ordinary text and is marked as a host message with no sender.
+  It counts as a step and never opens a spending card. Before output, a refusal
+  or a retry wait leaves the run completed. The runner stops a waiting host
+  before ending the run. Short retries inside the step still work. A stored
+  failure is not tried again after a restart. If the prompt never reached the
+  host, there is no reminder row. `session.plan_view` does not report this member.
 - With `turn_end_stamp`, a reply
   keeps the closing word in force when its step was sent: a string, `null` for
   a plan with no word, or absent when there was no plan or the word is unknown.

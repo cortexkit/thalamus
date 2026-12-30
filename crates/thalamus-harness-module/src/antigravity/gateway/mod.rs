@@ -355,6 +355,7 @@ async fn serve(
             model: run.route_id.clone(),
             body,
             reported_prompt_cap: None,
+            answer_check_users: None,
         },
         bytes,
         user_agent.as_ref(),

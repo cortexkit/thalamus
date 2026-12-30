@@ -15,8 +15,17 @@ struct ShutdownLink {
 
 impl ShutdownLink {
     async fn new(rig: Option<&CallRig>, accepting: Option<bool>, budget: Duration) -> Self {
-        use subc_protocol::{Flags, Frame, FrameType, Priority};
+        Self::told(rig, "daemon_shutdown", accepting, budget).await
+    }
+
+    async fn told(
+        rig: Option<&CallRig>,
+        reason: &str,
+        accepting: Option<bool>,
+        budget: Duration,
+    ) -> Self {
         let drain = Arc::new(crate::drain::Drain::default());
+        drain.set_takes_reports(true);
         if let Some(rig) = rig {
             drain.set_runner(&rig.fixture.runner);
         }
@@ -30,8 +39,20 @@ impl ShutdownLink {
                     .await
             }
         });
+        let mut link = Self {
+            daemon,
+            replies,
+            control,
+            drain,
+        };
+        link.notice(reason, accepting, budget).await;
+        link
+    }
+
+    async fn notice(&mut self, reason: &str, accepting: Option<bool>, budget: Duration) {
+        use subc_protocol::{Flags, Frame, FrameType, Priority};
         let mut notice = json!({
-            "op":"module.draining", "reason":"daemon_shutdown",
+            "op":"module.draining", "reason":reason,
             "deadline_ms": crate::now().0 + budget.as_millis() as u64,
         });
         if let Some(accepting) = accepting {
@@ -46,18 +67,12 @@ impl ShutdownLink {
             serde_json::to_vec(&notice).unwrap(),
         )
         .unwrap();
-        subc_transport::write_frame(&mut daemon, &frame)
+        subc_transport::write_frame(&mut self.daemon, &frame)
             .await
             .unwrap();
-        tokio::time::timeout(BUDGET, drain.draining())
+        tokio::time::timeout(BUDGET, self.drain.draining())
             .await
             .unwrap();
-        Self {
-            daemon,
-            replies,
-            control,
-            drain,
-        }
     }
 
     async fn expect_ready(&mut self, within: Duration) {
@@ -411,4 +426,88 @@ async fn daemon_shutdown_keeps_the_outcome_unknown_when_yield_goes_unanswered() 
     assert_eq!(rig.record().state, CallState::Unknown);
     assert!(!call.is_finished());
     call.abort();
+}
+
+/// The rows of the next report of what the restart waits for.
+async fn waiting_for(link: &mut ShutdownLink) -> Value {
+    let frame = tokio::time::timeout(BUDGET, link.replies.recv())
+        .await
+        .expect("no report came")
+        .unwrap();
+    let body: Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(body["op"], "module.drain_waiting", "{body}");
+    body["waiting"].clone()
+}
+
+#[tokio::test]
+async fn a_restart_that_nothing_waits_for_goes_on_at_once() {
+    let mut link = ShutdownLink::told(None, "restart", Some(true), Duration::from_secs(600)).await;
+    link.expect_ready(BUDGET).await;
+    link.disconnect().await;
+
+    // The calls of a program that goes on without the module aren't waited for, and stay as
+    // they are.
+    let rig = CallRig::new(ExecutionMode::Mutating, false).await;
+    let call = rig.start(true).await;
+    let mut link =
+        ShutdownLink::told(Some(&rig), "restart", Some(true), Duration::from_secs(600)).await;
+    link.expect_ready(BUDGET).await;
+    assert_eq!(rig.record().state, CallState::Dispatched);
+    rig.release();
+    assert_eq!(call.await.unwrap()["result"]["outcome"], "completed");
+    link.disconnect().await;
+}
+
+#[tokio::test]
+async fn a_restart_waits_for_a_command_and_then_until_the_next_step_is_held() {
+    let rig = CallRig::new(ExecutionMode::Mutating, false).await;
+    rig.fixture
+        .host
+        .ends_with_module
+        .store(true, Ordering::SeqCst);
+    let call = rig.start(true).await;
+    let mut link =
+        ShutdownLink::told(Some(&rig), "restart", Some(true), Duration::from_secs(600)).await;
+    let rows = waiting_for(&mut link).await;
+    assert_eq!(rows.as_array().unwrap().len(), 1, "{rows}");
+    assert_eq!(
+        (&rows[0]["kind"], &rows[0]["phase"]),
+        (&json!("worker"), &json!("tool"))
+    );
+    rig.release();
+    assert_eq!(call.await.unwrap()["result"]["outcome"], "completed");
+    let rows = waiting_for(&mut link).await;
+    assert_eq!(rows[0]["phase"], "answer", "{rows}");
+    let (runner, reference) = (rig.fixture.runner.clone(), rig.reference.clone());
+    let held = tokio::spawn(async move { runner.hold_before_restart(&reference).await });
+    link.expect_ready(BUDGET).await;
+    assert!(!held.is_finished());
+    assert_eq!(rig.sent_keys(), [KEY], "the command ran once");
+    link.disconnect().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn restart_now_hands_a_running_command_back() {
+    let rig = CallRig::with_plan(ExecutionMode::Mutating, true, true).await;
+    rig.fixture
+        .host
+        .ends_with_module
+        .store(true, Ordering::SeqCst);
+    let call = rig.start(true).await;
+    let mut link =
+        ShutdownLink::told(Some(&rig), "restart", Some(true), Duration::from_secs(600)).await;
+    waiting_for(&mut link).await;
+    link.expect_waiting(Duration::from_secs(60)).await;
+    assert_eq!(rig.record().state, CallState::Dispatched);
+    link.notice("restart", None, Duration::from_secs(5)).await;
+    let answer = tokio::time::timeout(Duration::from_secs(5), call)
+        .await
+        .expect("the command wasn't handed back")
+        .unwrap();
+    assert_eq!(
+        answer["result"]["result"]["content"][0]["text"],
+        "HANDED_BACK_INTERIM"
+    );
+    assert_eq!(rig.sent_keys(), [KEY]);
+    link.disconnect().await;
 }

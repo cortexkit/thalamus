@@ -12,6 +12,7 @@ pub struct ForkAdmitted {
     pub budget_hold: Option<PlacedHold>,
     /// Routing's `service_tier_chosen`, absent when it chose the standard tier.
     pub service_tier: Option<String>,
+    pub(crate) decision_lease_until_ms: Option<u64>,
 }
 
 /// What routing answered a fork attempt's account request.
@@ -75,13 +76,14 @@ impl Relay {
         self: &Arc<Self>,
         request: ForkAccountRequest<'_>,
     ) -> ForkAdmission {
-        self.fork_account_for_until(request, None).await
+        self.fork_account_for_until(request, None, None).await
     }
 
     pub(crate) async fn fork_account_for_until(
         self: &Arc<Self>,
         request: ForkAccountRequest<'_>,
         until: Option<tokio::time::Instant>,
+        decision: Option<&str>,
     ) -> ForkAdmission {
         let mut fork_of = false;
         let mut question = None;
@@ -100,30 +102,37 @@ impl Relay {
                         .ok()
                         .flatten();
             }
-            let parent = capabilities.as_ref().and_then(|names| {
-                if !names.contains(cortexkit_role_routing::capabilities::ACCOUNT_FORK_OF) {
-                    return None;
-                }
-                self.latest
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .get(request.head_session)
-                    .filter(|parent| {
-                        parent.module == module
-                            && parent.provider == request.provider
-                            && parent.model == request.model
-                    })
-                    .map(|parent| {
-                        (
-                            parent.id.clone(),
-                            parent.head_turn
-                                && names.contains(
-                                    cortexkit_role_routing::capabilities::ACCOUNT_HEAD_TURN,
-                                ),
-                        )
-                    })
-            });
+            let parent = capabilities
+                .as_ref()
+                .filter(|_| decision.is_none())
+                .and_then(|names| {
+                    if !names.contains(cortexkit_role_routing::capabilities::ACCOUNT_FORK_OF) {
+                        return None;
+                    }
+                    self.latest
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(request.head_session)
+                        .filter(|parent| {
+                            parent.module == module
+                                && parent.provider == request.provider
+                                && parent.model == request.model
+                        })
+                        .map(|parent| {
+                            (
+                                parent.id.clone(),
+                                parent.head_turn
+                                    && names.contains(
+                                        cortexkit_role_routing::capabilities::ACCOUNT_HEAD_TURN,
+                                    ),
+                            )
+                        })
+                });
             let mut params = fork_account_params(&request);
+            if let Some(decision) = decision {
+                params.as_object_mut().unwrap().remove("requested_account");
+                params["decision_id"] = json!(decision);
+            }
             if let Some((admission_id, head_turn)) = parent {
                 params.as_object_mut().unwrap().remove("requested_account");
                 params["fork_of"] = json!({"admission_id": admission_id});
@@ -170,7 +179,16 @@ impl Relay {
         };
         let unanswered = account_release::unanswered(&result);
         let answer = match result {
-            Ok(Ok((_, answer))) if !matches_account_answer(&answer, request.admission_id, None) => {
+            Ok(Ok((_, answer)))
+                if decision.is_some()
+                    && answer["reason"]["decision_id"].as_str().is_some()
+                    && answer["reason"]["decision_id"].as_str() != decision =>
+            {
+                ForkAdmission::Refused(json!({"code":"unknown_decision"}))
+            }
+            Ok(Ok((_, answer)))
+                if !matches_account_answer(&answer, request.admission_id, decision) =>
+            {
                 ForkAdmission::Unavailable("malformed")
             }
             Ok(Ok((module, answer))) => {
@@ -192,6 +210,8 @@ impl Relay {
                                 provider: account["provider"].as_str().map(str::to_owned),
                             },
                             service_tier: answer["service_tier_chosen"].as_str().map(str::to_owned),
+                            decision_lease_until_ms: decision
+                                .and_then(|_| answer["pin"]["lease_valid_until_ms"].as_u64()),
                             budget_hold,
                         })
                     }
@@ -384,6 +404,7 @@ fn fork_admission(module: &str, admission_id: &str, run_id: &str) -> Admitted {
             provider: None,
         },
         decision_id: None,
+        decision_lease_until_ms: None,
         run: run_id.to_owned(),
         session: None,
         provider: String::new(),

@@ -435,6 +435,7 @@ enum Slot {
 /// after the plan's own; the results of a kept reply's calls go right after it, and so
 /// does the agent's notice ([`Known::Notice`]) after the item it follows. `names` are the
 /// names that the chat gives the steps.
+#[cfg(test)]
 pub fn render(
     items: &[Value],
     known: &[Known],
@@ -443,6 +444,20 @@ pub fn render(
     epoch: u32,
     notes: &Notes,
     names: &StepNames,
+) -> Result<Vec<Value>, Failed> {
+    render_with_mids(items, known, unsent, plan, epoch, notes, names, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_with_mids(
+    items: &[Value],
+    known: &[Known],
+    unsent: &HashSet<String>,
+    plan: &HostPlan,
+    epoch: u32,
+    notes: &Notes,
+    names: &StepNames,
+    mut sent_users: Option<&mut Vec<String>>,
 ) -> Result<Vec<Value>, Failed> {
     if items.len() != known.len() {
         return Err("the request's items and their steps don't pair"
@@ -571,7 +586,13 @@ pub fn render(
             Slot::Inserted(item) => Some(item),
             Slot::Item(at) => match &known[at] {
                 Known::Entry { mid, parts, .. } => {
-                    rendered_entry(&items[at], mid, parts, &modes[&at], epoch)?
+                    let rendered = rendered_entry(&items[at], mid, parts, &modes[&at], epoch)?;
+                    if let Some(users) = sent_users.as_deref_mut() {
+                        if rendered.as_ref().is_some_and(|item| item["role"] == "user") {
+                            users.push(mid.clone());
+                        }
+                    }
+                    rendered
                 }
                 Known::Results { results, .. } => {
                     let (owner_mid, owner_mode) = match &known[at - 1] {
@@ -1130,6 +1151,12 @@ fn step_refused(code: &str) -> super::Refusal {
     )
 }
 
+const ANSWER_CHECK_TAIL: usize = 16;
+
+fn answer_check_suffix(items: &[Value]) -> &[Value] {
+    &items[items.len().saturating_sub(ANSWER_CHECK_TAIL)..]
+}
+
 impl HistoryRender {
     /// Put the pictures of a request right that goes out without a view over it
     /// ([`pictures`]). Its last `own` items are the agent's own words and no stored steps.
@@ -1180,6 +1207,30 @@ impl HistoryRender {
         pictures::finish(&*self.compaction, session, body, &mut rode).await?;
         Ok(())
     }
+
+    async fn unplanned_answer_check(
+        &self,
+        session: &super::Session,
+        body: &Value,
+    ) -> Option<crate::runner::AnswerCheckRequest> {
+        let items = body["contents"].as_array()?;
+        if summarized(items) {
+            return None;
+        }
+        let items = answer_check_suffix(items);
+        let slots = tail::slots(items);
+        if slots > ANSWER_CHECK_TAIL * 2 {
+            return None;
+        }
+        let steps = self.compaction.tail_steps(session, slots).await.ok()?;
+        let known = tail::align_newest(items, &steps).ok().flatten()?;
+        let last = known.iter().rev().find_map(Known::last_idx)?;
+        let mid = steps.iter().find(|step| step.idx == last)?.mid();
+        Some(crate::runner::AnswerCheckRequest::Through {
+            first: None,
+            last: mid,
+        })
+    }
 }
 
 /// Whether the agent sent its own summary in place of its history: after its checkpoint
@@ -1218,6 +1269,10 @@ impl super::Render for HistoryRender {
         self.compaction.hold_for_steer(session, body).await
     }
 
+    async fn hold_before_restart(&self, session: &super::Session) {
+        self.compaction.hold_before_restart(session).await;
+    }
+
     async fn hold_at_step_limit(&self, session: &super::Session) -> bool {
         self.compaction.hold_at_step_limit(session).await
     }
@@ -1252,11 +1307,16 @@ impl super::Render for HistoryRender {
         session: &super::Session,
     ) -> Result<super::ModelRequest, super::Refusal> {
         // The title generator's request carries its own system text, not the plan's.
+        let mut answer_check = false;
         if class != super::RequestClass::Title {
             self.render_system(&mut request.body, session).await?;
             self.describe_tools(&mut request.body, class, session).await;
-            let only = self.compaction.only_tools(session).await;
-            let only = only.map_err(|why| super::generate::record_unread(session, &why))?;
+            let (only, check) = self
+                .compaction
+                .request_tools(session)
+                .await
+                .map_err(|why| super::generate::record_unread(session, &why))?;
+            answer_check = check;
             match only {
                 Some(names) => super::run_limits::keep_only_tools(&mut request.body, &names),
                 None => {
@@ -1286,6 +1346,10 @@ impl super::Render for HistoryRender {
         };
         let mut step = match self.compaction.step(session, thinking).await {
             Ok(None) => {
+                if answer_check {
+                    request.answer_check_users =
+                        self.unplanned_answer_check(session, &request.body).await;
+                }
                 self.show_pictures(&mut request.body, session, 0).await?;
                 return Ok(request);
             }
@@ -1325,7 +1389,8 @@ impl super::Render for HistoryRender {
         let mut round = 0;
         let mut rode = false;
         loop {
-            let rendered = render(
+            let mut sent_users = Vec::new();
+            let rendered = render_with_mids(
                 items,
                 &known,
                 &unsent,
@@ -1333,6 +1398,7 @@ impl super::Render for HistoryRender {
                 step.render_epoch,
                 &notes,
                 &step.names,
+                answer_check.then_some(&mut sent_users),
             );
             let failed = match rendered {
                 Ok(rendered) => {
@@ -1341,6 +1407,10 @@ impl super::Render for HistoryRender {
                         pictures::finish(&*self.compaction, session, &mut request.body, &mut rode)
                             .await?;
                     if matches!(checked, pictures::Checked::Send) {
+                        if answer_check && !rode {
+                            request.answer_check_users =
+                                self.compaction.answer_check_users(session, &sent_users);
+                        }
                         break;
                     }
                     // The new view may cut further on, but never further back.

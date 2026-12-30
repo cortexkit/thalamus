@@ -885,7 +885,7 @@ async fn renewed_sign_in_does_not_start_a_turn_while_stop_all_runs() {
 }
 
 /// The rules that are served only once they are switched on: each harness's description names
-/// them exactly then. `thalamus-new-rules-describe-v1` holds the descriptions with all of them.
+/// them exactly then. The published v2 describe samples hold the descriptions with all of them.
 #[tokio::test]
 async fn the_switches_control_discovery_for_every_host() {
     const NEW: [&str; 4] = [
@@ -894,8 +894,8 @@ async fn the_switches_control_discovery_for_every_host() {
         "on_spend_limit",
         "turn_end_stamp",
     ];
-    let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../thalamus-harness-module/test-vectors/thalamus-new-rules-describe-v1");
+    let vectors = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../thalamus-harness-module/test-vectors");
     for (harness, held) in EVERY {
         let rig = Rig::new(harness, held).await;
         let runner = &rig.f.runner;
@@ -924,25 +924,29 @@ async fn the_switches_control_discovery_for_every_host() {
         if (harness, held) == (OPENCODE2, true) {
             continue; // The same description as without a holder.
         }
-        // The published descriptions predate causes; keep testing those exact bytes.
-        let mut published =
-            super::causes::without_causes_for_test(rig.call("role.describe", json!({}))).await;
-        let file = folder.join(format!("{harness}.json"));
-        // The version is that of the build that was recorded.
-        if let Ok(old) = std::fs::read_to_string(&file) {
-            let old: Value = serde_json::from_str(&old).unwrap();
-            published["implementation_version"] = old["implementation_version"].clone();
-        }
-        let recorded = serde_json::to_string_pretty(&published).unwrap() + "\n";
-        if std::env::var_os("THALAMUS_RECORD_NEW_RULES").is_some() {
-            std::fs::create_dir_all(&folder).unwrap();
-            std::fs::write(file, recorded).unwrap();
-        } else {
-            assert_eq!(
-                recorded,
-                std::fs::read_to_string(file).unwrap(),
-                "{harness}"
-            );
+        // Version 2 was published before causes and the reminder; keep testing those exact
+        // bytes. Version 3 is the whole answer.
+        let whole = rig.call("role.describe", json!({})).await;
+        let earlier = super::causes::without_causes_for_test(
+            super::answer_check::without_for_test(rig.call("role.describe", json!({}))),
+        )
+        .await;
+        for (version, mut published) in [("v2", earlier), ("v3", whole)] {
+            let folder = vectors.join(format!("thalamus-new-rules-describe-{version}"));
+            let file = folder.join(format!("{harness}.json"));
+            // The version is that of the build that was recorded.
+            if let Ok(old) = std::fs::read_to_string(&file) {
+                let old: Value = serde_json::from_str(&old).unwrap();
+                published["implementation_version"] = old["implementation_version"].clone();
+            }
+            let recorded = serde_json::to_string_pretty(&published).unwrap() + "\n";
+            let stored = std::fs::read_to_string(&file).unwrap_or_default();
+            if std::env::var_os("THALAMUS_RECORD_NEW_RULES").is_none() {
+                assert_eq!(recorded, stored, "{harness} {version}");
+            } else if recorded != stored {
+                std::fs::create_dir_all(&folder).unwrap();
+                std::fs::write(file, recorded).unwrap();
+            }
         }
     }
 }

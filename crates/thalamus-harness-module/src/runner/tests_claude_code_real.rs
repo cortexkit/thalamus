@@ -65,6 +65,7 @@ mod queue_controls;
 mod read_tool;
 mod refusal_fallback_probe;
 mod rendering;
+mod restart_waits;
 mod retention;
 mod say_live;
 mod selection;

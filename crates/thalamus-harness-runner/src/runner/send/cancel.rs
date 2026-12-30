@@ -184,6 +184,8 @@ impl Runner {
         if run.is_spend_paused() {
             self.store
                 .write(&session_ref, |tx| self.cancel_spend_pause_in(tx, &mut run))?;
+            #[cfg(feature = "runner-crash-hooks")]
+            super::super::spend_holds::card_withdrawal_crash_cut();
             self.wake.notify_one();
             return Ok(json!("ack"));
         }
@@ -208,7 +210,10 @@ impl Runner {
             tx.put_run(&run.run_id, &current)?;
             Ok(false)
         })?;
+        self.stop_card_questions(&session_ref, &run.run_id);
         if paused {
+            #[cfg(feature = "runner-crash-hooks")]
+            super::super::spend_holds::card_withdrawal_crash_cut();
             self.wake.notify_one();
             return Ok(json!("ack"));
         }

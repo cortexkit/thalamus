@@ -1161,6 +1161,54 @@ async fn ask_account(turn: &Turn, model: &str, request_id: &str) -> crate::routi
 }
 
 #[tokio::test]
+async fn routing_decision_model_change_asks_for_the_new_model_under_the_same_decision() {
+    let turn = Turn::start(true, true).await;
+    let runner = turn.runner();
+    let mut run = turn.stored();
+    run.route_decision_id = Some("caller-decision".into());
+    let mut session = runner.session(&turn.reference).unwrap().unwrap();
+    session.harness = super::super::host::CLAUDE_CODE.into();
+    runner
+        .store
+        .write(&turn.reference, |tx| {
+            tx.put_session(&session, runner.now())?;
+            tx.put_run_state(&turn.run, &run)
+        })
+        .unwrap();
+    let peer = crate::routing::tests::Fake::new();
+    *peer.answer.lock().unwrap() = Err(json!({"code":"unknown_decision"}));
+    let relay = crate::routing::Relay::new(peer.clone());
+    let open = OpenChange {
+        generation: 1,
+        offer: RunModelOffer {
+            run_id: turn.run.clone(),
+            admission_id: "old-recorded-offer".into(),
+            generation: 1,
+            selection: selection(NEW),
+        },
+        requested_tier: Default::default(),
+        question: json!({"provider":"anthropic","model":NEW,"admission_id":"old-recorded-offer",
+            "conversation_key":turn.reference}),
+        routing_cleanup: false,
+        stage: Stage::Asking,
+    };
+    let answer = runner
+        .ask_model_admission(
+            &turn.reference,
+            &run,
+            &open,
+            &relay,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(3),
+        )
+        .await;
+    assert_eq!(answer.refused.as_deref(), Some("unknown_decision"));
+    let questions = peer.account_requests();
+    assert_eq!(questions[0]["decision_id"], "caller-decision");
+    assert_eq!(questions[0]["model"], NEW);
+    assert_eq!(turn.stored().model.unwrap().model, OLD);
+}
+
+#[tokio::test]
 async fn a_trial_can_use_another_account_after_spending_its_reserved_choice() {
     let turn = Turn::start(true, true).await;
     let router = std::sync::Arc::new(Router::default());

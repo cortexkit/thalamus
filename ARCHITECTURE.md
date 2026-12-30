@@ -576,7 +576,11 @@ the [data model](docs/data-model.md) and [deploy and roll back](docs/deploy-and-
   with its resume token and keeps its hosts and sessions; it restarts instead if its
   settings changed. Daemon-routed calls cut off by the gap are held and recovered as at
   a restart (`runner/daemon_upgrade.rs`).
-- **Stop.** Stop the agent streams producer before closing the store. The daemon's drain
+- **Stop.** Before a `restart`, the daemon goes on serving the module until the turns of Claude
+  Code and Antigravity have finished the step they are in and their next model request is held
+  in the gateway (`runner/restart_pause.rs`, `accepting-drain/v1`). OpenCode 2 and Pi go on
+  working.
+  The stop itself: stop the agent streams producer before closing the store. The daemon's drain
   notice says why the module stops. On a `restart`, the user setting `carry_containment`
   allows the module to keep its held hosts for the next instance. The daemon must also
   be configured to keep the containment, and the next build must be able to adopt every

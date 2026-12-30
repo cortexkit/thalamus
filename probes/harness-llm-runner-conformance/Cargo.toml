@@ -45,8 +45,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-uti
 
 [dev-dependencies]
 cortexkit-role-compaction = "=0.5.8"
-cortexkit-role-llm-runner-conformance = "=0.19.120"
-cortexkit-role-llm-runner = "=0.10.113"
+cortexkit-role-llm-runner-conformance = "=0.19.123"
+cortexkit-role-llm-runner = "=0.10.115"
 cortexkit-role-harness = "=0.1.1"
 cortexkit-usage-steps = "=0.2.13"
 thalamus-harness-opencode = { path = "../../crates/thalamus-harness-opencode" }

@@ -492,9 +492,19 @@ async fn budget_check_reselection_fences_the_old_reply_and_a_denial_on_b_wins() 
     for deny_b in [false, true] {
         let rig = Rig::start(stand_in::owner(), false, true).await;
         rig.first_step().await;
+        // The older verdict cannot open a card while the new selection is checked.
+        rig.fake
+            .capabilities
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .insert("account_for_card".into());
+        rig.rewrite(|run| run.refuses_limit = true);
         let (entered, release) = rig.stall_owner();
         let stalled = rig.spawn(request("two"));
         entered.await.unwrap();
+        rig.rewrite(|run| run.refuses_limit = false);
         if deny_b {
             *rig.fake.verdict_reply.lock().unwrap() = Ok(refused());
         }
@@ -502,6 +512,7 @@ async fn budget_check_reselection_fences_the_old_reply_and_a_denial_on_b_wins() 
         let bodies = rig.calls("budget.verdict");
         assert_eq!(bodies.len(), 2);
         assert_eq!(bodies[0]["credential_id"], "key-a");
+        assert_eq!(bodies[0]["card"], "never");
         assert_eq!(bodies[1]["credential_id"], "key-b");
         assert_eq!(bodies[0]["est_cost_nanos"], bodies[1]["est_cost_nanos"]);
         assert_ne!(bodies[0]["request_id"], bodies[1]["request_id"]);
@@ -534,9 +545,20 @@ async fn budget_check_stale_routing_answer_does_not_replace_a_paused_hold() {
     *rig.fake.account_release.lock().unwrap() = Some(unblock.clone());
     let mut live_ask = request("other");
     live_ask["mode"] = json!("continue");
+    // The older routing question cannot open a card while the main step is checked.
+    rig.fake
+        .capabilities
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .insert("account_for_card".into());
+    rig.rewrite(|run| run.refuses_limit = true);
     let before = rig.fake.account_requests().len();
     let stalled = rig.spawn(live_ask);
     rig.fake.account_asks(before + 1).await;
+    assert_eq!(rig.fake.account_requests()[before]["card"], "never");
+    rig.rewrite(|run| run.refuses_limit = false);
     *rig.fake.verdict_reply.lock().unwrap() = Ok(pending());
     let paused = rig.main("two").await;
     assert_eq!(paused["refused"]["routing_code"], "spend_limit");

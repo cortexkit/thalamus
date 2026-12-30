@@ -33,6 +33,8 @@ pub struct ModelRequest {
     /// history once the usage it reads passes about 240,000 tokens; under a view Magic
     /// Context keeps the real prompt within the model's window, so the agent must not.
     pub reported_prompt_cap: Option<u64>,
+    /// The user messages of this run matched to the rendered request, when known.
+    pub answer_check_users: Option<crate::runner::AnswerCheckRequest>,
 }
 
 /// The only hook that can change a parsed request before it is sent upstream.
@@ -65,6 +67,10 @@ pub trait Render: Send + Sync {
     async fn hold_for_steer(&self, _session: &Session, _body: &Value) -> bool {
         false
     }
+
+    /// Keep a planner request that hasn't gone out while a restart of this module waits
+    /// ([`crate::runner::Runner::hold_before_restart`]).
+    async fn hold_before_restart(&self, _session: &Session) {}
 
     /// Whether the planner request stays in the gateway because its run has made its last
     /// allowed model step. Answers `true` only once the agent's turn is over.

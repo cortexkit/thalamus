@@ -18,6 +18,90 @@ async fn request_reached(rig: &Rig, text: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs pinned OpenCode 2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_answer_check_steer_follows_the_reply_that_did_not_see_it() {
+    let rig = Rig::start("oc2-answer-order").await;
+    let native = "ses_answer_order";
+    let binding = rig.binding(native);
+    let named = plan(&["aft", "prefrontal-core"]);
+    rig.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content":[{"type":"text","text":"synthetic answer"}]}),
+    );
+    rig.model_hold(true);
+    let run = started(
+        &rig,
+        &binding,
+        json!({"send_id":"earlier", "prompt":"earlier answer LOAD_TURN", "plan": named, "model": model()}),
+    )
+    .await;
+    request_reached(&rig, "earlier answer").await;
+    let steer = rig
+        .call(
+            &binding,
+            "session.send",
+            json!({"send_id":"later", "prompt":"the later question", "delivery":"steer"}),
+        )
+        .await;
+    assert_eq!(steer["run_id"], run, "{steer}");
+    assert!(!rig.captures().iter().any(|r| r["body"]["messages"]
+        .to_string()
+        .contains("the later question")));
+    rig.model_hold(false);
+    request_reached(&rig, "the later question").await;
+    assert_eq!(
+        settle(&rig.runner, &binding, &run, 45).await["state"],
+        "completed"
+    );
+
+    let reference = binding.session_ref().unwrap();
+    let session = rig.runner.session(&reference).unwrap().unwrap();
+    let native = native_of(&rig, &binding);
+    let ids = server_message_ids(&rig, &native);
+    let send: crate::runner::SendRecord = rig
+        .runner
+        .store
+        .snapshot(&reference, |tx| {
+            tx.send(&json!(["prefrontal-core", "later"]).to_string())
+        })
+        .unwrap()
+        .unwrap();
+    let mid = rig
+        .ledger
+        .lock()
+        .unwrap()
+        .record(&DeliveryId(send.delivery_id))
+        .unwrap()
+        .unwrap()
+        .host_metadata
+        .unwrap()
+        .message_id
+        .0;
+    let before = ids
+        .iter()
+        .position(|id| id == &mid)
+        .expect("the steer was not stored");
+    let first = rig
+        .runner
+        .store
+        .snapshot(&reference, |tx| {
+            for id in &ids[..before] {
+                if let Some(entry) = tx
+                    .entry_index_by_mid(&session.lineage, id)?
+                    .filter(|e| e.role == "assistant")
+                {
+                    return Ok(Some(entry));
+                }
+            }
+            Ok(None)
+        })
+        .unwrap()
+        .expect("the model's earlier reply must precede the steer");
+    assert_eq!(first.run_id.as_deref(), run.as_str());
+    rig.running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs OpenCode 2.5.1 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_late_steer_and_its_reply_belong_to_the_successor() {
     let rig = Arc::new(Rig::start("oc2-late-steer").await);

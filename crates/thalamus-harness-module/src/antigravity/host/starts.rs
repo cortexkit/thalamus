@@ -126,6 +126,7 @@ pub(super) mod tests {
             previous: Default::default(),
             tool_order: Default::default(),
             answers: Default::default(),
+            answer_check: Default::default(),
             streaming: AtomicI64::new(-1),
             discarded: AtomicI64::new(-1),
             notes: Default::default(),

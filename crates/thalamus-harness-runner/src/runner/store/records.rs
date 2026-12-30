@@ -303,6 +303,7 @@ pub struct SendFacts {
     /// How the send was delivered once it landed (`turn`, `step` or `unknown`), when it
     /// has.
     pub delivered_as: Option<String>,
+    pub(crate) reminder: bool,
 }
 
 impl SendFacts {
@@ -351,6 +352,7 @@ impl SendFacts {
                 .map(|modules| decode(&modules))
                 .transpose()?
                 .unwrap_or_default(),
+            reminder: false,
         })
     }
 
@@ -386,6 +388,7 @@ impl SendFacts {
             text_sha256: delivery.text_sha256,
             delivered_as: delivery.delivered_as,
             changed_by: delivery.changed_by,
+            reminder: false,
         }
     }
 }
@@ -483,18 +486,36 @@ pub(super) fn view_encoded(bytes: usize) {
 /// The kind of the imported display fact that names who changed a message.
 pub(crate) const CHANGED_BY: &str = "changed_by";
 
+/// The columns that [`SendFacts::from_delivery`] reads, with room for one more behind them.
+macro_rules! send_facts {
+    () => {
+        "SELECT COALESCE(json_extract(s.record,'$.sender'),json_extract(s.record,'$.ordered.sender')), \
+         json_extract(s.record,'$.client_message_id'), json_extract(s.record,'$.marks'), \
+         json_extract(s.record,'$.send_id'), json_extract(d.receipt,'$.request.text'), \
+         json_extract(s.record,'$.delivered.as'), json_extract(d.receipt,'$.request.text_sha256'), \
+         json_extract(s.record,'$.changed_by'), "
+    };
+}
+
 /// [`Tx::message_send_facts`]'s query: the send behind the delivery that wrote `?2`,
 /// found from that delivery, as [`DELIVERED_MESSAGE`] is. Driven from the sends instead,
 /// it reads every send of the session for each message.
-pub(crate) const MESSAGE_SEND_FACTS: &str = "SELECT COALESCE(json_extract(s.record,'$.sender'),json_extract(s.record,'$.ordered.sender')), \
-     json_extract(s.record,'$.client_message_id'), json_extract(s.record,'$.marks'), \
-     json_extract(s.record,'$.send_id'), json_extract(d.receipt,'$.request.text'), \
-     json_extract(s.record,'$.delivered.as'), json_extract(d.receipt,'$.request.text_sha256'), \
-     json_extract(s.record,'$.changed_by') \
+pub(crate) const MESSAGE_SEND_FACTS: &str = concat!(
+    send_facts!(),
+    "json_extract(s.record,'$.reminder') \
      FROM harness_delivery d INDEXED BY harness_delivery_message \
      CROSS JOIN harness_runner_send s INDEXED BY harness_runner_send_delivery \
      WHERE json_extract(d.receipt,'$.host_metadata.message_id')=?2 \
-      AND s.session_ref=?1 AND json_extract(s.record,'$.delivery_id')=+d.id";
+      AND s.session_ref=?1 AND json_extract(s.record,'$.delivery_id')=+d.id"
+);
+
+/// [`Tx::landed_send`]'s query: one send by its key, and its delivery by that send.
+const LANDED_SEND: &str = concat!(
+    send_facts!(),
+    "json_extract(d.receipt,'$.host_metadata.message_id') \
+     FROM harness_runner_send s CROSS JOIN harness_delivery d \
+     WHERE s.session_ref=?1 AND s.send_id=?2 AND d.id=json_extract(s.record,'$.delivery_id')"
+);
 
 /// Start with unresolved receipts, not all the sends ever made in this session.
 /// The unary plus preserves the indexed JSON lookup as in [`DELIVERED_MESSAGE`].
@@ -1821,8 +1842,31 @@ impl Tx<'_> {
 
     fn recorded_deliveries(&self, mid: &str) -> rusqlite::Result<Vec<SendFacts>> {
         let mut statement = self.tx.prepare_cached(MESSAGE_SEND_FACTS)?;
-        let rows = statement.query_map(params![self.session_ref, mid], SendFacts::from_delivery)?;
+        let rows = statement.query_map(params![self.session_ref, mid], |row| {
+            let mut facts = SendFacts::from_delivery(row)?;
+            facts.reminder = row.get::<_, Option<bool>>(8)?.unwrap_or(false);
+            Ok(facts)
+        })?;
         rows.collect()
+    }
+
+    /// The message that send `send_id` wrote, once the host has taken it, and what the send says
+    /// of it.
+    pub(crate) fn landed_send(
+        &self,
+        send_id: &str,
+    ) -> rusqlite::Result<Option<(String, SendFacts)>> {
+        let found = self
+            .tx
+            .prepare_cached(LANDED_SEND)?
+            .query_row(params![self.session_ref, send_id], |row| {
+                Ok((
+                    row.get::<_, Option<String>>(8)?,
+                    SendFacts::from_delivery(row)?,
+                ))
+            })
+            .optional()?;
+        Ok(found.and_then(|(mid, facts)| Some((mid?, facts))))
     }
 
     pub(crate) fn imported_display<T: serde::de::DeserializeOwned>(

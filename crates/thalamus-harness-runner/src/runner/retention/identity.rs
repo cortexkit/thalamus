@@ -46,6 +46,7 @@ pub(super) fn forget_session_content(session: &mut SessionRecord) {
         plan_identity: _,
         readers: _,
         reply_method: _,
+        answer_check: _,
         admission_send_id: _,
         retention: _,
         retention_policy: _,
@@ -167,6 +168,7 @@ pub(super) fn forget_send_content(send: &mut SendRecord) {
         pi_replay: _,
         not_delivered: _,
         notice_maps: _,
+        reminder: _,
     } = send;
     *prompt = None;
     // The caller's schema, with its descriptions.

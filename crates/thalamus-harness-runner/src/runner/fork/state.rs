@@ -42,6 +42,7 @@ pub struct Flight {
     pub step: Value,
     /// The head's account the fork must be served on, when the head's was routed.
     pub account: Option<super::FrozenAccount>,
+    pub(super) route_decision_id: Option<String>,
     /// The provider and model that the fork's request goes to, as routing names them.
     route: Option<(String, String)>,
     /// The head's system text and tools, which the child's sessions offer.
@@ -105,6 +106,7 @@ impl Flight {
             Some((fleet(provider).to_owned(), model.to_owned()))
         });
         flight.steps.store(record.steps, Ordering::SeqCst);
+        flight.route_decision_id.clone_from(&fork.route_decision_id);
         flight
     }
 
@@ -134,6 +136,7 @@ impl Flight {
                 .as_ref()
                 .map(|account| (account.provider.clone(), account.model.clone())),
             account,
+            route_decision_id: None,
             tools,
             effort_change: None,
             effort_sent: std::sync::atomic::AtomicBool::new(false),

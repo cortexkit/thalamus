@@ -22,8 +22,10 @@ pub(crate) mod account_release;
 use cortexkit_role_llm_runner::pool_reset::PoolReset;
 mod admissions;
 mod budget;
+mod card_questions;
 pub use budget::VERDICT_WAIT;
 pub(crate) use budget::{BudgetAnswer, LateVerdict, Placement};
+pub(crate) use card_questions::Denied as CardQuestionDenied;
 mod continuation;
 pub(crate) use continuation::Continuation;
 mod forks;
@@ -764,6 +766,7 @@ struct Admitted {
     head_turn: bool,
     account: Choice,
     decision_id: Option<String>,
+    decision_lease_until_ms: Option<u64>,
     run: String,
     session: Option<String>,
     /// The provider asked about, not necessarily the provider id in the answer's
@@ -1633,6 +1636,7 @@ pub struct Relay {
     runless: Mutex<BTreeMap<String, u64>>,
     admissions: Mutex<admissions::ByRun>,
     in_flight_questions: Mutex<account_release::InFlight>,
+    card_questions: card_questions::Questions,
     request_reports: Mutex<request_reports::RequestReports>,
     account_reuse: AtomicBool,
     /// Held across every outbox push, so observations are stored in the order they
@@ -1789,6 +1793,7 @@ impl Relay {
             runless: Default::default(),
             admissions: Mutex::new(open.by_run),
             in_flight_questions: Default::default(),
+            card_questions: Default::default(),
             request_reports: Default::default(),
             account_reuse: AtomicBool::new(ACCOUNT_REUSE),
             order: Mutex::new(()),
@@ -2040,6 +2045,53 @@ impl Relay {
             .map(|admitted| (admitted.account.clone(), admitted.id.clone()))
     }
 
+    /// Only a live grant under this decision can stand in for a routing answer.
+    pub(crate) fn decision_choice(
+        &self,
+        session: &str,
+        run: &str,
+        provider: &str,
+        model: &str,
+        decision: &str,
+        now: u64,
+    ) -> Option<(Choice, String)> {
+        if self.account_wait(session, run).is_some_and(|event| {
+            matches!(
+                event,
+                AccountEvent::Limit { .. } | AccountEvent::Refused { .. }
+            )
+        }) {
+            return None;
+        }
+        let grant = self
+            .admissions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&(session.to_owned(), run.to_owned()))?
+            .held
+            .iter()
+            .rfind(|grant| {
+                !grant.side
+                    && !grant.awaiting_model_request
+                    && grant.provider == provider
+                    && grant.model == model
+            })
+            .filter(|grant| {
+                grant.decision_id.as_deref() == Some(decision)
+                    && grant
+                        .decision_lease_until_ms
+                        .is_some_and(|until| now < until)
+            })
+            .map(|grant| (grant.account.clone(), grant.id.clone()));
+        grant.filter(|(_, id)| {
+            !self
+                .limited
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(id)
+        })
+    }
+
     /// Whether the run's newest request of its own went out on a key, as routing said. Of a
     /// kind that it couldn't tell nothing is claimed.
     pub(crate) fn runs_on_key(&self, session: &str, run: &str) -> bool {
@@ -2247,6 +2299,29 @@ impl Relay {
             .unwrap_or_else(|p| p.into_inner())
             .get(&(session.to_owned(), run.to_owned()))
             .is_some_and(|record| record.held.iter().any(|a| a.id == admission))
+    }
+
+    pub(crate) fn model_admission_matches_decision(
+        &self,
+        session: &str,
+        run: &str,
+        admission: &str,
+        decision: &str,
+        now: u64,
+    ) -> bool {
+        self.admissions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&(session.to_owned(), run.to_owned()))
+            .is_some_and(|record| {
+                record.held.iter().any(|grant| {
+                    grant.id == admission
+                        && grant.decision_id.as_deref() == Some(decision)
+                        && grant
+                            .decision_lease_until_ms
+                            .is_some_and(|until| now < until)
+                })
+            })
     }
 
     /// Once the new model owns the run, earlier main admissions no longer serve requests.
@@ -3183,11 +3258,34 @@ impl Relay {
                     Admission::Unavailable("expired"),
                 )
             }
+            Ok(Ok((_, answer, _)))
+                if decision_id.is_some()
+                    && answer["reason"]["decision_id"].as_str().is_some()
+                    && answer["reason"]["decision_id"].as_str() != decision_id =>
+            {
+                (
+                    "decision_mismatch",
+                    &counters.refused,
+                    Admission::Unavailable("decision_mismatch"),
+                )
+            }
             Ok(Ok((_, answer, _))) if !matches_account_answer(&answer, &id, decision_id) => (
                 "malformed",
                 &counters.malformed,
                 Admission::Unavailable("malformed"),
             ),
+            Ok(Ok((_, answer, _)))
+                if decision_id.is_some()
+                    && answer["pin"]["lease_valid_until_ms"]
+                        .as_u64()
+                        .is_some_and(|until| until <= now()) =>
+            {
+                (
+                    "expired",
+                    &counters.malformed,
+                    Admission::Unavailable("expired"),
+                )
+            }
             Ok(Ok((module, answer, head_turn))) => {
                 let account = &answer["account"];
                 match (
@@ -3269,6 +3367,8 @@ impl Relay {
                             decision_id: answer["reason"]["decision_id"]
                                 .as_str()
                                 .map(str::to_owned),
+                            decision_lease_until_ms: decision_id
+                                .and_then(|_| answer["pin"]["lease_valid_until_ms"].as_u64()),
                             run: run.into(),
                             session: Some(session.into()),
                             provider: provider.into(),
@@ -3562,6 +3662,11 @@ impl Relay {
             ("admission_started", Some(session)) => admissions::Change::Start(session, admission),
             ("run_finished", _) => admissions::Change::Finish(admission),
             ("account_limit_exhausted", _) => admissions::Change::Limited(admission),
+            ("signed_out" | "credential_refused" | "transient_backoff", _)
+                if admission.decision_lease_until_ms.is_some() =>
+            {
+                admissions::Change::Limited(admission)
+            }
             _ => admissions::Change::None,
         };
         self.persist_observation(
@@ -3603,6 +3708,7 @@ impl Relay {
             .is_some_and(|names| {
                 names.contains(cortexkit_role_routing::capabilities::ROUTE_FACT_STREAM)
             });
+        let limits_grant = matches!(change, admissions::Change::Limited(_));
         let stored = self.outbox.push(
             &observation,
             now_ms,
@@ -3618,7 +3724,7 @@ impl Relay {
                 if stored == Pushed::StoredAfterStop {
                     tracing::info!(target: "routing", module = %observation.module, event_id = %observation.event_id, kind = %observation.kind, "account observation stored after the stop began; kept for the next start if the stop doesn't send it");
                 }
-                if kind == "account_limit_exhausted" {
+                if limits_grant {
                     self.limited
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
@@ -3698,6 +3804,43 @@ impl Relay {
             true,
             None,
         );
+    }
+
+    pub(crate) fn remove_decision_leases(
+        &self,
+        session: &str,
+        run: &str,
+        account: &str,
+        credential: &str,
+    ) {
+        let _order = self.order();
+        let ids = self
+            .admissions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_mut(&(session.to_owned(), run.to_owned()))
+            .map_or_else(Vec::new, |record| {
+                record
+                    .held
+                    .iter_mut()
+                    .filter_map(|admission| {
+                        if admission.account.account_id == account
+                            && admission.account.credential_id == credential
+                            && admission.decision_lease_until_ms.take().is_some()
+                        {
+                            Some(admission.id.clone())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            });
+        if !ids.is_empty() {
+            self.store_starts();
+            if let Err(error) = admissions::remove_decision_leases(self.outbox.store(), &ids) {
+                tracing::warn!(target: "routing", session, run, %error, "could not discard a refused decision grant from the store");
+            }
+        }
     }
 
     fn match_report(&self, session: &str, id: Option<&str>) -> (Option<Admitted>, bool) {
@@ -4446,6 +4589,7 @@ impl Relay {
     }
 
     fn release(&self, session: &str, run: &str, end: Option<&RunEnd>) {
+        self.stop_card_questions(session, run);
         let _order = self.order();
         let run_key = (session.to_owned(), run.to_owned());
         self.no_choice_logged

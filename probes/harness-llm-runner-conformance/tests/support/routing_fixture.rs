@@ -4,8 +4,8 @@ use super::rig::mid_run_model;
 use cortexkit_role_harness::HarnessError;
 use cortexkit_role_llm_runner::head_selection::PlanModel;
 use cortexkit_role_llm_runner_conformance::{
-    MidRunModelStage as Stage, SpendCheckActivity, SpendLimitPoint, SpendingUnsettledAnswer,
-    SpendingUnsettledPoint,
+    CardWithdrawalBudgetPeer, MidRunModelStage as Stage, RecordingRoutingPeer, SpendCheckActivity,
+    SpendLimitPoint, SpendingUnsettledAnswer, SpendingUnsettledPoint,
 };
 use serde_json::{json, Value};
 use std::{
@@ -18,6 +18,11 @@ pub(super) const EXPIRED_SELECTED_TURN_DECISION: &str = "conformance-expired-sel
 
 #[derive(Default)]
 pub(super) struct Routing {
+    pub decision_lookup: Option<bool>,
+    pub decision_questions: Vec<Value>,
+    pub withdrawal_budget: Option<(String, CardWithdrawalBudgetPeer)>,
+    withdrawal_questions: BTreeMap<String, (String, CardWithdrawalBudgetPeer)>,
+    pub withdrawal_routing: Option<RecordingRoutingPeer>,
     pub refusal_sessions: BTreeSet<String>,
     pub account_limits: BTreeMap<String, Option<u64>>,
     pub budgets: BTreeMap<String, Budget>,
@@ -61,10 +66,102 @@ pub(super) fn spending_case(case: &str) -> bool {
 pub(super) fn case_needs_routing(case: &str) -> bool {
     case.starts_with("wait_for_account_")
         || case.starts_with("on_spend_limit_")
+        || case.starts_with("card_withdrawal_")
+        || case == "spending_key_decision_lookup"
+        || case == "route_decision_id_fixed_per_run"
         || spending_case(case)
         || mid_run_model::case_enabled(case)
         || (super::rig::selected_turn::case_enabled(case)
             && std::env::var_os("KIT_SELECTED_TURN_WRITER").is_some())
+}
+
+/// A durable withdrawal can be retried after the next case starts. Give it to
+/// the same budget peer that received the verdict question.
+pub(super) fn withdrawal_answer(shared: &Shared, body: &Value) -> Result<Value, Value> {
+    let method = body["method"].as_str().unwrap_or_default();
+    let params = body["params"].clone();
+    let (budget, routing) = {
+        let mut state = shared.0.lock().unwrap();
+        let current = state.routing.withdrawal_budget.clone();
+        let budget = match (method, params["request_id"].as_str()) {
+            ("budget.verdict" | "budget.withdraw", Some(id)) => {
+                let questions = &mut state.routing.withdrawal_questions;
+                if method == "budget.verdict" {
+                    if let Some(peer) = current.clone() {
+                        questions.entry(id.into()).or_insert(peer);
+                    }
+                }
+                questions.get(id).cloned().or(current)
+            }
+            _ => current,
+        };
+        (budget, state.routing.withdrawal_routing.clone())
+    };
+    // Keep serving other calls while a budget owner holds its response.
+    if let Some((session, peer)) = budget.filter(|_| method.starts_with("budget.")) {
+        if std::env::var_os("KIT_TRACE_WITHDRAWAL_AUTH").is_some() {
+            eprintln!(
+                "WITHDRAWAL_BUDGET_PEER {session} {method} {}",
+                params["request_id"]
+            );
+        }
+        return tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| json!({"code":"fixture_failed","message":error.to_string()}))?
+            .block_on(peer.request(method, params))
+            .map_err(fixture_error);
+    }
+    if let Some(peer) = routing.filter(|_| method != "route.pool_block") {
+        let runner = body["runner"].as_str().ok_or_else(
+            || json!({"code":"fixture_failed","message":"routing request has no attested runner"}),
+        )?;
+        let capabilities = serde_json::from_value(body["consumer_capabilities"].clone())
+            .unwrap_or_else(|_| Vec::<String>::new());
+        let reply = peer
+            .request_on_route(runner, &capabilities, method, params.clone())
+            .map_err(|error| {
+                eprintln!("WITHDRAWAL_ROUTING_PEER {method} {params} {error}");
+                fixture_error(error)
+            })?;
+        if method == "route.account_release" {
+            let calls = peer.calls();
+            let questions: Vec<_> = calls
+                .iter()
+                .filter(|call| call.method == "route.account_for")
+                .map(|call| {
+                    (
+                        &call.body["admission_id"],
+                        &call.body["provider"],
+                        &call.body["card"],
+                    )
+                })
+                .collect();
+            eprintln!(
+                "WITHDRAWAL_ROUTING_RELEASE {} questions={questions:?}",
+                params["admission_id"]
+            );
+        }
+        return match reply.get("error") {
+            Some(refusal) => Err(refusal.clone()),
+            None => Ok(reply),
+        };
+    }
+    if method == "role.describe" {
+        return Ok(json!({"result":{"role":"routing","version":1,
+            "capabilities":["account_for_card", "account_release"],
+            "ops":["role.describe","route.pool_block","route.account_for",
+                "route.account_observe","route.account_release"],
+            "consumers":[],"requirement_fields":[],"detail_supported":false}}));
+    }
+    answer(shared, body).map(|mut result| {
+        if method == "route.account_for" {
+            // A paid-by-use account choice without a hold makes the runner ask
+            // the budget owner itself before the request can leave the host.
+            result["account"]["method"] = json!("apikey");
+        }
+        json!({"result":result})
+    })
 }
 
 pub(super) fn spending<'a>(state: &'a mut model::State, session: &str) -> &'a mut Spending {
@@ -170,6 +267,18 @@ pub(super) fn answer(shared: &Shared, body: &Value) -> Result<Value, Value> {
             None => Ok(json!({"blocked":false})),
         },
         Some("route.account_for") => {
+            if let Some(unreadable) = state.routing.decision_lookup {
+                if params["decision_id"].is_string() {
+                    state.routing.decision_questions.push(params.clone());
+                    return if unreadable {
+                        Ok(json!({"admission":{"state":"committed","id":params["admission_id"]}}))
+                    } else {
+                        Err(
+                            json!({"code":"routing_not_ready","message":"the scripted router cannot weigh the request"}),
+                        )
+                    };
+                }
+            }
             if params["decision_id"] == EXPIRED_SELECTED_TURN_DECISION {
                 return Err(
                     json!({"code":"unknown_decision","message":"the fixture's decision expired"}),
@@ -272,6 +381,10 @@ pub(super) fn answer(shared: &Shared, body: &Value) -> Result<Value, Value> {
                 "account":{"account_id":account,"credential_id":credential,"method":method,"provider":params["provider"]},
                 "admission":{"state":"committed","id":params["admission_id"]},
             });
+            if let Some(decision) = params["decision_id"].as_str() {
+                answer["reason"]["decision_id"] = json!(decision);
+                answer["pin"]["lease_valid_until_ms"] = json!(4_000_000_000_000u64);
+            }
             if let Some(tier) = params.get("service_tier") {
                 answer["service_tier_chosen"] = tier.clone();
             }

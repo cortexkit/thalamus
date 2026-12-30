@@ -312,18 +312,26 @@ async fn a_young_chat_goes_to_another_runner_and_comes_back() {
 }
 
 /// Somebody who stops two turns before their answers leaves two prompts at the end of the chat.
+/// One who stops a turn during a call leaves the call and its result there.
 #[tokio::test]
-async fn a_chat_that_ends_with_unanswered_prompts_moves_as_it_is() {
+async fn a_chat_that_ends_with_stopped_turns_moves_as_it_is() {
     for (from, to) in [
         (Shape::Opencode2, Shape::ClaudeCode),
         (Shape::ClaudeCode, Shape::Opencode2),
     ] {
-        for elsewhere in [false, true] {
-            let case = format!("{from:?} to {to:?}, from another runner: {elsewhere}");
+        for (elsewhere, call_last) in [(false, false), (true, false), (false, true), (true, true)] {
+            let case = format!(
+                "{from:?} to {to:?}, from another runner: {elsewhere}, a call last: {call_last}"
+            );
             let mut rows = unlike_the_rigs(chat(from, 2));
+            let at = |n: usize| 1_000 + 10 * n as u64;
             for _ in 0..2 {
                 let n = rows.len();
-                rows.extend(from.prompt(n, 1_000 + 10 * n as u64));
+                rows.extend(from.prompt(n, at(n)));
+            }
+            if call_last {
+                let n = rows.len();
+                rows.extend(from.step(n, at(n)));
             }
             let (mut world, mut first) = around(uncut_source_of(from, rows).await).await;
             let imported = if elsewhere {
@@ -348,7 +356,14 @@ async fn a_chat_that_ends_with_unanswered_prompts_moves_as_it_is() {
             let (intent, _) = first.runner.test_staged_at(new).unwrap();
             let list = list_of(&world, &intent);
             assert_whole(&list, &first, &case);
-            let last: Vec<_> = list.messages.iter().rev().take(2).collect();
+            let tail = || list.messages.iter().rev();
+            let after = tail().take_while(|row| {
+                let parts = json!(row.entry.parts).to_string();
+                row.entry.role != Role::User || parts.contains("tool")
+            });
+            let after = after.count();
+            assert_eq!(after > 0, call_last, "{case}: the call comes along");
+            let last: Vec<_> = tail().skip(after).take(2).collect();
             for row in &last {
                 assert_eq!(row.entry.role, Role::User, "{case}");
                 assert_eq!(row.entry.parts.len(), 1, "{case}: each prompt stands alone");

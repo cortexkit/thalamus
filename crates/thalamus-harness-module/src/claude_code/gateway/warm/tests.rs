@@ -75,6 +75,7 @@ struct Sessions {
     policy: Mutex<Option<Cache>>,
     ended: AtomicBool,
     held: AtomicBool,
+    ungranted_warm_account: AtomicBool,
     /// Whether the session's run is in progress, for `tool_waits`.
     running: AtomicBool,
     /// The run ends right after the next look at it.
@@ -175,6 +176,15 @@ impl GatewaySessions for Sessions {
     }
     fn warm_held(&self, _session_ref: &str) -> bool {
         self.held.load(Ordering::SeqCst)
+    }
+    fn warm_account_allowed(
+        &self,
+        _session_ref: &str,
+        _model: &str,
+        _account: &str,
+        _credential: &str,
+    ) -> bool {
+        !self.ungranted_warm_account.load(Ordering::SeqCst)
     }
     fn warm_run(&self, _session_ref: &str) -> Result<Option<String>, NotRead> {
         self.read(2)?;
@@ -544,6 +554,21 @@ async fn a_session_hold_suppresses_warming_without_losing_the_request() {
     rig.sessions.held.store(false, Ordering::SeqCst);
     rig.fire().await;
     assert_eq!(rig.provider.received.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn routing_decision_warm_skips_an_account_no_longer_granted() {
+    let rig = rig_with(KeepWarm::Auto).await;
+    let sessions = rig.sessions.clone();
+    *rig.sessions.during_check.lock().unwrap() = Some(Box::new(move || {
+        sessions
+            .ungranted_warm_account
+            .store(true, Ordering::SeqCst);
+    }));
+    rig.fire().await;
+    assert!(rig.provider.received.lock().unwrap().is_empty());
+    assert!(rig.reasons().is_empty());
+    assert_eq!(rig.clock_of().unwrap().retries, 0);
 }
 
 #[tokio::test]

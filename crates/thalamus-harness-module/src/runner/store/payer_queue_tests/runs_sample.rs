@@ -149,7 +149,7 @@ async fn payer_runs_sample_records_head_and_worker_rows_with_their_turn_events()
     }
 
     assert_eq!(rig.store.payer_drain(&rig.payer).unwrap(), 3);
-    let (sessions, records) = rig
+    let (sessions, mut records) = rig
         .payer_db
         .with_read(|conn| {
             Ok((
@@ -174,6 +174,12 @@ async fn payer_runs_sample_records_head_and_worker_rows_with_their_turn_events()
                     json!({"cache_write_5m_tokens":8192,"cache_write_1h_tokens":16384})
                 );
             }
+        }
+    }
+    for column in super::paid_credits_sample::LATER_COLUMNS {
+        for row in &mut records {
+            let value = row.as_object_mut().unwrap().remove(column);
+            assert_eq!(value, Some(Value::Null), "{column}");
         }
     }
     let sample = json!({"payer_session":sessions, "payer_record":records, "turns":turns});

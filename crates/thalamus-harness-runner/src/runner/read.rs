@@ -3048,6 +3048,9 @@ impl Runner {
                     .or_own_prompt(&session.harness, message),
             };
             sent = facts.wrote_message;
+            if options.display_facts && facts.reminder {
+                beside.host_parts = super::answer_check::host_parts(session, message)?;
+            }
             if options.display_facts {
                 beside.client_message_id = facts.client_message_id;
             }
@@ -3104,7 +3107,10 @@ impl Runner {
                 run_id,
                 beside.model_fallback.as_ref(),
             )?;
-        } else if beside.host_frame.is_none() && beside.host_frames.is_empty() {
+        } else if beside.host_frame.is_none()
+            && beside.host_frames.is_empty()
+            && beside.host_parts.is_empty()
+        {
             beside.host_parts =
                 self.host_parts_of(session_ref, session, mid, role, message, sent)?;
         }

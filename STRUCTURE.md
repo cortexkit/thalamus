@@ -269,6 +269,12 @@ stand-in model. Each needs its pinned version:
   facts to observe the placement card and subsequent cards. The tests count sends
   before and after pauses and read the Tracker's rows without writing its database.
 
+  For the public Tracker's midnight rollover, use the approval trial command above with
+  `--test-threads 1` and `-E 'test(real_outage::day_change::)'`, using the supplied Routing
+  0.1.2 build without the continuation-billing capability. Set `THALAMUS_TRACKER_FAKETIME`
+  to the path to `libfaketime.so.1` to move only the Tracker's wall clock for both cases,
+  or select the locked case alone 50–120 seconds before a full UTC hour.
+
 - **Antigravity 1.6.1:** `probes/antigravity-linux/fetch.sh <folder>` or
   `probes/antigravity-windows/fetch.sh <folder>`, then unpack the archive in that folder.
   Set `THALAMUS_ANTIGRAVITY_BIN` to the unpacked program and `THALAMUS_TEST_HOLDER_IMAGE`

@@ -122,6 +122,7 @@ pub struct PlanSpec {
     /// model, a run or a stored message.
     pub turn_end_word: Option<String>,
     pub reply_method: Option<super::reply_method::ReplyMethod>,
+    pub(crate) answer_check: Option<cortexkit_role_llm_runner::answer_check::AnswerCheck>,
 }
 
 /// What a plan admits to: the joined system text, one module-named native-tool
@@ -409,6 +410,9 @@ impl PlanSpec {
         cortexkit_role_llm_runner::reply_method::check_plan(plan, groups).map_err(invalid)?;
         let reply_method =
             cortexkit_role_llm_runner::reply_method::plan_reply_method(plan).map_err(invalid)?;
+        cortexkit_role_llm_runner::answer_check::check_plan(plan, groups).map_err(invalid)?;
+        let answer_check =
+            cortexkit_role_llm_runner::answer_check::plan_answer_check(plan).map_err(invalid)?;
         cortexkit_role_llm_runner::app_readers::check_plan(plan, groups).map_err(invalid)?;
         let readers =
             cortexkit_role_llm_runner::app_readers::plan_readers(plan).map_err(invalid)?;
@@ -491,6 +495,7 @@ impl PlanSpec {
             cache,
             turn_end_word,
             reply_method,
+            answer_check,
         })
     }
 

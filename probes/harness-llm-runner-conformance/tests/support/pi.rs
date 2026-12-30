@@ -589,6 +589,25 @@ pub fn stage(
     };
     let scripts = listed_scripts(sessions);
     stage_build(root, repo, address, &revision[..9], scripts)?;
+    if case.starts_with("card_withdrawal_") {
+        let auth = root.join(AUTH_FIXTURE);
+        std::fs::write(
+            auth.join("index.js"),
+            include_str!("pi-withdrawal-auth.mjs"),
+        )
+        .map_err(error)?;
+        let ai = repo.join("pi-extension/thalamus/node_modules/@earendil-works/pi-ai");
+        let models = (0..scripts)
+            .flat_map(|n| {
+                ["", "-text"]
+                    .map(move |suffix| loopback_model(format!("script-{n}{suffix}"), &["text"]))
+            })
+            .collect::<Vec<_>>();
+        json_file(
+            &auth.join("withdrawal.json"),
+            &json!({"baseUrl":format!("http://{address}/v1"), "ai":ai, "models":models}),
+        )?;
+    }
     if mid_run_model::needs_pi_routing(case) || super::routing_fixture::spending_case(case) {
         mid_run_model::stage_pi_auth(&root.join(AUTH_FIXTURE), repo, address, scripts)?;
     }

@@ -928,7 +928,10 @@ impl Runner {
             && self
                 .host_for(session)
                 .is_ok_and(|host| host.steer_joins_only_a_running_turn());
-        let steer = send.delivery == "steer" && !needs_prompt;
+        // Claude Code already starts an idle steer as a new turn of the same run.
+        let steer = send.delivery == "steer"
+            && !needs_prompt
+            && (!send.reminder || session.harness == host::CLAUDE_CODE);
         Some(DeliveryRequest {
             delivery_id: DeliveryId(send.delivery_id.clone()),
             session: host.id.clone(),
@@ -2120,6 +2123,7 @@ impl Runner {
         // The plan's display-only end-of-turn word, kept with the plan in force.
         let mut turn_end_word = None;
         let mut reply_method = None;
+        let mut answer_check = None;
         // The session's cache policy (`cache_policy`): a planless session's own `cache`,
         // or its plan's, taken from the plan below. Checked here too, since a head's host
         // start reaches admission without a send's checks.
@@ -2298,6 +2302,7 @@ impl Runner {
                 user_grants = spec.user_grants.clone();
                 turn_end_word = spec.turn_end_word.clone();
                 reply_method = spec.reply_method;
+                answer_check = spec.answer_check.clone();
                 bootstrap.system = admitted.system.clone();
                 (Some(admitted), Some(spec.identity))
             }
@@ -2683,6 +2688,7 @@ impl Runner {
             readers,
             turn_end_word,
             reply_method,
+            answer_check,
             baseline,
             admission_send_id: send_id.clone(),
             frozen: frozen.into(),
@@ -3736,6 +3742,7 @@ impl Runner {
             interrupt_started: interrupting,
             model: (!joins).then(|| run_model.clone()).flatten(),
             notice_maps: marks.notice,
+            reminder: false,
             marks,
             redelivered: false,
             pi_replay: None,
@@ -3874,6 +3881,8 @@ impl Runner {
                         reply_method: None,
                         reply_method_steps: Vec::new(),
                         turn_end_stamp: None,
+                        reminded: None,
+                        answered: None,
                         route_decision_id: route_decision_id.clone(),
                         requested_tier,
                         applied_tier: Default::default(),
@@ -3933,6 +3942,8 @@ impl Runner {
                         reply_method: None,
                         reply_method_steps: Vec::new(),
                         turn_end_stamp: None,
+                        reminded: None,
+                        answered: super::answer_check::Answered::starting(session),
                         route_decision_id: route_decision_id.clone(),
                         requested_tier,
                         applied_tier: Default::default(),
@@ -3952,8 +3963,21 @@ impl Runner {
             }
             if interrupting {
                 let mut current = active.clone().expect("interrupt has an active run");
-                current.cancel_requested = true;
-                tx.put_run(&current.run_id, &current)?;
+                if !self.cancel_spend_pause_in(tx, &mut current)? {
+                    current.cancel_requested = true;
+                    tx.put_run(&current.run_id, &current)?;
+                }
+            } else if delivery == "interrupt" {
+                // A spend-paused run has no active native turn to interrupt. End
+                // it in the send's transaction so its approval cannot resume it
+                // after the interrupting send has been admitted.
+                if let Some(mut paused) = tx
+                    .live_runs_on::<RunRecord>(&session.lineage)?
+                    .into_iter()
+                    .rfind(RunRecord::is_spend_paused)
+                {
+                    self.cancel_spend_pause_in(tx, &mut paused)?;
+                }
             }
             Ok(())
         };
@@ -4004,6 +4028,9 @@ impl Runner {
                     Err(Err(refusal)) => return Err(refusal),
                 };
             }
+        }
+        if let Some(current) = active.as_ref().filter(|_| interrupting) {
+            self.stop_card_questions(session_ref, &current.run_id);
         }
         if session.history_intake_open {
             self.start_send_history_intake(session_ref);
@@ -4514,6 +4541,15 @@ pub(crate) fn newer_scope(
 /// Routing's refusal of a caller's decision it doesn't know, expired decisions included.
 const UNKNOWN_DECISION: &str = "unknown_decision";
 
+pub(super) fn decision_refused() -> cortexkit_role_llm_runner::run::RunError {
+    cortexkit_role_llm_runner::run::RunError::new(
+        "provider",
+        "routing refused the run's routing decision",
+        cortexkit_role_llm_runner::errors::provider_codes::ROUTING_DECISION_REFUSED,
+    )
+    .with_reason(UNKNOWN_DECISION)
+}
+
 /// The scope a call on `binding` moves `session` to, if any: the owner can publish its
 /// scope again at a new epoch (to give it a project id, say, or after re-registering a
 /// head whose scope ended), and the runner opens every route for the session under the
@@ -4558,6 +4594,9 @@ impl Runner {
         send: &SendRecord,
         folder_checked: bool,
     ) -> Result<bool, Refusal> {
+        if send.reminder {
+            return Ok(true);
+        }
         if !self.starter_has_turn(session_ref, session, send)?
             || !self.selected_turn_ready(session_ref, send)?
             || self.waits_for_account(session_ref, send)?
@@ -4703,7 +4742,17 @@ impl Runner {
             .unwrap_or_else(|p| p.into_inner())
             .clone();
         let model = asked_model(session, run_model);
+        let strict = decision.is_some() && super::routing::gateway_owns_accounts(&session.harness);
         let (Some(relay), Some((mut provider, model))) = (relay, model) else {
+            if strict && !unsettled {
+                self.end_run_before_delivery(
+                    session_ref,
+                    &run.run_id,
+                    cortexkit_role_llm_runner::send::REASON_ROUTING_REFUSED,
+                    decision_refused(),
+                )?;
+                return Ok(true);
+            }
             return Ok(unsettled);
         };
         if decision.is_none() {
@@ -4811,15 +4860,17 @@ impl Runner {
             }
         }
         relay.remember_selection(session_ref, &run.run_id, &provider, &model, &selection);
-        if decision.is_none() || selection.refused.as_deref() != Some(UNKNOWN_DECISION) {
+        let mismatch = strict
+            && matches!(
+                selection.admission,
+                crate::routing::Admission::Unavailable("decision_mismatch")
+            );
+        if decision.is_none()
+            || (!mismatch && selection.refused.as_deref() != Some(UNKNOWN_DECISION))
+        {
             return Ok(false);
         }
-        let mut error = cortexkit_role_llm_runner::run::RunError::new(
-            "provider",
-            "routing refused the run's routing decision",
-            cortexkit_role_llm_runner::errors::provider_codes::ROUTING_DECISION_REFUSED,
-        )
-        .with_reason(UNKNOWN_DECISION);
+        let mut error = decision_refused();
         error.provider = Some(provider);
         if !selection.refusal_causes().is_empty() {
             error.detail = Some(json!({"causes": selection.refusal_causes()}));

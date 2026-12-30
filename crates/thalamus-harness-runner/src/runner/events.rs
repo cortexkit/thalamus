@@ -1031,7 +1031,8 @@ impl Runner {
                 .as_ref()
                 .is_none_or(|head| head == &send.send_id)
         };
-        let settles_first = self.host_for(&session)?.needs_settled_predecessor();
+        let settles_first = self.host_for(&session)?.needs_settled_predecessor()
+            || super::answer_check::applicable(&session).is_some();
         let pi_promotions = pending_pi_promotions(&session, &sends);
         let has_pi_promotion = session.harness == crate::runner::host::PI
             && sends
@@ -1078,7 +1079,12 @@ impl Runner {
         };
         // Confirm handed-off inputs before choosing modes for older queued sends.
         // A newly landed owner input can open the run those sends must join.
-        sends.sort_by_key(super::selected_turn::waits_for_boundary);
+        sends.sort_by_key(|send| {
+            (
+                !send.reminder,
+                super::selected_turn::waits_for_boundary(send),
+            )
+        });
         // The runs are read once and held for the whole pass, which releases the session's
         // lock each time it waits on the host. Those waits check the session and its
         // window, not its runs (`io_phase`), and a run can change with neither: another
@@ -1444,9 +1450,8 @@ impl Runner {
                 }
                 if mode == cortexkit_role_llm_runner::delivery_order::Mode::IdleStart
                     && (self.held(session_ref) || !starter_turn(send)
-                        // Idle can precede the transaction below that ends the
-                        // previous run. A new gateway request would still see it.
-                        || (!selected_order && self.host_for(&session)?.needs_settled_predecessor()
+                        // Host idle can precede the previous run's committed ending.
+                        || (!selected_order && settles_first
                             && runs.iter().any(|r| r.lineage == session.lineage && !r.terminal()))
                         || (selected_order && runs.iter().any(|run| run.state == "active"))
                          || ((holder_managed || session.hold.is_some() || selected_order)
@@ -1483,60 +1488,11 @@ impl Runner {
                     active.steers.push(send.send_id.clone());
                     changed_runs.insert(active.run_id.clone());
                 } else {
-                    runs.push(RunRecord {
-                        held_calls: Vec::new(),
-                        restart: None,
-                        tag_rendered: session.render_tags,
-                        directives: send.directives.clone().unwrap_or_default(),
-                        run_id: send.run_id.clone(),
-                        lineage: session.lineage.clone(),
-                        send_id: send.send_id.clone(),
-                        scope: session.launch.scope.clone(),
-                        agent_id: send.agent_id.clone(),
-                        budget_hold: None,
-                        spend_checks: None,
-                        refuses_limit: send.refuses_limit,
-                        state: "pending".into(),
-                        reason: None,
-                        error: None,
-                        end_detail: None,
-                        causes: None,
-                        context_ceiling: None,
-                        calls: vec![],
-                        call_cursors: BTreeMap::new(),
-                        calls_lineage_changed: false,
-                        start_message: None,
-                        first_reply: None,
-                        steers: vec![],
-                        cancel_requested: false,
-                        started_at: None,
-                        ended_at: None,
-                        structured_output: None,
-                        structured_request: send.structured_request.clone(),
-                        accepted_submits: Vec::new(),
-                        // Provisional, as for a send's run: the head reports a run whose
-                        // prompt was handed to the host as active before it lands, and
-                        // its stamp then. Landing overwrites it from the plan in effect.
-                        rich_ui: super::rich_ui::for_start(&session),
-                        rich_ui_steps: Vec::new(),
-                        reply_method: None,
-                        reply_method_steps: Vec::new(),
-                        turn_end_stamp: None,
-                        route_decision_id: send.route_decision_id.clone(),
-                        requested_tier: super::service_tier::starting(send, &session),
-                        applied_tier: Default::default(),
-                        temperature: super::temperature::starting(send),
-                        persistent: send.persistent,
-                        routed_limits: None,
-                        model_change: None,
-                        model_boundaries: Vec::new(),
-                        model: send.model.clone(),
-                        effort_change_cache: None,
-                        // Provisional like the stamp: landing fixes it as the run starts.
-                        cache: super::cache_policy::of_frozen(&session.frozen),
-                        hook_generation: session.hook_generation(),
-                        catalog: self.run_catalog_period(&session),
-                    });
+                    runs.push(pending_ordered_run(
+                        &session,
+                        send,
+                        self.run_catalog_period(&session),
+                    ));
                     changed_runs.insert(send.run_id.clone());
                 }
                 // Freeze the chosen mode and run before handing anything to the host.
@@ -1920,6 +1876,17 @@ impl Runner {
                         .record(&DeliveryId(send.delivery_id.clone()))?
                     {
                         Some(receipt) => receipt,
+                        None if send.reminder => {
+                            super::answer_check::not_delivered(
+                                send,
+                                &mut runs,
+                                &mut events,
+                                &mut changed_runs,
+                            );
+                            retire.push(send.delivery_id.clone());
+                            changed_sends.push(index);
+                            continue;
+                        }
                         // A host its holder keeps, and that isn't known to have ended,
                         // took nothing: the hand-over was refused before its ledger
                         // recorded the delivery, so the prompt is provably not lost. Such
@@ -2054,6 +2021,12 @@ impl Runner {
                 .receipts
                 .record(&DeliveryId(send.delivery_id.clone()))?
                 .unwrap_or(receipt);
+            if super::answer_check::cannot_deliver(send, &receipt.state) {
+                super::answer_check::not_delivered(send, &mut runs, &mut events, &mut changed_runs);
+                retire.push(send.delivery_id.clone());
+                changed_sends.push(index);
+                continue;
+            }
             if starting.as_ref().is_some_and(|(id, _)| id == &send.send_id) {
                 start_handed = matches!(
                     receipt.state,
@@ -2691,6 +2664,7 @@ impl Runner {
                             // starts.
                             run.rich_ui = super::rich_ui::for_start(&session);
                             run.reply_method = super::reply_method::for_start(&session);
+                            super::answer_check::Answered::landed(&mut run.answered, &session);
                             run.turn_end_stamp =
                                 super::turn_end_stamp::Recorded::for_start(&session);
                             // So is its cache policy: a refresh accepted since the send
@@ -2900,10 +2874,28 @@ impl Runner {
                     row.parent = Some(user.clone());
                 }
             }
+            super::answer_check::note_output(
+                &mut runs,
+                &mut changed_runs,
+                &run_id,
+                ordinal,
+                &parsed,
+            );
             rows.extend(parsed);
             attribution.push(Some(run_id));
         }
         let (rows, attribution) = (Some(rows), Some(attribution));
+        if Box::pin(self.stop_busy_reminder_retry(
+            (session_ref, &session, &host.id),
+            guard,
+            state,
+            &runs,
+            &unreadable_runs,
+        ))
+        .await?
+        {
+            return Ok(state);
+        }
         let max_steps = super::run_params::of_session(&session.frozen).max_steps;
         let waiting = open_tools;
         let idle_stall_ms = self.idle_run_due(
@@ -3165,10 +3157,14 @@ impl Runner {
         let redelivers = self.host_for(&session)?.redelivers_aborted_start();
         let mut redeliver = Vec::new();
         let mut superseded = Vec::new();
+        let mut reminder_send = None;
         for run in runs
             .iter_mut()
             .filter(|r| r.lineage == session.lineage && r.state == "active")
         {
+            if super::answer_check::delivering(run, &sends) {
+                continue;
+            }
             let start = starts
                 .iter()
                 .find(|(id, _)| *id == run.run_id)
@@ -3465,7 +3461,11 @@ impl Runner {
                 }
                 ended => ended,
             };
-            if let Some((terminal, error)) = ended {
+            let host_over = matches!(state, host::HostState::Idle | host::HostState::Ended);
+            let ended = ended.or_else(|| run.reminder_retry_end(host_over));
+            if let Some(mut ending) = ended {
+                let fallback = self.reminder_failure(session_ref, run, &mut ending, host_over)?;
+                let (terminal, error) = ending;
                 if let Some(error) = error.as_ref().filter(|error| {
                     self.takes_mid_run_model()
                         && terminal == "error"
@@ -3512,6 +3512,24 @@ impl Runner {
                 run.error = self
                     .cut_native_error(session_ref, &session.lineage, run, error)?
                     .map(crate::neutral::media_refusal::run_error_wire);
+                let blocked = successor.is_some()
+                    || cut_runs.contains(&run.run_id)
+                    || limit_stop.is_some_and(|stop| stop.run_id == run.run_id)
+                    || max_steps.is_some_and(|max| {
+                        completed_steps.get(&run.run_id).copied().unwrap_or(0) >= max
+                    })
+                    || open_calls.contains_key(&run.run_id)
+                    || self.stops_everything(session_ref);
+                if reminder_send.is_none() {
+                    reminder_send =
+                        self.check_answer(session_ref, &session, run, &sends, state, blocked, now)?;
+                    if reminder_send.is_some() {
+                        changed_runs.insert(run.run_id.clone());
+                    }
+                    if run.state == "active" {
+                        continue;
+                    }
+                }
                 if run.state == "error" {
                     if let Some(original) = relay
                         .as_deref()
@@ -3556,7 +3574,7 @@ impl Runner {
                         run.error = Some(pause.error.clone());
                     }
                 }
-                run.ended_at = Some(now);
+                run.ended_at = Some(fallback.unwrap_or(now));
                 if run.has_journal_submits() {
                     let attempts = self
                         .read_journal_submits(session_ref, &session, run, guard)
@@ -3765,6 +3783,8 @@ impl Runner {
                 reply_method: None,
                 reply_method_steps: Vec::new(),
                 turn_end_stamp: None,
+                reminded: None,
+                answered: super::answer_check::Answered::starting(&session),
                 route_decision_id: send.route_decision_id.clone(),
                 requested_tier: super::service_tier::starting(send, &session),
                 applied_tier: Default::default(),
@@ -3951,6 +3971,9 @@ impl Runner {
                 for index in &changed_sends {
                     tx.put_send(&sends[*index].send_id, &sends[*index])?;
                 }
+                if let Some(send) = &reminder_send {
+                    tx.put_send(&send.send_id, send)?;
+                }
                 for (from, to) in &moved_uploads {
                     tx.copy_send_uploads(from, to)?;
                 }
@@ -4017,6 +4040,8 @@ impl Runner {
             if !paused_runs.is_empty() {
                 self.host_for(&session)?.plan_paused(&session.key, &host.id);
                 self.plan_looks.now(session_ref);
+            }
+            if reminder_send.is_some() || !paused_runs.is_empty() {
                 self.wake.notify_one();
             }
             for (earlier, successor, state) in superseded {
@@ -4849,6 +4874,8 @@ pub(super) fn pending_ordered_run(
         reply_method: None,
         reply_method_steps: Vec::new(),
         turn_end_stamp: None,
+        reminded: None,
+        answered: super::answer_check::Answered::starting(session),
         route_decision_id: send.route_decision_id.clone(),
         requested_tier: super::service_tier::starting(send, session),
         applied_tier: Default::default(),

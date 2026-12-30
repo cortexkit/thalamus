@@ -66,6 +66,7 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(120);
 const DRAIN_DAEMON_SHUTDOWN_V2_CAPABILITY: &str = "drain-daemon-shutdown/v2";
 // The config requests use 2–4 and consumer claims start at 1 << 63.
 const DRAIN_READY_CORR: u64 = 5;
+const DRAIN_WAITING_CORR: u64 = 6;
 
 pub fn manifest(nonce: Option<subc_os::LaunchNonceSource>) -> ModuleManifest {
     manifest_with_harnesses(nonce, routing_declaration::ROUTED_HARNESSES)
@@ -112,6 +113,8 @@ pub(crate) fn manifest_with_harnesses(
                 // Asks the daemon to say on a phone's route whether that phone proved that it
                 // runs the released app (`paired_device`).
                 subc_protocol::peer::PEER_BUILD_CAPABILITY.into(),
+                // A restart waits until Claude Code and Antigravity have finished their step.
+                subc_protocol::session::ACCEPTING_DRAIN_CAPABILITY.into(),
             ],
             requires: vec![],
             must_never_reach: vec![],
@@ -1420,6 +1423,11 @@ async fn run_inner(
     let health = Arc::new(Health::default());
     health.bus.start(started);
     let drain = Arc::new(crate::drain::Drain::default());
+    drain.set_takes_reports(
+        ack.subc_capabilities
+            .iter()
+            .any(|word| word == subc_protocol::session::DRAIN_WAITING_CAPABILITY),
+    );
     let signal = Arc::new(crate::runner::daemon_upgrade::Upgrade::default());
     let (serving, _) = tokio::sync::watch::channel(Serving::Starting);
     // The holders the start's preflight found silent, which its adoption doesn't wait on again.
@@ -2355,6 +2363,87 @@ async fn send_drain_ready(tx: &mpsc::Sender<Frame>, version: u8) -> Result<(), E
     .await
 }
 
+/// Until when Claude Code and Antigravity may finish their steps before a restart. What is left
+/// of the daemon's time is for the hand-back of the tool calls that still run then.
+fn steps_end(notice: &crate::drain::Notice) -> tokio::time::Instant {
+    const HAND_BACK: Duration = Duration::from_secs(9);
+    let left = notice
+        .deadline
+        .duration_since(std::time::SystemTime::now())
+        .unwrap_or_default();
+    tokio::time::Instant::now() + left.saturating_sub(HAND_BACK)
+}
+
+/// The first part of a restart, while the daemon still serves this module: let the running
+/// steps finish, tell the daemon what it waits for, and then that the restart can go on.
+async fn finish_steps_before_restart(
+    runner: Option<Arc<crate::runner::Runner>>,
+    tx: mpsc::Sender<Frame>,
+    version: u8,
+    limit: tokio::time::Instant,
+    reports: bool,
+) {
+    let mut handed_back = None;
+    if let Some(runner) = runner {
+        runner.begin_restart_pause();
+        let (steps, mut changed) = tokio::sync::watch::channel(Vec::new());
+        let telling = async {
+            while changed.changed().await.is_ok() {
+                let open = changed.borrow_and_update().clone();
+                if reports && !open.is_empty() {
+                    if let Err(error) = send_drain_waiting(&tx, version, &open).await {
+                        tracing::warn!(target: "lifecycle", %error, "could not say what the restart waits for");
+                    }
+                    // The daemon takes one report a second.
+                    tokio::time::sleep(Duration::from_millis(1_100)).await;
+                }
+            }
+            std::future::pending::<()>().await
+        };
+        let open = tokio::select! {
+            open = runner.finish_open_steps(limit, |open| {
+                tracing::info!(target: "lifecycle", steps = open.len(), "the restart waits for running steps");
+                steps.send_replace(open.to_vec());
+            }) => open,
+            () = telling => return,
+        };
+        handed_back = Some(runner.hand_back_open_calls(&open).await);
+    }
+    if let Err(error) = send_drain_ready(&tx, version).await {
+        tracing::warn!(target: "lifecycle", %error, "could not say that the restart can go on");
+    }
+    // The control loop ends this job with itself: until then no handed back chat calls again.
+    let _handed_back = handed_back;
+    std::future::pending::<()>().await
+}
+
+async fn send_drain_waiting(
+    tx: &mpsc::Sender<Frame>,
+    version: u8,
+    open: &[crate::runner::restart_pause::OpenStep],
+) -> Result<(), Error> {
+    use subc_protocol::session::{DrainWaitingWork, ModuleDrainWaiting, DRAIN_WAITING_MAX_ROWS};
+    let rows = open.iter().take(DRAIN_WAITING_MAX_ROWS).map(|step| {
+        DrainWaitingWork::new(if step.chat { "chat" } else { "worker" }, step.since_ms)
+            .with_phase(if step.tool { "tool" } else { "answer" })
+    });
+    let more = open.len().saturating_sub(DRAIN_WAITING_MAX_ROWS) as u64;
+    let body = serde_json::to_vec(&ModuleDrainWaiting::new(
+        rows.collect(),
+        (more > 0).then_some(more),
+    ))?;
+    let frame = Frame::build_with_version(
+        version,
+        FrameType::Request,
+        flags(),
+        0,
+        0,
+        DRAIN_WAITING_CORR,
+        body,
+    )?;
+    send(tx, frame).await
+}
+
 /// Serve control requests only, with no runner: what a start whose store didn't open
 /// serves, and what tests of the control surface use.
 pub async fn serve<R: AsyncRead + Unpin>(
@@ -2551,6 +2640,8 @@ async fn serve_control<R: AsyncRead + Unpin>(
 ) -> Result<(), Error> {
     let _close_claims = registration::CloseClaims(claims.clone());
     let mut shutdown_jobs = tokio::task::JoinSet::new();
+    let mut before_restart: Option<tokio::task::AbortHandle> = None;
+    let mut restart_waited = false;
     let mut ready_requested = false;
     let mut subscriptions =
         std::collections::HashMap::<(u16, u32, u64), tokio::task::AbortHandle>::new();
@@ -2604,6 +2695,31 @@ async fn serve_control<R: AsyncRead + Unpin>(
                     // The daemon is about to stop this module; what the stop does to the
                     // hosts and runs is decided from this notice once the connection ends.
                     if let Some(notice) = crate::drain::decode(&frame.body) {
+                        let runner = drain.runner();
+                        if notice.accepting_restart() {
+                            let limit = steps_end(&notice);
+                            drain.on_draining(notice);
+                            restart_waited = true;
+                            if before_restart.is_none() {
+                                before_restart = Some(shutdown_jobs.spawn(finish_steps_before_restart(
+                                    runner, tx.clone(), frame.header.ver, limit, drain.takes_reports(),
+                                )));
+                            }
+                            continue;
+                        }
+                        // The restart goes on before every step has finished: somebody pressed
+                        // "Restart now". A running command still gets the notice's few seconds to
+                        // go on in the background.
+                        if let (Some(waiting), Some(runner)) = (before_restart.take(), runner) {
+                            if notice.reason != subc_client_rs::RouteCloseReason::DaemonShutdown {
+                                shutdown_jobs.spawn(async move {
+                                    let open = runner.open_steps().unwrap_or_default();
+                                    let _handed_back = runner.hand_back_open_calls(&open).await;
+                                    std::future::pending::<()>().await
+                                });
+                            }
+                            waiting.abort();
+                        }
                         let ready = notice.accepting_shutdown() && !ready_requested;
                         let budget = notice.deadline.duration_since(std::time::SystemTime::now())
                             .unwrap_or_default().min(crate::drain::STOP_BOUND);
@@ -2767,15 +2883,23 @@ async fn serve_control<R: AsyncRead + Unpin>(
                     send(tx, response?).await?;
                 }
                 FrameType::Response | FrameType::Error
-                    if ready_requested && frame.header.channel == 0 && frame.header.epoch == 0
-                        && frame.header.corr == DRAIN_READY_CORR =>
+                    if restart_waited && frame.header.channel == 0 && frame.header.epoch == 0
+                        && frame.header.corr == DRAIN_WAITING_CORR =>
+                {
+                    if frame.header.ty == FrameType::Error {
+                        tracing::warn!(target: "lifecycle", "the daemon took no report of what the restart waits for");
+                    }
+                }
+                FrameType::Response | FrameType::Error
+                    if (ready_requested || restart_waited) && frame.header.channel == 0
+                        && frame.header.epoch == 0 && frame.header.corr == DRAIN_READY_CORR =>
                 {
                     if frame.header.ty == FrameType::Response &&
                         serde_json::from_slice::<subc_protocol::session::ModuleDrainReady>(&frame.body).is_ok()
                     {
-                        tracing::info!(target: "lifecycle", "daemon acknowledged shutdown readiness");
+                        tracing::info!(target: "lifecycle", "daemon acknowledged readiness");
                     } else {
-                        tracing::warn!(target: "lifecycle", "daemon did not acknowledge shutdown readiness");
+                        tracing::warn!(target: "lifecycle", "daemon did not acknowledge readiness");
                     }
                 }
                 FrameType::Request => {

@@ -506,6 +506,9 @@ impl Relay {
                 head_turn: question["head_turn"] == true,
                 account,
                 decision_id,
+                decision_lease_until_ms: question["decision_id"]
+                    .as_str()
+                    .and_then(|_| answer["pin"]["lease_valid_until_ms"].as_u64()),
                 run: run.into(),
                 session: Some(session.into()),
                 provider: provider.into(),

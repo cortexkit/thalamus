@@ -59,6 +59,7 @@ struct Services {
     model_refusals: Mutex<Vec<Option<String>>>,
     /// What routing answers instead of an account, when set.
     routing_refusal: Mutex<Option<Refusal>>,
+    decision_grant_not_reusable: AtomicBool,
     rows: Mutex<Vec<Row>>,
     /// How many more sends the catalog's trust state allows; without one, every send.
     catalog_allows: Mutex<Option<usize>>,
@@ -106,6 +107,14 @@ impl Services {
 
 #[async_trait]
 impl Routing for Services {
+    fn may_reuse(&self, _session: &Session, _provider: &str, _account: &Account) -> bool {
+        !self.decision_grant_not_reusable.load(Ordering::SeqCst)
+    }
+
+    fn decision_in_force(&self, _session: &Session) -> bool {
+        self.decision_grant_not_reusable.load(Ordering::SeqCst)
+    }
+
     fn waiting(
         &self,
         _session: &Session,
@@ -1324,6 +1333,63 @@ async fn routing_choice_is_reused_within_a_run_but_not_across_runs() {
             .collect::<Vec<_>>(),
         ["run", "run", "next"]
     );
+}
+
+#[tokio::test]
+async fn routing_decision_expired_antigravity_grant_never_reaches_upstream() {
+    let fixture = Fixture::new(vec![success(), success()], IdentityRender).await;
+    assert_eq!(fixture.generate(planner()).await.0, StatusCode::OK);
+    fixture
+        .services
+        .decision_grant_not_reusable
+        .store(true, Ordering::SeqCst);
+    *fixture.services.routing_refusal.lock().unwrap() = Some(Refusal::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "account_unavailable",
+        "decision refused",
+    ));
+    assert_eq!(
+        fixture.generate(planner()).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(fixture.services.choices.lock().unwrap().len(), 2);
+    assert_eq!(fixture.upstream.seen.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn routing_decision_antigravity_refusal_asks_for_another_account_instead_of_refreshing() {
+    let fixture = Fixture::new(
+        vec![
+            error(StatusCode::UNAUTHORIZED, "UNAUTHENTICATED"),
+            success(),
+        ],
+        IdentityRender,
+    )
+    .await;
+    fixture
+        .services
+        .decision_grant_not_reusable
+        .store(true, Ordering::SeqCst);
+    fixture
+        .services
+        .continued
+        .lock()
+        .unwrap()
+        .push_back(named("replacement"));
+    assert_eq!(fixture.generate(planner()).await.0, StatusCode::OK);
+    let reads = fixture.services.reads.lock().unwrap();
+    assert_eq!(
+        reads
+            .iter()
+            .map(|(account, _)| account.account_id.as_str())
+            .collect::<Vec<_>>(),
+        ["account-1", "replacement"]
+    );
+    assert_eq!(
+        fixture.services.after_limit.lock().unwrap()[0][0].account_id,
+        "account-1"
+    );
+    assert_eq!(fixture.upstream.seen.lock().unwrap().len(), 2);
 }
 
 struct RecordingRender(Arc<Mutex<Vec<(RequestClass, String)>>>);

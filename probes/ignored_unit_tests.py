@@ -190,6 +190,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module antigravity::host::tests_real::restart::real_antigravity_goes_on_after_a_cut_between_two_steps",
     "thalamus-harness-module antigravity::host::tests_real::restart::real_antigravity_a_live_reader_loses_the_half_reply",
     "thalamus-harness-module antigravity::host::tests_real::restart::real_antigravity_a_cut_during_a_tool_call_ends_the_run",
+    "thalamus-harness-module antigravity::host::tests_real::restart::real_antigravity_a_restart_waits_for_the_running_step",
     "thalamus-harness-module antigravity::host::tests_real::restart::real_antigravity_a_waiting_steer_joins_the_resumed_run",
     "thalamus-harness-module antigravity::host::tests_real::restart::real_antigravity_the_third_cut_of_a_step_ends_the_run",
     "thalamus-harness-module antigravity::host::tests_real::restart::real_antigravity_a_stop_ends_a_waiting_run",
@@ -214,6 +215,8 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module antigravity::host::tests_real::real_antigravity_delivers_a_300_second_mcp_reply",
     "thalamus-harness-module antigravity::host::tests_real::real_antigravity_offers_an_object_without_properties_as_a_no_argument_tool",
     "thalamus-harness-module antigravity::host::tests_real::real_antigravity_runs_a_tool_with_a_dot_in_its_name",
+    "thalamus-harness-module antigravity::host::tests_real::real_antigravity_answer_check_aborts_the_native_retry_before_ending",
+    "thalamus-harness-module antigravity::host::tests_real::real_antigravity_answer_check_prompts_the_tool_in_the_same_run",
     "thalamus-harness-module antigravity::host::tests_real::turn_receipt::real_antigravity_immediate_starts_get_a_turn_receipt",
     "thalamus-harness-module antigravity::host::tests_real::tool_lists::real_antigravity_first_prompt_of_a_new_session_waits_for_the_tool_list",
     "thalamus-harness-module antigravity::host::tests_real::tool_lists::real_antigravity_first_prompt_after_a_resume_waits_for_the_tool_list",
@@ -493,6 +496,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_hosted::tests::real::delivery_groups::real_pi_interrupt_takes_back_a_running_batch_and_starts_its_own_turn",
     "thalamus-harness-module pi_hosted::tests::real::delivery_groups::real_pi_stop_takes_back_a_running_batch",
     "thalamus-harness-module pi_hosted::tests::real::delivery_groups::real_pi_interrupt_reconciles_a_waiting_steer",
+    "thalamus-harness-module pi_hosted::tests::real::delivery_groups::real_pi_shows_a_joining_message_in_one_place_live_and_stored",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_with_closed_stdin_retries_once_then_reads_not_delivered",
     # The same setup, with the module controlling the hosted Pi over Pi's RPC mode: a turn's
     # busy and idle come from Pi's own events, Stop ends the turn cancelled and preserves
@@ -583,7 +587,10 @@ LOCAL_HOST_BINARY = {
     # Real Pi and its loopback model: record tool input while it streams and on mid-call attach.
     "thalamus-harness-module pi_hosted::tests::real::tool_input_delta::real_pi_records_tool_input_delta",
     "thalamus-harness-module pi_hosted::tests::real::stopped_usage::real_pi_stopped_usage_keeps_anthropic_message_start_counts",
+    "thalamus-harness-module pi_hosted::tests::real::stopped_reply::real_pi_answer_check_steer_follows_the_reply_that_did_not_see_it",
     "thalamus-harness-module pi_hosted::tests::real::say_live::real_pi_say_live_and_read",
+    "thalamus-harness-module pi_hosted::tests::real::say_live::real_pi_answer_check_aborts_the_native_retry_before_ending",
+    "thalamus-harness-module pi_hosted::tests::real::say_live::real_pi_answer_check_prompts_say_in_the_same_run",
     "thalamus-harness-module pi_hosted::tests::real::live_join::real_pi_records_live_join_with_live_ids",
     "thalamus-harness-module pi_hosted::tests::real::live_join::real_pi_records_live_join_without_live_ids",
     # Real Pi and a slow loopback model: an ordered subscriber gets each piece of a reply
@@ -923,6 +930,9 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_steered_turn_whose_extra_request_fails_ends_with_the_error",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_subscription_carries_typed_run_message_and_tool_events",
     "thalamus-harness-module runner::tests_opencode2_real::say_live::real_opencode2_say_live_and_read",
+    "thalamus-harness-module runner::tests_opencode2_real::say_live::real_opencode2_answer_check_aborts_the_native_retry_before_ending",
+    "thalamus-harness-module runner::tests_opencode2_real::say_live::real_opencode2_answer_check_an_older_say_does_not_answer_the_steer",
+    "thalamus-harness-module runner::tests_opencode2_real::say_live::real_opencode2_answer_check_prompts_say_in_the_same_run",
     "thalamus-harness-module runner::tests_opencode2_real::live_join::real_opencode2_records_live_join_during_reasoning",
     "thalamus-harness-module runner::tests_opencode2_real::live_join::real_opencode2_records_live_join_during_text",
     # The same server and a slow loopback model: an ordered subscriber gets each piece of a
@@ -982,6 +992,7 @@ LOCAL_HOST_BINARY = {
     # A steer that reaches OpenCode after the next turn started belongs to that turn,
     # with the replies after it, when OpenCode's stored order proves it.
     "thalamus-harness-module runner::tests_opencode2_real::steer_before_start::late_steer::real_opencode2_a_late_steer_and_its_reply_belong_to_the_successor",
+    "thalamus-harness-module runner::tests_opencode2_real::steer_before_start::late_steer::real_opencode2_answer_check_steer_follows_the_reply_that_did_not_see_it",
     # A waiting tool notice reserved for the run an owner's queued prompt starts goes to the
     # server after that prompt, so the turn starts on the prompt and the run is active.
     "thalamus-harness-module runner::tests_opencode2_real::steer_before_start::real_opencode2_run_started_behind_a_waiting_steer_is_active_while_its_turn_runs",
@@ -1071,7 +1082,6 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::harness_move_border::directions::real_switch_via_pi_and_antigravity",
     "thalamus-harness-module runner::tests_opencode2_real::harness_move_border::directions::real_switch_via_antigravity_and_claude",
     "thalamus-harness-module runner::tests_opencode2_real::harness_move_border::real_harness_move_after_a_border_between_two_prompts",
-    "thalamus-harness-module runner::tests_opencode2_real::harness_move_border::real_harness_move_of_a_chat_that_only_its_view_makes_short_enough",
     "thalamus-harness-module runner::tests_opencode2_real::harness_move_border::real_harness_move_of_a_whole_chat_with_two_prompts_in_a_row",
     "thalamus-harness-module runner::tests_opencode2_real::harness_move_border::real_harness_move_after_a_border_from_claude_code",
     "thalamus-harness-module runner::tests_opencode2_real::harness_move_border::real_harness_move_after_a_border_to_antigravity",
@@ -1392,6 +1402,8 @@ LOCAL_HOST_BINARY = {
     # Real Claude Code and its gateway: record tool input while it streams and on mid-call attach.
     "thalamus-harness-module runner::tests_claude_code_real::tool_input_delta::real_claude_code_records_tool_input_delta",
     "thalamus-harness-module runner::tests_claude_code_real::say_live::real_claude_code_say_live_and_read",
+    "thalamus-harness-module runner::tests_claude_code_real::say_live::real_claude_code_answer_check_aborts_the_native_retry_before_ending",
+    "thalamus-harness-module runner::tests_claude_code_real::say_live::real_claude_code_answer_check_prompts_say_in_the_same_run",
     # Real Claude Code and a slow loopback model: an ordered subscriber gets each piece of a
     # reply as soon as a plain one does.
     "thalamus-harness-module runner::tests_claude_code_real::ordered_pace::real_claude_code_the_ordered_feed_keeps_the_plain_feeds_pace",
@@ -1440,6 +1452,7 @@ LOCAL_HOST_BINARY = {
     # restart), and a `tools: []` session is offered no tool (across a restart).
     "thalamus-harness-module runner::tests_claude_code_real::limits::real_claude_code_ends_a_run_at_its_step_limit",
     "thalamus-harness-module runner::tests_claude_code_real::limits::real_claude_code_cut_call_continues_and_three_cut_steps_end_run",
+    "thalamus-harness-module runner::tests_claude_code_real::restart_waits::real_claude_code_a_restart_waits_for_the_running_step",
     "thalamus-harness-module runner::tests_claude_code_real::limits::real_claude_code_completes_a_run_that_answers_within_its_step_limit",
     "thalamus-harness-module runner::tests_claude_code_real::limits::real_claude_code_caps_each_request_at_the_sessions_output_cap",
     "thalamus-harness-module runner::tests_claude_code_real::limits::real_claude_code_offers_a_no_tools_session_no_tool",

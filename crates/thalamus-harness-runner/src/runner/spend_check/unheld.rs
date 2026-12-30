@@ -30,6 +30,11 @@ impl Runner {
         if run.budget_hold.is_some() {
             return Ok(Some(revision));
         }
+        let reminder = run.reminded.is_some()
+            && self
+                .store
+                .snapshot(session, |tx| run.reminder_open(tx))
+                .map_err(check_store_error)?;
         let Some((relay, admission_id)) = relay.and_then(|relay| {
             let id = relay.paid_admission(session, run_id, credential_id)?;
             Some((relay, id))
@@ -54,7 +59,7 @@ impl Runner {
                 (session, run_id),
                 &question,
                 None,
-                run.refuses_limit || run.provisional_model_step().is_some(),
+                reminder || run.refuses_limit || run.provisional_model_step().is_some(),
                 deadline,
             )
             .await;
@@ -138,6 +143,7 @@ impl Runner {
                     questions: BTreeMap::new(),
                     unpriced: false,
                     unpriced_questions: BTreeMap::new(),
+                    reminder,
                 };
                 paused.save(question.clone());
                 checks.steps.insert(step.to_owned(), paused);

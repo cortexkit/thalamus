@@ -137,6 +137,7 @@ pub struct Route {
     open: Value,
     cut_reads: Option<tool_result_cut::Capture>,
     pub(super) model_run_observer: Option<(super::model::Shared, String)>,
+    pub(super) withdrawal_routed_method: Option<&'static str>,
     replacement: Option<Arc<RwLock<Replacement>>>,
 }
 
@@ -222,6 +223,7 @@ impl Route {
                         open: request,
                         cut_reads: None,
                         model_run_observer: None,
+                        withdrawal_routed_method: None,
                         stream: Arc::new(Mutex::new(stream)),
                         replacement: None,
                         channel: value["route_channel"]
@@ -390,7 +392,17 @@ impl RunnerRoute for Route {
         }
         match reply {
             Reply::Response(body) => {
-                let answer = role_answer(method, body)?;
+                let mut answer = role_answer(method, body)?;
+                if method == cortexkit_role_llm_runner::ops::ROLE_DESCRIBE {
+                    if let Some(sign_in) = self.withdrawal_routed_method {
+                        // This kit case uses the loopback account to reach the router's
+                        // withdrawal path. The live runner does not declare routed_accounts.
+                        answer["routed_accounts"] = json!([sign_in]);
+                        if let Some(groups) = answer["capabilities"].as_array_mut() {
+                            groups.push(json!("routed_accounts"));
+                        }
+                    }
+                }
                 if let Some((shared, session)) = &self.model_run_observer {
                     shared
                         .0

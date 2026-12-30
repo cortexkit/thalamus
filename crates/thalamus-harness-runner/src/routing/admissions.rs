@@ -3,7 +3,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use cortexkit_store::SqliteStore;
 use rusqlite::{params, Connection};
 
-use super::{continuation::ExhaustedAccount, request_reports::Route, Admitted, Choice, RunEnd};
+use super::{
+    continuation::ExhaustedAccount, request_reports::Route, Admitted, Choice, Relay, RunEnd,
+    Selection,
+};
 
 pub(super) type ByRun = BTreeMap<(String, String), RunAdmissions>;
 
@@ -30,6 +33,30 @@ impl RunAdmissions {
     }
 }
 
+impl Relay {
+    /// The reminder may use the last main admission, but it may not choose another.
+    pub(crate) fn answer_check_choice(
+        &self,
+        session: &str,
+        run: &str,
+        provider: &str,
+        model: &str,
+        candidates: Option<&serde_json::Value>,
+    ) -> Option<Selection> {
+        let mut admissions = self.admissions.lock().unwrap_or_else(|p| p.into_inner());
+        let admitted = admissions
+            .get_mut(&(session.to_owned(), run.to_owned()))?
+            .held
+            .iter_mut()
+            .rev()
+            .find(|admitted| !admitted.side && !admitted.awaiting_model_request)?;
+        if admitted.provider != provider || admitted.model != model {
+            return None;
+        }
+        self.hand_out(session, admitted, candidates)
+    }
+}
+
 // Keep the choice's existing JSON keys so older builds can still read the row.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct StoredChoice {
@@ -37,6 +64,8 @@ struct StoredChoice {
     choice: Choice,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     decision_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    decision_lease_until_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     side: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -50,6 +79,7 @@ fn encode_account(admission: &Admitted) -> rusqlite::Result<String> {
             ..admission.account.clone()
         },
         decision_id: admission.decision_id.clone(),
+        decision_lease_until_ms: admission.decision_lease_until_ms,
         side: admission.side,
         prepaid: None,
     })
@@ -105,6 +135,7 @@ impl OpenAdmissions {
                         ..account.choice
                     },
                     decision_id: account.decision_id,
+                    decision_lease_until_ms: account.decision_lease_until_ms,
                     head_turn: row.get(7)?,
                     origin: row.get(8)?,
                     // After a restart we cannot know whether the host sent the
@@ -154,6 +185,22 @@ impl OpenAdmissions {
             Ok(open)
         })?)
     }
+}
+
+pub(super) fn remove_decision_leases(
+    store: &SqliteStore,
+    ids: &[String],
+) -> Result<(), crate::Error> {
+    Ok(store.with_conn_fenced(|tx| {
+        let mut update = tx.prepare_cached(
+            "UPDATE harness_runner_routing_admissions
+             SET account=json_remove(account,'$.decision_lease_until_ms') WHERE admission_id=?1",
+        )?;
+        for id in ids {
+            update.execute([id])?;
+        }
+        Ok(())
+    })?)
 }
 
 pub(super) enum Change<'a> {

@@ -30,6 +30,21 @@ pub struct AttemptTimes {
 
 #[async_trait]
 pub trait Routing: Send + Sync {
+    fn may_reuse(&self, _session: &Session, _provider: &str, _account: &Account) -> bool {
+        true
+    }
+
+    fn decision_in_force(&self, _session: &Session) -> bool {
+        false
+    }
+
+    fn decision_refusal(
+        &self,
+        _session: &Session,
+    ) -> Option<cortexkit_role_llm_runner::run::RunError> {
+        None
+    }
+
     async fn account_for(
         &self,
         session: &Session,
@@ -152,6 +167,15 @@ pub trait PayerSink: Send + Sync {
     /// the answer: `row` is the request's billing row, which names the response. `finish` is
     /// why the answer ended, in the AI SDK's words; `None` when Google gave no reason.
     fn answered(&self, _row: &Row, _times: AttemptTimes, _finish: Option<&'static str>) {}
+
+    fn answer_check_reply(
+        &self,
+        _reference: &str,
+        _run: &str,
+        _response: &str,
+        _users: crate::runner::AnswerCheckRequest,
+    ) {
+    }
 }
 
 /// The session's compaction step for one planner request ([`Compaction::step`]).
@@ -182,6 +206,9 @@ pub trait Compaction: Send + Sync {
         false
     }
 
+    /// See [`super::Render::hold_before_restart`].
+    async fn hold_before_restart(&self, _session: &Session) {}
+
     /// See [`super::Render::hold_at_step_limit`].
     async fn hold_at_step_limit(&self, _session: &Session) -> bool {
         false
@@ -202,6 +229,21 @@ pub trait Compaction: Send + Sync {
     /// in its structured output with. `None` for any other session.
     async fn only_tools(&self, _session: &Session) -> Result<Option<Vec<String>>, String> {
         Ok(None)
+    }
+
+    async fn request_tools(
+        &self,
+        session: &Session,
+    ) -> Result<(Option<Vec<String>>, bool), String> {
+        self.only_tools(session).await.map(|tools| (tools, false))
+    }
+
+    fn answer_check_users(
+        &self,
+        _session: &Session,
+        _users: &[String],
+    ) -> Option<crate::runner::AnswerCheckRequest> {
+        None
     }
 
     /// See [`super::Render::left_out`].

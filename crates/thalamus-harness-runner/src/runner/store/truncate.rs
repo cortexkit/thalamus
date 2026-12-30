@@ -463,6 +463,7 @@ impl Tx<'_> {
             .iter()
             .filter_map(|entry| entry.run_id.as_deref())
             .collect();
+        self.cut_reminders(&removed, &runs)?;
         match folded {
             Some(folded) => self.put_folded_runs(lineage, runs.iter().copied(), folded)?,
             None => self.reproject_runs(lineage, runs.iter().copied())?,
@@ -488,6 +489,61 @@ impl Tx<'_> {
         Ok(CutOutcome::Cut(
             mids.into_iter().map(str::to_owned).collect(),
         ))
+    }
+
+    fn cut_reminders(
+        &self,
+        removed: &[LineEntry],
+        runs: &std::collections::BTreeSet<&str>,
+    ) -> rusqlite::Result<()> {
+        use crate::runner::RunRecord;
+        for id in runs {
+            let Some(mut run) = self.run_state::<RunRecord>(id)? else {
+                continue;
+            };
+            let mut answer_removed = false;
+            if let Some(answered) = run.answered.as_mut() {
+                for entry in removed
+                    .iter()
+                    .filter(|entry| entry.run_id.as_deref() == Some(id))
+                {
+                    answer_removed |= answered.replies.remove(&entry.mid);
+                }
+            }
+            let Some(reminder) = &run.reminded else {
+                if answer_removed {
+                    self.put_run_state(id, &run)?;
+                }
+                continue;
+            };
+            let mut gone = false;
+            for entry in removed
+                .iter()
+                .filter(|entry| entry.host && entry.run_id.as_deref() == Some(id))
+            {
+                if self
+                    .message_send_deliveries(&entry.mid)?
+                    .iter()
+                    .any(|facts| facts.reminder)
+                {
+                    gone = true;
+                    break;
+                }
+            }
+            if gone {
+                self.cut_execute(
+                    "DELETE FROM harness_runner_send WHERE session_ref=?1 AND send_id=?2",
+                    params![self.session_ref, reminder.send_id],
+                )?;
+                self.leave_run(id, &reminder.send_id)?;
+                run.steers.retain(|send| *send != reminder.send_id);
+                run.reminded = None;
+            }
+            if gone || answer_removed {
+                self.put_run_state(id, &run)?;
+            }
+        }
+        Ok(())
     }
 
     /// Delete the media index rows of `removed`, before their descriptor records go. The

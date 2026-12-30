@@ -92,6 +92,8 @@ pub struct State {
     /// The plan each session's first send carried, so a route switch can send it again
     /// with another model (`configure_turn_system_cleared_route`).
     pub plans: BTreeMap<String, Value>,
+    /// Routes for both models of a session that switches after cancelling a payment question.
+    pub withdrawal_models: BTreeMap<String, BTreeMap<String, String>>,
     /// By Claude Code session, the stored id and prompt of the person message sent after
     /// the citing call. The upstream request contains the prompt but not its stored id.
     pub later_tag_targets: BTreeMap<String, (String, String)>,
@@ -145,6 +147,7 @@ pub struct RawRequest {
     pub model: String,
     pub fork_id: Option<String>,
     pub body: Vec<u8>,
+    pub stand_in_subscription: bool,
 }
 
 /// A fork's id from a model request's headers. A Claude Code test build tags its fork's
@@ -710,13 +713,15 @@ pub fn observations(state: &State, session: &str) -> Vec<ModelRequestObservation
     let Some(model) = state.sessions.get(session) else {
         return Vec::new();
     };
+    let withdrawal = state.withdrawal_models.get(session);
     state
         .requests
         .iter()
         .filter(|request| {
-            request["model"]
-                .as_str()
-                .is_some_and(|id| state.mid_run_models.script_model(id) == model)
+            request["model"].as_str().is_some_and(|id| {
+                state.mid_run_models.script_model(id) == model
+                    || withdrawal.is_some_and(|routes| routes.contains_key(id))
+            })
         })
         .map(|request| {
             let tools = request["tools"]
@@ -753,6 +758,14 @@ pub fn observations(state: &State, session: &str) -> Vec<ModelRequestObservation
             texts(&request["messages"], &mut rendered);
             let mut observation = ModelRequestObservation::new(tools).with_rendered(rendered);
             observation.model = state.mid_run_models.request_selection(request);
+            if let Some((id, provider)) = request["model"]
+                .as_str()
+                .and_then(|id| withdrawal?.get_key_value(id))
+            {
+                observation.model = Some(cortexkit_role_llm_runner::read::HeadModel::new(
+                    provider, id,
+                ));
+            }
             observation.tool_results = model_tool_results(request);
             observation.temperature = request["temperature"].as_f64();
             // The texts the request carried with system authority: Anthropic's `system`,
@@ -1217,8 +1230,16 @@ fn serve(
     let mut midstream = None;
     let mut stopped_part = None;
     let mut prefix_end = None;
-    let answer = if request.url() == "/routing" {
-        let answer = super::routing_fixture::answer(&shared, &body);
+    let answer = if request.url() == "/withdrawal-auth-witness" {
+        eprintln!("WITHDRAWAL_AUTH_WITNESS {body}");
+        let _ = request.respond(tiny_http::Response::empty(204));
+        return;
+    } else if matches!(request.url(), "/routing" | "/card-withdrawal") {
+        let answer = if request.url() == "/card-withdrawal" {
+            super::routing_fixture::withdrawal_answer(&shared, &body)
+        } else {
+            super::routing_fixture::answer(&shared, &body)
+        };
         let (status, body) = match answer {
             Ok(body) => (200, body),
             Err(body) => (409, body),
@@ -1443,6 +1464,10 @@ fn serve(
             model: model.clone(),
             fork_id,
             body: bytes.clone(),
+            stand_in_subscription: request.headers().iter().any(|header| {
+                header.field.equiv("authorization")
+                    && header.value.as_str() == "Bearer thalamus-stand-in-token"
+            }),
         });
         if let Some(fault) = state.mid_run_models.model_request(&model) {
             drop(state);

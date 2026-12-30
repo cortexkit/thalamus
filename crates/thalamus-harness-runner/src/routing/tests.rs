@@ -219,6 +219,104 @@ impl Fake {
         .expect("routing observations arrived")
     }
 }
+
+#[tokio::test]
+async fn routing_decision_lease_survives_reopen_but_legacy_rows_are_not_grants() {
+    let store = scratch_store("routing-decision-lease");
+    let peer = Fake::new();
+    let relay = Relay::open(peer.clone(), store.clone(), None).unwrap();
+    for (run, decision, lease) in [
+        ("restricted", Some("d1"), Some(500)),
+        ("missing-lease", Some("d1"), None),
+        ("ordinary", None, Some(500)),
+    ] {
+        let mut answer = json!({"account":{"account_id":"one","credential_id":"key"}});
+        if let Some(lease) = lease {
+            answer["pin"]["lease_valid_until_ms"] = json!(lease);
+        }
+        *peer.answer.lock().unwrap() = Ok(answer);
+        assert!(matches!(
+            relay
+                .select("chat", run, "p", "m", None, decision, None, || 100)
+                .await
+                .admission,
+            Admission::Chosen(_)
+        ));
+    }
+    peer.observations(3).await;
+    drop(relay);
+    let reopened = Relay::open(peer.clone(), store.clone(), None).unwrap();
+    assert!(reopened
+        .decision_choice("chat", "restricted", "p", "m", "d1", 499)
+        .is_some());
+    assert!(reopened
+        .decision_choice("chat", "restricted", "p", "m", "d1", 500)
+        .is_none());
+    assert!(reopened
+        .decision_choice("chat", "restricted", "p", "m", "other", 100)
+        .is_none());
+    assert!(reopened
+        .decision_choice("chat", "missing-lease", "p", "m", "d1", 100)
+        .is_none());
+    let ordinary_has_lease: bool = store
+        .with_read(|conn| {
+            conn.query_row(
+                "SELECT json_type(account,'$.decision_lease_until_ms') IS NOT NULL
+         FROM harness_runner_routing_admissions WHERE run_id='ordinary'",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .unwrap();
+    assert!(!ordinary_has_lease);
+    reopened.remove_decision_leases("chat", "restricted", "one", "key");
+    assert!(reopened
+        .decision_choice("chat", "restricted", "p", "m", "d1", 100)
+        .is_none());
+    drop(reopened);
+    let reopened = Relay::open(peer, store, None).unwrap();
+    assert!(reopened
+        .decision_choice("chat", "restricted", "p", "m", "d1", 100)
+        .is_none());
+}
+
+#[tokio::test]
+async fn routing_decision_fork_asks_for_its_own_grant_without_preserving_the_head_login() {
+    let peer = Fake::new();
+    let relay = Relay::new(peer.clone());
+    let old = relay
+        .select("chat", "head-run", "p", "m", None, None, None, || 100)
+        .await;
+    let Admission::Chosen(old) = old.admission else {
+        panic!("expected a head account")
+    };
+    *peer.answer.lock().unwrap() = Ok(
+        json!({"account":{"account_id":"another","credential_id":"wrong"},
+        "reason":{"decision_id":"not-the-head-decision"}}),
+    );
+    let request = super::forks::ForkAccountRequest {
+        fork_id: "fork",
+        run_id: "fork-run",
+        head_session: "chat",
+        provider: "p",
+        model: "m",
+        conversation_key: "fork-chat",
+        admission_id: "fork-admission",
+        requested: Some(&old),
+    };
+    let answer = relay
+        .fork_account_for_until(request, None, Some("head-decision"))
+        .await;
+    let super::forks::ForkAdmission::Refused(error) = answer else {
+        panic!("expected a decision refusal")
+    };
+    assert_eq!(error["code"], "unknown_decision");
+    let asks = peer.account_requests();
+    assert_eq!(asks[1]["decision_id"], "head-decision");
+    assert_eq!(asks[1]["admission_id"], "fork-admission");
+    assert!(asks[1].get("requested_account").is_none());
+    assert!(asks[1].get("fork_of").is_none());
+}
 #[async_trait]
 impl Provider for Fake {
     async fn call_scoped(
@@ -624,7 +722,11 @@ async fn routing_mismatched_positive_answer_is_neither_handed_out_nor_started() 
             .await;
         assert_eq!(
             selected.admission,
-            Admission::Unavailable("malformed"),
+            if group == "reason" && reply[group][field].is_string() {
+                Admission::Unavailable("decision_mismatch")
+            } else {
+                Admission::Unavailable("malformed")
+            },
             "{reply}"
         );
         assert!(relay
@@ -4298,6 +4400,7 @@ async fn a_fork_admission_asks_for_the_heads_account_and_is_released_on_its_own(
             module: "router".into(),
             account: requested.clone(),
             service_tier: None,
+            decision_lease_until_ms: None,
             budget_hold: None,
         })
     );

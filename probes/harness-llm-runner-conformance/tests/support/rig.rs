@@ -38,7 +38,7 @@ use cortexkit_test_support::ckdev_binary;
 use harness_llm_runner_conformance::LEGACY_ERROR_RESULT;
 use serde_json::{json, Map, Value};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Child, Command},
@@ -1004,6 +1004,14 @@ impl Subject {
             "conformance"
         }
     }
+
+    fn withdrawal_sign_in(&self) -> &'static str {
+        if self.host == Host::ClaudeCode {
+            "oauth"
+        } else {
+            "chatgpt"
+        }
+    }
     /// Gives `plan` the Claude Code adapter's fixed system text
     /// ([`claude_code_plain_plan`]) when the run's host is Claude Code and the plan names
     /// no system text of its own.
@@ -1101,6 +1109,14 @@ impl Subject {
         // loader, and the loader loads the plugin folder as the version the module names.
         if std::env::var_os("KIT_LOADER").is_some() {
             opencode2["loader"] = json!(self.repo.join("opencode2-plugin/thalamus/loader"));
+        }
+        if self.current_case.lock().unwrap().as_str() == "card_withdrawal_routing"
+            && std::env::var_os("KIT_TRACE_WITHDRAWAL_AUTH").is_some()
+        {
+            opencode2["hosts"]["env"]["KIT_WITHDRAWAL_AUTH_WITNESS"] = json!(format!(
+                "http://{}/withdrawal-auth-witness",
+                self.model.address
+            ));
         }
         json!({ "format": 2, "opencode2": opencode2 })
     }
@@ -1329,6 +1345,15 @@ impl Subject {
                 daemon_config["modules"]["conformance-routing"]["env"]
                     ["CONFORMANCE_MID_RUN_MODEL"] = json!("1");
             }
+            if self
+                .current_case
+                .lock()
+                .unwrap()
+                .starts_with("card_withdrawal_")
+            {
+                daemon_config["modules"]["conformance-routing"]["env"]
+                    ["CONFORMANCE_CARD_WITHDRAWAL"] = json!("1");
+            }
             if routing_fixture::spending_case(&case) {
                 daemon_config["modules"]["conformance-routing"]["env"]
                     ["CONFORMANCE_SPENDING_WAITS"] = json!("1");
@@ -1509,6 +1534,9 @@ impl Subject {
         let mut route =
             route::Route::open(&root.join("runtime/subc-connection.json"), request).await?;
         let case = self.current_case.lock().unwrap();
+        if case.as_str() == "card_withdrawal_routing" {
+            route.withdrawal_routed_method = Some(self.withdrawal_sign_in());
+        }
         if tool_result_cut::enabled() && case.starts_with("tool_result_cut_") {
             let reference = native::session_ref_for_host(session, self.host)?;
             self.cut_reads.lock().unwrap().begin(&case);
@@ -1541,6 +1569,7 @@ impl Harness for Subject {
             (SEND_RECORDED, "after the send's transaction, before the host receives the prompt"),
             (TOOL_RESULT_RECORDED, "after the transaction ingesting a finished host row that closes a tool call; the host may already be past it"),
             (TERMINAL, "after the transaction recording the run's terminal state"),
+            (cortexkit_role_llm_runner_conformance::CARD_WITHDRAWAL_CUT, "after recording the terminal state and before the budget owner receives the withdrawal"),
             (RETENTION_TOMBSTONED, "after the tombstone and content erasure, before the host copy is deleted"),
             (RELEASE_PENDING, "after the owner receives the durable pending release reply"),
             (USER_COMMAND_FORWARDED, "after the durable command reservation and provider request, before storing the first reply"),
@@ -3391,6 +3420,247 @@ impl LlmRunnerSubject for Subject {
             },
         );
         Ok(true)
+    }
+
+    async fn spending_key_trace(
+        &self,
+        probe: cortexkit_role_llm_runner_conformance::SpendingKeyProbe,
+        marker: &str,
+    ) -> Result<Option<cortexkit_role_llm_runner_conformance::SpendingKeyTrace>, HarnessError> {
+        use cortexkit_role_llm_runner_conformance::{
+            Reply, RunnerRoute as _, SpendingKeyProbe, SpendingKeyTrace,
+        };
+        let SpendingKeyProbe::DecisionLookup { unreadable } = probe else {
+            return Ok(None);
+        };
+        if self.host != Host::ClaudeCode {
+            return Ok(None);
+        }
+        let root = tempfile::tempdir().map_err(error)?;
+        let instance = self.spawn(root.path()).await?;
+        let session = format!("cf-decision-lookup-{marker}");
+        self.install_script(
+            &session,
+            Script {
+                turns: vec![
+                    ScriptedTurn::new(vec![ScriptedPart::Text(
+                        "The first request completed.".into(),
+                    )]),
+                    ScriptedTurn::new(vec![ScriptedPart::Text(
+                        "This request must not be sent.".into(),
+                    )]),
+                ],
+            },
+        )
+        .await?;
+        let route = self
+            .session_route(&instance, &session, &self.owner_stamp())
+            .await?;
+        let route = &route;
+        let ask = |method, params| async move {
+            match route.request(method, params).await {
+                Ok(Reply::Response(answer)) => Ok(answer),
+                other => Err(error(format!("{method}: {other:?}"))),
+            }
+        };
+        let send = |id, prompt, first| {
+            let mut fields = self.send_fields(&session, first);
+            fields.extend(
+                json!({"send_id":id,"prompt":prompt,"delivery":"queue"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            );
+            Value::Object(fields)
+        };
+        let first = ask(
+            "session.send",
+            send("before", "Establish the previous account.", true),
+        )
+        .await?;
+        let run = first["run_id"]
+            .as_str()
+            .ok_or_else(|| error(format!("first run not named: {first}")))?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let result = ask("run.result", json!({"run_id":run})).await?;
+            if result["state"] == "completed" {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(error(format!(
+                    "the previous run did not complete: {result}"
+                )));
+            }
+            self.pause().await;
+        }
+        let (model_id, from, mut events) = {
+            let mut state = self.model.shared.0.lock().unwrap();
+            let model_id = model::model_id(&mut state, &session);
+            let events = state
+                .raw
+                .iter()
+                .filter(|request| request.model == model_id && request.stand_in_subscription)
+                .map(|_| json!({"kind":"prior_model","credential_id":"key-a"}))
+                .collect::<Vec<_>>();
+            state.routing.decision_lookup = Some(unreadable);
+            state.routing.decision_questions.clear();
+            (model_id, state.raw.len(), events)
+        };
+        let result = async {
+            let mut params = send("decided", "Never reuse the previous account.", false);
+            params["route_decision_id"] = json!("loopback-decision");
+            let second = ask("session.send", params).await?;
+            let run = second["run_id"]
+                .as_str()
+                .ok_or_else(|| error(format!("decision run not named: {second}")))?;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+            loop {
+                let result = ask("run.result", json!({"run_id":run})).await?;
+                let (retried, dispatched) = {
+                    let state = self.model.shared.0.lock().unwrap();
+                    // The initial check happens before handing the input to the host.
+                    // Wait for the gateway to ask and retry, not just for that check.
+                    (
+                        state.routing.decision_questions.len() >= 3,
+                        state.raw[from..]
+                            .iter()
+                            .any(|request| request.model == model_id),
+                    )
+                };
+                if (retried && matches!(result["state"].as_str(), Some("active" | "paused")))
+                    || dispatched
+                    || matches!(result["state"].as_str(), Some("error" | "completed"))
+                    || tokio::time::Instant::now() >= deadline
+                {
+                    break Ok(result);
+                }
+                self.pause().await;
+            }
+        }
+        .await;
+        let mut state = self.model.shared.0.lock().unwrap();
+        state.routing.decision_lookup = None;
+        events.extend(
+            state
+                .routing
+                .decision_questions
+                .drain(..)
+                .map(|params| json!({"kind":"account_for","params":params})),
+        );
+        events.extend(
+            state.raw[from..]
+                .iter()
+                .filter(|request| request.model == model_id)
+                .map(|_| json!({"kind":"model"})),
+        );
+        let result = result?;
+        if !matches!(result["state"].as_str(), Some("active" | "paused")) {
+            eprintln!("SPENDING_DECISION_LOOKUP unreadable={unreadable} outcome={result}");
+        }
+        Ok(Some(SpendingKeyTrace::new(events, result)))
+    }
+
+    async fn install_card_withdrawal_budget_peer(
+        &self,
+        session: &str,
+        peer: cortexkit_role_llm_runner_conformance::CardWithdrawalBudgetPeer,
+    ) -> Result<bool, HarnessError> {
+        let mut state = self.model.shared.0.lock().unwrap();
+        state.routing.withdrawal_routing = None;
+        state.routing.withdrawal_budget = Some((session.into(), peer));
+        Ok(true)
+    }
+    async fn routed_account_fixture(&self, method: &str) -> Result<Value, HarnessError> {
+        if method != self.withdrawal_sign_in() {
+            return Err(error(
+                "no loopback account for the requested sign-in method",
+            ));
+        }
+        Ok(if self.host == Host::ClaudeCode {
+            json!({"provider":"anthropic","account_id":"acct-stand-in","credential_id":"oauth:anthropic:stand-in"})
+        } else {
+            json!({"provider":"conformance","account_id":"kit-account","credential_id":"kit-credential"})
+        })
+    }
+    async fn install_routing_peer(
+        &self,
+        _session: &str,
+        peer: cortexkit_role_llm_runner_conformance::RecordingRoutingPeer,
+    ) -> Result<(), HarnessError> {
+        let mut state = self.model.shared.0.lock().unwrap();
+        state.routing.withdrawal_budget = None;
+        state.routing.withdrawal_routing = Some(peer);
+        Ok(())
+    }
+    fn routing_peer_error_replies(&self) -> bool {
+        self.current_case.lock().unwrap().as_str() == "card_withdrawal_routing"
+    }
+    async fn switch_head_model(
+        &self,
+        session: &str,
+    ) -> Result<Option<cortexkit_role_llm_runner::read::HeadModel>, HarnessError> {
+        use cortexkit_role_llm_runner_conformance::{Reply, RunnerRoute as _};
+        if self.current_case.lock().unwrap().as_str() != "card_withdrawal_next_run" {
+            return Ok(None);
+        }
+        let root = self.captures.lock().unwrap().root_for(session)?;
+        let route = self.bound_root(&root, session, &self.owner_stamp()).await?;
+        let generation = match route.request("session.baseline", json!({})).await {
+            Ok(Reply::Response(value)) => value["baseline"]["accepted_generation"]
+                .as_u64()
+                .ok_or_else(|| error(format!("no accepted plan generation: {value}")))?,
+            other => return Err(error(format!("baseline before model switch: {other:?}"))),
+        };
+        let (previous, model, mut plan) = {
+            let mut state = self.model.shared.0.lock().unwrap();
+            let old = model::model_id(&mut state, session);
+            let model = if self.host == Host::ClaudeCode {
+                format!(
+                    "claude-sonnet-5-script-withdrawal-{}",
+                    old.trim_start_matches("claude-opus-5-script-")
+                )
+            } else {
+                format!("{old}-text")
+            };
+            let script = state
+                .scripts
+                .get(&old)
+                .cloned()
+                .ok_or_else(|| error("no model script"))?;
+            state.scripts.insert(model.clone(), script);
+            let plan = state
+                .plans
+                .get(session)
+                .cloned()
+                .ok_or_else(|| error("no accepted plan"))?;
+            (old, model, plan)
+        };
+        let provider = self.model_provider(session, &model);
+        let previous_provider = self.model_provider(session, &previous);
+        plan["model"] = json!({"provider":provider,"model":model});
+        let picked = serde_json::from_value(plan["model"].clone()).map_err(error)?;
+        match route
+            .request(
+                "session.refresh",
+                json!({"plan":plan,"policy":"immediately","generation":generation + 1}),
+            )
+            .await
+        {
+            Ok(Reply::Response(value)) if value["accepted_generation"] == generation + 1 => {
+                let mut state = self.model.shared.0.lock().unwrap();
+                state.withdrawal_models.insert(
+                    session.into(),
+                    BTreeMap::from([
+                        (previous, previous_provider.into()),
+                        (model.clone(), provider.into()),
+                    ]),
+                );
+                state.sessions.insert(session.into(), model);
+                Ok(Some(picked))
+            }
+            other => Err(error(format!("refresh for model switch: {other:?}"))),
+        }
     }
 
     async fn prepare_spend_check_outage(

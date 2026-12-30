@@ -33,6 +33,8 @@ mod steady_clock;
 // Test-only crash points for the conformance kit; see the module's doc.
 mod admission;
 pub mod agent_data;
+mod answer_check;
+pub use answer_check::AnswerCheckRequest;
 mod awaited_account;
 pub mod call_identity;
 mod call_records;
@@ -52,6 +54,7 @@ pub mod export;
 mod forget_sessions;
 pub mod harness_move;
 pub mod import;
+pub mod restart_pause;
 pub mod shutdown_tools;
 // Fork answers on hosts that declare the llm-runner `fork_answer` capability.
 pub mod answers;
@@ -1232,6 +1235,7 @@ pub const GROUPS_CLAUDE_CODE: &[&str] = &[
     // limits and matching company-gateway credential refusals to routing; a subscription
     // auth failure follows its own vault handling instead (`crate::routing::Relay`).
     groups::ADMISSION_REPORTS,
+    groups::DECISION_ACCOUNTS_ONLY,
     // A tool result's pictures are listed under its call on an exact read that asks for
     // `tool_media: "refs"`; the bytes stay in the host's store and `session.media_read`
     // serves them.
@@ -1446,6 +1450,7 @@ pub const GROUPS_ANTIGRAVITY: &[&str] = &[
     // The gateway's account comes from routing through the runner, which reports an account's
     // limits and backoffs itself.
     groups::ADMISSION_REPORTS,
+    groups::DECISION_ACCOUNTS_ONLY,
     // A session that expires or is released is erased with its folder: the agent's own
     // files and the saved copy of its steps. It is billed by payer rows alone, which stay
     // until Astrocyte has read them, so the folder waits for no reader. Its messages aren't
@@ -1546,6 +1551,9 @@ pub(crate) fn declares_group(harness: &str, group: &str) -> bool {
     if group == stopped_reply::GROUP {
         return stopped_reply::declared(harness);
     }
+    if group == groups::ANSWER_CHECK {
+        return answer_check::declared(harness);
+    }
     groups_for_harness(harness).contains(&group) || hook_groups::declared(harness).contains(&group)
 }
 
@@ -1607,6 +1615,9 @@ fn declared_host_groups_with_block_order(harness: &str, enabled: bool) -> Vec<&'
     }
     if stopped_reply::declared(harness) {
         capabilities.push(stopped_reply::GROUP);
+    }
+    if answer_check::declared(harness) {
+        capabilities.push(groups::ANSWER_CHECK);
     }
     capabilities.extend(hook_groups::declared(harness));
     capabilities
@@ -2300,6 +2311,8 @@ pub struct SessionRecord {
     /// The applied plan's display method, never part of a host request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_method: Option<reply_method::ReplyMethod>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    answer_check: Option<cortexkit_role_llm_runner::answer_check::AnswerCheck>,
     pub baseline: Baseline,
     pub admission_send_id: String,
     /// Send members frozen at admission, which later sends must repeat or omit.
@@ -2565,6 +2578,8 @@ pub struct SendRecord {
     /// served under: the owner's plain sends map as turns there, marked or not.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub notice_maps: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    reminder: bool,
 }
 
 /// Why a send was answered `not_delivered` ([`SendRecord::not_delivered`]).
@@ -2670,6 +2685,10 @@ pub struct RunRecord {
     reply_method_steps: Vec<reply_method::StepStamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     turn_end_stamp: Option<Box<turn_end_stamp::Recorded>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reminded: Option<Box<answer_check::Reminder>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    answered: Option<Box<answer_check::Answered>>,
     /// The caller's routing decision the run was started under (`route_decision_id`),
     /// fixed for the run: routing answers the run's account requests for that decision,
     /// and a send joining the run may not name another one.
@@ -2833,8 +2852,10 @@ pub struct Runner {
     restart_display_gaps: BTreeMap<String, Cursor>,
     /// Each session's plan tool calls handed out since its newest stored reply.
     dispatched_calls: dispatched_calls::DispatchedCalls,
+    answer_check_evidence: answer_check::Evidence,
     pub daemon_upgrade: Arc<daemon_upgrade::Upgrade>,
     shutdown_tools: Arc<shutdown_tools::Calls>,
+    restart_pause: restart_pause::RestartPause,
     move_cover: std::sync::OnceLock<crate::agent_streams::producer::Cover>,
     pub(crate) move_receiver: std::sync::OnceLock<crate::agent_data::receive::Receiver>,
     harness_move_root: std::sync::OnceLock<std::path::PathBuf>,
@@ -3337,8 +3358,10 @@ impl Runner {
             reattach_evidence: reattach_evidence::Windows::starting(handed_before),
             restart_display_gaps,
             dispatched_calls: Default::default(),
+            answer_check_evidence: Default::default(),
             daemon_upgrade,
             shutdown_tools: Default::default(),
+            restart_pause: Default::default(),
             move_cover: Default::default(),
             move_receiver: Default::default(),
             harness_move_root: Default::default(),
@@ -4180,6 +4203,13 @@ impl Runner {
         ) {
             if let Some(plan) = params.get("plan").and_then(Value::as_object) {
                 reply_method::check_plan(binding.harness(), plan)?;
+                if plan.contains_key(cortexkit_role_llm_runner::answer_check::PLAN_ANSWER_CHECK) {
+                    cortexkit_role_llm_runner::answer_check::check_plan(
+                        plan,
+                        &declared_host_groups(binding.harness()),
+                    )
+                    .map_err(Refusal::invalid)?;
+                }
             }
         }
         // A send status is exactly the currently stored receipt and run records.

@@ -220,6 +220,37 @@ fn unavailable(code: &'static str, message: &'static str) -> Refusal {
 
 #[async_trait::async_trait]
 impl Routing for Accounts {
+    fn decision_in_force(&self, session: &Session) -> bool {
+        !self.synthetic_account
+            && self
+                .runner
+                .upgrade()
+                .is_none_or(|runner| runner.gateway_has_decision(&session.session_ref))
+    }
+
+    fn decision_refusal(
+        &self,
+        session: &Session,
+    ) -> Option<cortexkit_role_llm_runner::run::RunError> {
+        self.decision_in_force(session)
+            .then(|| self.runner.upgrade())??
+            .withheld_refusal_error(&session.session_ref, &session.run.run_id)
+    }
+
+    fn may_reuse(&self, session: &Session, provider: &str, account: &Account) -> bool {
+        self.synthetic_account
+            || self.runner.upgrade().is_some_and(|runner| {
+                runner.may_use_gateway_account(
+                    &session.session_ref,
+                    Some(&session.run.run_id),
+                    provider,
+                    &session.run.model,
+                    &account.account_id,
+                    &account.credential_id,
+                )
+            })
+    }
+
     async fn account_for(
         &self,
         session: &Session,
@@ -344,6 +375,13 @@ impl Routing for Accounts {
         };
         let reference = &session.session_ref;
         let seq = self.sequence.fetch_add(1, Ordering::Relaxed);
+        if observation != AccountReport::Served {
+            runner.discard_gateway_decision_grant(
+                reference,
+                &account.account_id,
+                &account.credential_id,
+            );
+        }
         match observation {
             AccountReport::Served => {
                 runner.route_account_reply(reference, &json!({"op":"report","sequence":seq,"report":{
@@ -453,6 +491,18 @@ impl SpendGate for RunnerPort {
 }
 
 impl PayerSink for PayerPort {
+    fn answer_check_reply(
+        &self,
+        reference: &str,
+        run: &str,
+        response: &str,
+        users: crate::runner::AnswerCheckRequest,
+    ) {
+        if let Some(host) = self.host.upgrade() {
+            host.record_answer_check(reference, run, response, users);
+        }
+    }
+
     fn answered(
         &self,
         row: &crate::payer::report::Row,
@@ -552,6 +602,12 @@ impl Compaction for HistoryPort {
             .await
     }
 
+    async fn hold_before_restart(&self, session: &Session) {
+        if let Some(runner) = self.runner.upgrade() {
+            runner.hold_before_restart(&session.session_ref).await;
+        }
+    }
+
     async fn hold_at_step_limit(&self, session: &Session) -> bool {
         let Some(host) = self.host.upgrade() else {
             return false;
@@ -579,22 +635,50 @@ impl Compaction for HistoryPort {
     }
 
     async fn only_tools(&self, session: &Session) -> Result<Option<Vec<String>>, String> {
+        self.request_tools(session).await.map(|(tools, _)| tools)
+    }
+
+    async fn request_tools(
+        &self,
+        session: &Session,
+    ) -> Result<(Option<Vec<String>>, bool), String> {
         let runner = self.runner.upgrade().ok_or("the runner isn't attached")?;
         let reference = &session.session_ref;
-        let limits = runner.run_limits(reference);
-        if !limits.map_err(|refusal| refusal.message)?.no_tools {
-            return Ok(None);
+        let (limits, answer_check) = runner
+            .gateway_run_limits(reference)
+            .map_err(|refusal| refusal.message)?;
+        if !limits.no_tools {
+            return Ok((None, answer_check));
         }
         // The runner leaves the plan's tools out of this surface. What stays is the tool the
         // running run hands in its structured output with, if it asked for one.
         let surface = runner.surface_in_effect(reference).await;
         let surface = surface.map_err(|refusal| refusal.message)?;
         let names = surface["tools"].as_array().into_iter().flatten();
-        Ok(Some(
-            names
-                .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
-                .collect(),
+        Ok((
+            Some(
+                names
+                    .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+                    .collect(),
+            ),
+            false,
         ))
+    }
+
+    fn answer_check_users(
+        &self,
+        session: &Session,
+        users: &[String],
+    ) -> Option<crate::runner::AnswerCheckRequest> {
+        self.runner
+            .upgrade()?
+            .answer_check_rendered(
+                &session.session_ref,
+                &session.run.run_id,
+                users.iter().rev().map(String::as_str),
+            )
+            .ok()
+            .flatten()
     }
 
     async fn left_out(

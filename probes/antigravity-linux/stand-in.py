@@ -85,6 +85,9 @@ class StandIn(BaseHTTPRequestHandler):
               and not (self.out / 'refused').exists()):
             # The agent asks again a few seconds later, with the same request.
             refusal = (503, 'UNAVAILABLE', {'reason': 'TEMPORARILY_UNAVAILABLE'})
+        reminder_wait = not is_title and 'ANTIGRAVITY_REMINDER_WAIT' in last
+        if reminder_wait:
+            refusal = (503, 'UNAVAILABLE', {'reason': 'TEMPORARILY_UNAVAILABLE'})
         # `ANTIGRAVITY_REFUSES:<status>[:<times>]` refuses the prompt's requests, so many times
         # or always. Status 0 closes the connection without an answer.
         refuses = re.search(r'ANTIGRAVITY_REFUSES:(\d+)(?::(\d+))?', prompt)
@@ -134,6 +137,8 @@ class StandIn(BaseHTTPRequestHandler):
                              **info}],
             }}).encode()
             self.send_response(code)
+            if reminder_wait:
+                self.send_header('Retry-After', '3')
             self.send_header('Content-Type', 'application/json')
             self.send_header('Content-Length', str(len(body)))
             self.end_headers()
@@ -214,6 +219,9 @@ class StandIn(BaseHTTPRequestHandler):
                 self.send_part({'text': 'After '}, False)
                 self.send_part({'text': 'the call.'}, True)
             elif 'ANTIGRAVITY-AFTER-MOVE' in prompt and 'NEWEST-SYNTHETIC-ANSWER' in str(content) and 'mcp_thalamus_knowhow' not in answers:
+                self.send_part({'functionCall': {'name': 'mcp_thalamus_knowhow', 'args': {'toolSummary': 'Read help'}}, 'thoughtSignature': 'YWd5U2lnRWNobw=='}, True)
+            elif 'STOPPED_CALL' in prompt and 'mcp_thalamus_knowhow' not in answers:
+                # The test stops the turn while this call runs.
                 self.send_part({'functionCall': {'name': 'mcp_thalamus_knowhow', 'args': {'toolSummary': 'Read help'}}, 'thoughtSignature': 'YWd5U2lnRWNobw=='}, True)
             elif 'ANTIGRAVITY_SUBMIT' in prompt and submit not in answers:
                 n = 'wrong' if 'ANTIGRAVITY_SUBMIT_INVALID' in prompt else 42

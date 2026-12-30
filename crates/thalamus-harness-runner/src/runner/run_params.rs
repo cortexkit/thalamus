@@ -259,13 +259,23 @@ impl Runner {
     /// run of it: for a host that holds them itself at each model request and tool call
     /// (Claude Code's gateway and gate). `no_tools` is the session's launch's.
     pub fn run_limits(&self, session_ref: &str) -> Result<RunParams, Refusal> {
+        self.gateway_run_limits(session_ref)
+            .map(|(limits, _)| limits)
+    }
+
+    /// Also tell a gateway whether it needs to keep evidence of the messages it sends.
+    /// This shares the limits' session read so an ordinary request adds no store work.
+    pub fn gateway_run_limits(&self, session_ref: &str) -> Result<(RunParams, bool), Refusal> {
         let session = self
             .session(session_ref)?
             .ok_or_else(|| Refusal::transient("session record missing"))?;
-        Ok(RunParams {
-            no_tools: session.launch.no_tools,
-            ..of_session(&session.frozen)
-        })
+        Ok((
+            RunParams {
+                no_tools: session.launch.no_tools,
+                ..of_session(&session.frozen)
+            },
+            super::answer_check::applicable(&session).is_some(),
+        ))
     }
 
     /// Read the exact cap after account selection, for the run that asked for the account.

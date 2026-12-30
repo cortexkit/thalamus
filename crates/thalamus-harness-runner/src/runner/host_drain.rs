@@ -441,7 +441,7 @@ impl Runner {
     /// background and its result reaches the session later. A call no provider hands back is
     /// answered that it may have run. The session starts no call until the returned guard is
     /// dropped.
-    async fn settle_calls_before_stop(
+    pub(super) async fn settle_calls_before_stop(
         &self,
         reference: &str,
     ) -> super::shutdown_tools::StoppedCalls {

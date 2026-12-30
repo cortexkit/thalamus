@@ -44,6 +44,13 @@ pub fn call_key(native: &str, mid: &str, id: &str) -> String {
     format!("g:{native}/{mid}/{}", call_segment(id))
 }
 
+pub(crate) fn reply_of_call_key<'a>(key: &'a str, id: &str) -> Option<&'a str> {
+    let stem = key
+        .strip_suffix(call_segment(id).as_ref())?
+        .strip_suffix('/')?;
+    stem.rsplit('/').next().filter(|mid| !mid.is_empty())
+}
+
 /// How the steps of one conversation of the agent are named as messages of the chat.
 ///
 /// The agent numbers its steps from 0 in every conversation. A chat that leaves Antigravity

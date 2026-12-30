@@ -497,6 +497,52 @@ async fn real_antigravity_a_resumed_run_keeps_its_step_limit() {
     }
 }
 
+/// A restart waits for the step that runs and holds the one after it. The tool runs once, the
+/// model is asked once for each step, and the next module sends the request that was held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+async fn real_antigravity_a_restart_waits_for_the_running_step() {
+    let rig = Rig::new();
+    let tools = hold_tools(&rig);
+    let binding = rig.binding();
+    let life = Life::start(&rig, None).await;
+    let run = life.module.start_run(&binding, "start", PROMPT).await;
+    called(&rig, 1).await;
+    let runner = life.module.runner.clone();
+    runner.begin_restart_pause();
+    let limit = |ms| tokio::time::Instant::now() + Duration::from_millis(ms);
+    let open = runner.finish_open_steps(limit(500), |_| ()).await;
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert!(open[0].tool, "{open:?}");
+
+    tools.add_permits(1);
+    let open = runner.finish_open_steps(limit(30_000), |_| ()).await;
+    assert_eq!(open, []);
+    assert_eq!(
+        planners_from(&rig, 0).len(),
+        1,
+        "the next step went out before the restart"
+    );
+    drop(runner);
+
+    let life = life.cut(&rig, &binding, How::Stop, None).await;
+    let status = settle(&life.module.runner, &binding, &run, 60).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let planners = planners_from(&rig, 0);
+    assert_eq!(planners.len(), 2, "a step was sent twice: {planners:?}");
+    assert_eq!(
+        items(&planners[1]),
+        [
+            &format!("user: {PROMPT}"),
+            "call",
+            "results: ECHO_RECOVERED"
+        ]
+    );
+    called(&rig, 1).await;
+    check_unseen(&rig, &life.module, &binding).await;
+    check_goes_on(&rig, life, &binding, None).await;
+}
+
 /// The module goes away between the agent's cancelled turn and a waiting message's prompt.
 /// The message joins the resumed run, and the model gets what it would have got without
 /// the restart: the finished results, then the message.

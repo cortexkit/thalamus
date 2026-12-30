@@ -33,13 +33,20 @@ pub(super) fn slots(items: &[Value]) -> usize {
 }
 
 pub(in crate::antigravity) fn read(journal: &Journal, slots: usize) -> Result<Vec<Step>, String> {
+    read_pages(slots, |before| journal.sent_before(before, -1))
+}
+
+fn read_pages(
+    slots: usize,
+    mut page: impl FnMut(i64) -> Result<Vec<history::Sent>, String>,
+) -> Result<Vec<Step>, String> {
     let mut before = i64::MAX;
     let mut steps = Vec::new();
     let mut count = 0;
     // Include the predecessor so a real prompt saying Continue wins over padding.
     // Bound even a journal filled with steps that never enter a model request.
     while count <= slots && steps.len() < slots.saturating_mul(2) + history::PAGE {
-        let rows = journal.sent_before(before, -1)?;
+        let rows = page(before)?;
         let full = rows.len() == history::PAGE;
         for step in rows.into_iter().map(Step::from) {
             before = step.idx;
@@ -52,6 +59,37 @@ pub(in crate::antigravity) fn read(journal: &Journal, slots: usize) -> Result<Ve
     }
     steps.reverse();
     Ok(steps)
+}
+
+#[test]
+fn answer_check_reads_as_many_steps_in_short_and_long_chats() {
+    // Both histories have the same number of unread steps at their tail.
+    let read = |size| {
+        let items = vec![serde_json::json!({"role":"user","parts":[{"text":"question"}]}); size];
+        let suffix = super::answer_check_suffix(&items);
+        let mut read = 0;
+        // The journal can also hold steps that are not model request items.
+        let stored = (size as i64) * 10;
+        let steps = read_pages(slots(suffix), |before| {
+            let end = before.min(stored);
+            let start = (end - history::PAGE as i64).max(0);
+            read += end - start;
+            Ok((start..end)
+                .rev()
+                .map(|idx| history::Sent {
+                    idx,
+                    body: serde_json::json!({"id":idx.to_string(),"kind":"prompt"}),
+                    pictures: Vec::new(),
+                })
+                .collect())
+        })
+        .unwrap();
+        assert_eq!(steps.len(), read as usize);
+        read
+    };
+    let short = read(20);
+    assert!(short > 0);
+    assert_eq!(short, read(20_000));
 }
 
 /// The agent may already be writing the reply to the current request.

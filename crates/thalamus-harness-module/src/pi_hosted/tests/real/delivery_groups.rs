@@ -751,6 +751,111 @@ async fn real_pi_stop_takes_back_a_running_batch() {
     batch.hosted.shutdown().await;
 }
 
+/// A message that joins a running turn has the same place live and in the stored chat: after the
+/// result of the tool that ran when it came, and before the turn's last answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs --features test-support, the pinned Pi in PI_BIN, Node and python3"]
+async fn real_pi_shows_a_joining_message_in_one_place_live_and_stored() {
+    const JOINING: &str = "JOINED_WHILE_THE_TOOL_RAN";
+    let rig = delivery_rig().await;
+    open_tests::name_senders(&rig.f);
+    let provider = open_tests::provider(&rig.f);
+    provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content": [{"type": "text", "text": "TOOL_RAN"}]}),
+    );
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    *provider.tool_gate.lock().unwrap() = Some(gate.clone());
+    let hosted = rig.start().await;
+    let runner = open_tests::runner(&rig.f);
+    let core = rig.core();
+    rig.adopt(&runner, true).await;
+    let head = call(&runner, &core, "session.read", json!({})).await["head"].clone();
+    let options = json!({"from": head, "live_ids": true});
+    let mut live = runner.subscribe(&core, &options).await.unwrap();
+    let turn = open_tests::went_out(
+        &runner,
+        &core,
+        &json!({"send_id": "turn", "prompt": "TOOL_TURN with a message on the way"}),
+    )
+    .await;
+    until("the tool call to start", 60, &rig.stderr, || {
+        let requests = provider.requests.lock().unwrap();
+        requests
+            .iter()
+            .any(|(module, body)| module == "aft" && body["name"] == "bash")
+    })
+    .await;
+    let mut frames = runner.poll_later(&mut live).await.unwrap();
+    let before_the_message = frames.len();
+    let sent = call(
+        &runner,
+        &core,
+        "session.send",
+        json!({"send_id": "joining", "prompt": JOINING, "delivery": "steer"}),
+    )
+    .await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while pi_state(&rig, &runner).await["pendingMessageCount"] != 1 {
+        assert!(Instant::now() < deadline, "Pi never took the message");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    gate.add_permits(1);
+    let status = open_tests::run_end(&runner, &core, &turn["run_id"]).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !frames
+            .iter()
+            .any(|frame| frame["event"]["type"] == "run_finished")
+        {
+            frames.extend(runner.next_events(&mut live).await.unwrap());
+        }
+    })
+    .await
+    .expect("the turn's end reaches the reader");
+
+    let page = json!({"from_ordinal": 1, "limit": 20});
+    let read = call(&runner, &core, "session.read", page.clone()).await;
+    let mut display = page;
+    display["form"] = json!("display");
+    let history = call(&runner, &core, "session.history", display).await;
+    let stored: Vec<Value> = read["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|message| message["mid"].clone())
+        .collect();
+    let finished: Vec<Value> = frames
+        .iter()
+        .filter(|frame| frame["event"]["type"] == "message_finished")
+        .map(|frame| frame["event"]["mid"].clone())
+        .collect();
+    assert_eq!(
+        finished,
+        stored[stored.len() - finished.len()..],
+        "live and stored order differ: {frames:#?}"
+    );
+    let at = |text: &str| {
+        let messages = read["messages"].as_array().unwrap().iter();
+        let found = messages
+            .enumerate()
+            .find(|(_, message)| message["message"].to_string().contains(text));
+        found.unwrap_or_else(|| panic!("no {text}: {read}")).0
+    };
+    assert_eq!(at(JOINING), at("TOOL_RAN") + 1, "{read}");
+    assert_eq!(at(JOINING) + 2, stored.len(), "{read}");
+    let receipt = json!({"send_id": "joining"});
+    let receipt = call(&runner, &core, "session.send_status", receipt).await;
+    assert_eq!(receipt["delivered"]["as"], "step", "{receipt}");
+    record(
+        "joining-message",
+        &json!({"subscribe": options, "frames_before_the_message": before_the_message,
+            "send_reply": sent, "frames": frames, "send_status": receipt,
+            "read": read, "history_display": history}),
+    );
+    hosted.shutdown().await;
+}
+
 /// Pin the order of an already handed steer and an interrupting message when a model
 /// stream ends before its next request can take the steer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

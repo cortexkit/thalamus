@@ -159,12 +159,14 @@ fn role_describe_documentation_lists_actual_ops_and_groups() {
             .collect::<std::collections::BTreeSet<_>>()
     };
     assert_eq!(named(ops), declared(&describe["majors"][0]["ops"]));
-    assert_eq!(named(capabilities), declared(&describe["capabilities"]));
+    let mut documented = named(capabilities);
+    documented.extend(cell("Spending groups on Claude Code and Antigravity", 2));
+    assert_eq!(documented, declared(&describe["capabilities"]));
 
     let extra_ops = cell("Additional operation", 2);
     let extra_groups = cell("Additional capabilities", 2);
     let vectors = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("test-vectors/thalamus-new-rules-describe-v1");
+        .join("test-vectors/thalamus-new-rules-describe-v2");
     for (harness, base) in [
         ("opencode2", hm::runner::describe_opencode2()),
         ("pi", hm::runner::describe_pi()),
@@ -179,8 +181,8 @@ fn role_describe_documentation_lists_actual_ops_and_groups() {
         ops.extend(extra_ops.iter().cloned());
         assert_eq!(strings(&recorded["majors"][0]["ops"]), ops, "{harness}");
         let mut capabilities = strings(&base["capabilities"]);
-        // The published descriptions of the four rules predate cause emission.
-        capabilities.retain(|name| name != "causes");
+        // The published descriptions of the four rules predate causes and the reminder.
+        capabilities.retain(|name| name != "causes" && name != "answer_check");
         capabilities.extend(extra_groups.iter().cloned());
         assert_eq!(
             strings(&recorded["capabilities"]),

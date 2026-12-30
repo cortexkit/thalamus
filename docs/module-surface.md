@@ -120,6 +120,13 @@ This release reports problems but does not apply fixes automatically.
 
 ## 2. `thalamus-harness`
 
+Check `role.describe` on the session's route before relying on a spending
+promise. `decision_accounts_only` means a run with `route_decision_id` can't
+spend on an account routing didn't grant for it. `card_withdrawal` is not
+declared. That group would promise to take back an ended run's open approval
+question even after a restart.
+See [the runner surface](harness-llm-runner.md#what-roledescribe-declares).
+
 On Linux and macOS, the module's HELLO advertises `live-upgrade/v1` in every build.
 When a daemon issues a resume token and announces an in-place upgrade, the module
 can reconnect to the replacement daemon without restarting. Other platforms do not
@@ -357,6 +364,19 @@ settings are approved.
 | `pi.idle_stop_minutes` | Idle minutes before parking and stopping an on-demand Pi (positive integer). An active run, held message or reservation prevents idling out. The next send starts Pi on the same journal. | `2` |
 | `opencode2.enabled_providers` | Providers to offer in OpenCode's own config; distinct names matching `^[a-z0-9][a-z0-9-]*$`. | Absent |
 | `opencode2.env`, `pi.env` | Additional launch variables; keys match `^[A-Z][A-Z0-9_]*$` and values are strings. | `{}` |
+
+A restart first waits for Claude Code and Antigravity, which end with the module. The module
+declares `accepting-drain/v1`, so the daemon announces the restart with `accepting: true` and goes
+on serving the module for as long as the daemon's setting allows. From then on a chat of these two
+programs starts no further model step: the gateway holds its next request. The module sends
+`module.drain_ready` once every one of their turns has come that far, or is over. No reply is then
+paid for twice, and no tool result is lost: the next instance repeats the held request, as it
+repeats any step that a restart cut. A turn that waits for an account, a limit or a person isn't
+waited for. Nine seconds before the notice's deadline the module stops waiting for replies and
+hands the running tool calls back, as in a daemon shutdown. "Restart now" does the same within the
+second notice, the one without `accepting`. OpenCode 2 and Pi go on working all the time. While it
+waits, the module tells a daemon with `drain-waiting/v1` what for (`module.drain_waiting`): one row
+for each turn, with `chat` or `worker`, `answer` or `tool`, and since when.
 
 Set `carry_containment` together with the daemon's setting for the module in
 `subc.jsonc`: both must allow carrying the hosts. Never put it in the deployment file,

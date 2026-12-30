@@ -135,6 +135,7 @@ fn a_fork_expires_after_its_idle_lifetime() {
         model: json!({}),
         base: FormerBase::default(),
         account: None,
+        route_decision_id: None,
         catalog: None,
         based_at_ms: 1_000,
         prepared_at_ms: 1_000,
@@ -1101,6 +1102,7 @@ fn asking(runner: &Runner, fork: &ForkRecord, ask: &AskRecord) -> Arc<Flight> {
         module: "router".into(),
         admission_id: "fork-admission".into(),
         service_tier: None,
+        decision_lease_until_ms: None,
         account: crate::routing::Choice {
             account_id: "a".into(),
             credential_id: "fork-credential".into(),

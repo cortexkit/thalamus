@@ -281,6 +281,11 @@ class Mock(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
+        if held and not slow:
+            # A tool reply can be held too, so another message can arrive after
+            # this request was made without changing the tool the model picked.
+            Mock.turn_released.wait(30.0)
+            Mock.turn_released.clear()
         if slow:
             text = delta["content"]
             first = {"id": self.answer_id, "object": "chat.completion.chunk", "created": 1, "model": "probe",

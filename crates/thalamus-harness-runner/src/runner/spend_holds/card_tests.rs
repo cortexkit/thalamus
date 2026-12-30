@@ -114,6 +114,32 @@ impl Paused {
 }
 
 #[tokio::test]
+async fn card_withdrawal_is_owed_when_a_spend_paused_run_is_interrupted() {
+    let paused = Paused::start().await;
+    paused
+        .f
+        .call(
+            &paused.owner,
+            "session.send",
+            json!({
+                "send_id":"replacement", "prompt":"different work", "delivery":"interrupt"
+            }),
+        )
+        .await
+        .unwrap();
+    let run = paused
+        .f
+        .runner
+        .store
+        .read(&paused.session, |tx| tx.run_state::<RunRecord>(&paused.run))
+        .unwrap()
+        .unwrap();
+    assert_eq!(run.state, "cancelled");
+    assert_eq!(paused.owed().as_deref(), Some(paused.card.as_str()));
+    assert!(paused.withdrawals().is_empty());
+}
+
+#[tokio::test]
 async fn card_withdrawal_follows_a_cancelled_run_until_an_answer_can_be_read() {
     let paused = Paused::start().await;
     let asked = paused.sent("budget.verdict").len();

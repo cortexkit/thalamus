@@ -3,6 +3,13 @@ use crate::routing::{Admission, Continuation, SelectionFence};
 use std::future::Future;
 use thalamus_harness::ledger::ReceiptState;
 
+#[cfg(test)]
+mod card_question_tests;
+
+pub(super) fn gateway_owns_accounts(harness: &str) -> bool {
+    matches!(harness, super::host::CLAUDE_CODE | super::host::ANTIGRAVITY)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SpendAsk<'a> {
     Legacy,
@@ -17,6 +24,31 @@ enum SpendAsk<'a> {
         run_id: &'a str,
         messages_digest: &'a str,
     },
+}
+
+fn provider_and_tier<'a>(
+    run: &'a RunRecord,
+    provider: &'a str,
+    model: &str,
+) -> (
+    &'a str,
+    cortexkit_role_llm_runner::service_tier::ServiceTier,
+) {
+    let tier = if super::service_tier::has_levels(provider)
+        && run.model.as_ref().is_none_or(|route| route.model == model)
+    {
+        run.requested_tier
+    } else {
+        Default::default()
+    };
+    let provider = run
+        .model
+        .as_ref()
+        .filter(|route| route.model == model && tier.is_standard())
+        .map_or(provider, |route| {
+            super::provider_names::fleet_provider(&route.provider)
+        });
+    (provider, tier)
 }
 
 #[derive(Default)]
@@ -73,6 +105,104 @@ const ADMISSION_ATTEMPT: &str = "routing.admission_attempt";
 pub(super) mod tests_routing;
 
 impl Runner {
+    /// The active turn controls work on its behalf. Between turns the most
+    /// recent turn controls reuse of the chat's model request, not the next send.
+    pub(crate) fn gateway_request_run(
+        &self,
+        session: &str,
+    ) -> Result<Option<RunRecord>, crate::Error> {
+        self.store.snapshot(session, |tx| {
+            if let Some(run) = self.admitted_run_in(tx)? {
+                return Ok(Some(run));
+            }
+            let Some(session) = tx.session::<SessionRecord>()? else {
+                return Ok(None);
+            };
+            Ok(tx
+                .newest_run_summary(&session.lineage, None)?
+                .map(|(_, run)| run))
+        })
+    }
+
+    /// A gateway's kept main request or cache warm may only use the current
+    /// run's still-live grant. No decision leaves the gateway's usual rule in force.
+    pub fn may_use_gateway_account(
+        &self,
+        session: &str,
+        run_id: Option<&str>,
+        provider: &str,
+        model: &str,
+        account_id: &str,
+        credential_id: &str,
+    ) -> bool {
+        let Ok(run) = self.gateway_request_run(session) else {
+            return false;
+        };
+        let Some((run, decision)) = run.as_ref().and_then(|run| {
+            run.route_decision_id
+                .as_deref()
+                .map(|decision| (run, decision))
+        }) else {
+            return true;
+        };
+        if run.terminal() || run.cancel_requested || run_id.is_some_and(|id| id != run.run_id) {
+            return false;
+        }
+        let provider = run
+            .model
+            .as_ref()
+            .filter(|route| route.model == model)
+            .map_or(provider, |route| {
+                super::provider_names::fleet_provider(&route.provider)
+            });
+        self.store
+            .routing
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .and_then(|relay| {
+                relay.decision_choice(session, &run.run_id, provider, model, decision, self.now())
+            })
+            .is_some_and(|(choice, _)| {
+                choice.account_id == account_id && choice.credential_id == credential_id
+            })
+    }
+
+    pub fn gateway_has_decision(&self, session: &str) -> bool {
+        self.gateway_request_run(session).map_or(true, |run| {
+            run.is_some_and(|run| run.route_decision_id.is_some())
+        })
+    }
+
+    pub(super) fn stop_card_questions(&self, session: &str, run: &str) {
+        if let Some(relay) = self
+            .store
+            .routing
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            relay.stop_card_questions(session, run);
+        }
+    }
+
+    pub fn discard_gateway_decision_grant(&self, session: &str, account: &str, credential: &str) {
+        let Ok(Some(run)) = self.admitted_run(session) else {
+            return;
+        };
+        if run.route_decision_id.is_some() {
+            if let Some(relay) = self
+                .store
+                .routing
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+            {
+                relay.remove_decision_leases(session, &run.run_id, account, credential);
+            }
+        }
+    }
+
     pub fn routing_relay_snapshot(&self) -> Option<Value> {
         self.store
             .routing
@@ -545,7 +675,12 @@ impl Runner {
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .clone()?;
-        let run = self.admitted_run(session).ok()??.run_id;
+        let current = self.admitted_run(session).ok()??;
+        let decided = current.route_decision_id.is_some()
+            && self.session(session).is_ok_and(|session| {
+                session.is_some_and(|session| gateway_owns_accounts(&session.harness))
+            });
+        let run = current.run_id;
         let limit = relay
             .account_wait(session, &run)
             .filter(|event| matches!(event, crate::routing::AccountEvent::Limit { .. }));
@@ -587,6 +722,9 @@ impl Runner {
                 relay.unused(session, ask);
             }
         }
+        if decided && selection.refused.is_some() {
+            return None;
+        }
         if let Some(mut limit) = limit {
             // The account's own 429 still describes the failure. Only the pool snapshot
             // comes from the latest unsuccessful request for another account.
@@ -616,8 +754,21 @@ impl Runner {
             .routing
             .read()
             .unwrap_or_else(|p| p.into_inner())
-            .clone()?;
+            .clone();
+        let Some(relay) = relay else {
+            return self
+                .gateway_request_run(session)
+                .ok()
+                .flatten()
+                .filter(|record| record.run_id == run && record.route_decision_id.is_some())
+                .map(|_| super::send::decision_refused());
+        };
         match relay.account_wait(session, run)? {
+            crate::routing::AccountEvent::Refused { code, .. }
+                if code == "unknown_decision" && self.gateway_has_decision(session) =>
+            {
+                Some(super::send::decision_refused())
+            }
             event @ crate::routing::AccountEvent::Refused { .. } => Some(event.run_error()),
             _ => None,
         }
@@ -759,6 +910,12 @@ impl Runner {
                         {
                             stopped(super::spend_check::Stop::RunEnded)
                         }
+                        Ok(Some(record))
+                            if gateway_owns_accounts(&record.harness)
+                                && self.gateway_has_decision(session) =>
+                        {
+                            Selection::of(Admission::NoRun)
+                        }
                         Ok(_) => Selection::of(Admission::NoRouter),
                         Err(_) => unreadable(),
                     };
@@ -776,7 +933,7 @@ impl Runner {
         };
         // Check before claiming a saved grant or handing out a cached account. Neither
         // of those paths needs to open a route that would reveal a missing parent.
-        let (head_scope, linked) = match self.session(session).map(|s| s.map(Box::new)) {
+        let (head_scope, linked, strict) = match self.session(session).map(|s| s.map(Box::new)) {
             Ok(Some(record)) => {
                 if record.needs_parent() || record.billing_owner_changed {
                     if let Some(cancelled) = abort.as_mut() {
@@ -800,7 +957,11 @@ impl Runner {
                         );
                     }
                 }
-                (record.head_scope, record.needs_parent())
+                (
+                    record.head_scope,
+                    record.needs_parent(),
+                    gateway_owns_accounts(&record.harness),
+                )
             }
             Ok(None) => return Selection::of(Admission::NoRun),
             Err(error) => {
@@ -808,6 +969,77 @@ impl Runner {
                 return unreadable();
             }
         };
+        if spend_ask != SpendAsk::Legacy {
+            if run.cancel_requested
+                || matches!(spend_ask, SpendAsk::Claude { run_id, .. } if run_id != run.run_id)
+            {
+                return stopped(super::spend_check::Stop::RunEnded);
+            }
+            if let Some(stop) = run.spend_stop() {
+                return stopped(stop);
+            }
+        }
+        let requested_provider = super::provider_names::fleet_provider(provider);
+        let is_trial = |run: &RunRecord| {
+            let (provider, _) = provider_and_tier(run, requested_provider, model);
+            run.model_change.as_ref().is_some_and(|change| {
+                self.takes_mid_run_model()
+                    && spend_ask != SpendAsk::Side
+                    && change.admission_for(provider, model).is_some()
+            })
+        };
+        let (run, _card_question) = if let Some(relay) = relay
+            .as_ref()
+            .filter(|_| !run.refuses_limit && !is_trial(&run))
+        {
+            use crate::routing::CardQuestionDenied;
+            let superseded = async {
+                let mut changed = self.store.changes(session);
+                while matches!(self.admitted_run(session), Ok(Some(current)) if current.run_id == run.run_id && !current.cancel_requested)
+                {
+                    if changed.changed().await.is_err() {
+                        break;
+                    }
+                }
+            };
+            let acquire = Box::pin(relay.card_question(session, &run.run_id, deadline, superseded));
+            let answer = if let Some(abort) = abort.as_mut() {
+                tokio::select! {
+                    biased;
+                    () = abort => Err(CardQuestionDenied::Stopped),
+                    answer = acquire => answer,
+                }
+            } else {
+                acquire.await
+            };
+            let guard = match answer {
+                Ok(guard) => guard,
+                Err(CardQuestionDenied::Stopped) => {
+                    return stopped(super::spend_check::Stop::RunEnded)
+                }
+                Err(CardQuestionDenied::Deadline) => {
+                    return Selection::of(Admission::Unavailable("timeout"))
+                }
+            };
+            // The previous request may have made a payment question while this one
+            // waited. Re-read the run before asking routing for another admission.
+            match self.admitted_run(session) {
+                Ok(Some(current)) if current.run_id == run.run_id && !current.cancel_requested => {
+                    if current.is_plan_paused() {
+                        return stopped(super::plan_pause::PlanPause::stop_request());
+                    }
+                    if let Some(stop) = current.spend_stop().filter(|_| !run.is_spend_paused()) {
+                        return stopped(stop);
+                    }
+                    (current, Some(guard))
+                }
+                Ok(_) => return stopped(super::spend_check::Stop::RunEnded),
+                Err(_) => return unreadable(),
+            }
+        } else {
+            (run, None)
+        };
+        let decision = run.route_decision_id.as_deref().filter(|_| strict);
         let grant = if let SpendAsk::Claude {
             run_id,
             messages_digest,
@@ -840,6 +1072,9 @@ impl Runner {
             None
         };
         let Some(relay) = relay else {
+            if decision.is_some() {
+                return Selection::of(Admission::Refused("unknown_decision".into()));
+            }
             if linked {
                 return Selection::unanswered(crate::routing::SELECTION_RETRY_FIRST_MS, None);
             }
@@ -851,8 +1086,6 @@ impl Runner {
         }
         // A harness-local provider name ([`super::provider_names`]) means its fleet
         // provider to routing.
-        let routing_provider = super::provider_names::fleet_provider;
-        let provider = routing_provider(provider);
         // An auth plugin names the provider as its host registers it, which need not be
         // the name routing knows the model's route by: antigravity-auth registers
         // Google's models under a provider of its own name, and routing, asked about
@@ -860,24 +1093,43 @@ impl Runner {
         // route's own provider and model, so when the plugin asks about the run's model
         // the run's provider is the one sent. A question about any other model is the
         // plugin's own business and keeps the plugin's name.
-        let requested_provider = provider;
         // An auth stream can ask for the run's model without identifying its request as
         // a main step for budget checks. Recognize its account question either way.
-        let requested_tier = if super::service_tier::has_levels(provider)
-            && run.model.as_ref().is_none_or(|route| route.model == model)
-        {
-            run.requested_tier
-        } else {
-            Default::default()
-        };
-        let provider = match &run.model {
-            // On a speed-capable route the sign-in stream names routing's provider,
-            // which can differ from the host's provider id for the same model.
-            Some(route) if route.model == model && requested_tier.is_standard() => {
-                routing_provider(&route.provider)
+        let (provider, requested_tier) = provider_and_tier(&run, requested_provider, model);
+        if run.reminded.is_some() {
+            match self.store.snapshot(session, |tx| run.reminder_open(tx)) {
+                Ok(true) => {
+                    let allowed = decision.is_none_or(|decision| {
+                        relay
+                            .decision_choice(
+                                session,
+                                &run.run_id,
+                                provider,
+                                model,
+                                decision,
+                                self.now(),
+                            )
+                            .is_some()
+                    });
+                    return (continuation.is_none() && allowed)
+                        .then(|| {
+                            relay.answer_check_choice(
+                                session,
+                                &run.run_id,
+                                provider,
+                                model,
+                                candidates,
+                            )
+                        })
+                        .flatten()
+                        .unwrap_or_else(|| {
+                            Selection::of(Admission::Unavailable("answer_check_account"))
+                        });
+                }
+                Ok(false) => {}
+                Err(_) => return unreadable(),
             }
-            _ => provider,
-        };
+        }
         let warm_credential = warm_credential
             .filter(|_| run.model.as_ref().is_some_and(|route| route.model == model));
         let reuse_enabled = relay.account_reuse_enabled();
@@ -948,17 +1200,36 @@ impl Runner {
                 admission_id,
             }) = grant
             {
-                let mut selection = Selection::of(Admission::Chosen(choice.clone()));
-                selection.admission_id = Some(admission_id.clone());
-                return selection;
+                if decision.is_none_or(|decision| {
+                    relay
+                        .decision_choice(
+                            session,
+                            &run.run_id,
+                            provider,
+                            model,
+                            decision,
+                            self.now(),
+                        )
+                        .is_some_and(|(proved, id)| {
+                            id == *admission_id && proved.same_login(choice)
+                        })
+                }) {
+                    let mut selection = Selection::of(Admission::Chosen(choice.clone()));
+                    selection.admission_id = Some(admission_id.clone());
+                    return selection;
+                }
             }
             if let (
                 Some(super::spend_resume::Grant::Verdict { question, .. }),
                 Some(hold),
                 None,
                 true,
-            ) = (grant, &run.budget_hold, continuation, reuse_enabled)
-            {
+            ) = (
+                grant,
+                &run.budget_hold,
+                continuation,
+                reuse_enabled && decision.is_none(),
+            ) {
                 if let Some(selection) = question.credential_id().and_then(|credential| {
                     relay.allowed_choice(
                         session,
@@ -971,12 +1242,27 @@ impl Runner {
                     return selection;
                 }
             }
-            if let Some((choice, id)) = decision_choice {
+            let verified = decision
+                .filter(|_| continuation.is_none())
+                .and_then(|decision| {
+                    relay.decision_choice(
+                        session,
+                        &run.run_id,
+                        provider,
+                        model,
+                        decision,
+                        self.now(),
+                    )
+                });
+            if let Some((choice, id)) = verified
+                .as_ref()
+                .or_else(|| decision_choice.as_ref().filter(|_| decision.is_none()))
+            {
                 let mut selection = Selection::of(Admission::Chosen(choice.clone()));
                 selection.admission_id = Some(id.clone());
                 return selection;
             }
-            if reuse_enabled && continuation.is_none() {
+            if reuse_enabled && continuation.is_none() && decision.is_none() {
                 if let Some(selection) =
                     relay.reuse_choice(session, &run.run_id, requested_provider, model, candidates)
                 {
@@ -991,29 +1277,30 @@ impl Runner {
                 Ok(preserve) => fence.preserve_hold = preserve,
                 Err(stop) => return stopped(stop),
             }
-            let continuation = if let Some(continuation) = continuation {
-                relay
-                    .continue_account(
-                        session,
-                        &run.run_id,
-                        provider,
-                        model,
-                        candidates,
-                        head_scope,
-                        run.scope.as_ref(),
-                        Some(fence),
-                        continuation,
-                        run.refuses_limit || trial.is_some(),
-                        deadline,
-                        || self.now(),
-                    )
-                    .await
-            } else {
-                None
-            };
-            let selection = match (continuation, request_id) {
+            let continuation =
+                if let Some(continuation) = continuation.filter(|_| decision.is_none()) {
+                    relay
+                        .continue_account(
+                            session,
+                            &run.run_id,
+                            provider,
+                            model,
+                            candidates,
+                            head_scope,
+                            run.scope.as_ref(),
+                            Some(fence),
+                            continuation,
+                            run.refuses_limit || trial.is_some(),
+                            deadline,
+                            || self.now(),
+                        )
+                        .await
+                } else {
+                    None
+                };
+            let mut selection = match (continuation, request_id) {
                 (Some(selection), _) => selection,
-                (None, _) if billing => {
+                (None, _) if billing && decision.is_none() => {
                     return Selection::of(Admission::Unavailable("billing_exhausted"))
                 }
                 (None, Some(request_id)) => {
@@ -1064,6 +1351,18 @@ impl Runner {
                         .await
                 }
             };
+            if decision.is_some() {
+                match selection.admission {
+                    Admission::NoRouter => {
+                        selection = Selection::of(Admission::Unavailable("routing_away"))
+                    }
+                    Admission::Unavailable("decision_mismatch") => {
+                        selection = Selection::of(Admission::Refused("unknown_decision".into()));
+                        selection.refused = Some("unknown_decision".into());
+                    }
+                    _ => {}
+                }
+            }
             if spend_ask == SpendAsk::Legacy
                 && !run
                     .restart
@@ -1082,9 +1381,10 @@ impl Runner {
             selection
         };
         let holds_account = || {
-            relay
-                .recorded_choice(session, &run.run_id, provider, model)
-                .is_some()
+            decision.is_none()
+                && relay
+                    .recorded_choice(session, &run.run_id, provider, model)
+                    .is_some()
         };
         let mut selection = if let Some(abort) = abort.filter(|_| trial.is_none()) {
             relay.wait_for_capacity(
@@ -1686,6 +1986,259 @@ impl Runner {
 mod tests {
     use super::*;
     use crate::routing::{tests::Fake, Relay};
+
+    fn gateway_fixture(harness: &'static str) -> (super::super::stand_in::Fixture, Binding) {
+        let fixture = super::super::stand_in::fixture_for(harness);
+        let mut binding = super::super::stand_in::owner();
+        binding.identity = BindIdentity::new(harness, "s1");
+        (fixture, binding)
+    }
+
+    #[tokio::test]
+    async fn routing_decision_without_routing_ends_before_handover() {
+        let (f, binding) = gateway_fixture(host::CLAUDE_CODE);
+        let reply = f.call(&binding, "session.send", json!({"prompt":"must not leave the runner", "send_id":"s", "route_decision_id":"restricted", "model":{"provider":"anthropic","model":"opus"}})).await.unwrap();
+        let run = reply["run_id"]
+            .as_str()
+            .expect("send names the terminal turn");
+        let result = f
+            .call(&binding, "run.result", json!({"run_id":run}))
+            .await
+            .unwrap();
+        assert_eq!(result["state"], "error");
+        assert_eq!(result["error"]["provider_code"], "routing_decision_refused");
+        assert_eq!(result["error"]["reason"], "unknown_decision");
+    }
+
+    #[tokio::test]
+    async fn routing_decision_gateway_does_not_choose_locally_without_a_relay() {
+        for (harness, decision, expected) in [
+            (
+                host::CLAUDE_CODE,
+                Some("restricted"),
+                Admission::Refused("unknown_decision".into()),
+            ),
+            (
+                host::ANTIGRAVITY,
+                Some("restricted"),
+                Admission::Refused("unknown_decision".into()),
+            ),
+            (host::CLAUDE_CODE, None, Admission::NoRouter),
+            (host::OPENCODE2, Some("restricted"), Admission::NoRouter),
+        ] {
+            // Routing goes away after the initial decision admission.
+            let (f, binding) = gateway_fixture(harness);
+            let session = binding.session_ref().unwrap();
+            f.runner.set_routing(Relay::new(Fake::new()));
+            let mut input = json!({"prompt":"hello", "send_id":"s", "model":{"provider":"anthropic","model":"opus"}});
+            if let Some(decision) = decision {
+                input["route_decision_id"] = json!(decision);
+            }
+            f.call(&binding, "session.send", input).await.unwrap();
+            f.observe(&session).await;
+            *f.runner.store.routing.write().unwrap() = None;
+            let actual = f
+                .runner
+                .admit_gateway_request(
+                    &session,
+                    "anthropic",
+                    "opus",
+                    None,
+                    None,
+                    Some("first"),
+                    false,
+                    std::future::pending::<()>(),
+                )
+                .await;
+            assert_eq!(actual, expected, "{harness} / {decision:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn routing_decision_gateway_reuses_only_its_live_exact_grant() {
+        let (f, binding) = gateway_fixture(host::ANTIGRAVITY);
+        let session = binding.session_ref().unwrap();
+        let fake = Fake::new();
+        let relay = Relay::new(fake.clone());
+        f.runner.set_routing(relay.clone());
+        let expires = f.runner.now() + 5_000;
+        *fake.answer.lock().unwrap() = Ok(
+            json!({"account":{"account_id":"granted", "credential_id":"restricted-key"},
+            "pin":{"lease_valid_until_ms":expires}}),
+        );
+        f.call(&binding, "session.send", json!({"prompt":"hello", "send_id":"decision", "route_decision_id":"strict", "model":{"provider":"anthropic","model":"opus"}})).await.unwrap();
+        f.observe(&session).await;
+        let run = f.runner.admitted_run(&session).unwrap().unwrap().run_id;
+        assert!(f.runner.may_use_gateway_account(
+            &session,
+            Some(&run),
+            "anthropic",
+            "opus",
+            "granted",
+            "restricted-key"
+        ));
+        assert!(!f.runner.may_use_gateway_account(
+            &session,
+            Some("previous-run"),
+            "anthropic",
+            "opus",
+            "granted",
+            "restricted-key"
+        ));
+        assert!(!f.runner.may_use_gateway_account(
+            &session,
+            Some(&run),
+            "anthropic",
+            "opus",
+            "previous-account",
+            "previous-key"
+        ));
+        assert!(!f.runner.may_use_gateway_account(
+            &session,
+            None,
+            "anthropic",
+            "sonnet",
+            "granted",
+            "restricted-key"
+        ));
+        use std::sync::atomic::Ordering::Relaxed;
+        fake.unreachable.store(true, Relaxed);
+        let reused = f
+            .runner
+            .admit_gateway_request(
+                &session,
+                "anthropic",
+                "opus",
+                None,
+                None,
+                Some("live-lease"),
+                false,
+                std::future::pending::<()>(),
+            )
+            .await;
+        assert_eq!(reused.credential_id(), Some("restricted-key"));
+        assert_eq!(fake.account_requests().len(), 1);
+        fake.unreachable.store(false, Relaxed);
+        f.clock.store(expires, std::sync::atomic::Ordering::Relaxed);
+        assert!(!f.runner.may_use_gateway_account(
+            &session,
+            None,
+            "anthropic",
+            "opus",
+            "granted",
+            "restricted-key"
+        ));
+        *fake.answer.lock().unwrap() = Err(json!({"code":"unknown_decision"}));
+        let answer = f
+            .runner
+            .admit_gateway_request(
+                &session,
+                "anthropic",
+                "opus",
+                None,
+                None,
+                Some("later"),
+                false,
+                std::future::pending::<()>(),
+            )
+            .await;
+        assert_eq!(answer, Admission::Refused("unknown_decision".into()));
+        let asks = fake.account_requests();
+        assert_eq!(asks.len(), 2, "{asks:?}");
+        assert_eq!(asks[1]["decision_id"], "strict");
+        assert_ne!(asks[0]["admission_id"], asks[1]["admission_id"]);
+    }
+
+    #[tokio::test]
+    async fn routing_decision_gateway_continuation_does_not_replace_the_decision() {
+        let (f, binding) = gateway_fixture(host::CLAUDE_CODE);
+        let session = binding.session_ref().unwrap();
+        let peer = Fake::new();
+        *peer.capabilities.lock().unwrap() = Some(["account_continue".to_owned()].into());
+        let relay = Relay::new(peer.clone());
+        f.runner.set_routing(relay);
+        f.call(&binding, "session.send", json!({"prompt":"hello", "send_id":"s", "route_decision_id":"original", "model":{"provider":"anthropic","model":"opus"}})).await.unwrap();
+        f.observe(&session).await;
+        let first = f.runner.route_account_reply(&session, &json!({"op":"account_for",
+            "provider":"anthropic", "model":"opus", "request_id":"envelope", "account_request_id":"first"})).await;
+        assert_eq!(first["choice"]["credential_id"], "c");
+        *peer.answer.lock().unwrap() = Ok(
+            json!({"account":{"account_id":"replacement","credential_id":"wrong"},
+            "reason":{"decision_id":"replacement-decision"}}),
+        );
+        let reply = f.runner.route_account_reply(&session, &json!({"op":"account_for",
+            "provider":"anthropic", "model":"opus", "request_id":"continued", "account_request_id":"next",
+            "mode":"continue", "after":"first", "refusals":true,
+            "exhausted":{"account":"a", "credential_id":"c", "limit_window":"seven_day", "observed_at_ms":100}})).await;
+        assert!(reply["choice"].is_null(), "{reply}");
+        let requests = peer.account_requests();
+        let last = requests.last().unwrap();
+        assert_eq!(last["decision_id"], "original", "{last}");
+        assert!(last.get("mode").is_none(), "{last}");
+        assert_ne!(
+            requests[requests.len() - 2]["admission_id"],
+            last["admission_id"]
+        );
+        let run = f.runner.admitted_run(&session).unwrap().unwrap().run_id;
+        let error = f
+            .runner
+            .withheld_refusal_error(&session, &run)
+            .expect("decision refusal");
+        assert_eq!(
+            serde_json::to_value(error).unwrap()["reason"],
+            "unknown_decision"
+        );
+    }
+
+    #[tokio::test]
+    async fn routing_decision_gateway_waits_without_reusing_the_previous_runs_login() {
+        let (f, binding) = gateway_fixture(host::CLAUDE_CODE);
+        let session = binding.session_ref().unwrap();
+        let peer = Fake::new();
+        f.runner.set_routing(Relay::new(peer.clone()));
+        f.call(&binding, "session.send", json!({"prompt":"ordinary", "send_id":"prior", "model":{"provider":"anthropic","model":"opus"}})).await.unwrap();
+        f.observe(&session).await;
+        let request = json!({"op":"account_for","provider":"anthropic","model":"opus",
+            "refusals":true,"waits_for_selection":true,"step":"main"});
+        assert_eq!(
+            f.runner.route_account_reply(&session, &request).await["choice"]["credential_id"],
+            "c"
+        );
+        f.host.answer(&f.host.only(), "done");
+        // The stand-in's native history is not the Claude Code history format.
+        // Close the prior run through the same terminal write its host would use.
+        let mut prior = f.runner.admitted_run(&session).unwrap().unwrap();
+        f.runner
+            .store
+            .write(&session, |tx| {
+                super::super::restart::end(tx, &mut prior, f.runner.now(), "completed", None)
+            })
+            .unwrap();
+        assert!(f.runner.admitted_run(&session).unwrap().is_none());
+        *peer.answer.lock().unwrap() = Ok(json!({"account":{"account_id":"unreadable"}}));
+        f.call(&binding, "session.send", json!({"prompt":"restricted", "send_id":"after", "route_decision_id":"original", "model":{"provider":"anthropic","model":"opus"}})).await.unwrap();
+        f.handover_finished(&session).await;
+        f.observe(&session).await;
+        assert_eq!(
+            f.runner
+                .admitted_run(&session)
+                .unwrap()
+                .unwrap()
+                .route_decision_id
+                .as_deref(),
+            Some("original")
+        );
+        let reply = f.runner.route_account_reply(&session, &request).await;
+        assert!(reply["choice"].is_null(), "{reply}");
+        assert_eq!(
+            reply["refused"]["routing_code"], "account_selection_unavailable",
+            "{reply}"
+        );
+        let asks = peer.account_requests();
+        assert!(asks[0].get("decision_id").is_none());
+        assert!(asks[1..].iter().all(|ask| ask["decision_id"] == "original"));
+        assert!(asks.len() >= 3, "{asks:?}");
+    }
 
     #[tokio::test]
     async fn routing_continuation_reads_bridge_ids_and_ignores_another_runs_proof() {

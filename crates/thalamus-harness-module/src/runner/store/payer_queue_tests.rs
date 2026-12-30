@@ -353,7 +353,10 @@ fn payer_cache_split_vectors_are_recorded_through_the_real_intake() {
         assert_eq!(stored["request_kind"], "main");
         assert_eq!(stored["step_ref"], step);
         assert_eq!(stored["usage_json"], json!(expected));
-        for column in ["admission_id", "run_id", "turn_id"] {
+        for column in ["admission_id", "run_id", "turn_id"]
+            .into_iter()
+            .chain(paid_credits_sample::LATER_COLUMNS)
+        {
             assert_eq!(
                 stored.as_object_mut().unwrap().remove(column),
                 Some(Value::Null)

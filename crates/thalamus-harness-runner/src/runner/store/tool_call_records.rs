@@ -685,11 +685,32 @@ impl Tx<'_> {
             ) {
                 self.record_call_answered_at(key, now)?;
             }
-            let provider: String = self.tx.query_row(
-                "SELECT provider FROM harness_runner_tool_call WHERE session_ref=?1 AND call_key=?2",
-                params![self.session_ref, key],
-                |r| r.get(0),
+            let unknown = outcome["outcome"] == "outcome_unknown";
+            let may_answer = unknown || outcome["outcome"] == "completed";
+            // Share the lookup settlement already makes. Only the answering tool's
+            // successful or uncertain result can write a run's answer evidence.
+            let (provider, answer): (String, Option<(String, String, String, String)>) = self.tx.query_row(
+                "SELECT c.provider, CASE WHEN ?3 AND c.tool=json_extract(s.record,'$.answer_check.tool') THEN c.tool END,
+                        c.tool_call_id, json_extract(s.record,'$.harness'), json_extract(s.record,'$.lineage')
+                   FROM harness_runner_tool_call c LEFT JOIN harness_runner_session s ON s.session_ref=c.session_ref
+                  WHERE c.session_ref=?1 AND c.call_key=?2",
+                params![self.session_ref, key, may_answer],
+                |r| {
+                    let tool: Option<String> = r.get(1)?;
+                    let answer = match tool {
+                        Some(tool) => Some((tool, r.get(2)?, r.get(3)?, r.get(4)?)),
+                        None => None,
+                    };
+                    Ok((r.get(0)?, answer))
+                },
             )?;
+            if let Some((tool, call, harness, lineage)) =
+                answer.filter(|_| unknown || !crate::tool_result::reads_as_failed(outcome))
+            {
+                if let Some(reply) = super::super::answer_check::call_reply(&harness, key, &call) {
+                    self.record_answer_reply(&lineage, &tool, &reply, unknown)?;
+                }
+            }
             // A result for the current sending can still become a notice after an
             // unknown answer. Preserve evidence the feed already acknowledged, unless
             // that evidence was itself the expired entry that supplied the answer.
@@ -707,6 +728,68 @@ impl Tx<'_> {
             }
         }
         Ok(changed)
+    }
+
+    fn record_answer_reply(
+        &self,
+        lineage: &str,
+        tool: &str,
+        reply: &str,
+        unknown: bool,
+    ) -> rusqlite::Result<()> {
+        // A gateway can settle the tool before the assistant row arrives. Keep the
+        // id on the live run in that case; it counts only if intake assigns it there.
+        self.tx.prepare_cached(
+            "UPDATE harness_runner_run SET
+               record=CASE WHEN ?5 THEN json_remove(record,'$.answered') ELSE json_insert(record,'$.answered.replies[#]',?4) END,
+               summary=CASE WHEN ?5 THEN json_remove(summary,'$.answered') ELSE json_insert(summary,'$.answered.replies[#]',?4) END
+             WHERE session_ref=?1 AND run_id=COALESCE(
+               (SELECT run_id FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND mid=?4),
+               (SELECT run_id FROM harness_runner_run WHERE session_ref=?1 AND json_extract(summary,'$.lineage')=?2
+                AND json_extract(summary,'$.state') IN ('active','pending')
+                ORDER BY CASE json_extract(summary,'$.state') WHEN 'active' THEN 0 ELSE 1 END, seq LIMIT 1))
+             AND json_extract(summary,'$.state') IN ('active','pending')
+             AND json_extract(summary,'$.answered.tool')=?3
+             AND (?5 OR NOT EXISTS(SELECT 1 FROM json_each(summary,'$.answered.replies') WHERE value=?4))"
+        )?.execute(params![self.session_ref, lineage, tool, reply, unknown])?;
+        Ok(())
+    }
+
+    /// Check only an indexed set of unresolved dispatches, never the run's replies
+    /// or the outcomes of its settled calls.
+    pub(in crate::runner) fn has_unsettled_answer_calls(
+        &self,
+        session: &crate::runner::SessionRecord,
+        run: &crate::runner::RunRecord,
+    ) -> rusqlite::Result<bool> {
+        let mut query = self.tx.prepare_cached(
+            "SELECT call_key,tool_call_id FROM harness_runner_tool_call INDEXED BY harness_runner_tool_call_recovery
+             WHERE session_ref=?1 AND state<>'tombstone' AND state IN ('dispatched','held','unknown')"
+        )?;
+        let calls = query.query_map([self.session_ref], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut owner = self.tx.prepare_cached(
+            "SELECT run_id FROM harness_runner_entry
+              WHERE session_ref=?1 AND lineage=?2 AND mid=?3",
+        )?;
+        for call in calls {
+            let (key, call) = call?;
+            let Some(reply) = super::super::answer_check::call_reply(&session.harness, &key, &call)
+            else {
+                continue;
+            };
+            if owner
+                .query_row((self.session_ref, &run.lineage, &reply), |row| {
+                    row.get::<_, Option<String>>(0)
+                })
+                .optional()?
+                .is_none_or(|owner| owner.as_deref() == Some(run.run_id.as_str()))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Record the latest reply (including a pending withdrawal) for call `key`, while

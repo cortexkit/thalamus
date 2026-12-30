@@ -10,12 +10,7 @@ use thalamus_high_water::restore_install::{
     pending_payer_carries, sync_dir, PayerCarry, PAYER_CARRIED, PAYER_FILE,
 };
 
-pub(super) fn take_over(
-    payer: &Path,
-    store: &SqliteStore,
-    high_water: &HighWater,
-    paid_credits: bool,
-) {
+pub(super) fn take_over(payer: &Path, store: &SqliteStore, high_water: &HighWater) {
     let carried = payer.join(PAYER_CARRIED);
     let warn = |path: &Path, error: &dyn std::fmt::Display| {
         tracing::warn!(target: "payer", path = %path.display(), %error,
@@ -27,7 +22,7 @@ pub(super) fn take_over(
     };
     for (number, path) in pending {
         let result = (|| -> Result<(), crate::Error> {
-            let (source, mut after_seq) = Source::open(&path, paid_credits)?;
+            let (source, mut after_seq) = Source::open(&path)?;
             if source.all_sessions {
                 source.take_declarations(store)?;
             }
@@ -91,12 +86,11 @@ struct CarriedRow {
 struct Source {
     db: Connection,
     select: String,
-    paid_credits: bool,
     all_sessions: bool,
 }
 
 impl Source {
-    fn open(path: &Path, paid_credits: bool) -> Result<(Self, i64), crate::Error> {
+    fn open(path: &Path) -> Result<(Self, i64), crate::Error> {
         if !path.symlink_metadata()?.is_dir() {
             return Err("expected a numbered payer snapshot directory".into());
         }
@@ -126,16 +120,13 @@ impl Source {
              FROM payer_record r LEFT JOIN payer_session s USING(harness, session)
              WHERE r.seq > ?1 ORDER BY r.seq LIMIT ?2",
             column("admission_id"), column("run_id"), column("turn_id"),
-            if paid_credits { column("paid_credits") } else { "NULL" },
-            if paid_credits { column("provider_paid_credits") } else { "NULL" },
-            if paid_credits { column("sign_in_provider") } else { "NULL" },
-            if paid_credits { column("sign_in_method") } else { "NULL" },
+            column("paid_credits"), column("provider_paid_credits"),
+            column("sign_in_provider"), column("sign_in_method"),
         );
         Ok((
             Self {
                 db,
                 select,
-                paid_credits,
                 all_sessions,
             },
             after_seq,
@@ -201,7 +192,6 @@ impl Source {
                 declaration: row.declaration.as_ref(),
                 provider_paid_credits: row.provider_paid_credits,
             }),
-            self.paid_credits,
             Some(crate::now().0 as i64),
         )?;
         Ok(Some(last))
@@ -258,7 +248,7 @@ mod tests {
         for (provider, method) in [(true, true), (true, false), (false, true), (false, false)] {
             let root = tempfile::tempdir().unwrap();
             let path = super::super::path(root.path());
-            let (store, clock) = super::super::open_configured(&path, true).unwrap();
+            let (store, clock) = super::super::open(&path).unwrap();
             let snapshot = root.path().join("snapshot");
             fs::create_dir(&snapshot).unwrap();
             fs::write(snapshot.join("from.json"), br#"{"after_seq":0}"#).unwrap();
@@ -273,7 +263,7 @@ mod tests {
                 db.execute_batch("ALTER TABLE payer_record ADD COLUMN sign_in_method TEXT; UPDATE payer_record SET sign_in_method='chatgpt'").unwrap();
             }
             drop(db);
-            let (source, cutoff) = Source::open(&snapshot, true).unwrap();
+            let (source, cutoff) = Source::open(&snapshot).unwrap();
             assert_eq!(
                 source.take_batch(&store, &clock, cutoff, 1).unwrap(),
                 Some(1)
@@ -314,7 +304,7 @@ mod tests {
         }
         drop(db);
 
-        let (source, cutoff) = Source::open(&snapshot, false).unwrap();
+        let (source, cutoff) = Source::open(&snapshot).unwrap();
         assert_eq!(
             source.take_batch(&store, &clock, cutoff, 2).unwrap(),
             Some(3)

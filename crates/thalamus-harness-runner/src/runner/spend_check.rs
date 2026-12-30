@@ -238,6 +238,8 @@ pub struct StepCheck {
     /// question without one is kept here.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub unpriced_questions: BTreeMap<String, Question>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    reminder: bool,
 }
 
 impl StepCheck {
@@ -475,6 +477,11 @@ impl Runner {
         mut pause: SpendPause,
     ) -> rusqlite::Result<Stop> {
         let now = self.now();
+        if run.reminder_open(tx)? {
+            self.take_back_unused_pause(tx, run, &pause)?;
+            run.complete_reminder_in(tx)?;
+            return Ok(Stop::RunEnded);
+        }
         if let SpendPause::Unchecked(wait) = &mut pause {
             if wait.unsettled.as_ref().is_some_and(|unsettled| {
                 matches!(wait.ask, UncheckedAsk::Routing { .. }) && unsettled.choice().is_none()
@@ -773,10 +780,11 @@ impl Runner {
                 } else {
                     None
                 };
-                Ok(Ok(Some((run, ordinal, request_id, previous))))
+                let reminder = run.reminder_open(tx)?;
+                Ok(Ok(Some((run, ordinal, request_id, previous, reminder))))
             })
             .map_err(check_store_error)??;
-        let Some((run, ordinal, request_id, previous)) = plan else {
+        let Some((run, ordinal, request_id, previous, reminder)) = plan else {
             return Ok(Checked::default());
         };
         let credential_id = credential_id.expect("a planned check has a credential");
@@ -892,6 +900,7 @@ impl Runner {
                         questions: BTreeMap::new(),
                         unpriced,
                         unpriced_questions: BTreeMap::new(),
+                        reminder,
                     });
                     if let Some(question) = &question {
                         step.save(question.clone());
@@ -930,7 +939,7 @@ impl Runner {
                         (session, &run.run_id),
                         &question,
                         Some(hold.owner()),
-                        run.refuses_limit || run.provisional_model_step().is_some(),
+                        reminder || run.refuses_limit || run.provisional_model_step().is_some(),
                         deadline,
                     )
                     .await

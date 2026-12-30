@@ -321,6 +321,8 @@ pub struct PendingPlan {
     /// The display method waits for the entire plan to apply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_method: Option<super::reply_method::ReplyMethod>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    answer_check: Option<cortexkit_role_llm_runner::answer_check::AnswerCheck>,
     /// The new plan's step-transform items.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub step_items: Vec<super::step_transform::StepItem>,
@@ -1438,6 +1440,7 @@ impl Runner {
             readers: spec.readers.clone(),
             turn_end_word: spec.turn_end_word.clone(),
             reply_method: spec.reply_method,
+            answer_check: spec.answer_check.clone(),
             step_items: spec.step_items.clone(),
             user_grants: spec.user_grants.clone(),
             tools_changed,
@@ -1636,6 +1639,7 @@ impl Runner {
                 // The plans differ only in effort, so the word is the one in force.
                 turn_end_word: session.turn_end_word.clone(),
                 reply_method: session.reply_method,
+                answer_check: session.answer_check.clone(),
                 step_items: session.step_items.clone(),
                 user_grants: session.user_grants.clone(),
                 tools_changed: false,
@@ -2346,6 +2350,7 @@ impl Runner {
         }
         session.turn_end_word = pending.turn_end_word.clone();
         session.reply_method = pending.reply_method;
+        session.answer_check = pending.answer_check.clone();
         session.step_items = pending.step_items.clone();
         session.user_grants = pending.user_grants.clone();
         // A host that installs the plan's tools itself runs each on the provider whose

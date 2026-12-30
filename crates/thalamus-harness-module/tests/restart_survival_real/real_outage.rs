@@ -4,6 +4,9 @@ use super::routing_rig::{lines, plan, HOST, MODEL};
 use super::*;
 use subc_client_rs::{CapabilityProvider, SubcConsumer};
 
+#[path = "real_day_change.rs"]
+mod day_change;
+
 const TRACKER: &str = "astrocyte";
 const UNAVAILABLE: &str = "spend_check_unavailable";
 const WAIT: &str = "spend_check";
@@ -22,6 +25,10 @@ struct Outage {
 impl Outage {
     async fn start(label: &str, tool: bool, final_refusals: bool) -> Self {
         let trial = Trial::start_outage(label, final_refusals).await;
+        Self::warmed(trial, tool).await
+    }
+
+    async fn warmed(trial: Trial, tool: bool) -> Self {
         // A separate paid turn teaches Routing that a limit is set. Its second step
         // also asks the Tracker directly, teaching the Runner the same fact.
         let warm = |method, params| {
@@ -247,12 +254,13 @@ impl Outage {
         }
     }
 
-    async fn completed(&self, run: &Value, sent: usize) {
+    async fn completed(&self, run: &Value, sent: usize) -> Value {
         // Poll the model before reading the Runner again; a read might wake a stuck run.
         self.model_reaches(run, sent).await;
         let status = self.trial.wait_status(run, "completed", |_| true).await;
         self.head(run, &status).await;
         self.requests(sent);
+        status
     }
 
     async fn route_words(&self, enabled: bool) {

@@ -40,7 +40,7 @@ export default function planNotesAuthStandIn(pi) {
     appendFileSync(new URL(`${session}.tool-results.jsonl`, state), `${answer}\n`);
   });
   pi.on("before_provider_request", ({ payload }, { model, sessionManager }) => {
-    if (model?.provider !== "conformance" || !/^script-\d+$/.test(model.id)) return;
+    if (model?.provider !== "conformance" || !/^script-\d+(-text)?$/.test(model.id)) return;
     const session = sessionManager.getSessionId();
     // At the model boundary Pi has installed the commands for the session. Capture
     // the native menu in the test harness instead of reconstructing it from the plan.

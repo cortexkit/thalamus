@@ -564,15 +564,25 @@ impl Head {
     /// Without a border, the first view cuts through the idle head's last entry, so that has to
     /// be an assistant answer: a prompt there would merge with the next one on resume, and the
     /// cut would name nothing.
+    ///
+    /// After a border the view cuts no later than what it has summarized, so the newest messages
+    /// stay as they are. A person who stops a turn leaves a prompt without an answer there, or a
+    /// call; the translation gives a call that never finished its result.
     pub fn tail_refusal(&self, translated: &Finished) -> Option<Refusal> {
+        let stopped =
+            translated.tail_role == Some(mapping::Role::User) || translated.tail_has_tools;
+        if translated.after_border.is_some() && stopped {
+            return None;
+        }
         tail_refusal(self.newest.as_deref(), translated)
     }
 }
 
 /// [`Head::tail_refusal`] for a chat whose newest message is `newest`.
+///
+/// A package from another module can also end in a prompt. A call at its end must be complete,
+/// which its reader checks (`source.rs`): what became of an open one isn't known here.
 fn tail_refusal(newest: Option<&str>, translated: &Finished) -> Option<Refusal> {
-    // After a border the view cuts no later than what it has summarized, so the newest
-    // messages stay as they are. A person who stopped a turn leaves a prompt without an answer.
     let prompt = translated.after_border.is_some()
         && translated.tail_role == Some(mapping::Role::User)
         && !translated.tail_has_tools;
@@ -1787,7 +1797,11 @@ impl Runner {
             }
         };
         if !complete_exchange {
-            if let Some(refusal) = tail_refusal(chat.newest, &translated) {
+            let refused = match chat.head {
+                Some(head) => head.tail_refusal(&translated),
+                None => tail_refusal(chat.newest, &translated),
+            };
+            if let Some(refusal) = refused {
                 return Err(refusal);
             }
         }

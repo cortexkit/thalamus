@@ -462,6 +462,14 @@ impl Runner {
         if run.cancel_requested {
             return end(tx, run, now, "cancelled", None);
         }
+        if run.reminder_open(tx)? {
+            if super::answer_check::stored_reminder_failure(tx, run)? {
+                return run.complete_reminder_in(tx);
+            }
+            // Observation recovers the reminder's own delivery instead of retrying a
+            // request made before the reminder existed.
+            return Ok(());
+        }
         if run
             .restart
             .as_ref()

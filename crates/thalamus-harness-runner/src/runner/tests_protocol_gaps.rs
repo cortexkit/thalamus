@@ -57,9 +57,14 @@ const GROUPS_NOT_DECLARED: &[(&str, &str, &str)] = &[
         "the previous public version must leave guarded retries unsent on rollback",
     ),
     (
-        capabilities::DECISION_ACCOUNTS_ONLY,
+        capabilities::CARD_WITHDRAWAL,
         "OPCA",
-        "not built: a run isn't yet held to the accounts of the caller's own decision",
+        "not declared until all hosts pass; OpenCode 2 does not reliably withdraw the recorded card on interrupt",
+    ),
+    (
+        capabilities::DECISION_ACCOUNTS_ONLY,
+        "OP",
+        "the host's sign-in plugin can send on its own login without a routing answer",
     ),
     (
         capabilities::OTHER_KEY_AT_LIMIT,

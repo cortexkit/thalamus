@@ -5,6 +5,19 @@ use std::{fs, path::PathBuf, time::Duration};
 const PROVIDER: &str = "prefrontal-core";
 pub(crate) const CLOSING_TEXT: &str = "Done.";
 
+pub(crate) async fn native_turn_over(runner: &Runner, binding: &crate::runner::Binding) {
+    use crate::runner::host::HostState;
+    let reference = binding.session_ref().unwrap();
+    let session = runner.session(&reference).unwrap().unwrap();
+    let host = runner.host_for(&session).unwrap();
+    let native = session.host.as_ref().unwrap();
+    let (state, _) = host.state(&session.key, &native.id).await.unwrap();
+    assert!(
+        matches!(state, HostState::Idle | HostState::Ended),
+        "{state:?}"
+    );
+}
+
 /// With block order undeclared, display facts may describe the parts but may not
 /// add orders or change the ordinary transcript.
 pub(crate) fn check_off_switch_read(plain: &Value, facts: &Value) {
@@ -51,6 +64,11 @@ pub(crate) fn plan(provider: &FakeProvider) -> Value {
     )
     .unwrap());
     plan
+}
+
+pub(crate) fn answer_check(plan: &mut Value, tool: &str, text: &str) {
+    plan["senders"] = json!([{"module":"prefrontal-core","person":true,"idle_start":true}]);
+    plan["answer_check"] = json!({"tool":tool,"text":text});
 }
 
 pub(crate) async fn through_run_end(runner: &Runner, mut live: Subscription) -> Vec<Value> {

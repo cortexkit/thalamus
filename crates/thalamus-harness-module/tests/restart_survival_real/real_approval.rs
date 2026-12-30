@@ -54,6 +54,7 @@ pub(super) struct Rows {
 enum Mode {
     Approval { priced_steps: bool },
     Outage { final_refusals: bool },
+    DayChange { tracker_clock: Value, zone: String },
 }
 
 impl Trial {
@@ -73,8 +74,27 @@ impl Trial {
         Self::start_trial(label, json!(["initial"]), Mode::Outage { final_refusals }).await
     }
 
+    pub(super) async fn start_day_change(label: &str, tracker_clock: Value, zone: String) -> Self {
+        Self::start_trial(
+            label,
+            json!(["initial"]),
+            Mode::DayChange {
+                tracker_clock,
+                zone,
+            },
+        )
+        .await
+    }
+
     async fn start_trial(label: &str, keys: Value, mode: Mode) -> Self {
         let tracker = staged_tracker();
+        if matches!(mode, Mode::DayChange { .. }) {
+            assert_eq!(
+                tracker.file_name().unwrap(),
+                "ck-astrocyte",
+                "use the public Tracker bundle"
+            );
+        }
         let approvals = ckdev_binary(staged(
             "THALAMUS_APPROVALS_BIN",
             "the real-routing build of harness-native-fixture (controlled Approvals)",
@@ -133,6 +153,13 @@ impl Trial {
             root.join("config/cortexkit/astrocyte.jsonc"),
         )
         .unwrap();
+        if let Mode::DayChange { zone, .. } = &mode {
+            let config = root.join("config/cortexkit/astrocyte.jsonc");
+            let mut body: Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+            body["spend_limits"]["time_zone"] = json!(zone);
+            write_json(config.parent().unwrap(), "astrocyte.jsonc", &body);
+            scratch::create_private_dir_all(&root.join("day-change-budget")).unwrap();
+        }
         write_json(&root, "keys.json", &keys);
         write_json(&root, "price.json", &json!(5));
         let prior_nanos = match mode {
@@ -142,7 +169,7 @@ impl Trial {
             Mode::Approval {
                 priced_steps: false,
             } => LIMIT,
-            Mode::Outage { .. } => 1,
+            Mode::Outage { .. } | Mode::DayChange { .. } => 1,
         };
         let price_steps = !matches!(
             mode,
@@ -155,7 +182,7 @@ impl Trial {
         }
         let tool_steps = match mode {
             Mode::Approval { .. } => "2",
-            Mode::Outage { .. } => "1",
+            Mode::Outage { .. } | Mode::DayChange { .. } => "1",
         };
         std::fs::write(root.join("tool-steps"), tool_steps).unwrap();
         std::fs::write(root.join("isolated-test"), "").unwrap();
@@ -163,6 +190,10 @@ impl Trial {
         let (rig, model) = routing_rig::start(&root, Some(&store), |modules, fixture| {
             modules[MODULE_ID]["env"]["THALAMUS_TEST_BUDGET_TRACE"] = json!(root.join("budget.jsonl"));
             modules["astrocyte"] = json!({"program":tracker,"reserved":true,"registration_channel":true,"env":private_env});
+            if let Mode::DayChange { ref tracker_clock, .. } = mode {
+                let env = modules["astrocyte"]["env"].as_object_mut().unwrap();
+                env.extend(tracker_clock.as_object().unwrap().clone());
+            }
             if price_steps {
                 modules["aft"]["env"]["FIXTURE_APPROVAL_TOOL_GATE"] = json!(root);
             }

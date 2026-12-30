@@ -1,8 +1,8 @@
 //! Each trip starts in OpenCode, visits two other programs, then retraces its steps.
 //! The three trips together use every ordered pair once. Read the original messages
 //! after each switch and check the new request at the stand-in, not just the reply.
-//! Before each switch a person stops two turns, so the chat moves with two prompts that
-//! nobody answered.
+//! Before each switch a person stops three turns, so the chat moves with two prompts that
+//! nobody answered, and one whose call never finished.
 use super::super::{harness_move_agy as agy, harness_move_pi as pi};
 use super::*;
 use crate::management::OpenModel;
@@ -63,19 +63,49 @@ async fn stop_before_the_answer(
     );
 }
 
-/// The holder's record of the Pi that runs the chat of `binding`.
-fn pi_record(runner: &Runner, pi: &PiHeadHost, binding: &Binding) -> std::path::PathBuf {
-    let reference = binding.session_ref().unwrap();
-    let key = runner.session(&reference).unwrap().unwrap().key;
-    let launches = runner.private_host_launches(PI).unwrap();
-    let paths = launches[&key].private_host_paths.as_ref().unwrap();
-    let supervisor = pi.session_supervisor().unwrap();
-    let record = thalamus_holder::record::record_path(
-        &thalamus_holder::holders_dir(supervisor.data()),
-        &paths.holder_id,
+/// Send `prompt` and stop its turn while the call that the model makes for it runs.
+async fn stop_during_the_call(rig: &Rig, runner: &Runner, binding: &Binding, prompt: &str) {
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *rig.provider.tool_gate.lock().unwrap() = Some(gate.clone());
+    let before = rig.provider.requests.lock().unwrap().len();
+    let words = format!("[[script:stopped-call]] STOPPED_CALL {prompt}");
+    let run = started(
+        runner,
+        binding,
+        &json!({"send_id": prompt, "prompt": words}),
+    )
+    .await;
+    let called = || {
+        let requests = rig.provider.requests.lock().unwrap();
+        let mut new = requests[before..].iter();
+        new.any(|(_, request)| request["name"] == "knowhow")
+    };
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !called() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{prompt}: the call never started"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    call(runner, binding, "run.cancel", json!({"run_id": run}))
+        .await
+        .unwrap();
+    let ended = settle(runner, binding, &run, 60).await;
+    gate.add_permits(1);
+    *rig.provider.tool_gate.lock().unwrap() = None;
+    assert_eq!(ended["state"], "cancelled", "{prompt}: {ended}");
+    let own = entries(runner, binding, 0).await;
+    let asked = own
+        .iter()
+        .rposition(|entry| entry["role"] == "user" && entry.to_string().contains(prompt));
+    let after = &own[asked.unwrap() + 1..];
+    assert!(
+        after
+            .iter()
+            .any(|entry| entry.to_string().contains("knowhow")),
+        "{prompt}: no call after it: {after:?}"
     );
-    assert!(record.exists(), "{}", record.display());
-    record
 }
 
 async fn trip(first: &str, second: &str) {
@@ -123,8 +153,10 @@ async fn trip(first: &str, second: &str) {
         .unwrap();
     Box::pin(opencode.start_server()).await.unwrap();
     let capture = rig.root.join("claude-live");
-    let stopped = json!({"stopped": [{"text": "Too late.", "hold": 60,
-        "hold_file": "{out}/release"}]});
+    let stopped = json!({
+        "stopped": [{"text": "Too late.", "hold": 60, "hold_file": "{out}/release"}],
+        "stopped-call": [{"tools": [{"name": "knowhow", "input": {}}]}, {"text": "Too late."}],
+    });
     let (_upstream, port) = standin(&capture, &stopped);
     let _claude = Box::pin(serve_claude(&runner, &rig.ledger, &claude, port)).await;
     let out = rig.root.join("agy-upstream");
@@ -229,6 +261,9 @@ async fn trip(first: &str, second: &str) {
             hold(previous, false);
             unanswered.push(prompt);
         }
+        let prompt = format!("visit-{visit}-stopped-call");
+        Box::pin(stop_during_the_call(&rig, &runner, &source, &prompt)).await;
+        unanswered.push(prompt);
         let target = match to {
             CLAUDE => claude_model(),
             ANTIGRAVITY => json!({"provider":"google", "model":agy::MODEL}),

@@ -137,6 +137,8 @@ pub struct ForkRecord {
     pub base: FormerBase,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<FrozenAccount>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    route_decision_id: Option<String>,
     /// The model catalog's trust period when the base was prepared. The fork's questions
     /// go out only in the same one.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -24,6 +24,11 @@
 //! already out a bounded chance to answer before the control connection ends. An
 //! accepting shutdown notice keeps provider routes open and asks for `module.drain_ready`.
 //!
+//! An accepting `restart` notice comes before the restart itself: the daemon goes on serving
+//! this module until `module.drain_ready`, and a second notice without `accepting` starts the
+//! stop. In between, Claude Code and Antigravity finish the step they are in
+//! ([`crate::runner::restart_pause`]). Nothing else changes until the second notice.
+//!
 //! Either row uses [`stop_deadline`]: [`STOP_BOUND`] after the control connection ended,
 //! whether or not a notice came. The notice's `deadline_ms` bounds the daemon's wait
 //! during that phase of the drain, not the module's stop after disconnect.
@@ -75,6 +80,11 @@ pub(crate) fn decode(body: &[u8]) -> Option<Notice> {
 impl Notice {
     pub(crate) fn accepting_shutdown(&self) -> bool {
         self.reason == RouteCloseReason::DaemonShutdown && self.accepting
+    }
+
+    /// The daemon will restart this module, but serves it until it is ready.
+    pub(crate) fn accepting_restart(&self) -> bool {
+        self.reason != RouteCloseReason::DaemonShutdown && self.accepting
     }
 }
 
@@ -158,6 +168,8 @@ pub(crate) struct Drain {
     /// Whether a notice came, for a start that must not go on once one has
     /// ([`Self::draining`]).
     noticed: tokio::sync::watch::Sender<bool>,
+    /// Whether the daemon takes reports of what a restart waits for (`drain-waiting/v1`).
+    takes_reports: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Debug, Default)]
@@ -169,6 +181,9 @@ struct State {
 impl State {
     fn apply_notice(&self) -> Option<crate::runner::shutdown_tools::Settle> {
         let notice = self.notice.as_ref()?;
+        if notice.accepting_restart() {
+            return None;
+        }
         let runner = self.runner.upgrade()?;
         runner.set_restarting_with_hosts(notice.reason == RouteCloseReason::Restart);
         runner.stop_waiting_for_providers();
@@ -185,6 +200,7 @@ impl Default for Drain {
         Self {
             state: Mutex::new(State::default()),
             noticed: tokio::sync::watch::Sender::new(false),
+            takes_reports: Default::default(),
         }
     }
 }
@@ -197,6 +213,21 @@ impl Drain {
         state.runner = Arc::downgrade(runner);
         // A notice before the runner was attached had no calls to wait for.
         state.apply_notice();
+    }
+
+    pub(crate) fn runner(&self) -> Option<Arc<Runner>> {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.runner.upgrade()
+    }
+
+    pub(crate) fn set_takes_reports(&self, takes: bool) {
+        self.takes_reports
+            .store(takes, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn takes_reports(&self) -> bool {
+        self.takes_reports
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Record the notice and fence new tool calls on daemon shutdown. The caller waits

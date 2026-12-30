@@ -165,6 +165,30 @@ impl Fixture {
         self.trace("prior.jsonl", &request, &answer);
         answer
     }
+
+    async fn day_change_calls(&self, mailbox: PathBuf) {
+        let consumer = SubcConsumer::connect(
+            &self.root.join("runtime/subc-connection.json"),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        let request = mailbox.join("request.json");
+        loop {
+            if !request.is_file() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                continue;
+            }
+            let ask: Value = serde_json::from_slice(&std::fs::read(&request).unwrap()).unwrap();
+            std::fs::remove_file(&request).unwrap();
+            let method = ask["method"].as_str().unwrap();
+            assert!(matches!(method, "budget.verdict" | "spend.limits.status"));
+            let reply = self.call(&consumer, method, ask["params"].clone()).await;
+            let pending = mailbox.join("reply.pending");
+            std::fs::write(&pending, reply.to_string()).unwrap();
+            std::fs::rename(pending, mailbox.join("reply.json")).unwrap();
+        }
+    }
 }
 
 #[async_trait]
@@ -243,6 +267,16 @@ pub(super) async fn run(
     std::fs::write(root.join(format!("{id}-ready")), VERSION)?;
     if id == "broca" {
         setup.reserve_prior().await;
+        let mailbox = root.join("day-change-budget");
+        if mailbox.is_dir() {
+            // The public Tracker accepts budget calls only from a reserved module.
+            // Take the trial's seed and status requests through the same fixture as the prior hold.
+            tokio::select! {
+                () = setup.day_change_calls(mailbox) => {},
+                result = serving => result??,
+            }
+            return Ok(());
+        }
     }
     serving.await??;
     Ok(())

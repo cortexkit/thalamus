@@ -485,7 +485,7 @@ async fn daemon_handshake(#[cfg_attr(not(unix), allow(unused_variables))] shutdo
                 "the opted-in module did not receive daemon_shutdown; notices: {drained:?}"
             );
             assert!(
-                logs.contains("daemon acknowledged shutdown readiness"),
+                logs.contains("daemon acknowledged readiness"),
                 "the daemon did not acknowledge drain_ready for the idle harness; notices: {drained:?}"
             );
             return;

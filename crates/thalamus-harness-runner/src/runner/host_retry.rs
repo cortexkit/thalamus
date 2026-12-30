@@ -158,6 +158,27 @@ impl Runner {
         let Ok(Some(run)) = self.admitted_run(session) else {
             return;
         };
+        if run.reminded.is_some() && retry.clone().awaits(self.now()).is_some() {
+            drop(waits);
+            match self.schedule_reminder_retry_stop(session, &run.run_id) {
+                Ok(true) => {
+                    self.wake.notify_one();
+                    return;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(target: "runner", session, %error, "could not record the reminder's retry stop");
+                    return;
+                }
+            }
+            waits = self.run_waits.lock().unwrap_or_else(|p| p.into_inner());
+            if !self
+                .admitted_run(session)
+                .is_ok_and(|current| current.is_some_and(|current| current.run_id == run.run_id))
+            {
+                return;
+            }
+        }
         self.change_run_wait(&mut waits, session, &run.run_id, |sources, now| {
             sources.retry_status = retry.status;
             sources.retry = retry.awaits(now);

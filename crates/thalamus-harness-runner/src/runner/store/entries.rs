@@ -2169,9 +2169,13 @@ impl Tx<'_> {
              AND ordinal<=(SELECT MAX(ordinal)+1 FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND run_id=?3) \
              ORDER BY ordinal"
         ))?;
-        let found = query
+        let found: rusqlite::Result<Vec<_>> = query
             .query_map(params![self.session_ref, lineage, run_id], extract)?
             .collect();
+        #[cfg(any(test, feature = "test-seams"))]
+        if let Ok(rows) = &found {
+            crate::runner::tests_sweep_cost::count("run window rows with bodies", rows.len());
+        }
         found
     }
 

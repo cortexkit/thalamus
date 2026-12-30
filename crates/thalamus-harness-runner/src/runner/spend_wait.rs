@@ -346,6 +346,9 @@ impl Runner {
         run: &mut RunRecord,
         now: u64,
     ) -> rusqlite::Result<()> {
+        if run.reminder_open(tx)? {
+            return run.complete_reminder_in(tx);
+        }
         run.error = Some(serde_json::json!(error(false)));
         run.restart = None;
         super::restart::end(tx, run, now, "error", None)

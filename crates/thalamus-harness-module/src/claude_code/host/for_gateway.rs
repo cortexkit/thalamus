@@ -196,7 +196,7 @@ impl gateway::GatewaySessions for ClaudeCodeHost {
         main: Option<(&str, &str)>,
     ) -> crate::routing::Admission {
         let Some(runner) = self.runner() else {
-            return crate::routing::Admission::NoRouter;
+            return crate::routing::Admission::NoRun;
         };
         if let Some((run, digest)) = main {
             runner
@@ -375,10 +375,11 @@ impl gateway::GatewaySessions for ClaudeCodeHost {
             return unavailable("the runner isn't attached");
         };
         // The limits the session froze when it was admitted hold every run of it.
-        let limits = match runner.run_limits(session_ref) {
+        let (limits, answer_check) = match runner.gateway_run_limits(session_ref) {
             Ok(limits) => limits,
             Err(refusal) => return unavailable(&refusal.message),
         };
+        session.mark(|state| state.answer_check = answer_check);
         // A run that already took the model steps its limit allows takes no more: the
         // request after its last step never reaches the model, and its turn is stopped.
         if let Some(max) = limits.max_steps {
@@ -767,6 +768,12 @@ impl gateway::GatewaySessions for ClaudeCodeHost {
         }
     }
 
+    async fn hold_before_restart(&self, session_ref: &str) {
+        if let Some(runner) = self.runner() {
+            runner.hold_before_restart(session_ref).await;
+        }
+    }
+
     async fn finish_structured(&self, session_ref: &str, request: &Value) -> bool {
         self.hold_submit_request(session_ref, request).await
     }
@@ -927,6 +934,62 @@ impl gateway::GatewaySessions for ClaudeCodeHost {
         Ok(run.map(|run| run.run_id))
     }
 
+    fn warm_account_allowed(
+        &self,
+        session_ref: &str,
+        model: &str,
+        account: &str,
+        credential: &str,
+    ) -> bool {
+        self.runner().is_some_and(|runner| {
+            runner.may_use_gateway_account(
+                session_ref,
+                None,
+                "anthropic",
+                model,
+                account,
+                credential,
+            )
+        })
+    }
+
+    fn decision_in_force(&self, session_ref: &str) -> bool {
+        self.runner()
+            .is_none_or(|runner| runner.gateway_has_decision(session_ref))
+    }
+
+    fn discard_decision_grant(&self, session_ref: &str, account: &str, credential: &str) {
+        if let Some(runner) = self.runner() {
+            runner.discard_gateway_decision_grant(session_ref, account, credential);
+        }
+    }
+
+    fn decision_login_refused(
+        &self,
+        session_ref: &str,
+        sequence: u64,
+        choice: &crate::routing::Choice,
+        request_id: &str,
+        status: u16,
+    ) {
+        if let Some(runner) = self.runner() {
+            runner.discard_gateway_decision_grant(
+                session_ref,
+                &choice.account_id,
+                &choice.credential_id,
+            );
+            if status == 401 {
+                runner.report_gateway_signed_out(
+                    session_ref,
+                    sequence,
+                    &choice.account_id,
+                    &choice.credential_id,
+                    Some(request_id),
+                );
+            }
+        }
+    }
+
     fn warm_dir(&self, session_ref: &str) -> Option<std::path::PathBuf> {
         match self
             .runner()?
@@ -1032,6 +1095,52 @@ impl gateway::GatewaySessions for ClaudeCodeHost {
         hashes: &[String],
     ) -> Result<Vec<Option<KnownMessage>>, String> {
         ClaudeCodeHost::known_messages(self, session_ref, hashes).await
+    }
+
+    async fn answer_check_seen(
+        &self,
+        session_ref: &str,
+        run_id: &str,
+        messages: &[Value],
+        rendered: Option<&[Option<String>]>,
+    ) -> Option<crate::runner::AnswerCheckRequest> {
+        let session = self.by_reference(session_ref)?;
+        if !session
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .answer_check
+        {
+            return None;
+        }
+        if let Some(rendered) = rendered {
+            return self
+                .runner()?
+                .answer_check_rendered(
+                    session_ref,
+                    run_id,
+                    rendered.iter().rev().filter_map(Option::as_deref),
+                )
+                .ok()
+                .flatten();
+        }
+        let journal = session.journal.clone().try_lock_owned().ok()?;
+        let journal = crate::claude_code::journal::Journal::refreshed(journal)
+            .await
+            .ok()?;
+        journal.answer_check_through(messages).ok().flatten()
+    }
+
+    fn answer_check_reply(
+        &self,
+        session_ref: &str,
+        run_id: &str,
+        reply: &str,
+        users: crate::runner::AnswerCheckRequest,
+    ) {
+        if let Some(runner) = self.runner() {
+            runner.answer_check_reply(session_ref, run_id, reply, users);
+        }
     }
 
     async fn moved_pieces(

@@ -1,5 +1,14 @@
 use super::{runs_sample::rows, *};
 
+/// Columns that the store got after the older samples were published. They are empty for a
+/// request that neither used extra credits nor names its sign-in.
+pub(super) const LATER_COLUMNS: [&str; 4] = [
+    "paid_credits",
+    "provider_paid_credits",
+    "sign_in_method",
+    "sign_in_provider",
+];
+
 fn bill(id: &str, choice_marked: bool, plugin_repeats: bool, kind: &str, outcome: &str) -> Report {
     let mut wire = json!({
         "kind":"billing", "attempt_id":id, "request_kind":kind,
@@ -25,41 +34,12 @@ fn record_rows(store: &cortexkit_store::SqliteStore) -> Vec<Value> {
 }
 
 #[test]
-fn payer_paid_credits_off_leaves_the_schema_and_rows_unchanged() {
-    let snapshot = |echoes| {
-        let rig = rig();
-        rig.session("head", "opencode2", "synthetic-head");
-        let bill = bill("same-attempt", true, echoes, "primary", "completed");
-        let row = Row::main(
-            &bill,
-            "opencode",
-            "synthetic-head",
-            Some("synthetic-entry".into()),
-        );
-        assert_eq!(rig.payer.insert(&[row]).unwrap(), 1);
-        let schema = rig
-            .payer_db
-            .with_read(|conn| rows(conn, "SELECT name, sql FROM sqlite_schema ORDER BY name"))
-            .unwrap();
-        assert!(schema.iter().all(|obj| !obj["sql"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("paid_credits")));
-        assert!(schema
-            .iter()
-            .all(|obj| !obj["sql"].as_str().unwrap_or_default().contains("sign_in_")));
-        (schema, record_rows(&rig.payer_db))
-    };
-    assert_eq!(snapshot(true), snapshot(false));
-}
-
-#[test]
 fn payer_paid_credits_records_attempts() {
     let dir = tempfile::tempdir().unwrap();
     let (main_db, _ledger) = crate::tests::open(&dir.path().join("store.db"));
     let open_payer = || {
         Arc::new(
-            Payer::open_paid_credits_for_test(
+            Payer::open_at_for_test(
                 dir.path(),
                 Box::new(|| 1_000),
                 ALL.iter().copied().collect(),
@@ -271,7 +251,7 @@ fn payer_paid_credits_records_attempts() {
 fn payer_sign_in_records_only_the_selected_credential_and_keeps_the_first_attempt() {
     let dir = tempfile::tempdir().unwrap();
     let open = || {
-        Payer::open_paid_credits_for_test(
+        Payer::open_at_for_test(
             dir.path(),
             Box::new(|| 1_000),
             ALL.iter().copied().collect(),

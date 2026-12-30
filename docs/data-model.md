@@ -152,6 +152,20 @@ the squash.
 
 ### Stored data
 
+An answer check needs no new table. The session keeps the applied plan's
+optional `answer_check` member. A run that starts with an answer check keeps
+`answered`, with the tool's name and the native reply IDs of its successful
+calls. This is written with the tool result, before the result can be retired.
+It stores no argument or result text. An undo removes the IDs of replies it
+removes. An older build ignores the member and drops it when it writes the
+run. A newer build does not remind if the member is missing or its tool name
+differs from the ending plan's.
+
+The observer writes the reminder send and the
+run's `reminded` mark together before handing over the text. The send's
+`reminder` marker lets reads identify the landed message without assigning a
+sender. Older builds ignore these optional members.
+
 | Area | What it holds |
 |---|---|
 | Delivery receipts | Delivery receipts and their indexes; see the [delivery receipt contract](delivery-receipt-contract.md). `harness_delivery_landed_text` is an index, not a table: it lists the landed receipts whose request text is still to be converted, so checking for that older text stays cheap however many landed receipts the ledger holds. |
@@ -328,12 +342,11 @@ deletion rule below.
   `store.db` chains. A build that predates the payer store never opens the file;
   a build that knows only schema 1
   refuses a schema-2 store as `payer store schema ahead`.
-  The separate `payer_paid_credits` chain, disabled until the Spending Tracker
-  can read it, adds `paid_credits` (NULL or 1) and `provider_paid_credits`
+  The separate `payer_paid_credits` chain adds `paid_credits` (NULL or 1) and `provider_paid_credits`
   (NULL, 0 or 1). Routing's estimate goes in the first column and no provider
   supplies the second yet. NULL means unknown, not that the plan covered the
   request. This chain also leaves `payer_meta.schema_version` at `2`.
-  The `payer_sign_in` chain, enabled with those columns, adds nullable text
+  The `payer_sign_in` chain adds nullable text
   `sign_in_provider` and `sign_in_method` without changing that version. Each
   describes the credential selected for that attempt: what the sign-in plugin's billing
   report names in `sign_in` (`provider`, `auth_method`), or else what routing named with

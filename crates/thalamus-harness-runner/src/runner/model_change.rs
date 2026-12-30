@@ -1043,7 +1043,19 @@ impl Runner {
             credential: None,
             hold_start: None,
         };
-        let Some(relay) = relay else { return Ok(next) };
+        let Some(relay) = relay else {
+            if run.route_decision_id.is_some()
+                && super::routing::gateway_owns_accounts(&session.harness)
+            {
+                return Err(super::causes::model_change_failure(
+                    &json!(super::send::decision_refused()),
+                    Some(&json!(selected)),
+                    Some(&session.harness),
+                    None,
+                ));
+            }
+            return Ok(next);
+        };
         let deadline = tokio::time::Instant::now() + crate::routing::TIMEOUT;
         let answer = self
             .ask_model_admission(reference, run, open, relay, deadline)
@@ -1067,6 +1079,18 @@ impl Runner {
         relay: &std::sync::Arc<crate::routing::Relay>,
         deadline: tokio::time::Instant,
     ) -> crate::routing::Selection {
+        // An offer can be recovered from a record written before it carried the
+        // caller's decision. Never replay that question without the decision.
+        let strict = run.route_decision_id.as_deref().filter(|_| {
+            self.session(reference).is_ok_and(|session| {
+                session
+                    .is_some_and(|session| super::routing::gateway_owns_accounts(&session.harness))
+            })
+        });
+        let mut question = std::borrow::Cow::Borrowed(&open.question);
+        if let Some(decision) = strict {
+            question.to_mut()["decision_id"] = json!(decision);
+        }
         relay
             .select_recorded_until(
                 reference,
@@ -1076,7 +1100,7 @@ impl Runner {
                 None,
                 None,
                 None,
-                None,
+                strict,
                 Some(open.offer.admission_id.clone()),
                 open.question["head_turn"] == true,
                 run.scope.as_ref(),
@@ -1092,7 +1116,7 @@ impl Runner {
                 open.requested_tier,
                 true,
                 None,
-                Some(&open.question),
+                Some(question.as_ref()),
                 false,
                 deadline,
                 || self.now(),
@@ -1114,7 +1138,29 @@ impl Runner {
             return None;
         }
         let mut revision = run.spend_revision();
-        if !relay.has_model_admission(reference, &run.run_id, id) {
+        let kept = relay.has_model_admission(reference, &run.run_id, id);
+        if kept
+            && run.route_decision_id.as_deref().is_some_and(|decision| {
+                self.session(reference).is_ok_and(|session| {
+                    session.is_some_and(|session| {
+                        super::routing::gateway_owns_accounts(&session.harness)
+                    })
+                }) && !relay.model_admission_matches_decision(
+                    reference,
+                    &run.run_id,
+                    id,
+                    decision,
+                    self.now(),
+                )
+            })
+        {
+            let mut answer = crate::routing::Selection::of(crate::routing::Admission::Refused(
+                "unknown_decision".into(),
+            ));
+            answer.refused = Some("unknown_decision".into());
+            return Some(answer);
+        }
+        if !kept {
             let answer = self
                 .ask_model_admission(reference, run, open, relay, deadline)
                 .await;

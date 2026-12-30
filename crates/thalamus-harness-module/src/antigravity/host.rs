@@ -125,6 +125,7 @@ struct Session {
     /// What the gateway saw of the newest answered requests, by the response's id, until
     /// the agent's step of each reply is stored ([`AntigravityHost::record_answer`]).
     answers: Mutex<VecDeque<(String, StepFacts)>>,
+    answer_check: Mutex<VecDeque<AnswerCheckReply>>,
     /// The step whose words the agent streamed last.
     streaming: AtomicI64,
     /// The newest reply left out because the agent threw it away.
@@ -265,6 +266,12 @@ fn mode(native_enabled: bool, has_compaction_provider: bool) -> Result<Mode, &'s
 /// yet. Until then a session configured for it is refused rather than started.
 fn native_sign_in() -> Result<(), String> {
     Err("Antigravity's no-gateway fallback isn't available in this build".into())
+}
+
+struct AnswerCheckReply {
+    response: String,
+    run: String,
+    users: crate::runner::AnswerCheckRequest,
 }
 
 impl AntigravityHost {
@@ -472,6 +479,26 @@ impl AntigravityHost {
         answers.push_back((response.clone(), facts));
         while answers.len() > ANSWERS_KEPT {
             answers.pop_front();
+        }
+    }
+
+    pub(super) fn record_answer_check(
+        &self,
+        reference: &str,
+        run: &str,
+        response: &str,
+        users: crate::runner::AnswerCheckRequest,
+    ) {
+        if let Some(session) = self.open_session(reference) {
+            let mut seen = session.answer_check.lock().unwrap();
+            if seen.len() == ANSWERS_KEPT {
+                seen.pop_front();
+            }
+            seen.push_back(AnswerCheckReply {
+                response: response.into(),
+                run: run.into(),
+                users,
+            });
         }
     }
 
@@ -1625,6 +1652,7 @@ impl Host for AntigravityHost {
                 previous: Mutex::default(),
                 tool_order: Mutex::default(),
                 answers: Mutex::default(),
+                answer_check: Mutex::default(),
                 streaming: AtomicI64::new(-1),
                 discarded: AtomicI64::new(-1),
                 blocks: Mutex::default(),
@@ -1844,6 +1872,7 @@ impl Host for AntigravityHost {
             previous: Mutex::default(),
             tool_order: Mutex::default(),
             answers: Mutex::default(),
+            answer_check: Mutex::default(),
             streaming: AtomicI64::new(-1),
             discarded: AtomicI64::new(-1),
             blocks: Mutex::default(),

@@ -2,6 +2,62 @@ use super::*;
 use crate::tests::say_live;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs pinned Pi in PI_BIN, Node, python3"]
+async fn real_pi_answer_check_aborts_the_native_retry_before_ending() {
+    let rig = rig().await;
+    rig.with_pis_own_retries();
+    let mut plan = say_live::plan(&open_tests::provider(&rig.f));
+    say_live::answer_check(&mut plan, "say", "RETRY_ONCE_TURN");
+    open_tests::set_attach_plan(&rig.f, plan.clone());
+    let hosted = rig.start().await;
+    let runner = open_tests::runner(&rig.f);
+    let core = rig.core();
+    rig.adopt_plan(&runner, plan).await;
+    let sent = open_tests::went_out(
+        &runner,
+        &core,
+        &json!({"send_id":"question","prompt":"The question"}),
+    )
+    .await;
+    let status = open_tests::run_end(&runner, &core, &sent["run_id"]).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    say_live::native_turn_over(&runner, &core).await;
+    assert_eq!(rig.models_asked_for("RETRY_ONCE_TURN").len(), 1);
+    hosted.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs pinned Pi in PI_BIN, Node, python3"]
+async fn real_pi_answer_check_prompts_say_in_the_same_run() {
+    let rig = rig().await;
+    let mut plan = say_live::plan(&open_tests::provider(&rig.f));
+    say_live::answer_check(&mut plan, "say", "SAY_LIVE_TURN");
+    open_tests::set_attach_plan(&rig.f, plan.clone());
+    let hosted = rig.start().await;
+    let runner = open_tests::runner(&rig.f);
+    let core = rig.core();
+    rig.adopt_plan(&runner, plan).await;
+    let run = open_tests::went_out(
+        &runner,
+        &core,
+        &json!({"send_id":"question", "prompt":"The question"}),
+    )
+    .await;
+    let status = open_tests::run_end(&runner, &core, &run["run_id"]).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let calls = open_tests::call_as(
+        &runner,
+        &core,
+        "run.tool_calls",
+        json!({"run_id":run["run_id"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(calls["calls"][0]["name"], "say", "{calls}");
+    hosted.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs the pinned Pi in PI_BIN, Node and python3; loopback stand-in model"]
 async fn real_pi_say_live_and_read() {
     let rig = rig().await;

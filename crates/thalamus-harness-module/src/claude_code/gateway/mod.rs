@@ -654,6 +654,10 @@ pub trait GatewaySessions: Send + Sync {
     fn tool_block(&self, session_ref: &str, message: &str, tool_use: &str, _name: &str) {
         self.tool_use(session_ref, message, tool_use);
     }
+    /// Keep a main request that hasn't gone out while a restart of this module waits
+    /// ([`crate::runner::Runner::hold_before_restart`]).
+    async fn hold_before_restart(&self, _session_ref: &str) {}
+
     async fn finish_structured(&self, _session_ref: &str, _request: &Value) -> bool {
         false
     }
@@ -701,6 +705,32 @@ pub trait GatewaySessions: Send + Sync {
     /// asking `keep_warm: "tool_waits"` is warmed only then.
     fn warm_run(&self, _session_ref: &str) -> Result<Option<String>, NotRead> {
         Ok(None)
+    }
+
+    fn warm_account_allowed(
+        &self,
+        _session_ref: &str,
+        _model: &str,
+        _account: &str,
+        _credential: &str,
+    ) -> bool {
+        true
+    }
+
+    fn decision_in_force(&self, _session_ref: &str) -> bool {
+        false
+    }
+
+    fn discard_decision_grant(&self, _session_ref: &str, _account: &str, _credential: &str) {}
+
+    fn decision_login_refused(
+        &self,
+        _session_ref: &str,
+        _sequence: u64,
+        _choice: &crate::routing::Choice,
+        _request: &str,
+        _status: u16,
+    ) {
     }
 
     /// What the spending limits say about a warm that reads `cached_tokens` from the cache of
@@ -784,6 +814,25 @@ pub trait GatewaySessions: Send + Sync {
     /// ([`LiveFrame`]): its start, the text and reasoning the model writes, and its end.
     /// Called as the bytes pass, so it must not wait.
     fn live(&self, _session_ref: &str, _frame: LiveFrame) {}
+
+    async fn answer_check_seen(
+        &self,
+        _session_ref: &str,
+        _run_id: &str,
+        _messages: &[Value],
+        _rendered: Option<&[Option<String>]>,
+    ) -> Option<crate::runner::AnswerCheckRequest> {
+        None
+    }
+
+    fn answer_check_reply(
+        &self,
+        _session_ref: &str,
+        _run_id: &str,
+        _reply: &str,
+        _users: crate::runner::AnswerCheckRequest,
+    ) {
+    }
 
     /// Whether the session's main-thread requests render from its compaction view: its plan
     /// names a compaction provider. Asked for each request whose render plan is
@@ -1411,6 +1460,10 @@ async fn step(
     // Rendering waited for Claude Code's request to land in its journal, and landing it can
     // start the run a queued send was waiting for. The step belongs to the run current
     // now, not the one current when the request arrived.
+    state
+        .sessions
+        .hold_before_restart(&hosted.session_ref)
+        .await;
     let run = require_run(&*state.sessions, &hosted.session_ref)?;
     let media_run_id = run.media_request_run_id();
     let main_step = media_run_id.map(|run_id| credential::MainStep {
@@ -1446,7 +1499,7 @@ async fn step(
     // A later request of a run tests once whether it is a riding point for a pending plan
     // change, and is rendered again under the change when one applied.
     let mut mid_run_tested = false;
-    let sent = loop {
+    let (sent, answer_check_rendered) = loop {
         let plan = match next_plan.take() {
             Some(plan) => plan,
             None => {
@@ -1466,6 +1519,7 @@ async fn step(
         // The media limits the request is checked against, and, for a request rendered from
         // its compaction view, the entry each of its messages renders.
         let mut media: Option<(media::Limits, Option<Rendered>)> = None;
+        let mut answer_check_rendered = None;
         let sent = match plan {
             RenderPlan::AsWritten => request.body.clone(),
             RenderPlan::Render(rendering) => {
@@ -1620,6 +1674,7 @@ async fn step(
                             "sends that rode tool results were left out of a request: it doesn't carry those calls' results, or can't tell which answer holds them");
                         }
                         notes_out = compacted.is_some();
+                        answer_check_rendered = compacted.map(|compacted| compacted.mids);
                         rendered.body
                     }
                     Err(render::Unrendered::PlanText(why)) => {
@@ -1731,7 +1786,7 @@ async fn step(
         outbound::check(&sent).map_err(|error| Refusal::invalid(&error))?;
         spent.check = Spent::lap(&mut mark);
         let Some((limits, rendered)) = media else {
-            break sent;
+            break (sent, answer_check_rendered);
         };
         match check_media(
             state,
@@ -1745,7 +1800,7 @@ async fn step(
         )
         .await?
         {
-            Checked::Send(sent) => break sent,
+            Checked::Send(sent) => break (sent, answer_check_rendered),
             Checked::Rerender => continue,
         }
     };
@@ -1767,6 +1822,21 @@ async fn step(
         .map_or(0, Vec::len);
     let sizes = (body.len(), outbound.len());
     let started_at_ms = step_now_ms();
+    let answer_check_seen =
+        if let (Some(run_id), Some(messages)) = (media_run_id, value["messages"].as_array()) {
+            state
+                .sessions
+                .answer_check_seen(
+                    &hosted.session_ref,
+                    run_id,
+                    messages,
+                    answer_check_rendered.as_deref(),
+                )
+                .await
+                .map(|users| (run_id.to_owned(), users))
+        } else {
+            None
+        };
     // The plan generation and cause facts this request went out under are recorded only
     // once it is about to be handed to the provider: a request refused before that (no
     // account, a vault that can't answer, headers that can't be built) never went out,
@@ -1815,6 +1885,7 @@ async fn step(
             None,
             model,
             started_at_ms,
+            answer_check_seen,
         )
         .map(Step::Answered);
     }
@@ -1942,7 +2013,11 @@ async fn step(
         }
         // A token the provider refused may already have been replaced in the vault; the
         // request is sent once more with a newer token, never again with the same one.
-        if status == 401 && !renewed && !chosen.lease.upstream.gateway() {
+        if status == 401
+            && !renewed
+            && !chosen.lease.upstream.gateway()
+            && !state.sessions.decision_in_force(&hosted.session_ref)
+        {
             renewed = true;
             let fresh = state.vault.lease(&chosen.lease.account, true).await;
             // A vault that can't be asked now says nothing about the sign-in, so Claude Code is
@@ -1971,7 +2046,15 @@ async fn step(
                 credential::rate_limited(&chosen.lease.account, response.headers(), received_at)
             })
             .flatten();
-        let Some(limit) = limit else {
+        let refused_choice = limit.as_ref().map(|limit| &limit.account).or_else(|| {
+            if matches!(status, 401 | 429) && state.sessions.decision_in_force(&hosted.session_ref)
+            {
+                chosen.lease.account.routing.as_ref()
+            } else {
+                None
+            }
+        });
+        let Some(refused_choice) = refused_choice else {
             break (response, received_at, model_started_at_ms, None);
         };
         // The account's usage limit is reached. Nothing of a reply has reached Claude Code,
@@ -1986,7 +2069,16 @@ async fn step(
             main_step.map(|step| step.run_id),
             step_token.as_deref(),
         );
-        refused_by.push(limit.account.clone());
+        if matches!(status, 401 | 429) && state.sessions.decision_in_force(&hosted.session_ref) {
+            state.sessions.decision_login_refused(
+                &hosted.session_ref,
+                state.sequence.fetch_add(1, Ordering::Relaxed) + 1,
+                refused_choice,
+                &request_id,
+                status,
+            );
+        }
+        refused_by.push(refused_choice.clone());
         log_answer(
             hosted,
             &chosen,
@@ -2137,6 +2229,7 @@ async fn step(
         Some((kept, answering)),
         model,
         started_at_ms,
+        answer_check_seen,
     )
     .map(Step::Answered)
 }
@@ -2163,7 +2256,7 @@ struct LimitedAttempt<'a> {
     main: Option<credential::MainStep<'a>>,
     /// The accounts that refused this request so far, this one included.
     refused_by: &'a [crate::routing::Choice],
-    limit: RateLimited,
+    limit: Option<RateLimited>,
     request_id: &'a str,
     started_at_ms: u64,
     observed_at_ms: u64,
@@ -2199,18 +2292,20 @@ fn after_limit<'a>(
             observed_at_ms,
             response,
         } = attempt;
-        let sequence = state.sequence.fetch_add(1, Ordering::Relaxed) + 1;
-        state
-            .sessions
-            .rate_limited_for(
-                &hosted.session_ref,
-                sequence,
-                limit,
-                request_id,
-                started_at_ms,
-                observed_at_ms,
-            )
-            .await;
+        if let Some(limit) = limit {
+            let sequence = state.sequence.fetch_add(1, Ordering::Relaxed) + 1;
+            state
+                .sessions
+                .rate_limited_for(
+                    &hosted.session_ref,
+                    sequence,
+                    limit,
+                    request_id,
+                    started_at_ms,
+                    observed_at_ms,
+                )
+                .await;
+        }
         // Read now, because the provider may close its connection during a long wait.
         let response = refused::limit_refusal(response).await?.response;
         let next_id = uuid::Uuid::new_v4().to_string();
@@ -2349,6 +2444,7 @@ fn respond<B>(
     kept: Option<(Arc<kept::KeptRequest>, crate::kept_requests::Answering)>,
     model: &str,
     started_at_ms: u64,
+    answer_check_seen: Option<(String, crate::runner::AnswerCheckRequest)>,
 ) -> Result<Response<GatewayBody>, Refusal>
 where
     B: hyper::body::Body<Data = Bytes> + Unpin + Send + 'static,
@@ -2418,6 +2514,9 @@ where
     .with_completed(payer::on_completed(
         attempt.clone(),
         Box::new(move |message, blocks, usage| {
+            if let Some((run, users)) = &answer_check_seen {
+                steps_to.answer_check_reply(&steps_of, run, message, users.clone());
+            }
             steps_to.model_step(
                 &steps_of,
                 Some(message),

@@ -585,6 +585,15 @@ impl Warmer {
             if self.sessions.warm_held(session_ref) {
                 return Outcome::Held;
             }
+            if !self.sessions.warm_account_allowed(
+                session_ref,
+                &request.model,
+                &request.account.account_id,
+                &request.account.credential_id,
+            ) {
+                tracing::debug!(target: "cache", session_ref, "skipping cache warm without a current account grant");
+                return Outcome::Held;
+            }
             let response = match self
                 .sender
                 .send(
@@ -636,6 +645,14 @@ impl Warmer {
                 admission,
             )
             .await;
+            if matches!(status, 401 | 429) && self.sessions.decision_in_force(session_ref) {
+                self.sessions.discard_decision_grant(
+                    session_ref,
+                    &request.account.account_id,
+                    &request.account.credential_id,
+                );
+                return Outcome::Refused;
+            }
             if status == 401 && !renewed {
                 self.vault.report_auth_failure(&lease, status).await;
                 lease = match self.vault.lease(&request.account, true).await {

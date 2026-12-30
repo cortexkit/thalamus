@@ -390,6 +390,12 @@ class Mock(BaseHTTPRequestHandler):
                 "tool_calls": [{"id": "call_each", "type": "function", "function": {
                     "name": "bash", "arguments": '{"command":"printf EACH_TOOL","description":"Print a probe marker"}'}}]}
             answer["choices"][0]["finish_reason"] = "tool_calls"
+        elif "STOPPED_CALL" in asked:
+            # The test stops the turn while this call runs.
+            answer["choices"][0]["message"] = {"role": "assistant", "content": None,
+                "tool_calls": [{"id": f"call_stopped_{len(messages)}", "type": "function",
+                    "function": {"name": "knowhow", "arguments": "{}"}}]}
+            answer["choices"][0]["finish_reason"] = "tool_calls"
         elif "EDIT_TURN" in asked:
             # One call to the `edit` tool in the turn that asks for it: a session's
             # history then holds an edit as well as a shell call.

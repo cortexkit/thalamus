@@ -444,6 +444,7 @@ impl Runner {
                     readers: spec.readers.clone(),
                     turn_end_word: spec.turn_end_word.clone(),
                     reply_method: spec.reply_method,
+                    answer_check: spec.answer_check,
                     baseline,
                     admission_send_id: String::new(),
                     frozen: frozen.into(),

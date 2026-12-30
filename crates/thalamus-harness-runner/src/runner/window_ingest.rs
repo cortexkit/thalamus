@@ -915,6 +915,12 @@ impl Runner {
                     super::lineage::rewrite_step(session_ref, super::lineage::RewriteStep::Stored)?;
                 }
                 for (at, message) in batch.messages.iter().enumerate() {
+                    if decoded[at].run_facts.errored && assigned_mids.contains(message.mid.as_str())
+                        && super::answer_check::applicable(&session).is_some() {
+                        if let Some(owner) = &owners[at] {
+                            super::answer_check::note_stored_failure(tx, owner, &message.mid, &message.message)?;
+                        }
+                    }
                     if decoded[at].run_facts.errored
                         && session.harness == crate::runner::host::CLAUDE_CODE
                         && assigned_mids.contains(message.mid.as_str())
@@ -1535,6 +1541,8 @@ fn person_run(
         rich_ui: super::rich_ui::of_frozen(&session.frozen),
         rich_ui_steps: Vec::new(),
         reply_method: super::reply_method::for_start(session),
+        reminded: None,
+        answered: super::answer_check::Answered::starting(session),
         reply_method_steps: Vec::new(),
         turn_end_stamp: super::turn_end_stamp::Recorded::for_start(session),
         // A run the person started in the host carries no decision, and runs under

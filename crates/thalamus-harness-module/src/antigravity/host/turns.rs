@@ -449,6 +449,16 @@ impl AntigravityHost {
         }
         // A pending run is visible to admission only after its receipt reaches the host.
         let run = runner.admitted_run(&session.reference).ok().flatten();
+        let counts_from = run
+            .as_ref()
+            .and_then(|run| {
+                runner
+                    .reminder_run_start(&session.reference, run)
+                    .ok()
+                    .flatten()
+            })
+            .and_then(|mid| session.journal.names().index(&mid))
+            .map_or(floor, |idx| idx.saturating_sub(1));
         if let Some(run) = &run {
             if let Err(error) = runner.record_bound_model(&session.reference, &run.run_id, &model) {
                 tracing::warn!(target:"antigravity", %error, "could not record the model bound to the turn");
@@ -464,7 +474,7 @@ impl AntigravityHost {
                 run,
                 model,
                 floor,
-                counts_from: floor,
+                counts_from,
                 live,
                 steers: Vec::new(),
             },
@@ -1169,6 +1179,7 @@ impl AntigravityHost {
                 let answered =
                     [history::STEP_DONE, history::STEP_ERROR].map(|status| json!(status));
                 if body["kind"] == "model" && answered.contains(&body["status"]) {
+                    session.answer_check_step(&runner, idx)?;
                     if let Some(facts) = session.answered_step(idx)? {
                         let prompt = [facts.input_tokens, facts.cached_input_tokens];
                         if prompt.iter().any(Option::is_some) {
@@ -1639,6 +1650,23 @@ async fn wait_for_refusal(refusal: &mut TerminalRefusal) {
 }
 
 impl Session {
+    fn answer_check_step(&self, runner: &Runner, idx: i64) -> Result<(), crate::Error> {
+        let seen = self.answer_check.lock().unwrap();
+        if !seen.is_empty() {
+            if let Some(response) = self.journal.response_id(idx)? {
+                if let Some(evidence) = seen.iter().rev().find(|entry| entry.response == response) {
+                    runner.answer_check_reply(
+                        &self.reference,
+                        &evidence.run,
+                        &self.journal.names().mid(idx),
+                        evidence.users.clone(),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// What the gateway saw of the request that step `idx` stores the reply of, once.
     /// `None` for a step whose request another module instance forwarded.
     fn answered_step(&self, idx: i64) -> Result<Option<StepFacts>, crate::Error> {

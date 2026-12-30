@@ -363,6 +363,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let nonce = subc_os::launch_nonce()?.ok_or("provider must be supervised")?;
     let id = std::env::var("SUBC_MODULE_ID")?;
     let mid_run_model = std::env::var("CONFORMANCE_MID_RUN_MODEL").as_deref() == Ok("1");
+    let withdrawal = std::env::var_os("CONFORMANCE_CARD_WITHDRAWAL").is_some();
     let spending_waits = std::env::var_os("CONFORMANCE_SPENDING_WAITS").is_some();
     let thalamus_harness_module::cli::Command::Run(path) =
         thalamus_harness_module::cli::parse(std::env::args_os().skip(1))?
@@ -378,11 +379,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let provides = if id == "conformance-routing" {
         let mut provides = json!([{"role":"management_surface","operations":[{"name":"role.describe","kind":"query"},{"name":"route.pool_block","kind":"query"},{"name":"route.account_for","kind":"mutate"},{"name":"route.account_observe","kind":"mutate"},{"name":"budget.verdict","kind":"mutate"},{"name":"budget.release","kind":"mutate"}],
             "config_schema":{"type":"object"},"observability":[],"identity_scope":[],"concurrency":"module_managed"}]);
-        if mid_run_model {
+        if mid_run_model || withdrawal {
             provides[0]["operations"]
                 .as_array_mut()
                 .unwrap()
                 .push(json!({"name":"route.account_release","kind":"mutate"}));
+        }
+        if withdrawal {
+            provides[0]["operations"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"name":"budget.withdraw","kind":"mutate"}));
         }
         provides
     } else if matches!(
@@ -617,6 +624,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 json!({"op":"route.bind"})
             } else if body["op"] == "health.check" {
                 json!({"status":"ok","reason":null,"metrics":{}})
+            } else if id == "conformance-routing" && withdrawal {
+                match post(
+                    "/card-withdrawal",
+                    &json!({"method":body["method"],
+                    "params":body["params"], "runner":bind["principal"]["module_id"],
+                    "consumer_capabilities":bind["consumer_capabilities"]}),
+                )
+                .await
+                {
+                    Ok((true, reply)) => reply,
+                    Ok((false, refusal)) => {
+                        ty = FrameType::Error;
+                        refusal
+                    }
+                    Err(error) => {
+                        ty = FrameType::Error;
+                        json!({"code":"fixture_failed","message":error.to_string()})
+                    }
+                }
             } else if id == "conformance-routing" {
                 let params = &body["params"];
                 match body["method"].as_str() {

@@ -137,6 +137,7 @@ fn pi_describe_lists_exactly_the_head_groups() {
     expected.push(groups::BLOCK_ORDER.to_owned());
     expected.push(groups::REPLY_METHOD.to_owned());
     expected.push("stopped_reply".to_owned());
+    expected.push("answer_check".to_owned());
     // Declared at run time, while the fork-effort list names a model on Pi.
     expected.push("fork_effort".to_owned());
     expected.push(groups::SERVES.to_owned());

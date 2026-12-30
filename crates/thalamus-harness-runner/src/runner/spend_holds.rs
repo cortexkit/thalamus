@@ -4,6 +4,15 @@ use std::time::Duration;
 
 #[cfg(test)]
 mod card_tests;
+
+#[cfg(feature = "runner-crash-hooks")]
+pub(super) fn card_withdrawal_crash_cut() {
+    // Cancel and the withdrawal worker can both reach this boundary. Neither
+    // can continue while the other is recording the armed crash point.
+    static CUT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _cut = CUT.lock().unwrap_or_else(|p| p.into_inner());
+    super::crash_hook::reached("CardWithdrawalAfterTerminal");
+}
 #[cfg(test)]
 mod tests;
 
@@ -271,6 +280,10 @@ pub(super) async fn withdraw_once(
         let wait = (work.due_ms - now).min(crate::routing::WALL_CLOCK_LOOK_MS);
         return Ok(Some(Duration::from_millis(wait)));
     }
+    // The terminal write and its cleanup obligation are durable here, but
+    // the budget owner has not received the withdrawal.
+    #[cfg(feature = "runner-crash-hooks")]
+    card_withdrawal_crash_cut();
     let answered = relay
         .withdraw_card(work.scope.as_ref(), &work.owner, &work.request_id)
         .await;

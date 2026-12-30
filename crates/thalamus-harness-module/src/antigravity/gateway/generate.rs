@@ -233,6 +233,10 @@ async fn answer(
             "a message waits to go in before this request",
         ));
     }
+    if class == RequestClass::Planner {
+        deps.render.hold_before_restart(session).await;
+        check_live(registration)?;
+    }
     // Everything about the step follows its model: what it can read, its account and limits.
     let mut model = models_of(state, session, class).await?;
     loop {
@@ -397,10 +401,21 @@ async fn exchange(
     let mut tried = false;
     let mut recorded = false;
     let mut reread_receipt = false;
+    let mut account_already_sent = false;
     // The renderer caps what it reports exactly when the chat has a compaction provider.
     let mut keeping = Keeping::new(managed);
     loop {
         check_live(registration)?;
+        if account_already_sent && !deps.routing.may_reuse(session, PROVIDER, &account) {
+            account = choose(state, registration, session, &mut run).await?;
+            if class == RequestClass::Planner {
+                limit_output(state, session, &mut body).await?;
+            }
+            receipt = self::receipt(state, &account, ReceiptRead::Current)
+                .await
+                .map_err(|refusal| end_lost(registration, &mut run, class, refusal))?;
+            refreshed = false;
+        }
         let admission_id = if class == RequestClass::Planner {
             deps.spend.check(session, &digest, &account).await?
         } else {
@@ -409,6 +424,7 @@ async fn exchange(
         check_live(registration)?;
         let mut attempt = Attempt::new(deps.payer.clone(), session, &account, class, admission_id);
         let started_at_ms = crate::now().0;
+        account_already_sent = true;
         if class == RequestClass::Planner {
             keeping.sending(state, session, started_at_ms);
         }
@@ -563,7 +579,20 @@ async fn exchange(
             };
             let mut kept = keeping.answering();
             let mut ending = Ending::new(registration, class);
+            let mut answer_check = rendered.answer_check_users.clone().map(|users| {
+                (
+                    deps.payer.clone(),
+                    session.session_ref.clone(),
+                    session.run.run_id.clone(),
+                    users,
+                )
+            });
             let observe = move |value: &Value, finish| {
+                if let Some(response) = value["responseId"].as_str() {
+                    if let Some((payer, reference, run, users)) = answer_check.take() {
+                        payer.answer_check_reply(&reference, &run, response, users);
+                    }
+                }
                 ending.observe(value, finish);
                 attempt.observe(value, finish);
                 if let Some(kept) = &mut kept {
@@ -611,6 +640,7 @@ async fn exchange(
                     .await
                     .map_err(|refusal| end_lost(registration, &mut run, class, refusal))?;
                 refreshed = false;
+                account_already_sent = false;
                 run.on.tries = 0;
             }
             Outcome::TransientBackoff | Outcome::Unavailable => {
@@ -656,6 +686,18 @@ async fn exchange(
                     Some(status.as_u16().into()),
                 )
                 .await?;
+                if limited && deps.routing.decision_in_force(session) {
+                    run.on.limited(status, None);
+                    account = choose(state, registration, session, &mut run).await?;
+                    if class == RequestClass::Planner {
+                        limit_output(state, session, &mut body).await?;
+                    }
+                    receipt = self::receipt(state, &account, ReceiptRead::Current)
+                        .await
+                        .map_err(|refusal| end_lost(registration, &mut run, class, refusal))?;
+                    refreshed = false;
+                    account_already_sent = false;
+                }
             }
             Outcome::SignedOut { condition, reason } => {
                 let refusal = Refusal::new(
@@ -684,6 +726,36 @@ async fn exchange(
                 )
                 .await;
                 return Err(refusal);
+            }
+            Outcome::Unauthorized if deps.routing.decision_in_force(session) => {
+                deps.routing
+                    .report(
+                        session,
+                        &account,
+                        &run.on.request_id(&session.run.run_id),
+                        AccountReport::SignedOut,
+                        times,
+                    )
+                    .await;
+                report_terminal_vault(
+                    state,
+                    receipt,
+                    VaultReport::AuthFailure {
+                        status: status.as_u16(),
+                    },
+                )
+                .await;
+                run.on.limited(status, None);
+                account = choose(state, registration, session, &mut run).await?;
+                if class == RequestClass::Planner {
+                    limit_output(state, session, &mut body).await?;
+                }
+                receipt = self::receipt(state, &account, ReceiptRead::Current)
+                    .await
+                    .map_err(|refusal| end_lost(registration, &mut run, class, refusal))?;
+                refreshed = false;
+                account_already_sent = false;
+                run.on.tries = 0;
             }
             Outcome::Unauthorized if !refreshed => {
                 check_live(registration)?;
@@ -892,7 +964,10 @@ async fn choose(
     run: &mut RunAccount,
 ) -> Result<Account, Refusal> {
     if let Some(account) = &run.on.choice {
-        return Ok(account.clone());
+        if state.deps.routing.may_reuse(session, PROVIDER, account) {
+            return Ok(account.clone());
+        }
+        run.on.choice = None;
     }
     let request_id = run.on.request_id(&session.run.run_id);
     let routing = &state.deps.routing;
@@ -908,6 +983,14 @@ async fn choose(
                 .account_after_limit(session, PROVIDER, &request_id, &limit.refused)
                 .await
                 .ok_or_else(|| {
+                    if let Some(error) = routing.decision_refusal(session) {
+                        return Refusal::new(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "account_unavailable",
+                            error.message.clone(),
+                        )
+                        .ending_run(error);
+                    }
                     Refusal::new(
                         limit.status,
                         "ACCOUNT_LIMIT_EXHAUSTED",

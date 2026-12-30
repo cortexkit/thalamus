@@ -411,6 +411,43 @@ mod tests {
         assert_eq!(calls[0]["exhausted"], original["exhausted"]);
     }
 
+    /// Routing refuses to go on for other names than those of the admission. The run ends with
+    /// the reason it had, also after Routing had offered another key.
+    #[tokio::test]
+    async fn prepaid_refusal_for_another_payer_ends_with_the_billing_reason() {
+        let fake = router();
+        let relay = Relay::open(fake.clone(), scratch_store("prepaid-payer"), None).unwrap();
+        let proof = attempt(&relay).await;
+        let candidates = json!({"accounts":[{"account_id":"b","credential_id":"b-key"}]});
+        *fake.answer.lock().unwrap() =
+            Ok(json!({"kind":"refuse","routing_code":"unknown_decision",
+            "detail":"the refused credential is not a known pay-per-use key"}));
+        let ended = relay
+            .continue_account(
+                "chat",
+                "run",
+                "deepseek",
+                "m",
+                Some(&candidates),
+                false,
+                None,
+                None,
+                Continuation {
+                    after: Some("first"),
+                    exhausted: Some(&proof),
+                    billing_request: Some("second"),
+                },
+                false,
+                tokio::time::Instant::now() + TIMEOUT,
+                || 120,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ended.admission, Admission::Unavailable(BILLING_EXHAUSTED));
+        assert_eq!(ended.billing_hold_until, None);
+        assert_eq!(fake.account_requests().len(), 2);
+    }
+
     #[tokio::test]
     async fn prepaid_offer_uses_the_same_admission_and_a_distinct_key() {
         let fake = router();

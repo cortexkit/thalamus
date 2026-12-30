@@ -340,6 +340,29 @@ KIT_HOST=claude-code KIT_CASES=run_result_completed_final_text,notices_stored_ou
 
 ## Capabilities and crash cuts
 
+For `card_withdrawal_*`, the private budget peer records the runner's actual
+verdict, withdrawal and release calls. A blocked answer does not block the
+other calls. The restart case stops the runner after the terminal write and
+before it asks to withdraw the card. The peer stays up across the restart.
+The kit runs these cases only when the runner declares `card_withdrawal`.
+The shipping runner does not declare it pending verification on every host.
+Pi's sign-in stand-in refuses inside its provider stream before it delegates to
+the SDK. An error in `before_provider_request` would not stop a request. To trace
+`card_withdrawal_routing` case on OpenCode 2, set `KIT_TRACE_WITHDRAWAL_AUTH=1`.
+The loopback peer logs the
+request kind and body digest, not the prompt or the body.
+
+The routed withdrawal case needs a sign-in method in `role.describe` before
+the kit will exercise `route.account_release`. Only for that case, the adapter
+adds its loopback method to the answer it gives the kit. The module's answer
+is unchanged. This tests taking back a routed card, not the `routed_accounts`
+group.
+
+```sh
+KIT_CASES=card_withdrawal_budget,card_withdrawal_routing,card_withdrawal_retry,card_withdrawal_restart,card_withdrawal_late_yes,card_withdrawal_next_run,card_withdrawal_interrupt \
+  probes/harness-llm-runner-conformance/filtered-kit.sh
+```
+
 The kit's capabilities are derived from the groups in the module's `role.describe`
 for the selected host,
 so the rig never declares a group the runner does not serve. The rig adds the fixture capabilities it implements (`HoldToolCalls`,
@@ -549,7 +572,7 @@ OpenCode or daemon:
 
 ## Status
 
-This probe uses conformance kit 0.19.120, pinned in `Cargo.toml`. Run the kit against
+This probe uses conformance kit 0.19.121, pinned in `Cargo.toml`. Run the kit against
 the specific host being reported before quoting a result.
 
 The probe leaves `ZeroDrainStop` undeclared on all three hosts. A zero-budget
