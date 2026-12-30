@@ -607,7 +607,10 @@ pub struct ProviderReply {
 }
 
 const DISPLAY_KEY: &str = "cortexkit/harness-display";
-const DISPLAY_LIMIT: usize = 256 * 1024;
+/// The members of a display value that a person's app takes, each with the most bytes it may
+/// have: what its tool row shows, and the result as data for a script of the model.
+const DETAILS: (&str, usize) = ("details", 256 * 1024);
+const STRUCTURED: (&str, usize) = ("structured", 1024 * 1024);
 
 /// Take the reserved display member before validating, cutting or saving the result.
 fn take_display(body: &mut Value) -> Option<Value> {
@@ -628,6 +631,27 @@ fn take_display(body: &mut Value) -> Option<Value> {
     direct
 }
 
+/// The known members of `display` that are well formed and within their limit.
+fn display_parts(mut display: Value) -> Option<Value> {
+    let mut parts = serde_json::Map::new();
+    for (name, limit) in [DETAILS, STRUCTURED] {
+        let Some(part) = display.get_mut(name).map(Value::take) else {
+            continue;
+        };
+        let well_formed = if name == DETAILS.0 {
+            part.is_object()
+        } else {
+            !part.is_null()
+        };
+        if well_formed && serde_json::to_vec(&part).is_ok_and(|bytes| bytes.len() <= limit) {
+            parts.insert(name.into(), part);
+        } else {
+            tracing::debug!(target: "native_tools", member = name, "ignored malformed or oversized tool display data");
+        }
+    }
+    (!parts.is_empty()).then_some(Value::Object(parts))
+}
+
 impl ProviderReply {
     pub fn new(body: Value) -> Self {
         Self::from_route(body, false)
@@ -635,19 +659,10 @@ impl ProviderReply {
 
     pub(super) fn from_route(mut body: Value, accepts_display: bool) -> Self {
         let display = take_display(&mut body);
-        let display = if let (true, Some(display)) = (accepts_display, display) {
-            if display["details"].is_object()
-                && serde_json::to_vec(&display).is_ok_and(|bytes| bytes.len() <= DISPLAY_LIMIT)
-            {
-                Some(display["details"].clone())
-            } else {
-                tracing::debug!(target: "native_tools", "ignored malformed or oversized tool display data");
-                None
-            }
-        } else {
-            None
-        };
-        Self { body, display }
+        Self {
+            body,
+            display: display.filter(|_| accepts_display).and_then(display_parts),
+        }
     }
 
     /// The reply taken out of the `result` a relay may have wrapped it in, for a fork's call

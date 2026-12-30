@@ -7,6 +7,7 @@
 // the file and counts from the next start.
 import { argumentCheck, loadPiSchema } from "../head/arguments.ts";
 import type { PiSchema } from "../head/arguments.ts";
+import type { PiToolResult } from "../head/tools.ts";
 import { callKey, deadline, outcomeResult, parameters, piResult, TOOL_OUTCOME_UNKNOWN } from "../head/tools.ts";
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "../host.ts";
 import { failure } from "../shim/deadline.ts";
@@ -39,6 +40,15 @@ export type OwnToolsOptions = {
   now?: () => number;
   onError?: (error: unknown) => void;
 };
+
+// The result as data, for a script of the model in Pi's Code Mode. A picture comes without its
+// bytes, because the result's image already has them.
+function structured(value: unknown, content: PiToolResult["content"]) {
+  const record = asRecord(value);
+  if (record?.type !== "image" || record.data !== undefined) return value as PiToolResult["structuredContent"];
+  const image = content.find((part) => part.type === "image");
+  return image === undefined ? undefined : { ...record, data: image.data } as PiToolResult["structuredContent"];
+}
 
 export function createOwnTools({ call, kept, settled = () => {}, incomplete = () => {}, outdated = () => {}, loadSchema = loadPiSchema, now = () => performance.now(), onError = () => {} }: OwnToolsOptions) {
   // Offers the tools and answers their names. Pi waits for this before it takes a prompt.
@@ -77,6 +87,7 @@ export function createOwnTools({ call, kept, settled = () => {}, incomplete = ()
         name, label: name, description: tool.description ?? "",
         parameters: input as ToolDefinition["parameters"],
         ...(schema === undefined ? {} : { prepareArguments: argumentCheck(name, input, () => schema) as ToolDefinition["prepareArguments"] }),
+        ...(tool.output_schema === undefined ? {} : { outputSchema: tool.output_schema as ToolDefinition["outputSchema"] }),
         ...toolRow(name),
         execute: (id, params, signal, _onUpdate, ctx) => execute(tool, id, params, signal, ctx),
       });
@@ -103,7 +114,12 @@ export function createOwnTools({ call, kept, settled = () => {}, incomplete = ()
       if (reply.accepted === false) throw failure(reply.reason ?? "tool_refused");
       const result = outcomeResult(reply.result, false, undefined);
       const details = asRecord(reply.details);
-      return details === undefined ? result : { ...result, details: { [DISPLAY]: details } };
+      const data = structured(reply.structured, result.content);
+      return {
+        ...result,
+        ...(details === undefined ? {} : { details: { [DISPLAY]: details } }),
+        ...(data === undefined ? {} : { structuredContent: data }),
+      };
     } finally {
       settled(session, waits);
     }

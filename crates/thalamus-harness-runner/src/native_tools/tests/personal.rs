@@ -153,21 +153,32 @@ async fn personal_pi_alone_requests_and_collects_live_display_without_changing_m
                 allowed
             );
             let body = json!({"content":[{"type":"text","text":"model text"}]});
-            let details = json!({"diff":"display only"});
+            let details = json!({"details":{"diff":"display only"}});
+            let both = json!({"details":{"diff":"display only"},"structured":"one line"});
+            let long = |bytes: usize| "x".repeat(bytes);
             let cases = [
-                (None, false, false),
+                (None, None, false),
                 (
-                    Some(json!({"details":details,"future_ui_field":true})),
-                    allowed,
+                    Some(json!({"details":{"diff":"display only"},"future_ui_field":true})),
+                    Some(details.clone()),
                     false,
                 ),
-                (Some(json!({"details":"not an object"})), false, false),
+                (Some(both.clone()), Some(both.clone()), false),
+                (Some(json!({"details":"not an object"})), None, false),
+                (Some(json!({"structured":null})), None, false),
+                // Each member has a limit of its own, and one too long doesn't take the
+                // other with it.
                 (
-                    Some(json!({"details":{"text":"é".repeat(128 * 1024)}})),
-                    false,
+                    Some(json!({"details":{"text":long(256 * 1024)},"structured":["row"]})),
+                    Some(json!({"structured":["row"]})),
                     false,
                 ),
-                (Some(json!({"details":details})), false, true),
+                (
+                    Some(json!({"details":{"diff":"display only"},"structured":long(1024 * 1024)})),
+                    Some(details),
+                    false,
+                ),
+                (Some(both), None, true),
             ];
             let hooks = ResultHooks::default();
             let policy = Policy::current(Format::V1);
@@ -178,7 +189,7 @@ async fn personal_pi_alone_requests_and_collects_live_display_without_changing_m
                 .await;
             let expected_record = standard.recorded();
             let expected_model = standard.for_model();
-            for (display, carried, withheld) in cases {
+            for (display, expected, withheld) in cases {
                 let route = opened.route.clone();
                 let tool = tokio::spawn(async move {
                     route
@@ -210,7 +221,7 @@ async fn personal_pi_alone_requests_and_collects_live_display_without_changing_m
                     .unwrap()
                     .settle(&hooks, ResultKind::Result)
                     .await;
-                assert_eq!(intake.display.as_ref(), carried.then_some(&details));
+                assert_eq!(intake.display, expected.filter(|_| allowed));
                 if withheld {
                     assert_eq!(
                         intake.recorded()["result"]["errorCode"],

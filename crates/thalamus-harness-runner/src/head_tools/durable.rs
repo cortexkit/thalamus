@@ -182,7 +182,7 @@ pub(super) struct KeyedEntry {
     /// The call it is, so a request naming its key for another call is refused.
     fingerprint: Fingerprint,
     cancelled: Arc<Mutex<bool>>,
-    /// Only the first live host reply takes this, never a read of the record.
+    /// The members to add to the first live host reply, and never to a read of the record.
     display: Option<Value>,
     /// A window can close while the call is still settling.
     display_closed: bool,
@@ -1169,8 +1169,10 @@ impl HeadTools {
                 .get_mut(map_key)
                 .filter(|entry| entry.answer.same_channel(&answer))
                 .and_then(|entry| entry.display.take());
-            if let Some(display) = display {
-                reply["details"] = display;
+            if let Some(Value::Object(parts)) = display {
+                for (name, part) in parts {
+                    reply[name] = part;
+                }
             }
         }
         settled.map_or(Settled::Ended, Settled::Answer)

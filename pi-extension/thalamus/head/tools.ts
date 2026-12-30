@@ -15,7 +15,7 @@ import type { ConfirmAnswer, PlanTool, SurfaceAnswer, ToolOutcome } from "../wir
 // belong to, and whether it is a change offered for install that isn't confirmed yet.
 type Surface = { generation: number; tools: PlanTool[]; system_text: unknown; install: boolean };
 // A tool result as Pi takes it from a tool's `execute`.
-type PiToolResult = Awaited<ReturnType<ToolDefinition["execute"]>>;
+export type PiToolResult = Awaited<ReturnType<ToolDefinition["execute"]>>;
 // A tool a request declares, as Pi carries it on a system message.
 type DeclaredTool = { name: string; parameters?: unknown };
 

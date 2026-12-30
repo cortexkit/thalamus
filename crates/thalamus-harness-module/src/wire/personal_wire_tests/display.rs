@@ -30,14 +30,14 @@ async fn personal_pi_tool_display_only_accompanies_the_live_answer() {
             _ if body["name"] == "tool.catalog" => {
                 json!({"generation":"display-fixture","catalog_digest":"display-fixture",
                 "tools":[{"name":"read","description":"Read a note","semantics":1,"schema_digest":"a".repeat(64),
-                    "capabilities":["code.read/v1"],"input_schema":{"type":"object"}}]})
+                    "capabilities":["code.read/v1"],"input_schema":{"type":"object"},
+                    "_meta":{"cortexkit/harness-display":{"output_schema":{"type":"string"}}}}]})
             }
             _ if body["name"] == "read" => {
                 let mut reply =
                     json!({"content":[{"type":"text","text":"model sees the same text"}]});
                 if body["arguments"]["display"] == true {
-                    reply["_meta"] =
-                        json!({"cortexkit/harness-display":{"details":{"path":"display-only"}}});
+                    reply["_meta"] = json!({"cortexkit/harness-display":{"details":{"path":"display-only"},"structured":"script-only"}});
                 }
                 reply
             }
@@ -73,6 +73,14 @@ async fn personal_pi_tool_display_only_accompanies_the_live_answer() {
     let (ty, answer) = daemon.ask(7, chat("personal.open")).await;
     assert_eq!(ty, FrameType::Response, "{answer}");
 
+    let tools = json!({"method":"personal.exchange","params":{"path":"/own/tools","body":{}}});
+    let (_, offered) = daemon.ask(7, tools).await;
+    assert_eq!(
+        offered["result"]["tools"][0]["output_schema"],
+        json!({"type":"string"}),
+        "{offered}"
+    );
+
     let mut results = Vec::new();
     for (key, display) in [("plain", false), ("display", true)] {
         let execute = json!({"method":"personal.exchange","params":{"path":"/own/tools/execute","body":{
@@ -97,10 +105,15 @@ async fn personal_pi_tool_display_only_accompanies_the_live_answer() {
             answer["result"].get("details"),
             display.then(|| json!({"path":"display-only"})).as_ref()
         );
+        assert_eq!(
+            answer["result"].get("structured"),
+            display.then(|| json!("script-only")).as_ref()
+        );
         results.push(answer["result"]["result"].clone());
         for request in [execute, wait] {
             let (_, replay) = daemon.ask(7, request).await;
             assert!(replay["result"].get("details").is_none(), "{replay}");
+            assert!(replay["result"].get("structured").is_none(), "{replay}");
             assert_eq!(replay["result"]["result"], answer["result"]["result"]);
         }
     }
@@ -115,7 +128,7 @@ async fn personal_pi_tool_display_only_accompanies_the_live_answer() {
         .unwrap()
     };
     assert_eq!(read("plain"), read("display"));
-    assert!(!read("display").contains("display-only"));
+    assert!(!read("display").contains("-only"));
     drop(db);
     daemon.end().await;
 }

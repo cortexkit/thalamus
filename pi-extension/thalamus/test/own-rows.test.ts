@@ -147,6 +147,38 @@ test("personal Pi adds only details to an execute or wait result, never to its m
   }
 });
 
+test("a script of the model gets a tool's result as data, and a picture with its bytes", async () => {
+  const ctx = { sessionManager: { getSessionId: () => "session" } } as Parameters<ToolDefinition["execute"]>[4];
+  const image = { type: "image", data: "aGk=", mimeType: "image/png" } as const;
+  const answers = [
+    { content: [{ type: "text", text: "2 lines" }], structured: { output: "a\nb", exit_code: 0 }, expected: { output: "a\nb", exit_code: 0 } },
+    { content: [{ type: "text", text: "words" }], structured: "words", expected: "words" },
+    { content: [{ type: "text", text: "a picture" }, image], structured: { type: "image", mimeType: "image/png", note: "a picture" }, expected: { type: "image", mimeType: "image/png", note: "a picture", data: "aGk=" } },
+    { content: [{ type: "text", text: "no picture came" }], structured: { type: "image", mimeType: "image/png" }, expected: undefined },
+    { content: [{ type: "text", text: "no data" }], structured: undefined, expected: undefined },
+  ];
+  for (const { content, structured, expected } of answers) {
+    const reply = { result: { outcome: "completed", result: { content } }, structured } as unknown as OwnToolReply;
+    const result = await (await register(() => reply)).get("read")!.execute("call", {}, undefined, undefined, ctx);
+    assert.deepEqual(result.structuredContent, expected);
+    assert.equal(Object.hasOwn(result, "structuredContent"), expected !== undefined);
+    assert.deepEqual(result.content, content);
+  }
+});
+
+test("Pi learns the shape of that data only from a tool that names one", async () => {
+  const schema = { type: "object", properties: { output: { type: "string" } } };
+  const seen = new Map<string, ToolDefinition>();
+  const tools = createOwnTools({
+    call: (async () => ({ tools: [] })) as unknown as OwnCall,
+    kept: { read: async () => [{ name: "bash", output_schema: schema }, { name: "edit" }], write: async () => {} },
+    loadSchema: async () => { throw new Error("no validator"); },
+  });
+  await tools.start({ registerTool: (definition) => { seen.set(definition.name, definition as ToolDefinition); } });
+  assert.deepEqual(seen.get("bash")!.outputSchema, schema);
+  assert.equal(Object.hasOwn(seen.get("edit")!, "outputSchema"), false);
+});
+
 test("personal Pi appends the same view row and bytes with or without display details", () => {
   const message = { role: "toolResult", content: [{ type: "text", text: "same text" }] } as const;
   const plain = { id: "result", entry: { type: "message", message } };

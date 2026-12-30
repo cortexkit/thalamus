@@ -246,6 +246,11 @@ fn display_tool(row: &Value, only: Option<&str>) -> Value {
     if let Some(kind) = stands_in {
         tool.insert("stands_in".into(), json!(kind));
     }
+    // Only Pi's route asks for it (`harness-display/v1`), so OpenCode's tools have none.
+    let output = &row["_meta"]["cortexkit/harness-display"]["output_schema"];
+    if output.is_object() {
+        tool.insert("output_schema".into(), output.clone());
+    }
     if let Some(only) = only {
         tool.insert("only".into(), json!(only));
     }
@@ -264,7 +269,8 @@ mod tests {
                 (
                     "aft".into(),
                     vec![
-                        json!({"name":"read", "description":"Keep  this text.", "input_schema":{"type":"object","properties":{"path":{"type":"string"}}}, "capabilities":["aft:stands_in.read/v1"]}),
+                        json!({"name":"read", "description":"Keep  this text.", "input_schema":{"type":"object","properties":{"path":{"type":"string"}}}, "capabilities":["aft:stands_in.read/v1"],
+                            "_meta":{"cortexkit/harness-display":{"output_schema":{"type":"string"}}}}),
                     ],
                 ),
                 (
@@ -290,7 +296,7 @@ mod tests {
             actual,
             json!({
                 "tools":[
-                    {"name":"read","description":"Keep  this text.","input_schema":{"type":"object","properties":{"path":{"type":"string"}}},"stands_in":"read"},
+                    {"name":"read","description":"Keep  this text.","input_schema":{"type":"object","properties":{"path":{"type":"string"}}},"stands_in":"read","output_schema":{"type":"string"}},
                     {"name":"subagent_tool","only":"subagent"},
                     {"name":"ctx_reduce","description":"Keep a note.","only":"chat"},
                 ],
