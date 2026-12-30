@@ -1527,9 +1527,11 @@ older call described above.
 
 The module seals in the background and needs the session-storage key from the vault. If the
 key is unavailable, a move can copy the whole chat only if the harness still holds it all.
-Below 5 GiB free on the archive disk, sealing pauses and health names the cause. A freeze
-that needs another sealed page or would fall back to a full copy refuses with
-`sealed_history_unavailable` and reason `not_enough_space`. Free space and retry.
+Below 5 GiB free on the archive disk, sealing in the background pauses and health names the
+cause. A move that somebody asked for still seals its own chat, down to 512 MiB free. Below that,
+a freeze that needs another sealed page or would fall back to a full copy refuses with
+`sealed_history_unavailable`, reason `not_enough_space` and the sizes in `free_bytes` and
+`needed_bytes`. Free space and retry.
 
 A chat can go from OpenCode 2 to Claude Code and back, and from either to Antigravity. From
 Antigravity it can go to OpenCode 2 or Claude Code, and from Pi to any of the three. Out of

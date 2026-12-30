@@ -174,11 +174,21 @@ fn cannot_seal(reason: &str) -> Refusal {
 
 const NOT_ENOUGH_SPACE: &str = "not_enough_space";
 
-fn not_enough_space() -> Refusal {
-    refusal(
+fn not_enough_space(free: u64) -> Refusal {
+    let needed = crate::runner::closed::files::MOVE_SPACE_FLOOR;
+    let mut refused = refusal(
         SealedHistoryRefusal::sealed_history_unavailable(NOT_ENOUGH_SPACE),
-        crate::runner::closed::files::LOW_SPACE,
-    )
+        &format!(
+            "the disk has {} MiB free, and moving this chat needs {} MiB",
+            free >> 20,
+            needed >> 20
+        ),
+    );
+    if let Some(detail) = &mut refused.detail {
+        detail["free_bytes"] = json!(free);
+        detail["needed_bytes"] = json!(needed);
+    }
+    refused
 }
 
 /// Decode one strict request. The refusal names the member when serde does.
@@ -431,10 +441,11 @@ impl Runner {
         serde_json::to_value(outcome?).map_err(unavailable)
     }
 
-    /// Take the view that waits for the session's next model request, which a chat about to
-    /// switch may never send: the switch is to leave behind what the view has summarized. A
-    /// turn that is going takes it at its own next request.
-    async fn apply_accepted_view(
+    /// Do what waits for the session's next model request, which a chat about to switch may
+    /// never send: the compaction provider's Setup in this process, and the view that it has
+    /// handed over, since the switch is to leave behind what the view has summarized. A turn
+    /// that is going does both at its own next request.
+    async fn catch_up_with_provider(
         &self,
         reference: &str,
         session: &SessionRecord,
@@ -443,12 +454,6 @@ impl Runner {
         let Some(compaction) = self.compaction() else {
             return Ok(());
         };
-        let waits = compaction
-            .sessions
-            .views(reference)
-            .map_err(unavailable)?
-            .pending
-            .is_some();
         let busy = || {
             self.store.read(reference, |tx| {
                 // This move's own hold doesn't make the chat busy; another move's does.
@@ -458,8 +463,26 @@ impl Runner {
                 self.freeze_blocker(tx.tx, reference, cut, Waiting::MayStay)
             })
         };
-        if !waits || busy()?.is_some() {
+        let waits = || {
+            let views = compaction.sessions.views(reference);
+            Ok::<_, Refusal>(views.map_err(unavailable)?.pending.is_some())
+        };
+        let unread = !compaction.sessions.set_up_here(reference)
+            && self.store.cuts.gate.check(reference).is_ok();
+        if !(unread || waits()?) || busy()?.is_some() {
             return Ok(());
+        }
+        // Before the switch, the provider compares its own message ids with those of the move's
+        // list. It can still hold ids that an earlier version gave to answers with the same
+        // words, until a Setup makes it read the messages again.
+        if unread {
+            if let Err(refusal) = self.compaction_notice_pass(reference, true).await {
+                tracing::warn!(target: "harness_move", session = reference, code = %refusal.code,
+                    "the compaction provider couldn't read a chat about to switch again");
+            }
+            if !waits()? {
+                return Ok(());
+            }
         }
         let Some(facts) = self.compaction_facts(session).await? else {
             return Ok(());
@@ -506,7 +529,7 @@ impl Runner {
         }
         // Also while the move holds the session: the summary may be made after a first freeze.
         if request.sealed.is_some() {
-            self.apply_accepted_view(reference, &session, &request.move_id)
+            self.catch_up_with_provider(reference, &session, &request.move_id)
                 .await?;
         }
         if !self.held_by_move(reference, &request.move_id)? && request.sealed.is_some() {
@@ -516,7 +539,7 @@ impl Runner {
                     answer.sealing = Some(SealingProgress::new(done, total));
                     return Ok(answer);
                 }
-                ForMove::LowSpace => return Err(not_enough_space()),
+                ForMove::LowSpace { free } => return Err(not_enough_space(free)),
                 ForMove::Unable(_) if !depends => self.check_copy_space()?,
                 _ => {}
             }
@@ -548,7 +571,7 @@ impl Runner {
             Some(sealed) => match self.sealed_for_move(reference).await? {
                 // The last turn moved the border on.
                 ForMove::Behind { .. } => return self.not_idle(reference, &session),
-                ForMove::LowSpace => return Err(not_enough_space()),
+                ForMove::LowSpace { free } => return Err(not_enough_space(free)),
                 ForMove::Unable(reason) if depends => return Err(cannot_seal(reason)),
                 ForMove::Unable(_) => {
                     self.check_copy_space()?;
@@ -627,8 +650,8 @@ impl Runner {
 
     fn check_copy_space(&self) -> Result<(), Refusal> {
         if let Some(files) = self.closed_files() {
-            if !files.space_for_sealing().map_err(unavailable)? {
-                return Err(not_enough_space());
+            if let Some(free) = files.lacks_space(true).map_err(unavailable)? {
+                return Err(not_enough_space(free));
             }
         }
         Ok(())

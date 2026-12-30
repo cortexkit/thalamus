@@ -78,15 +78,16 @@ pub(in crate::runner) fn closed(
         Wanted::Message(mid) => format!("message {mid}"),
         Wanted::Ordinal(_) => return Ok(()),
     };
-    Err(unreadable(border.ordinal, &named))
+    Err(unreadable(border, &named))
 }
 
 /// The refusal of a read that needs a message at or below the border at `through`.
-pub(in crate::runner) fn unreadable(through: u64, named: &str) -> Refusal {
+pub(in crate::runner) fn unreadable(through: &Border, named: &str) -> Refusal {
     Refusal::new(
         "sealed_part_unreadable",
         &format!(
-            "the chat's messages up to {through} are in sealed history, which this runner can't open yet: {named} isn't readable"
+            "the chat's messages up to {} are in sealed history, which this runner can't open yet: {named} isn't readable",
+            through.ordinal
         ),
         Some(json!({"through": through, "reason": "unsupported"})),
     )
@@ -101,7 +102,7 @@ pub(in crate::runner) fn undo_past(border: &Border) -> Refusal {
             "an undo reached message {} or earlier, which is in the chat's sealed history and can't be undone after a move",
             border.ordinal
         ),
-        Some(json!({"through": border.ordinal})),
+        Some(json!({"through": border})),
     )
 }
 
@@ -409,7 +410,7 @@ mod tests {
             assert_eq!(refusal.code, "sealed_part_unreadable", "{wanted:?}");
             assert_eq!(
                 refusal.detail,
-                Some(json!({"through": 900, "reason": "unsupported"}))
+                Some(json!({"through": border, "reason": "unsupported"}))
             );
             assert!(
                 !crate::runner::errors::is_retryable(&refusal.code),

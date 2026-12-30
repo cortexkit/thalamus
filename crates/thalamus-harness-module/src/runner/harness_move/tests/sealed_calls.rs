@@ -634,6 +634,20 @@ async fn freeze(
     until_idle(runner, owner, request).await
 }
 
+/// Give the chat the rig's one run, which starts as an OpenCode 2 chat's.
+fn begin_turn(rig: &Rig) {
+    rig.runner
+        .store
+        .write(&rig.key, |tx| {
+            tx.tx.execute(
+                "INSERT OR IGNORE INTO harness_runner_run(session_ref, run_id, seq, record, summary)
+                 SELECT ?1, run_id, seq, record, summary FROM harness_runner_run",
+                [&rig.key],
+            )
+        })
+        .unwrap();
+}
+
 /// The rig's chats keep their run open: its host never says that a turn ended.
 fn end_turn(runner: &Arc<Runner>, reference: &str) {
     if runner.store.cuts.gate.check(reference).is_err() {
@@ -1404,17 +1418,7 @@ async fn a_freeze_takes_the_view_that_waits_for_the_next_request() {
         assert_eq!(applied(&rig).await, before, "{shape:?}: no request came");
 
         let request = freeze_request("one", "one/freeze", to, None);
-        // The rig starts its one run as an OpenCode 2 chat.
-        rig.runner
-            .store
-            .write(&rig.key, |tx| {
-                tx.tx.execute(
-                    "INSERT OR IGNORE INTO harness_runner_run(session_ref, run_id, seq, record, summary)
-                     SELECT ?1, run_id, seq, record, summary FROM harness_runner_run",
-                    [&rig.key],
-                )
-            })
-            .unwrap();
+        begin_turn(&rig);
         let busy = call(&rig.runner, &owner, FREEZE, request).await.unwrap();
         assert_eq!(busy["idle"], false, "{shape:?}: {busy}");
         assert_eq!(applied(&rig).await, before, "{shape:?}: a turn is going");
@@ -1453,6 +1457,32 @@ async fn a_freeze_takes_the_view_that_waits_for_the_next_request() {
             "harness_move_package_gone",
             "{shape:?}"
         );
+    }
+}
+
+/// A chat that switches before its first request since the module started: the provider reads it
+/// again before it is held, because it may know messages by ids of an earlier version.
+#[tokio::test]
+async fn a_freeze_sets_the_provider_up_that_this_process_has_not_told_yet() {
+    for shape in [Shape::Opencode2, Shape::ClaudeCode] {
+        let (_world, rig) = usual(shape).await;
+        let to = match shape {
+            Shape::ClaudeCode => OPENCODE2,
+            _ => CLAUDE_CODE,
+        };
+        let owner = owner_of(&rig);
+        rig.mc.unrecorded.store(false, Ordering::SeqCst);
+        begin_turn(&rig);
+        let request = freeze_request("one", "one/freeze", to, None);
+        call(&rig.runner, &owner, FREEZE, request).await.unwrap();
+        let setups = || rig.mc.calls_to("compaction.setup").len();
+        assert_eq!(setups(), 0, "{shape:?}: a turn that is going sends its own");
+
+        freeze(&rig.runner, &owner, "one", to).await.unwrap();
+        assert_eq!(setups(), 1, "{shape:?}");
+        let again = freeze_request("one", "one/again", to, None);
+        until_idle(&rig.runner, &owner, again).await.unwrap();
+        assert_eq!(setups(), 1, "{shape:?}: once for this process");
     }
 }
 
@@ -1596,7 +1626,7 @@ async fn a_chat_that_cannot_be_sealed_moves_only_when_it_never_did() {
 
 #[tokio::test]
 async fn sealed_freeze_refuses_low_archive_space_before_holding_the_chat() {
-    const FLOOR: u64 = 5 * 1024 * 1024 * 1024;
+    const FLOOR: u64 = 512 * 1024 * 1024;
     let (mut world, mut rig) = usual(Shape::Opencode2).await;
     world.available_archive_bytes = Some(FLOOR - 1);
     rig.runner = world.runner();
@@ -1605,7 +1635,18 @@ async fn sealed_freeze_refuses_low_archive_space_before_holding_the_chat() {
         .await
         .unwrap_err();
     assert_eq!(refused.code, "sealed_history_unavailable");
-    assert_eq!(refused.detail, Some(json!({"reason": "not_enough_space"})));
+    assert_eq!(
+        refused.detail,
+        Some(json!({
+            "reason": "not_enough_space",
+            "free_bytes": FLOOR - 1,
+            "needed_bytes": FLOOR,
+        }))
+    );
+    assert_eq!(
+        refused.message,
+        "the disk has 511 MiB free, and moving this chat needs 512 MiB"
+    );
     rig.runner.check_move_intake(&rig.key).unwrap();
 
     let health = crate::health::Health::default();

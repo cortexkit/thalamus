@@ -323,7 +323,7 @@ async fn a_moved_chats_pages_run_across_the_border() {
             .await
             .unwrap_err();
         assert_eq!(refused.code, "sealed_history_not_requested");
-        assert_eq!(refused.detail.unwrap(), json!({"through": border.ordinal}));
+        assert_eq!(refused.detail.unwrap(), json!({"through": border}));
         let own = ask(&chat, history, json!({"from_ordinal": border.ordinal + 1}))
             .await
             .unwrap();
@@ -500,7 +500,7 @@ async fn an_unreadable_part_is_refused_by_name() {
     assert_eq!(refused.code, "sealed_part_unreadable");
     assert_eq!(
         refused.detail.unwrap(),
-        json!({"through": border.ordinal, "reason": "key_unavailable", "retryable": true})
+        json!({"through": border, "reason": "key_unavailable", "retryable": true})
     );
     chat.vault.0.store(false, Ordering::SeqCst);
     let row = rig

@@ -278,8 +278,9 @@ pub(in crate::runner) enum ForMove {
     Behind { done: u64, total: u64 },
     /// Nothing of the chat is closed yet: it moves whole.
     Nothing,
-    /// A page still needs to be written, or the whole chat would have to be copied.
-    LowSpace,
+    /// A page still needs to be written, or the whole chat would have to be copied, and only
+    /// `free` bytes are left.
+    LowSpace { free: u64 },
     /// The messages can't be sealed, for this contract reason.
     Unable(&'static str),
 }
@@ -395,7 +396,7 @@ impl Runner {
     pub fn sealed_history_space_warning(&self) -> Option<&'static str> {
         let files = self.closed_files()?;
         files.space_warning()?;
-        let _ = files.space_for_sealing();
+        let _ = files.lacks_space(false);
         files.space_warning()
     }
 
@@ -633,12 +634,12 @@ impl Runner {
         // Taken before the writer, so that a move finds the files at rest once it is given back.
         let turn = self.part_turn(&part.part).ok_or(Stop::Held)?;
         files.writing_key().await?;
-        require_space(files)?;
+        self.require_space(reference)?;
         let mut writer = files
             .writer(&part.part, part.first, part.tag_before)
             .await?;
         while end(&part) <= border {
-            require_space(files)?;
+            self.require_space(reference)?;
             let from = end(&part);
             let mut digests = HashMap::new();
             // Files that already reach further were sealed before a stop, and only have to be
@@ -654,7 +655,7 @@ impl Runner {
             }
             go_on(&turn)?;
             if writer.pending_step().is_some() {
-                require_space(files)?;
+                self.require_space(reference)?;
             }
             let (kept, sealed) = blocking(move || async move {
                 let sealed = match writer.pending_step() {
@@ -728,17 +729,17 @@ impl Runner {
             return Ok(ForMove::Unable(reasons::UNSUPPORTED));
         };
         let state = self.sealed_now(reference).await?;
-        let out_of_space = |state: &ForMove| -> Result<bool, Refusal> {
+        let out_of_space = |state: &ForMove| -> Result<Option<ForMove>, Refusal> {
             if !matches!(state, ForMove::Behind { .. }) {
-                return Ok(false);
+                return Ok(None);
             }
             files
-                .space_for_sealing()
-                .map(|enough| !enough)
+                .lacks_space(true)
+                .map(|free| free.map(|free| ForMove::LowSpace { free }))
                 .map_err(|why| Refusal::transient(&why.to_string()))
         };
-        if out_of_space(&state)? {
-            return Ok(ForMove::LowSpace);
+        if let Some(low) = out_of_space(&state)? {
+            return Ok(low);
         }
         if !matches!(state, ForMove::Behind { .. }) {
             return Ok(state);
@@ -752,8 +753,8 @@ impl Runner {
             let _ = tokio::time::timeout(ASKED, progress).await;
         }
         let state = self.sealed_now(reference).await?;
-        if out_of_space(&state)? {
-            return Ok(ForMove::LowSpace);
+        if let Some(low) = out_of_space(&state)? {
+            return Ok(low);
         }
         Ok(match (self.seals.unable(reference), state) {
             (Some(reason), ForMove::Behind { .. }) => ForMove::Unable(reason),
@@ -932,7 +933,7 @@ impl Runner {
             })?;
         let (first, tag_before) =
             border.map_or((1, 0), |border| (border.ordinal + 1, border.tag_checkpoint));
-        require_space(self.closed_files.get().ok_or(Stop::Changed)?)?;
+        self.require_space(reference)?;
         let name = format!("part_{}", uuid::Uuid::new_v4().simple());
         self.store
             .write(reference, |tx| {
@@ -997,7 +998,7 @@ impl Runner {
                 .await?;
             base = next;
             go_on(turn)?;
-            require_space(self.closed_files.get().ok_or(Stop::Changed)?)?;
+            self.require_space(&history.reference)?;
             let started = Instant::now();
             let (kept, written) = blocking(move || async move {
                 let messages = messages
@@ -1132,6 +1133,16 @@ impl Runner {
         Ok(())
     }
 
+    /// Stop when the disk lacks room. A chat whose change of harness waits may use more of it.
+    fn require_space(&self, reference: &str) -> Result<(), Stop> {
+        let files = self.closed_files.get().ok_or(Stop::Changed)?;
+        match files.lacks_space(self.seals.hurried(reference)) {
+            Ok(None) => Ok(()),
+            Ok(Some(_)) => Err(Stop::LowSpace),
+            Err(error) => Err(Stop::Later(error.to_string())),
+        }
+    }
+
     /// Wait while the chat runs a turn, unless its change of harness waits for the job.
     async fn wait_for_turn(&self, turn: &Turn, reference: &str) -> Result<(), Stop> {
         go_on(turn)?;
@@ -1161,14 +1172,6 @@ impl Runner {
 
 /// Stop when a move waits for the part's files. What is written so far stays: the next step
 /// goes on from there.
-fn require_space(files: &ClosedFiles) -> Result<(), Stop> {
-    match files.space_for_sealing() {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(Stop::LowSpace),
-        Err(error) => Err(Stop::Later(error.to_string())),
-    }
-}
-
 fn go_on(turn: &Turn) -> Result<(), Stop> {
     if turn.is_wanted() {
         Err(Stop::Held)

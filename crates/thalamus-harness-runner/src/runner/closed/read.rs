@@ -114,13 +114,13 @@ impl Runner {
         session_ref: &str,
         border: &SealedThrough,
     ) -> Result<Vec<SealedPart>, Refusal> {
-        let missing = |why: &str| refused(border.ordinal, "missing", why);
+        let missing = |why: &str| refused(border, "missing", why);
         let closed = self
             .store
             .read(session_ref, |tx| tx.closed_session())?
             .ok_or_else(|| missing("the chat's list of sealed parts is missing"))?;
         if let Some(why) = &closed.part.damaged {
-            return Err(refused(border.ordinal, "damaged", why));
+            return Err(refused(border, "damaged", why));
         }
         let mut parts = closed.earlier;
         let reached = parts.last().map_or(0, |part| part.through.ordinal);
@@ -177,7 +177,7 @@ impl Runner {
         session_ref: &str,
         border: &SealedThrough,
         ordinal: u64,
-    ) -> Result<(Arc<Reader>, u64, u64), Refusal> {
+    ) -> Result<(Arc<Reader>, u64, SealedThrough), Refusal> {
         let part = self
             .closed_parts(session_ref, border)?
             .into_iter()
@@ -187,7 +187,7 @@ impl Runner {
             self.closed_part_reader(Some(session_ref), &part, border)
                 .await?,
             part.first,
-            part.through.ordinal.min(border.ordinal),
+            end_of(&part, border).clone(),
         ))
     }
 
@@ -198,12 +198,12 @@ impl Runner {
         part: &SealedPart,
     ) -> Result<Option<(u64, (u64, String))>, Refusal> {
         let reader = self.closed_part_reader(None, part, &part.through).await?;
-        let (first, through) = (part.first, part.through.ordinal);
+        let (first, end) = (part.first, part.through.ordinal);
         let (first, last) = blocking(move || async move {
-            Ok((reader.rows(first, 1).await?, reader.rows(through, 1).await?))
+            Ok((reader.rows(first, 1).await?, reader.rows(end, 1).await?))
         })
         .await
-        .map_err(|error| unreadable(through, &error))?;
+        .map_err(|error| unreadable(&part.through, &error))?;
         Ok(first
             .first()
             .zip(last.into_iter().next())
@@ -221,7 +221,7 @@ impl Runner {
         part: &SealedPart,
         border: &SealedThrough,
     ) -> Result<Arc<Reader>, Refusal> {
-        let through = part.through.ordinal.min(border.ordinal);
+        let through = end_of(part, border);
         let files = self.closed_files().ok_or_else(|| {
             refused(
                 through,
@@ -299,13 +299,13 @@ impl Runner {
                 part_first.max((at + 1).saturating_sub(count))
             };
             let count = if forward {
-                count.min(through + 1 - at)
+                count.min(through.ordinal + 1 - at)
             } else {
                 at + 1 - from
             };
             let mut rows = blocking(move || async move { reader.rows(from, count as usize).await })
                 .await
-                .map_err(|error| unreadable(through, &error))?;
+                .map_err(|error| unreadable(&through, &error))?;
             if !forward {
                 rows.reverse();
             }
@@ -358,7 +358,7 @@ impl Runner {
             let (reader, _, through) = self.closed_reader(session_ref, border, next).await?;
             let rows = blocking(move || async move { reader.rows(next, 1).await })
                 .await
-                .map_err(|error| unreadable(through, &error))?;
+                .map_err(|error| unreadable(&through, &error))?;
             let run = rows.first().and_then(|row| row.closed.facts.get("run"));
             return Ok(run
                 .and_then(|run| run["run_id"].as_str())
@@ -384,7 +384,7 @@ impl Runner {
         (limit, cap): (usize, usize),
         form: Form<'_>,
     ) -> Result<ClosedRows, Refusal> {
-        let failed = |error: ArchiveError| unreadable(border.ordinal, &error);
+        let failed = |error: ArchiveError| unreadable(border, &error);
         let (rows, first, next) = self
             .closed_span(session_ref, border, span, (limit, cap), |row| {
                 if !row.closed.listed {
@@ -473,7 +473,7 @@ impl Runner {
                     .await
                 }
             }
-            .map_err(|error| unreadable(part.through.ordinal, &error))?
+            .map_err(|error| unreadable(end_of(&part, border), &error))?
             .filter(|row| row.closed.entry.ordinal <= border.ordinal);
             if found.is_some() {
                 return Ok(found);
@@ -501,7 +501,10 @@ impl Runner {
                 }
                 Ok(None)
             });
-            if let Some(mid) = found.await.map_err(|error| unreadable(through, &error))? {
+            if let Some(mid) = found
+                .await
+                .map_err(|error| unreadable(&part.through, &error))?
+            {
                 return Ok(Some(mid));
             }
         }
@@ -524,7 +527,7 @@ impl Runner {
                 .await?;
             let found = blocking(move || async move { reader.row_by_tag(tag).await })
                 .await
-                .map_err(|error| unreadable(part.through.ordinal, &error))?;
+                .map_err(|error| unreadable(end_of(&part, border), &error))?;
             return Ok(match found {
                 Numbered::Row(row) if row.closed.entry.ordinal > border.ordinal => {
                     Numbered::Nothing
@@ -549,7 +552,7 @@ impl Runner {
             let sha256 = sha256.to_owned();
             let found = blocking(move || async move { reader.medium(&sha256).await })
                 .await
-                .map_err(|error| unreadable(part.through.ordinal, &error))?
+                .map_err(|error| unreadable(end_of(&part, border), &error))?
                 .filter(|medium| medium.ordinal <= border.ordinal);
             if let Some(medium) = found {
                 return Ok(Some((medium.mime, medium.bytes)));
@@ -564,8 +567,17 @@ pub(in crate::runner) fn not_requested(border: &SealedThrough) -> Refusal {
     Refusal::new(
         "sealed_history_not_requested",
         "these messages are in the chat's sealed history; ask with include_sealed",
-        Some(json!({ "through": border.ordinal })),
+        Some(json!({ "through": border })),
     )
+}
+
+/// The last message of `part` that the chat's border leaves to it.
+fn end_of<'a>(part: &'a SealedPart, border: &'a SealedThrough) -> &'a SealedThrough {
+    if border.ordinal < part.through.ordinal {
+        border
+    } else {
+        &part.through
+    }
 }
 
 /// The row of `row` in a page with `row_shape: "broca"`. `None` when the message is too large for
@@ -592,18 +604,19 @@ fn displayed(row: ClosedRow, limits: Option<&Limits>) -> Result<Value, ArchiveEr
     Ok(json!(DisplayEntry::from_history(&history, shown)))
 }
 
-pub(in crate::runner) fn unreadable(through: u64, error: &ArchiveError) -> Refusal {
+pub(in crate::runner) fn unreadable(through: &SealedThrough, error: &ArchiveError) -> Refusal {
     let reason = error.reason();
-    tracing::warn!(target: "closed", through, reason, %error, "a chat's sealed messages can't be read");
+    tracing::warn!(target: "closed", through = through.ordinal, reason, %error, "a chat's sealed messages can't be read");
     refused(through, reason, &error.to_string())
 }
 
 /// `sealed_part_unreadable` for the part that ends at message `through`.
-fn refused(through: u64, reason: &str, why: &str) -> Refusal {
+fn refused(through: &SealedThrough, reason: &str, why: &str) -> Refusal {
     Refusal::new(
         "sealed_part_unreadable",
         &format!(
-            "the chat's messages up to {through} are in sealed history that can't be read: {why}"
+            "the chat's messages up to {} are in sealed history that can't be read: {why}",
+            through.ordinal
         ),
         Some(json!({
             "through": through,

@@ -856,7 +856,7 @@ fn assert_sealed(case: &str, border: &Border, answer: Result<Value, Refusal>) {
         "sealed_part_unreadable" => assert_eq!(detail["reason"], "missing", "{case}: {refusal:?}"),
         _ => panic!("{case}: {refusal:?}"),
     }
-    assert_eq!(detail["through"], border.ordinal, "{case}: {refusal:?}");
+    assert_eq!(detail["through"], json!(border), "{case}: {refusal:?}");
 }
 
 /// Record a call of the model as its lane does before the tool runs.
@@ -1288,7 +1288,7 @@ async fn harness_move_destination_refuses_an_undo_past_the_border() {
         undo(&rig, all).await;
         let refusal = rig.try_step(&system, &tools).await.unwrap_err();
         assert_eq!(refusal.code, "undo_past_sealed", "{refusal:?}");
-        assert_eq!(refusal.detail, Some(json!({"through": border.ordinal})));
+        assert_eq!(refusal.detail, Some(json!({"through": border})));
         for method in ["session.read", "session.history"] {
             assert_sealed(method, &border, read(&rig, method, json!({})).await);
         }

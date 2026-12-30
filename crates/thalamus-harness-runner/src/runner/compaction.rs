@@ -1668,7 +1668,7 @@ impl Runner {
         }
     }
 
-    async fn compaction_notice_pass(
+    pub(super) async fn compaction_notice_pass(
         &self,
         session_ref: &str,
         setup: bool,

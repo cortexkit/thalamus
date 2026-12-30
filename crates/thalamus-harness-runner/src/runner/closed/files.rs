@@ -31,7 +31,10 @@ pub(crate) fn arriving_root(data: &Path) -> PathBuf {
 const READERS: usize = 32;
 /// Of how many parts the format names are kept.
 const NAMED: usize = 1024;
+/// Sealing in the background, which prepares every chat, leaves this much of the disk free.
 const SPACE_FLOOR: u64 = 5 << 30;
+/// A change of harness that somebody waits for seals a single chat, so it may go down to this.
+pub(in crate::runner) const MOVE_SPACE_FLOOR: u64 = 512 << 20;
 pub(in crate::runner) const LOW_SPACE: &str = "the sealed history disk has less than 5 GiB free";
 
 /// The parts of closed history on this computer: this module's own, which it also writes, and
@@ -70,7 +73,9 @@ impl ClosedFiles {
         }
     }
 
-    pub(in crate::runner) fn space_for_sealing(&self) -> io::Result<bool> {
+    /// The free bytes when they are too few to seal more, `None` when there is room. `for_move`
+    /// says that a change of harness waits for it.
+    pub(in crate::runner) fn lacks_space(&self, for_move: bool) -> io::Result<Option<u64>> {
         let available = self.available_space()?;
         let low = available < SPACE_FLOOR;
         let was_low = self.low_space.swap(low, Ordering::Relaxed);
@@ -80,7 +85,12 @@ impl ClosedFiles {
         } else if !low && was_low {
             tracing::info!(target: "closed", "the sealed history disk has room again; sealing can go on");
         }
-        Ok(!low)
+        let floor = if for_move {
+            MOVE_SPACE_FLOOR
+        } else {
+            SPACE_FLOOR
+        };
+        Ok((available < floor).then_some(available))
     }
 
     fn available_space(&self) -> io::Result<u64> {

@@ -454,7 +454,7 @@ impl Runner {
             ..Members::default()
         };
         let entry = served(&row, members)
-            .map_err(|error| unreadable(border.ordinal, &error))?
+            .map_err(|error| unreadable(border, &error))?
             .ok_or_else(unknown_history_tag)?;
         let name = part_name(row.closed.entry.ordinal, part as usize);
         let host = super::host_parts::tag_read_host(&entry, &name);

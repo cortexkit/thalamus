@@ -398,10 +398,6 @@ async fn low_space_stops_new_parts_and_pages_until_the_worker_retries() {
     let first = chat.cut(20).await;
     paused.await;
     assert_eq!(
-        runner.sealed_for_move(&key).await.unwrap(),
-        ForMove::LowSpace
-    );
-    assert_eq!(
         runner.store.read(&key, |tx| tx.closed_session()).unwrap(),
         None
     );
@@ -420,10 +416,6 @@ async fn low_space_stops_new_parts_and_pages_until_the_worker_retries() {
     let second = chat.cut(10).await;
     paused.await;
     assert!(second > first);
-    assert_eq!(
-        runner.sealed_for_move(&key).await.unwrap(),
-        ForMove::LowSpace
-    );
     assert_eq!(chat.part().through().unwrap().ordinal, first);
     assert_eq!(
         runner.sealed_history_space_warning(),
@@ -434,6 +426,45 @@ async fn low_space_stops_new_parts_and_pages_until_the_worker_retries() {
     tokio::time::advance(RETRY + TURN).await;
     chat.wait_for_sealing().await;
     chat.holds(second).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_waiting_change_of_harness_seals_on_a_disk_too_full_for_the_background() {
+    use super::super::files::MOVE_SPACE_FLOOR;
+    let mut chat = Sealed::new(12).await;
+    let runner = chat.rig.runner.clone();
+    let files = runner.closed_files().unwrap();
+    let key = chat.rig.key.clone();
+    let too_few = MOVE_SPACE_FLOOR - 1;
+    files.set_available_space_for_test(too_few);
+    let paused = runner.seals.progress.notified();
+    tokio::pin!(paused);
+    paused.as_mut().enable();
+    let border = chat.cut(20).await;
+    paused.await;
+    assert_eq!(
+        runner.sealed_for_move(&key).await.unwrap(),
+        ForMove::LowSpace { free: too_few }
+    );
+    assert_eq!(files_below(chat.folder.path()), 0);
+
+    // The background is still stopped here, and the health message says so.
+    files.set_available_space_for_test(MOVE_SPACE_FLOOR);
+    let sealed = loop {
+        match runner.sealed_for_move(&key).await.unwrap() {
+            ForMove::Behind { .. } => tokio::time::advance(TURN).await,
+            answer => break answer,
+        }
+    };
+    let ForMove::Sealed(through) = sealed else {
+        panic!("{sealed:?}");
+    };
+    assert_eq!(through.ordinal, border);
+    chat.holds(border).await;
+    assert_eq!(
+        runner.sealed_history_space_warning(),
+        Some(super::super::files::LOW_SPACE)
+    );
 }
 
 #[test]

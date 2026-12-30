@@ -508,8 +508,9 @@ Sealing uses the same store tables and archive format as 0.1.4. No store convers
 needed for this change. Finish or abort any in-flight move carrying parts before rolling
 back. 0.1.4 can open the store, but it does not carry parts to another computer.
 
-With 0.1.4's defaults, a chat still shows the messages held by its current harness. A read
+With 0.1.4's defaults, a chat still serves the messages held by its current harness. A read
 that seeks sealed messages is refused: the default reader does not accept `include_sealed`.
+A reader that needs both to fill one page, such as Chat Views up to 0.1.4, then shows nothing.
 It also will not let the chat change harness without the parts it needs. Keep the archive
 and vault key when restoring a backup or rolling back. Rolling forward enables access to
 sealed messages again.
