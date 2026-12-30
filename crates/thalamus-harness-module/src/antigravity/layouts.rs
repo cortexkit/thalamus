@@ -169,16 +169,12 @@ fn checksum(layout: &RawValue) -> String {
 /// recorded, on a thread of its own. This covers the chats of a build that saved none. An
 /// executable whose layout is saved isn't read.
 pub(crate) fn save_recorded(runner: &Arc<Runner>, data: &Path) {
-    let runner = Arc::downgrade(runner);
+    let runner = runner.clone();
     let layouts = Layouts::new(&data.join(super::HARNESS));
     std::thread::spawn(move || {
+        let recorded = runner.recorded_step_executables();
         // The runner is held for the query alone, so a stop doesn't wait for an executable.
-        let Some(recorded) = runner
-            .upgrade()
-            .map(|runner| runner.recorded_step_executables())
-        else {
-            return;
-        };
+        drop(runner);
         let recorded = match recorded {
             Ok(recorded) => recorded,
             Err(error) => {
