@@ -3685,7 +3685,21 @@ impl Runner {
         let mut model_change = Value::Null;
         self.put_model_change(&session_ref, &current, None, &mut model_change)?;
         drop(_guard.take());
-        let mut reply = json!(match self.sealed_formats(&session_ref).await {
+        Ok(self
+            .whole_head(&session_ref, head, waiting, model_change)
+            .await)
+    }
+
+    /// The projected `head` with everything a head names beside it, some of which is read
+    /// without the session's lock.
+    pub(super) async fn whole_head(
+        &self,
+        session_ref: &str,
+        head: HeadMeta,
+        waiting: Option<Value>,
+        model_change: Value,
+    ) -> Value {
+        let mut reply = json!(match self.sealed_formats(session_ref).await {
             Some(formats) => head.with_sealed_formats(formats),
             None => head,
         });
@@ -3693,7 +3707,7 @@ impl Runner {
             reply[super::plan_wait::WAITING_SEND] = waiting;
         }
         super::model_change::merge_model_change(&mut reply, model_change);
-        Ok(reply)
+        reply
     }
 
     /// Project the current runner facts while holding the session lock, without

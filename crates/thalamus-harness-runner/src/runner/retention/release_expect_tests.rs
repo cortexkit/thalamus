@@ -186,6 +186,51 @@ async fn release_expect_exact_idle_head_releases() {
     );
 }
 
+/// A vault that holds no key: nothing is sealed, and the head names the formats all the same.
+struct NoKeys;
+
+#[async_trait::async_trait]
+impl crate::runner::closed::files::ClosedKeys for NoKeys {
+    async fn load(
+        &self,
+        _: &thalamus_harness_archive::DeploymentKey,
+        _: bool,
+    ) -> Result<(), String> {
+        Err("no key".into())
+    }
+}
+
+/// The owner decides on the head that the refusal carries, so it is the one that a read gives,
+/// with the members that are read apart from the rest.
+#[tokio::test]
+async fn release_expect_a_refusal_carries_the_whole_head() {
+    let f = fixture();
+    let folder = tempfile::tempdir().unwrap();
+    f.runner
+        .set_closed_files(crate::runner::closed::files::ClosedFiles::new(
+            folder.path(),
+            std::sync::Arc::new(NoKeys),
+        ));
+    let binding = owner();
+    f.call(&binding, ops::SESSION_SEND, send("hello", "first"))
+        .await
+        .unwrap();
+    f.handover_finished(&binding.session_ref().unwrap()).await;
+    let current = f
+        .call(&binding, ops::SESSION_HEAD, json!({}))
+        .await
+        .unwrap();
+    assert!(current["sealed_formats"].is_object(), "{current}");
+    let mut stale = release_for(&current);
+    stale["expect"]["incarnation"] = json!("stale");
+    let refused = f
+        .call(&binding, ops::SESSION_RELEASE, stale)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, errors::REVISION_CHANGED);
+    assert_eq!(refused.detail, Some(json!({"head": current})));
+}
+
 #[tokio::test]
 async fn release_expect_empty_head_strict_owner_and_repeated() {
     let f = fixture();

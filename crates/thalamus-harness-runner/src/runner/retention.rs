@@ -648,10 +648,12 @@ impl Runner {
                     self.local_model_input(&session),
                 )?;
                 if !expect.matches(&head) {
-                    let mut detail = json!(RevisionChangedDetail::new(head));
-                    if let Some(waiting) = waiting {
-                        detail["head"][super::plan_wait::WAITING_SEND] = waiting;
-                    }
+                    let mut model_change = Value::Null;
+                    self.put_model_change(&session_ref, &session, None, &mut model_change)?;
+                    drop(guard.take());
+                    let mut detail = json!(RevisionChangedDetail::new(head.clone()));
+                    detail["head"] =
+                        Box::pin(self.whole_head(&session_ref, head, waiting, model_change)).await;
                     return Err(Refusal::new(
                         errors::REVISION_CHANGED,
                         "the session head changed; read it again before deciding whether to release",
