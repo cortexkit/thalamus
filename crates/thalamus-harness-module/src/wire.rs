@@ -2344,6 +2344,19 @@ fn error(request: &Frame, code: &str, message: &str) -> Result<Frame, Error> {
         serde_json::json!({"code":code,"message":message}),
     )
 }
+
+/// The refusal of a runner request while the start can't go on, for the reason `why` that
+/// [`served`] gave. With a damaged database it isn't `transient`: only a person can bring it
+/// back, and a caller that tries again would do so for ever.
+fn not_served(request: &Frame, why: &str) -> Result<Frame, Error> {
+    if why != start_hold::STORE_DAMAGED {
+        return error(request, "transient", why);
+    }
+    let body = serde_json::json!({"code": "host_unavailable", "message": why,
+        "detail": {"host_error": "store_damaged"}});
+    reply(request, FrameType::Error, body)
+}
+
 pub(crate) async fn send(tx: &mpsc::Sender<Frame>, frame: Frame) -> Result<(), Error> {
     tokio::time::timeout(WRITE_TIMEOUT, tx.send(frame))
         .await
@@ -3517,7 +3530,7 @@ async fn serve_control<R: AsyncRead + Unpin>(
                             None => None,
                             Some(Ok((runner, _, _))) => Some(runner),
                             Some(Err(why)) => {
-                                send(tx, error(&frame, "transient", &why)?).await?;
+                                send(tx, not_served(&frame, &why)?).await?;
                                 continue;
                             }
                         };
@@ -3590,7 +3603,7 @@ async fn serve_control<R: AsyncRead + Unpin>(
                                         return Some((runner, frame));
                                     }
                                     Ok(_) => unserved_runner_method(&frame, &checked),
-                                    Err(why) => error(&frame, "transient", &why),
+                                    Err(why) => not_served(&frame, &why),
                                 };
                                 if let Ok(answer) = answer {
                                     let _ = send(&egress, answer).await;

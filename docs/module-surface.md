@@ -1730,8 +1730,8 @@ the file. It refuses settings it can't read as well.
 
 ## 5. Health
 
-`health.check` answers `Ok` or `Degraded`, never `Failing`, while the process can
-answer. The fixed entries in `metrics.components`, in component order, are `store`,
+While the process can answer, `health.check` says `Ok` or `Degraded`, and `Failing` only when
+its database is damaged. The fixed entries in `metrics.components`, in component order, are `store`,
 `lease`, `settings`, `migration`, `preflight`, `restore_retention`, `engram_catalog`,
 `scan_cache`, `high_water`, `control`, `daemon_features`, `bus`, `host_readiness`, `bridge_handshake`,
 `observation_quality`, `routing_outbox`, `vault_relay`, `held_settings`,
@@ -1785,7 +1785,9 @@ daemon's code and message, and what this module's own check of the user file fin
 another version still running, a store that a newer version wrote or that doesn't open, a
 vault that is away or refuses a key, or a file error while the runner opens. The report's
 `summary` says it in a sentence for the person, runner requests are refused `transient`
-with the same sentence, and the start tries again every 30 s. Non-fatal warnings, such as a provider without a matching login or
+with the same sentence, and the start tries again every 30 s. When the database itself is
+damaged, the status is `Failing`, the refusal is `host_unavailable` with `detail.host_error: "store_damaged"`, which nobody
+tries again, and the damaged file stays as it is: only a backup can bring the chats back. Non-fatal warnings, such as a provider without a matching login or
 an unused user variable, are logged at start and name the affected setting by
 pointer (for example, `/pi/env/SHARED_DIR`). Warnings alone do not degrade health.
 

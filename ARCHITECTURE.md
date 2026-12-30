@@ -622,8 +622,8 @@ the [data model](docs/data-model.md) and [deploy and roll back](docs/deploy-and-
   open, recovery uses the holder's end
   evidence at the next start: it can resume a cut step whose prompt reached the host,
   or end the run as `host_gone_at_start` when its delivery is uncertain.
-- **Health.** `health.check` answers `Ok` or `Degraded`, never `Failing`, while the
-  process can answer.
+- **Health.** While the process can answer, `health.check` says `Ok` or `Degraded`, and
+  `Failing` only when its database is damaged (`wire/start_hold.rs`).
 
 ## Refusals
 

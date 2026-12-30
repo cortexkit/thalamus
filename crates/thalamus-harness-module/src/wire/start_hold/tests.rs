@@ -1,5 +1,6 @@
 use super::*;
 use crate::settings::Problem;
+use subc_protocol::session::HealthStatus;
 
 fn person_reads(error: impl Into<Error>) -> String {
     let sentence = start_sentence(&error.into());
@@ -65,8 +66,9 @@ fn start_distinguishes_full_and_damaged_sqlite_by_code_even_with_misleading_text
     let descriptor = serde_json::from_value(crate::tests::ack(&path).storage.unwrap()).unwrap();
     let error = crate::removals::open(&descriptor).err().unwrap();
     assert!(error.is_damaged());
-    let before = format!("Third-Party Harnesses can't start: {error}. It tries again by itself.");
-    assert_eq!(person_reads(error), before);
+    let content = std::fs::read(&path).unwrap();
+    assert_eq!(person_reads(error), STORE_DAMAGED);
+    assert_eq!(content, [b'X'; 4096], "the damaged file was changed");
 
     let space = tempfile::tempdir().unwrap();
     let path = space.path().join("store.db");
@@ -91,9 +93,33 @@ fn start_distinguishes_full_and_damaged_sqlite_by_code_even_with_misleading_text
     let misleading = "database or disk is full";
     let corrupt = cause(ffi::SQLITE_CORRUPT_INDEX, misleading);
     assert!(cortexkit_store::sqlite_error_is_damaged(&corrupt));
+    assert_eq!(person_reads(corrupt), STORE_DAMAGED);
+}
+
+/// A sender tries a `transient` refusal again, and that would never end.
+#[test]
+fn a_request_is_refused_for_good_only_while_the_database_is_damaged() {
+    let request = subc_protocol::Frame::build(
+        subc_protocol::FrameType::Request,
+        super::super::flags(),
+        3,
+        1,
+        7,
+        b"{}".to_vec(),
+    )
+    .unwrap();
+    let body = |why| -> serde_json::Value {
+        let refused = super::super::not_served(&request, why).unwrap();
+        serde_json::from_slice(&refused.body).unwrap()
+    };
     assert_eq!(
-        person_reads(corrupt),
-        format!("Third-Party Harnesses can't start: {misleading}. It tries again by itself.")
+        body(STORE_DAMAGED),
+        serde_json::json!({"code": "host_unavailable", "message": STORE_DAMAGED,
+            "detail": {"host_error": "store_damaged"}})
+    );
+    assert_eq!(
+        body(DISK_FULL),
+        serde_json::json!({"code": "transient", "message": DISK_FULL})
     );
 }
 
@@ -139,9 +165,19 @@ fn a_held_start_sends_facts_without_reading_the_error_text() {
             .into(),
             Cause::DataNotOpen,
         ),
+        (
+            StoreNotOpened {
+                error: StoreError::Damaged("synthetic failure".into()),
+                folder: "/fixture/private".into(),
+            }
+            .into(),
+            Cause::DatabaseDamaged,
+        ),
     ] {
+        let damaged = expected == Cause::DatabaseDamaged;
         hold.start(&error);
         let (report, actual) = health.report_with_cause();
+        assert_eq!(report.status == HealthStatus::Failing, damaged);
         assert_eq!(report.detail.as_deref(), Some(error.to_string().as_str()));
         assert_eq!(
             report.summary.as_deref(),

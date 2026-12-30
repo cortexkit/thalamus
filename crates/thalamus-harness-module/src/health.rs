@@ -647,7 +647,11 @@ impl Health {
                 .map(|reason| (Some(reason.clone()), Some(summary.to_owned()), cause))
         })
         .unwrap_or_default();
-        let status = if detail.is_some() {
+        // Nothing here can go on without its database, and only a person can bring it back.
+        let damaged = r.preflight.is_some() && r.preflight_cause == Some(Cause::DatabaseDamaged);
+        let status = if damaged {
+            HealthStatus::Failing
+        } else if detail.is_some() {
             HealthStatus::Degraded
         } else {
             HealthStatus::Ok

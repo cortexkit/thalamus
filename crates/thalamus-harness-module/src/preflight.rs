@@ -54,6 +54,8 @@ pub enum StoreProblem {
     Older,
     /// Its versions couldn't be read.
     Unreadable,
+    /// The database is damaged.
+    Damaged,
 }
 
 impl Refusal {
@@ -62,6 +64,7 @@ impl Refusal {
         match self.store {
             Some(StoreProblem::Older) => Cause::DataFromMuchOlder,
             Some(StoreProblem::Newer | StoreProblem::Unreadable) => Cause::DataNotOpen,
+            Some(StoreProblem::Damaged) => Cause::DatabaseDamaged,
             None if self.incompatible_holder => Cause::OlderProgramsRunning,
             None => Cause::StartUnclear,
         }
@@ -74,6 +77,7 @@ impl Refusal {
             Some(StoreProblem::Newer) => say::NEWER_STORE.into(),
             Some(StoreProblem::Older) => say::OLDER_STORE.into(),
             Some(StoreProblem::Unreadable) => say::start_sentence(&self.problems.join("; ").into()),
+            Some(StoreProblem::Damaged) => say::STORE_DAMAGED.into(),
             None => say::RUNNING_HOSTS.into(),
         }
     }
@@ -303,7 +307,11 @@ pub fn recheck_store(store: &cortexkit_store::SqliteStore) -> Result<(), Refusal
     });
     let versions = read.map_err(|err| Refusal {
         problems: vec![format!("cannot read store chain versions: {err}")],
-        store: Some(StoreProblem::Unreadable),
+        store: Some(if err.is_damaged() {
+            StoreProblem::Damaged
+        } else {
+            StoreProblem::Unreadable
+        }),
         incompatible_holder: false,
     })?;
     check_versions(&versions)

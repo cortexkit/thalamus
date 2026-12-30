@@ -16,8 +16,10 @@ use super::{
 
 const FORMAT: &str = "harness-versions/v1";
 pub(super) const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
-/// Level 2 added OpenCode's sign-in plugins ([`SignIns`]), level 3 Pi's ([`PiSignIns`]).
-pub const HARNESS_LIST_LEVEL: u64 = 3;
+/// Level 2 added OpenCode's sign-in plugins ([`SignIns`]), level 3 Pi's ([`PiSignIns`]). Level 4
+/// adds nothing to read: it marks the builds that can run OpenCode 2.7, so that a listed 2.7
+/// doesn't reach older ones, which can't bring a chat into it.
+pub const HARNESS_LIST_LEVEL: u64 = 4;
 
 /// How long after a list's end something may still be installed from it. Its files are named by
 /// their digests, so an old list can't bring a wrong one, only an old one. It doesn't know what

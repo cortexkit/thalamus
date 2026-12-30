@@ -87,6 +87,9 @@ macro_rules! harness_causes {
         #[derive(Clone, Debug, PartialEq, Eq)]
         pub(crate) enum HarnessCause {
             $( $variant $({ $($field: $ty),+ })?, )*
+            /// The database is damaged. The storage library publishes this cause for every
+            /// module, so it isn't in this module's own list.
+            DatabaseDamaged,
         }
 
         impl HarnessCause {
@@ -99,6 +102,9 @@ macro_rules! harness_causes {
                         } else { cause };)+)?
                         cause
                     }, )*
+                    Self::DatabaseDamaged => {
+                        cortexkit_store::StoreError::Damaged(String::new()).cause("thalamus-harness")
+                    }
                 }
             }
 
