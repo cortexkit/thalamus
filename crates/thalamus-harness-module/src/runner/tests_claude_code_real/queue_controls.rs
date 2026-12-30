@@ -67,6 +67,7 @@ impl Probe {
             session: uuid::Uuid::new_v4(),
             resume: false,
             resume_interrupted_turn: false,
+            viewed: false,
             model: "claude-haiku-5-5".into(),
             system: SYSTEM.into(),
             mcp_config: json!({"mcpServers": {"queue-probe": {

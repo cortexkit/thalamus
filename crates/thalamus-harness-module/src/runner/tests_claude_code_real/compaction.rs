@@ -76,6 +76,7 @@ async fn claude_codes_limits(root: &Path, port: u16, model: &str) -> (u64, u64) 
         session,
         resume: false,
         resume_interrupted_turn: false,
+        viewed: false,
         model: model.to_owned(),
         system: SYSTEM.to_owned(),
         mcp_config: json!({"mcpServers": {}}),

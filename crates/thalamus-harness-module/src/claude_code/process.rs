@@ -72,6 +72,8 @@ pub struct Spec {
     /// Continue the session file Claude Code already wrote, rather than start one.
     pub resume: bool,
     pub resume_interrupted_turn: bool,
+    /// The gateway sends the chat's requests as its compaction view has them.
+    pub viewed: bool,
     pub model: String,
     /// The plan's system text, which replaces Claude Code's own system prompt. It reaches
     /// Claude Code in a file of the session's private folder ([`system_prompt_file`]),
@@ -285,6 +287,16 @@ impl Spec {
             "CLAUDE_CODE_DISABLE_REPLAYED_THINKING_PROBE".into(),
             "1".into(),
         );
+        if self.viewed {
+            // Claude Code refuses a request that it takes for too long, before anything is sent.
+            // It counts the messages in its own file. A view leaves out or shortens many of
+            // them, so a chat that has just moved here could never send its first message. The
+            // provider refuses what really is too long, and a new view follows that.
+            env.insert(
+                "CLAUDE_CODE_BLOCKING_LIMIT_OVERRIDE".into(),
+                "1000000000".into(),
+            );
+        }
         if self.resume && self.resume_interrupted_turn {
             env.insert("CLAUDE_CODE_RESUME_INTERRUPTED_TURN".into(), "1".into());
             // Thalamus limits how long a cut run waits for restart. Claude Code
@@ -769,6 +781,7 @@ pub(crate) mod tests {
             session: uuid::Uuid::nil(),
             resume,
             resume_interrupted_turn: false,
+            viewed: false,
             model: "claude-haiku-5-5".into(),
             system: "You are the plan runner.".into(),
             mcp_config: json!({"mcpServers": {"thalamus": {"type": "http", "url": "http://127.0.0.1:1/mcp",
@@ -929,6 +942,15 @@ pub(crate) mod tests {
         assert_eq!(env["DISABLE_AUTO_COMPACT"], "1");
         assert!(!env.contains_key("DISABLE_COMPACT"));
         assert_eq!(env["CLAUDE_CODE_ELEGANT_MEADOW"], "1");
+        // Claude Code's own length check counts the messages of its file. It stays on for a chat
+        // without a view, whose requests hold just those messages.
+        let limit = "CLAUDE_CODE_BLOCKING_LIMIT_OVERRIDE";
+        assert!(!env.contains_key(limit));
+        let viewed = Spec {
+            viewed: true,
+            ..spec(false)
+        };
+        assert_eq!(viewed.environment()[limit], "1000000000");
         assert_eq!(env["DISABLE_AUTOUPDATER"], "1");
         assert_eq!(env["ANTHROPIC_API_KEY"], "thalamus-launch-0123");
         for (name, value) in crate::claude_code::mcp::ENVIRONMENT {

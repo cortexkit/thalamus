@@ -234,6 +234,27 @@ pub fn ending(result: &Value) -> TurnEnding {
 /// overflow.
 const BLOCKING_LIMIT: &str = "blocking_limit";
 
+/// Whether Claude Code can only have written `line`, read as `event`, after a model request.
+/// It answers some of its own commands without one, and refuses a request that it takes for
+/// too long ([`BLOCKING_LIMIT`]). It announces that refusal with a `<synthetic>` answer. The
+/// turn's end after it says whether it was one.
+pub fn needs_a_request(event: &Event, line: &str) -> bool {
+    let value = || serde_json::from_str::<Value>(line).unwrap_or_default();
+    match event {
+        Event::Message => {
+            let value = value();
+            value["type"] == "assistant" && value["message"]["model"] != "<synthetic>"
+        }
+        Event::TurnEnded(TurnEnding::Failed(error))
+            if error.provider_detail_code.as_deref() == Some(BLOCKING_LIMIT) =>
+        {
+            false
+        }
+        Event::TurnEnded(_) => value().get("local_command").is_none(),
+        _ => false,
+    }
+}
+
 /// The run error of a turn that ended on an API error, read from the structured fields
 /// Claude Code puts on its `result` (never from the message text): the HTTP status
 /// (`api_error_status`), or for a request that got no answer, the typed kind
@@ -284,6 +305,30 @@ fn api_error(result: &Value, message: &str) -> Option<cortexkit_role_llm_runner:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An answer that no request at the gateway led to comes from a model that Claude Code asked
+    /// past the gateway. Its own refusal of a long request comes from no model.
+    #[test]
+    fn claude_codes_own_length_refusal_needs_no_model_request() {
+        let needs = |line: Value| {
+            let line = line.to_string();
+            let (event, _) = record(&line).unwrap();
+            needs_a_request(&event, &line)
+        };
+        let answer = |model: &str| {
+            json!({"type": "assistant", "message": {"role": "assistant", "model": model,
+                "content": [{"type": "text", "text": "Prompt is too long"}]}})
+        };
+        let end = |reason: &str| {
+            json!({"type": "result", "subtype": "success", "is_error": true,
+                "terminal_reason": reason, "result": "Prompt is too long"})
+        };
+        assert!(!needs(answer("<synthetic>")));
+        assert!(!needs(end(BLOCKING_LIMIT)));
+        assert!(needs(answer("claude-opus-5-6")));
+        assert!(needs(end("model_error")));
+        assert!(needs(end("completed")));
+    }
 
     #[test]
     fn a_prompt_line_carries_its_uuid_and_text() {

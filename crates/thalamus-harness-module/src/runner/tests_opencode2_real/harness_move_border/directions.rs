@@ -63,6 +63,21 @@ async fn stop_before_the_answer(
     );
 }
 
+/// The holder's record of the Pi that runs the chat of `binding`.
+fn pi_record(runner: &Runner, pi: &PiHeadHost, binding: &Binding) -> std::path::PathBuf {
+    let reference = binding.session_ref().unwrap();
+    let key = runner.session(&reference).unwrap().unwrap().key;
+    let launches = runner.private_host_launches(PI).unwrap();
+    let paths = launches[&key].private_host_paths.as_ref().unwrap();
+    let supervisor = pi.session_supervisor().unwrap();
+    let record = thalamus_holder::record::record_path(
+        &thalamus_holder::holders_dir(supervisor.data()),
+        &paths.holder_id,
+    );
+    assert!(record.exists(), "{}", record.display());
+    record
+}
+
 async fn trip(first: &str, second: &str) {
     let Source {
         mut rig,
@@ -234,8 +249,20 @@ async fn trip(first: &str, second: &str) {
                 );
             }
         }
+        let record = (previous == PI).then(|| pi_record(&runner, &pi, &source));
         let moved = Box::pin(switch(&runner, &source, to, &target, &plan, covered)).await;
         assert_eq!(moved.list.source_harness, previous);
+        if let Some(record) = record {
+            // After an update is undone, version 0.1.4 finds the record at its start, and new Pi
+            // chats then have to wait.
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                while record.exists() {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{edge}: the record of the stopped Pi stayed"));
+        }
         assert_eq!(moved.list.session.harness, to);
         let border = moved.list.sealed_through.ordinal;
         assert!(border > last_closed, "{edge} did not seal any new messages");

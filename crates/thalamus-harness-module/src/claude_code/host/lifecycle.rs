@@ -284,6 +284,7 @@ impl ClaudeCodeHost {
             // look must not turn that restart into a fresh Claude Code session.
             resume: interrupted_prompt.is_some() || session.file.exists(),
             resume_interrupted_turn: interrupted_prompt.is_some(),
+            viewed: record.compaction.is_some(),
             model: session.model.clone(),
             // Only the gateway applies a run's final-text instruction. The native
             // process retains the plan text it can carry across runs and resume.
@@ -823,12 +824,7 @@ async fn read_events(
             let bypassed = current
                 && !state.gateway_seen
                 && !stopped
-                && (matches!(event, Event::Message)
-                    && serde_json::from_str::<Value>(&line)
-                        .is_ok_and(|value| value["type"] == "assistant")
-                    || matches!(event, Event::TurnEnded(_))
-                        && serde_json::from_str::<Value>(&line)
-                            .is_ok_and(|value| value.get("local_command").is_none()));
+                && stream::needs_a_request(&event, &line);
             (current && state.alive, bypassed)
         };
         if current {
