@@ -71,10 +71,10 @@ impl Budget {
     pub(super) async fn read(&self, mut body: Incoming) -> Result<Read, Refusal> {
         let size = body.size_hint().exact();
         let length = match size {
-            Some(size) => usize::try_from(size)
-                .ok()
-                .filter(|size| *size <= self.most)
-                .ok_or_else(|| self.too_large())?,
+            Some(size) => match usize::try_from(size).ok().filter(|size| *size <= self.most) {
+                Some(size) => size,
+                None => return Err(self.refuse(body).await),
+            },
             None => self.most,
         };
         let mut held = self
@@ -98,7 +98,8 @@ impl Budget {
             let frame = frame.map_err(|_| Refusal::invalid("could not read request body"))?;
             if let Some(data) = frame.data_ref() {
                 if read.len() + data.len() > self.most {
-                    return Err(self.too_large());
+                    drop(read);
+                    return Err(self.refuse(body).await);
                 }
                 read.extend_from_slice(data);
             }
@@ -109,6 +110,23 @@ impl Budget {
             body: read.freeze(),
             _share: held,
         })
+    }
+
+    /// Refuse a request that is too long, after taking in what is still on its way, as far as
+    /// the longest request goes. A connection closed with bytes unread is reset, and on Windows
+    /// the agent then sees a broken connection instead of the refusal.
+    async fn refuse(&self, mut body: Incoming) -> Refusal {
+        let mut left = self.most;
+        let _ = tokio::time::timeout(STALL, async {
+            while let Some(Ok(frame)) = body.frame().await {
+                left = left.saturating_sub(frame.data_ref().map_or(0, Bytes::len));
+                if left == 0 {
+                    break;
+                }
+            }
+        })
+        .await;
+        self.too_large()
     }
 
     fn too_large(&self) -> Refusal {
@@ -223,5 +241,29 @@ mod tests {
             assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
         }
         assert_eq!(budget.room.available_permits(), 200, "room was kept");
+    }
+
+    #[tokio::test]
+    async fn a_refused_request_is_taken_in_to_its_end_so_that_its_sender_gets_the_answer() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (held, _worked_on) = mpsc::channel(8);
+        let budget = Budget::new(100 * KIB, 200 * KIB);
+        let url = serve(budget, held, Arc::new(Semaphore::new(0))).await;
+        let address = url.trim_start_matches("http://").trim_end_matches('/');
+        let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
+        let head = format!(
+            "POST / HTTP/1.1\r\nhost: {address}\r\nconnection: close\r\ncontent-length: {}\r\n\r\n",
+            101 * KIB
+        );
+        socket.write_all(head.as_bytes()).await.unwrap();
+        // The length alone refuses it, long before its last piece is on its way.
+        for piece in 0..101 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let sent = socket.write_all(&[b'x'; KIB]).await;
+            assert!(sent.is_ok(), "closed at piece {piece}: {sent:?}");
+        }
+        let mut answer = String::new();
+        socket.read_to_string(&mut answer).await.unwrap();
+        assert!(answer.starts_with("HTTP/1.1 413 "), "{answer}");
     }
 }
