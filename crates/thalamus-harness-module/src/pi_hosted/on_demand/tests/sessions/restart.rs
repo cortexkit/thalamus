@@ -513,6 +513,11 @@ async fn pi_session_restart_opens_admission_while_a_previous_chat_is_frozen() {
                 .contains(&first.request.key)
         };
         assert_eq!(reserved(), !left);
+        let record = thalamus_holder::record::record_path(
+            &thalamus_holder::holders_dir(supervisor.data()),
+            &first.request.paths.host_id,
+        );
+        assert_eq!(record.exists(), !left);
         if !left {
             db.with_conn_fenced(|tx| {
                 tx.execute(
@@ -522,6 +527,7 @@ async fn pi_session_restart_opens_admission_while_a_previous_chat_is_frozen() {
             })
             .unwrap();
             until(|| (!reserved()).then_some(())).await;
+            assert!(!record.exists());
         }
         assert!(!next.runner.session(&rig.reference).unwrap().unwrap().parked);
         hosted.shutdown().await;

@@ -1222,6 +1222,25 @@ impl Supervisor {
         })
     }
 
+    /// Delete the holder record of an ended Pi whose chat has moved to another harness. The
+    /// moved chat's rows here stay frozen, so the Pi's end is never written into them. Version
+    /// 0.1.4 tries that at every start for each record it finds, and lets no Pi chat start
+    /// until it succeeds. A person who goes back from this version to that one needs the
+    /// record gone.
+    fn forget_left(&self, runner: &Runner, reference: &str, id: &str) {
+        if !runner.has_left(reference) || !self.holder_gone(id) {
+            return;
+        }
+        let path = record::record_path(&thalamus_holder::holders_dir(self.data()), id);
+        match std::fs::remove_file(path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                tracing::warn!(target: "pi_hosted", holder = %id, %error,
+                    "the record of a moved chat's ended Pi could not be deleted");
+            }
+            _ => {}
+        }
+    }
+
     /// Replace the Pis whose model catalog data is no longer trusted, and those that found no
     /// connection since the computer's proxy settings changed. Each takes no new
     /// turn from here on, finishes the one it runs, and is stopped. Its session's next
@@ -1674,7 +1693,10 @@ impl Supervisor {
                 .park_exited_generation(reference, key, generation.id(), reason, unlanded)
                 .await
             {
-                Ok(()) => break,
+                Ok(()) => {
+                    self.forget_left(&runner, reference, &generation.request.paths.host_id);
+                    break;
+                }
                 Err(error) => {
                     tracing::warn!(target: "pi_hosted", %key, %error, "could not settle the ended Pi generation; retrying")
                 }

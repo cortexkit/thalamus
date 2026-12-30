@@ -420,6 +420,7 @@ impl Supervisor {
                             .await
                             .is_ok()
                         {
+                            supervisor.forget_left(&runner, &reference, &id);
                             supervisor.host().release_pi_hashed(&hash);
                             supervise::unknown(&supervisor.settings, &id, None);
                             supervisor.room.lock().unwrap().settling.remove(&key);
@@ -429,6 +430,7 @@ impl Supervisor {
                 });
                 return;
             }
+            self.forget_left(runner, &launch.session_ref, id);
         }
         self.host().release_pi_hashed(hash);
         supervise::unknown(settings, id, None);
