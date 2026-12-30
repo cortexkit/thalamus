@@ -5,7 +5,7 @@ use crate::{
 };
 use serde_json::Value;
 use std::sync::Arc;
-use subc_protocol::session::{HealthReport, HealthStatus, ModuleControlResponse};
+use subc_protocol::session::{HealthReport, ModuleControlResponse};
 
 pub(super) async fn current_health(health: Arc<Health>) -> Result<HealthReport, Error> {
     Ok(current_health_with_cause(health).await?.0)
@@ -28,7 +28,6 @@ pub(super) async fn body(health: Arc<Health>) -> Result<Value, Error> {
         },
         cause,
     ) = current_health_with_cause(health).await?;
-    debug_assert!(status != HealthStatus::Failing);
     let mut response = serde_json::to_value(ModuleControlResponse::HealthCheck {
         status,
         detail,

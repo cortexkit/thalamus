@@ -134,10 +134,10 @@ fn any_other_cause_is_shown_and_fits_the_daemons_rule_for_a_summary() {
     assert!(long.ends_with("…. It tries again by itself."), "{long}");
 }
 
-#[test]
-fn a_held_start_sends_facts_without_reading_the_error_text() {
+#[tokio::test]
+async fn a_held_start_sends_facts_without_reading_the_error_text() {
     use HarnessCause as Cause;
-    let health = Health::default();
+    let health = std::sync::Arc::new(Health::default());
     let serving = watch::Sender::new(Serving::Starting);
     let drain = Drain::default();
     let mut hold = Hold::new(&health, &serving, &drain);
@@ -184,6 +184,9 @@ fn a_held_start_sends_facts_without_reading_the_error_text() {
             Some(start_sentence(&error).as_str())
         );
         assert_eq!(actual, Some(expected));
+        // What the service reads is built from the report, and it has to get an answer.
+        let answer = crate::wire::health_check::body(health.clone()).await;
+        assert_eq!(answer.unwrap()["status"] == "failing", damaged);
     }
 }
 
