@@ -1303,6 +1303,56 @@ async fn a_chat_moves_twice_and_every_session_reads_its_old_messages() {
     }
 }
 
+/// Between a switch and the chat's first message there, the first view waits. Before that message
+/// the person can switch the chat again, or make the provider hand over a newer view.
+#[tokio::test]
+async fn a_chat_can_change_before_its_first_message_after_a_switch() {
+    let (system, tools) = surface();
+    for (from, to) in [
+        (Shape::Opencode2, Shape::ClaudeCode),
+        (Shape::ClaudeCode, Shape::Opencode2),
+    ] {
+        for newer_view in [false, true] {
+            for switches_again in [false, true] {
+                let case = format!("{from:?} to {to:?}, {newer_view}, {switches_again}");
+                let (mut world, mut first) = usual(from).await;
+                let ids = mids(&first);
+                let moved = move_chat(&mut world, &mut first, "one", to.harness()).await;
+                let border = border_of(&moved.frozen);
+                let mut second = chat_at(&world, &first, to, &moved.intent, &moved.view);
+                second.version = moved.view.version;
+                if newer_view {
+                    second.hand_over(1).await;
+                }
+                let newest = second.version;
+                let (last, mut chat) = if switches_again {
+                    second.mc.unrecorded.store(false, Ordering::SeqCst);
+                    let known = second.mc.calls_to("compaction.setup").len();
+                    let on = move_chat(&mut world, &mut second, "two", from.harness()).await;
+                    let setups = second.mc.calls_to("compaction.setup");
+                    assert_eq!(setups.len(), known + 1, "{case}");
+                    let applied = &setups[known]["params"]["applied_view"]["version"];
+                    assert_eq!(*applied, json!(moved.view.version), "{case}");
+                    assert!(border_of(&on.frozen) >= border, "{case}");
+                    let third = chat_at(&world, &second, from, &on.intent, &on.view);
+                    (border_of(&on.frozen), third)
+                } else {
+                    (border, second)
+                };
+                chat.step(&system, &tools).await;
+                let views = chat.runner.compaction().unwrap();
+                let applied = views.sessions.views(&chat.key).unwrap().applied.clone();
+                let version = applied.unwrap().version;
+                assert!(switches_again || version == newest, "{case}: {version}");
+                let read = closed_messages(&chat.runner, &owner_of(&chat), last).await;
+                let read: Vec<_> = read.iter().map(|row| row.1.clone()).collect();
+                assert_eq!(read[..border as usize], ids[..border as usize], "{case}");
+                take_turns(&mut chat, 1).await;
+            }
+        }
+    }
+}
+
 /// How many parts, sessions with a part, and moves the store still names.
 fn rows_left(world: &World) -> (u64, u64, u64) {
     world

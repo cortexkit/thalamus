@@ -1710,6 +1710,12 @@ impl Runner {
         let Some(mut facts) = self.compaction_facts(&session).await? else {
             return Ok(After::Idle);
         };
+        // A chat that moved here can switch again before its first step. Setup names the view
+        // that applies, and without one the provider would take its first view for lost.
+        if setup {
+            self.install_moved_view(session_ref, &session, &facts)
+                .await?;
+        }
         let route = self.compaction_route(&session, &facts)?;
         let compaction = self
             .compaction()

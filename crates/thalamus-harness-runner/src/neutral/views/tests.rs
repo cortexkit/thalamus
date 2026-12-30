@@ -1085,6 +1085,50 @@ fn a_moved_window_keeps_the_whole_transcripts_numbers_and_marker_checkpoint() {
     );
 }
 
+/// After a switch the first view waits for the chat's first message, which can take days. The
+/// provider can hand over the next view before that.
+#[test]
+fn a_view_handed_over_before_the_first_one_is_installed_follows_it() {
+    let entries = entries();
+    let rules = rules(SignedParts::None);
+    let floor = cortexkit_compaction_view::rules::Floor::none();
+    let cut = |version, through: &str| {
+        let through = through.into();
+        View::seal(version, vec![Edit::new(version, EditOp::Cut { through })])
+    };
+    let moved = Views::seeded_move(super::Moved {
+        through: "a1".into(),
+        checkpoint: 40,
+    });
+    for (next, refused) in [("a1", false), ("u1", true)] {
+        let mut views = moved.clone();
+        views
+            .accept_unchecked_from(Some("magic-context"), cut(2, next))
+            .unwrap();
+        let first = || cut(1, "a1");
+        // A first view that can't be installed leaves both as they were.
+        let before = views.clone();
+        views
+            .install_moved(first(), 39, &entries, None, &rules, floor)
+            .unwrap_err();
+        assert_eq!(views, before);
+
+        views
+            .install_moved(first(), 42, &entries, None, &rules, floor)
+            .unwrap();
+        assert_eq!(views.applied, Some(first()));
+        assert_eq!(views.pending, Some(cut(2, next)));
+        let answer = views.at_step_boundary(&entries, None, &rules, floor);
+        assert_eq!(answer.is_some(), refused, "{answer:?}");
+        let version = if refused { 1 } else { 2 };
+        assert_eq!(views.applied.as_ref().unwrap().version, version);
+        assert_eq!(views.pending, None);
+        views
+            .install_moved(first(), 42, &entries, None, &rules, floor)
+            .unwrap_err();
+    }
+}
+
 #[test]
 fn harness_move_seeded_view_checks_cut_and_checkpoint_before_installing() {
     let entries = entries();

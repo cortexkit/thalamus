@@ -880,10 +880,20 @@ impl Views {
             .map(TranslatedSeed::checkpoint_after_tail)
     }
 
-    fn has_first_view(&self) -> bool {
-        self.applied.is_some()
-            || self.pending.is_some()
-            || (self.moved.is_some() && self.base.is_some())
+    /// Install a chat's first view, which waits for the chat's first step. The provider can hand
+    /// over a later view before that step. It stays pending meanwhile, and the next step boundary
+    /// checks it over the first view, like every pending view.
+    fn install_first(
+        &mut self,
+        install: impl FnOnce(&mut Self) -> Result<(), InstallRefusal>,
+    ) -> Result<(), InstallRefusal> {
+        if self.applied.is_some() || (self.moved.is_some() && self.base.is_some()) {
+            return Err(InstallRefusal::HasView);
+        }
+        let later = (self.pending.take(), self.pending_by.take());
+        let installed = install(self);
+        (self.pending, self.pending_by) = later;
+        installed
     }
 
     /// Apply an imported chat's first view before intake. A cut uses the same checks
@@ -897,9 +907,20 @@ impl Views {
         rules: &ProviderRules,
         floor: Floor<'_>,
     ) -> Result<(), InstallRefusal> {
-        if self.has_first_view() {
-            return Err(InstallRefusal::HasView);
-        }
+        self.install_first(|views| {
+            views.install_imported_now(view, tag_floor, entries, window, rules, floor)
+        })
+    }
+
+    fn install_imported_now(
+        &mut self,
+        view: View,
+        tag_floor: u64,
+        entries: &[Entry],
+        window: Option<&WindowBase>,
+        rules: &ProviderRules,
+        floor: Floor<'_>,
+    ) -> Result<(), InstallRefusal> {
         if let Some(through) = cut_through(&view) {
             let checkpoint = checkpoint_through(entries, through, window, None)
                 .unwrap_or(tag_floor)
@@ -938,9 +959,16 @@ impl Views {
         rules: &ProviderRules,
         floor: Floor<'_>,
     ) -> Result<(), InstallRefusal> {
-        if self.has_first_view() {
-            return Err(InstallRefusal::HasView);
-        }
+        self.install_first(|views| views.install_after_border_now(view, entries, rules, floor))
+    }
+
+    fn install_after_border_now(
+        &mut self,
+        view: View,
+        entries: &[Entry],
+        rules: &ProviderRules,
+        floor: Floor<'_>,
+    ) -> Result<(), InstallRefusal> {
         let mut checked = self.clone();
         checked
             .accept(view, entries, None, rules, floor)
@@ -971,9 +999,20 @@ impl Views {
         rules: &ProviderRules,
         floor: Floor<'_>,
     ) -> Result<(), InstallRefusal> {
-        if self.has_first_view() {
-            return Err(InstallRefusal::HasView);
-        }
+        self.install_first(|views| {
+            views.install_moved_now(view, checkpoint, entries, window, rules, floor)
+        })
+    }
+
+    fn install_moved_now(
+        &mut self,
+        view: View,
+        checkpoint: u64,
+        entries: &[Entry],
+        window: Option<&WindowBase>,
+        rules: &ProviderRules,
+        floor: Floor<'_>,
+    ) -> Result<(), InstallRefusal> {
         if let Some(moved) = self
             .moved
             .as_ref()
