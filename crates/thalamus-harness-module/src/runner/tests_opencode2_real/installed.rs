@@ -754,6 +754,9 @@ fn real_opencode2_that_the_person_installed_is_copied_and_left_alone() {
         ".local/share/opencode/auth.json",
         json!({"opencode": {"type": "api", "key": PERSONS_KEY}}).to_string(),
     );
+    // Asked here, because OpenCode writes a log into the folders that are set next.
+    let update = PathBuf::from(std::env::var_os("THALAMUS_OPENCODE2_BIN").unwrap());
+    let newer = super::binary_versions::executable_version(&update);
     // Before any thread of this test's runtime is there.
     std::env::set_var("HOME", &person);
     for (name, folder) in [
@@ -769,11 +772,11 @@ fn real_opencode2_that_the_person_installed_is_copied_and_left_alone() {
         .enable_all()
         .build()
         .unwrap()
-        .block_on(own_program(&prefix, &person));
+        .block_on(own_program(&prefix, &person, (&update, &newer)));
     assert!(!ran.exists(), "the person's plugin was loaded");
 }
 
-async fn own_program(prefix: &Path, person: &Path) {
+async fn own_program(prefix: &Path, person: &Path, (update, newer): (&Path, &str)) {
     let theirs = contents(person);
     // What npm put there, in a folder that this test may change.
     let place = crate::tests::scratch::scratch("ocnpm")
@@ -843,8 +846,7 @@ async fn own_program(prefix: &Path, person: &Path) {
     std::fs::remove_file(&entry).unwrap();
     row(&computer).await;
     tokio::time::sleep(Duration::from_secs(2)).await;
-    std::fs::copy(std::env::var_os("THALAMUS_OPENCODE2_BIN").unwrap(), &entry).unwrap();
-    let newer = super::binary_versions::executable_version(&entry);
+    std::fs::copy(update, &entry).unwrap();
     assert_eq!(row(&computer).await["version"], newer);
     tokio::time::sleep(Duration::from_secs(5)).await;
     assert_eq!(computer.pid().await, Some(pid), "the turn's server went");

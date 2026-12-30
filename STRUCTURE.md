@@ -213,6 +213,11 @@ stand-in model. Each needs its pinned version:
   root, each test writes there the plugin's log, the account questions and answers, and
   the requests that ChatGPT's stand-in received.
 
+- **A ChatGPT turn whose model or speed is changed on the way** (`cargo nextest` filter
+  `test(/chatgpt_(asks|priority)/)`, OpenCode 2 and Pi): stage the packages as above, but
+  `@cortexkit/opencode-openai-auth@1.36.0` and `@cortexkit/pi-openai-auth@1.36.0`. Older
+  versions don't ask for an account again after the change.
+
 - **Claude Code 2.1.358:** `probes/claude-code-linux/fetch.sh <folder>`; set
   `THALAMUS_CLAUDE_CODE_BIN=<folder>/claude`. To run the two-binary resume tests,
   also run `probes/claude-code-linux/fetch.sh <rollback-folder> 2.1.357` and set
