@@ -1,10 +1,11 @@
 use super::{DecodedEntry, EntryCodec, NativePart, ToolCallRef};
+use crate::neutral::antigravity::answered_nothing;
 use crate::runner::descriptor::{self, Described};
 use crate::runner::media::StoredPart;
 use crate::runner::usage::EntryFacts;
 use cortexkit_role_llm_runner::content_digest::content_digest;
 use cortexkit_role_llm_runner::display;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 pub(super) struct Gemini;
 
@@ -60,7 +61,16 @@ pub(crate) fn display_row(
     value: &Value,
     limits: Option<&display::Limits>,
 ) -> Result<display::DisplayRow, display::ProjectionError> {
-    let mut row = display::gemini_steps(value, limits)?;
+    let mut row = match answered_nothing(value) {
+        // Without a result, readers would show the call as running for good.
+        Some(call) => {
+            let mut answered = value.clone();
+            answered["parts"] = json!([{"functionResponse":{
+                "id":call, "name":value["toolName"], "response":{"output":""}}}]);
+            display::gemini_steps(&answered, limits)?
+        }
+        None => display::gemini_steps(value, limits)?,
+    };
     name_plan_tools(&mut row);
     Ok(row)
 }

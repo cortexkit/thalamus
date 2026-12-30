@@ -308,6 +308,7 @@ impl Journal {
                     Some("tool") => answered.extend(
                         parts
                             .filter_map(|part| part["functionResponse"]["id"].as_str())
+                            .chain(crate::neutral::antigravity::answered_nothing(&row))
                             .map(str::to_owned),
                     ),
                     Some("model") => {

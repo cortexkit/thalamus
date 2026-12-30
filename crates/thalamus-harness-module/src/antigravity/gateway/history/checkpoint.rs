@@ -156,6 +156,7 @@ fn append(items: &mut Vec<Value>, mut body: Value) -> Result<(), String> {
     if history::thrown_away(&body) {
         return Ok(());
     }
+    let answered_nothing = crate::neutral::antigravity::answered_nothing(&body).is_some();
     let mut content = body["parts"].take();
     let parts = content.as_array_mut().ok_or("stored step has no parts")?;
     match body["kind"].as_str() {
@@ -168,9 +169,12 @@ fn append(items: &mut Vec<Value>, mut body: Value) -> Result<(), String> {
             items.push(json!({"role":body["role"],"parts":content}));
         }
         Some("tool") => {
-            // A call that ended with its stopped turn is stored without a result.
+            // A call that ended with its stopped turn is stored without a result, and so is one
+            // whose tool answered nothing.
             let unanswered = parts.is_empty();
-            let mut result = if unanswered {
+            let mut result = if answered_nothing {
+                json!({"functionResponse":{"name":body["toolName"], "response":{"output":""}}})
+            } else if unanswered {
                 json!({"functionResponse":{
                     "name":body["toolName"], "response":{"error":STOPPED_CALL}}})
             } else {

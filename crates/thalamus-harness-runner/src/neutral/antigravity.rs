@@ -3,12 +3,13 @@
 
 use std::borrow::Borrow;
 use std::collections::HashMap;
+use std::sync::LazyLock;
 
 use cortexkit_role_compaction::part::{
     Attachment, AttachmentItem, FileMedia, OutputFormat, Part, PartBody, Seal, ToolPart, ToolStatus,
 };
 use cortexkit_role_compaction::read::{Entry, Role};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use super::{Known, Unreadable};
 
@@ -154,12 +155,29 @@ const ENDED_UNANSWERED: [u64; 3] = [4, 6, 12];
 /// its calls, so a call without a tool step of its own never gets one.
 const BROKEN_OFF: [u64; 4] = [4, 6, 7, 12];
 
+/// The final statuses of a step whose tool answered: the agent's DONE, and CLEARED, which it
+/// gives such a step when it empties it.
+const ANSWERED: [u64; 2] = [3, 5];
+
+/// The call that the tool step `row` ran, when its tool finished and answered nothing. The agent
+/// stores no text for an empty answer, so the step has no `functionResponse`, as a step that is
+/// still running has none.
+pub fn answered_nothing(row: &Value) -> Option<&str> {
+    let status = row["status"].as_u64()?;
+    let answer = parts(row).any(|part| part.get("functionResponse").is_some());
+    if row["kind"] != "tool" || !ANSWERED.contains(&status) || answer {
+        return None;
+    }
+    row["toolCallId"].as_str().filter(|id| !id.is_empty())
+}
+
 /// The `functionResponse` to each call among `rows`, by the step that made the call and the call's id:
 /// null for a call that ended without one, which the agent stores as a tool step without a
 /// result, or without any step when the reply that asked for it broke off. The id alone doesn't name a call: a chat moved here may use one again in a later
 /// step, as OpenCode 2's models do, and each call then has the response that follows it.
 pub(crate) fn results<R: Borrow<Value>>(rows: &[R]) -> HashMap<(&str, &str), &Value> {
     static UNANSWERED: Value = Value::Null;
+    static NOTHING: LazyLock<Value> = LazyLock::new(|| json!({"response":{"output":""}}));
     let mut callers: HashMap<&str, &str> = HashMap::new();
     let mut results = HashMap::new();
     for row in rows {
@@ -181,6 +199,11 @@ pub(crate) fn results<R: Borrow<Value>>(rows: &[R]) -> HashMap<(&str, &str), &Va
                 if let Some(&caller) = callers.get(id) {
                     results.insert((caller, id), response);
                 }
+            }
+        }
+        if let Some(id) = answered_nothing(row) {
+            if let Some(&caller) = callers.get(id) {
+                results.entry((caller, id)).or_insert(&NOTHING);
             }
         }
         let ended = row["kind"] == "tool" && has_status(&ENDED_UNANSWERED);
@@ -620,6 +643,40 @@ mod tests {
             assert_eq!(
                 (&tool.status, tool.output.as_deref()),
                 (&expected, None),
+                "{status}"
+            );
+        }
+    }
+
+    /// A tool can answer nothing at all. Such a call is over. If it looked like one that still
+    /// runs, no summary could ever replace the messages from it on.
+    #[test]
+    fn a_call_whose_tool_answered_nothing_is_completed_with_an_empty_output() {
+        for (status, expected) in [
+            (2, (ToolStatus::Running, None)),
+            (3, (ToolStatus::Completed, Some(""))),
+            (5, (ToolStatus::Completed, Some(""))),
+        ] {
+            let rows = [
+                json!({"id":"step-0","kind":"model","role":"model","status":3,"parts":[
+                    {"functionCall":{"id":"first","name":"echo","args":{}}},
+                    {"functionCall":{"id":"call","name":"echo","args":{}}}]}),
+                json!({"id":"step-1","kind":"tool","role":"user","status":3,"toolCallId":"first","toolName":"echo",
+                    "parts":[{"functionResponse":{"id":"first","name":"echo","response":{"output":"yes"}}}]}),
+                json!({"id":"step-2","kind":"tool","role":"user","status":status,"toolCallId":"call","toolName":"echo","parts":[]}),
+            ];
+            let mapped = entries(&rows, 1, &Known::default()).unwrap();
+            let told: Vec<_> = mapped[0]
+                .parts
+                .iter()
+                .map(|part| match &part.body {
+                    PartBody::Tool(tool) => (tool.status.clone(), tool.output.as_deref()),
+                    _ => panic!("expected a tool part"),
+                })
+                .collect();
+            assert_eq!(
+                told,
+                [(ToolStatus::Completed, Some("yes")), expected],
                 "{status}"
             );
         }

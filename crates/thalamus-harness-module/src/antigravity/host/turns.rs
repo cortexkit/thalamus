@@ -1794,6 +1794,13 @@ fn stored_tools(row: &Value, notes: usize) -> impl Iterator<Item = StoredTool> +
                 output_bytes: content.len().saturating_sub(notes),
             })
         })
+        .chain(
+            crate::neutral::antigravity::answered_nothing(row).map(|id| StoredTool::Result {
+                id: id.to_owned(),
+                outcome: tool_outcomes::OK,
+                output_bytes: 0,
+            }),
+        )
 }
 
 fn tool_frames(mids: &mut HashMap<String, String>, tools: Vec<StoredTool>) -> Vec<Value> {
@@ -2031,5 +2038,14 @@ mod tests {
             assert!(tool_frames(&mut mids, stored_tools(&result, 0).collect()).is_empty());
         }
         assert!(mids.is_empty());
+
+        mids.insert("c".to_owned(), "step-10".to_owned());
+        let nothing = json!({"id":"step-11","kind":"tool","status":3,"toolCallId":"c","parts":[]});
+        assert_eq!(
+            tool_frames(&mut mids, stored_tools(&nothing, 0).collect()),
+            [json!({"kind":"control","role":"assistant","event":{
+                "type":"tool_finished","mid":"step-10","tool_call_id":"c",
+                "outcome":"ok","output_bytes":0}})]
+        );
     }
 }

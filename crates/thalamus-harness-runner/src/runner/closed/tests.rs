@@ -1314,3 +1314,43 @@ async fn a_page_reads_its_messages_together() {
     let page = chat.runner.closed_page(&history, 1, 5, 1 << 20, None).await;
     assert_eq!(page.unwrap().messages.len(), 5);
 }
+
+/// Antigravity stores no text for a tool that answered nothing. The closed message and the
+/// sealed file must still say that the call completed.
+#[tokio::test]
+async fn an_antigravity_call_answered_with_nothing_is_sealed_as_completed() {
+    use thalamus_harness_archive::normalize;
+    let step = |n: usize, role: &str, kind: &str, parts: Value| {
+        json!({"id":format!("step-{n}"),"kind":kind,"role":role,"status":3,
+            "stepDigest":format!("fixture-{n}"),"parts":parts})
+    };
+    let mut nothing = step(2, "user", "tool", json!([]));
+    nothing["toolCallId"] = json!("quiet");
+    nothing["toolName"] = json!("mcp_thalamus_echo");
+    let chat = Chat::new(
+        ANTIGRAVITY,
+        vec![
+            step(0, "user", "prompt", json!([{"text":"go"}])),
+            step(
+                1,
+                "model",
+                "model",
+                json!([{"functionCall":{"id":"quiet","name":"mcp_thalamus_echo","args":{}}}]),
+            ),
+            nothing,
+            step(3, "user", "prompt", json!([{"text":"go on"}])),
+        ],
+    )
+    .await;
+    let history = chat.runner.closed_history(&chat.reference).await.unwrap();
+    let page = chat.runner.closed_page(&history, 1, 512, 1 << 20, None);
+    let messages = page.await.unwrap().messages;
+    assert_eq!(messages.len(), 4);
+    for message in [messages[1].clone(), normalize(messages[1].clone()).unwrap()] {
+        let PartBody::Tool(tool) = &message.entry.parts[0].body else {
+            panic!("expected a tool part")
+        };
+        assert_eq!(tool.status, ToolStatus::Completed);
+        assert_eq!(tool.output.as_ref().map(|output| output.as_str()), Some(""));
+    }
+}
