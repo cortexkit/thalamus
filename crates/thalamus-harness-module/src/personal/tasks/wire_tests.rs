@@ -57,6 +57,16 @@ impl Routing {
                         "request text reached Routing"
                     );
                     state.questions.push(params.clone());
+                    if params["task"] != "magic-context.summary" {
+                        // Routing's own rules: the chat's model is for summaries alone, and
+                        // nobody chose another. It says why with a code and no words.
+                        if params.get("chat_model").is_some() {
+                            return Some(json!({"code":"invalid_request","message":"invalid"}));
+                        }
+                        return Some(
+                            json!({"result":{"none":{"code":"cost_unknown","retryable":false}}}),
+                        );
+                    }
                     let model = if params["tried"].as_array().unwrap().is_empty() {
                         0
                     } else {
@@ -717,6 +727,30 @@ async fn routing_uses_the_live_chat_scope_or_a_temporary_personal_scope() {
         rig.daemon.scopes.is_empty(),
         "the temporary scope was not ended"
     );
+    rig.daemon.end().await;
+}
+
+#[tokio::test]
+async fn only_a_summary_may_use_the_chats_own_model() {
+    let mut rig = Rig::new().await;
+    let step = json!({"method":"personal.exchange","params":{"path":"/own/step","body":{
+        "session_id":"chat","request":"message","newest":"message","wait_ms":8_000,
+        "provider":"anthropic","model":"claude-haiku-5-5",
+        "context":200_000,"output":64_000}}});
+    let (ty, answer) = rig.daemon.ask(WINDOW, step).await;
+    assert_eq!(ty, FrameType::Response, "{answer}");
+    let summary = choose(&rig.session, json!([]));
+    let selected = entry(&rig.ask(&summary).await);
+    let mut nightly = summary;
+    nightly["params"]["task"] = json!("magic-context.dream.compress-cues");
+    assert_eq!(
+        rig.ask(&nightly).await["result"]["none"],
+        json!({"code":"cost_unknown","retryable":false,"message":"No model is chosen for nightly work."})
+    );
+    let questions = rig.routing.lock().unwrap().questions.clone();
+    assert_eq!(questions.len(), 2);
+    assert_eq!(questions[0]["chat_model"], selected);
+    assert_eq!(questions[1].get("chat_model"), None);
     rig.daemon.end().await;
 }
 

@@ -621,7 +621,7 @@ refuses them with `personal_chats_off` if personal chats are switched off.
 
 | Background operation | Effect |
 |---|---|
-| `personal.task_model` | Ask Routing which model to use for a personal chat. The app supplies its current inventory, with opaque sign-in IDs in place of credential names. Tasks that need tools are refused. |
+| `personal.task_model` | Ask Routing which model to use for a personal chat. The app supplies its current inventory, with opaque sign-in IDs in place of credential names. Only a summary may use the chat's own model. `none` says in a `message` why there is no model. Tasks that need tools are refused. |
 | `personal.task_run` | Queue a text-only question. The same task ID and content return the existing state rather than asking a model again. One question at a time can be pending in a conversation. |
 | `personal.task_result` | Read the state and answer of a task, optionally waiting up to 25 seconds for it to change. |
 | `personal.task_end` | Stop the conversation in the app and remove its results. An unknown conversation is already ended. |
