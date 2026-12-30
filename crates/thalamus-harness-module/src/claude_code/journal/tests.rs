@@ -1092,9 +1092,15 @@ fn a_row_is_answered_by_every_id_its_answer_ever_had() {
         .map(|entry| entry.mid)
         .collect();
     assert!(
-        known.keys().any(|mid| !now.contains(mid)),
-        "no answer was renamed: {now:?}"
+        known.keys().all(|mid| now.contains(mid)),
+        "an answer was renamed: {known:?} {now:?}"
     );
+    // Versions up to 0.1.4 could name an answer by its body and how many of the same came
+    // before, and later by its own id.
+    let same = message_hash(&same);
+    for before in 0..4 {
+        known.insert(repeat_id(&unhex(&same).unwrap(), before), same.clone());
+    }
     let mids: Vec<&str> = known.keys().map(String::as_str).collect();
     let rows = journal.transcript_rows(true, &mids).unwrap();
     for (mid, body) in &known {

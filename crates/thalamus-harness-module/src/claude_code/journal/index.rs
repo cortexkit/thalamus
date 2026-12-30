@@ -783,6 +783,15 @@ impl Index {
         }
     }
 
+    pub(super) fn take_back(&mut self, key: MessageKey, occurrence: usize) {
+        let here = (key.0, number(occurrence));
+        if let Some(mid) = self.given.remove(&here) {
+            if self.given_to.get(&mid.0) == Some(&here) {
+                self.given_to.remove(&mid.0);
+            }
+        }
+    }
+
     /// The id that message `key` with `occurrence` of the same before it was given.
     pub(super) fn given(&self, key: MessageKey, occurrence: usize) -> Option<Mid> {
         self.given.get(&(key.0, number(occurrence))).copied()

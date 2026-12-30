@@ -323,10 +323,10 @@ fn the_compact_tables_answer_as_the_ones_before_them() {
     assert_eq!(
         now,
         [
-            "e3867af74e024834b10ad322aa9c2ea952d32a14ee078cefc34a1ddb2250f538",
-            "e8db4e612dd57de6c13dfa29a0c2e1d36c63cfd6f2c6f2f8dbf84956ad4243cd",
-            "5c0770e9429f92157adf92943dae678adaadec68ac499852966084b422b0acdf",
-            "4b3edee229b71fb05d0567432d368316f653c2b41a06320a1a6a3763468f0303"
+            "4c491c3161cf764ee8b60eaa899b35a1e37ff423e33cdb5311c8642770d3e7fc",
+            "17c6c9e00fe18f8666d4bf2b8694aa76093c984b61655a30179130f7c11947d2",
+            "51dd61a9450904a12b914880c69837cf175aa97c163e6b36f48da455c561f44f",
+            "43b4679a3818325e0eff9febbec4f205cdbb9e9a708982b2f16a242dc068cee8"
         ]
     );
 }

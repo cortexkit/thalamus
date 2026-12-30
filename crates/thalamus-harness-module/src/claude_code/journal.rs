@@ -1284,11 +1284,7 @@ impl Journal {
                 self.latest_mids = self.segment_mids(&shown, self.index.reply_id(id));
                 let kept = self.shown_before(path, self.boundaries.len(), kept);
                 self.latest_mids[..kept].clone_from_slice(&previous[..kept]);
-                if let Some((key, mid)) = appended {
-                    if shown.get(kept) == Some(self.index.hash(key)) {
-                        self.latest_mids[kept] = self.index.mid_text(mid).into_owned();
-                    }
-                }
+                self.keep_mids_apart(&shown, kept);
                 let carried = self
                     .index
                     .last_request()
@@ -1348,11 +1344,14 @@ impl Journal {
             return;
         };
         let open = self.open_mids_of(key);
-        // An id that a message of the history has already can't name another.
+        let occurrence = self.settled_count(key) + open.len();
+        // An id that a message of the history has already can't name this answer, too. If the
+        // answer's place in the history was given an id before, that id belongs to an answer in a
+        // branch of the chat that the person left.
         if self.names_a_message(mid) {
+            self.index.take_back(key, occurrence);
             return;
         }
-        let occurrence = self.settled_count(key) + open.len();
         if occurrence == 0 && self.index.given(key, 0).is_none() {
             let mut answers = self.index.answers_of(self.index.hash(key));
             let only = answers.next() == Some(self.index.mid_text(mid).as_ref());
@@ -1377,7 +1376,7 @@ impl Journal {
     /// The ids of the newest request's messages with body `key`.
     fn open_mids_of(&self, key: MessageKey) -> Vec<Mid> {
         #[cfg(test)]
-        if self.whole_path {
+        if self.whole_path || !self.open_index_valid {
             let hash = self.index.hash(key);
             let shown = self.shown(self.latest.as_deref().unwrap_or(&[]), self.boundaries.len());
             let same = shown.iter().zip(&self.latest_mids);
@@ -1392,9 +1391,18 @@ impl Journal {
             .collect()
     }
 
+    /// The id of the newest request's answer. `key` is its body, and `occurrence` says how many
+    /// earlier messages of the history have the same body. `None` when the body names the answer.
+    fn reply_name(&self, request: &str, key: MessageKey, occurrence: usize) -> Option<Mid> {
+        self.index.given(key, occurrence).or_else(|| {
+            let mid = self.index.reply_mid(request)?;
+            (!self.names_a_message(mid)).then_some(mid)
+        })
+    }
+
     fn names_a_message(&self, mid: Mid) -> bool {
         #[cfg(test)]
-        if self.whole_path {
+        if self.whole_path || !self.open_index_valid {
             let mid = self.index.mid_text(mid);
             return self.latest_mids.iter().any(|other| **other == *mid)
                 || self
@@ -1584,10 +1592,10 @@ impl Journal {
             let unseen = remaining.get_mut(&key).unwrap();
             let total = occurrence + *unseen;
             *unseen -= 1;
-            let mid = match appended {
-                Some((reply, mid)) if at == 0 && key == reply => Some(mid),
-                _ => self.assistant_mid(key, occurrence, total, exclude),
-            };
+            // Each id names one message, because messages are read back by their ids.
+            let mid = self
+                .assistant_mid(key, occurrence, total, exclude)
+                .filter(|mid| !self.names_a_message(*mid));
             let entry = Index::kept(key, occurrence, mid);
             if let (true, Some(at)) = (occurrence > 0, carried) {
                 self.repeat_carried_at.entry(entry.hash_mid()).or_insert(at);
@@ -2385,8 +2393,7 @@ impl Journal {
                 let n = self.settled_count(key) + self.open_index.positions(key).len();
                 #[cfg(test)]
                 self.work.named(1);
-                let mid = self.index.given(key, n);
-                Some(Index::kept(key, n, mid.or(self.index.reply_mid(request))))
+                Some(Index::kept(key, n, self.reply_name(request, key, n)))
             })
             .flatten();
         Ok((std::borrow::Cow::Borrowed(&self.open_index.entries), reply))
@@ -2432,10 +2439,14 @@ impl Journal {
         if with_reply {
             // The appended reply has explicit requestRef ownership, even if its
             // body equals an older response no longer present in this request.
-            if let Some(mid) = self.latest_request().and_then(|id| self.index.reply_id(id)) {
-                if let Some(reply) = mids.last_mut() {
-                    *reply = mid.to_owned();
-                }
+            let named = self.latest_request().and_then(|request| {
+                let key = self.index.reply(request)?;
+                let hash = self.index.hash(key);
+                let same = path.iter().filter(|other| *other == hash).count();
+                self.reply_name(request, key, self.settled_count(key) + same - 1)
+            });
+            if let (Some(mid), Some(reply)) = (named, mids.last_mut()) {
+                *reply = self.index.mid_text(mid).into_owned();
             }
         }
         Ok(path

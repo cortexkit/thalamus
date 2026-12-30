@@ -93,6 +93,20 @@ impl Journal {
         self.reference_mids(&whole, exclude).split_off(kept)
     }
 
+    /// Names a message by its body when an earlier message of the history already has its id.
+    /// The messages before `kept` keep their names.
+    pub(super) fn keep_mids_apart(&mut self, shown: &[Hash], kept: usize) {
+        for at in kept..shown.len() {
+            let mid = &self.latest_mids[at];
+            let settled = self.index.find_mid(mid);
+            if self.latest_mids[..at].contains(mid)
+                || settled.is_some_and(|mid| self.settled_index.at.contains_key(&mid))
+            {
+                self.latest_mids[at] = self.history_mid(self.boundaries.len(), shown, at);
+            }
+        }
+    }
+
     pub(super) fn reference_segment_refs(
         &self,
         with_reply: bool,
@@ -118,10 +132,14 @@ impl Journal {
             mids.push(mid_at(&whole, whole.len() - 1, &self.index.journal_suffix));
         }
         if with_reply {
-            if let Some(mid) = self.latest_request().and_then(|id| self.index.reply_id(id)) {
-                if let Some(reply) = mids.last_mut() {
-                    *reply = mid.to_owned();
-                }
+            let named = self.latest_request().and_then(|request| {
+                let key = self.index.reply(request)?;
+                let hash = self.index.hash(key);
+                let before = whole.iter().filter(|other| *other == hash).count() - 1;
+                self.reply_name(request, key, before)
+            });
+            if let (Some(mid), Some(reply)) = (named, mids.last_mut()) {
+                *reply = self.index.mid_text(mid).into_owned();
             }
         }
         let hash_mids = mids_of(&whole, &self.index.journal_suffix).split_off(settled.len());
