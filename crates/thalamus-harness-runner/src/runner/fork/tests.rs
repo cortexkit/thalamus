@@ -623,7 +623,7 @@ async fn a_side_answer_is_told_without_message_numbers_and_repeated_to_the_model
             .store
             .write(&reference, |tx| tx.put_session(&session, 0))
             .unwrap();
-        f.runner.store.content.forget_replies(&reference);
+        f.runner.store.content.forget_cleans(&reference);
         let prepared = f
             .call(&owner, ops::SESSION_FORK_PREPARE, json!({}))
             .await
@@ -1116,8 +1116,7 @@ fn asking(runner: &Runner, fork: &ForkRecord, ask: &AskRecord) -> Arc<Flight> {
 }
 
 /// The question ends while the budget owner is asked for its first hold. The hold that the
-/// owner places then belongs to nobody, and is given back, also when the owner didn't say how
-/// long it keeps it.
+/// owner places then belongs to nobody, and is given back.
 #[tokio::test]
 async fn a_hold_that_comes_for_an_ended_question_is_given_back() {
     let (f, _, reference) = forkable(json!([])).await;
@@ -1126,7 +1125,8 @@ async fn a_hold_that_comes_for_an_ended_question_is_given_back() {
         .lock()
         .unwrap()
         .insert(cortexkit_role_budget::BUDGET_UNPRICED_EXTEND_CAPABILITY.into());
-    *fake.verdict_reply.lock().unwrap() = Ok(json!({"decision":"allow","hold_id":"late-hold"}));
+    *fake.verdict_reply.lock().unwrap() =
+        Ok(json!({"decision":"allow","hold_id":"late-hold","hold_expires_at_ms":2_000_000}));
     let (entered, waiting) = tokio::sync::oneshot::channel();
     let (answer, unblock) = tokio::sync::oneshot::channel();
     *fake.verdict_gate.lock().unwrap() = Some((entered, unblock));

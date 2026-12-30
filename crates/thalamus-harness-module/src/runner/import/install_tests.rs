@@ -908,25 +908,6 @@ pub(crate) fn pi_ordinal_rows() -> [Value; 6] {
     ]
 }
 
-/// The module's start keeps the folder of a chat that waits for its first start. Nothing else
-/// says so: such a chat has no record of a session yet.
-#[tokio::test]
-async fn an_imported_pi_chat_waits_until_its_first_start() {
-    let mut rig = Rig::for_harness("pi");
-    rig.pi_source(&pi_ordinal_rows());
-    let call = || request("pi", PI_ID, "waits-for-its-start");
-    let reply = rig.serve(call()).await.unwrap();
-    let waiting = |rig: &Rig| {
-        let folder = |key: &str| Ok(Path::new("/chats").join(key));
-        rig.f.runner.unstarted_pi_folders(folder).unwrap()
-    };
-    let reference = rig.imported_binding(&reply).session_ref().unwrap();
-    assert_eq!(waiting(&rig), [Path::new("/chats").join(&reference)]);
-    rig.start_imported(&call(), &reply, "waits-for-its-start")
-        .await;
-    assert_eq!(waiting(&rig), Vec::<PathBuf>::new());
-}
-
 async fn pi_ordinal_parts(mid: &str) -> Value {
     let mut rig = Rig::for_harness("pi");
     rig.pi_source(&pi_ordinal_rows());
@@ -1651,27 +1632,6 @@ async fn import_install_pi_refusals_match_classification_and_survive_restart() {
         refused.detail,
         Some(json!({"code":"duplicate_session","entry":null}))
     );
-}
-
-/// Pi keeps a name that the person chose apart only within one project folder, so the chat gets a
-/// UUID of its own here. The same name always gets the same one.
-#[tokio::test]
-async fn import_install_pi_gives_a_chat_with_a_name_of_its_own_a_uuid() {
-    let mut rig = Rig::new();
-    let journal = rig.pi_source(&[pi_row("first", None)]);
-    let text = fs::read_to_string(&journal).unwrap();
-    fs::write(&journal, text.replace(PI_ID, "p1")).unwrap();
-    let call = || request("pi", "p1", "named");
-    let reply = rig.serve(call()).await.unwrap();
-    assert_eq!(reply["installed"]["native_session"], "p1", "the source's");
-    let route = reply["installed"]["session_id_new"].as_str().unwrap();
-    let id = uuid::Uuid::parse_str(route.strip_prefix("ses_").unwrap()).unwrap();
-    let placed = fs::read_to_string(rig.pi_destination(&call())).unwrap();
-    let header: Value = serde_json::from_str(placed.lines().next().unwrap()).unwrap();
-    assert_eq!(header["id"], id.to_string());
-    let before = fs::read_to_string(&journal).unwrap();
-    assert_eq!(placed.lines().nth(1), before.lines().nth(1));
-    assert_eq!(rig.serve(call()).await.unwrap(), reply);
 }
 
 fn opencode_db(path: &Path) -> Connection {

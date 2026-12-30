@@ -437,9 +437,7 @@ fn entries_of(messages: &[(String, Value)]) -> Vec<Entry> {
                             let text = block["text"].as_str().unwrap_or_default();
                             PartBody::Text {
                                 text: if role == Role::Assistant {
-                                    crate::neutral::reply_text::Cleaning::EverySign
-                                        .clean(text)
-                                        .into()
+                                    crate::neutral::reply_text::clean(text).into()
                                 } else {
                                     text.into()
                                 },
@@ -1387,7 +1385,6 @@ async fn image_notes_are_out_before_the_plan_applies() {
         drop: Default::default(),
         through: Some("u0".into()),
         last_tag: 1,
-        signs_above: None,
     }));
     let hosted = HostedSession {
         image_notes: Some(crate::claude_code::journal::image_note::Notes::new(
@@ -1441,7 +1438,6 @@ async fn a_resumed_turns_merged_continuation_is_out_before_its_message_is_looked
         drop: Default::default(),
         through: Some("u0".into()),
         last_tag: 1,
-        signs_above: None,
     }));
     let hosted = HostedSession {
         resume_continuations_out: true,

@@ -33,7 +33,7 @@ pub(crate) async fn serve_with(
         &key,
         &daemon_id,
         &version,
-        std::time::Duration::from_secs(60),
+        std::time::Duration::from_secs(2),
     )
     .await
     .expect("the SDK peer authenticates to its fake daemon");
@@ -50,7 +50,7 @@ pub(crate) async fn serve_with(
         } else if request.header.channel == 0 {
             match body["op"].as_str().unwrap_or_default() {
                 "server.describe" => {
-                    json!({"op":"server.describe","protocol_ver":2,"subc_ops":["route.open","catalog.watch","catalog.list"],"capabilities":["scope-personal/v1"],"connected_clients":1})
+                    json!({"op":"server.describe","protocol_ver":2,"subc_ops":["route.open","catalog.watch","catalog.list"],"capabilities":[],"connected_clients":1})
                 }
                 "catalog.watch" => json!({"op":"catalog.watch","generation":1}),
                 "catalog.list" => {
@@ -66,16 +66,9 @@ pub(crate) async fn serve_with(
                             subc_protocol::peer::CallerOrigin::Development,"fixture").unwrap()})).is_some());
                     json!({"op":"route.open","route_channel":7,"route_epoch":1})
                 }
-                // Agent Foundational Toolkit, which has no command running for any chat.
-                "route.open" if body["target"]["module_id"] == "aft" => {
-                    json!({"op":"route.open","route_channel":8,"route_epoch":1})
-                }
                 "route.open" => break,
-                "route.close" => json!({"op":"route.close"}),
                 _ => panic!("unexpected SDK control operation {}", body["op"]),
             }
-        } else if body["method"] == "scope.background_tasks" {
-            json!({"result": {"running": [], "complete": true}})
         } else {
             state
                 .lock()

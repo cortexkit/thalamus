@@ -67,11 +67,19 @@ impl Fixture {
     }
 
     async fn report(&self, native: &str) {
-        use super::super::{tests::NoNotices, AppRoute};
-        let route = AppRoute::new("pi".into(), "fixture".into(), Arc::new(NoNotices));
+        use super::super::{Attached, RouteState};
+        let mut state = RouteState {
+            attached: Some(Attached {
+                folder: self.project.clone(),
+                profile: self.profile.clone(),
+                answer: json!({}),
+                check: None,
+            }),
+            ..Default::default()
+        };
         self.opened
             .apps
-            .change(&route, &self.profile, native, &json!({"deleted":true}))
+            .change(&mut state, native, &json!({"deleted":true}))
             .await
             .unwrap();
         tokio::time::timeout(

@@ -165,31 +165,31 @@ use crate::agent_streams::round_trip::RestoreStory;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_restored_open_copy_allows_the_move_back() {
-    Box::pin(opencode_move_with_backup(
+    opencode_move_with_backup(
         Some(RebuildReader::Absent),
         false,
         Some(RestoreStory::WasOpen),
         false,
-    ))
+    )
     .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_restored_closed_copy_opens_with_its_new_history() {
-    Box::pin(opencode_move_with_backup(
+    opencode_move_with_backup(
         Some(RebuildReader::Absent),
         false,
         Some(RestoreStory::WasClosed),
         false,
-    ))
+    )
     .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_follows_folder_then_moves_to_another_computer() {
-    Box::pin(opencode_move_with_backup(None, false, None, true)).await;
+    opencode_move_with_backup(None, false, None, true).await;
 }
 
 async fn opencode_move_with_backup(
@@ -244,7 +244,7 @@ async fn opencode_move_with_backup(
     assert_eq!(to.session_ref().unwrap(), reference);
     let folder = to.project_root().unwrap();
     assert_ne!(from.project_root().unwrap(), folder);
-    let mut source_host = source.running.host().clone();
+    let source_host = source.running.host().clone();
     let destination_host = receiver.running.host().clone();
     // Both servers run the executable under test, so each must report the version that
     // executable prints; the fixture runs against whichever OpenCode version is staged.
@@ -335,9 +335,9 @@ async fn opencode_move_with_backup(
         from.stamp.as_mut().unwrap().scope_epoch += 1;
         source.runner.set_follows_folder(true);
         let prompt = "The project moved on this computer.";
-        // The send first moves the chat to the new folder, which makes its future the widest.
-        let renamed = json!({"prompt": prompt, "send_id": "renamed"});
-        let done = Box::pin(source.turn(&from, renamed)).await;
+        let done = source
+            .turn(&from, json!({"prompt": prompt, "send_id": "renamed"}))
+            .await;
         assert_eq!(done["state"], "completed", "{done}");
         let current = native(&source, &reference);
         let client = source_host.running_client().await.unwrap();
@@ -486,21 +486,18 @@ async fn opencode_move_with_backup(
         reference: reference.clone(),
         expected: AtomicU64::new(0),
     });
-    let takes_back = |source: &Rig| {
-        source.runner.set_move_receiver(Receiver::new(
-            &source.root,
-            door.clone(),
-            Arc::new(TestInventory {
-                roots: vec![test_root(from.project_root().unwrap(), "bound")],
-                resolves: "the-project",
-            }),
-            Some(Arc::new(WatchedReturnHost(
-                source.running.host().clone(),
-                return_billing.clone(),
-            ))),
-        ));
-    };
-    takes_back(&source);
+    source.runner.set_move_receiver(Receiver::new(
+        &source.root,
+        door.clone(),
+        Arc::new(TestInventory {
+            roots: vec![test_root(from.project_root().unwrap(), "bound")],
+            resolves: "the-project",
+        }),
+        Some(Arc::new(WatchedReturnHost(
+            source_host.clone(),
+            return_billing.clone(),
+        ))),
+    ));
     assert_eq!(
         cut.release(&source.runner, (!rebuild).then_some(archive))
             .await,
@@ -522,13 +519,6 @@ async fn opencode_move_with_backup(
     cut.held_write(!rebuild, &refused);
     if !rebuild {
         assert_eq!(refused.detail.unwrap()["archive"], archive);
-    }
-    if named {
-        // The module starts again while the chat is away. That start passes over the closed
-        // copy, so OpenCode's host learns of the chat only when it returns.
-        source.restart().await;
-        source_host = source.running.host().clone();
-        takes_back(&source);
     }
     let source_client = source_host.running_client().await.unwrap();
     let before_restore = source_client.session(&native).await.unwrap().unwrap();
@@ -771,26 +761,34 @@ async fn opencode_move_with_backup(
             payload_reads,
             "an equal cut was downloaded"
         );
-        // The tools of this computer changed while the chat was away. Its program is at rest, so
-        // it comes back with the new plan.
+        let applied = source
+            .runner
+            .session(&reference)
+            .unwrap()
+            .unwrap()
+            .plan_identity
+            .unwrap();
         let mut changed_plan = surface.clone();
         changed_plan["senders"] = json!([]);
-        let changed = super::super::plan::identity(changed_plan.as_object().unwrap()).unwrap();
-        let session = source.runner.session(&reference).unwrap().unwrap();
-        assert_ne!(session.plan_identity.as_ref(), Some(&changed));
-        for (method, params) in [
-            (
-                "harness.host_start",
-                json!({"send_id":"start-reopened","plan":changed_plan,"model":model()}),
-            ),
-            (
+        assert_ne!(
+            super::super::plan::identity(changed_plan.as_object().unwrap()).unwrap(),
+            applied
+        );
+        let adopted = source
+            .call(
+                &from,
                 "session.adopt",
                 json!({"send_id":"adopt-reopened","plan":changed_plan}),
-            ),
-        ] {
-            let reply = source.call(&from, method, params).await;
-            assert_eq!(reply["applied_plan_digest"], changed, "{method}: {reply}");
-        }
+            )
+            .await;
+        assert_eq!(adopted["applied_plan_digest"], applied);
+        source
+            .call(
+                &from,
+                "session.refresh",
+                json!({"plan":changed_plan,"policy":"immediately","generation":1}),
+            )
+            .await;
     }
     let next = "What comes after the move?";
     let turn = || json!({"prompt":next, "send_id":"after-move"});

@@ -585,91 +585,6 @@ async fn refresh(f: &Fixture, plan: Value, generation: u64) -> Result<Value, Ref
     .await
 }
 
-#[tokio::test]
-async fn applied_answer_check_survives_an_older_record_rewrite_but_not_a_plan_change() {
-    use cortexkit_role_llm_runner::answer_check::{AnswerCheck, PLAN_ANSWER_CHECK};
-
-    let f = fixture();
-    let mut checked = worker_plan();
-    checked[PLAN_ANSWER_CHECK] =
-        serde_json::to_value(AnswerCheck::new("bash", "Please answer.").unwrap()).unwrap();
-    let reference = started(&f, checked).await;
-    let (original, generation) = f
-        .runner
-        .store
-        .write(&reference, |tx| {
-            let mut session = tx.session::<SessionRecord>()?.unwrap();
-            // The check runs only when the host exposes the tool under the name in the plan.
-            session.registrations = serde_json::from_value(json!([
-                {"module_id": "aft", "preset": null, "names": ["bash"], "dropped": []}
-            ]))
-            .unwrap();
-            tx.put_session(&session, 0)?;
-            Ok((
-                session.plan_identity.unwrap(),
-                session.baseline.applied_generation,
-            ))
-        })
-        .unwrap();
-    let check_applies = || {
-        let session = f.runner.session(&reference).unwrap().unwrap();
-        super::super::answer_check::applicable(&session).map(|check| check.tool.clone())
-    };
-    assert_eq!(check_applies().as_deref(), Some("bash"));
-
-    // Saving the older build's session record drops fields it doesn't know about.
-    f.runner
-        .store
-        .write(&reference, |tx| {
-            tx.tx.execute(
-                "UPDATE harness_runner_session SET record=json_remove(record,'$.answer_check')
-                 WHERE session_ref=?1",
-                [&reference],
-            )
-        })
-        .unwrap();
-    assert_eq!(
-        check_applies().as_deref(),
-        Some("bash"),
-        "the applied check was lost"
-    );
-
-    // An older build can also apply another plan without touching the kept row.
-    let no_check = worker_plan();
-    let other = plan::identity(no_check.as_object().unwrap()).unwrap();
-    f.runner
-        .store
-        .write(&reference, |tx| {
-            tx.tx.execute(
-                "UPDATE harness_runner_session SET record=json_set(record,'$.plan_identity',?2)
-                 WHERE session_ref=?1",
-                rusqlite::params![reference, other],
-            )
-        })
-        .unwrap();
-    assert_eq!(
-        check_applies(),
-        None,
-        "a different plan inherited the check"
-    );
-
-    f.runner
-        .store
-        .write(&reference, |tx| {
-            tx.tx.execute(
-                "UPDATE harness_runner_session SET record=json_set(record,'$.plan_identity',?2,
-                  '$.baseline.applied_generation',?3) WHERE session_ref=?1",
-                rusqlite::params![reference, original, i64::try_from(generation + 2).unwrap()],
-            )
-        })
-        .unwrap();
-    assert_eq!(
-        check_applies(),
-        None,
-        "a later generation revived the check"
-    );
-}
-
 /// Magic Context calling the runner on its own `compaction-runner/v1` route.
 fn provider() -> Binding {
     let mut binding = binding_as("magic-context");
@@ -755,7 +670,7 @@ async fn an_added_compaction_item_is_accepted_and_applies_at_the_next_run_bounda
     );
     // Its requests render tag numbers from now on: its replies are served cleaned, and
     // the replies stored before are moved to their cleaned form's digest.
-    assert!(session.replies().is_cleaned());
+    assert!(session.cleans_replies());
     assert!(
         !f.runner
             .store

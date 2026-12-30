@@ -1012,10 +1012,7 @@ impl host::Host for StandInHost {
         model: &OpenModel,
         _directory: &str,
     ) -> Result<Option<String>, host::ModelsUnknown> {
-        let runs = |session: &StandInSession| !session.deleted && !session.ended;
-        if self.cold_models.load(Ordering::SeqCst)
-            && !self.sessions.lock().unwrap().values().any(runs)
-        {
+        if self.cold_models.load(Ordering::SeqCst) && self.live_session_count() == 0 {
             return Err(host::ModelsUnknown::Unavailable);
         }
         if !self.serves_provider(&model.provider) {

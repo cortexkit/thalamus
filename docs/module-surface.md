@@ -621,7 +621,7 @@ refuses them with `personal_chats_off` if personal chats are switched off.
 
 | Background operation | Effect |
 |---|---|
-| `personal.task_model` | Ask Routing which model to use for a personal chat. The app supplies its current inventory, with opaque sign-in IDs in place of credential names. Only a summary may use the chat's own model. `none` says in a `message` why there is no model. Tasks that need tools are refused. |
+| `personal.task_model` | Ask Routing which model to use for a personal chat. The app supplies its current inventory, with opaque sign-in IDs in place of credential names. Tasks that need tools are refused. |
 | `personal.task_run` | Queue a text-only question. The same task ID and content return the existing state rather than asking a model again. One question at a time can be pending in a conversation. |
 | `personal.task_result` | Read the state and answer of a task, optionally waiting up to 25 seconds for it to change. |
 | `personal.task_end` | Stop the conversation in the app and remove its results. An unknown conversation is already ended. |
@@ -1785,9 +1785,8 @@ daemon's code and message, and what this module's own check of the user file fin
 another version still running, a store that a newer version wrote or that doesn't open, a
 vault that is away or refuses a key, or a file error while the runner opens. The report's
 `summary` says it in a sentence for the person, runner requests are refused `transient`
-with the same sentence, and the start tries again every 30 s. If SQLite reports damage to the
-runner's database, at startup or while serving, the status is `Failing` and the refusal is
-`host_unavailable` with `detail.host_error: "store_damaged"`, which nobody
+with the same sentence, and the start tries again every 30 s. When the database itself is
+damaged, the status is `Failing`, the refusal is `host_unavailable` with `detail.host_error: "store_damaged"`, which nobody
 tries again, and the damaged file stays as it is: only a backup can bring the chats back. Non-fatal warnings, such as a provider without a matching login or
 an unused user variable, are logged at start and name the affected setting by
 pointer (for example, `/pi/env/SHARED_DIR`). Warnings alone do not degrade health.

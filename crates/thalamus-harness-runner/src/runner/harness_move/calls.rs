@@ -823,9 +823,6 @@ impl Runner {
         let reference = binding.session_ref()?;
         self.check_left(&reference, METHOD)?;
         let asked = Asked::new(&reference, METHOD, &request.request_key, &request)?;
-        // Writing a long chat can outlast its caller's patience. A repeat waits here for the first
-        // call's answer: a second package would replace the file that this answer names.
-        let _export = self.store.cuts.lock(&format!("export:{reference}")).await;
         if let Some(answer) = self.replay(&asked)? {
             return Ok(answer);
         }

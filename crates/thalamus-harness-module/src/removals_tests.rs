@@ -48,40 +48,6 @@ fn retire(store: &SqliteStore, session: &str) -> RemovalRecord {
         .unwrap()
 }
 
-/// How often SQLite prepared a cached statement again after its first run. Before that run it may
-/// do so once by itself, when it learns of tables that another connection made.
-fn prepared_again(conn: &rusqlite::Connection) -> rusqlite::Result<i32> {
-    let (mut first, mut again) = (None, 0);
-    for session in ["a", "b", "c"] {
-        let mut statement = conn.prepare_cached(
-            "SELECT record FROM harness_runner_session WHERE session_ref GLOB ?1",
-        )?;
-        let _ = statement.exists([session])?;
-        let count = statement.get_status(rusqlite::StatementStatus::RePrepare);
-        again = count - *first.get_or_insert(count);
-    }
-    Ok(again)
-}
-
-#[test]
-fn a_cached_statement_is_prepared_once() {
-    let plain = rusqlite::Connection::open_in_memory().unwrap();
-    plain
-        .execute_batch(
-            "CREATE TABLE harness_runner_session(session_ref TEXT PRIMARY KEY, record TEXT)",
-        )
-        .unwrap();
-    assert_eq!(
-        prepared_again(&plain).unwrap(),
-        2,
-        "SQLite no longer needs the setting"
-    );
-
-    let store = start(&scratch("removals-plan-once").join("store.db"));
-    assert_eq!(store.with_read(prepared_again).unwrap(), 0);
-    assert_eq!(store.with_conn(prepared_again).unwrap(), 0);
-}
-
 #[test]
 fn the_first_open_adopts_the_journal_and_a_plain_open_is_then_refused() {
     let path = scratch("removals-adopt").join("store.db");

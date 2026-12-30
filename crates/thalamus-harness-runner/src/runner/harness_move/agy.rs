@@ -420,17 +420,10 @@ impl<W: Write> Steps<W> {
                 self.row(row).map_err(io::Error::other)?;
             }
         }
-        // The chat ends with a turn that was stopped during a call. The agent leaves a call
-        // without a result out of its requests, and no later message would give it one.
-        let at_ms = self.tail.as_ref().map(|tail| &tail.body["createdAt"]);
-        let at_ms = at_ms.and_then(Value::as_u64).unwrap_or_default();
-        for (step, shares) in self.interrupt_open(at_ms) {
-            self.write(None, step, shares).map_err(io::Error::other)?;
-        }
         let checkpoint = self.list.checkpoint(numbers);
         let mut tail_source = None;
         let mut tail_role = None;
-        let mut tail_has_tools = false;
+        let mut tail_has_tools = !self.open.is_empty();
         if let Some(tail) = self.tail.take() {
             let newest = self
                 .list
@@ -449,7 +442,7 @@ impl<W: Write> Steps<W> {
             let mut mapped = [mapped];
             crate::neutral::number(checkpoint, &mut mapped);
             newest.digest = Some(mapped[0].digest.clone());
-            tail_has_tools = tail.has_tools;
+            tail_has_tools |= tail.has_tools;
             tail_role = Some(tail.role);
             tail_source = tail.source;
         }
@@ -789,34 +782,6 @@ mod tests {
             AntigravityStep::Tool { error: Some(error), output: None, .. } if error == INTERRUPTED
         ));
         assert!(matches!(&written[2], AntigravityStep::Prompt { text, .. } if text == "stop that"));
-    }
-
-    #[test]
-    fn a_call_that_the_chat_ends_with_gets_an_interrupted_result() {
-        let call = |id| json!({"type":"tool_use","id":id,"name":"mcp__thalamus__read","input":{}});
-        let (written, finished) = steps(&[
-            (source("u1", 1), claude("user", json!("read both"), 1)),
-            (
-                source("a1", 2),
-                claude("assistant", json!([call("c1"), call("c2")]), 2),
-            ),
-        ]);
-        let ended: Vec<_> = written[2..]
-            .iter()
-            .map(|step| match step {
-                AntigravityStep::Tool {
-                    call,
-                    output: None,
-                    error: Some(error),
-                    at_ms: 2,
-                    ..
-                } if error == INTERRUPTED => call.id.as_str(),
-                other => panic!("{other:?}"),
-            })
-            .collect();
-        assert_eq!(ended, ["c1", "c2"]);
-        assert!(finished.tail_has_tools);
-        assert_eq!(finished.list.newest.unwrap().mid, "step-3");
     }
 
     /// A source entry holding two call results becomes two steps, and only the first

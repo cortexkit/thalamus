@@ -2,7 +2,7 @@ import { pathToFileURL } from "node:url";
 import { failure, within } from "../shim/deadline.ts";
 import { load } from "../vendor/compaction-view/index.mjs";
 import { readPiPackage, versionRefusal } from "./bootstrap.ts";
-import { blockId, renderWithPlan, UNRECORDED_RENDER_EPOCH } from "./plan.ts";
+import { blockId, RENDER_EPOCH_SECTION_SIGNS, renderWithPlan, UNRECORDED_RENDER_EPOCH } from "./plan.ts";
 import type { Clean } from "./plan.ts";
 import type { FailedEdit } from "./plan.ts";
 import type { Row, ToMessages } from "./plan.ts";
@@ -98,8 +98,9 @@ export async function libraryClean(): Promise<Clean> {
   library ??= load();
   const loaded = await library;
   // The library's rule goes by plan version: 6 is the first that keeps a reply's own section signs.
-  return (text, keepsSigns) => {
-    const answer = loaded.call("clean_reply_for_plan", { plan_version: keepsSigns ? 6 : 5, text }) as { ok?: { text: string } } | undefined;
+  return (text, epoch) => {
+    const plan_version = epoch >= RENDER_EPOCH_SECTION_SIGNS ? 6 : 5;
+    const answer = loaded.call("clean_reply_for_plan", { plan_version, text }) as { ok?: { text: string } } | undefined;
     if (!answer?.ok) throw failure("thalamus_clean_failed");
     return answer.ok.text;
   };
@@ -583,24 +584,11 @@ function renderOwn(messages: readonly AgentMessage[], manager: EntryReader, ride
   return withRides(stripped, items, contextOwners(stripped, items, manager));
 }
 
-// `plan` for `rows`, which are `all` its rows without what no request carries. When a turn goes
-// on after a wait or a restart, the module reads Pi's file up to the hidden message that starts
-// it, so the plan names that one as the newest entry. It then ends at the newest entry before it.
-export function planOfKept(plan: HostPlan, all: readonly Row[], rows: readonly Row[]): HostPlan {
-  if (rows === all || plan.through == null || rows.some((row) => row.id === plan.through)) return plan;
-  const kept = new Set(rows.map((row) => row.id));
-  let at = all.findIndex((row) => row.id === plan.through);
-  if (at < 0) return plan;
-  while (at >= 0 && !kept.has(all[at]!.id)) at -= 1;
-  return { ...plan, through: at < 0 ? null : all[at]!.id };
-}
-
 function renderFull(manager: EntryReader, plan: HostPlan, excluded: ReadonlySet<string>, helpers: PiHelpers,
   clean: Clean, epoch: number, part: (name: string) => void, unfinished?: string) {
-  const all = activeRows(manager, plan);
-  const rows = withoutLeftBehind(all, excluded);
+  const rows = withoutLeftBehind(activeRows(manager, plan), excluded);
   part("rows");
-  const rendered = renderWithPlan(rows, planOfKept(plan, all, rows), { clean, toMessages: helpers.toMessages, epoch });
+  const rendered = renderWithPlan(rows, plan, { clean, toMessages: helpers.toMessages, epoch });
   part("plan");
   // The plan must still find its rows, but a fork leaves out an unfinished final reply.
   const kept = unfinished === undefined ? rendered : {
@@ -807,7 +795,7 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
         ? withNotes(full.messages, placedByRender(full.messages, full, manager), answer.media_notes, true)
         : full.messages;
       joinedReport = joiner.take({
-        generation, version: timing.view_version ?? null, epoch, signsAbove: answer.plan.signs_above, through: lastListed(answer.plan),
+        generation, version: timing.view_version ?? null, epoch, through: lastListed(answer.plan),
         rows, messages, sources, owners, last, leaf: manager.getLeafId() ?? null,
       }, prepared, answer.held);
       rendered = { messages, sources, owners };

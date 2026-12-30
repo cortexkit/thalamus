@@ -218,7 +218,7 @@ fn antigravity_moves_name_the_releases_this_build_knows() {
         ["antigravity/1.5.32/1", "antigravity/1.5.29/1"]
     );
     // A release that this build doesn't know reads its own chats and the known ones.
-    assert_eq!(read_formats(Kind::Antigravity, "1.10.0").len(), 5);
+    assert_eq!(read_formats(Kind::Antigravity, "1.10.0").len(), 4);
     assert_eq!(
         read_formats(Kind::Antigravity, "nightly"),
         ["antigravity/nightly/1"]

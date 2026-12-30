@@ -234,7 +234,7 @@ pub(super) fn index(rig: &Rig, harness: &str, reader: Option<&Steps>) {
     let bodies: Vec<_> = rows
         .iter()
         .map(|row| {
-            let body = served_message(profile, session.replies().newest(), row).unwrap();
+            let body = served_message(profile, session.cleans_replies(), row).unwrap();
             let role = row["message"]["role"].as_str().or(row["role"].as_str());
             let role = match role.unwrap() {
                 "model" => "assistant",

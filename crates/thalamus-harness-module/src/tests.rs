@@ -16,29 +16,10 @@ pub(crate) use thalamus_harness_runner::tests::{
 #[cfg(feature = "test-support")]
 pub(crate) mod tool_media_refs;
 
-/// The chat's head says why its last turn ended as the turn's own status does, for a list of
-/// chats that reads nothing else. With `THALAMUS_RECORD_REFUSALS` naming a folder, relative to
-/// the repository's root, a test with a real program also writes both answers down, after a
-/// reply that the provider's safety rules blocked. Readers of that ending replay the files.
-pub(crate) async fn record_refusal(
-    harness: &str,
-    runner: &crate::runner::Runner,
-    binding: &crate::runner::Binding,
-    status: &serde_json::Value,
-) {
-    let head = crate::pi_head::open::tests::call_as(
-        runner,
-        binding,
-        "session.head",
-        serde_json::json!({}),
-    )
-    .await
-    .unwrap_or_else(|refusal| panic!("session.head refused: {refusal:?}"));
-    assert_eq!(head["last_run_state"]["state"], "error", "{head}");
-    assert_eq!(
-        head["last_run_causes"], status["error"]["detail"]["causes"],
-        "{head}"
-    );
+/// With `THALAMUS_RECORD_REFUSALS` naming a folder, relative to the repository's root, a test
+/// with a real program writes down how a turn ended whose reply the provider's safety rules
+/// blocked. Readers of that ending replay the files.
+pub(crate) fn record_refusal(harness: &str, status: &serde_json::Value) {
     let Some(folder) = std::env::var_os("THALAMUS_RECORD_REFUSALS") else {
         return;
     };
@@ -46,10 +27,8 @@ pub(crate) async fn record_refusal(
         .join("../..")
         .join(folder);
     std::fs::create_dir_all(&folder).unwrap();
-    for (method, reply) in [("run-status", status), ("session-head", &head)] {
-        let text = serde_json::to_string_pretty(reply).unwrap() + "\n";
-        std::fs::write(folder.join(format!("{harness}.{method}.reply.json")), text).unwrap();
-    }
+    let text = serde_json::to_string_pretty(status).unwrap() + "\n";
+    std::fs::write(folder.join(format!("{harness}.run-status.json")), text).unwrap();
 }
 
 pub(crate) fn open(path: &Path) -> (Arc<SqliteStore>, SharedLedger) {

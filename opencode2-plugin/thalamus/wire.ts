@@ -69,8 +69,6 @@ export type HostPlan = {
   drop: Record<string, string[]>;
   through?: string;
   last_tag: number;
-  // The replies numbered above this keep their own section signs. Absent: none does.
-  signs_above?: number;
 };
 
 // `runner::request_rides::RidePlan`: the rides a session without a compaction plan still

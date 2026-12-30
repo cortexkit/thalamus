@@ -1777,20 +1777,10 @@ async fn real_opencode2_session_renders_its_compaction_view() {
     // list's form alone: reads still accept and clean it, and the session's reseal pass
     // moves it to the cleaned form's digest.
     let legacy = super::store::transcript::digest(
-        &super::store::harness_content::served_message(
-            "opencode-v2",
-            crate::neutral::reply_text::Cleaning::AsWritten,
-            &echoed,
-        )
-        .unwrap(),
+        &super::store::harness_content::served_message("opencode-v2", false, &echoed).unwrap(),
     );
     let cleaned = super::store::transcript::digest(
-        &super::store::harness_content::served_message(
-            "opencode-v2",
-            crate::neutral::reply_text::Cleaning::EverySign,
-            &echoed,
-        )
-        .unwrap(),
+        &super::store::harness_content::served_message("opencode-v2", true, &echoed).unwrap(),
     );
     assert_ne!(legacy, cleaned);
     let digest_of = || -> String {

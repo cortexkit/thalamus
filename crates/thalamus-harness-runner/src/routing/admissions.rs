@@ -1,12 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::Ordering;
 
 use cortexkit_store::SqliteStore;
 use rusqlite::{params, Connection};
 
 use super::{
-    continuation::ExhaustedAccount, request_reports::Route, Admission, Admitted, Choice, Relay,
-    RunEnd, Selection,
+    continuation::ExhaustedAccount, request_reports::Route, Admitted, Choice, Relay, RunEnd,
+    Selection,
 };
 
 pub(super) type ByRun = BTreeMap<(String, String), RunAdmissions>;
@@ -35,8 +34,7 @@ impl RunAdmissions {
 }
 
 impl Relay {
-    /// The reminder may use the last main admission, but it may not choose another. Where
-    /// nobody chooses accounts, it goes out as the run's other requests did.
+    /// The reminder may use the last main admission, but it may not choose another.
     pub(crate) fn answer_check_choice(
         &self,
         session: &str,
@@ -45,19 +43,13 @@ impl Relay {
         model: &str,
         candidates: Option<&serde_json::Value>,
     ) -> Option<Selection> {
-        let key = (session.to_owned(), run.to_owned());
         let mut admissions = self.admissions.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(admitted) = admissions.get_mut(&key).and_then(|record| {
-            let held = record.held.iter_mut().rev();
-            held.into_iter()
-                .find(|admitted| !admitted.side && !admitted.awaiting_model_request)
-        }) else {
-            let unrouted = self.unrouted.lock().unwrap_or_else(|p| p.into_inner());
-            return unrouted
-                .get(&key)
-                .filter(|run| run.host_chooses.load(Ordering::Relaxed))
-                .map(|_| Selection::of(Admission::NoRouter));
-        };
+        let admitted = admissions
+            .get_mut(&(session.to_owned(), run.to_owned()))?
+            .held
+            .iter_mut()
+            .rev()
+            .find(|admitted| !admitted.side && !admitted.awaiting_model_request)?;
         if admitted.provider != provider || admitted.model != model {
             return None;
         }

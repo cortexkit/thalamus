@@ -30,7 +30,7 @@ pub(crate) const OLDER_STORE: &str = "This computer's chats come from a much old
 pub(crate) const RUNNING_HOSTS: &str = "Agents that another version of Third-Party Harnesses started are still running. It starts by itself once they have ended.";
 const DISK_FULL: &str = "The disk is full, so Third-Party Harnesses can't open its data. Free some space, and it starts by itself.";
 const RESTORE_CUT_OFF: &str = "A restore from the backup stopped halfway. Start the same restore again, and Third-Party Harnesses starts by itself once it is done. No chat is lost.";
-pub(crate) use crate::runner::STORE_DAMAGED;
+pub(crate) const STORE_DAMAGED: &str = "The database of Third-Party Harnesses is damaged, so its chats can't go on. A backup can bring it back: run ck doctor. The damaged file stays as it is.";
 const STORE_IN_USE: &str = "Another copy of Third-Party Harnesses is still using its data. This one starts by itself once the other has ended.";
 
 /// How long a start waits for the vault before health and the refusals say so: most vaults

@@ -79,11 +79,6 @@ export async function createAsking(ctx: AskingHost, folder: string, onError: (er
       } catch (error) {
         return failed("failed", "no", error);
       }
-      // `end` may have come before there was a session to remove.
-      if (signal.aborted) {
-        await end(task.conversation);
-        return failed("ended", "no");
-      }
       if (building.has(session)) return failed("failed", "no", "The conversation's last question isn't answered yet.");
       const asked = { task, built: false } as { task: Question; limit?: number; built: boolean };
       building.set(session, asked);

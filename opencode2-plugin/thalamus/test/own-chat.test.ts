@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { SessionContext, StoredRow } from "../host.ts";
-import { createOwnChats, SUMMARIZED, VIEW_STALE } from "../own/chat.ts";
+import { createOwnChats, VIEW_STALE } from "../own/chat.ts";
 import { replaceFile } from "../own/replace.ts";
 import { createSavedViews } from "../own/saved.ts";
 import type { SavedViews } from "../own/saved.ts";
@@ -132,7 +132,7 @@ class Module {
       const at = this.app.rows.findIndex((row) => row.id === marker);
       return { row_texts: this.app.rows.slice(cut + 1, at).filter((row) => row.type !== "compaction").map((row) => JSON.stringify(row)) };
     }
-    if (path === "/own/marker") return { summary: `Summary ${this.version}`, keep: this.app.rows[this.app.rows.findIndex((row) => row.id === this.cut) + 1]?.id, checkpoint: { through: this.cut } };
+    if (path === "/own/marker") return { summary: `Summary ${this.version}`, keep: "msg_kept", checkpoint: { through: this.cut } };
     assert.equal(path, "/own/step");
     const asked = body as OwnStepBody;
     this.asked.push(asked);
@@ -425,53 +425,9 @@ test("two copies of the plugin can save the same chat at once", async () => {
   const dir = await folder();
   const view = (generation: number) => ({ generation, view: null, epoch: 1, plan: { items: [], drop: {}, last_tag: 0 }, guidance: undefined, marker: null, below: [] });
   const writers = [createSavedViews(dir), createSavedViews(dir)];
-  for (let round = 0; round < 20; round++) await Promise.all(writers.map((saved, i) => saved.write("ses_1", view(2 * round + i), 1)));
+  for (let round = 0; round < 20; round++) await Promise.all(writers.map((saved, i) => saved.write("ses_1", view(2 * round + i))));
   assert.deepEqual((await readdir(dir)).filter((name) => name.endsWith(".part")), []);
   assert.ok((await writers[0]!.read("ses_1"))!.generation >= 38);
-});
-
-test("an older answer never takes the place of a newer one, whichever window writes last", async () => {
-  const dir = await folder();
-  const view = (generation: number) => ({ generation, view: null, epoch: 1, plan: { items: [], drop: {}, last_tag: 0 }, guidance: undefined, marker: null, below: [] });
-  const [one, two] = [createSavedViews(dir), createSavedViews(dir)];
-  const generation = async () => (await one.read("a"))?.generation;
-  await one.write("a", view(2), 200);
-  await two.write("a", view(1), 100);
-  assert.equal(await generation(), 2);
-  // An answer that gave the history to the app counts by the same rule.
-  await two.giveBack("a", 150);
-  assert.equal(await generation(), 2);
-  await two.giveBack("a", 300);
-  assert.equal(await generation(), undefined);
-  await one.write("a", view(2), 200);
-  assert.equal(await generation(), undefined);
-  await one.write("a", view(4), 400);
-  assert.equal(await generation(), 4);
-  assert.equal(await one.read("a", 500), undefined, "the note of a later answer isn't written yet");
-  // The computer's clock was set back.
-  await one.write("a", view(5), Date.now() + 60_000);
-  await one.write("a", view(6), 600);
-  assert.equal(await generation(), 6);
-  await one.giveBack("never", 1);
-  assert.deepEqual(await readdir(dir), ["a.json"]);
-});
-
-test("a history that the module gave back to the app stays the app's when nobody answers", async () => {
-  const { app, module, chats, plugin } = await setup();
-  talked(app, module);
-  await send(chats, app);
-  app.reply("done");
-  app.prompt("next");
-  module.history = "app";
-  await send(chats, app);
-  module.away = true;
-  app.reply("done again");
-  app.prompt("and now?");
-  for (const which of [chats, plugin()]) {
-    const sent = texts(await send(which, app));
-    assert.equal(sent[0], "old question");
-    assert.equal(sent.at(-1), "and now?");
-  }
 });
 
 test("Windows refuses to replace a file that is open elsewhere, and a moment later the plugin does it", async () => {
@@ -490,14 +446,14 @@ test("a view that is too large isn't saved, and an id that isn't plain names no 
   const dir = await folder();
   const view = { generation: 1, view: 1, epoch: 7, plan: { items: [], drop: {}, last_tag: 0 }, guidance: undefined, marker: null, below: ["x".repeat(200)] };
   const small = createSavedViews(dir, 100);
-  await small.write("a", view, 1);
+  await small.write("a", view);
   assert.ok((await stat(join(dir, "a.json"))).size <= 100);
   // The chat had a view, so it isn't taken for one that never had any.
   await assert.rejects(small.read("a"), { code: "cortexkit_view_unreadable" });
   const saved = createSavedViews(dir);
-  await saved.write("../outside", view, 1);
+  await saved.write("../outside", view);
   assert.equal(await saved.read("../outside"), undefined);
-  await saved.write("a", view, 1);
+  await saved.write("a", view);
   assert.deepEqual((await saved.read("a"))!.below, view.below);
 });
 
@@ -547,38 +503,16 @@ test("a marker that the module waits for is written once, after the turn", async
   assert.deepEqual(app.compacted, [{ sessionID: CHAT, id: "msg_marker1", delivery: "queue" }]);
 });
 
-test("the app's compaction shows a sentence, and the model gets the module's summary with what follows it", async () => {
-  const { app, module, chats } = await setup();
-  talked(app, module);
-  const compaction = async () => {
-    const event = fake<Parameters<typeof chats.compaction>[1]>({ sessionID: CHAT });
-    await chats.compaction({ session: app.session }, event);
-    return event.result;
-  };
-  const first = (await compaction())!;
-  assert.equal(first.summary, SUMMARIZED);
-  assert.equal(first.metadata!.keepID, null);
-  const recent = first.metadata!.recent as string;
-  assert.equal(recent, "Summary 1\n\n[User]: question\n\n[Assistant]: looking\n[Assistant tool call]: read({\"path\":\"a\"})\n[Tool result]: content of a");
-
-  // Messages that the next summary keeps can stand before the marker that OpenCode loads from.
-  app.marker(first.summary);
-  app.prompt("later");
-  const again = (await compaction())!.metadata!.recent as string;
-  assert.equal(again, `${recent}\n\n[User]: later`);
-
-  module.away = true;
-  assert.equal(await compaction(), undefined);
-});
-
-test("a compaction whose messages can't be read still holds the whole summary", async () => {
-  const { app, module, chats, errors } = await setup();
-  talked(app, module);
-  const event = fake<Parameters<typeof chats.compaction>[1]>({ sessionID: CHAT });
-  await chats.compaction({ session: { ...app.session, context: async () => [] } }, event);
+test("the app's compaction gets the module's summary, and stays the app's own without one", async () => {
+  const { module, chats } = await setup();
+  const event = fake<Parameters<typeof chats.compaction>[0]>({ sessionID: CHAT });
+  await chats.compaction(event);
   assert.equal(event.result!.summary, "Summary 1");
-  assert.equal(event.result!.metadata!.keepID, app.rows[2]!.id);
-  assert.equal(errors.length, 1);
+  assert.equal(event.result!.metadata!.keepID, "msg_kept");
+  module.away = true;
+  const alone = fake<Parameters<typeof chats.compaction>[0]>({ sessionID: CHAT });
+  await chats.compaction(alone);
+  assert.equal(alone.result, undefined);
 });
 
 test("a compaction that only the module wanted never becomes a summary that a model writes", async () => {
@@ -586,11 +520,11 @@ test("a compaction that only the module wanted never becomes a summary that a mo
   talked(app, module);
   module.wants = "msg_marker1";
   await send(chats, app);
-  const compaction = () => fake<Parameters<typeof chats.compaction>[1]>({ sessionID: CHAT });
+  const compaction = () => fake<Parameters<typeof chats.compaction>[0]>({ sessionID: CHAT });
   module.away = true;
-  await assert.rejects(chats.compaction({ session: app.session }, compaction()), { code: "cortexkit_marker_not_needed" });
+  await assert.rejects(chats.compaction(compaction()), { code: "cortexkit_marker_not_needed" });
   // The next compaction is left to OpenCode again.
-  await chats.compaction({ session: app.session }, compaction());
+  await chats.compaction(compaction());
 });
 
 test("the module hears the model's limits and that the app compacts by itself", async () => {

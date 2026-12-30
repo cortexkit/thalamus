@@ -1,6 +1,6 @@
 use super::*;
 use crate::runner::run_params::ModelLimits;
-use crate::runner::{spend_check::Question, spend_holds::unknown_hold_end};
+use crate::runner::spend_check::Question;
 use cortexkit_role_budget::{
     self as wire, Kind, ReleaseReply, ReleaseRequest, ReplyDecodeError, Verdict, VerdictRequest,
     WithdrawReply, WithdrawRequest, BUDGET_RUN_APPROVAL_CAPABILITY, BUDGET_UNPRICED_CAPABILITY,
@@ -224,7 +224,7 @@ async fn ask_for_run(
                         .as_ref()
                         .ok()
                         .and_then(|body| body["hold_expires_at_ms"].as_u64())
-                        .unwrap_or_else(unknown_hold_end),
+                        .unwrap_or_else(|| crate::now().0.saturating_add(24 * 60 * 60 * 1000)),
                     admission_id: request.clone(),
                     owner: Some(late.owner.clone()),
                 };
@@ -441,11 +441,8 @@ impl Relay {
             if refuses_limit {
                 crate::runner::spend_limit::no_card(&mut question);
             }
-            // The contract takes a run only beside the login that pays. A question about no
-            // amount is no step of the run, but asks whether a limit applies by now: with the
-            // run named, the person would be asked to allow $0.00.
-            let step = question.get("credential_id").is_some() && question["est_cost_nanos"] != 0;
-            if let Some((_, run_id)) = run.filter(|_| step) {
+            // The contract takes a run only beside the login that pays.
+            if let Some((_, run_id)) = run.filter(|_| question.get("credential_id").is_some()) {
                 if self.approves_runs(&module).await {
                     question["run_id"] = run_id.into();
                 }
@@ -565,12 +562,12 @@ impl Relay {
             BudgetAnswer::Verdict(
                 Verdict::Allow {
                     hold_id: Some(hold_id),
-                    hold_expires_at_ms,
+                    hold_expires_at_ms: Some(expires_at_ms),
                 },
                 owner,
             ) => Placement::Kept(PlacedHold {
                 hold_id,
-                expires_at_ms: hold_expires_at_ms.unwrap_or_else(unknown_hold_end),
+                expires_at_ms,
                 admission_id: admission_id.to_owned(),
                 owner: Some(owner),
             }),

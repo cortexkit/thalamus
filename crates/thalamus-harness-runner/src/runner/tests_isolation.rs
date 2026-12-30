@@ -147,14 +147,6 @@ async fn maintenance_isolated(pass: Maintenance, race: bool) {
         }
         Ok(())
     }).unwrap();
-    if matches!(pass, Maintenance::Replies) {
-        // The pass runs in a chat that cleans its replies.
-        let cleaned = crate::neutral::reply_text::Replies::cleaned(None);
-        rig.runner
-            .store
-            .content
-            .remember_replies(&reference, cleaned);
-    }
     let mut rows = rig.host.session(|session| session.rows.clone());
     rows.push(row.clone());
     let (entered, reading) = tokio::sync::oneshot::channel();
@@ -229,7 +221,7 @@ async fn maintenance_isolated(pass: Maintenance, race: bool) {
         let expected = store::harness_content::entry_digest(
             &store::harness_content::served_message(
                 crate::compaction::OPENCODE2_SERIALIZER_PROFILE,
-                crate::neutral::reply_text::Cleaning::EverySign,
+                true,
                 &row,
             )
             .unwrap(),
@@ -856,12 +848,7 @@ async fn a_reply_sealed_under_the_earlier_cleaning_is_served_then_moved_and_rais
     let (reference, mid, row) = cleaned_session_answered(&rig, &written).await;
     let profile = crate::compaction::OPENCODE2_SERIALIZER_PROFILE;
     let earlier = content::served_cleaned_before(profile, &row).unwrap();
-    let current = content::served_message(
-        profile,
-        crate::neutral::reply_text::Cleaning::EverySign,
-        &row,
-    )
-    .unwrap();
+    let current = content::served_message(profile, true, &row).unwrap();
     assert_eq!(earlier["content"][0]["text"], "the file  holds it");
     assert_eq!(current["content"][0]["text"], "the file holds it");
     // As an earlier build left it: on the digest of the text that build served.

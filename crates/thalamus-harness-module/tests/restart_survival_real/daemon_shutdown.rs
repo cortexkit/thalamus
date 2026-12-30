@@ -61,22 +61,12 @@ async fn census(
         helpers.push(record.keeper.as_ref().unwrap().identity.clone());
         all.extend(held);
     }
+    let mut observed: Vec<_> = processes_running(&rig.module_exe)
+        .into_iter()
+        .map(|(identity, _)| identity)
+        .collect();
+    observed.sort_by_key(|identity| identity.pid);
     helpers.sort_by_key(|identity| identity.pid);
-    let running = || {
-        let mut observed: Vec<_> = processes_running(&rig.module_exe)
-            .into_iter()
-            .map(|(identity, _)| identity)
-            .collect();
-        observed.sort_by_key(|identity| identity.pid);
-        observed
-    };
-    // The process that launches a holder runs the module's program, too, and ends soon after.
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let mut observed = running();
-    while observed != helpers && Instant::now() < deadline {
-        sleep(Duration::from_millis(100)).await;
-        observed = running();
-    }
     assert!(!observed.is_empty(), "the module census must not be empty");
     assert_eq!(observed, helpers, "unexpected module, holder or keeper");
     assert_eq!(
@@ -156,11 +146,6 @@ async fn daemon_shutdown(declared_restart: bool) {
     }
     assert!(processes_running(&rig.module_exe).is_empty());
     assert_eq!(live_opencode_servers(&data), 0);
-    // Its last line says that it closed its stores. A module that waited for the vault, which
-    // ends with the service, used up its time or was killed before that.
-    let log = logs(&rig.root);
-    assert!(log.contains("harness module stopped"), "{log}");
-    assert!(!log.contains("host_shutdown_budget_exhausted"), "{log}");
     rig.assert_pis(&[]);
     eprintln!("DAEMON_SHUTDOWN_GONE {}", json!(before.iter().map(|identity| json!({
         "recorded": identity, "observed": read_identity(identity.pid).unwrap(), "proven_gone": proven_gone(identity),

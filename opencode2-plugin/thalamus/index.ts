@@ -1614,7 +1614,6 @@ export function createThalamus({
         generation: Number.isSafeInteger(surface.generation) ? surface.generation! : null,
         marker,
         epoch,
-        ...(plan?.signs_above !== undefined ? { signsAbove: plan.signs_above } : {}),
         route,
       };
       const newest = handed.findLast((message) => typeof message.id === "string" && message.id !== marker)?.id;

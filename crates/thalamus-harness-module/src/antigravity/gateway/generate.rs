@@ -438,11 +438,6 @@ async fn exchange(
         } else {
             None
         };
-        if class == RequestClass::Planner {
-            // A restart doesn't wait for a request that itself waits for an account or a limit.
-            // So it can have begun meanwhile, and would cut the answer.
-            deps.render.hold_before_restart(session).await;
-        }
         check_live(registration)?;
         let mut attempt = Attempt::new(deps.payer.clone(), session, &account, class, admission_id);
         let started_at_ms = crate::now().0;

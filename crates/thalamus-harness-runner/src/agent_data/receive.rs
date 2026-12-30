@@ -43,9 +43,7 @@ pub(crate) mod spool;
 pub mod stage;
 
 #[cfg(any(test, feature = "test-seams"))]
-pub use folder::tests::{
-    root as test_root, Inventory as TestInventory, WithoutFolders as TestWithoutFolders,
-};
+pub use folder::tests::{root as test_root, Inventory as TestInventory};
 pub(crate) use folder::Registry;
 pub use host::Host;
 pub use host::{Connected, Server};
@@ -102,8 +100,6 @@ impl Kind {
 
 pub struct Receiver {
     root: PathBuf,
-    /// This module's data folder.
-    data: PathBuf,
     door: Door<dyn Transport>,
     registry: Arc<dyn Registry>,
     opencode: Option<Arc<dyn Host>>,
@@ -174,7 +170,6 @@ impl Receiver {
     ) -> Self {
         Self {
             root: staging_root(root),
-            data: root.to_owned(),
             door: Door::new(door),
             registry,
             opencode,
@@ -218,7 +213,7 @@ impl Receiver {
         agent: &str,
         former: &Path,
     ) -> Result<folder::Folder, ErrorBody> {
-        folder::find(self.registry.as_ref(), agent, Some(former), &self.data).await
+        folder::find(self.registry.as_ref(), agent, Some(former)).await
     }
 
     pub(crate) async fn project_folder(
@@ -240,7 +235,7 @@ impl Receiver {
     ) -> Result<bool, ErrorBody> {
         folder::project_folders(self.registry.as_ref(), project, Some(chosen))
             .await
-            .map(|known| !known.folders.is_empty())
+            .map(|folders| !folders.is_empty())
     }
 
     pub(crate) fn pi_paths(
@@ -450,7 +445,6 @@ impl Receiver {
                     self.registry.as_ref(),
                     &loaded.source.agent_id,
                     former_folder.as_deref().map(Path::new),
-                    &self.data,
                 )
                 .await?;
                 let pi_header = if kind == Kind::Pi {
@@ -998,8 +992,6 @@ impl Receiver {
             if let Some(closed) = &pending.closed {
                 runner.finish_return(key, *mode == Some(Return::Rebuild));
                 cuts.gate.thaw(&closed.cut, [key.as_str()]);
-                // A start passes over closed copies, so since then no host has had this chat.
-                runner.recover_again(key);
             }
         }
         for (key, held_files) in replaced {
@@ -1991,8 +1983,8 @@ pub(crate) fn admission(conn: &Connection, key: &str) -> rusqlite::Result<Option
     .optional()
 }
 
-/// Whether this is the first adoption of a copy that was closed on this computer and is open
-/// again. The copy kept its plan, and a change that was accepted and still waited.
+/// A reopened copy still has its previous execution plan. The runner reports that
+/// plan when the controller (Prefrontal) adopts the head, before any plan refresh.
 pub(crate) fn reopen_adoption(
     conn: &Connection,
     key: &str,
@@ -2094,7 +2086,7 @@ async fn import_key(
 
 /// The Antigravity releases this build knows the steps of, oldest first. A chat brings the
 /// layout its steps are read with, so one of an older release that isn't here can't go on.
-pub const ANTIGRAVITY_MOVE_VERSIONS: &[&str] = &["1.5.29", "1.5.32", "1.6.1", "1.6.7"];
+pub const ANTIGRAVITY_MOVE_VERSIONS: &[&str] = &["1.5.29", "1.5.32", "1.6.1"];
 
 /// Releases of Pi and Claude Code that have been out before this build. Only [`read_formats`]
 /// needs their names, because it can't say "every older one".
@@ -2260,7 +2252,6 @@ fn a_chat_moves_to_the_same_release_or_a_newer_one_also_beyond_this_build() {
     );
     assert_eq!(taken(Kind::Pi, "1.9.1", "1.10.0"), (true, true));
     assert_eq!(taken(Kind::Antigravity, "1.5.32", "1.6.1"), (true, true));
-    assert_eq!(taken(Kind::Antigravity, "1.6.1", "1.6.7"), (true, true));
     assert_eq!(taken(Kind::OpenCode, "2.6.6", "2.6.7"), (false, false));
     let other_frame = format!("pi/1.9.1/{}", FRAME_VERSION + 1);
     check_format(Kind::Pi, &other_frame, "1.10.0").unwrap_err();

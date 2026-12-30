@@ -14,7 +14,7 @@ import type { HostPlan, MarkerAnswer, PlanInsert, PlanItem, PlanTool, StepAsks, 
 // answer that comes later is dropped, so the module answers in time with the view in use and
 // counts a view as used only when the report names the question whose answer brought it.
 export type OwnStepBody = {
-  request: string; wait_ms: number; session_id: string; at_ms: number; provider?: string; model?: string; variant?: string;
+  request: string; wait_ms: number; session_id: string; at_ms: number; provider?: string; model?: string; effort?: string;
   leaf?: string; context?: number; output?: number; compacts_at?: number; held?: StepHeld;
 };
 

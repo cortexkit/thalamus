@@ -133,7 +133,7 @@ impl Runner {
 
     /// Recover a session whose harness data came back, without the pause that its earlier
     /// tries earned. A scan that is still to come takes the session anyway.
-    pub(crate) fn recover_again(&self, session_ref: &str) {
+    pub(in crate::runner) fn recover_again(&self, session_ref: &str) {
         {
             let mut state = self.recovery.lock().unwrap_or_else(|p| p.into_inner());
             if state.scan != RecoveryScan::Complete {

@@ -19,14 +19,8 @@ impl Rig {
     fn new(app: App) -> Self {
         #[cfg(unix)]
         let temp = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
-        // The plugin takes a connection file only from inside the person's folder, and Windows
-        // can name the folder for temporary files by its short name.
         #[cfg(windows)]
-        let temp = {
-            let folder = std::env::temp_dir().canonicalize().unwrap();
-            let folder = folder.to_str().unwrap();
-            tempfile::tempdir_in(folder.strip_prefix(r"\\?\").unwrap_or(folder)).unwrap()
-        };
+        let temp = tempfile::tempdir().unwrap();
         let data = temp.path().join("module");
         let home = temp.path().join("home");
         let config = home.join(match app {
@@ -170,8 +164,8 @@ async fn personal_check_needs_the_expected_route_and_nonempty_tools() {
     check.tools(&Ok(json!({"tools": [],"missing":[],"too_old":["aft"]})));
     assert!(matches!(&*progress.borrow(), Progress::TooOld(parts) if parts == &["aft"]));
     assert_eq!(
-        failure(App::Pi, "too_old", Some("Agent Foundational Toolkit"))["message"],
-        "Your version of Agent Foundational Toolkit is too old for your own Pi. Update CortexKit and try again."
+        failure(App::Pi, "too_old", Some("Code Tools"))["message"],
+        "Your version of Code Tools is too old for your own Pi. Update CortexKit and try again."
     );
     check.tools(&Ok(
         json!({"tools": [{"name":"test_tool"}],"too_old":["magic-context"]}),
@@ -241,7 +235,7 @@ async fn serve_tools(
             &info.key,
             &info.daemon_id,
             &info.daemon_ver,
-            Duration::from_secs(60),
+            Duration::from_secs(2),
         )
         .await
         .is_ok()
@@ -254,8 +248,6 @@ async fn serve_tools(
         let body: Value = serde_json::from_slice(&request.body).unwrap();
         let mut fetched = false;
         let response = match body["op"].as_str() {
-            // The plugin watches the service to hear of its end. Nothing changes here.
-            Some("catalog.watch") => continue,
             Some("server.describe") => {
                 json!({"op":"server.describe","protocol_ver":request.header.ver,"subc_ops":["route.open"],"capabilities":[],"connected_clients":1})
             }
@@ -331,22 +323,7 @@ async fn real(app: App, binary: &Path, version: &str) {
             std::future::pending::<Value>().await
         } => result,
     };
-    let said = [
-        format!(
-            "share/cortexkit/thalamus-harness/personal/logs/{}.log",
-            app.harness()
-        ),
-        format!(
-            "AppData/Local/cortexkit/thalamus-harness/personal/logs/{}.log",
-            app.harness()
-        ),
-    ]
-    .map(|log| fs::read_to_string(rig.home.join(log)).unwrap_or_default());
-    assert_eq!(
-        reply,
-        json!({"ok":true,"version":version}),
-        "the plugin's log: {said:?}"
-    );
+    assert_eq!(reply, json!({"ok":true,"version":version}));
     let worked: Value =
         serde_json::from_slice(&fs::read(entry.join("worked.json")).unwrap()).unwrap();
     assert_eq!(worked["format"], 1);

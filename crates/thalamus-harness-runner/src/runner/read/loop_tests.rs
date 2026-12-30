@@ -6,12 +6,12 @@ use super::*;
 fn an_antigravity_reply_is_read_without_the_number_its_model_repeated() {
     let reply = |text: &str| json!({"id": "step-1", "kind": "model", "role": "model", "stepDigest": "d", "parts": [{"text": text}]});
     let numbered = reply("\u{a7}2\u{a7} Later. <wake off/>").to_string();
-    let shown = as_messages_show(numbered.clone(), Some(Cleaning::EverySign)).unwrap();
+    let shown = as_messages_show(numbered.clone(), true).unwrap();
     assert_eq!(
         serde_json::from_str::<Value>(&shown).unwrap(),
         reply("Later. <wake off/>")
     );
-    assert_eq!(as_messages_show(numbered.clone(), None).unwrap(), numbered);
+    assert_eq!(as_messages_show(numbered.clone(), false).unwrap(), numbered);
 }
 
 /// An OpenCode 2 tool's display facts come from its stored item: `ran` and

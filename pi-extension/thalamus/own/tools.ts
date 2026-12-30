@@ -1,4 +1,4 @@
-// CortexKit's tools in a person's own Pi: Agent Foundational Toolkit' and Magic Context's, beside Pi's own
+// CortexKit's tools in a person's own Pi: Code Tools' and Magic Context's, beside Pi's own
 // and in the place of some.
 //
 // A change of the tools makes every chat pay for a new prompt cache, so the set is fixed
@@ -160,7 +160,7 @@ export function createOwnTools({ call, kept, settled = () => {}, away = () => {}
   }
 
   // Puts a question to the person. Pi has no permission rules, and its own tools ask nobody.
-  // So only the exceptions reach the person, as with the extension that Agent Foundational Toolkit had for Pi.
+  // So only the exceptions reach the person, as with the extension that Code Tools had for Pi.
   async function ask(ctx: ExtensionContext, question: OwnQuestion, taken: AbortSignal): Promise<Answered> {
     if (question.exception !== true) return { answer: { outcome: "allowed" } };
     // In RPC mode a dialog goes to a program that may never answer it, so only Pi's own

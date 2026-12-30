@@ -1260,7 +1260,7 @@ pub struct DisplayState {
     /// Whether the model's text is cleaned of tag markers before readers see it, as
     /// the transcript cleans it: the session renders tags and does not answer its
     /// structured output as final text.
-    pub(super) cleaning: Cleaning,
+    pub(super) clean_text: bool,
     active: std::collections::BTreeSet<String>,
     /// The replies whose host finished them, and that aren't stored yet.
     unread: std::collections::BTreeSet<String>,
@@ -1287,7 +1287,7 @@ impl Default for DisplayState {
             block_order: false,
             parts: BTreeMap::new(),
             raw: BTreeMap::new(),
-            cleaning: Cleaning::AsWritten,
+            clean_text: false,
             active: Default::default(),
             unread: Default::default(),
             withdrawn: BTreeMap::new(),
@@ -1404,7 +1404,7 @@ impl DisplayState {
     /// them. A long reply comes in thousands of pieces, so its text isn't copied for each.
     /// `false`, with nothing changed, for a part that isn't shown like that.
     fn lengthen(&mut self, slot: &(String, PartKey), kind: &str, delta: &str, order: u64) -> bool {
-        if self.cleaning != Cleaning::AsWritten && kind == "text" {
+        if self.clean_text && kind == "text" {
             return false;
         }
         let (Some(whole), Some(raw)) = (self.parts.get_mut(slot), self.raw.get_mut(slot)) else {
@@ -1572,7 +1572,7 @@ impl DisplayState {
         if event["type"] == "display_reset" {
             return true;
         }
-        if self.cleaning == Cleaning::AsWritten || event["type"] != "text_delta" {
+        if !self.clean_text || event["type"] != "text_delta" {
             return false;
         }
         let (Some(id), Some(part), Some(delta)) = (
@@ -1590,7 +1590,7 @@ impl DisplayState {
             .get(&key)
             .and_then(|whole| whole["delta"].as_str())
             .unwrap_or("");
-        !showable(&raw, "text", self.cleaning).starts_with(shown)
+        !showable(&raw, "text", true).starts_with(shown)
     }
 
     /// Show a live part's text as the host now reports it, keyed by `mid` or, when
@@ -1607,7 +1607,7 @@ impl DisplayState {
         order: Option<u64>,
     ) {
         let key = (mid.to_owned(), PartKey::new(id));
-        let shown = showable(&raw, kind, self.cleaning);
+        let shown = showable(&raw, kind, self.clean_text);
         let before = self
             .parts
             .get(&key)
@@ -1672,15 +1672,15 @@ fn with_delta(whole: &Value, delta: &str, left_out: Option<&str>) -> Value {
         .collect()
 }
 
-/// How a session's live model text is cleaned of tag markers: as the stored reply will be.
-fn cleans_model_text(members: &IntakeMembers, tags_moved: bool) -> Cleaning {
-    let replies = super::replies_of(
+/// Whether a session's live model text is cleaned of tag markers: the same rule that
+/// sets a stored reply's cleaning bit (the session renders tags and does not answer its
+/// structured output as final text).
+fn cleans_model_text(members: &IntakeMembers, tags_moved: bool) -> bool {
+    super::cleans_replies(
         members.render_tags.unwrap_or(false) && !tags_moved,
         members.compaction.is_some(),
         members.frozen.as_deref().unwrap_or(&Map::new()),
-        members.signs_after,
-    );
-    replies.newest()
+    )
 }
 
 /// The members of a session record live-text intake needs. A host streams a reply as
@@ -1701,7 +1701,6 @@ struct IntakeMembers {
     /// tag ledger ([`Runner::tags_moved`]).
     native_id: Option<String>,
     excluded_message_ids: Option<std::collections::BTreeSet<String>>,
-    signs_after: Option<u64>,
 }
 
 impl IntakeMembers {
@@ -1715,7 +1714,6 @@ impl IntakeMembers {
         "$.project_root",
         "$.host.native_id",
         "$.excluded_message_ids",
-        "$.signs_after",
     ];
 }
 
@@ -1731,8 +1729,8 @@ const OPEN_MARKER_CHARS: usize = 16;
 /// A short tail from the last `§`, with no whitespace in it, is held back: later text
 /// could still make it a marker, and showing it would put a marker on the screen that
 /// the stored message never shows.
-fn showable(raw: &str, kind: &str, cleaning: Cleaning) -> String {
-    if cleaning == Cleaning::AsWritten || kind != "text" {
+fn showable(raw: &str, kind: &str, clean: bool) -> String {
+    if !clean || kind != "text" {
         return raw.to_owned();
     }
     let settled = match raw.rfind('§') {
@@ -1744,7 +1742,7 @@ fn showable(raw: &str, kind: &str, cleaning: Cleaning) -> String {
         }
         _ => raw,
     };
-    cleaning.clean(settled)
+    crate::neutral::reply_text::clean(settled)
 }
 
 fn message_control(tx: &mut store::Tx<'_>, event: Value) {
@@ -3693,13 +3691,13 @@ impl Runner {
                     Ok((shown, stored_pending))
                 })
                 .map_err(super::window::unreadable!())?;
-            let cleaning = cleans_model_text(record, tags_moved);
+            let clean_text = cleans_model_text(record, tags_moved);
             if block_order {
                 self.record_display_active(session, &shown)?;
             }
             let mut states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
             let state = states.entry(session.to_owned()).or_default();
-            state.cleaning = cleaning;
+            state.clean_text = clean_text;
             state.set_block_order(session, block_order);
             state.ordered.pending.extend(stored_pending);
             for frame in shown {
@@ -4607,7 +4605,7 @@ mod display_state_tests {
     #[test]
     fn a_tag_marker_the_model_writes_never_streams() {
         let mut state = DisplayState {
-            cleaning: Cleaning::EverySign,
+            clean_text: true,
             ..DisplayState::default()
         };
         let mut frames = state.sender.subscribe();
@@ -4643,7 +4641,7 @@ mod display_state_tests {
             event
         };
         let mut state = DisplayState {
-            cleaning: Cleaning::EverySign,
+            clean_text: true,
             ..DisplayState::default()
         };
         let mut frames = state.sender.subscribe();

@@ -270,6 +270,7 @@ impl Runner {
                 tracing::info!(target: "runner", %error, "OpenCode billing roots publication will retry on the next retention sweep");
             }
             self.settle_media_backfill();
+            self.forget_old_step_answers_later();
             let known: BTreeSet<&String> = refs.iter().collect();
             self.forget_unlisted_sessions(&known);
             self.forget_upload_copies(&known);

@@ -57,16 +57,6 @@ impl Routing {
                         "request text reached Routing"
                     );
                     state.questions.push(params.clone());
-                    if params["task"] != "magic-context.summary" {
-                        // Routing's own rules: the chat's model is for summaries alone, and
-                        // nobody chose another. It says why with a code and no words.
-                        if params.get("chat_model").is_some() {
-                            return Some(json!({"code":"invalid_request","message":"invalid"}));
-                        }
-                        return Some(
-                            json!({"result":{"none":{"code":"cost_unknown","retryable":false}}}),
-                        );
-                    }
                     let model = if params["tried"].as_array().unwrap().is_empty() {
                         0
                     } else {
@@ -238,7 +228,6 @@ impl Rig {
         let root = crate::tests::module_data_dir();
         let outside = tempfile::tempdir().unwrap();
         let database = own_store(outside.path());
-        with_messages(&database);
         config(root.path(), true);
         let routing = Arc::<Mutex<Routing>>::default();
         let daemon = Self::boot(root.path(), &routing).await;
@@ -718,7 +707,7 @@ async fn routing_uses_the_live_chat_scope_or_a_temporary_personal_scope() {
     assert_eq!(rig.routing.lock().unwrap().scopes[0]["ref"], rig.session);
     let (ty, answer) = rig.daemon.ask(WINDOW, chat("personal.closed")).await;
     assert_eq!(ty, FrameType::Response, "{answer}");
-    rig.daemon.scopes_end().await;
+    assert!(rig.daemon.scopes.is_empty());
     entry(&rig.ask(&request).await);
     assert!(rig.routing.lock().unwrap().scopes[1]["ref"]
         .as_str()
@@ -728,46 +717,6 @@ async fn routing_uses_the_live_chat_scope_or_a_temporary_personal_scope() {
         rig.daemon.scopes.is_empty(),
         "the temporary scope was not ended"
     );
-    rig.daemon.end().await;
-}
-
-#[tokio::test]
-async fn only_a_summary_may_use_the_chats_own_model() {
-    let mut rig = Rig::new().await;
-    rusqlite::Connection::open(&rig.database)
-        .unwrap()
-        .execute(
-            "INSERT INTO session_message(id,session_id,type,seq,data) VALUES('message','chat','user',1,?1)",
-            [json!({"text":"Continue","time":{"created":1}}).to_string()],
-        )
-        .unwrap();
-    let step = |provider: &str, model: &str, effort: &str| {
-        json!({"method":"personal.exchange","params":{"path":"/own/step","body":{
-        "session_id":"chat","request":"message","newest":"message","wait_ms":8_000,
-        "provider":provider,"model":model,"variant":effort,
-        "context":200_000,"output":64_000}}})
-    };
-    // Pi's word for no thinking is in no model's list of efforts.
-    let off = step("anthropic", "claude-haiku-5-5", "off");
-    let (ty, answer) = rig.daemon.ask(WINDOW, off).await;
-    assert_eq!(ty, FrameType::Response, "{answer}");
-    let summary = choose(&rig.session, json!([]));
-    let selected = entry(&rig.ask(&summary).await);
-    let low = step("openai", "gpt-6.3-astra", "low");
-    let (ty, answer) = rig.daemon.ask(WINDOW, low).await;
-    assert_eq!(ty, FrameType::Response, "{answer}");
-    entry(&rig.ask(&summary).await);
-    let mut nightly = summary;
-    nightly["params"]["task"] = json!("magic-context.dream.compress-cues");
-    assert_eq!(
-        rig.ask(&nightly).await["result"]["none"],
-        json!({"code":"cost_unknown","retryable":false,"message":"No model is chosen for nightly work."})
-    );
-    let questions = rig.routing.lock().unwrap().questions.clone();
-    assert_eq!(questions.len(), 3);
-    assert_eq!(questions[0]["chat_model"], selected);
-    assert_eq!(questions[1]["chat_model"]["effort"], "low");
-    assert_eq!(questions[2].get("chat_model"), None);
     rig.daemon.end().await;
 }
 

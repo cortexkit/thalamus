@@ -76,7 +76,6 @@ mod warm;
 use crate::runner::lost_login::LostLogin;
 pub use crate::runner::media_limits::MediaNote;
 use crate::runner::routing::LimitedRequest;
-use crate::runner::store::entry_codec::anthropic::OWN_REFUSAL;
 pub use forward::{AuthScheme, GatewayAuth, GatewayUpstream, Upstream};
 #[cfg(all(test, feature = "test-support"))]
 pub(crate) use pass_through::ANSWERED;
@@ -135,14 +134,6 @@ pub const HELD_FOR: std::time::Duration = std::time::Duration::from_secs(30);
 /// ones (the prompt, or the tool results the request carries) to its session file around
 /// when it sends the request.
 pub const NEWEST_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
-
-/// Which messages of the chat a model request carried.
-#[derive(Clone, Debug)]
-pub enum RequestReach {
-    Known(crate::runner::AnswerCheckRequest),
-    /// Its newest messages, for the session file to say once it holds them.
-    Tail(super::journal::RequestTail),
-}
 
 /// One forwarded request, for tests: its session, its body as Claude Code wrote it apart
 /// from tool names (what a gateway that renders nothing sends), and the body sent.
@@ -830,7 +821,7 @@ pub trait GatewaySessions: Send + Sync {
         _run_id: &str,
         _messages: &[Value],
         _rendered: Option<&[Option<String>]>,
-    ) -> Option<RequestReach> {
+    ) -> Option<crate::runner::AnswerCheckRequest> {
         None
     }
 
@@ -839,7 +830,7 @@ pub trait GatewaySessions: Send + Sync {
         _session_ref: &str,
         _run_id: &str,
         _reply: &str,
-        _reach: RequestReach,
+        _users: crate::runner::AnswerCheckRequest,
     ) {
     }
 
@@ -1842,7 +1833,7 @@ async fn step(
                     answer_check_rendered.as_deref(),
                 )
                 .await
-                .map(|reach| (run_id.to_owned(), reach))
+                .map(|users| (run_id.to_owned(), users))
         } else {
             None
         };
@@ -1965,12 +1956,6 @@ async fn step(
         let cleared = forward::clear(&*state.sessions, &held)
             .await
             .map_err(|refusal| untrusted(state, hosted, &run, refusal))?;
-        // A restart doesn't wait for a request that itself waits for an account or a limit. So
-        // it can have begun meanwhile, and would cut the answer.
-        state
-            .sessions
-            .hold_before_restart(&hosted.session_ref)
-            .await;
         if sending.is_none() {
             record_handoff().await;
         }
@@ -2474,7 +2459,7 @@ fn respond<B>(
     kept: Option<(Arc<kept::KeptRequest>, crate::kept_requests::Answering)>,
     model: &str,
     started_at_ms: u64,
-    answer_check_seen: Option<(String, RequestReach)>,
+    answer_check_seen: Option<(String, crate::runner::AnswerCheckRequest)>,
 ) -> Result<Response<GatewayBody>, Refusal>
 where
     B: hyper::body::Body<Data = Bytes> + Unpin + Send + 'static,
@@ -2544,8 +2529,8 @@ where
     .with_completed(payer::on_completed(
         attempt.clone(),
         Box::new(move |message, blocks, usage| {
-            if let Some((run, reach)) = &answer_check_seen {
-                steps_to.answer_check_reply(&steps_of, run, message, reach.clone());
+            if let Some((run, users)) = &answer_check_seen {
+                steps_to.answer_check_reply(&steps_of, run, message, users.clone());
             }
             steps_to.model_step(
                 &steps_of,
@@ -3066,7 +3051,7 @@ impl Refusal {
 
     fn body(&self) -> Bytes {
         let body = json!({"type": "error", "error": {"type": self.kind,
-            "message": format!("{OWN_REFUSAL}{}", self.message)}});
+            "message": format!("thalamus gateway: {}", self.message)}});
         Bytes::from(body.to_string())
     }
 

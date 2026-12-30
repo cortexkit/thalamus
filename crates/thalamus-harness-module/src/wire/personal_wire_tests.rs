@@ -85,7 +85,7 @@ impl Daemon {
             extension,
         )
         .await;
-        let ready = tokio::time::timeout(Duration::from_secs(60), async {
+        let ready = tokio::time::timeout(Duration::from_secs(12), async {
             let mut serving = waiting.await.unwrap();
             serving
                 .wait_for(|state| matches!(state, Serving::Ready { .. }))
@@ -133,7 +133,7 @@ impl Daemon {
             .unwrap();
             write_frame(&mut self.control, &request).await.unwrap();
         }
-        tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::time::timeout(Duration::from_secs(10), async {
             let mut replies = [const { None }; N];
             while replies.iter().any(Option::is_none) {
                 let answer = read_frame(&mut self.control)
@@ -169,31 +169,6 @@ impl Daemon {
         })
         .await
         .unwrap_or_else(|_| panic!("the module didn't answer: {calls:?}"))
-    }
-
-    /// Serve the module until the last scope has ended. It asks Agent Foundational Toolkit about commands
-    /// between the app's word and the end.
-    async fn scopes_end(&mut self) {
-        tokio::time::timeout(Duration::from_secs(60), async {
-            while !self.scopes.is_empty() {
-                let frame = read_frame(&mut self.control)
-                    .await
-                    .unwrap()
-                    .expect("module stopped before its scopes ended");
-                if frame.header.ty != FrameType::Request {
-                    continue;
-                }
-                if frame.header.channel == 0 {
-                    self.scope_request(frame).await;
-                } else {
-                    let body = serde_json::from_slice(&frame.body).unwrap();
-                    self.notices.push((frame.header.channel, body));
-                    self.app_requests.push_back(frame);
-                }
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("these scopes never ended: {:?}", self.scopes));
     }
 
     async fn scope_request(&mut self, frame: Frame) {
@@ -256,19 +231,10 @@ impl Daemon {
 
     async fn end(self) {
         drop(self.control);
-        let stopped = tokio::time::timeout(Duration::from_secs(60), self.module).await;
+        let stopped = tokio::time::timeout(Duration::from_secs(12), self.module).await;
         self.sdk.abort();
         let _ = self.sdk.await;
-        if let Err(error) = stopped.expect("the module didn't stop").unwrap() {
-            use std::io::ErrorKind::{ConnectionAborted, ConnectionReset};
-            // Windows' word for a connection that closed while something was still on its way.
-            let io = error
-                .source()
-                .and_then(|e| e.downcast_ref::<std::io::Error>());
-            let closed =
-                io.is_some_and(|e| matches!(e.kind(), ConnectionAborted | ConnectionReset));
-            assert!(closed, "{error:?}");
-        }
+        stopped.expect("the module didn't stop").unwrap().unwrap();
     }
 }
 
@@ -335,11 +301,7 @@ async fn personal_apps_is_direct_and_does_not_open_the_personal_store() {
     assert_eq!(app["entry"]["key"], "plugins");
     assert_eq!(
         app["entry"]["value"],
-        json!(root
-            .path()
-            .canonicalize()
-            .unwrap()
-            .join("personal/app/opencode2"))
+        json!(root.path().join("personal/app/opencode2"))
     );
     assert!(!root.path().join("personal").exists());
     bind_app(&mut daemon, 18, Some("no")).await;
@@ -449,28 +411,6 @@ fn own_store(folder: &Path) -> PathBuf {
         "CREATE TABLE session_v2(id TEXT PRIMARY KEY, parent_id TEXT); INSERT INTO session_v2 VALUES('chat',NULL)",
     ).unwrap();
     path
-}
-
-/// The tables in which OpenCode 2.7.0 keeps the messages of the chats of [`own_store`].
-fn with_messages(database: &Path) {
-    rusqlite::Connection::open(database)
-        .unwrap()
-        .execute_batch(
-            "ALTER TABLE session_v2 ADD COLUMN directory TEXT NOT NULL DEFAULT '/place';
-             ALTER TABLE session_v2 ADD COLUMN fork_session_id TEXT;
-             ALTER TABLE session_v2 ADD COLUMN fork_boundary TEXT;
-             ALTER TABLE session_v2 ADD COLUMN revert TEXT;
-             ALTER TABLE session_v2 ADD COLUMN version TEXT NOT NULL DEFAULT '2.7.0';
-             CREATE TABLE session_message(id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
-             type TEXT NOT NULL, seq INTEGER NOT NULL, data TEXT NOT NULL,
-             time_created INTEGER DEFAULT 1, time_updated INTEGER DEFAULT 1,
-             UNIQUE(session_id,seq));
-             CREATE INDEX by_row_type ON session_message(session_id,type,seq);
-             CREATE TABLE session_part(session_id TEXT NOT NULL,message_id TEXT NOT NULL,
-             ordinal INTEGER NOT NULL,type TEXT NOT NULL,data TEXT NOT NULL);
-             CREATE INDEX by_message ON session_part(session_id,message_id,ordinal);",
-        )
-        .unwrap();
 }
 
 fn app_attach(folder: &Path, database: &Path) -> Value {
@@ -680,7 +620,7 @@ async fn personal_double_open_keeps_one_session_scope_and_plan_and_one_window_ca
     assert_eq!(daemon.scopes, scopes);
     let (ty, answer) = daemon.ask(8, chat("personal.closed")).await;
     assert_eq!(ty, FrameType::Response, "{answer}");
-    daemon.scopes_end().await;
+    assert!(daemon.scopes.is_empty());
     drop(store);
     daemon.end().await;
 }

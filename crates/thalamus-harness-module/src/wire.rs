@@ -2101,12 +2101,6 @@ async fn run_inner(
     };
     tracing::info!(target: "lifecycle", ?row, ?reason,
         "the control connection ended; stopping");
-    // Without a notice and without a restart of our own, the service itself is gone.
-    let service_ended =
-        reason.is_none_or(|reason| *reason == subc_client_rs::RouteCloseReason::DaemonShutdown);
-    if service_ended {
-        secrets.service_ended();
-    }
     if let Some(watcher) = watcher {
         watcher.abort();
     }
@@ -2195,12 +2189,8 @@ async fn run_inner(
     // that left less than the drain's own bound waits only until the budget ends, and
     // whatever the drain couldn't send stays in the outbox for the next start.
     if let Some(routing) = &routing {
-        let budget = if service_ended {
-            crate::routing::STORE_BUDGET
-        } else {
-            crate::routing::DRAIN_BUDGET
-        };
-        let drain_deadline = stop_deadline.min(tokio::time::Instant::now() + budget);
+        let drain_deadline =
+            stop_deadline.min(tokio::time::Instant::now() + crate::routing::DRAIN_BUDGET);
         routing.drain(drain_deadline).await;
     }
     health.connected(false);
@@ -2364,7 +2354,9 @@ fn not_served(request: &Frame, why: &str) -> Result<Frame, Error> {
     if why != start_hold::STORE_DAMAGED {
         return error(request, "transient", why);
     }
-    refusal_frame(request, &crate::runner::Refusal::store_damaged())
+    let body = serde_json::json!({"code": "host_unavailable", "message": why,
+        "detail": {"host_error": "store_damaged"}});
+    reply(request, FrameType::Error, body)
 }
 
 pub(crate) async fn send(tx: &mpsc::Sender<Frame>, frame: Frame) -> Result<(), Error> {
@@ -3824,18 +3816,20 @@ fn log_refused_send(
         .attested()
         .map(|principal| format!("{principal:?}"))
         .unwrap_or_default();
-    let named = |name: &str| {
-        let detail = refusal.detail.as_ref();
-        detail
-            .and_then(|detail| detail[name].as_str())
-            .unwrap_or("-")
-    };
+    let field = refusal
+        .detail
+        .as_ref()
+        .and_then(|detail| detail["field"].as_str())
+        .unwrap_or("-");
     // Some refusals of one field have several causes (a scope with no folder, or a
-    // folder that isn't there); only the detail names which one. The same goes for the
-    // host's own code: many of them become one code of the contract.
+    // folder that isn't there); only the detail names which one.
+    let problem = refusal
+        .detail
+        .as_ref()
+        .and_then(|detail| detail["problem"].as_str())
+        .unwrap_or("-");
     tracing::info!(target: "runner", method, caller = %caller, harness = %binding.identity.harness,
-        session = %binding.identity.session, code = %refusal.code, field = named("field"),
-        problem = named("problem"), host_error = named("host_error"),
+        session = %binding.identity.session, code = %refusal.code, field, problem,
         "a send or session start was refused");
 }
 
@@ -3876,18 +3870,7 @@ async fn subscribe_stream(
         Some(serde_json::Value::String(from)) => from.clone(),
         _ => "live".to_owned(),
     };
-    let damage = runner.database_damage();
-    let result = if damage.detected() {
-        Err(crate::runner::Refusal::store_damaged())
-    } else {
-        let result = runner.subscribe(&binding, &params).await;
-        if damage.detected() {
-            Err(crate::runner::Refusal::store_damaged())
-        } else {
-            result
-        }
-    };
-    let mut subscription = match result {
+    let mut subscription = match runner.subscribe(&binding, &params).await {
         Ok(subscription) => subscription,
         Err(refusal) => {
             tracing::info!(target: "runner", caller = %caller, from = %from, code = %refusal.code,
@@ -3914,15 +3897,7 @@ async fn subscribe_stream(
     };
     loop {
         // Waits on the session's change signal; an idle stream does no work.
-        let result = runner.next_events(&mut subscription).await;
-        if damage.detected() {
-            log.reason = "store_damaged";
-            if let Ok(ended) = refusal_frame(&frame, &crate::runner::Refusal::store_damaged()) {
-                let _ = send(&egress, ended).await;
-            }
-            return;
-        }
-        let events = match result {
+        let events = match runner.next_events(&mut subscription).await {
             Ok(events) => events,
             Err(e) => {
                 let (reason, ended) = stream_end_frame(&frame, &e);

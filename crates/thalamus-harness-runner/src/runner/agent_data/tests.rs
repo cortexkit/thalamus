@@ -1091,39 +1091,13 @@ impl producer::Hosts for ServerHosts {
 
 #[tokio::test]
 async fn a_restore_on_the_computer_that_wrote_the_archive_reopens_its_closed_copy() {
-    restore_where_the_archive_was_written(false).await;
-}
-
-/// An agent in a project without folders works in the folder that Prefrontal keeps for it.
-/// Nobody approved that one, and its chat comes back all the same.
-#[tokio::test]
-async fn a_restore_reopens_the_chat_of_an_agent_whose_project_has_no_folders() {
-    restore_where_the_archive_was_written(true).await;
-}
-
-async fn restore_where_the_archive_was_written(own_folder: bool) {
-    use crate::agent_data::receive::{test_root, Receiver, TestInventory, TestWithoutFolders};
+    use crate::agent_data::receive::{test_root, Receiver, TestInventory};
     use crate::agent_streams::{cursor::Cursors, ContainerNaming};
     let (f, _, reference) = idle_export().await;
     let key = reference.r#ref.as_str();
-    let home = std::fs::canonicalize(f._dir.path()).unwrap();
-    let project = home.join(if own_folder {
-        "prefrontal/agents/agent-1/workspace"
-    } else {
-        "project"
-    });
-    std::fs::create_dir_all(&project).unwrap();
-    std::fs::write(project.join("notes.md"), "kept").unwrap();
-    let data = home.join("thalamus-harness");
-    std::fs::create_dir(&data).unwrap();
-    let registry: Arc<dyn crate::agent_data::receive::Registry> = if own_folder {
-        Arc::new(TestWithoutFolders)
-    } else {
-        Arc::new(TestInventory {
-            roots: vec![test_root(&project, "bound")],
-            resolves: "the-project",
-        })
-    };
+    let project = f._dir.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let project = std::fs::canonicalize(project).unwrap();
     // The session lives on an OpenCode 2 server, whose runner state names its agent and
     // host version as every real move's does.
     let server = f._dir.path().join("opencode-server");
@@ -1180,9 +1154,12 @@ async fn restore_where_the_archive_was_written(own_folder: bool) {
         .unwrap()
         .expect("the closed copy's cursor");
     f.runner.set_move_receiver(Receiver::new(
-        &data,
+        f._dir.path(),
         door.clone(),
-        registry,
+        Arc::new(TestInventory {
+            roots: vec![test_root(&project, "bound")],
+            resolves: "the-project",
+        }),
         Some(Arc::new(ClosedHost(Arc::new(ClosedServer(
             record.session.clone(),
         ))))),
@@ -1261,20 +1238,12 @@ async fn restore_where_the_archive_was_written(own_folder: bool) {
         .with_read(|conn| cuts::is_closed(conn, key))
         .unwrap());
     std::fs::rename(offline, database).unwrap();
-    // The module started since the chat went away. That start left the closed copy alone.
-    f.runner.recover().await.unwrap();
-    f.runner.recovery_ready(key).unwrap();
     assert_eq!(
         f.runner
             .agent_data(step("activate", Some(CUT)))
             .await
             .unwrap(),
         json!({})
-    );
-    // Its host doesn't have the chat either, until a recovery hands it over.
-    assert_eq!(
-        f.runner.recovery_ready(key).unwrap_err().code,
-        cortexkit_role_llm_runner::errors::TRANSIENT
     );
     assert_eq!(
         door.cut_payload_reads(),
@@ -1299,10 +1268,6 @@ async fn restore_where_the_archive_was_written(own_folder: bool) {
         .unwrap());
     assert_eq!(cursors.load(key).unwrap().unwrap(), closed_cursor);
     f.runner.check_move_write(key).unwrap();
-    let back = f.runner.session(key).unwrap().unwrap();
-    assert_eq!(back.project_root, project.to_str().unwrap());
-    let kept = std::fs::read_to_string(project.join("notes.md")).unwrap();
-    assert_eq!(kept, "kept");
 }
 
 #[tokio::test]

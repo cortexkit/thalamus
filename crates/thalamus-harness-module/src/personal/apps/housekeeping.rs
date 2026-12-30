@@ -405,10 +405,10 @@ impl Apps {
     }
 
     async fn begin_housekeeping(&self, app: App) -> Option<Scope> {
+        let mut state = self.state.lock().await;
         let scope = Scope::housekeeping(app.harness(), self.epoch().ok()?);
-        self.owner
-            .lock()
-            .await
+        state
+            .owner
             .apply(std::slice::from_ref(&scope), &[])
             .await
             .ok()?;
@@ -508,14 +508,24 @@ impl Apps {
                 let native =
                     native(&id, &profile.store_id).expect("scan only returns this store's ids");
                 {
-                    let _chat = self.chat_locks.lock(&id).await;
-                    if !self.notice_windows(&id).await.is_empty() {
+                    let mut state = self.state.lock().await;
+                    if state.routes.get(&id).is_some_and(|routes| {
+                        routes
+                            .iter()
+                            .filter_map(std::sync::Weak::upgrade)
+                            .any(|route| route.live())
+                    }) {
                         continue;
                     }
                     // A plugin can report the same deletion while the daily scan runs.
                     // Leave a newly reported chat for the plugin-report sweep instead.
                     let reported = self.chat_deletion_reported(&id)?;
-                    if reported || self.erase(&profile, native, &id, false).await.is_err() {
+                    if reported
+                        || self
+                            .erase(&mut state, &profile, native, &id, false)
+                            .await
+                            .is_err()
+                    {
                         continue;
                     }
                 }

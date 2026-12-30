@@ -10,7 +10,7 @@
 //! destination will read, and holds them against the list.
 
 use super::{beside, mapping::Source, spool::Spool, unavailable, Refusal, CLAUDE_CODE};
-use crate::neutral::reply_text::Cleaning;
+use crate::neutral::reply_text::clean;
 use crate::neutral::{self, mapping::map_numbered_rows, Known};
 use crate::runner::closed::Bodies;
 use crate::runner::thinking;
@@ -1039,8 +1039,7 @@ impl OriginPart {
     /// for this part.
     fn became(&self, to: &Part, listed: &SourcePart) -> bool {
         // A model puts its `§N§` number in front of a reply. One side can have the reply as it
-        // was written, and the other without the number, or without any section sign.
-        let clean = |text: &str| Cleaning::EverySign.clean(text);
+        // was written, and the other without the number.
         let holds = |text: &str| {
             self.words.as_deref().is_none_or(|words| {
                 text.contains(words) || clean(text).contains(clean(words).as_str())

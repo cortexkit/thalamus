@@ -66,7 +66,7 @@ async fn open_inner() -> (SubcConsumer, RouteHandle, TcpStream, tempfile::TempDi
             &info.key,
             &info.daemon_id,
             &info.daemon_ver,
-            Duration::from_secs(60),
+            Duration::from_secs(2),
         )
         .await
         .unwrap();

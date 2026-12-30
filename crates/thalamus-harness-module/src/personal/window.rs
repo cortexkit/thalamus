@@ -136,12 +136,12 @@ fn refusal(fault: Fault) -> Refusal {
     match fault {
         Fault::Away => Refusal::new(
             "no_memory",
-            "Context and Memory Manager isn't installed or isn't running.",
+            "CortexKit Memory isn't installed or isn't running.",
             None,
         ),
         Fault::Lost => Refusal::new(
             "outcome_unknown",
-            "Context and Memory Manager didn't answer in time.",
+            "CortexKit Memory didn't answer in time.",
             None,
         ),
         Fault::Refused(error) => Refusal::new(&error.code, &error.message, error.detail),

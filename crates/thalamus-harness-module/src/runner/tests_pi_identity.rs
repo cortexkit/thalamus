@@ -55,7 +55,6 @@ fn pi_describe_lists_exactly_the_head_groups() {
         "tool_routes",
         "plan_notes",
         "head_sender",
-        "head_backup",
         "turn_directives",
         "rich_ui_stamp",
         "system_text_default",

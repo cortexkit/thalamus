@@ -42,17 +42,11 @@ fn assert_asks_for_a_limit(rig: &Rig, body: &Value) {
     assert_eq!(body["credential_id"], "key-a");
     assert_eq!(body["est_cost_nanos"], 0);
     assert!(body.get("hold_id").is_none());
-    assert!(body.get("run_id").is_none(), "{body}");
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_paid_run_without_a_hold_asks_before_each_step_and_writes_nothing() {
     let rig = paid(stand_in::owner()).await;
-    rig.fake
-        .budget_lists
-        .lock()
-        .unwrap()
-        .insert(cortexkit_role_budget::BUDGET_RUN_APPROVAL_CAPABILITY.into());
     assert_eq!(rig.main("one").await["choice"]["credential_id"], "key-a");
     rig.counted("step-one");
     let before = rig.f.runner.store.write_transactions();
@@ -129,57 +123,42 @@ async fn a_limit_set_in_the_middle_of_a_run_holds_from_its_next_step() {
     assert_eq!(hold.hold_id, "hold-late");
     assert_eq!(json!(hold.admission_id), admission);
     let calls = rig.calls("budget.verdict");
-    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(calls.len(), 3, "{calls:?}");
     assert_asks_for_a_limit(&rig, &calls[1]);
+    // The hold was placed for no amount, so the same step is asked about on it at once.
+    assert_eq!(calls[2]["hold_id"], "hold-late");
+    assert_ne!(calls[2]["request_id"], calls[1]["request_id"]);
     // From then on the run is a held one, and pauses at the limit.
     rig.counted("step-two");
     answers(&rig, refused());
     let stopped = rig.main("three").await;
     assert_eq!(stopped["refused"]["routing_code"], "spend_limit");
     let calls = rig.calls("budget.verdict");
-    assert_eq!(calls.len(), 3);
-    assert_eq!(calls[2]["hold_id"], "hold-late");
+    assert_eq!(calls.len(), 4);
+    assert_eq!(calls[3]["hold_id"], "hold-late");
     assert_eq!(owed(&rig), None);
-    assert_sample("without-a-hold", &calls[1]);
-    assert_sample("next-step", &calls[2]);
+    assert_samples(&calls[1..]);
 }
 
-/// The owner doesn't have to say how long it keeps a hold. The run takes it all the same.
-#[tokio::test(start_paused = true)]
-async fn a_hold_whose_owner_names_no_end_is_taken() {
-    let rig = paid(stand_in::owner()).await;
-    answers(&rig, json!({"decision":"allow","hold_id":"hold-open"}));
-    assert_eq!(rig.main("one").await["choice"]["credential_id"], "key-a");
-    let hold = rig.stored().budget_hold.expect("the run took the hold");
-    assert_eq!(hold.hold_id, "hold-open");
-    assert!(hold.expires_at_ms > crate::now().0);
-}
-
-/// A run's first step has no price yet. The owner allowed it for no amount and gave the hold, so
-/// it isn't asked about the same step again. The next step without a price is asked about.
-#[tokio::test(start_paused = true)]
-async fn a_first_step_that_finds_its_hold_is_asked_about_once() {
-    let rig = paid(stand_in::owner()).await;
-    answers(&rig, allow_on("hold-late"));
-    assert_eq!(rig.main("one").await["choice"]["credential_id"], "key-a");
-    let [first] = rig.calls("budget.verdict").try_into().unwrap();
-    assert_asks_for_a_limit(&rig, &first);
-    assert_eq!(rig.main("two").await["choice"]["credential_id"], "key-a");
-    let calls = rig.calls("budget.verdict");
-    assert_eq!(calls.len(), 2, "{calls:?}");
-    assert_sample("on-the-new-hold", &calls[1]);
-}
-
-/// `call` as the Spending Tracker reads it: the body `name` of
+/// The three questions of a run that gets its hold in the middle, as Astrocyte reads them:
 /// `test-vectors/thalamus-budget-bodies-v2`.
-fn assert_sample(name: &str, call: &Value) {
+fn assert_samples(calls: &[Value]) {
+    let names = ["without-a-hold", "on-the-new-hold", "next-step"];
+    let mut bodies = serde_json::Map::new();
+    for (index, (name, call)) in names.iter().zip(calls).enumerate() {
+        let mut body = call.clone();
+        // The run's own ids differ in every run of this test.
+        body["request_id"] = json!(format!("00000000-0000-4000-8000-00000000000{}", index + 1));
+        bodies.insert((*name).to_owned(), body);
+    }
+    let recorded = serde_json::to_string_pretty(&bodies).unwrap() + "\n";
     let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("test-vectors/thalamus-budget-bodies-v2/requests.json");
-    let recorded: Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
-    let mut body = call.clone();
-    // The run's own ids differ in every run of a test.
-    body["request_id"] = recorded[name]["request_id"].clone();
-    assert_eq!(body, recorded[name], "{name}");
+    if std::env::var_os("THALAMUS_BUDGET_BODIES_WRITE").is_some() {
+        std::fs::write(file, recorded).unwrap();
+        return;
+    }
+    assert_eq!(recorded, std::fs::read_to_string(file).unwrap());
 }
 
 /// The limit is already passed when the run hears of it: it stops there, and goes on once the

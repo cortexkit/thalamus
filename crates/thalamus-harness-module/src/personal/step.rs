@@ -11,7 +11,7 @@ use super::{
 use crate::{
     management::OpenModel,
     neutral::plan::HostPlan,
-    opencode2::short_answer,
+    opencode2::{endpoint::rows_page, short_answer},
     runner::{step_asks::Asks, steps, Refusal, Runner},
 };
 use serde::Deserialize;
@@ -309,42 +309,37 @@ impl Asked {
         let marker = body["marker"]
             .as_str()
             .ok_or_else(|| Refusal::invalid("marker"))?;
-        let page = body.get("page");
-        let from = usize::try_from(body["page"]["from"].as_u64().unwrap_or(0))
-            .map_err(|_| Refusal::invalid("from"))?;
-        let set = body["page"]["set"].as_str().map(str::to_owned);
-        let view = self.runner.personal_kept_view(&self.reference)?;
-        let (cut, stamp) = view.clone();
-        let marker = marker.to_owned();
-        let found = blocking(chat, move |chat| {
-            let key = json!([marker, stamp]).to_string();
-            chat.kept_page(&marker, cut.as_deref(), &key, from, set.as_deref())
+        let rows = self
+            .runner
+            .compaction_rows_below(&self.reference, marker)
+            .await?;
+        let ids: Vec<String> = rows
+            .iter()
+            .filter_map(|row| row["id"].as_str().map(str::to_owned))
+            .collect();
+        let texts = blocking(chat, move |chat| {
+            let mut texts = Vec::with_capacity(ids.len());
+            for page in ids.chunks(crate::runner::person_store::PAGE_SIZE) {
+                let page: Vec<&str> = page.iter().map(String::as_str).collect();
+                texts.extend(chat.raw_messages(&page)?.into_iter().map(|row| row.json));
+            }
+            Ok(texts)
         })
         .await
         .map_err(|error| {
             failed("older messages of a personal chat couldn't be read")(error.into())
-        })?;
-        let Some(found) = found.filter(|_| {
-            self.runner
-                .personal_kept_view(&self.reference)
-                .is_ok_and(|now| now == view)
-        }) else {
-            return if page.is_some() && (from > 0 || body["page"]["set"].is_string()) {
-                Ok(json!({"refused": "rows_changed"}))
-            } else {
-                Err(unavailable())
-            };
-        };
-        let mut answer = json!({"row_texts": found.texts});
-        if page.is_some() {
-            answer["set"] = json!(found.set);
-            if let Some(next) = found.next {
-                answer["next"] = json!(next);
-            }
-        } else if found.next.is_some() {
+        })?
+        .into_iter()
+        .collect::<Result<Vec<String>, _>>()
+        .map_err(|_| unavailable())?;
+        if texts.len() != rows.len() {
+            // The person undid them in this moment.
             return Err(unavailable());
         }
-        Ok(answer)
+        Ok(match body.get("page") {
+            None => json!({"row_texts": texts}),
+            Some(page) => rows_page(&rows, &texts, page),
+        })
     }
 }
 

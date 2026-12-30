@@ -7,7 +7,6 @@ use cortexkit_role_llm_runner::{
 use cortexkit_store::{Migration, SqliteStore};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde_json::Value;
-use thalamus_harness::process_identity::ProcessIdentity;
 
 const CHAIN: &str = "thalamus-personal-notices";
 const MIGRATIONS: &[Migration] = &[Migration {
@@ -45,7 +44,7 @@ fn unavailable() -> Refusal {
 }
 
 const FIELDS: &str = "receipt, digest, text, label, source, modes, expires_at_ms, message_id, \
-                      handing_to, window_closed, stored_id, state, ended_at_ms, pi_offset, process_identity";
+                      handing_to, window_closed AND NOT multiple_windows, stored_id, state, ended_at_ms, pi_offset";
 
 pub(super) struct Stored {
     pub receipt: i64,
@@ -59,7 +58,6 @@ pub(super) struct Stored {
     pub handing_to: Option<String>,
     pub window_closed: bool,
     pub pi_offset: Option<i64>,
-    pub process_identity: Option<ProcessIdentity>,
     stored_id: Option<String>,
     state: String,
     ended: Option<i64>,
@@ -81,17 +79,6 @@ fn stored(row: &Row<'_>) -> rusqlite::Result<Stored> {
         state: row.get(11)?,
         ended: row.get(12)?,
         pi_offset: row.get(13)?,
-        process_identity: row
-            .get::<_, Option<String>>(14)?
-            .map(|identity| serde_json::from_str(&identity))
-            .transpose()
-            .map_err(|error| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    14,
-                    rusqlite::types::Type::Text,
-                    Box::new(error),
-                )
-            })?,
     })
 }
 
@@ -228,7 +215,7 @@ fn retire(
     at: i64,
 ) -> rusqlite::Result<()> {
     tx.execute(
-        "UPDATE personal_notice SET state=?2,stored_id=?3,ended_at_ms=?4,text=NULL,handing_to=NULL,pi_offset=NULL,process_identity=NULL
+        "UPDATE personal_notice SET state=?2,stored_id=?3,ended_at_ms=?4,text=NULL,handing_to=NULL,pi_offset=NULL
                 WHERE receipt=?1 AND state='pending'",
         params![receipt, state, stored_id, at],
     )?;
@@ -276,21 +263,17 @@ pub(super) fn hand(
     receipt: i64,
     process: &str,
     pi_offset: Option<i64>,
-    identity: Option<&ProcessIdentity>,
 ) -> Result<bool, Refusal> {
-    let identity = identity
-        .map(serde_json::to_string)
-        .transpose()
-        .map_err(|_| unavailable())?;
     db.with_conn_fenced(|tx| {
         let at = now();
         maintain(tx, at)?;
         tx.execute(
+            // After a retry to another Pi window, closing one window can't prove both lost the notice.
             "UPDATE personal_notice SET handing_to=coalesce(handing_to,?2),
-                     pi_offset=coalesce(pi_offset, ?3), process_identity=coalesce(process_identity, ?4)
-                     WHERE receipt=?1 AND state='pending'
-                       AND (?3 IS NULL OR (NOT window_closed AND (handing_to IS NULL OR handing_to=?2)))",
-            params![receipt, process, pi_offset, identity],
+                    multiple_windows=multiple_windows OR (?3 IS NOT NULL AND handing_to IS NOT NULL AND handing_to<>?2),
+                    pi_offset=coalesce(pi_offset, ?3)
+                    WHERE receipt=?1 AND state='pending'",
+            params![receipt, process, pi_offset],
         )
         .map(|n| n == 1)
     })
@@ -300,8 +283,8 @@ pub(super) fn hand(
 pub(super) fn unhand(db: &SqliteStore, receipt: i64) -> Result<(), Refusal> {
     db.with_conn_fenced(|tx| {
         tx.execute(
-            "UPDATE personal_notice SET handing_to=NULL,window_closed=0,pi_offset=NULL,process_identity=NULL
-                     WHERE receipt=?1 AND state='pending'",
+            "UPDATE personal_notice SET handing_to=NULL,window_closed=0,pi_offset=NULL
+                    WHERE receipt=?1 AND state='pending' AND NOT multiple_windows",
             [receipt],
         )?;
         maintain(tx, now())
@@ -344,7 +327,7 @@ pub(super) fn delivered(db: &SqliteStore, receipt: i64, id: &str) -> Result<(), 
 
 pub(super) fn gone(db: &SqliteStore, receipt: i64) -> Result<(), Refusal> {
     db.with_conn_fenced(|tx| {
-        tx.execute("UPDATE personal_notice SET state='gone',ended_at_ms=?2,text=NULL,handing_to=NULL,pi_offset=NULL,process_identity=NULL
+        tx.execute("UPDATE personal_notice SET state='gone',ended_at_ms=?2,text=NULL,handing_to=NULL,pi_offset=NULL
                     WHERE chat=(SELECT chat FROM personal_notice WHERE receipt=?1) AND state='pending'",
             params![receipt, now()])?;
         Ok(())
@@ -358,7 +341,7 @@ pub(in crate::personal) fn pi_observed(
     entry: &str,
 ) -> Result<(), Refusal> {
     db.with_conn_fenced(|tx| {
-        tx.execute("UPDATE personal_notice SET state='delivered',stored_id=?3,ended_at_ms=?4,text=NULL,handing_to=NULL,pi_offset=NULL,process_identity=NULL
+        tx.execute("UPDATE personal_notice SET state='delivered',stored_id=?3,ended_at_ms=?4,text=NULL,handing_to=NULL,pi_offset=NULL
                     WHERE chat=?1 AND message_id=?2 AND handing_to IS NOT NULL AND state='pending'",
             params![chat, message, entry, now()])?;
         Ok(())

@@ -32,9 +32,8 @@ export type Running = {
   limitMs: number;
   signal: AbortSignal | undefined;
   ask: (question: OwnQuestion) => Promise<Answered>;
-  // Takes this one question off the app's screen, because the call no longer waits for it. The
-  // call's next question can be there before that is done.
-  withdraw: (question: string) => void;
+  // Takes the app's open question away, because the call no longer waits for it.
+  withdraw: () => void;
   now: () => number;
   onError: (error: unknown) => void;
 };
@@ -81,9 +80,8 @@ export async function runCall({ call, key, tool, args, limitMs, reading, signal,
   };
   const takeBack = () => {
     if (open === undefined) return;
-    const { id } = open;
     close();
-    withdraw(id);
+    withdraw();
   };
   const cancel = () => {
     takeBack();

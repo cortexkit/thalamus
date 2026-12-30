@@ -354,7 +354,6 @@ print({version!r})
                                "triple": "x86_64-apple-darwin"}, matrix["include"])
                 others = [row for row in matrix["include"] if row["target"] != "darwin-x64"]
                 self.assertTrue(all(row["builder"] == row["runner"] for row in others))
-                self.assertEqual(matrix["target"], [row["target"] for row in matrix["include"]])
 
     def test_assembly_waits_for_the_intel_macos_zip_and_sidecar(self):
         self.make_inventory([MACOS, "linux-x64", "linux-arm64"])

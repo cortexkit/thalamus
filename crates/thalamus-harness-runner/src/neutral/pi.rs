@@ -21,7 +21,6 @@
 
 use std::collections::HashMap;
 
-use super::reply_text::Cleaning;
 use cortexkit_role_compaction::part::{
     Attachment, AttachmentItem, FileMedia, Opaque, OutputFormat, Part, PartBody, Seal, ToolPart,
     ToolStatus,
@@ -197,13 +196,9 @@ pub fn entry(
         Vec::new()
     } else {
         let blocks = journal::parts(row).map_err(|_| unreadable("row content is malformed"))?;
-        let cleaning = match role {
-            Role::Assistant => known.reply(ordinal),
-            _ => Cleaning::AsWritten,
-        };
         blocks
             .iter()
-            .filter_map(|(key, block)| part(cleaning, mid, key, block, results, known))
+            .filter_map(|(key, block)| part(role.clone(), mid, key, block, results, known))
             .collect()
     };
     // Parts the extension leaves out of every request: those of a reply a restart left
@@ -278,7 +273,7 @@ pub fn inputs<'a>(
 /// The part a content block is, or `None` for a text block stored empty: it carries
 /// nothing, so it is not a part and takes no number.
 fn part(
-    cleaning: Cleaning,
+    role: Role,
     mid: &str,
     key: &str,
     block: &Value,
@@ -287,7 +282,11 @@ fn part(
 ) -> Option<Part> {
     let text = |text: &str| {
         (!text.is_empty()).then(|| PartBody::Text {
-            text: cleaning.clean(text).into(),
+            text: if role == Role::Assistant {
+                crate::neutral::reply_text::clean(text).into()
+            } else {
+                text.into()
+            },
         })
     };
     if let Some(string) = block.as_str() {

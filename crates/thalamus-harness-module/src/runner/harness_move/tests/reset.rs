@@ -86,7 +86,7 @@ impl ResetRig {
 
     async fn move_call(&self, method: &str, params: Value) -> Result<Value, Refusal> {
         let body = json!({"method":method,"params":params});
-        Box::pin(serve(&self.f.runner, &serde_json::to_vec(&body).unwrap())).await
+        serve(&self.f.runner, &serde_json::to_vec(&body).unwrap()).await
     }
 
     async fn translate(&self) -> Result<Value, Refusal> {

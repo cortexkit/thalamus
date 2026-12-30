@@ -21,7 +21,7 @@ use cortexkit_store::{
     open_sqlite_with_removals, Removal, RemovalRecord, RemovalsHandler, SqliteOpenOptions,
     SqliteStore, StorageDescriptor, StoreError,
 };
-use rusqlite::{config::DbConfig, Connection, Transaction};
+use rusqlite::{Connection, Transaction};
 
 /// A head-backup stream pruned by retention, written by builds that still backed up
 /// heads. This build has no head backup, so nothing of a stream is left to erase, but a
@@ -94,7 +94,6 @@ pub fn unsupported_kind(record: &RemovalRecord) -> rusqlite::Error {
 pub fn open(descriptor: &StorageDescriptor) -> Result<SqliteStore, StoreError> {
     let store = open_sqlite_with_removals(descriptor, SqliteOpenOptions::default(), &REMOVALS)?;
     flush_checkpoints_fully(&store)?;
-    plan_once(&store)?;
     crate::runner::retention::resume_content_erasure(&store)?;
     Ok(store)
 }
@@ -115,24 +114,6 @@ pub(crate) fn flush_checkpoints_fully(store: &SqliteStore) -> Result<(), StoreEr
         conn.pragma_update(None, "fullfsync", false)?;
         conn.pragma_update(None, "checkpoint_fullfsync", true)
     })
-}
-
-/// Plan each statement once, whatever values it is run with (SQLite's "query planner
-/// stability guarantee"), on the writer and on every reader.
-///
-/// Without it SQLite (3.54) may plan by the bound values. rusqlite clears them when a statement
-/// goes back into its cache, and SQLite then prepares the statement again at its next use, so
-/// `prepare_cached` saved nothing: that was a seventh of the store's time. A query that needs a
-/// partial index has the index's value in its text, not as a parameter.
-///
-/// Call it before the store's first read: a reader is set up when it opens.
-pub(crate) fn plan_once(store: &SqliteStore) -> Result<(), StoreError> {
-    fn set(conn: &Connection) -> rusqlite::Result<()> {
-        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG, true)?;
-        Ok(())
-    }
-    store.set_reader_init(|conn| set(conn))?;
-    store.with_conn(set)
 }
 
 /// The health or notice reason for a removals-journal error, by name; `None` for an

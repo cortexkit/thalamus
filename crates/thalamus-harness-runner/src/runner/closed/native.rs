@@ -10,7 +10,6 @@ use super::{
     ClosedMessage, ClosedWork, LaterResult, NeutralMessage, Refusal, ResultForm, ResultPlace,
     Runner, SessionRecord, Value,
 };
-use crate::neutral::antigravity;
 use crate::runner::{
     call_identity::{index_of, CallKeys},
     call_records::unanswered_by_stop,
@@ -37,7 +36,7 @@ mod media;
 const MAX_TOOL_CONTEXT: u64 = 512;
 /// How many messages of a page are read from the harness together. Reading each alone would open
 /// Antigravity's database once per message, which costs far more than the read.
-const TOGETHER: u64 = 64;
+const TOGETHER: u64 = 16;
 
 /// What a message in use has beside its [`ClosedMessage`]. [`super::InUse`] explains it.
 pub(super) struct Beside {
@@ -95,20 +94,8 @@ pub(super) struct Rows<'a> {
     /// The last message that the page can hold.
     last: u64,
     purpose: Purpose,
-    /// Whether the compaction provider reads whom a message speaks for, once it is asked.
-    speaks_for: Option<bool>,
-    /// The messages that belong to a call or a result of a later message, by its number, until
-    /// its turn comes.
-    contexts: HashMap<u64, ToolContext>,
-    /// What the runner knows of the messages up to the one with this number, and of those that
-    /// belong to their calls and results.
-    known: Option<(u64, crate::neutral::Known)>,
     pub(super) work: ClosedWork,
 }
-
-/// A message with those that hold the calls of its results and the results of its calls: their
-/// ids by number, and the messages in that order.
-type ToolContext = (BTreeMap<u64, String>, Vec<Value>);
 
 impl<'a> Rows<'a> {
     pub(super) fn new(
@@ -128,9 +115,6 @@ impl<'a> Rows<'a> {
             given,
             last,
             purpose,
-            speaks_for: None,
-            contexts: HashMap::new(),
-            known: None,
             work: ClosedWork::default(),
         }
     }
@@ -182,7 +166,7 @@ impl<'a> Rows<'a> {
             };
             let served = served_if_unchanged(
                 profile,
-                session.replies().at(indexed.ordinal),
+                session.cleans_replies(),
                 body,
                 &indexed.entry_digest,
             )
@@ -316,22 +300,20 @@ impl<'a> Rows<'a> {
         let reference = &self.history.reference;
         let harness = self.session.harness.as_str();
         let refuse = |why: &str| message_refusal(ordinal, mid, why);
-        let (order, ordered) = match self.contexts.remove(&ordinal) {
-            Some(context) => context,
-            None => self.tool_context(ordinal, mid, raw).await?,
-        };
+        let (order, ordered) = self.tool_context(ordinal, mid, raw).await?;
         let results = before::Results::of(harness, &order, &ordered);
         // Only the entry itself needs what the runner knows of its message. Looking up the view
         // under which a reply was written can store that view, and a chat about to move refuses
         // every write.
-        if self.purpose != Purpose::Facts {
-            self.know(ordinal, &order, &ordered)
+        let known = match self.purpose {
+            Purpose::Facts => crate::neutral::Known::default(),
+            _ => self
+                .runner
+                .compaction_known(reference, self.session, &ordered)
                 .await
-                .map_err(|error| refuse(&error.message))?;
-        }
-        let unasked = crate::neutral::Known::default();
-        let known = self.known.as_ref().map_or(&unasked, |(_, known)| known);
-        let entry = before::map_one(harness, raw, ordinal, known, &results)
+                .map_err(|error| refuse(&error.message))?,
+        };
+        let entry = before::map_one(harness, raw, ordinal, &known, &results)
             .map_err(refuse)?
             .ok_or_else(|| refuse("the index names a message that is not a neutral entry"))?;
         // A sealed message is all that is left once the harness's copy is gone, so it can't lack
@@ -373,18 +355,10 @@ impl<'a> Rows<'a> {
         let runner = self.runner;
         let compaction = runner.compaction();
         let mut entry = match compaction.filter(|_| self.purpose != Purpose::Facts) {
-            Some(compaction) => {
-                let sessions = &compaction.sessions;
-                let speaks_for = match self.speaks_for {
-                    Some(known) => known,
-                    None => *self.speaks_for.insert(
-                        sessions
-                            .reads_speaks_for(reference)
-                            .map_err(|why| refuse(&why))?,
-                    ),
-                };
-                sessions.full_read_entry(reference, &entry, self.history.model.as_ref(), speaks_for)
-            }
+            Some(compaction) => compaction
+                .sessions
+                .full_read_entry(reference, &entry, self.history.model.as_ref())
+                .map_err(|why| refuse(&why))?,
             None => entry,
         };
         let tag_base = match row.numbers {
@@ -421,7 +395,6 @@ impl<'a> Rows<'a> {
             }
         }
         if self.purpose == Purpose::Sealed && row.indexed.is_some() {
-            leave_to_the_parts(&mut facts);
             name_carriers(&entry, &mut facts);
             name_carried_notes(runner, reference, &order, &mut entry, &facts)
                 .map_err(|error| refuse(&error.message))?;
@@ -478,57 +451,12 @@ impl<'a> Rows<'a> {
         Ok((message, beside))
     }
 
-    /// Look up what the runner knows of message `ordinal`, and with it of those that the page
-    /// needs next: the lookups take longer than to use what they find.
-    async fn know(
-        &mut self,
-        ordinal: u64,
-        order: &BTreeMap<u64, String>,
-        ordered: &[Value],
-    ) -> Result<(), Refusal> {
-        if self.known.as_ref().is_some_and(|(at, _)| ordinal <= *at) {
-            return Ok(());
-        }
-        let mut through = ordinal;
-        for at in ordinal + 1..=self.last.min(ordinal + TOGETHER - 1) {
-            // Whatever is wrong with a later message shows when its turn comes.
-            let Ok(row) = self.get(at, false).await else {
-                break;
-            };
-            let mid = row.raw["id"].as_str().expect("checked native id");
-            let Ok(context) = self.tool_context(at, mid, &row.raw).await else {
-                break;
-            };
-            self.contexts.insert(at, context);
-            through = at;
-        }
-        let (runner, reference) = (self.runner, &self.history.reference);
-        let mut rows: BTreeMap<u64, &Value> = order.keys().copied().zip(ordered).collect();
-        for (order, ordered) in self.contexts.values() {
-            rows.extend(order.keys().copied().zip(ordered));
-        }
-        let rows: Vec<&Value> = rows.into_values().collect();
-        let known = match runner
-            .compaction_known(reference, self.session, &rows)
-            .await
-        {
-            Ok(known) => (through, known),
-            Err(_) if through > ordinal => {
-                let alone = runner.compaction_known(reference, self.session, ordered);
-                (ordinal, alone.await?)
-            }
-            Err(why) => return Err(why),
-        };
-        self.known = Some(known);
-        Ok(())
-    }
-
     async fn tool_context(
         &mut self,
         ordinal: u64,
         mid: &str,
         raw: &Value,
-    ) -> Result<ToolContext, Refusal> {
+    ) -> Result<(BTreeMap<u64, String>, Vec<Value>), Refusal> {
         let harness = self.session.harness.as_str();
         let refuse = |why| message_refusal(ordinal, mid, why);
         assert_unique_calls(harness, ordinal, raw)?;
@@ -851,18 +779,6 @@ fn add_unreported_brought_calls(
     Ok(())
 }
 
-/// Take off what the sealed form says by the call's part: how the call ended and how large its
-/// result is. Model Runner records both beside the call, and a chat that came from it keeps
-/// them. They can say more than the part has: the size counts the result's pictures, and a
-/// stopped call ended `cancelled`. The sealed form refuses such a difference.
-fn leave_to_the_parts(facts: &mut Map<String, Value>) {
-    let times = facts.get_mut("tool_times").and_then(Value::as_array_mut);
-    for time in times.into_iter().flatten().filter_map(Value::as_object_mut) {
-        time.remove("output_bytes");
-        time.remove("outcome");
-    }
-}
-
 /// Name the runner that recorded each call. On this runner's own rows a missing name means this
 /// runner. A sealed file is read by others too, and there it would mean them.
 fn name_carriers(entry: &Entry, facts: &mut Map<String, Value>) {
@@ -991,22 +907,17 @@ fn result_blocks<'a>(harness: &str, row: &'a Value) -> Vec<(usize, &'a str, &'a 
             .filter(|(_, block)| block["type"] == "tool_result")
             .filter_map(|(at, block)| Some((at, block["tool_use_id"].as_str()?, block)))
             .collect(),
-        // The step in which Antigravity stored an empty answer holds nothing, not even the answer.
-        // It is the answer's place all the same: a call has its result somewhere.
-        ANTIGRAVITY => match antigravity::answered_nothing(row) {
-            Some(id) => vec![(0, id, &*antigravity::NOTHING)],
-            None => row["parts"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .enumerate()
-                .filter_map(|(at, block)| {
-                    let result = block.get("functionResponse")?;
-                    result.get("response")?;
-                    Some((at, result["id"].as_str()?, result))
-                })
-                .collect(),
-        },
+        ANTIGRAVITY => row["parts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .filter_map(|(at, block)| {
+                let result = block.get("functionResponse")?;
+                result.get("response")?;
+                Some((at, result["id"].as_str()?, result))
+            })
+            .collect(),
         _ => Vec::new(),
     }
 }

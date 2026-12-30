@@ -11,7 +11,7 @@
 use crate::runner::closed::{message_refusal, name_by_position};
 use crate::runner::harness_move::pi::REDACTED;
 use crate::runner::{thinking, Refusal};
-use cortexkit_role_compaction::part::{PartBody, ToolPart, ToolStatus};
+use cortexkit_role_compaction::part::PartBody;
 use cortexkit_role_compaction::read::{Entry as NeutralEntry, Role};
 use cortexkit_role_llm_runner::harness_move::EntryFacts;
 use cortexkit_role_llm_runner::read::DisplayReasoning;
@@ -104,7 +104,6 @@ pub(in crate::runner::harness_move) fn told(
         .cloned()
         .collect();
     let incomplete_calls = incomplete(&mut light.facts);
-    let mut ends = take_ends(&mut light.facts);
     name_by_position(&mut light);
     let slots = slots(source, &light);
     let named: Vec<String> = light
@@ -151,20 +150,18 @@ pub(in crate::runner::harness_move) fn told(
     for fact in items(&mut facts, "reasoning_summaries") {
         fact["part"] = json!(places.own_slot(&fact["part"]).ok_or_else(wrong)?);
     }
-    let calls = closed
+    let by_provider: Vec<bool> = closed
         .entry
         .parts
         .iter()
         .filter_map(|part| match &part.body {
-            PartBody::Tool(tool) => Some(tool),
+            PartBody::Tool(tool) => Some(tool.provider_executed),
             _ => None,
-        });
-    for (time, call) in items(&mut facts, "tool_times").iter_mut().zip(calls) {
-        if call.provider_executed {
+        })
+        .collect();
+    for (time, by_provider) in items(&mut facts, "tool_times").iter_mut().zip(by_provider) {
+        if by_provider {
             time["provider_executed"] = json!(true);
-        }
-        if let Some(at) = ends.iter().position(|(id, _)| *id == call.call_id) {
-            put_end(time, call, ends.remove(at).1);
         }
     }
     // Beside another runner's messages a call without a carrier would be taken for theirs.
@@ -278,39 +275,6 @@ fn incomplete(facts: &mut Map<String, Value>) -> Vec<String> {
         }
     }
     calls
-}
-
-/// Take off how Model Runner recorded the end of each call, with the call's id. It can say more
-/// than the call's part: a stopped call ended `cancelled`, and the size of a result counts its
-/// pictures. The normal form refuses such a difference, because a sealed file has no place for
-/// it, but these messages are still in use.
-fn take_ends(facts: &mut Map<String, Value>) -> Vec<(String, Map<String, Value>)> {
-    let times = items(facts, "tool_times").iter_mut();
-    let ends = times.filter_map(|time| {
-        let time = time.as_object_mut()?;
-        let id = time.get("tool_call_id")?.as_str()?.to_owned();
-        let end: Map<_, _> = ["outcome", "output_bytes"]
-            .into_iter()
-            .filter_map(|name| Some((name.to_owned(), time.remove(name)?)))
-            .collect();
-        (!end.is_empty()).then_some((id, end))
-    });
-    ends.collect()
-}
-
-/// Put the end of a call back beside it. Model Runner takes a size, and an outcome that doesn't
-/// say the opposite of the call's part; anything else would make it refuse the whole chat.
-fn put_end(time: &mut Value, call: &ToolPart, end: Map<String, Value>) {
-    let succeeded = call.status == ToolStatus::Completed;
-    for (name, value) in end {
-        let fits = match name.as_str() {
-            "outcome" => value.is_string() && (value == "ok") == succeeded,
-            _ => value.is_u64(),
-        };
-        if fits {
-            time[name] = value;
-        }
-    }
 }
 
 /// What stands at each position of the message as the package counts it: the results it stores
@@ -597,41 +561,5 @@ mod tests {
         source.facts.clear();
         source.listed = false;
         assert_eq!(of(&source).unwrap(), None);
-    }
-
-    /// Model Runner says how each call ended and how large its result was, pictures included.
-    /// A message that came from there and is still in use keeps that when the chat moves on.
-    #[test]
-    fn the_end_of_a_call_that_model_runner_recorded_goes_with_it() {
-        let times = |end: Value| {
-            let mut time = json!({"tool_call_id":"call-a","started_at":1,"finished_at":2});
-            time.as_object_mut()
-                .unwrap()
-                .extend(end.as_object().unwrap().clone());
-            json!({"tool_times":[time]})
-        };
-        let end = |status: &str, output: Option<&str>, end: Value| {
-            let mut part = call("a", output);
-            part["status"] = json!(status);
-            let facts = written(&message("assistant", json!([part]), times(end)));
-            let time = &facts["tool_times"][0];
-            (time["outcome"].clone(), time["output_bytes"].clone())
-        };
-        let with_picture = json!({"outcome":"ok","output_bytes":931});
-        assert_eq!(
-            end("completed", Some("words"), with_picture),
-            (json!("ok"), json!(931))
-        );
-        let stopped = json!({"outcome":"cancelled","output_bytes":5});
-        assert_eq!(
-            end("error", Some("words"), stopped),
-            (json!("cancelled"), json!(5))
-        );
-        // Model Runner refuses a chat with an end that says the opposite of the part.
-        let opposite = json!({"outcome":"ok","output_bytes":5});
-        assert_eq!(
-            end("error", Some("words"), opposite),
-            (Value::Null, json!(5))
-        );
     }
 }

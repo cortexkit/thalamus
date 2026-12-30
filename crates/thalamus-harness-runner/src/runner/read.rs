@@ -2152,10 +2152,7 @@ impl Runner {
                 serde_json::from_str(row.raw.get()).map_err(|_| unreadable(index, "not_json"))?;
             let cleaned = stored.tag_rendered
                 && gemini_body(&message)
-                && store::entry_codec::clean_gemini_answer(
-                    &mut message,
-                    session.numbered_reply(stored.ordinal),
-                );
+                && store::entry_codec::clean_gemini_answer(&mut message);
             // A Pi photo message shows its sender's words without the image notes Pi added
             // for the model, told apart by the digest of the text its delivery handed Pi.
             // Blocks and descriptors reads identify parts by the digests taken at intake, so
@@ -2789,10 +2786,7 @@ impl Runner {
                 });
             }
             let shown_otherwise = if stored.role == "assistant" {
-                store::entry_codec::clean_gemini_answer(
-                    &mut message,
-                    session.numbered_reply(ordinal),
-                )
+                store::entry_codec::clean_gemini_answer(&mut message)
             } else {
                 // A tool result is read without the notes it was stored with.
                 message["kind"] == "tool"
@@ -4000,8 +3994,7 @@ impl Runner {
             })
             .await?
             .ok_or_else(|| Refusal::transient("a transcript entry cannot be read right now"))?;
-        let numbered = stored.tag_rendered.then(|| session.numbered_reply(ordinal));
-        let raw = as_messages_show(stored.raw, numbered)
+        let raw = as_messages_show(stored.raw, stored.tag_rendered)
             .and_then(RawValue::from_string)
             .map_err(|_| Refusal::transient("invalid ingested history"))?;
         parse_indexed(vec![(stored.mid, raw)])
@@ -4254,7 +4247,7 @@ impl Runner {
                     .iter()
                     .map(|text| {
                         if clean {
-                            Cleaning::CopiedNumbers.clean(text)
+                            crate::neutral::reply_text::clean(text)
                         } else {
                             text.clone()
                         }
@@ -4286,14 +4279,14 @@ impl Runner {
 }
 
 /// The stored message `raw` as `session.read` serves it. Only an Antigravity reply is stored
-/// with the message numbers its model repeated, which `numbered` takes out of a reply whose
-/// request showed them; other hosts' replies are cleaned before they get here.
-fn as_messages_show(raw: String, numbered: Option<Cleaning>) -> Result<String, serde_json::Error> {
-    let Some(cleaning) = numbered else {
+/// with the message numbers its model repeated (`tag_rendered`); other hosts' replies are
+/// cleaned before they get here.
+fn as_messages_show(raw: String, tag_rendered: bool) -> Result<String, serde_json::Error> {
+    if !tag_rendered {
         return Ok(raw);
-    };
+    }
     let mut message: Value = serde_json::from_str(&raw)?;
-    if gemini_body(&message) && store::entry_codec::clean_gemini_answer(&mut message, cleaning) {
+    if gemini_body(&message) && store::entry_codec::clean_gemini_answer(&mut message) {
         return Ok(message.to_string());
     }
     Ok(raw)

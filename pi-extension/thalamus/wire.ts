@@ -65,8 +65,6 @@ export type HostPlan = {
   drop?: Record<string, string[]>;
   through?: string | null;
   last_tag?: number;
-  // The replies numbered above this keep their own section signs. Absent: none does.
-  signs_above?: number;
 };
 
 // `runner::request_rides::RidePlan`: the rides a session without a compaction plan still
@@ -153,9 +151,8 @@ export type WatchBody = { after_seq: number; tool_order?: PiToolOrder };
 // appended since (`tail`, by entry, in order), and the first number free after them
 // (`next`). `left_out` is how many of the entries that no request carries
 // (`StepAnswer.excluded_message_ids`) the extension knows: when the module lists more, the
-// entries appended since can hold a new one, so it answers in full. `signs` says that the kept
-// request's plan let replies keep their own section signs (`HostPlan.signs_above`). The module's
-// rule is OpenCode 2's (`opencode2::short_answer`).
+// entries appended since can hold a new one, so it answers in full. The module's rule is
+// OpenCode 2's (`opencode2::short_answer`).
 export type StepHeld = {
   generation: number;
   view: number | null;
@@ -165,7 +162,6 @@ export type StepHeld = {
   tail: { mid: string; tags: number[] }[];
   next: number;
   left_out?: number;
-  signs?: true;
 };
 export type StepBody = {
   at_ms: number; model?: string; held?: StepHeld; restart_trigger?: string;

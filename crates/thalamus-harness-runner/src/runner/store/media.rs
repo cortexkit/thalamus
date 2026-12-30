@@ -268,7 +268,7 @@ impl Tx<'_> {
         // record of its uncleaned form until its session's reseal pass moves it
         // (`Tx::reseal_replies`). Every read serves the cleaned body, so until then its
         // description is computed here from that body, never taken from the record.
-        let unmoved = self.replies()?.is_cleaned()
+        let unmoved = self.cleans_replies()?
             && !self.replies_resealed()?
             && self
                 .tx

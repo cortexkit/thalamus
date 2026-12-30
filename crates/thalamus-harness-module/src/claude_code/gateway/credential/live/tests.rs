@@ -67,7 +67,7 @@ async fn fixture(reply: Reply) -> Fixture {
             &info.key,
             &info.daemon_id,
             &info.daemon_ver,
-            std::time::Duration::from_secs(60),
+            std::time::Duration::from_secs(2),
         )
         .await
         .unwrap();

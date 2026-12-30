@@ -673,23 +673,6 @@ async fn only_an_agents_own_chat_is_sealed() {
     assert!(chat.rig.runner.store.sealing_sessions().unwrap().is_empty());
 }
 
-/// The chat used last is the one whose person may want to change its harness now.
-#[tokio::test]
-async fn the_chat_used_last_is_sealed_first() {
-    let chat = Sealed::new(6).await;
-    chat.rig.rewrite(|session| session.last_activity = 10);
-    let runner = &chat.rig.runner;
-    let own = runner.session(&chat.rig.key).unwrap().unwrap();
-    for (key, last_activity) in [("a-before", 5), ("b-after", 20)] {
-        let mut other = own.clone();
-        other.last_activity = last_activity;
-        let written = runner.store.write(key, |tx| tx.put_session(&other, 0));
-        written.unwrap();
-    }
-    let sessions = runner.store.sealing_sessions().unwrap();
-    assert_eq!(sessions, ["b-after", &chat.rig.key, "a-before"]);
-}
-
 /// What doesn't fit into one write ends before a turn, and the next write goes on from there.
 #[tokio::test]
 async fn a_write_that_is_full_ends_at_a_whole_turn() {

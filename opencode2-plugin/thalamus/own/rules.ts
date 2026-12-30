@@ -1,7 +1,7 @@
 // OpenCode's permission rules as a plugin can read them, for the questions whose answer
 // OpenCode can't give by itself (questions.ts). The matching is OpenCode's own
 // (`src/util/wildcard.ts` and `permission.ts` in its core), taken over from the plugin that
-// Agent Foundational Toolkit had for OpenCode.
+// Code Tools had for OpenCode.
 import type { ReadRules } from "./wire.ts";
 
 export type Rule = { readonly action: string; readonly resource: string; readonly effect: "allow" | "deny" | "ask" };
@@ -62,7 +62,7 @@ function restricts(rules: readonly Rule[]): boolean {
   return false;
 }
 
-// The most that Agent Foundational Toolkit reads of the rules for reading.
+// The most that Code Tools reads of the rules for reading.
 const READ_RULES = 1_024;
 const READ_RULES_BYTES = 256 * 1_024;
 

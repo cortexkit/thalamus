@@ -144,16 +144,6 @@ fn discover(
     })
 }
 
-/// Whether Pi opens a chat of this id (its `assertValidSessionId`). Pi makes a UUID, but `pi
-/// --session-id` takes a name of the person's own choice.
-fn is_session_id(id: &str) -> bool {
-    let plain = |byte: Option<&u8>| byte.is_some_and(u8::is_ascii_alphanumeric);
-    let bytes = id.as_bytes();
-    plain(bytes.first())
-        && plain(bytes.last())
-        && (bytes.iter()).all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(byte))
-}
-
 pub(in crate::runner::import) fn install_candidate(
     folders: fs::ReadDir,
     id: &str,
@@ -434,8 +424,9 @@ impl Scan {
         let mut first_user = None;
         let mut seen = HashSet::new();
         let mut next = self.leaf.as_deref();
-        let mut invalid =
-            (!is_session_id(header_id)).then(|| Unsupported::whole_session(Code::InvalidJournal));
+        let mut invalid = uuid::Uuid::parse_str(header_id)
+            .err()
+            .map(|_| Unsupported::whole_session(Code::InvalidJournal));
         while let Some(id) = next {
             seen.insert(id);
             result.message_count += u64::from(self.messages.contains(id));

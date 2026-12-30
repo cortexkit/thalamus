@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createStep } from "../head/step.ts";
 import type { EntryReader, StepOptions } from "../head/step.ts";
-import type { Clean, ToMessages } from "../head/plan.ts";
+import type { ToMessages } from "../head/plan.ts";
 import type { StepHeld, StepRenderedBody } from "../wire.ts";
 import type { TestEntry } from "./fake-pi.ts";
 import { fake } from "./fakes.ts";
@@ -35,11 +35,11 @@ const answerOf = (plan: object, more: object = {}) => ({ generation: 1, view_ver
 // or with `full` answers every request in full, as a recorded session is.
 // `request(entries, answer)` renders one request and answers its messages, what the
 // renderer reported about joining it, and the `held` the request named.
-function session(full = false, cleaned: () => Promise<Clean> = clean) {
+function session(full = false) {
   let answer: unknown;
   let held: StepHeld | undefined;
   let reported: (report: StepRenderedBody) => void = () => {};
-  const step = createStep(fake<StepOptions>({ helpers: { toMessages }, clean: cleaned, connection: {
+  const step = createStep(fake<StepOptions>({ helpers: { toMessages }, clean, connection: {
     step: async (body: { held?: StepHeld }) => { held = body.held; return full ? answer : answering(answer, body); },
     stepRefused: async () => ({}),
     stepRendered: async (report: StepRenderedBody) => { reported(report); return {}; },
@@ -127,27 +127,12 @@ test("a message delivered with a new tool result is among the appended messages"
 });
 
 test("another plan generation, view or rendering rules is answered in full", async () => {
-  for (const [more, why] of [[{ generation: 2 }, "plan_changed"], [{ view_version: 4 }, "view_changed"], [{ render_epoch: 3 }, "epoch_changed"],
-    [{ plan: { ...secondPlan, signs_above: 2 } }, "epoch_changed"]] as const) {
+  for (const [more, why] of [[{ generation: 2 }, "plan_changed"], [{ view_version: 4 }, "view_changed"], [{ render_epoch: 3 }, "epoch_changed"]] as const) {
     const request = session();
     await request(first, answerOf(firstPlan));
     const { joined, messages } = await request(second, answerOf(secondPlan, more));
     assert.deepEqual(joined, { not: why });
     assert.equal(JSON.stringify(messages).includes("\u00a74\u00a7 four"), true, "the full render goes out");
-  }
-});
-
-test("an appended reply keeps its section signs as the kept request's plan says", async () => {
-  const written = [...first, message("c", "b", "user", "three"), message("d", "c", "assistant", "\u00a7 433 BGB")];
-  for (const [signs, shown] of [[{}, "\u00a74\u00a7  433 BGB"], [{ signs_above: 2 }, "\u00a74\u00a7 \u00a7 433 BGB"]] as const) {
-    const sent = [];
-    for (const full of [true, false]) {
-      const request = session(full, async () => (text, keepsSigns) => (keepsSigns ? text : text.replaceAll("\u00a7", "")));
-      await request(first, answerOf({ ...firstPlan, ...signs }));
-      sent.push(JSON.stringify((await request(written, answerOf({ ...secondPlan, ...signs }))).messages));
-    }
-    assert.equal(sent[0]!.includes(JSON.stringify(shown)), true, sent[0]);
-    assert.equal(sent[1], sent[0], "joined or in full, the bytes are the same");
   }
 });
 

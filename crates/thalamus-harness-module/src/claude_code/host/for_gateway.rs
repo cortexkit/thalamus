@@ -1103,7 +1103,7 @@ impl gateway::GatewaySessions for ClaudeCodeHost {
         run_id: &str,
         messages: &[Value],
         rendered: Option<&[Option<String>]>,
-    ) -> Option<gateway::RequestReach> {
+    ) -> Option<crate::runner::AnswerCheckRequest> {
         let session = self.by_reference(session_ref)?;
         if !session
             .state
@@ -1122,14 +1122,13 @@ impl gateway::GatewaySessions for ClaudeCodeHost {
                     rendered.iter().rev().filter_map(Option::as_deref),
                 )
                 .ok()
-                .flatten()
-                .map(gateway::RequestReach::Known);
+                .flatten();
         }
-        // Claude Code can write a request's newest message after it sent the request, so the
-        // file is asked by the pass that takes in the reply.
-        Some(gateway::RequestReach::Tail(
-            crate::claude_code::journal::RequestTail::of(messages),
-        ))
+        let journal = session.journal.clone().try_lock_owned().ok()?;
+        let journal = crate::claude_code::journal::Journal::refreshed(journal)
+            .await
+            .ok()?;
+        journal.answer_check_through(messages).ok().flatten()
     }
 
     fn answer_check_reply(
@@ -1137,19 +1136,10 @@ impl gateway::GatewaySessions for ClaudeCodeHost {
         session_ref: &str,
         run_id: &str,
         reply: &str,
-        reach: gateway::RequestReach,
+        users: crate::runner::AnswerCheckRequest,
     ) {
-        match reach {
-            gateway::RequestReach::Known(users) => {
-                if let Some(runner) = self.runner() {
-                    runner.answer_check_reply(session_ref, run_id, reply, users);
-                }
-            }
-            gateway::RequestReach::Tail(tail) => {
-                if let Some(session) = self.by_reference(session_ref) {
-                    session.note_request_tail(run_id, reply, tail);
-                }
-            }
+        if let Some(runner) = self.runner() {
+            runner.answer_check_reply(session_ref, run_id, reply, users);
         }
     }
 

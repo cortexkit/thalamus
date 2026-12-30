@@ -1,6 +1,6 @@
-//! Commands of Agent Foundational Toolkit that run on in the background when the person has
-//! closed the app. They belong to the chat's scope, and its end stops them. So the scope waits
-//! until the last one has ended and its notice lies here for the chat's next opening.
+//! Commands of Code Tools that run on in the background when the person has closed the app. They
+//! belong to the chat's scope, and its end stops them. So the scope waits until the last one has
+//! ended and its notice lies here for the chat's next opening.
 use super::{
     scopes::Scope,
     window::{self, Fault},
@@ -13,18 +13,18 @@ use std::{
 };
 use tokio::time::Instant;
 
-/// Agent Foundational Toolkit takes no route for a person's own chat without it. This question asks nobody.
+/// Code Tools takes no route for a person's own chat without it. This question asks nobody.
 const ASKS_PERSON: &str = "asks_person/v1";
 const ANSWER: Duration = Duration::from_secs(2);
 const AGAIN: Duration = Duration::from_secs(60);
-/// How long a scope waits for Agent Foundational Toolkit to say anything. It can be away for good.
+/// How long a scope waits for Code Tools to say anything. It can be away for good.
 const UNANSWERED: Duration = Duration::from_secs(120);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Commands {
     Running,
     None,
-    /// Agent Foundational Toolkit is away or can't tell.
+    /// Code Tools is away or can't tell.
     Unknown,
 }
 

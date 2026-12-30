@@ -13,7 +13,7 @@ CREATE TABLE personal_notice (
     message_id TEXT NOT NULL UNIQUE,
     handing_to TEXT,
     pi_offset INTEGER CHECK (pi_offset >= 0),
-    process_identity TEXT,
+    multiple_windows INTEGER NOT NULL DEFAULT 0,
     window_closed INTEGER NOT NULL DEFAULT 0,
     stored_id TEXT,
     state TEXT NOT NULL DEFAULT 'pending',
@@ -35,7 +35,7 @@ CREATE INDEX personal_notice_retention ON personal_notice(ended_at_ms)
 -- End waiting offers, but remove origins together with the chat that used them.
 CREATE TRIGGER personal_notice_erase_chat AFTER DELETE ON personal_app_chat BEGIN
     DELETE FROM personal_notice WHERE chat = OLD.session AND state = 'delivered';
-    UPDATE personal_notice SET state = 'gone', text = NULL, handing_to = NULL, pi_offset = NULL, process_identity = NULL,
+    UPDATE personal_notice SET state = 'gone', text = NULL, handing_to = NULL, pi_offset = NULL,
         ended_at_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER)
     WHERE chat = OLD.session AND state = 'pending';
 END;

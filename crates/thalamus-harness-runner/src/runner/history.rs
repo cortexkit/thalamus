@@ -722,11 +722,8 @@ impl Runner {
             row.changed_by = facts.changed_by;
             // The parts the host wrote, the same facts an opted-in read lists as
             // `host_parts` (none while the switch is off), named by the row's own part keys.
-            let host = if facts.reminder {
-                super::answer_check::host_parts(session, &entry.message)?
-            } else {
-                self.host_parts_of(reference, session, &entry.mid, role, &entry.message, sent)?
-            };
+            let host =
+                self.host_parts_of(reference, session, &entry.mid, role, &entry.message, sent)?;
             super::host_parts::mark_row(&mut row, &host);
         }
         if super::declares_group(&session.harness, groups::LIVE_IDS) {
@@ -1213,21 +1210,12 @@ impl Runner {
             for message in messages {
                 let submit_abort =
                     display && store::entry_codec::pi_delivery::empty_abort(&message["message"]);
-                let unspoken = display
-                    && session.harness == super::host::CLAUDE_CODE
-                    && store::entry_codec::anthropic::reads_as_unspoken(&message["message"]);
                 let message: ReadMessage = serde_json::from_value(message)
                     .map_err(|_| Refusal::transient("history entry unavailable"))?;
                 if message.ordinal >= to {
                     return Ok((out, blocked));
                 }
                 next = message.ordinal + 1;
-                // A model can say the same words. Only Claude Code's own rows name no real model.
-                if unspoken
-                    && self.claude_display_facts(reference, &message.mid)?.model == "<synthetic>"
-                {
-                    continue;
-                }
                 if submit_abort {
                     if let Some(run) = &message.run {
                         if self.store.snapshot(reference, |tx| {

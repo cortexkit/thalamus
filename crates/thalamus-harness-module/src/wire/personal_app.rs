@@ -341,8 +341,6 @@ pub(super) async fn enqueue(
                 if refusal.code == "personal_chats_off" {
                     refusal
                 } else {
-                    tracing::warn!(target: "personal", code = %refusal.code, message = %refusal.message,
-                        "people's own chats aren't served");
                     crate::runner::Refusal::new(
                         "personal_chat_unavailable",
                         "CortexKit could not open this chat yet.",
@@ -365,7 +363,6 @@ pub(super) async fn enqueue(
                 Operation::App(method) => {
                     let (managed, ..) =
                         super::served_once_started(serving).await.map_err(|_| {
-                            tracing::warn!(target: "personal", "a person's chat was asked for before the module had started");
                             crate::runner::Refusal::new(
                                 "personal_chat_unavailable",
                                 "CortexKit could not open this chat yet.",

@@ -455,12 +455,6 @@ impl SpendGate for RunnerPort {
             .0
             .upgrade()
             .ok_or_else(|| unavailable("no_runner", "the Antigravity runner stopped"))?;
-        // A bill names the admission for the sake of its hold. Without a limit there is none.
-        let held = || {
-            let run = runner.admitted_run(&session.session_ref).ok().flatten()?;
-            let hold = (run.run_id == session.run.run_id).then_some(run.budget_hold)??;
-            Some(hold.admission_id)
-        };
         match runner
             .check_claude_spend(
                 &session.session_ref,
@@ -471,11 +465,17 @@ impl SpendGate for RunnerPort {
             .await
         {
             Answer::Forward { .. } => Ok(SpendClearance {
-                admission_id: held(),
+                admission_id: runner
+                    .admitted_run(&session.session_ref)
+                    .ok()
+                    .flatten()
+                    .filter(|run| run.run_id == session.run.run_id)
+                    .and_then(|run| run.budget_hold)
+                    .map(|hold| hold.admission_id),
                 account: None,
             }),
             Answer::Switched { selection, .. } => Ok(SpendClearance {
-                admission_id: held(),
+                admission_id: Some(selection.admission_id),
                 account: Some(Account {
                     account_id: selection.choice.account_id,
                     credential_id: selection.choice.credential_id,

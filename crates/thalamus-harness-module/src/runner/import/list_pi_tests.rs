@@ -130,33 +130,6 @@ fn import_list_pi_does_not_skip_the_first_user_message_without_text() {
     assert_eq!(reply["sessions"][0]["title"], "");
 }
 
-/// `pi --session-id` takes a name of the person's own choice.
-#[test]
-fn import_list_pi_takes_every_name_that_pi_takes() {
-    for (name, supported) in [
-        ("p1", true),
-        ("a", true),
-        ("Release_notes-2.0", true),
-        ("", false),
-        ("-p1", false),
-        ("p1.", false),
-        ("p 1", false),
-        ("p\u{e9}1", false),
-    ] {
-        let (root, dir) = rig();
-        journal(&dir, "chat.jsonl", header(name), &[]);
-        let reply = serde_json::to_value(list(
-            crate::runner_assembly::test_move_hosts(),
-            root.path(),
-            None,
-            10,
-        ))
-        .unwrap();
-        assert_eq!(reply["sessions"][0]["session"], name);
-        assert_eq!(reply["sessions"][0]["supported"], supported, "{name:?}");
-    }
-}
-
 #[test]
 fn import_list_pi_reports_the_first_unknown_entry_before_parent_errors() {
     let (root, dir) = rig();
@@ -203,7 +176,7 @@ fn import_list_pi_reports_the_first_unknown_entry_before_parent_errors() {
         assert_eq!(row["unsupported"], json!({"code":code,"entry":id}));
         assert_eq!(row["updated_at_ms"], CREATED_MS);
     }
-    journal(&dir, "chat.jsonl", header("no name/for Pi"), &[]);
+    journal(&dir, "chat.jsonl", header("not-a-uuid"), &[]);
     let reply = serde_json::to_value(list(
         crate::runner_assembly::test_move_hosts(),
         root.path(),
@@ -215,7 +188,7 @@ fn import_list_pi_reports_the_first_unknown_entry_before_parent_errors() {
         reply["sessions"][0]["unsupported"],
         json!({"code":"invalid_journal","entry":null})
     );
-    let mut old = header("no name/for Pi");
+    let mut old = header("not-a-uuid");
     old["version"] = json!(2);
     journal(&dir, "chat.jsonl", old, &[json!(true)]);
     let reply = serde_json::to_value(list(

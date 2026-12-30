@@ -749,18 +749,6 @@ impl Runner {
         })
     }
 
-    /// Whether the session's run stands before a step that was stopped and goes out again later:
-    /// for the answer about a spending limit, or after a restart.
-    pub fn repeats_a_step(&self, reference: &str) -> Result<bool, Error> {
-        let resumes = self.resume_after_restart();
-        self.store.snapshot(reference, |tx| {
-            let runs = tx.live_runs::<RunRecord>()?;
-            Ok(runs
-                .iter()
-                .any(|run| run.is_spend_paused() || (resumes && run.is_waiting_for_restart())))
-        })
-    }
-
     /// Whether a step of a run resumed after a restart must ask the module for a full plan
     /// rather than join the request its plugin kept. That holds for the resumed request
     /// itself and any retry of it, while the run's restart record still names the cut

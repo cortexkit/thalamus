@@ -120,7 +120,7 @@ impl Runner {
                                 &session.lineage,
                                 mid,
                                 body,
-                                session.replies(),
+                                session.cleans_replies(),
                                 retry_free_seals,
                             )? {
                                 from = Some(from.map_or(at, |from: u64| from.min(at)));
@@ -155,7 +155,7 @@ impl Runner {
             .ok_or("session_missing")?;
         let profile =
             crate::compaction::serializer_profile(&session.harness).ok_or("session_missing")?;
-        let replies = session.replies();
+        let cleans = session.cleans_replies();
         let stored = self
             .store
             .snapshot(session_ref, |tx| {
@@ -170,9 +170,8 @@ impl Runner {
                 let Some((ordinal, digest)) = stored else {
                     return Ok(Standing::Absent);
                 };
-                let cleaning = replies.at(ordinal);
                 let same =
-                    store::harness_content::served_if_unchanged(profile, cleaning, row, &digest)
+                    store::harness_content::served_if_unchanged(profile, cleans, row, &digest)
                         .map_err(unreadable!())?
                         .is_some();
                 Ok(if same {

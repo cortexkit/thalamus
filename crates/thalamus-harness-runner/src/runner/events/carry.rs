@@ -89,8 +89,6 @@ pub(crate) fn carry_concurrent_writes(
         // Kept by the store's session transaction, whatever a writer's copy holds.
         history_version: _,
         serves_server_fallback: _,
-        // Written with the record, or at a step, which nothing else runs beside.
-        signs_after: _,
     } = stored;
     macro_rules! carry {
         ($($field:ident).+) => {

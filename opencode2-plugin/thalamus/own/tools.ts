@@ -1,4 +1,4 @@
-// CortexKit's tools in a person's own OpenCode: Agent Foundational Toolkit' and Magic Context's, beside
+// CortexKit's tools in a person's own OpenCode: Code Tools' and Magic Context's, beside
 // OpenCode's own and in the place of some.
 //
 // OpenCode has one set of tools for a folder, and a change of it makes every chat there pay
@@ -124,7 +124,7 @@ export function createOwnTools({ call, kept, questions, settled = () => {}, away
         call, key: { session_id: sessionID, call_id: id, call_key: `${messageID}/${id}` }, tool: tool.name, args: input ?? {}, ...(reading === undefined ? {} : { reading }),
         limitMs: deadline(tool, input), signal: context.signal, now, onError,
         ask: (question) => questions.ask(question, place),
-        withdraw: (question) => void questions.withdraw(question, place).catch(onError),
+        withdraw: () => void questions.withdraw(place).catch(onError),
       });
       if (typeof reply === "object") waits = typeof reply.step_asks === "string" ? reply.step_asks : undefined;
       if (refused !== undefined) throw refused.error;

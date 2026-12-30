@@ -278,27 +278,13 @@ stand-in model. Each needs its pinned version:
   facts to observe the placement card and subsequent cards. The tests count sends
   before and after pauses and read the Tracker's rows without writing its database.
 
-  For the public Routing 0.1.5 outage and open-card trials, use the staged,
-  checksummed 0.1.5 `ck-striatum` and the public Tracker bundle:
-
-  ```sh
-  cargo nextest run --locked -p thalamus-harness-module --features test-support,real-routing \
-    --test restart_survival_real --run-ignored only --no-fail-fast --no-capture --test-threads 1 \
-    -E '(test(real_outage::) and not test(real_outage::day_change::)) or test(real_approval::restarting_routing_)'
-  ```
-
-  The loopback relay observes the account-route capability words without saving
-  account credentials or opaque retry choices. The lost-grant case also holds
-  the Tracker's first placement answer off Routing's connection until Routing
-  has stopped; the Tracker itself and its database are not modified by the relay.
-
   For the public Tracker's midnight rollover, use the approval trial command above with
   `--test-threads 1` and `-E 'test(real_outage::day_change::)'`, using the supplied Routing
   0.1.2 build without the continuation-billing capability. Set `THALAMUS_TRACKER_FAKETIME`
   to the path to `libfaketime.so.1` to move only the Tracker's wall clock for both cases,
   or select the locked case alone 50–120 seconds before a full UTC hour.
 
-- **Antigravity 1.6.7:** `probes/antigravity-linux/fetch.sh <folder>` or
+- **Antigravity 1.6.1:** `probes/antigravity-linux/fetch.sh <folder>` or
   `probes/antigravity-windows/fetch.sh <folder>`, then unpack the archive in that folder.
   Set `THALAMUS_ANTIGRAVITY_BIN` to the unpacked program and `THALAMUS_TEST_HOLDER_IMAGE`
   as described below. The tests need `python3`, on Windows `python`.

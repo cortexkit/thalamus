@@ -3345,11 +3345,10 @@ impl Opencode2Host {
     /// starts another. A server whose state is Unknown is never signalled: the daemon's end
     /// of the module's containment ends it.
     pub async fn shutdown(&self) {
-        tokio::join!(self.shutdown_server(), async {
-            if let Some(workers) = &self.workers {
-                workers.server.shutdown_server().await;
-            }
-        });
+        self.shutdown_server().await;
+        if let Some(workers) = &self.workers {
+            workers.server.shutdown_server().await;
+        }
     }
 
     /// Leave the server stopped with its bindings intact, for the next real caller to start.
@@ -3414,17 +3413,15 @@ impl Opencode2Host {
         }
     }
 
+    /// How long a stop waits for the server to be proven gone ([`STOP_WITHIN`]).
     async fn delete_holder_secret(&self) {
         if let Ok(secrets) = self.secrets() {
-            let deleting = secrets.delete_holder(self.role.holder_id());
-            let within = crate::module_secrets::DELETE_WITHIN;
-            if !matches!(tokio::time::timeout(within, deleting).await, Ok(Ok(()))) {
-                tracing::warn!(target: "opencode2", "the stopped holder's secret could not be deleted from claustrum; leaving it for startup cleanup");
+            if secrets.delete_holder(self.role.holder_id()).await.is_err() {
+                tracing::warn!(target: "opencode2", "the stopped holder's secret could not be deleted from claustrum");
             }
         }
     }
 
-    /// How long a stop waits for the server to be proven gone ([`STOP_WITHIN`]).
     fn stop_within(&self) -> std::time::Duration {
         #[cfg(test)]
         if let Some(within) = self.seams.stop_within.get() {

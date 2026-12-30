@@ -1170,7 +1170,7 @@ impl Ledger {
         kept: impl Fn(&Receipt) -> bool,
     ) -> Result<Vec<Receipt>> {
         let swept = self.fenced(|tx| {
-            let in_flight = handed_to_a_host(tx)?;
+            let in_flight = receipts_in(tx, "handed_to_host")?;
             let mut swept = Vec::new();
             for receipt in in_flight.into_iter().filter(|receipt| !kept(receipt)) {
                 swept.push(self.transition_in(
@@ -1295,13 +1295,10 @@ fn load_receipt(connection: &Connection, id: &DeliveryId) -> Result<Option<Recei
     json.map(|v| serde_json::from_str(&v).map_err(Into::into))
         .transpose()
 }
-/// The receipts of deliveries that a host has and hasn't settled. The state is in the query's
-/// text, so that SQLite finds these few through their own index, not among all deliveries.
-fn handed_to_a_host(connection: &Connection) -> Result<Vec<Receipt>> {
-    let mut statement = connection.prepare(
-        "SELECT receipt FROM harness_delivery WHERE state = 'handed_to_host' ORDER BY rowid",
-    )?;
-    let rows = statement.query_map([], |r| r.get::<_, String>(0))?;
+fn receipts_in(connection: &Connection, state: &str) -> Result<Vec<Receipt>> {
+    let mut statement = connection
+        .prepare("SELECT receipt FROM harness_delivery WHERE state = ?1 ORDER BY rowid")?;
+    let rows = statement.query_map([state], |r| r.get::<_, String>(0))?;
     rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
 }
 fn load_emulated(connection: &Connection, id: &DeliveryId) -> Result<Option<EmulatedSteer>> {

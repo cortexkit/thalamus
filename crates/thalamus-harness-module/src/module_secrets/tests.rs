@@ -24,30 +24,6 @@ async fn a_lost_put_reply_is_read_back_before_any_retry() {
     assert!(kept.value.expose() == value.as_bytes());
 }
 
-/// The service ends before its modules do. A stop that waited for the vault then spent its whole
-/// time on it, and Ubuntu gives a stopping session five seconds.
-#[tokio::test(start_paused = true)]
-async fn a_deletion_isnt_waited_for_once_the_service_has_ended() {
-    let vault = Arc::new(memory::Memory::default());
-    vault.away.store(true, Ordering::SeqCst);
-    let secrets = Secrets::new(vault.clone());
-    let deleting = tokio::spawn({
-        let secrets = secrets.clone();
-        async move { secrets.delete_holder("opencode2").await.is_ok() }
-    });
-    tokio::time::sleep(Duration::from_secs(60)).await;
-    assert!(
-        !deleting.is_finished(),
-        "a vault that is away is waited for"
-    );
-
-    let ended = tokio::time::Instant::now();
-    secrets.service_ended();
-    assert!(!deleting.await.unwrap());
-    assert!(secrets.delete_holder("opencode2").await.is_err());
-    assert_eq!(ended.elapsed(), Duration::ZERO);
-}
-
 #[test]
 fn old_or_not_yet_started_vaults_are_waits_but_not_found_is_absent() {
     for code in ["unknown_method", "unknown_module"] {

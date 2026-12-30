@@ -38,8 +38,6 @@ export type RenderedUnder = {
   generation: number | null;
   marker: string | null;
   epoch: number;
-  // The plan's `signs_above`: which replies kept their own section signs.
-  signsAbove?: number;
   // The provider and model the request went to, as `provider/model`. What a request may
   // carry differs by provider: Anthropic is never sent reasoning it didn't sign, which a
   // request to another provider keeps. So kept messages are reused only for the same
@@ -126,11 +124,10 @@ export type NotJoined =
 // whose tools differ under the same plan generation (structured output adds a tool its
 // next run drops) is then answered in full. `left_out` is how many of the messages that no
 // request carries (`Surface.excluded_message_ids`) the plugin knows: when the module lists more,
-// the appended messages can hold a new one, so it answers in full. `signs` says that the kept
-// request's plan let replies keep their own section signs (`HostPlan.signs_above`).
+// the appended messages can hold a new one, so it answers in full.
 export type Held = {
   generation: number; view: number | null; epoch: number; through: string;
-  tail: { mid: string; tags: number[] }[]; next?: number; tools?: string; left_out?: number; signs?: true;
+  tail: { mid: string; tags: number[] }[]; next?: number; tools?: string; left_out?: number;
 };
 
 // A request that can be joined from the kept one: the appended messages and their
@@ -165,7 +162,7 @@ const same = (a: RenderedUnder, b: RenderedUnder): NotJoined | undefined =>
     : a.view !== b.view ? "view_changed"
     : a.generation !== b.generation ? "plan_changed"
     : a.marker !== b.marker ? "marker_changed"
-    : a.epoch !== b.epoch || (a.signsAbove === undefined) !== (b.signsAbove === undefined) ? "epoch_changed" : undefined;
+    : a.epoch !== b.epoch ? "epoch_changed" : undefined;
 
 // Whether two request messages are the same stored message, told from what can be
 // compared at once: its role, its id, and for a message without one (a tool result, a
@@ -254,7 +251,6 @@ export function createStitcher(sessionsKept: number = SESSIONS_KEPT, now: () => 
       const tells = (!rendersUnder.numbered || (last.next !== undefined && last.calls !== undefined))
         && last.head !== undefined && generation !== null && through !== undefined;
       const tools = last.head?.digest !== undefined ? { tools: last.head.digest } : {};
-      const signs = rendersUnder.signsAbove !== undefined ? { signs: true as const } : {};
       return {
         under: rendersUnder,
         head: last.head,
@@ -265,7 +261,7 @@ export function createStitcher(sessionsKept: number = SESSIONS_KEPT, now: () => 
           ? undefined
           : rendersUnder.numbered
             ? {
-              generation, view, epoch, through, next: next!, ...tools, ...signs,
+              generation, view, epoch, through, next: next!, ...tools,
               tail: numbered.flatMap(({ id, given }) => (id !== undefined && given.length > 0 ? [{ mid: id, tags: given }] : [])),
             }
             : {
@@ -280,7 +276,7 @@ export function createStitcher(sessionsKept: number = SESSIONS_KEPT, now: () => 
         media: last.media,
         sentLength: last.sent.length,
         render(clean, appended) {
-          const rendered = shown.length === 0 ? tail : tail.map((message, index) => renderNumbered(message, shown[index]!, clean, rendersUnder.epoch, rendersUnder.signsAbove));
+          const rendered = shown.length === 0 ? tail : tail.map((message, index) => renderNumbered(message, shown[index]!, clean, rendersUnder.epoch));
           return [...last.sent, ...appended.finish(rendered, calls)];
         },
       };
@@ -327,7 +323,7 @@ export function createStitcher(sessionsKept: number = SESSIONS_KEPT, now: () => 
       return {
         head: request.head,
         render(clean, appended) {
-          const rendered = counted.shown.length === 0 ? extra : extra.map((message, index) => renderNumbered(message, counted.shown[index]!, clean, request.under.epoch, request.under.signsAbove));
+          const rendered = counted.shown.length === 0 ? extra : extra.map((message, index) => renderNumbered(message, counted.shown[index]!, clean, request.under.epoch));
           return [...request.sent, ...appended.finish(rendered, counted.calls)];
         },
       };

@@ -63,16 +63,10 @@ pub(super) fn spending_case(case: &str) -> bool {
     case.starts_with("spend_check_wait_") || case.starts_with("spending_unsettled_")
 }
 
-/// Whether the kit itself plays the Spending Tracker in this case
-/// (`install_card_withdrawal_budget_peer`).
-pub(super) fn kit_owns_the_budget(case: &str) -> bool {
-    case.starts_with("card_withdrawal_") || case == "answer_check_never_waits"
-}
-
 pub(super) fn case_needs_routing(case: &str) -> bool {
     case.starts_with("wait_for_account_")
         || case.starts_with("on_spend_limit_")
-        || kit_owns_the_budget(case)
+        || case.starts_with("card_withdrawal_")
         || case == "spending_key_decision_lookup"
         || case == "route_decision_id_fixed_per_run"
         || spending_case(case)

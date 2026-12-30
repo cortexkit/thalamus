@@ -322,7 +322,7 @@ pub struct PendingPlan {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_method: Option<super::reply_method::ReplyMethod>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub answer_check: Option<cortexkit_role_llm_runner::answer_check::AnswerCheck>,
+    answer_check: Option<cortexkit_role_llm_runner::answer_check::AnswerCheck>,
     /// The new plan's step-transform items.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub step_items: Vec<super::step_transform::StepItem>,
@@ -2380,7 +2380,7 @@ impl Runner {
         }
         // An added compaction item: from the next model step on, the session is compacted
         // by that provider, which first gets Setup for the history already there.
-        let cleaned_before = session.replies().is_cleaned();
+        let cleaned_before = session.cleans_replies();
         if session.compaction.is_none() {
             session.compaction = pending.compaction_added.as_deref().cloned();
         }
@@ -2388,7 +2388,7 @@ impl Runner {
         // model echoes. Replies stored before were sealed over their uncleaned form: the
         // reseal pass moves them to the cleaned form's digest, as it does for a session
         // recorded before replies were served cleaned.
-        let starts_cleaning = !cleaned_before && session.replies().is_cleaned();
+        let starts_cleaning = !cleaned_before && session.cleans_replies();
         let generations = (session.baseline.accepted_generation, pending.generation);
         let rungs = session.baseline.rungs.clone();
         let capabilities = session.baseline.session_capabilities.clone();
@@ -2519,9 +2519,7 @@ impl Runner {
                         .get_or_insert_with(Default::default)
                         .change(after_ordinal, word.clone());
                 }
-                let tracked = super::answer_check::Answered::from_here(tx, &session, &mut run)?;
-                if model_confirmed || rich_ui_changed || method_changed || stamp_changed || tracked
-                {
+                if model_confirmed || rich_ui_changed || method_changed || stamp_changed {
                     tx.put_run_state(&run.run_id, &run)?;
                 }
                 if let Some(order) = order {
@@ -2616,10 +2614,10 @@ impl Runner {
                 through = %floor.through_mid,
                 "a plan change invalidated earlier signed reasoning; it is left out from now on");
         }
-        // How the session's replies are served is remembered per session;
+        // Whether the session's replies are served cleaned is remembered per session;
         // the next read asks the record again.
         if starts_cleaning {
-            self.store.content.forget_replies(session_ref);
+            self.store.content.forget_cleans(session_ref);
         }
         if let Some(item) = &pending.compaction_added {
             tracing::info!(target: "runner", session = %session_ref, generation = pending.generation,

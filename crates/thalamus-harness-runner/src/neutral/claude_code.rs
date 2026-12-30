@@ -39,7 +39,6 @@ use cortexkit_role_compaction::part::{
 use cortexkit_role_compaction::read::{Entry, HostFrame, Role, StepUsage};
 use serde_json::Value;
 
-use super::reply_text::Cleaning;
 use super::session::mapped::{tool_parts, InputsRef};
 use super::{Known, Unreadable};
 
@@ -173,16 +172,12 @@ pub fn entry(
         .as_u64()
         .ok_or_else(|| unreadable("message has no time"))?;
     let message = &row["message"];
-    let cleaning = match role {
-        Role::Assistant => known.reply(ordinal),
-        _ => Cleaning::AsWritten,
-    };
     let parts = match &message["content"] {
-        Value::String(text) => text_part("0", text, cleaning).into_iter().collect(),
+        Value::String(text) => text_part("0", text, &role).into_iter().collect(),
         Value::Array(blocks) => blocks
             .iter()
             .enumerate()
-            .filter_map(|(at, block)| part(mid, cleaning, at, block, results, known))
+            .filter_map(|(at, block)| part(mid, &role, at, block, results, known))
             .collect(),
         Value::Null => Vec::new(),
         _ => return Err(unreadable("message content is malformed")),
@@ -304,12 +299,16 @@ pub fn interrupt_parts(
 }
 
 /// A text part with id `id`, or none for an empty text: it carries nothing.
-fn text_part(id: &str, text: &str, cleaning: Cleaning) -> Option<Part> {
+fn text_part(id: &str, text: &str, role: &Role) -> Option<Part> {
     (!text.is_empty()).then(|| {
         Part::new(
             id,
             PartBody::Text {
-                text: cleaning.clean(text).into(),
+                text: if *role == Role::Assistant {
+                    crate::neutral::reply_text::clean(text).into()
+                } else {
+                    text.into()
+                },
             },
         )
     })
@@ -318,7 +317,7 @@ fn text_part(id: &str, text: &str, cleaning: Cleaning) -> Option<Part> {
 /// The part block `block`, at position `at` of message `mid`, is ([`part_id`]).
 fn part(
     mid: &str,
-    cleaning: Cleaning,
+    role: &Role,
     at: usize,
     block: &Value,
     results: &HashMap<String, &Value>,
@@ -326,7 +325,7 @@ fn part(
 ) -> Option<Part> {
     let id = part_id(at, block)?;
     let (seal, body) = match block["type"].as_str().unwrap_or_default() {
-        "text" => return text_part(&id, block["text"].as_str().unwrap_or_default(), cleaning),
+        "text" => return text_part(&id, block["text"].as_str().unwrap_or_default(), role),
         "image" | "document" => (
             Seal::None,
             PartBody::File(media(block, known.media_sizes.contains(mid))),

@@ -35,9 +35,6 @@ pub(crate) struct Present {
 struct Engine {
     provider: String,
     model: String,
-    /// The caller's routing decision, when the run was started under one and its account was
-    /// asked for with it. An account answer names a decision of its own in any case, and that one
-    /// doesn't belong here.
     decision_id: Option<String>,
     head_turn: bool,
     tier: ServiceTier,
@@ -121,33 +118,6 @@ impl Present {
         )
     }
 
-    pub(crate) fn abandon_question(
-        &self,
-        relay: &Relay,
-        tx: &rusqlite::Connection,
-        session: &str,
-        run: &str,
-        id: &str,
-    ) -> rusqlite::Result<usize> {
-        relay.abandon_key_question(tx, (session, run), id, &self.module)
-    }
-
-    pub(crate) fn abandon_grant(
-        &self,
-        tx: &rusqlite::Connection,
-        run: &str,
-        grant: &Grant,
-        now: u64,
-        unanswered_verdict: Option<&str>,
-    ) -> rusqlite::Result<usize> {
-        let inserted = self.release_grant(tx, run, grant, now)?;
-        account_release::bind_abandoned_key(tx, &grant.id, unanswered_verdict)?;
-        if unanswered_verdict.is_some() {
-            self.wait_for_provisional_hold(tx, grant, now)?;
-        }
-        Ok(inserted)
-    }
-
     pub(crate) fn wait_for_provisional_hold(
         &self,
         tx: &rusqlite::Connection,
@@ -199,9 +169,6 @@ pub(crate) struct Grant {
     pub(crate) id: String,
     pub(crate) choice: Choice,
     pub(crate) hold: Option<PlacedHold>,
-    /// The decision that this answer names, as every account answer does.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    decision_id: Option<String>,
     decision_lease_until_ms: Option<u64>,
 }
 
@@ -211,7 +178,6 @@ pub(crate) enum Search {
     Wider(Box<SpendLimitReached>),
     Ended(Box<RunError>),
     Unsettled(crate::runner::spend_wait::Unsettled),
-    Incompatible,
     Unanswered,
 }
 
@@ -243,10 +209,7 @@ fn grant(body: &Value, request: &Value) -> Option<Grant> {
             provider: account["provider"].as_str().map(str::to_owned),
         },
         hold: PlacedHold::from_answer(body, id).ok()?,
-        decision_id: body["reason"]["decision_id"].as_str().map(str::to_owned),
-        decision_lease_until_ms: request["decision_id"]
-            .as_str()
-            .and_then(|_| body["pin"]["lease_valid_until_ms"].as_u64()),
+        decision_lease_until_ms: body["pin"]["lease_valid_until_ms"].as_u64(),
     })
 }
 
@@ -262,14 +225,6 @@ fn read_answer(reply: Result<Value, CallFailure>, question: &Value, module: &str
                 Some("no_other_key") => Search::NoKey {
                     exhausted: detail["keys_exhausted"] == true,
                 },
-                // AI Model Routing 0.1.6 to 0.1.9 refuse every search of a run that began
-                // without a decision. The person is asked about the cost then.
-                Some("invalid_request")
-                    if detail["field"] == "other_key.admission_id"
-                        && question.get("decision_id").is_none() =>
-                {
-                    Search::NoKey { exhausted: false }
-                }
                 Some(cortexkit_role_budget::SPEND_LIMIT_REACHED) => {
                     match spend_limit_detail(detail, module) {
                         Some((mut limit, _)) => {
@@ -307,22 +262,6 @@ fn read_answer(reply: Result<Value, CallFailure>, question: &Value, module: &str
 }
 
 impl Relay {
-    async fn key_router_compatible(&self, present: &Present) -> Option<bool> {
-        let (live, _) = self.provider.target().await.ok()?;
-        if live != present.module {
-            return Some(false);
-        }
-        let names = self.provider.card_capabilities(&live).await?;
-        Some(supports(&names))
-    }
-
-    pub(crate) async fn key_router_changed(&self, present: &Present, deadline: Instant) -> bool {
-        matches!(
-            tokio::time::timeout_at(deadline, self.key_router_compatible(present)).await,
-            Ok(Some(false))
-        )
-    }
-
     pub(crate) fn set_other_key_at_limit(&self, enabled: bool) {
         self.provider.set_other_key_at_limit(enabled);
     }
@@ -330,7 +269,7 @@ impl Relay {
     pub(crate) fn spending_key(
         &self,
         session: &str,
-        run: &crate::runner::RunRecord,
+        run: &str,
         hold: &PlacedHold,
         credential: &str,
         tier: ServiceTier,
@@ -338,12 +277,10 @@ impl Relay {
     ) -> Option<Present> {
         let admissions = self.admissions.lock().unwrap_or_else(|p| p.into_inner());
         let current = admissions
-            .get(&(session.into(), run.run_id.clone()))?
+            .get(&(session.into(), run.into()))?
             .held
             .iter()
             .find(|a| a.id == hold.admission_id && !a.side && !a.awaiting_model_request)?;
-        // An answer to a question with the run's decision repeats it.
-        let decision = run.route_decision_id.as_ref();
         // The runner only sends requested_account for a side question. A pin that belongs
         // to Routing is enforced by Routing when it considers this admission as the source.
         if current.account.credential_id != credential || !current.account.is_spending_key() {
@@ -358,9 +295,7 @@ impl Relay {
             engine: Engine {
                 provider: current.provider.clone(),
                 model: current.model.clone(),
-                decision_id: decision
-                    .filter(|decision| current.decision_id.as_ref() == Some(decision))
-                    .cloned(),
+                decision_id: current.decision_id.clone(),
                 head_turn: current.head_turn,
                 tier,
                 initial_input_bytes: None,
@@ -383,12 +318,13 @@ impl Relay {
             .as_str()
             .expect("a stored admission id");
         let outcome = tokio::time::timeout_at(deadline, async {
-            if !self.key_router_compatible(present).await? {
-                return Some(Search::Incompatible);
+            let (live, names) = self.provider.target().await.ok()?;
+            if &live != module || !names.is_some_and(|names| supports(&names)) {
+                return None;
             }
             let until = Instant::now() + Duration::from_secs(60);
             let watched =
-                account_release::Question::for_key(self, (session, run), id, module, until);
+                account_release::Question::sent(self, (session, run), id, module, until, false);
             let (send, answer) = tokio::sync::oneshot::channel();
             let relay = self.clone();
             let pending = Pending {
@@ -455,7 +391,7 @@ impl Relay {
         run: &str,
         present: &Present,
         grant: &Grant,
-        hold: Option<PlacedHold>,
+        hold: PlacedHold,
     ) -> ReaskedChoice {
         ReaskedChoice {
             admitted: Admitted {
@@ -468,7 +404,7 @@ impl Relay {
                 gateway_attempt: None,
                 head_turn: present.engine.head_turn,
                 account: grant.choice.clone(),
-                decision_id: grant.decision_id.clone(),
+                decision_id: present.engine.decision_id.clone(),
                 decision_lease_until_ms: grant.decision_lease_until_ms,
                 run: run.into(),
                 session: Some(session.into()),
@@ -479,7 +415,7 @@ impl Relay {
             },
             question: Default::default(),
             continuation: None,
-            hold,
+            hold: Some(hold),
             limits: None,
         }
     }
@@ -497,22 +433,26 @@ impl Pending {
     async fn answer(
         self,
         relay: Arc<Relay>,
-        watched: account_release::Question,
+        watched: Option<account_release::Question>,
         until: Instant,
         send: tokio::sync::oneshot::Sender<Search>,
     ) {
-        let registered = tokio::task::spawn_blocking(move || {
-            let ready = watched.remember_before_send();
-            (ready, watched)
-        })
-        .await;
-        let watched = match registered {
-            Ok((Ok(true), watched)) => watched,
-            Ok((_, watched)) => {
-                watched.finish(false, false).await;
-                return;
+        let watched = if let Some(watched) = watched {
+            let registered = tokio::task::spawn_blocking(move || {
+                let ready = watched.remember_before_send();
+                (ready, watched)
+            })
+            .await;
+            match registered {
+                Ok((Ok(true), watched)) => Some(watched),
+                Ok((_, watched)) => {
+                    watched.finish(false, false).await;
+                    return;
+                }
+                Err(_) => return,
             }
-            Err(_) => return,
+        } else {
+            None
         };
         let module = &self.present.module;
         let reply = tokio::time::timeout_at(
@@ -530,7 +470,9 @@ impl Pending {
         let mut parsed = read_answer(reply, &self.question, module);
         if let Search::Grant(grant) = &parsed {
             let Some(runner) = relay.runner.get().and_then(std::sync::Weak::upgrade) else {
-                watched.finish(true, true).await;
+                if let Some(watched) = watched {
+                    watched.finish(true, true).await;
+                }
                 return;
             };
             let grant = grant.clone();
@@ -551,10 +493,12 @@ impl Pending {
                 parsed = Search::Unanswered;
             }
         }
-        if matches!(parsed, Search::Unanswered) {
-            watched.finish(true, true).await;
-        } else {
-            watched.expired().await;
+        if let Some(watched) = watched {
+            if matches!(parsed, Search::Unanswered) {
+                watched.finish(true, true).await;
+            } else {
+                watched.expired().await;
+            }
         }
         let _ = send.send(parsed);
     }

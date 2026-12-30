@@ -6,7 +6,6 @@
 //! the index holds, the one the host gave each message.
 use super::*;
 use crate::claude_code::journal::Journal;
-use crate::neutral::reply_text::Cleaning;
 use crate::sqlite_integer::{read_u64, sql_i64};
 use crate::RunnerAssembly;
 use serde_json::json;
@@ -24,7 +23,6 @@ mod media;
 #[cfg(unix)]
 mod not_delivered;
 mod notices;
-mod reminder_evidence;
 mod retention;
 mod sealed_idle;
 mod step_cost;
@@ -480,15 +478,7 @@ async fn reads_history_and_ingest_agree_on_each_entrys_id() {
     let display = rig
         .call("session.history", json!({"limit": 50, "form": "display"}))
         .await;
-    // The resumed process filled in an answer that nobody gave. Apps don't show it.
-    let filler = read["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .position(|m| m["message"]["content"][0]["text"] == "No response requested.");
-    let mut shown = ids.clone();
-    shown.remove(filler.expect("the capture has the filler"));
-    assert_eq!(mids(&display), shown, "display rows");
+    assert_eq!(mids(&display), ids, "display rows");
     let roles: Vec<&str> = display["messages"]
         .as_array()
         .unwrap()
@@ -508,6 +498,7 @@ async fn reads_history_and_ingest_agree_on_each_entrys_id() {
             "user",
             "assistant",
             "user",
+            "assistant",
             "user",
             "assistant"
         ]
@@ -1092,13 +1083,13 @@ fn indexed_as(mid: &str, digest: String) -> store::entries::Entry {
     }
 }
 
-/// The digest intake stores `message` under: that of its served form, by the session's rule for
-/// replies.
-fn intake_digest(message: &Value, cleaning: Cleaning) -> String {
+/// The digest intake stores `message` under: that of its served form, cleaned of echoed
+/// tags when the session `cleans` its replies.
+fn intake_digest(message: &Value, cleans: bool) -> String {
     store::harness_content::entry_digest(
         &store::harness_content::served_message(
             crate::compaction::ANTHROPIC_SERIALIZER_PROFILE,
-            cleaning,
+            cleans,
             message,
         )
         .unwrap(),
@@ -1114,34 +1105,19 @@ fn the_comparison_finds_a_cleaned_reply_unchanged_and_a_rewritten_one_changed() 
     use crate::claude_code::host::same_body;
     let reply = says("assistant", "§3§ Hello back.");
     // Cleaning changes this reply, so its stored digest isn't that of the file's bytes.
-    assert_ne!(
-        intake_digest(&reply, Cleaning::EverySign),
-        intake_digest(&reply, Cleaning::AsWritten)
-    );
-    let cleaned = indexed_as("r", intake_digest(&reply, Cleaning::EverySign));
-    assert!(same_body(
-        &cleaned,
-        &reply,
-        crate::neutral::reply_text::Replies::cleaned(None)
-    ));
+    assert_ne!(intake_digest(&reply, true), intake_digest(&reply, false));
+    let cleaned = indexed_as("r", intake_digest(&reply, true));
+    assert!(same_body(&cleaned, &reply, true));
     // A reply stored before the session served replies cleaned kept its raw form's digest.
-    let before_cleaning = indexed_as("r", intake_digest(&reply, Cleaning::AsWritten));
-    assert!(same_body(
-        &before_cleaning,
-        &reply,
-        crate::neutral::reply_text::Replies::cleaned(None)
-    ));
+    let before_cleaning = indexed_as("r", intake_digest(&reply, false));
+    assert!(same_body(&before_cleaning, &reply, true));
     // A session that doesn't clean its replies stores and compares the raw form.
-    assert!(same_body(
-        &before_cleaning,
-        &reply,
-        crate::neutral::reply_text::Replies::AS_WRITTEN
-    ));
+    assert!(same_body(&before_cleaning, &reply, false));
     // Claude Code rewrote the reply under the same id.
     assert!(!same_body(
         &cleaned,
         &says("assistant", "§3§ Other words."),
-        crate::neutral::reply_text::Replies::cleaned(None)
+        true
     ));
 }
 
@@ -1196,8 +1172,7 @@ async fn an_unchanged_file_with_cleaned_replies_is_read_again_without_a_rewrite(
         .session(&reference)
         .unwrap()
         .unwrap()
-        .replies()
-        .is_cleaned());
+        .cleans_replies());
     rig.catch_up().await;
     rig.holds_the_journal("the first pass").await;
     let index = |rig: &Rig| rig.runner.stored_entry_index(&rig.reference()).unwrap();
@@ -1216,10 +1191,7 @@ async fn an_unchanged_file_with_cleaned_replies_is_read_again_without_a_rewrite(
         read["messages"][3]["message"]["content"][0]["text"],
         "Echo said hi."
     );
-    assert_eq!(
-        first[1].entry_digest,
-        intake_digest(&calling, Cleaning::EverySign)
-    );
+    assert_eq!(first[1].entry_digest, intake_digest(&calling, true));
     let version = rig.history_version().await;
 
     // A module start: the new host knows nothing of what was handed over, so it walks the
@@ -1311,10 +1283,7 @@ async fn an_unchanged_file_with_cleaned_replies_is_read_again_without_a_rewrite(
     );
     assert_eq!(after.len(), 6, "{after:?}");
     assert_eq!(after[5].mid, "msg_tagged_more");
-    assert_eq!(
-        after[5].entry_digest,
-        intake_digest(&rewritten, Cleaning::EverySign)
-    );
+    assert_eq!(after[5].entry_digest, intake_digest(&rewritten, true));
     let read = rig
         .call("session.read", json!({"from_ordinal": 6, "limit": 5}))
         .await;
@@ -3507,19 +3476,11 @@ async fn a_spend_paused_run_does_not_take_the_gateways_refusal_as_its_error() {
 
 #[tokio::test]
 async fn synthetic_rows_are_not_steps_or_final_replies_and_only_api_errors_set_error() {
-    for (api_error, words, is_shown) in [
-        (false, "No response requested.", false),
-        (true, "API Error: unavailable", true),
-        (
-            true,
-            "API Error: 400 thalamus gateway: the model step was refused (catalog_withdrawn): …",
-            false,
-        ),
-    ] {
+    for api_error in [false, true] {
         let user = says("user", "synthetic please");
         let row = json!({"type":"assistant","timestamp":"2026-01-01T00:00:01.000Z","isApiErrorMessage":api_error,
             "requestRef":"synthetic-request", "message":{"id":"synthetic-id","role":"assistant","model":"<synthetic>",
-            "content":[{"type":"text","text":words}],
+            "content":[{"type":"text","text":if api_error {"API Error: unavailable"} else {"No response requested."}}],
             "stop_reason":"end_turn","usage":{"input_tokens":0,"output_tokens":0}}});
         let text = [
             json!({"type":"user","timestamp":"2026-01-01T00:00:00.000Z","message":user})
@@ -3535,11 +3496,6 @@ async fn synthetic_rows_are_not_steps_or_final_replies_and_only_api_errors_set_e
         let read = rig
             .call("session.read", json!({"from_ordinal":1,"limit":50}))
             .await;
-        // Apps show a provider's error, but neither Claude Code's filler for an answer nor the
-        // gateway's refusal, whose reason the run's end tells.
-        let shown = rig.call("session.history", json!({"form":"display"})).await;
-        let shown = shown["messages"].as_array().unwrap().len();
-        assert_eq!(shown, 1 + usize::from(is_shown), "{words}");
         let run_id = read["messages"][1]["run"]["run_id"].as_str().unwrap();
         let lineage = rig
             .runner

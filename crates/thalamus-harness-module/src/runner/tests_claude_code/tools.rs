@@ -93,55 +93,6 @@ async fn a_due_addition_is_applied_in_the_first_request_after_launch() {
     launch_with_adding_change("cc-tools-due-on-launch", "immediately", true).await;
 }
 
-/// The change takes effect with the run's first request, after the gateway began to plan it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_run_is_watched_for_its_answer_when_its_first_request_brings_the_reminder() {
-    use crate::claude_code::gateway::GatewaySessions;
-    let rig = played("cc-tools-with-reminder").await;
-    let reference = rig.reference();
-    adding_change(&rig, "immediately");
-    let mut session = rig.runner.session(&reference).unwrap().unwrap();
-    let check = json!({"tool": "shout", "text": "Please answer with shout."});
-    session.change.pending.as_mut().unwrap().answer_check =
-        Some(serde_json::from_value(check).unwrap());
-    rig.runner
-        .store
-        .write(&reference, |tx| tx.put_session(&session, 1_000_000))
-        .unwrap();
-    let uuid = rig.send("first prompt", "first").await;
-    let (tools, _) = rig.host.tools_to_start_on(&reference);
-    let prompt = says("user", "first prompt");
-    rig.took(&uuid, &prompt, "first");
-    let request = first_request(prompt.clone(), &tools);
-    let hold = rig
-        .host
-        .played_run_start_plan(&reference, &tools, &request)
-        .await;
-    assert!(hold.unwrap().is_none());
-
-    let send = json!({"send_id": "first"});
-    let send = rig.call("session.send_status", send).await;
-    let run = send["run_id"].as_str().unwrap();
-    let stored = rig
-        .runner
-        .store
-        .snapshot(&reference, |tx| tx.run_state::<Value>(run))
-        .unwrap()
-        .unwrap();
-    assert_eq!(stored["answered"]["tool"], "shout", "{stored}");
-    let seen = GatewaySessions::answer_check_seen(
-        rig.host.as_ref(),
-        &reference,
-        run,
-        std::slice::from_ref(&prompt),
-        None,
-    );
-    assert!(
-        seen.await.is_some(),
-        "nothing says what the request carried"
-    );
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn launching_does_not_make_a_waiting_tool_addition_due() {
     launch_with_adding_change("cc-tools-waiting-on-launch", "notes_until_rebuild", false).await;

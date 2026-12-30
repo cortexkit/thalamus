@@ -6,7 +6,6 @@ use super::{
 use crate::sqlite_integer::read_u64;
 use cortexkit_role_llm_runner::answer_check::{AnswerCheck, HOST_CODE};
 use cortexkit_role_llm_runner::capabilities::ANSWER_CHECK;
-use cortexkit_role_llm_runner::finish::Finish;
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -34,7 +33,7 @@ enum RetryStop {
     Requested(String),
 }
 
-/// A run knows only answers made by the tool that it is tracked for.
+/// A run knows only answers made by the tool it tracked when it started.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Answered {
     tool: String,
@@ -42,12 +41,8 @@ pub(super) struct Answered {
 }
 
 impl Answered {
-    /// Of a run that starts now. A plan change can take effect with this very start, and the
-    /// run is then marked with the new plan's reply method ([`super::reply_method::for_start`]),
-    /// so it has to be tracked for the new plan's check as well: its plain text counts as an
-    /// answer no longer.
     pub(super) fn starting(session: &SessionRecord) -> Option<Box<Self>> {
-        at_start(session).map(|check| {
+        applicable(session).map(|check| {
             Box::new(Self {
                 tool: check.tool.clone(),
                 replies: BTreeSet::new(),
@@ -56,33 +51,11 @@ impl Answered {
     }
 
     pub(super) fn landed(answered: &mut Option<Box<Self>>, session: &SessionRecord) {
-        if at_start(session).map(|check| check.tool.as_str())
+        if applicable(session).map(|check| check.tool.as_str())
             != answered.as_ref().map(|tracked| tracked.tool.as_str())
         {
             *answered = Self::starting(session);
         }
-    }
-
-    /// Track `run`, which wasn't tracked, from here on: the session's plan has just changed
-    /// under it. What came of its earlier calls of the tool isn't known any more, so each
-    /// counts as an answer, and none may still be open. Returns whether it is tracked now.
-    pub(super) fn from_here(
-        tx: &store::Tx<'_>,
-        session: &SessionRecord,
-        run: &mut RunRecord,
-    ) -> rusqlite::Result<bool> {
-        let Some(check) = applicable(session).filter(|_| run.answered.is_none()) else {
-            return Ok(false);
-        };
-        run.answered = tx
-            .replies_with_calls_of(session, run, &check.tool)?
-            .map(|replies| {
-                Box::new(Self {
-                    tool: check.tool.clone(),
-                    replies,
-                })
-            });
-        Ok(run.answered.is_some())
     }
 }
 
@@ -200,19 +173,7 @@ pub(super) fn declared(harness: &str) -> bool {
 mod tests;
 
 pub(super) fn applicable(session: &SessionRecord) -> Option<&AnswerCheck> {
-    usable(session, session.answer_check.as_ref()?)
-}
-
-/// The check of a run that starts now. A change that takes effect with the start leaves the
-/// tools as they are, so the session's registrations hold for it, too.
-fn at_start(session: &SessionRecord) -> Option<&AnswerCheck> {
-    match super::session_change::starts_with_the_run(session) {
-        Some(change) => usable(session, change.answer_check.as_ref()?),
-        None => applicable(session),
-    }
-}
-
-fn usable<'a>(session: &SessionRecord, check: &'a AnswerCheck) -> Option<&'a AnswerCheck> {
+    let check = session.answer_check.as_ref()?;
     (super::declares_group(&session.harness, ANSWER_CHECK)
         && super::declares_group(&session.harness, groups::CALL_YIELD)
         && !session.launch.no_tools
@@ -305,13 +266,13 @@ fn make_send(
     }
 }
 
-/// The landed send messages of `run`, as the id and place of each, newest first. The run names its
+/// The person's messages of `run`, as the id and place of each, newest first. The run names its
 /// sends, and only a send says who wrote a message: Claude Code and Antigravity also store the
 /// results of the turn's tools as messages of the user, hundreds in a long turn.
-fn landed_messages(
+fn persons_messages(
     tx: &store::Tx<'_>,
+    session: &SessionRecord,
     run: &RunRecord,
-    mut include: impl FnMut(&store::records::SendFacts) -> bool,
 ) -> rusqlite::Result<Vec<(String, u64)>> {
     let mut messages = Vec::new();
     // A run read without its calls has no `steers` either; the store lists them.
@@ -320,7 +281,7 @@ fn landed_messages(
         let Some((mid, facts)) = tx.landed_send(send)? else {
             continue;
         };
-        if !include(&facts) {
+        if !person(session, &facts) {
             continue;
         }
         let entry = tx.entry_index_by_mid(&run.lineage, &mid)?;
@@ -333,11 +294,11 @@ fn landed_messages(
     Ok(messages)
 }
 
-/// The run's landed sends among the messages of a request, and its newest messages up to the
+/// The messages of `persons` among those of a request, and the newest ones of the request up to the
 /// first that is `stored`: a prompt can reach the gateway before intake has stored it.
 fn carried<'a>(
     newest_first: impl IntoIterator<Item = &'a str>,
-    mut landed: Vec<(String, u64)>,
+    mut persons: Vec<(String, u64)>,
     mut stored: impl FnMut(&str) -> rusqlite::Result<bool>,
 ) -> rusqlite::Result<Vec<String>> {
     let mut named = Vec::new();
@@ -348,11 +309,11 @@ fn carried<'a>(
             continue;
         }
         newer = false;
-        if landed.is_empty() {
+        if persons.is_empty() {
             break;
         }
-        if let Some(at) = landed.iter().position(|(sent, _)| sent == mid) {
-            named.push(landed.swap_remove(at).0);
+        if let Some(at) = persons.iter().position(|(person, _)| person == mid) {
+            named.push(persons.swap_remove(at).0);
         }
     }
     Ok(named)
@@ -638,9 +599,9 @@ impl Runner {
         })
     }
 
-    /// Which messages of run `run_id` a request carries, given its message ids, newest first.
-    /// A session plan can change which senders it marks `person` before the run ends. Keep
-    /// the IDs independent of that flag, looking up only the few messages the run's sends wrote.
+    /// Which messages of the person in run `run_id` a request carries, given the ids of its
+    /// messages, newest first. This runs before each request of a turn that can hold hundreds of
+    /// messages, so it looks up the few that the run's sends wrote, and none of the others.
     pub fn answer_check_rendered<'a>(
         &self,
         reference: &str,
@@ -657,8 +618,8 @@ impl Runner {
             let Some(run) = tx.run_state::<RunRecord>(run_id)? else {
                 return Ok(None);
             };
-            let landed = landed_messages(tx, &run, |_| true)?;
-            let named = carried(newest_first, landed, |mid| {
+            let persons = persons_messages(tx, &session, &run)?;
+            let named = carried(newest_first, persons, |mid| {
                 Ok(tx.entry_ordinal(&session.lineage, mid)?.is_some())
             })?;
             Ok(Some(AnswerCheckRequest::Entries(named)))
@@ -688,17 +649,6 @@ impl Runner {
             reply: reply.into(),
             users,
         });
-    }
-
-    /// What the runner knows `reply` of run `run` saw.
-    #[cfg(any(test, feature = "test-seams"))]
-    pub fn answer_check_seen_for_test(
-        &self,
-        reference: &str,
-        run: &str,
-        reply: &str,
-    ) -> Option<AnswerCheckRequest> {
-        self.answer_check_evidence.seen(reference, run, reply)
     }
 
     pub(super) fn reminder_failure(
@@ -780,18 +730,7 @@ impl Runner {
             {
                 return Ok(None);
             }
-            // The model didn't end by itself when its reply was cut, filtered or failed. Any
-            // other reason, also an unknown one, is its own end.
-            let facts = tx.run_facts(&run.lineage, &run.run_id)?;
-            if let Some(Finish::Length | Finish::ContentFilter | Finish::Error) =
-                facts.and_then(|facts| super::read::normalized_finish(session, &facts))
-            {
-                return Ok(None);
-            }
-            let Some(prompt) = landed_messages(tx, run, |facts| person(session, facts))?
-                .into_iter()
-                .next()
-            else {
+            let Some(prompt) = persons_messages(tx, session, run)?.into_iter().next() else {
                 return Ok(None);
             };
             let mut replies = tx.tx.prepare_cached(

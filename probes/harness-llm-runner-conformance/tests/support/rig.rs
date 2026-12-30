@@ -1345,7 +1345,12 @@ impl Subject {
                 daemon_config["modules"]["conformance-routing"]["env"]
                     ["CONFORMANCE_MID_RUN_MODEL"] = json!("1");
             }
-            if routing_fixture::kit_owns_the_budget(&self.current_case.lock().unwrap()) {
+            if self
+                .current_case
+                .lock()
+                .unwrap()
+                .starts_with("card_withdrawal_")
+            {
                 daemon_config["modules"]["conformance-routing"]["env"]
                     ["CONFORMANCE_CARD_WITHDRAWAL"] = json!("1");
             }
@@ -4476,7 +4481,6 @@ fn advertised_host(host: Host) -> BTreeSet<Capability> {
         Capability::SpendCheckWait,
         Capability::SpendingUnsettled,
         Capability::FollowsFolder,
-        Capability::OtherKeyAtLimit,
     ]);
     // The kit selects cases before startup. The gateway and the configured
     // loopback providers add both cache groups to the live role description.

@@ -137,7 +137,7 @@ export async function setupOwn(ctx: Host, { dial, env = process.env, log = () =>
     if (!await alone()) return;
     const kind = tools.differ() && await parentOf(event.sessionID) !== undefined ? "subagent" : "chat";
     tools.offer(event.tools, kind, chats.runs(event.sessionID));
-    await chats.compaction(ctx, event);
+    await chats.compaction(event);
   });
   // A message for the running turn goes in after the tools that run now, so one that only waits
   // is asked to end. A queued one comes after the turn anyway.

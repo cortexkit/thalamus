@@ -163,16 +163,9 @@ impl Billing {
         let current = self.loaded(&mut slot).map_err(DeclareError::Unavailable)?;
         let folder = self.check_path(path).map_err(|_| DeclareError::Taken)?;
         let existing = current.roots.iter().position(|root| &root.path == path);
-        let mut goes_on = false;
         if let Some(at) = existing {
             let root = &current.roots[at];
-            // The start of this module ends the folder of a chat that went to the archive. When
-            // the chat comes back before the folder is deleted, the same Pi session goes on in it.
-            // Another session has to wait until the old journal is read and deleted.
-            let native = launch.native_id.as_ref().map(|id| id.0.as_str());
-            goes_on =
-                root.state == State::Done && native.is_some() && root.session.as_deref() == native;
-            if !root.owned_by(launch) || root.state == State::Done && !goes_on {
+            if root.state == State::Done || !root.owned_by(launch) {
                 return Err(DeclareError::Taken);
             }
         }
@@ -213,13 +206,9 @@ impl Billing {
             }
         }
         if let Some(at) = existing {
-            if goes_on || imported_through_bytes > current.roots[at].imported_through_bytes {
+            if imported_through_bytes > current.roots[at].imported_through_bytes {
                 let mut next = current.clone();
-                let root = &mut next.roots[at];
-                root.imported_through_bytes =
-                    imported_through_bytes.max(root.imported_through_bytes);
-                root.state = State::Active;
-                root.done_at_ms = None;
+                next.roots[at].imported_through_bytes = imported_through_bytes;
                 return self
                     .replace(current, next)
                     .map_err(DeclareError::Unavailable);
@@ -451,29 +440,6 @@ impl Billing {
         next.roots[at].done_at_ms = Some(now);
         self.replace(current, next)?;
         Ok(false)
-    }
-
-    /// Take back that the chats in `folders` have ended. They wait for their first start, and
-    /// before 0.1.6 the start of this module took one whose first start had failed for ended:
-    /// it couldn't start again, and its folder was deleted later.
-    pub(super) fn reopen(&self, folders: &[PathBuf]) -> Result<(), String> {
-        let folders: Vec<_> = folders.iter().map(|path| self.current_dir(path)).collect();
-        let mut slot = self.source.lock();
-        let current = self.loaded(&mut slot)?;
-        let mut next = current.clone();
-        let mut ended: Vec<_> = next
-            .roots
-            .iter_mut()
-            .filter(|root| root.state == State::Done && folders.contains(&root.path))
-            .collect();
-        if ended.is_empty() {
-            return Ok(());
-        }
-        for root in &mut ended {
-            root.state = State::Active;
-            root.done_at_ms = None;
-        }
-        self.replace(current, next)
     }
 
     /// Paths are compared to the stored launches and holder records, not regenerated

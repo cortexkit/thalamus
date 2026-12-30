@@ -173,7 +173,6 @@ pub(super) async fn control(
         session: id.parse().map_err(error)?,
         resume: false,
         resume_interrupted_turn: false,
-        viewed: false,
         model: subject.model(&session),
         system: CLAUDE_CODE_SYSTEM_TEXT.to_owned(),
         mcp_config: mcp::config_for(&tools.url, "control"),

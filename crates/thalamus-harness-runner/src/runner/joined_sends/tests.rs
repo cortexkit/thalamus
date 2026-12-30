@@ -129,14 +129,6 @@ fn a_removed_send_is_found_beside_words_that_are_not_its_own() {
     assert_eq!(beside_others(&joined, digests(&["one"])), [0; 0]);
     // A text alone is a message of its own: the same words typed again.
     assert_eq!(beside_others(&blocks(&["one"]), digests(&["one"])), [0; 0]);
-    // The word of a stop beside it makes it a message that was written anew.
-    for stopped in [
-        "[Request interrupted by user]",
-        "[Request interrupted by user]\n",
-    ] {
-        let alone = blocks(&["one\n", stopped]);
-        assert_eq!(beside_others(&alone, digests(&["two", "one"])), [1]);
-    }
 }
 
 #[test]

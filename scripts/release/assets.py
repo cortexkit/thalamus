@@ -223,7 +223,7 @@ def check_windows_member(archive, target, entry):
         if entry.filename in WASM_BINARIES:
             if not data.startswith(b"\0asm\x01\0\0\0"):
                 raise ValueError("expected a WebAssembly module")
-        elif suffix in {".ts", ".mts", ".js", ".mjs", ".md", ".json", ".lock"} or entry.filename.endswith("LICENSE"):
+        elif suffix in {".ts", ".mts", ".mjs", ".md", ".json", ".lock"}:
             data.decode("utf-8")
             if re.search(rb"[\x00-\x08\x0b\x0c\x0e-\x1f]", data):
                 raise ValueError("expected text, not a binary container")
@@ -359,13 +359,9 @@ def main():
         elif args.command == "verify-target":
             verify_target(args)
         elif args.command == "matrix":
-            wanted = targets(args.publish_windows == "true")
-            # The workflow adds each `include` row to the jobs of its target, so a job can have
-            # values of its own beside these.
-            print(json.dumps({"target": list(wanted),
-                              "include": [{"target": target, "runner": RUNNERS[target],
-                                           "builder": BUILDERS.get(target, RUNNERS[target]),
-                                           "triple": TRIPLES[target]} for target in wanted]}))
+            print(json.dumps({"include": [{"target": target, "runner": RUNNERS[target], "builder": BUILDERS.get(target, RUNNERS[target]),
+                                           "triple": TRIPLES[target]}
+                                          for target in targets(args.publish_windows == "true")]}))
         elif args.command == "assemble":
             args.targets = [args.dry_run_target] if args.dry_run_target else targets(args.publish_windows)
             assemble(args)

@@ -291,7 +291,7 @@ fn antigravity_requires_both_configuration_switches_and_an_accepted_release() {
     assert!(resolve(&vacant, Settings::default()).finds_antigravity);
     assert!(!resolve(&vacant, off).hosts_antigravity());
     let settings = Settings::default();
-    for version in ["1.5.29", "1.5.32", "1.6.1", "1.6.7"] {
+    for version in ["1.5.29", "1.5.32", "1.6.1"] {
         card["antigravity"]["version"] = json!(version);
         let launch = resolve(&card, settings.clone()).antigravity.unwrap();
         assert_eq!(launch.executable, exe);

@@ -133,14 +133,7 @@ fn receive_peak_is_bounded_and_preserves_native_bytes_and_cursors() {
             };
             peak("receive_peak_kib=")
         };
-        let (mut small, large) = (measure(10_000), measure(100_000));
-        // One process alone can end up far below what the same work takes at other times.
-        for _ in 0..3 {
-            if large <= small + 12 * 1024 {
-                break;
-            }
-            small = small.max(measure(10_000));
-        }
+        let (small, large) = (measure(10_000), measure(100_000));
         println!("{mode}: 10,000 rows {small} KiB; 100,000 rows {large} KiB");
         // libc/SQLite and scheduling vary slightly between processes. The added
         // 90,000 records exceed this margin many times over if held in memory.

@@ -139,11 +139,9 @@ jobs:
 
       - name: Install pinned Linux release tools
         if: runner.os == 'Linux'
-        # A package server that stops answering once held a build here for over two hours.
-        timeout-minutes: 10
         run: |
-          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
-          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y binutils zstd
+          sudo apt-get update
+          sudo apt-get install -y binutils zstd
           venv="$RUNNER_TEMP/release-venv"
           python -m venv "$venv"
           "$venv/bin/python" -m pip install 'cargo-zigbuild==0.23.4' 'ziglang==0.16.0'
@@ -314,20 +312,16 @@ jobs:
           python scripts/release/assets.py verify-target built-assets darwin-x64 "$RELEASE_VERSION" "$RELEASE_REVISION"
 
   # Beside the build, so that a version's files can be tried while its tests still run. The
-  # files are the version's only when both are green. The module's own tests take about as long
-  # as those of all other packages, so each half has a computer of its own.
+  # files are the version's only when both are green.
   test:
-    name: Test ${{ matrix.target }} (${{ matrix.part }})
+    name: Test ${{ matrix.target }}
     if: github.ref_type == 'branch'
     needs: verify
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 180
     strategy:
       fail-fast: false
-      matrix:
-        target: ${{ fromJSON(needs.verify.outputs.matrix).target }}
-        part: [module, other packages]
-        include: ${{ fromJSON(needs.verify.outputs.matrix).include }}
+      matrix: ${{ fromJSON(needs.verify.outputs.matrix) }}
     env:
       RELEASE_TARGET: ${{ matrix.target }}
     defaults:
@@ -362,23 +356,14 @@ jobs:
         shell: bash
         run: echo "RUST_MIN_STACK=16777216" >> "$GITHUB_ENV"
 
-      - name: Test the module
-        if: matrix.part == 'module'
-        run: cargo test --locked -p thalamus-harness-module --lib --bins --tests --no-fail-fast --features test-support
-
-      - name: Test the other packages
-        if: matrix.part != 'module'
-        # The features that the module's tests turn on in these packages.
-        run: >-
-          cargo test --locked --workspace --exclude thalamus-harness-module --lib --bins --tests --no-fail-fast
-          --features thalamus-harness-runner/test-support,thalamus-holder/test-support,thalamus-harness-opencode/test-support
+      - name: Test native workspace packages
+        run: cargo test --locked --workspace --lib --bins --tests --no-fail-fast --features thalamus-harness-module/test-support
 
       # What a person's new computer does: both programs from the public version list and their
       # publishers, each started once.
       - name: Install Claude Code and Antigravity as a new computer does
-        if: matrix.part == 'module'
-        # The same package and targets as above, so that nothing is compiled again.
-        run: cargo test --locked -p thalamus-harness-module --lib --bins --tests --features test-support a_new_computer_installs_from_the_public_list -- --ignored --nocapture
+        # The same packages and targets as above, so that nothing is compiled again.
+        run: cargo test --locked --workspace --lib --bins --tests --features thalamus-harness-module/test-support a_new_computer_installs_from_the_public_list -- --ignored --nocapture
 
   assemble:
     name: Verify all assets and generate the release manifest

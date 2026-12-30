@@ -8,7 +8,6 @@ fn plan(items: Value, drop: Value, through: Option<&str>, last_tag: u64) -> Host
         drop: serde_json::from_value(drop).unwrap(),
         through: through.map(str::to_owned),
         last_tag,
-        signs_above: None,
     }
 }
 
@@ -854,11 +853,7 @@ fn a_reply_with_its_own_number_goes_out_as_the_model_wrote_it() {
     use crate::neutral::views::RENDER_EPOCH;
     let shown = |text: &str, epoch| {
         let block = format!("{{\"type\":\"text\",\"text\":\"{text}\"}}");
-        let lowering = Lowering {
-            epoch,
-            signs_above: None,
-        };
-        String::from_utf8(prefixed_text(block.as_bytes(), 5, true, lowering).unwrap()).unwrap()
+        String::from_utf8(prefixed_text(block.as_bytes(), 5, true, epoch).unwrap()).unwrap()
     };
     let block = |text: &str| format!("{{\"type\":\"text\",\"text\":\"{text}\"}}");
     assert_eq!(shown("§5§", RENDER_EPOCH - 1), block("§5§ "));

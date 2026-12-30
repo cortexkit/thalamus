@@ -24,7 +24,6 @@ export function createAsking(registry: Registry): Asking {
       if (model === undefined || now === undefined || now.names !== entry.sign_in.names || now.name !== entry.sign_in.name) {
         return failed("model_unavailable_now", "no", "Pi has another sign-in or model now.");
       }
-      if (signal.aborted) return failed("ended", "no");
       const known = replies.get(task.conversation) ?? new Map<string, AssistantMessage>();
       replies.set(task.conversation, known);
       const said = ({ role, text }: Said) => role === "user" ? { role, content: [{ type: "text" as const, text }], timestamp: Date.now() }

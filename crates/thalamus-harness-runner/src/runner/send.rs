@@ -13,12 +13,11 @@ tokio::task_local! {
 use super::selected_turn;
 use crate::management::{Bootstrap, OpenModel, SessionScope};
 use cortexkit_role_llm_runner::{
-    adopt::{AdoptReply, AdoptRequest},
+    adopt::{check_drift, AdoptReply, AdoptRequest},
     describe::Retention,
     retract::RetractRequest,
     run::RunCancelRequest,
     send::delivered_as,
-    session_change::check_send_drift,
 };
 use cortexkit_role_tool_provider::catalog::composition_digest;
 pub(super) use identity::{field_digests, reused_field};
@@ -29,26 +28,6 @@ pub(super) fn id_reuse(field: String) -> Refusal {
         "send_id was used for a different send",
         Some(json!({"field": field})),
     )
-}
-
-impl SessionRecord {
-    /// Refuse a request whose plan `sent` is neither the applied one nor the latest accepted
-    /// one, which can still wait for its point.
-    fn check_plan(&self, sent: &str, message: &str) -> Result<(), Refusal> {
-        let accepted = self.change.pending.as_ref();
-        let accepted = accepted.map(|change| change.plan_identity.as_str());
-        check_plan(self.plan_identity.as_deref(), accepted, sent, message)
-    }
-}
-
-fn check_plan(
-    applied: Option<&str>,
-    accepted: Option<&str>,
-    sent: &str,
-    message: &str,
-) -> Result<(), Refusal> {
-    check_send_drift(applied, accepted, sent)
-        .map_err(|detail| Refusal::new(errors::PLAN_DRIFT, message, Some(json!(detail))))
 }
 use looks::Looks;
 use sha2::{Digest, Sha256};
@@ -590,9 +569,6 @@ pub(super) fn launch_refusal(reply: Value, offered: &[(String, Vec<String>)]) ->
             Some(json!({"field": "model"})),
         ),
         "unsupported_model" => super::head_selection::start_model_refusal(),
-        "unsupported_variant" => {
-            super::head_selection::variant_refusal("the start's model variant")
-        }
         "models_unknown" => super::head_selection::models_unknown(host::ModelsUnknown::Unavailable),
         code if OPERATOR_FAULTS.contains(&code) => Refusal::new(
             errors::HOST_UNAVAILABLE,
@@ -2755,7 +2731,6 @@ impl Runner {
             // Set by the store when it writes a new record (`Tx::put_session`).
             serves_server_fallback: false,
             changed_messages: false,
-            signs_after: None,
         };
         if head.is_some() {
             // Until the record is written, a refusal undoes the launch, so a refused start
@@ -2985,7 +2960,23 @@ impl Runner {
         if let Some(plan) = object.get("plan").filter(|p| !p.is_null()) {
             let plan = plan.as_object().ok_or_else(|| Refusal::invalid("plan"))?;
             let sent = plan::identity(plan)?;
-            session.check_plan(&sent, "the plan differs from the one the session froze")?;
+            // The caller may name either the applied plan or the latest accepted one.
+            let accepted = session
+                .change
+                .pending
+                .as_ref()
+                .map(|p| p.plan_identity.as_str());
+            if let Err(detail) = cortexkit_role_llm_runner::session_change::check_send_drift(
+                session.plan_identity.as_deref(),
+                accepted,
+                &sent,
+            ) {
+                return Err(Refusal::new(
+                    errors::PLAN_DRIFT,
+                    "the plan differs from the one the session froze",
+                    Some(json!(detail)),
+                ));
+            }
         }
         Ok(())
     }
@@ -3645,7 +3636,7 @@ impl Runner {
         let only_starts = ordered.as_ref().is_none_or(|order| {
             order.modes == [cortexkit_role_llm_runner::delivery_order::Mode::IdleStart]
         });
-        let mut direct_folder_check = first
+        let direct_folder_check = first
             || looks.workdir_checked
             || (self.follows_folder()
                 && idle
@@ -3665,15 +3656,6 @@ impl Runner {
                     base = Some(placed);
                 }
                 Ok(None) => {}
-                // A message that names the queue waits there until somebody knows the folder.
-                Err(refusal)
-                    if refusal.code == errors::TRANSIENT
-                        && policy
-                            .as_ref()
-                            .is_some_and(|(_, policy)| policy.names_an_order()) =>
-                {
-                    direct_folder_check = false;
-                }
                 Err(refusal) => {
                     return Err(self.keep_folder_refusal(
                         session_ref,

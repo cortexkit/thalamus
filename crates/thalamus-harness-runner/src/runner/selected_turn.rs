@@ -177,7 +177,7 @@ fn predecessor_proof<'a>(
 
 impl Runner {
     /// Take `selected_turn` sends. Off, the ones already stored stay unsent. The module has it
-    /// on since 0.1.8, because 0.1.5 already leaves a stored one unsent after a rollback.
+    /// on since 0.1.6, because 0.1.5 already leaves a stored one unsent after a rollback.
     pub fn set_selected_turn(&self, on: bool) {
         self.selected_turn
             .store(on, std::sync::atomic::Ordering::Relaxed);

@@ -15,9 +15,6 @@ use subc_protocol::{BindIdentity, Principal, RouteTarget};
 
 const ROUTING_BUDGET: Duration = Duration::from_secs(5);
 const EPHEMERAL_LIFETIME_MS: u64 = 30_000;
-/// The one task that may use the chat's own model. Routing refuses a question about any other that
-/// names it.
-const SUMMARY: &str = "magic-context.summary";
 
 fn digest(key: &[u8], domain: &[u8], value: &impl Serialize) -> [u8; 32] {
     let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts any key length");
@@ -192,27 +189,13 @@ struct RoutingEntry {
     sign_in: String,
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum NoModel {
     InventoryIncomplete,
     CostUnknown,
     NotRunnable,
     TriedOut,
-}
-
-impl NoModel {
-    /// The reason in words, for a person who asks why the work waits. Routing sends none.
-    fn message(self, harness: &str, task: &str) -> String {
-        let app = app_name(harness);
-        match self {
-            Self::InventoryIncomplete => format!("The list of {app}'s models can't be read yet."),
-            Self::CostUnknown if task == SUMMARY => "No model is chosen for summaries.".into(),
-            Self::CostUnknown => "No model is chosen for nightly work.".into(),
-            Self::NotRunnable => format!("None of the chosen models can run in {app}."),
-            Self::TriedOut => format!("Every model that could run in {app} has failed."),
-        }
-    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -230,32 +213,17 @@ enum Answer {
     None(NoChoice),
 }
 
-fn app_name(harness: &str) -> &str {
-    match harness {
-        "opencode2" => "OpenCode",
-        "pi" => "Pi",
-        other => other,
-    }
-}
-
 fn closed(harness: &str) -> Value {
-    let message = format!("{} isn't open.", app_name(harness));
+    let message = match harness {
+        "opencode2" => "OpenCode isn't open.",
+        "pi" => "Pi isn't open.",
+        _ => "The app isn't open.",
+    };
     json!({"none":{"code":"app_closed","retryable":true,"message":message}})
 }
 
-fn incomplete(harness: &str, task: &str) -> Value {
-    let code = NoModel::InventoryIncomplete;
-    let message = Some(code.message(harness, task));
-    json!(Answer::None(NoChoice {
-        code,
-        retryable: true,
-        message
-    }))
-}
-
 fn unavailable() -> Value {
-    json!({"none":{"code":"routing_unavailable","retryable":true,
-        "message":"AI Model Routing doesn't say which model to use."}})
+    json!({"none":{"code":"routing_unavailable","retryable":true}})
 }
 
 impl Tasks {
@@ -276,12 +244,8 @@ impl Tasks {
         let inventory = match Inventory::read(&route).await {
             Ok(inventory) => inventory,
             Err(AppRequestError::Closed) => return Ok(closed(&context.harness)),
-            Err(_) => return Ok(incomplete(&context.harness, &input.task)),
+            Err(_) => return Ok(json!({"none":{"code":"inventory_incomplete","retryable":true}})),
         };
-        // Routing takes no list without it.
-        if inventory.default_model.is_none() {
-            return Ok(incomplete(&context.harness, &input.task));
-        }
         let key = db::key(&apps.db)?;
         let ids = inventory
             .sign_ins
@@ -289,27 +253,21 @@ impl Tasks {
             .map(|one| (one.provider.as_str(), one.opaque(&key, &window.profile)))
             .collect();
         let mut question = json!({"task":input.task,"app_models":inventory.for_routing(&ids, &window),"tried":input.tried});
-        let own = if input.task == SUMMARY {
-            let reference = route_session_ref(&context.harness, &context.chat.session);
-            let record = apps.runner.session(&reference)?;
-            record.and_then(|record| record.head_selection.current)
-        } else {
-            None
-        };
-        if let Some(selection) = own {
-            let offered = inventory.models.iter().find(|model| {
-                model.provider == selection.provider && model.model == selection.model
-            });
-            if let Some((model, id)) = offered.zip(ids.get(selection.provider.as_str())) {
-                // Pi names a chat without thinking "off", and lists no such effort for the
-                // model. Routing takes a model only with an effort from its list.
-                let effort = selection
-                    .variant
-                    .filter(|effort| model.efforts.contains(effort));
+        let reference = route_session_ref(&context.harness, &context.chat.session);
+        if let Some(selection) = apps
+            .runner
+            .session(&reference)?
+            .and_then(|record| record.head_selection.current)
+        {
+            if let Some(id) = ids.get(selection.provider.as_str()).filter(|_| {
+                inventory.models.iter().any(|model| {
+                    model.provider == selection.provider && model.model == selection.model
+                })
+            }) {
                 question["chat_model"] = json!(Entry {
                     provider: selection.provider,
                     model: selection.model,
-                    effort,
+                    effort: selection.variant,
                     sign_in: id.clone(),
                 });
             }
@@ -320,27 +278,28 @@ impl Tasks {
             return Ok(unavailable());
         };
         if apps
-            .owner
+            .state
             .lock()
             .await
-            .ensure_current(control.clone(), &apps.db)
+            .owner
+            .connected(control.clone(), &apps.db)
             .await
             .is_err()
         {
             return Ok(unavailable());
         }
         if let Some(scope) = apps.scope(&context.chat.session)? {
-            let scope = scope.route_scope();
-            return Ok(ask(apps, &scope, question, &context.harness, &input.task).await);
+            return Ok(ask(apps, &scope.route_scope(), question).await);
         }
         let Some(scope) = ephemeral(apps, &context).await else {
             return Ok(unavailable());
         };
-        let answer = ask(apps, &scope, question, &context.harness, &input.task).await;
+        let answer = ask(apps, &scope, question).await;
         let _ = apps
-            .owner
+            .state
             .lock()
             .await
+            .owner
             .apply_records(
                 vec![],
                 vec![json!({"ref":scope.scope_ref,"scope_epoch":scope.epoch})],
@@ -351,6 +310,7 @@ impl Tasks {
 }
 
 async fn ephemeral(apps: &Apps, context: &Context) -> Option<SessionScope> {
+    let mut state = apps.state.lock().await;
     let epoch = apps.epoch().ok()?;
     let scope = SessionScope {
         owner: Principal::Reserved {
@@ -368,35 +328,18 @@ async fn ephemeral(apps: &Apps, context: &Context) -> Option<SessionScope> {
     if let Some(project) = &scope.project_id {
         record["project_id"] = json!(project);
     }
-    apps.owner
-        .lock()
-        .await
-        .apply_records(vec![record], vec![])
-        .await
-        .ok()?;
+    state.owner.apply_records(vec![record], vec![]).await.ok()?;
     Some(scope)
 }
 
-async fn ask(
-    apps: &Apps,
-    scope: &SessionScope,
-    question: Value,
-    harness: &str,
-    task: &str,
-) -> Value {
+async fn ask(apps: &Apps, scope: &SessionScope, question: Value) -> Value {
     let reply = tokio::time::timeout(
         ROUTING_BUDGET,
         route(&apps.connection_file, scope, question),
     )
     .await;
     match reply {
-        Ok(Some(mut answer)) => {
-            if let Answer::None(none) = &mut answer {
-                none.message
-                    .get_or_insert_with(|| none.code.message(harness, task));
-            }
-            json!(answer)
-        }
+        Ok(Some(answer)) => json!(answer),
         _ => unavailable(),
     }
 }
@@ -432,9 +375,6 @@ async fn route(connection_file: &Path, scope: &SessionScope, question: Value) ->
             options,
         )
         .await
-        .inspect_err(|error| {
-            tracing::warn!(target: "personal", %error, "AI Model Routing refused to name a model for background work");
-        })
         .ok()?;
     let mut reply: Value = serde_json::from_slice(&body).ok()?;
     let answer = reply.get_mut("result").map(Value::take).unwrap_or(reply);

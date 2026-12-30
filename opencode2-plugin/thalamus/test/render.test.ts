@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { libraryClean } from "../clean.ts";
 import type { StoredRow } from "../host.ts";
 import { leavesOutHostNotes, numberedReply, renderNumbered, RENDER_EPOCH_EFFORT_MARKERS, RENDER_EPOCH_ERROR_RESULTS, RENDER_EPOCH_HOST_NOTES, RENDER_EPOCH_OWN_BYTES, renderWithPlan, trace, UNRECORDED_RENDER_EPOCH, withoutHostNotes, withoutMessages, withoutParts, withoutUnsignedReasoning, withRides } from "../render.ts";
 import type { Message, Part, ResultValue } from "../render.ts";
@@ -723,21 +722,9 @@ test("a reply with its own number keeps the model's white space", async () => {
     ["Tides\n", "\u00a75\u00a7 Tides", "\u00a75\u00a7 Tides"],
     ["", "\u00a75\u00a7 ", "\u00a75\u00a7 "],
   ] as const) {
-    for (const signsAbove of [undefined, 4]) {
-      assert.equal(numberedReply(5, written, clean, RENDER_EPOCH_OWN_BYTES - 1, signsAbove), before, JSON.stringify(written));
-      assert.equal(numberedReply(5, written, clean, RENDER_EPOCH_OWN_BYTES, signsAbove), now, JSON.stringify(written));
-    }
+    assert.equal(numberedReply(5, written, clean, RENDER_EPOCH_OWN_BYTES - 1), before, JSON.stringify(written));
+    assert.equal(numberedReply(5, written, clean, RENDER_EPOCH_OWN_BYTES), now, JSON.stringify(written));
   }
-});
-
-// The same case as the module's `a_reply_keeps_its_section_signs_from_one_number_on`.
-test("a reply keeps its own section signs from one number on", async () => {
-  const clean = await libraryClean();
-  const shown = (tag: number, signsAbove?: number) =>
-    numberedReply(tag, "\u00a74\u00a7 See \u00a7 433 BGB.", clean, RENDER_EPOCH_OWN_BYTES, signsAbove);
-  assert.equal(shown(5), "\u00a75\u00a7 See  433 BGB.");
-  assert.equal(shown(5, 5), "\u00a75\u00a7 See  433 BGB.");
-  assert.equal(shown(6, 5), "\u00a76\u00a7 See \u00a7 433 BGB.");
 });
 
 test("a rendered reply of only its own number goes out as the model wrote it", () => {

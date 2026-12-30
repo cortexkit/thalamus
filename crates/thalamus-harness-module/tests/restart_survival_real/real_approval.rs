@@ -40,7 +40,6 @@ fn check_tracker_bundle(tracker: &Path, manifest: &Value) {
 pub(super) struct Trial {
     pub(super) rig: Rig,
     _model: Mock,
-    _relays: Vec<Mock>,
     runner_store: PathBuf,
     cards_sql: String,
     holds_sql: String,
@@ -53,17 +52,9 @@ pub(super) struct Rows {
 }
 
 enum Mode {
-    Approval {
-        priced_steps: bool,
-    },
-    Outage {
-        final_refusals: bool,
-        lost_grant: bool,
-    },
-    DayChange {
-        tracker_clock: Value,
-        zone: String,
-    },
+    Approval { priced_steps: bool },
+    Outage { final_refusals: bool },
+    DayChange { tracker_clock: Value, zone: String },
 }
 
 impl Trial {
@@ -80,27 +71,7 @@ impl Trial {
     }
 
     pub(super) async fn start_outage(label: &str, final_refusals: bool) -> Self {
-        Self::start_trial(
-            label,
-            json!(["initial"]),
-            Mode::Outage {
-                final_refusals,
-                lost_grant: false,
-            },
-        )
-        .await
-    }
-
-    pub(super) async fn start_lost_grant() -> Self {
-        Self::start_trial(
-            "lost-grant",
-            json!(["initial"]),
-            Mode::Outage {
-                final_refusals: true,
-                lost_grant: true,
-            },
-        )
-        .await
+        Self::start_trial(label, json!(["initial"]), Mode::Outage { final_refusals }).await
     }
 
     pub(super) async fn start_day_change(label: &str, tracker_clock: Value, zone: String) -> Self {
@@ -216,14 +187,6 @@ impl Trial {
         std::fs::write(root.join("tool-steps"), tool_steps).unwrap();
         std::fs::write(root.join("isolated-test"), "").unwrap();
         let store = root.join("data/cortexkit/config-store");
-        let mut relays = Vec::new();
-        if let Mode::Outage { lost_grant, .. } = mode {
-            relays.push(routing_rig::start_route_relay(&root, "runner"));
-            if lost_grant {
-                std::fs::write(root.join("lost-grant-trial"), "").unwrap();
-                relays.push(routing_rig::start_route_relay(&root, "striatum"));
-            }
-        }
         let (rig, model) = routing_rig::start(&root, Some(&store), |modules, fixture| {
             modules[MODULE_ID]["env"]["THALAMUS_TEST_BUDGET_TRACE"] = json!(root.join("budget.jsonl"));
             modules["astrocyte"] = json!({"program":tracker,"reserved":true,"registration_channel":true,"env":private_env});
@@ -234,11 +197,7 @@ impl Trial {
             if price_steps {
                 modules["aft"]["env"]["FIXTURE_APPROVAL_TOOL_GATE"] = json!(root);
             }
-            if let Mode::Outage { final_refusals, lost_grant } = mode {
-                routing_rig::relay_module(&root, modules, MODULE_ID, "runner");
-                if lost_grant {
-                    routing_rig::relay_module(&root, modules, "striatum", "striatum");
-                }
+            if let Mode::Outage { final_refusals, .. } = mode {
                 if !final_refusals {
                     std::fs::remove_file(root.join("name-final-refusals")).unwrap();
                 }
@@ -255,7 +214,6 @@ impl Trial {
         let trial = Self {
             rig,
             _model: model,
-            _relays: relays,
             runner_store,
             cards_sql: std::fs::read_to_string(bundle.join("approval-inspect.sql")).unwrap(),
             holds_sql: std::fs::read_to_string(bundle.join("reservations.sql")).unwrap(),
@@ -407,86 +365,12 @@ impl Trial {
         }
     }
 
-    pub(super) fn account_release_rows(&self, run: &str, admission: &str) -> Value {
-        let mut connection =
-            Connection::open_with_flags(&self.runner_store, OpenFlags::SQLITE_OPEN_READ_ONLY)
-                .unwrap();
-        let snapshot = connection.transaction().unwrap();
-        let summary: String = snapshot
-            .query_row(
-                "SELECT json_object('run_id',run_id,'state',json_extract(summary,'$.state'),
-                'open_account_questions',json_extract(summary,'$.open_account_questions'),
-                'budget_hold_id',json_extract(summary,'$.budget_hold.hold_id'),
-                'error',json_extract(summary,'$.error'))
-             FROM harness_runner_run WHERE run_id=?1",
-                [run],
-                |row| row.get(0),
-            )
-            .unwrap();
-        let outbox: Option<String> = snapshot
-            .query_row(
-                "SELECT json_object('event_id',event_id,'module',module,'kind',kind,
-                'params',json(params),'stored_at_ms',stored_at_ms,'parked',parked)
-             FROM harness_runner_routing_outbox WHERE event_id=?1",
-                [format!("{admission}:account_release")],
-                |row| row.get(0),
-            )
-            .optional()
-            .unwrap();
-        json!({"summary":serde_json::from_str::<Value>(&summary).unwrap(),
-               "outbox":outbox.map(|row| serde_json::from_str::<Value>(&row).unwrap())})
-    }
-
-    pub(super) fn tracker_hold_lifetime(&self, hold_id: &str) -> Option<Value> {
-        let store = self.rig.root.join("data/cortexkit/astrocyte/store.db");
-        let db = Connection::open_with_flags(store, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-        let mut query = db
-            .prepare("SELECT * FROM budget_hold WHERE hold_id=?1")
-            .unwrap();
-        let columns: Vec<_> = query.column_names().map(str::to_owned).collect();
-        query
-            .query_row([hold_id], |row| {
-                let mut lifetime = serde_json::Map::new();
-                for (index, name) in columns.iter().enumerate() {
-                    if name.contains("expir") || name == "hold_id" || name == "released_at_ms" {
-                        let value = match row.get_ref(index)? {
-                            ValueRef::Null => Value::Null,
-                            ValueRef::Integer(value) => json!(value),
-                            ValueRef::Text(value) => json!(std::str::from_utf8(value).unwrap()),
-                            _ => continue,
-                        };
-                        lifetime.insert(name.clone(), value);
-                    }
-                }
-                Ok(Value::Object(lifetime))
-            })
-            .optional()
-            .unwrap()
-    }
-
     pub(super) fn requests(&self) -> Vec<Value> {
         lines(&self.rig.root, "requests.jsonl")
     }
 
     fn consent(&self) -> Vec<Value> {
         lines(&self.rig.root, "approvals.jsonl")
-    }
-
-    async fn checked_pause(&self, run: &Value, status: Value) -> Value {
-        let head = self.call("session.head", json!({})).await;
-        let last = &head["last_run_state"];
-        assert_eq!(last["run_id"], *run, "{head}");
-        assert_eq!(status["state"], "paused", "{status}");
-        assert_eq!(status["reason"], "spend_limit", "{status}");
-        assert!(status["awaits"].is_object(), "{status}");
-        for field in ["state", "reason", "awaits"] {
-            assert_eq!(
-                last[field], status[field],
-                "run.status={status}; session.head={head}"
-            );
-        }
-        eprintln!("run.status: {status}; session.head: {head}");
-        status
     }
 
     pub(super) async fn budget_exchange(
@@ -814,32 +698,6 @@ impl Trial {
         self.snapshot("after automatic resumption");
         rows
     }
-
-    async fn decline(&self, run: &Value, card: &Value, pending: &[Value]) -> Value {
-        self.choose(card, false);
-        let status = self
-            .wait_status(run, "paused", |status| {
-                status["reason"] == "spend_limit" && status["spend_limit"]["card_id"].is_null()
-            })
-            .await;
-        self.budget_exchange(|ask, reply| {
-            ask["request"]["params"]["request_id"] == card["request_id"]
-                && reply["result"]["decision"] == "refuse"
-        })
-        .await;
-        let rows = self.rows();
-        assert_eq!(rows.cards.len(), 1, "{rows:?}");
-        assert!(rows.cards[0]["first_use_ms"].is_null(), "{rows:?}");
-        assert!(
-            rows.holds
-                .iter()
-                .all(|row| row["grant_request"] != card["request_id"]),
-            "{rows:?}"
-        );
-        assert_eq!(self.requests(), pending);
-        self.snapshot("after the refusal");
-        status
-    }
 }
 
 impl Drop for Trial {
@@ -847,12 +705,6 @@ impl Drop for Trial {
         // Keep only the synthetic payloads, not the daemon's connection or identity files.
         for log in [
             "prior.jsonl",
-            "account-asks.jsonl",
-            "account-answers.jsonl",
-            "account-release-asks.jsonl",
-            "account-release-answers.jsonl",
-            "placement-exchanges.jsonl",
-            "placement-cleanup-asks.jsonl",
             "routing.jsonl",
             "budget.jsonl",
             "approvals.jsonl",
@@ -946,126 +798,29 @@ async fn the_next_turn_in_the_same_chat_needs_its_own_card() {
 async fn a_no_leaves_the_run_paused_and_sends_no_priced_step() {
     let trial = Trial::start("approval-no").await;
     let (run, card, pending) = trial.start_paused(false).await;
-    trial.decline(&run, &card, &pending).await;
-}
-
-async fn routing_restart_with_open_card(yes: bool) {
-    let trial = Trial::start(if yes {
-        "routing-restart-yes"
-    } else {
-        "routing-restart-no"
-    })
-    .await;
-    // Let the approved extension end the turn so there is just one possible send after yes.
-    std::fs::write(trial.rig.root.join("tool-steps"), "1").unwrap();
-    let (run, card, pending) = trial.start_paused(false).await;
+    trial.choose(&card, false);
+    trial
+        .wait_status(&run, "paused", |status| {
+            status["reason"] == "spend_limit" && status["spend_limit"]["card_id"].is_null()
+        })
+        .await;
+    trial
+        .budget_exchange(|ask, reply| {
+            ask["request"]["params"]["request_id"] == card["request_id"]
+                && reply["result"]["decision"] == "refuse"
+        })
+        .await;
     let rows = trial.rows();
-    assert_eq!(rows.cards, std::slice::from_ref(&card));
-    let placement = rows
-        .holds
-        .iter()
-        .find(|row| row["placement"] == card["hold_request_id"])
-        .expect("the placement behind the paused extension");
-    let hold = &placement["hold_id"];
-    assert!(hold.is_string() && !released(placement), "{placement}");
-    let status = trial.call("run.status", json!({"run_id":run})).await;
-    let original = trial.checked_pause(&run, status).await;
-    assert_eq!(original["spend_limit"]["card_id"], card["card_id"]);
-
-    let before = routing_rig::stop_routing(&trial.rig).await;
-    for offline in [true, false] {
-        if !offline {
-            routing_rig::start_routing(&trial.rig, &before, None).await;
-        }
-        let status = trial.call("run.status", json!({"run_id":run})).await;
-        let status = trial.checked_pause(&run, status).await;
-        assert_eq!(status["awaits"], original["awaits"], "{status}");
-        assert_eq!(status["spend_limit"], original["spend_limit"], "{status}");
-        let now = trial.rows();
-        assert_eq!(now.cards, rows.cards, "{now:?}");
-        assert_eq!(now.holds, rows.holds, "{now:?}");
-        assert_eq!(trial.requests(), pending);
-    }
-    trial.snapshot("after Routing restarted with the card still open");
-
-    if yes {
-        trial.choose(&card, true);
-        // Wait for the autonomous resume before examining its wire exchange.
-        // A public read might wake a run that did not resume on its own.
-        let deadline = Instant::now() + MODULE_START;
-        while trial.requests().len() == pending.len() {
-            if Instant::now() >= deadline {
-                trial.snapshot("approved step did not reach the model");
-                let status = trial.call("run.status", json!({"run_id":run})).await;
-                let head = trial.call("session.head", json!({})).await;
-                panic!("approved step did not reach the model: run.status={status}; session.head={head}\n{}", logs(&trial.rig.root));
-            }
-            sleep(Duration::from_millis(100)).await;
-        }
-        let (asked, granted) = trial
-            .budget_exchange(|asked, reply| {
-                asked["request"]["method"] == "budget.verdict"
-                    && asked["request"]["params"]["request_id"] == card["request_id"]
-                    && reply["result"]["decision"] == "allow"
-            })
-            .await;
-        assert_eq!(asked["request"]["params"]["hold_id"], *hold, "{asked}");
-        assert_eq!(granted["result"]["hold_id"], *hold, "{granted}");
-        let completed = trial.wait_status(&run, "completed", |_| true).await;
-        eprintln!("completed after yes: run={run}; status={completed}");
-        let sent = trial.requests();
-        assert_eq!(sent.len(), pending.len() + 1, "{sent:?}");
-        assert_eq!(&sent[..pending.len()], pending.as_slice());
-        assert_eq!(sent.last().unwrap()["turn_tool_results"], 1, "{sent:?}");
-        assert_eq!(sent.last().unwrap()["key"], "initial", "{sent:?}");
-        let finished = trial
-            .wait_rows("the original and extended hold released", |rows| {
-                rows.holds
-                    .iter()
-                    .any(|row| row["grant_request"] == card["request_id"] && released(row))
-            })
-            .await;
-        let grants: Vec<_> = finished
-            .holds
+    assert_eq!(rows.cards.len(), 1, "{rows:?}");
+    assert!(rows.cards[0]["first_use_ms"].is_null(), "{rows:?}");
+    assert!(
+        rows.holds
             .iter()
-            .filter(|row| row["placement"] == card["hold_request_id"])
-            .collect();
-        assert_eq!(grants.len(), 2, "{finished:?}");
-        assert!(
-            grants
-                .iter()
-                .all(|row| row["hold_id"] == *hold && released(row)),
-            "{finished:?}"
-        );
-        assert!(!finished.cards[0]["first_use_ms"].is_null(), "{finished:?}");
-        trial.snapshot("after the approved step ended the turn");
-    } else {
-        let refused = trial.decline(&run, &card, &pending).await;
-        trial.checked_pause(&run, refused).await;
-        assert_eq!(trial.rows().holds, rows.holds);
-    }
-    let cards = trial.rows().cards;
-    assert_eq!(cards.len(), 1, "{cards:?}");
-    for field in ["request_id", "card_id", "elicitation_id"] {
-        assert_eq!(cards[0][field], card[field], "{cards:?}");
-    }
-    assert!(trial
-        .consent()
-        .iter()
-        .filter(|item| item["request"]["method"] == "consent.request")
-        .all(|item| item["response"]["result"]["elicitation_id"] == card["elicitation_id"]));
-}
-
-#[tokio::test]
-#[ignore = "needs Linux, Spending Tracker, controlled Approvals, pinned daemon, Routing and Claude Code"]
-async fn restarting_routing_with_an_open_card_then_approving_sends_the_step_once() {
-    routing_restart_with_open_card(true).await;
-}
-
-#[tokio::test]
-#[ignore = "needs Linux, Spending Tracker, controlled Approvals, pinned daemon, Routing and Claude Code"]
-async fn restarting_routing_with_an_open_card_then_declining_leaves_the_step_paused() {
-    routing_restart_with_open_card(false).await;
+            .all(|row| row["grant_request"] != card["request_id"]),
+        "{rows:?}"
+    );
+    assert_eq!(trial.requests(), pending);
+    trial.snapshot("after the refusal");
 }
 
 #[tokio::test]

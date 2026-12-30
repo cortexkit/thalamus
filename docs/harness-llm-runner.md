@@ -30,8 +30,7 @@ without an automatic retry (`stopped`), or Engram has taken none of its waiting 
 for 15 minutes (`behind`), in that order. The member is absent when there is nothing to
 report, including during a move or when the chat isn't backed up here. Its `since_ms`
 is the refusal time, or for `behind` the time the producer first saw waiting work since
-the last progress, even across a restart. The producer may see that work later than the
-oldest waiting change.
+the last progress. The producer may see that work later than the oldest waiting change.
 `causes`, when present, use the same refusal codes as health. Backup status changes move
 `updated_at`, not `history_version` or the message ordinals. They don't hold up sends or
 runs and aren't shown to the model.
@@ -77,7 +76,7 @@ lists above and to Antigravity's lists below:
 | Additional operation | `session.hold` |
 | Additional capabilities | `wait_for_account`, `session_hold`, `on_spend_limit`, `turn_end_stamp` |
 | Since 0.1.5 | `mid_run_model` with the operation `session.model_change_costs`, `spend_check_wait`, `spending_unsettled`, `follows_folder` |
-| Since 0.1.8 | `selected_turn`, `other_key_at_limit` |
+| Since 0.1.6 | `selected_turn`, `other_key_at_limit` |
 | Spending groups on Claude Code and Antigravity | `decision_accounts_only` |
 
 Every host's description also carries a `harness_move` member (llm-runner §9.29). It
@@ -93,7 +92,7 @@ every format that this version can read in each store, and `session.head` (`seal
 and the freeze answer name those that a chat's own files need. They leave the names out when
 the files can't be read just now, and Agent Coordination then offers no move to another
 runner. `exports` and `imports` name OpenCode 2, Claude Code, Pi and Antigravity
-([recorded answer](../crates/thalamus-harness-module/test-vectors/thalamus-sealed-history-describe-v5.8/)).
+([recorded answer](../crates/thalamus-harness-module/test-vectors/thalamus-sealed-history-describe-v5.7/)).
 It lists `harness_move.freeze`, `harness_move.export`,
 `harness_move.import`, `harness_move.abort`, `harness_move.package_page`,
 `harness_move.media_page`, `harness_move.release_package`, `sealed_history.leave`,
@@ -617,10 +616,6 @@ Reader samples: [`thalamus-tag-read-history-v1`](../crates/thalamus-harness-modu
   reply, and an identical start sent while the first is still under way waits for it
   and replays its reply too: starts and sends of one session are taken one at a time.
   Claude Code heads start the same way. Listed Pi heads do not (their Pi attaches itself).
-  Both operations take the applied plan or, while an accepted change still waits, that change's
-  plan, and answer with the identity of the plan in the request; the change goes on waiting. Any
-  other plan is `plan_drift`, with one exception: while the head's program is at rest, as after an
-  archive, `harness.host_start` checks another plan like a refresh and accepts it as a change.
   An imported Pi head follows the [imported-head flow](module-surface.md#importing-a-chat):
   prefrontal calls `harness.host_start` after saving its view.
 - **Refused starts.** A refused start records nothing. When the refusal comes after the

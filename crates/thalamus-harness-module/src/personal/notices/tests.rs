@@ -39,7 +39,7 @@ fn personal_notice_waits_without_a_window_and_expires_before_handover() {
         db::status(&store, "chat", "aft", "new").unwrap().unwrap(),
         json!({"state":"not_delivered","reason":"expired"})
     );
-    assert!(!db::hand(&store, first.receipt, "window", None, None).unwrap());
+    assert!(!db::hand(&store, first.receipt, "window", None).unwrap());
     high_water.close().unwrap();
 }
 
@@ -67,7 +67,7 @@ fn personal_notice_dedupe_retract_and_retention_only_retire_their_own_records() 
     let second = accept("second");
     assert_eq!(status("first"), json!({"state":"superseded"}));
     assert_ne!(first.message_id, second.message_id);
-    assert!(db::hand(&store, second.receipt, "window", None, None).unwrap());
+    assert!(db::hand(&store, second.receipt, "window", None).unwrap());
     let third = accept("third");
     assert_eq!(status("second")["state"], "pending");
     assert_eq!(
@@ -113,7 +113,7 @@ fn personal_notice_dedupe_retract_and_retention_only_retire_their_own_records() 
 }
 
 #[test]
-fn personal_notice_pi_only_the_handed_window_can_report_its_close() {
+fn personal_notice_pi_close_cannot_release_an_offer_to_two_windows() {
     let root = crate::tests::module_data_dir();
     let (store, _, high_water) = crate::personal::open_store_for_test(root.path()).unwrap();
     store.with_conn_fenced(|tx| tx.execute(
@@ -123,12 +123,10 @@ fn personal_notice_pi_only_the_handed_window_can_report_its_close() {
     let row = db::accept(&store, "chat", "aft", incoming("two", None), at)
         .unwrap()
         .row;
-    assert!(db::hand(&store, row.receipt, "first", Some(17), None).unwrap());
-    assert!(!db::hand(&store, row.receipt, "next", Some(34), None).unwrap());
-    db::window_closed(&store, "chat", "next").unwrap();
-    assert!(!db::waiting(&store, "chat").unwrap()[0].window_closed);
+    assert!(db::hand(&store, row.receipt, "first", Some(17)).unwrap());
+    assert!(db::hand(&store, row.receipt, "next", Some(34)).unwrap());
     db::window_closed(&store, "chat", "first").unwrap();
-    assert!(db::waiting(&store, "chat").unwrap()[0].window_closed);
+    assert!(!db::waiting(&store, "chat").unwrap()[0].window_closed);
     assert_eq!(
         db::retract(&store, "chat", "aft", &row.message_id).unwrap(),
         Some("already_started")

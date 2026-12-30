@@ -1118,7 +1118,7 @@ impl Runner {
                             )
                             .is_some()
                     });
-                    let selection = (continuation.is_none() && allowed)
+                    return (continuation.is_none() && allowed)
                         .then(|| {
                             relay.answer_check_choice(
                                 session,
@@ -1132,28 +1132,6 @@ impl Runner {
                         .unwrap_or_else(|| {
                             Selection::of(Admission::Unavailable("answer_check_account"))
                         });
-                    // A plugin asks about the spending limits only here. The gateways ask when
-                    // they send the request.
-                    let credential = selection.admission.credential_id();
-                    if spend_ask == SpendAsk::Main && credential.is_some() {
-                        let revision = run.spend_revision();
-                        let checked = self
-                            .check_spend(
-                                session,
-                                &run.run_id,
-                                revision,
-                                credential,
-                                request_id,
-                                candidates,
-                                deadline,
-                                &relay,
-                            )
-                            .await;
-                        if let Err(stop) = checked {
-                            return stopped(stop);
-                        }
-                    }
-                    return selection;
                 }
                 Ok(false) => {}
                 Err(_) => return unreadable(),
@@ -1227,20 +1205,17 @@ impl Runner {
                 && continuation.is_none()
                 && trial.is_none()
             {
-                if let Some(checks) = run.spend_checks.as_ref() {
-                    let search = checks.other_key.as_deref().filter(|step| {
+                if let Some((checks, hold)) =
+                    run.spend_checks.as_ref().zip(run.budget_hold.as_ref())
+                {
+                    if checks.other_key.as_deref().is_some_and(|step| {
                         step.ordinal() == checks.ordinal && step.holds_route(provider, model, key)
-                    });
-                    let unheld = search.and_then(|step| step.unheld_switch(run));
-                    if search.is_some() && (unheld.is_some() || run.budget_hold.is_some()) {
-                        let held = run.budget_hold.as_ref().and_then(|hold| {
-                            Some((hold.admission_id.as_str(), checks.credential_id.as_deref()?))
-                        });
-                        let selected = held.or(unheld).and_then(|(admission, credential)| {
+                    }) {
+                        let selected = checks.credential_id.as_deref().and_then(|credential| {
                             relay.allowed_choice(
                                 session,
                                 &run.run_id,
-                                admission,
+                                &hold.admission_id,
                                 credential,
                                 candidates,
                             )

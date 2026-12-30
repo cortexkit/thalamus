@@ -170,69 +170,6 @@ async fn head_backup_behind_yields_to_elsewhere_and_recovers() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn head_backup_wait_spans_two_restarts_unless_work_was_accepted() {
-    for accept_in_between in [false, true] {
-        let (mut f, binding, reference) = idle().await;
-        let key = &reference.r#ref;
-        let door = Arc::new(StandInDoor::uploading());
-        let origin = tokio::time::Instant::now();
-        let epoch = 5_000_000;
-        let driver_at = |f: &Fixture| {
-            let mut driver = drive(f, &door);
-            driver.anchor_backup_clock(origin, epoch);
-            driver
-        };
-        let mut driver = driver_at(&f);
-        driver.settle().await;
-        let healthy = head(&f, &binding).await;
-        let notification = f.runner.store.changes(key);
-        append(&f);
-        advance(30).await;
-        refuse(&door, "unavailable");
-        driver.round().await;
-        assert_eq!(head(&f, &binding).await, healthy);
-        assert!(!notification.has_changed().unwrap());
-
-        advance(14 * 60).await;
-        drop(driver);
-        f.restart();
-        let mut driver = driver_at(&f);
-        refuse(&door, "unavailable");
-        driver.round().await;
-        assert!(head(&f, &binding).await.get("backup").is_none());
-
-        if accept_in_between {
-            driver.settle().await;
-            append(&f);
-            advance(30).await;
-            refuse(&door, "unavailable");
-            driver.round().await;
-        }
-
-        advance(14 * 60).await;
-        drop(driver);
-        f.restart();
-        let mut driver = driver_at(&f);
-        refuse(&door, "unavailable");
-        driver.round().await;
-        let fresh = head(&f, &binding).await;
-        if accept_in_between {
-            assert!(
-                fresh.get("backup").is_none(),
-                "new work waited less than 15 minutes: {fresh}"
-            );
-        } else {
-            assert_eq!(
-                fresh["backup"]["state"], "behind",
-                "two restarts erased the wait: {fresh}"
-            );
-            assert_eq!(fresh["backup"]["since_ms"], epoch + 30_000);
-        }
-        unchanged_history(&healthy, &fresh);
-    }
-}
-
-#[tokio::test(start_paused = true)]
 async fn head_backup_permanent_stop_survives_runner_restart() {
     let (mut f, binding, _) = idle().await;
     let door = Arc::new(StandInDoor::uploading());
@@ -317,41 +254,6 @@ async fn head_backup_is_absent_during_a_move_and_when_the_chat_is_not_backed_up(
         .write(key, |tx| tx.put_session(&record, f.runner.now()))
         .unwrap();
     assert!(head(&f, &binding).await.get("backup").is_none());
-}
-
-/// Work that begins to wait is written down for the next start, but it's no news for a reader:
-/// a later time would have every open app read the chat again.
-#[tokio::test(start_paused = true)]
-async fn head_backup_wait_alone_leaves_the_chats_time() {
-    let (f, binding, _) = idle().await;
-    let door = Arc::new(StandInDoor::uploading());
-    let mut driver = drive(&f, &door);
-    refuse(&door, "lease_held_elsewhere");
-    driver.round().await;
-    let elsewhere = head(&f, &binding).await;
-    assert_eq!(elsewhere["backup"]["state"], "elsewhere");
-    advance(600).await;
-    driver.settle().await;
-    let recovered = head(&f, &binding).await;
-    assert!(recovered.get("backup").is_none(), "{recovered}");
-    assert!(updated(&recovered) > updated(&elsewhere));
-
-    append(&f);
-    advance(30).await;
-    refuse(&door, "unavailable");
-    driver.round().await;
-    let waits: bool = f
-        .store
-        .with_read(|conn| {
-            conn.query_row(
-                "SELECT waiting_since_ms IS NOT NULL FROM harness_runner_head_backup",
-                [],
-                |row| row.get(0),
-            )
-        })
-        .unwrap();
-    assert!(waits);
-    assert_eq!(head(&f, &binding).await, recovered);
 }
 
 #[tokio::test(start_paused = true)]

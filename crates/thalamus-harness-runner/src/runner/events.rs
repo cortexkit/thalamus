@@ -3963,7 +3963,6 @@ impl Runner {
                         if let Some(run) = runs.iter_mut().find(|run| run.run_id == run_id) {
                             run.rich_ui = super::rich_ui::of_frozen(&session.frozen);
                             run.reply_method = super::reply_method::for_start(&session);
-                            super::answer_check::Answered::landed(&mut run.answered, &session);
                             run.turn_end_stamp = super::turn_end_stamp::Recorded::for_start(&session);
                             *event = run.started_event();
                         }

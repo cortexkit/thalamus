@@ -442,10 +442,7 @@ async fn personal_pi_keeps_native_tool_details_out_of_index_standing_and_compact
     // Rewrite the native file, not its index. A change to the result text still breaks the seal.
     with_display["message"]["content"][0]["text"] = json!("changed text");
     write(&with_display);
-    // The read before kept the bodies that it had checked.
-    runner.store.content.forget(&reference);
-    let read = runner.read(&binding, &request).await;
-    assert!(read.is_err(), "{read:?}");
+    assert!(runner.read(&binding, &request).await.is_err());
 }
 
 #[tokio::test]

@@ -35,10 +35,6 @@ const BUDGET_MS = 10;
 // is simply the slowest request, so that one request is held to its own bound instead
 // of deciding the budget for the rest, and it is reported.
 const FIRST_BUDGET_MS = 25;
-// A busy computer can take the process off its processor in the middle of any request. So a
-// request over the budget is replayed, at most this often, and its fastest time counts: one
-// that the hook itself makes slow is slow every time.
-const REPLAYS = 3;
 
 for (const [where, dir] of [["committed", committed], ["local", local]] as const) {
   if (dir === undefined || !existsSync(dir)) continue;
@@ -48,14 +44,17 @@ for (const [where, dir] of [["committed", committed], ["local", local]] as const
     let unasked = 0;
     const different: string[] = [];
     const called: string[] = [];
-    const held: { ms: number; cpu: number | undefined; messages: number; session: number; index: number }[] = [];
+    const held: number[] = [];
     let first: number | undefined;
     let firstCpu: number | undefined;
+    let slowestCpu: number | undefined;
+    let slowest = -1;
     // The largest request that went out unasked, in messages, and the hook's time for
     // the largest ones: the budget is for a long session, not only for the short ones.
     let largest = 0;
+    const large: number[] = [];
     const LARGE = 1_000;
-    for (const [at, session] of sessions.entries()) {
+    for (const session of sessions) {
       const found = await replay(session, hook, "on", true);
       same += found.same;
       for (const { n, why } of found.different) different.push(`${session.name} #${n}: ${why}`);
@@ -71,7 +70,12 @@ for (const [where, dir] of [["committed", committed], ["local", local]] as const
           first = render.hook_ms;
           firstCpu = render.cpu_ms;
         } else {
-          held.push({ ms: render.hook_ms, cpu: render.cpu_ms, messages: render.messages, session: at, index });
+          if (render.hook_ms > slowest) {
+            slowest = render.hook_ms;
+            slowestCpu = render.cpu_ms;
+          }
+          held.push(render.hook_ms);
+          if (render.messages >= LARGE) large.push(render.hook_ms);
         }
         const routes = Object.entries(render.calls).map(([route, count]) => `${route} x${count}`);
         if (render.host_reads > 0) routes.push(`the session's rows x${render.host_reads}`);
@@ -81,23 +85,10 @@ for (const [where, dir] of [["committed", committed], ["local", local]] as const
     assert.deepEqual(different.slice(0, 5), [], `${different.length} of ${same + different.length} recorded requests differ`);
     assert.deepEqual(called.slice(0, 5), [], `${called.length} of ${unasked} unasked requests called someone while the hook held them`);
     assert.ok(unasked > 0, "no request went out without asking");
-    for (let again = 1; again < REPLAYS; again += 1) {
-      const over = held.filter((request) => request.ms > BUDGET_MS);
-      for (const session of new Set(over.map((request) => request.session))) {
-        const { renders } = await replay(sessions[session], hook, "on", true);
-        for (const request of over) {
-          const render = renders[request.index];
-          if (request.session !== session || render.hook_ms >= request.ms) continue;
-          request.ms = render.hook_ms;
-          request.cpu = render.cpu_ms;
-        }
-      }
-    }
-    held.sort((a, b) => a.ms - b.ms);
-    const at = (share: number) => held.length ? held[Math.min(held.length - 1, Math.floor(held.length * share))].ms : 0;
-    const slowestCpu = held.at(-1)?.cpu;
-    const large = held.filter((request) => request.messages >= LARGE).map((request) => request.ms);
-    const line = `${unasked} of ${same} requests went out without asking; the first took ${first!.toFixed(2)} ms; the rest: hook time median ${at(0.5).toFixed(2)} ms, p99 ${at(0.99).toFixed(2)} ms, longest ${(held.at(-1)?.ms ?? 0).toFixed(2)} ms`
+    held.sort((a, b) => a - b);
+    const at = (share: number) => held.length ? held[Math.min(held.length - 1, Math.floor(held.length * share))] : 0;
+    large.sort((a, b) => a - b);
+    const line = `${unasked} of ${same} requests went out without asking; the first took ${first!.toFixed(2)} ms; the rest: hook time median ${at(0.5).toFixed(2)} ms, p99 ${at(0.99).toFixed(2)} ms, longest ${(held.at(-1) ?? 0).toFixed(2)} ms`
       + `; largest request ${largest} messages, ${large.length} of ${LARGE} messages or more${large.length ? `, the slowest of those ${large.at(-1)!.toFixed(2)} ms` : ""}`
       + `; process CPU: first ${firstCpu?.toFixed(2) ?? "unknown"} ms, slowest later request ${slowestCpu?.toFixed(2) ?? "unknown"} ms`;
     assert.ok(first! <= FIRST_BUDGET_MS, line);

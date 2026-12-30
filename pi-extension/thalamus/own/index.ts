@@ -117,8 +117,7 @@ export function setupOwn(pi: ExtensionAPI, { dial, env = process.env, pi: runnin
       attach: () => {
         // The managed extension can have been loaded after this one.
         if (managedProcess(env)) throw Object.assign(new Error("This Pi belongs to a Fonso."), { code: "personal_app_unsupported" });
-        const app = { harness: "pi", version: host.version, pid: process.pid, uptime_ms: Math.floor(process.uptime() * 1000) };
-        return { format: 1, app, plugin: VERSION, folder: ctx.cwd, store, ...(check ? { check } : {}) };
+        return { format: 1, app: { harness: "pi", version: host.version }, plugin: VERSION, folder: ctx.cwd, store, ...(check ? { check } : {}) };
       },
       // A chat without a file lives only in this process, so nobody can look after its history.
       chat: () => {

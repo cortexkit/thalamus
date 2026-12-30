@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::routing::{Choice, PlacedHold};
-use crate::runner::{spend_holds::unknown_hold_end, store::HeldStepUsage};
+use crate::runner::store::HeldStepUsage;
 use cortexkit_role_llm_runner::run::StepUsage;
 use std::time::Duration;
 
@@ -108,12 +108,15 @@ impl Runner {
                     hold_expires_at_ms,
                 },
                 owner,
-            ) => WarmSpend::Go(hold_id.map(|hold_id| PlacedHold {
-                hold_id,
-                expires_at_ms: hold_expires_at_ms.unwrap_or_else(unknown_hold_end),
-                admission_id: request_id,
-                owner: Some(owner),
-            })),
+            ) => {
+                let hold = hold_id.zip(hold_expires_at_ms);
+                WarmSpend::Go(hold.map(|(hold_id, expires_at_ms)| PlacedHold {
+                    hold_id,
+                    expires_at_ms,
+                    admission_id: request_id,
+                    owner: Some(owner),
+                }))
+            }
             BudgetAnswer::Verdict(Verdict::Refuse { .. } | Verdict::Pending { .. }, _) => {
                 WarmSpend::Refused
             }

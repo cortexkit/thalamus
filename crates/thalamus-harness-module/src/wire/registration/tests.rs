@@ -221,7 +221,7 @@ async fn registration_is_ready_before_consumers_and_remains_readable_while_minti
             &connection.key,
             &connection.daemon_id,
             &connection.daemon_ver,
-            Duration::from_secs(60),
+            Duration::from_secs(30),
         )
         .await
         .unwrap();
@@ -276,7 +276,7 @@ async fn registration_is_ready_before_consumers_and_remains_readable_while_minti
                     let connection = connection.clone();
                     consumers.spawn(async move {
                         let _ = subc_transport::authenticate_server(&mut peer, &connection.key, &connection.daemon_id,
-                            &connection.daemon_ver, Duration::from_secs(60)).await;
+                            &connection.daemon_ver, Duration::from_secs(2)).await;
                         let _ = read_frame(&mut peer).await;
                     });
                 }

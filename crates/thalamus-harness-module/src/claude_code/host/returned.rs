@@ -122,7 +122,6 @@ impl ClaudeCodeHost {
             shape: Mutex::default(),
             efforts: Mutex::default(),
             steps: Mutex::default(),
-            unplaced_replies: Mutex::default(),
             image_notes: crate::claude_code::journal::image_note::Notes::for_session(&file, rules),
             continuations_out: crate::claude_code::journal::held_continuation::applies(rules),
             resume_continuations: AtomicU8::new(resume_continuations),

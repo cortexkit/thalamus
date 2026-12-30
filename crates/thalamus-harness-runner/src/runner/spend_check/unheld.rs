@@ -7,7 +7,6 @@
 
 use super::*;
 use crate::routing::PlacedHold;
-use crate::runner::spend_holds::unknown_hold_end;
 
 impl Runner {
     /// Find out whether a limit applies to the run by now. Answers the revision to check the
@@ -74,13 +73,13 @@ impl Runner {
             BudgetAnswer::Verdict(
                 Verdict::Allow {
                     hold_id: Some(hold_id),
-                    hold_expires_at_ms,
+                    hold_expires_at_ms: Some(expires_at_ms),
                 },
                 owner,
             ) => {
                 let hold = PlacedHold {
                     hold_id,
-                    expires_at_ms: hold_expires_at_ms.unwrap_or_else(unknown_hold_end),
+                    expires_at_ms,
                     admission_id,
                     owner: Some(owner),
                 };
@@ -216,12 +215,10 @@ impl Runner {
                     Some(hold),
                     credential_id,
                 )?;
-                // The owner has just allowed this step for no amount. It is asked about again only
-                // when its price is known: without one, the second answer would say nothing new.
                 let checks = run.spend_checks.get_or_insert_with(Checks::default);
                 checks.hold_start = Some(HoldStart {
                     hold_id: hold.hold_id.clone(),
-                    ordinal: checks.ordinal.saturating_add(1),
+                    ordinal: checks.ordinal,
                 });
                 let revision = checks.revision;
                 tx.put_run_state(&run.run_id, &run)?;

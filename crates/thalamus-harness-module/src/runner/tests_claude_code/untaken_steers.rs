@@ -27,17 +27,10 @@ impl Rig {
                 .unwrap()
                 .session_receipts(&self.handle)
                 .unwrap();
-            let handed = receipts
-                .iter()
-                .find(|receipt| {
-                    receipt.request.text == text && receipt.state != ReceiptState::Accepted
-                })
-                .map(|receipt| {
-                    crate::claude_code::host::delivery_uuid(&receipt.request.delivery_id)
-                })
-                .filter(|uuid| self.host.played_got(&self.key, uuid));
-            if let Some(uuid) = handed {
-                return uuid;
+            if let Some(receipt) = receipts.iter().find(|receipt| {
+                receipt.request.text == text && receipt.state != ReceiptState::Accepted
+            }) {
+                return crate::claude_code::host::delivery_uuid(&receipt.request.delivery_id);
             }
             assert!(
                 tokio::time::Instant::now() < deadline,

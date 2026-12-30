@@ -45,25 +45,3 @@ async fn a_head_or_history_read_that_wakes_a_parked_host_leaves_the_expiry_as_it
         );
     }
 }
-
-/// While the model list is withdrawn, no program starts again. A person sees "Waiting for the
-/// AI model list" only when the refusal says so, also from a chat whose program was at rest.
-#[tokio::test]
-async fn a_read_of_a_parked_chat_names_a_withdrawn_model_list() {
-    for (host_error, code) in [
-        ("catalog_withdrawn", "catalog_withdrawn"),
-        ("pi_not_ready", "transient"),
-    ] {
-        let f = fixture();
-        parked_with_retention(&f, 1_000).await;
-        *f.host.refuse.lock().unwrap() = Some(json!({"error": host_error}));
-        let refused = f
-            .call(&owner(), "session.head", json!({}))
-            .await
-            .unwrap_err();
-        assert_eq!(refused.code, code, "{refused:?}");
-        let named = refused.detail.unwrap_or_default();
-        let kept = (code == "transient").then(|| json!(host_error));
-        assert_eq!(named.get("host_error").cloned(), kept);
-    }
-}

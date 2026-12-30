@@ -589,7 +589,7 @@ pub fn stage(
     };
     let scripts = listed_scripts(sessions);
     stage_build(root, repo, address, &revision[..9], scripts)?;
-    if super::routing_fixture::kit_owns_the_budget(case) {
+    if case.starts_with("card_withdrawal_") {
         let auth = root.join(AUTH_FIXTURE);
         std::fs::write(
             auth.join("index.js"),

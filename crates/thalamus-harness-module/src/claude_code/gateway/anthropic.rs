@@ -34,7 +34,6 @@ use super::request::encoded;
 use super::scan::{self, Edits, Malformed, Member, Span};
 use super::KnownMessage;
 use crate::neutral::plan::HostPlan;
-use crate::neutral::views::Lowering;
 use cortexkit_compaction_view::render::{PlanItem, PlanPart};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -236,20 +235,15 @@ fn inner(text: &str) -> Vec<u8> {
 }
 
 /// The text block with `§tag§ ` in front of its text; an answer's text (`clean`) is
-/// numbered by the rules of `lowering` (`neutral::views::numbered_reply`).
-fn prefixed_text(
-    block: &[u8],
-    tag: u64,
-    clean: bool,
-    lowering: Lowering,
-) -> Result<Vec<u8>, String> {
+/// numbered by the rules of `epoch` (`neutral::views::numbered_reply`).
+fn prefixed_text(block: &[u8], tag: u64, clean: bool, epoch: u32) -> Result<Vec<u8>, String> {
     let fields = fields(block).map_err(walk)?;
     let literal = scan::member(&fields, "text")
         .map(|text| text.value.clone())
         .ok_or("a text block has no text")?;
     let written = scan::string(block, &literal).ok_or("a text block's text is not a string")?;
     let mut edits = Edits::default();
-    let shown = clean.then(|| crate::neutral::views::numbered_reply(tag, &written, lowering));
+    let shown = clean.then(|| crate::neutral::views::numbered_reply(tag, &written, epoch));
     match shown {
         Some(shown) if shown == written => return Ok(block.to_vec()),
         Some(shown) if shown.strip_prefix(&prefix(tag)) != Some(written.as_str()) => {
@@ -275,7 +269,7 @@ fn rendered_part(
     block: Vec<u8>,
     part: &PlanPart,
     clean: bool,
-    lowering: Lowering,
+    epoch: u32,
     prefixed: &mut HashSet<String>,
 ) -> Result<Vec<u8>, String> {
     let mut block = block;
@@ -303,7 +297,7 @@ fn rendered_part(
     }
     if let Some(tag) = part.tag.filter(|_| part.prefix) {
         if kind(&block).as_deref() == Some("text") && prefixed.insert(part.id.clone()) {
-            block = prefixed_text(&block, tag, clean, lowering)?;
+            block = prefixed_text(&block, tag, clean, epoch)?;
         }
     }
     Ok(block)
@@ -715,17 +709,12 @@ pub(super) fn render_anthropic(
         }
     }
 
-    let lowering = Lowering {
-        epoch,
-        signs_above: plan.signs_above,
-    };
     let mut out = Vec::with_capacity(slots.len());
     for slot in slots {
         match slot {
             Slot::Inserted(inserted) => out.push(inserted),
             Slot::Message(at) => {
-                if let Some((bytes, media)) =
-                    rendered_message(messages, known, &modes, at, lowering)?
+                if let Some((bytes, media)) = rendered_message(messages, known, &modes, at, epoch)?
                 {
                     out.push(Out {
                         bytes,
@@ -815,7 +804,7 @@ fn rendered_message(
     known: &[KnownMessage],
     modes: &HashMap<usize, Mode<'_>>,
     at: usize,
-    lowering: Lowering,
+    epoch: u32,
 ) -> Result<Option<(Vec<u8>, MediaOrigin)>, RenderFailed> {
     let message = &messages[at];
     let clean = message.role == "assistant";
@@ -833,7 +822,7 @@ fn rendered_message(
                 Fate::Keep => Some((block.clone(), None)),
                 Fate::Drop => None,
                 Fate::Apply(part, owner) => Some((
-                    rendered_result(block.clone(), part, lowering.epoch)
+                    rendered_result(block.clone(), part, epoch)
                         .map_err(|why| located(why, &known[owner].mid, part))?,
                     Some(part),
                 )),
@@ -858,7 +847,7 @@ fn rendered_message(
                 Some(id) => match parts.get(id.as_str()) {
                     None => Some(block),
                     Some(part) => Some(
-                        rendered_part(block, part, clean, lowering, &mut prefixed)
+                        rendered_part(block, part, clean, epoch, &mut prefixed)
                             .map_err(|why| located(why, &known[at].mid, part))?,
                     ),
                 },

@@ -27,9 +27,8 @@ export type ToMessages = (entry: SessionEntry) => AgentMessage[];
 // A message as rendered: one of Pi's, or a copy with its content replaced.
 type Rendered = AgentMessage & { content?: string | ContentBlock[] };
 
-// Takes the numbers the model copied out of a reply, and with them every other section sign
-// unless the reply keeps its own ("§ 433 BGB").
-export type Clean = (text: string, keepsSigns: boolean) => string;
+// Takes the numbers the model copied out of a reply, by the rule of a render epoch.
+export type Clean = (text: string, epoch: number) => string;
 
 const prefix = (tag: number) => `\u00a7${tag}\u00a7 `;
 
@@ -37,11 +36,10 @@ const prefix = (tag: number) => `\u00a7${tag}\u00a7 `;
 // the model echoed into it. The provider holds a reply's bytes from when the model wrote
 // them, so any other form ends the cached prefix there; a text the model already started
 // with the right number therefore stays as written unless cleaning removes more than white
-// space. A reply numbered above `signsAbove` (`HostPlan.signs_above`) keeps its own section
-// signs. The module has the same rule (`neutral::views::numbered_reply`).
-export function numberedReply(tag: number, written: string, clean: Clean, epoch: number, signsAbove: number | undefined): string {
+// space. The module has the same rule (`neutral::views::numbered_reply`).
+export function numberedReply(tag: number, written: string, clean: Clean, epoch: number): string {
   const number = prefix(tag);
-  const cleaned = clean(written, signsAbove !== undefined && tag > signsAbove);
+  const cleaned = clean(written, epoch);
   const own = number.trimEnd();
   if (epoch >= RENDER_EPOCH_OWN_BYTES && written.startsWith(own) && written.slice(own.length).trim() === cleaned) return written;
   return number + cleaned;
@@ -60,6 +58,7 @@ const isText = (block: ContentBlock | undefined): block is TextBlock => block?.t
 export const UNRECORDED_RENDER_EPOCH = 1;
 export const RENDER_EPOCH_RESULT_EDITS = 3;
 export const RENDER_EPOCH_OWN_BYTES = 7;
+export const RENDER_EPOCH_SECTION_SIGNS = 8;
 
 // A tool result's content with `instruction` applied: replaced text, kept attachments
 // (image blocks, by their index), then the prefix in front of the result text.
@@ -111,7 +110,7 @@ function renderResult(message: ToolResultMessage, instruction: Instruction, epoc
 // One message's content blocks with each part's instruction applied. Blocks the plan
 // drops are left out; blocks that aren't parts (empty text) stay as they are.
 function renderContent(message: Rendered, instructions: Map<string, Instruction>, dropped: Set<string>,
-  clean: Clean, epoch: number, signsAbove: number | undefined): Rendered {
+  clean: Clean, epoch: number): Rendered {
   const assistant = message.role === "assistant";
   const render = (block: ContentBlock, instruction: Instruction) => {
     let out: ContentBlock = block;
@@ -122,7 +121,7 @@ function renderContent(message: Rendered, instructions: Map<string, Instruction>
       }
     }
     if (instruction.prefix && instruction.tag != null && isText(out)) {
-      out = { ...out, text: assistant ? numberedReply(instruction.tag, out.text, clean, epoch, signsAbove) : prefix(instruction.tag) + out.text };
+      out = { ...out, text: assistant ? numberedReply(instruction.tag, out.text, clean, epoch) : prefix(instruction.tag) + out.text };
     }
     return out;
   };
@@ -174,7 +173,7 @@ export function renderWithPlan(rows: readonly Row[], plan: HostPlan,
     const own = results.get(row.id);
     for (const message of toMessages(row.entry)) {
       if (message.role === "toolResult") continue;
-      emit(renderContent(message as Rendered, instructions, dropped, clean, epoch, plan.signs_above), row.id);
+      emit(renderContent(message as Rendered, instructions, dropped, clean, epoch), row.id);
       if (message.role !== "assistant" || !Array.isArray(message.content)) continue;
       for (const [blockIndex, block] of (message.content as ContentBlock[]).entries()) {
         const id = blockId(block, blockIndex);

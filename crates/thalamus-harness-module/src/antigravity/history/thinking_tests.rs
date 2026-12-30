@@ -87,32 +87,4 @@ fn antigravity_thinking_is_read_from_the_step_or_its_saved_copy() {
     assert_eq!(journal.thinking(&plain).unwrap(), None);
     put(2, &step.payload);
     assert_eq!(journal.thinking(&plain).unwrap(), None);
-
-    // Whoever read the bodies together gets the thinking without another read.
-    let page = journal.messages(&[&mid(0), &mid(2)]).unwrap();
-    put(2, EMPTIED);
-    drop(agent);
-    std::fs::remove_file(journal.file.clone()).unwrap();
-    for body in page.values() {
-        assert_eq!(journal.thinking(body).unwrap().as_deref(), Some(THOUGHT));
-    }
-}
-
-#[test]
-fn antigravity_thinking_of_the_steps_read_last_is_held_within_bounds() {
-    let mut thoughts = Thoughts::default();
-    for step in 0..Thoughts::STEPS + 10 {
-        thoughts.hold(&step.to_string(), None);
-    }
-    assert_eq!(thoughts.held.len(), Thoughts::STEPS);
-    assert!(!thoughts.held.contains_key("9") && thoughts.held.contains_key("10"));
-    let third = "x".repeat(Thoughts::BYTES / 3);
-    for step in ["a", "a", "b", "c", "d"] {
-        thoughts.hold(step, Some(third.clone()));
-    }
-    assert_eq!(thoughts.order, ["b", "c", "d"]);
-    assert_eq!(thoughts.held.len(), 3);
-    assert_eq!(thoughts.bytes, 3 * third.len());
-    thoughts.hold("too long", Some("x".repeat(Thoughts::BYTES + 1)));
-    assert_eq!((thoughts.held.len(), thoughts.bytes), (0, 0));
 }

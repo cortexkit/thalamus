@@ -581,7 +581,7 @@ async fn real_claude_code_content_refusal_at_the_end_of_a_turn_fails_the_run() {
         .map(|row| serde_json::from_str::<Value>(row["line"].as_str().unwrap()).unwrap())
         .find(|event| event["type"] == "result")
         .unwrap_or(Value::Null);
-    crate::tests::record_refusal("claude-code", &rig.runner, &binding, &ended["status"]).await;
+    crate::tests::record_refusal("claude-code", &ended["status"]);
     let error = &ended["result"]["error"];
     let cause = &error["detail"]["causes"][0];
     let requests = received(&routed).len();

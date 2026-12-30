@@ -72,7 +72,7 @@ where
             &info.key,
             &info.daemon_id,
             &info.daemon_ver,
-            Duration::from_secs(60),
+            Duration::from_secs(2),
         )
         .await
         .unwrap();
@@ -151,7 +151,7 @@ async fn catalog_is_read_once_per_watch_push_not_per_query() {
             &info.key,
             &info.daemon_id,
             &info.daemon_ver,
-            Duration::from_secs(60),
+            Duration::from_secs(2),
         )
         .await
         .unwrap();

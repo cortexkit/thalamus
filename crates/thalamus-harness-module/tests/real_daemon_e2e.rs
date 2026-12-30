@@ -177,26 +177,28 @@ async fn wait_json(path: &std::path::Path, ready: impl Fn(&Value) -> bool) -> Va
 #[tokio::test]
 #[ignore = "requires THALAMUS_SUBCONSCIOUS_ROOT at the pinned test daemon revision"]
 async fn real_daemon_handshake_role_describe_and_unrequested_registration_eof() {
-    daemon_handshake(false, false).await;
+    daemon_handshake(false, None).await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 #[ignore = "requires THALAMUS_SUBCONSCIOUS_ROOT at the pinned test daemon revision"]
 async fn real_daemon_delivers_daemon_shutdown_to_the_opted_in_harness() {
-    daemon_handshake(true, false).await;
+    daemon_handshake(true, None).await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
-#[ignore = "requires THALAMUS_SUBCONSCIOUS_ROOT at the pinned test daemon revision"]
+#[ignore = "requires THALAMUS_PERSONAL_SUBC_BIN providing scope-personal/v1 and peer-confined/v1"]
 async fn real_daemon_admits_and_ends_a_personal_pi_chat() {
-    daemon_handshake(false, true).await;
+    let daemon = std::env::var_os("THALAMUS_PERSONAL_SUBC_BIN")
+        .expect("point THALAMUS_PERSONAL_SUBC_BIN at a new daemon with personal scope support");
+    daemon_handshake(false, Some(daemon.into())).await;
 }
 
 async fn daemon_handshake(
     #[cfg_attr(not(unix), allow(unused_variables))] shutdown: bool,
-    personal: bool,
+    personal_daemon: Option<std::path::PathBuf>,
 ) {
     let rig = scratch::scratch("real-daemon");
     let binary = ckdev_binary(env!("CARGO_BIN_EXE_ck-thalamus-harness"));
@@ -205,7 +207,8 @@ async fn daemon_handshake(
         binary.file_name().unwrap().to_str().unwrap(),
         format!("ckdev-thalamus-harness{}", std::env::consts::EXE_SUFFIX),
     );
-    let source = pinned_daemon::build_ck_subc();
+    let personal = personal_daemon.is_some();
+    let source = personal_daemon.unwrap_or_else(pinned_daemon::build_ck_subc);
     let daemon_binary = ckdev_binary(&source);
     // On Windows the daemon's kill-on-close Job Object ends the module when
     // the daemon dies, so the module's exit cannot prove it observed registration EOF.
@@ -598,24 +601,13 @@ async fn exercise_personal_route(
         json!({"method":"personal.closed","params":{"session_id":"test-chat"}}),
     )
     .await;
-    // The chat's background commands could still run, and no Agent Foundational Toolkit is here
-    // to say that none does. The module gives it two minutes before it ends the scope.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
-    loop {
-        *corr += 1;
-        let (kind, body) = rpc_frame(consumer, 0, 0, *corr, probe.clone()).await;
-        assert_eq!(kind, FrameType::Error);
-        let code = serde_json::from_slice::<Value>(&body).unwrap()["code"].clone();
-        if code == "scope_not_live" {
-            break;
-        }
-        assert_eq!(code, "scope_not_carrier");
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the scope never ended"
-        );
-        tokio::time::sleep(Duration::from_secs(5)).await;
-    }
+    *corr += 1;
+    let (kind, body) = rpc_frame(consumer, 0, 0, *corr, probe).await;
+    assert_eq!(kind, FrameType::Error);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["code"],
+        "scope_not_live"
+    );
     assert_eq!(
         db.query_row("SELECT COUNT(*) FROM personal_app_chat", [], |row| row
             .get::<_, i64>(0))

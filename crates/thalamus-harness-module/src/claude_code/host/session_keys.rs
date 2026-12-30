@@ -34,42 +34,6 @@ impl Session {
                 !holders.is_empty()
             });
     }
-
-    /// Keep the newest messages of the request that `reply` of run `run` answered, until the
-    /// session file says which messages of the chat they are ([`Self::place_replies`]).
-    pub(super) fn note_request_tail(
-        &self,
-        run: &str,
-        reply: &str,
-        tail: crate::claude_code::journal::RequestTail,
-    ) {
-        let mut waiting = self
-            .unplaced_replies
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        if waiting.len() == UNPLACED_REPLIES_KEPT {
-            waiting.pop_front();
-        }
-        waiting.push_back(UnplacedReply {
-            run: run.to_owned(),
-            reply: reply.to_owned(),
-            tail,
-        });
-    }
-
-    /// Tell the runner which messages the replies saw whose requests `journal` now holds.
-    pub(super) fn place_replies(&self, runner: &crate::runner::Runner, journal: &Journal) {
-        self.unplaced_replies
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .retain(|waiting| {
-                let Ok(Some(users)) = journal.answer_check_through(&waiting.tail) else {
-                    return true;
-                };
-                runner.answer_check_reply(&self.reference, &waiting.run, &waiting.reply, users);
-                false
-            });
-    }
 }
 
 /// A session's call keys ([`crate::claude_code::mcp::CallKeys`]): a call's key is the provider message

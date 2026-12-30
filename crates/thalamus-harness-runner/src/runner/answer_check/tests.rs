@@ -134,12 +134,6 @@ fn answer_check_a_summary_does_not_prove_the_original_was_in_the_request() {
 }
 
 async fn start(f: &Fixture, binding: &Binding, tool: &str) -> (String, String) {
-    let (reference, run) = start_before_observe(f, binding, tool).await;
-    f.observe(&reference).await;
-    (reference, run)
-}
-
-async fn start_before_observe(f: &Fixture, binding: &Binding, tool: &str) -> (String, String) {
     let reference = binding.session_ref().unwrap();
     let answer = f
         .call(binding, "session.send", send("A question", "question"))
@@ -167,6 +161,7 @@ async fn start_before_observe(f: &Fixture, binding: &Binding, tool: &str) -> (St
         })
         .unwrap();
     f.handover_finished(&reference).await;
+    f.observe(&reference).await;
     (reference, run)
 }
 
@@ -231,33 +226,6 @@ fn record_answer_call(
     };
     assert!(f.runner.record_tool_call(reference, &call).unwrap());
     key
-}
-
-#[tokio::test]
-async fn answer_check_only_an_end_of_the_models_own_is_reminded() {
-    TEST_DECLARATION
-        .scope(true, async {
-            for (finish, reminded) in [
-                ("stop", true),
-                ("a-later-reason", true),
-                ("length", false),
-                ("content-filter", false),
-                ("error", false),
-            ] {
-                let f = fixture_for(host::OPENCODE2);
-                let (reference, run) = start(&f, &owner(), "say").await;
-                f.host
-                    .push(json!({"id": "note", "type": "assistant", "finish": finish,
-                    "time": {"created": 100, "completed": 101},
-                    "content": [{"type": "text", "text": "A note, no answer"}]}));
-                f.host.stop_turn(&f.host.only());
-                f.observe(&reference).await;
-                let run = stored_run(&f, &reference, &run);
-                assert_eq!(run.reminded.is_some(), reminded, "{finish}");
-                assert_eq!(run.state == "completed", !reminded, "{finish}");
-            }
-        })
-        .await;
 }
 
 #[tokio::test]
@@ -510,115 +478,6 @@ async fn answer_check_uses_the_ending_plan_for_the_stored_sender() {
             assert_eq!(stored_run(&f, &reference, &id).reminded.is_some(), person);
         }
     }).await;
-}
-
-#[tokio::test]
-async fn answer_check_claude_code_classifies_the_rendered_question_at_the_end() {
-    rendered_question_uses_ending_grant(host::CLAUDE_CODE).await;
-}
-
-#[tokio::test]
-async fn answer_check_antigravity_classifies_the_rendered_question_at_the_end() {
-    rendered_question_uses_ending_grant(host::ANTIGRAVITY).await;
-}
-
-async fn rendered_question_uses_ending_grant(harness: &'static str) {
-    TEST_DECLARATION
-        .scope(true, async {
-            for (carried, person_at_end) in [(true, true), (true, false), (false, true)] {
-                let f = fixture_for(harness);
-                let mut binding = owner();
-                binding.identity.harness = harness.into();
-                *f.host.inbox_next_start.lock().unwrap() = true;
-                let (reference, run) = start_before_observe(&f, &binding, "say").await;
-                // Land the queued prompt under its real delivery id, but give the stand-in
-                // a native entry body rather than its default OpenCode row.
-                let native = |row: &mut Value, role, text| {
-                    let id = row["id"].clone();
-                    let at = row["time"]["created"].clone();
-                    *row = match harness {
-                        host::CLAUDE_CODE => json!({"id":id,"role":role,
-                            "content":[{"type":"text","text":text}]}),
-                        host::ANTIGRAVITY => json!({"id":id, "status":3,
-                            "role":if role == "user" { "user" } else { "model" },
-                            "kind":if role == "user" { "prompt" } else { "model" },
-                            "parts":[{"text":text}],"createdAt":at,"finishedAt":at}),
-                        _ => unreachable!(),
-                    };
-                };
-                let host_id = f.host.only();
-                f.host.answer(&host_id, "");
-                let question = {
-                    let mut hosts = f.host.sessions.lock().unwrap();
-                    let rows = &mut hosts.get_mut(&host_id).unwrap().rows;
-                    assert_eq!(rows.len(), 2);
-                    rows.remove(0);
-                    native(&mut rows[0], "user", "A question");
-                    rows[0]["id"].as_str().unwrap().to_owned()
-                };
-                f.observe(&reference).await;
-                let grant = |person| {
-                    f.runner
-                        .store
-                        .write(&reference, |tx| {
-                            let mut session = tx.session::<SessionRecord>()?.unwrap();
-                            session.senders = serde_json::from_value::<Vec<_>>(json!([
-                                {"module":delivery::sender(&binding).unwrap(),"person":person}
-                            ]))
-                            .unwrap()
-                            .into();
-                            tx.put_session(&session, 0)
-                        })
-                        .unwrap();
-                };
-                grant(!person_at_end);
-                assert!(
-                    f.runner
-                        .store
-                        .snapshot(&reference, |tx| {
-                            let run = tx.run_state::<RunRecord>(&run)?.unwrap();
-                            Ok(tx.entry_ordinal(&run.lineage, &question)?.is_some())
-                        })
-                        .unwrap(),
-                    "the question is already stored before rendering"
-                );
-                let request = if carried {
-                    question.as_str()
-                } else {
-                    "summary"
-                };
-                let evidence = f
-                    .runner
-                    .answer_check_rendered(&reference, &run, [request])
-                    .unwrap()
-                    .expect("a compacted request has rendered entries");
-                let AnswerCheckRequest::Entries(ids) = &evidence else {
-                    panic!("a compacted request needs exact entry ids");
-                };
-                assert_eq!(ids.contains(&question), carried, "rendered IDs: {ids:?}");
-
-                grant(person_at_end);
-                f.host.answer(&host_id, "Done without using say");
-                let reply = {
-                    let mut hosts = f.host.sessions.lock().unwrap();
-                    let row = hosts.get_mut(&host_id).unwrap().rows.last_mut().unwrap();
-                    native(row, "assistant", "Done without using say");
-                    row["id"].as_str().unwrap().to_owned()
-                };
-                f.runner
-                    .answer_check_reply(&reference, &run, &reply, evidence);
-                f.host.completes_turns.store(true, std::sync::atomic::Ordering::SeqCst);
-                f.observe(&reference).await;
-                let stored = stored_run(&f, &reference, &run);
-                assert_eq!(
-                    stored.reminded.is_some(),
-                    carried && person_at_end,
-                    "carried: {carried}, person at end: {person_at_end}, run state: {}, error: {:?}",
-                    stored.state, stored.error,
-                );
-            }
-        })
-        .await;
 }
 
 #[tokio::test]
@@ -998,20 +857,6 @@ async fn answer_check_sends_the_exact_text_once_in_the_same_run() {
                     .any(|part| part["host_code"] == "answer_check"),
                 "{row}"
             );
-            // The rows that apps show.
-            let shown = f
-                .call(&binding, "session.history", json!({"form": "display"}))
-                .await
-                .unwrap();
-            let row = shown["messages"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|entry| entry["row"]["text"] == REMINDER)
-                .expect("the reminder has a row");
-            let part = &row["row"]["parts"][0];
-            assert_eq!(part["host"], true, "{row}");
-            assert_eq!(part["host_code"], "answer_check", "{row}");
         })
         .await;
 }

@@ -42,29 +42,6 @@ pub struct PersonalChat<'a> {
     pub provider_order: &'a [String],
 }
 
-pub struct PersonalAdmission {
-    pub answer: Value,
-    record: SessionRecord,
-}
-
-impl PersonalAdmission {
-    pub fn is_current(&self, runner: &Runner) -> Result<bool, Refusal> {
-        Ok(runner
-            .session(&self.record.launch.session_ref)?
-            .is_some_and(|record| same_admission(&self.record, &record)))
-    }
-}
-
-fn same_admission(a: &SessionRecord, b: &SessionRecord) -> bool {
-    a.incarnation == b.incarnation
-        && a.launch.scope == b.launch.scope
-        && a.content == b.content
-        && a.plan_identity == b.plan_identity
-        && a.baseline.applied_generation == b.baseline.applied_generation
-        && a.baseline.accepted_generation == b.baseline.accepted_generation
-        && a.frozen.get(SNAPSHOT) == b.frozen.get(SNAPSHOT)
-}
-
 impl Runner {
     pub(crate) fn is_personal(&self) -> bool {
         self.mode == RunnerMode::Personal
@@ -185,19 +162,13 @@ impl Runner {
             .is_none_or(|snapshot| !snapshot.complete()))
     }
 
-    pub async fn admit_personal_chat(&self, chat: PersonalChat<'_>) -> Result<Value, Refusal> {
-        Ok(self.admit_personal_chat_while(chat, || true).await?.answer)
-    }
-
-    pub async fn admit_personal_chat_while(
-        &self,
-        mut chat: PersonalChat<'_>,
-        may_commit: impl FnOnce() -> bool + Send,
-    ) -> Result<PersonalAdmission, Refusal> {
+    pub async fn admit_personal_chat(&self, mut chat: PersonalChat<'_>) -> Result<Value, Refusal> {
         if self.mode != RunnerMode::Personal || !chat.session.starts_with("own-") {
             return Err(Refusal::invalid("session"));
         }
         let reference = route_session_ref(chat.harness, chat.session);
+        let _listing = self.lock_personal_listing(&reference).await;
+        let _guard = self.lock(&reference).await;
         let bind = personal_bind(chat.harness, chat.session, chat.id);
         let existing = self.session(&reference)?;
         let first = existing
@@ -223,19 +194,7 @@ impl Runner {
         } else {
             false
         };
-        let listing = self.lock_personal_listing(&reference).await;
-        let guard = self.lock(&reference).await;
-        let current = self.session(&reference)?;
-        let unchanged = match (&existing, &current) {
-            (None, None) => true,
-            (Some(before), Some(now)) => same_admission(before, now),
-            _ => false,
-        };
-        // Preserve unrelated changes to the record that arrived while its providers answered.
-        if !unchanged || !may_commit() {
-            return Err(Refusal::transient("The chat changed while it was opening."));
-        }
-        let mut record = current.unwrap_or_else(|| {
+        let mut record = existing.unwrap_or_else(|| {
             self.new_personal_record(
                 &reference,
                 chat.harness,
@@ -323,8 +282,7 @@ impl Runner {
                 Ok(())
             })?;
         }
-        drop(guard);
-        drop(listing);
+        drop(_guard);
         if let Some(compaction) = self.compaction().filter(|_| scope_changed && !first) {
             // Magic Context calls back under the scope that its newest Setup named, and the
             // daemon refuses one that has ended.
@@ -334,10 +292,7 @@ impl Runner {
                 .await
                 .map_err(|why| Refusal::transient(&why))?;
         }
-        Ok(PersonalAdmission {
-            answer: json!({"guidance":record.launch.bootstrap.system, "left_out":catalogs.left_out()}),
-            record,
-        })
+        Ok(json!({"guidance":record.launch.bootstrap.system, "left_out":catalogs.left_out()}))
     }
 
     /// The person wrote into a turn that their app is running. The calls that the turn waits
@@ -508,7 +463,6 @@ impl Runner {
             stopped_message_ids: Default::default(),
             serves_server_fallback: false,
             changed_messages: false,
-            signs_after: Some(0),
             billing_owner: None,
             billing_owner_changed: false,
         }

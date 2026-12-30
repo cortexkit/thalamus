@@ -164,15 +164,13 @@ impl Destination {
 fn route_for(harness: Harness, native: &str) -> String {
     match harness {
         Harness::Opencode2 => native.to_owned(),
+        // An invalid UUID is still a source key, but cannot be installed.
         Harness::Pi => pi::route(native).unwrap_or_else(|| native.to_owned()),
     }
 }
 
 fn native_at(source: &Source, deletions: u64) -> String {
-    // A chat that the person named needs an id that is its own among all chats here: Pi keeps such
-    // a name apart only within one project folder.
-    let named = matches!(source.harness, Harness::Pi) && pi::route(&source.session).is_none();
-    if deletions == 0 && !named {
+    if deletions == 0 {
         return source.session.clone();
     }
     let mut hash = Sha256::new();

@@ -83,6 +83,9 @@ export const RENDER_EPOCH_HOST_NOTES = 6;
 // From this epoch on, a reply that already starts with its number goes out byte for byte
 // as the model wrote it when cleaning would change only white space (`numberedReply`).
 export const RENDER_EPOCH_OWN_BYTES = 7;
+// From this epoch on, a reply keeps its own section signs ("§ 433 BGB") when the numbers the
+// model copied are taken out (clean.ts `libraryClean`).
+export const RENDER_EPOCH_SECTION_SIGNS = 8;
 
 // restore.ts also marks a restored failed call's result part `resultType: "error"`.
 export type ResultPart = Omit<ToolResultPart, "result"> & { readonly result: ResultValue; readonly resultType?: "error" };
@@ -94,9 +97,8 @@ export type Part = Exclude<ContentPart, ToolResultPart> | ResultPart;
 export type Message = Omit<RequestMessage, "content"> & { readonly content: string | readonly Part[] };
 // A message traced to the row it came from (`trace`).
 export type Traced = { message: Message; owner: string | null; ids: (string | null)[] };
-// Takes the numbers the model copied out of a reply, and with them every other section sign
-// unless the reply keeps its own ("§ 433 BGB").
-export type Clean = (text: string, keepsSigns: boolean) => string;
+// Takes the numbers the model copied out of a reply, by the rule of a render epoch.
+export type Clean = (text: string, epoch: number) => string;
 
 const prefix = (tag: number) => `\u00a7${tag}\u00a7 `;
 
@@ -104,11 +106,10 @@ const prefix = (tag: number) => `\u00a7${tag}\u00a7 `;
 // the model echoed into it. The provider holds a reply's bytes from when the model wrote
 // them, so any other form ends the cached prefix there; a text the model already started
 // with the right number therefore stays as written unless cleaning removes more than white
-// space. A reply numbered above `signsAbove` (`HostPlan.signs_above`) keeps its own section
-// signs. The module has the same rule (`neutral::views::numbered_reply`).
-export function numberedReply(tag: number, written: string, clean: Clean, epoch: number, signsAbove: number | undefined): string {
+// space. The module has the same rule (`neutral::views::numbered_reply`).
+export function numberedReply(tag: number, written: string, clean: Clean, epoch: number): string {
   const number = prefix(tag);
-  const cleaned = clean(written, signsAbove !== undefined && tag > signsAbove);
+  const cleaned = clean(written, epoch);
   const own = number.trimEnd();
   if (epoch >= RENDER_EPOCH_OWN_BYTES && written.startsWith(own) && written.slice(own.length).trim() === cleaned) return written;
   return number + cleaned;
@@ -495,7 +496,6 @@ function renderMessage(
   dropped: Set<string>,
   clean: Clean,
   epoch: number,
-  signsAbove: number | undefined,
 ): Message | null {
   const assistant = message.role === "assistant";
   const prefixed = new Set<string>();
@@ -523,7 +523,7 @@ function renderMessage(
       }
       if (instruction.prefix && instruction.tag != null && rendered.type === "text" && !prefixed.has(id)) {
         prefixed.add(id);
-        rendered = { ...rendered, text: assistant ? numberedReply(instruction.tag, rendered.text, clean, epoch, signsAbove) : prefix(instruction.tag) + rendered.text };
+        rendered = { ...rendered, text: assistant ? numberedReply(instruction.tag, rendered.text, clean, epoch) : prefix(instruction.tag) + rendered.text };
       }
       out.push(rendered);
     } catch (error) {
@@ -554,7 +554,7 @@ function emptyResultLabel(result: ResultValue): string | undefined {
 // for a message no view has edited: a text gets its prefix (an assistant's text cleaned
 // first), a tool result gets it where `renderResult` puts it, and every other part goes
 // out as OpenCode built it.
-export function renderNumbered(message: Message, shown: readonly (number | null)[], clean: Clean, epoch: number, signsAbove?: number): Message {
+export function renderNumbered(message: Message, shown: readonly (number | null)[], clean: Clean, epoch: number): Message {
   const content = parts(message);
   const ids = content.map((_, index) => (shown[index] == null ? null : String(index)));
   const instructions = new Map<string, PlanPart>();
@@ -566,7 +566,7 @@ export function renderNumbered(message: Message, shown: readonly (number | null)
     if (label !== undefined) instruction.empty_result_label = label;
     instructions.set(String(index), instruction);
   });
-  return renderMessage({ message, owner: null, ids }, instructions, new Set(), clean, epoch, signsAbove) ?? message;
+  return renderMessage({ message, owner: null, ids }, instructions, new Set(), clean, epoch) ?? message;
 }
 
 // A call whose arguments a view edited, without the thought signature a Gemini model put
@@ -749,7 +749,7 @@ export function renderWithPlan(
     const instructions = new Map(item.parts.map((part) => [part.id, part]));
     const dropped = new Set(plan.drop?.[item.mid] ?? []);
     for (const entry of groups.get(item.mid) ?? []) {
-      const rendered = renderMessage(entry, instructions, dropped, clean, epoch, plan.signs_above);
+      const rendered = renderMessage(entry, instructions, dropped, clean, epoch);
       if (rendered) out.push(rendered);
     }
   }

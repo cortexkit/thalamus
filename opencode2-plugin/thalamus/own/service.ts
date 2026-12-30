@@ -10,13 +10,10 @@ type Connection = {
   routeOpen(target: { kind: "management_surface"; module_id: string }, identity: { harness: string; session: string; project_root: string },
     options: { reverseRequests: Pick<Handle, "onRequest">; consumerIdentity: null }): Promise<Handle>;
   request(handle: Handle, body: unknown, options: { timeoutMs: number }): Promise<unknown>;
-  // Events of the service's list of modules. Only their end counts here: the client says in no
-  // other way that its connection is lost while nothing is asked.
-  catalogWatch(onEvent: (event: unknown) => void): { closed: Promise<unknown>; ended: Promise<{ kind: string }> };
   close(): void;
 };
 export type Client = {
-  SubcClient: { connect(options: { connectionFile: string; onControlPush?: (push: { op: string }) => void }): Promise<Connection> };
+  SubcClient: { connect(options: { connectionFile: string; onControlPush?: (push: unknown) => void }): Promise<Connection> };
   ReverseRequestRegistry: new () => Pick<Handle, "onRequest">;
 };
 
@@ -42,19 +39,7 @@ export function serviceDial({ client, connectionFile, harness, folder }: Service
   const session = `own-app-${randomUUID()}`;
   return async (asked) => {
     const { SubcClient, ReverseRequestRegistry } = await client();
-    let live = true, end = () => {};
-    const over = new Promise<void>((resolve) => { end = resolve; });
-    const connection: Connection = await SubcClient.connect({
-      connectionFile: await connectionFile(),
-      // The connection has one route, so this is about ours.
-      onControlPush: ({ op }) => { if (op === "route.closed") close(); },
-    });
-    function close() {
-      if (!live) return;
-      live = false;
-      connection.close();
-      end();
-    }
+    const connection = await SubcClient.connect({ connectionFile: await connectionFile() });
     try {
       const questions = new ReverseRequestRegistry();
       questions.onRequest(FAMILY, async (body, { method, signal }) => {
@@ -64,12 +49,14 @@ export function serviceDial({ client, connectionFile, harness, folder }: Service
       });
       const handle = await connection.routeOpen({ kind: "management_surface", module_id: MODULE },
         { harness, session, project_root: folder }, { reverseRequests: questions, consumerIdentity: null });
-      const watch = connection.catalogWatch(() => {});
-      watch.closed.catch(() => {});
-      void watch.ended.then(({ kind }) => { if (kind === "connection_lost") close(); });
+      let live = true;
+      const close = () => {
+        if (!live) return;
+        live = false;
+        connection.close();
+      };
       return {
         get live() { return live; },
-        over,
         close,
         async request(method, params, ms) {
           try {

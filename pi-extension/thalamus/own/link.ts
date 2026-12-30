@@ -3,10 +3,8 @@
 // of this file, because each app loads its plugin's folder as it is.
 //
 // The app can start before CortexKit, and outlives every update of it. So nothing connects
-// until something is asked. A route that ended is replaced, by the next request or without
-// one, because CortexKit also has news for a chat that rests: a command that ran in the
-// background has ended. The new route gets its introduction (`personal.attach`) and its chats
-// (`personal.open`) again. A
+// until something is asked, a route that ended is replaced by the next request, and the new
+// one gets its introduction (`personal.attach`) and its chats (`personal.open`) again. A
 // request that surely never left goes out once more on the new route. One that may have
 // arrived doesn't: its caller knows whether that is safe.
 import type { OwnCall, OwnOpened, OwnRoutes } from "./wire.ts";
@@ -16,8 +14,6 @@ import type { OwnCall, OwnOpened, OwnRoutes } from "./wire.ts";
 export type Route = {
   request(method: string, params: unknown, ms: number): Promise<unknown>;
   readonly live: boolean;
-  // Settles when the route has ended, also when nothing was asked on it.
-  readonly over?: Promise<void>;
   close(): void;
 };
 // Answers what the module asks the app on the route, for example that a chat's next request
@@ -35,8 +31,6 @@ export type LinkOptions = {
   // Tells the person something, once for each reason.
   say?: (message: string) => void;
   now?: () => number;
-  // Waits before a route is opened again without a request. It mustn't keep the app running.
-  pause?: (ms: number) => Promise<void>;
 };
 
 const INTRODUCE_MS = 10_000;
@@ -58,13 +52,6 @@ const APP_REFUSED: Readonly<Record<string, number>> = Object.freeze({
 // A chat that belongs to a Fonso and was opened in an ordinary window.
 const CHAT_REFUSED = "personal_chat_managed";
 
-// Pauses between the attempts to come back. CortexKit's own update takes a few seconds.
-const BACK_FIRST_MS = 2_000;
-const BACK_LAST_MS = 60_000;
-// How many chats a new route gets without a request, the ones used last. A window can have
-// used very many in the days it was open.
-const BACK_CHATS = 16;
-
 type Coded = { code?: unknown; message?: unknown; unsent?: unknown };
 const coded = (error: unknown) => (error ?? {}) as Coded;
 const codeOf = (error: unknown) => (typeof coded(error).code === "string" ? coded(error).code as string : undefined);
@@ -83,9 +70,7 @@ function within<T>(work: Promise<T>, ms: number): Promise<T> {
   return Promise.race([work, late]).finally(() => clearTimeout(timer));
 }
 
-const resting = (ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms).unref(); });
-
-export function createLink({ dial, asked, attach, chat, say = () => {}, now = () => performance.now(), pause = resting }: LinkOptions) {
+export function createLink({ dial, asked, attach, chat, say = () => {}, now = () => performance.now() }: LinkOptions) {
   // A route with its introduction made, and the chats it knows.
   type Line = { route: Route; chats: Map<string, Promise<unknown>> };
   let line: Promise<Line> | undefined;
@@ -93,9 +78,7 @@ export function createLink({ dial, asked, attach, chat, say = () => {}, now = ()
   // Chats that the module doesn't serve, with its answer.
   const refused = new Map<string, Error>();
   const said = new Set<string>();
-  // The chats that this window uses, the last one at the end.
-  const used = new Set<string>();
-  let stopped = false, unclear = false, returning = false;
+  let stopped = false, unclear = false;
 
   function tellPerson(error: Error) {
     const code = codeOf(error)!;
@@ -117,28 +100,7 @@ export function createLink({ dial, asked, attach, chat, say = () => {}, now = ()
       route.close();
       throw error;
     }
-    void route.over?.then(comeBack);
     return { route, chats: new Map() };
-  }
-
-  async function comeBack(): Promise<void> {
-    if (returning || stopped || used.size === 0) return;
-    returning = true;
-    try {
-      for (let wait = BACK_FIRST_MS; ; wait = Math.min(2 * wait, BACK_LAST_MS)) {
-        await pause(wait);
-        if (stopped) return;
-        try {
-          const current = await ready();
-          for (const session of [...used].slice(-BACK_CHATS)) await introduce(current, session).catch(() => {});
-          if (current.route.live) return;
-        } catch (error) {
-          if (APP_REFUSED[codeOf(error)!] === Infinity) return;
-        }
-      }
-    } finally {
-      returning = false;
-    }
   }
 
   async function ready(): Promise<Line> {
@@ -180,7 +142,6 @@ export function createLink({ dial, asked, attach, chat, say = () => {}, now = ()
         current.chats.delete(session);
         const marked = before(error);
         if (codeOf(marked) === CHAT_REFUSED) {
-          used.delete(session);
           refused.set(session, marked);
           tellPerson(marked);
         }
@@ -191,11 +152,6 @@ export function createLink({ dial, asked, attach, chat, say = () => {}, now = ()
     return opened;
   }
 
-  function use(session: string) {
-    used.delete(session);
-    used.add(session);
-  }
-
   async function send(method: string, params: unknown, session: string | undefined, ms: number): Promise<unknown> {
     const until = now() + ms;
     const no = session === undefined ? undefined : refused.get(session);
@@ -203,7 +159,6 @@ export function createLink({ dial, asked, attach, chat, say = () => {}, now = ()
     for (let again = false; ; again = true) {
       let current: Line;
       try {
-        if (session !== undefined) use(session);
         current = await within(ready(), until - now());
         if (session !== undefined) await within(introduce(current, session), until - now());
       } catch (error) {
@@ -231,7 +186,6 @@ export function createLink({ dial, asked, attach, chat, say = () => {}, now = ()
       const no = refused.get(session);
       if (no !== undefined) throw no;
       try {
-        use(session);
         const current = await within(ready(), until - now());
         return (await within(introduce(current, session), until - now()) ?? {}) as OwnOpened;
       } catch (error) {
@@ -245,7 +199,6 @@ export function createLink({ dial, asked, attach, chat, say = () => {}, now = ()
     // The chat's window closed, or the chat is gone. Its next use opens it again.
     async closed(session: string, ms = INTRODUCE_MS): Promise<void> {
       refused.delete(session);
-      used.delete(session);
       const current = await line?.catch(() => undefined);
       if (!current?.route.live || !current.chats.delete(session)) return;
       await current.route.request("personal.closed", { session_id: session }, ms).catch(() => {});

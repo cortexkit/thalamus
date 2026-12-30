@@ -128,7 +128,6 @@ function heldAnswer(held: Record<string, unknown>, surface: Record<string, any>,
   if (held.generation == null || held.generation !== surface.generation) return differs("plan_changed");
   if (held.view === undefined || held.view !== (surface.view_version ?? null)) return differs("view_changed");
   if (held.epoch == null || held.epoch !== surface.render_epoch) return differs("epoch_changed");
-  if ((held.signs === true) !== (plan.signs_above !== undefined)) return differs("epoch_changed");
   const at = plan.items.findIndex((item: any) => item.item === "entry" && item.mid === held.through);
   if (typeof held.through !== "string" || at < 0) return differs("through_not_planned");
   const tail: any[] = plan.items.slice(at + 1);

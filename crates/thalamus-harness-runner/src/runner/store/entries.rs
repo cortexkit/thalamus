@@ -2,7 +2,6 @@
 //! `Store::snapshot` for related catalog, page, and projection reads. These APIs are
 //! the sole transcript authority; session records contain metadata only.
 use super::{params, OptionalExtension, Tx};
-use crate::neutral::reply_text::{Cleaning, Replies};
 use crate::sqlite_integer::{optional_sql_i64, read_optional_u64, read_u64, read_usize, sql_i64};
 use rusqlite::{types::Type, Row};
 use serde_json::value::RawValue;
@@ -303,7 +302,7 @@ pub(super) fn extract(row: &Row<'_>) -> rusqlite::Result<Entry> {
 }
 
 /// What reading entries' bodies back from the harness needs from the store: the
-/// session's reader and how its replies are served. Taken under a
+/// session's reader and whether its replies are served cleaned. Taken under a
 /// transaction ([`Tx::body_read`]); [`fill_bodies`] or [`fill_bodies_later`] then reads
 /// the bodies, which can mean a slow HTTP request, after the store's connection is
 /// released.
@@ -311,7 +310,7 @@ pub(super) fn extract(row: &Row<'_>) -> rusqlite::Result<Entry> {
 pub(crate) struct BodyRead {
     session_ref: String,
     reader: std::sync::Arc<dyn super::harness_content::HarnessContent>,
-    replies: Replies,
+    cleans: bool,
     cache: std::sync::Arc<super::harness_content::BodyCache>,
     /// Where this read notes a reply it serves with a text its digest doesn't name.
     earlier: std::sync::Arc<super::harness_content::EarlierSeals>,
@@ -368,7 +367,7 @@ impl BodyRead {
             session_ref: self.session_ref.clone(),
             mid: entry.mid.clone(),
             digest: entry.entry_digest.clone(),
-            cleaning: self.replies.at(entry.ordinal),
+            cleans: self.cleans,
         }
     }
 
@@ -408,7 +407,7 @@ impl BodyRead {
             })?;
             let served = super::harness_content::served_with_seal(
                 self.reader.profile(),
-                self.replies.at(entry.ordinal),
+                self.cleans,
                 &stored,
                 &entry.entry_digest,
             )
@@ -707,7 +706,7 @@ mod recovery_body_tests {
         BodyRead {
             session_ref: "owner/session".into(),
             reader: Arc::new(UnavailableHttp),
-            replies: Replies::AS_WRITTEN,
+            cleans: false,
             cache: Arc::new(BodyCache::default()),
             earlier: Arc::default(),
             cached: false,
@@ -823,7 +822,7 @@ impl Tx<'_> {
         Ok(Some(BodyRead {
             session_ref: self.session_ref.to_owned(),
             reader,
-            replies: self.replies()?,
+            cleans: self.cleans_replies()?,
             cache: sources.bodies.clone(),
             earlier: sources.earlier.clone(),
             cached: false,
@@ -907,7 +906,7 @@ impl Tx<'_> {
     /// Pick the next batch for [`Self::reseal_replies`], which moves a session's model
     /// replies to the digest of their cleaned served form, for a session that serves its
     /// replies cleaned
-    /// ([`Self::replies`]). A reply ingested before replies were served cleaned
+    /// ([`Self::cleans_replies`]). A reply ingested before replies were served cleaned
     /// had its digest and descriptor record taken over the strip list's form alone;
     /// reads accept that digest too (`harness_content::served_if_unchanged`), but the
     /// descriptor record must describe the bytes now served. Each such reply whose
@@ -1006,7 +1005,6 @@ impl Tx<'_> {
             found,
         } = batch;
         let profile = reader.profile();
-        let replies = self.replies()?;
         let (mut released, mut kept, mut changed, mut retexted) = (0, 0, false, 0);
         let unreadable = |error: String| refusal(EntryError::ContentUnreadable(error));
         for (lineage, ordinal, mid, digest, raw, tag_rendered) in rows {
@@ -1033,12 +1031,10 @@ impl Tx<'_> {
                     }
                 },
             };
-            let stripped =
-                super::harness_content::served_message(profile, Cleaning::AsWritten, &body)
-                    .map_err(unreadable)?;
+            let stripped = super::harness_content::served_message(profile, false, &body)
+                .map_err(unreadable)?;
             let cleaned =
-                super::harness_content::served_message(profile, replies.at(ordinal), &body)
-                    .map_err(unreadable)?;
+                super::harness_content::served_message(profile, true, &body).map_err(unreadable)?;
             if super::harness_content::is_digest_of(&cleaned, &digest) || cleaned == stripped {
                 continue;
             }
@@ -1120,12 +1116,13 @@ impl Tx<'_> {
         )
     }
 
-    /// How this session serves its model replies ([`crate::runner::SessionRecord::replies`]).
-    /// A session with no record yet serves them as stored.
-    pub(crate) fn replies(&self) -> rusqlite::Result<Replies> {
+    /// Whether this session serves its model replies cleaned of echoed tags
+    /// ([`crate::runner::SessionRecord::cleans_replies`]). A session with no record yet
+    /// serves them as stored.
+    pub(crate) fn cleans_replies(&self) -> rusqlite::Result<bool> {
         if let Some(known) = self
             .content
-            .and_then(|sources| sources.replies(self.session_ref))
+            .and_then(|sources| sources.cleans(self.session_ref))
         {
             return Ok(known);
         }
@@ -1139,22 +1136,19 @@ impl Tx<'_> {
             compaction: Option<serde::de::IgnoredAny>,
             #[serde(default)]
             frozen: crate::runner::Shared<serde_json::Map<String, serde_json::Value>>,
-            #[serde(default)]
-            signs_after: Option<u64>,
         }
         let Some(session) = self.session::<Members>()? else {
-            return Ok(Replies::AS_WRITTEN);
+            return Ok(false);
         };
-        let replies = crate::runner::replies_of(
+        let cleans = crate::runner::cleans_replies(
             session.render_tags,
             session.compaction.is_some(),
             &session.frozen,
-            session.signs_after,
         );
         if let Some(sources) = self.content {
-            sources.remember_replies(self.session_ref, replies);
+            sources.remember_cleans(self.session_ref, cleans);
         }
-        Ok(replies)
+        Ok(cleans)
     }
 
     /// This session's harness reader, opened from its recorded locator.
@@ -1322,7 +1316,7 @@ impl Tx<'_> {
             reader,
             found,
         } = batch;
-        let replies = self.replies()?;
+        let cleans = self.cleans_replies()?;
         let (mut released, mut kept, mut changed) = (0, 0, false);
         for (lineage, ordinal, mid, digest, raw, tag_rendered) in &rows {
             if !self.maintenance_row_unchanged(
@@ -1351,14 +1345,8 @@ impl Tx<'_> {
                 continue;
             }
             let same = found.get(mid).is_some_and(|live| {
-                let cleaning = replies.at(*ordinal);
-                super::harness_content::served_if_unchanged(
-                    reader.profile(),
-                    cleaning,
-                    live,
-                    digest,
-                )
-                .is_ok_and(|served| served.is_some())
+                super::harness_content::served_if_unchanged(reader.profile(), cleans, live, digest)
+                    .is_ok_and(|served| served.is_some())
             });
             if !same {
                 kept += 1;
@@ -1551,7 +1539,7 @@ impl Tx<'_> {
             .is_some_and(|entry| entry.codec.profile() == crate::compaction::PI_SERIALIZER_PROFILE)
             && self.pi_seal_boundary()?.is_none();
         let mut needs_media_boundary = self.media_size_boundary()?.is_none();
-        let replies = self.replies()?;
+        let cleans = self.cleans_replies()?;
         // Summaries that do not describe exactly the entries before this append (rows
         // stored before summaries existed, or a reset catalog) are rebuilt first.
         if catalog.projection_through != Some(start) {
@@ -1591,7 +1579,6 @@ impl Tx<'_> {
         // change of harness writes can't always say it.
         let mids: Vec<&str> = inputs.iter().map(|input| input.mid).collect();
         self.return_moved_messages(&mids)?;
-        self.keep_sends_of(&mids);
         let bodies = decoded.iter().map(|entry| entry.value);
         self.carry_sends(&mids.iter().copied().zip(bodies).collect::<Vec<_>>())?;
         self.return_kept_calls(&mids)?;
@@ -1617,7 +1604,7 @@ impl Tx<'_> {
             let codec = decoded[offset].codec;
             let stripped = super::harness_content::served_message(
                 codec.profile(),
-                replies.at(ordinal),
+                cleans,
                 decoded[offset].value,
             )
             .map_err(|error| refusal(EntryError::ContentUnreadable(error)))?;
@@ -2118,7 +2105,7 @@ impl Tx<'_> {
         lineage: &str,
         mid: &str,
         body: &serde_json::Value,
-        replies: Replies,
+        cleans: bool,
         retry_free_seals: bool,
     ) -> rusqlite::Result<Option<u64>> {
         use super::harness_content::{entry_digest, served_if_unchanged, served_message};
@@ -2127,15 +2114,14 @@ impl Tx<'_> {
         let Some(entry) = self.entry_index_by_mid(lineage, mid)? else {
             return Ok(None);
         };
-        let cleaning = replies.at(entry.ordinal);
         if entry.origin != "host"
-            || served_if_unchanged(profile, cleaning, body, &entry.entry_digest)
+            || served_if_unchanged(profile, cleans, body, &entry.entry_digest)
                 .map_err(unreadable)?
                 .is_some()
         {
             return Ok(None);
         }
-        let mut served = served_message(profile, cleaning, body).map_err(unreadable)?;
+        let mut served = served_message(profile, cleans, body).map_err(unreadable)?;
         if retry_free_seals {
             super::harness_content::omit_opencode2_retry(&mut served);
         }

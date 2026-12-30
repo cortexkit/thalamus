@@ -187,7 +187,6 @@ pub fn open(path: &Path) -> Result<(Arc<SqliteStore>, Arc<HighWater>), crate::Er
         },
     })?);
     crate::removals::flush_checkpoints_fully(&store)?;
-    crate::removals::plan_once(&store)?;
     for (name, chain, refused) in PAYER_CHAINS {
         if store.migrate(name, chain)?.store_ahead() {
             return Err(refused.into());

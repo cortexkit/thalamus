@@ -19,10 +19,6 @@ use thalamus_holder::record::{absence, Absence};
 
 const BACKOFF: Duration = Duration::from_millis(250);
 
-/// How long a stopped host's secret may take to delete. One that stays harms nothing: the next
-/// start discards it ([`Secrets::prune_gone`]).
-pub(crate) const DELETE_WITHIN: Duration = Duration::from_secs(2);
-
 pub(crate) mod memory;
 #[cfg(test)]
 pub(crate) mod test_daemon;
@@ -215,12 +211,7 @@ impl CredentialResolver for LiveVault {
 }
 
 #[derive(Clone)]
-pub struct Secrets(
-    Arc<dyn Vault>,
-    Arc<RelayGrants>,
-    /// Whether the service has ended ([`Secrets::service_ended`]).
-    Arc<tokio::sync::watch::Sender<bool>>,
-);
+pub struct Secrets(Arc<dyn Vault>, Arc<RelayGrants>);
 
 #[derive(Default)]
 struct RelayGrants {
@@ -258,7 +249,7 @@ impl Secrets {
         Self::new(Arc::new(memory::Memory::from_launches(launches)))
     }
     pub(crate) fn new(vault: Arc<dyn Vault>) -> Self {
-        Self(vault, Arc::default(), Arc::default())
+        Self(vault, Arc::default())
     }
 
     #[cfg(test)]
@@ -640,22 +631,7 @@ impl Secrets {
         }
     }
 
-    /// The service has ended, and with it the way to the vault. A stop would otherwise spend all
-    /// its time on deletions that nobody answers any more.
-    pub(crate) fn service_ended(&self) {
-        self.2.send_replace(true);
-    }
-
     pub(crate) async fn delete(&self, name: &str) -> Result<(), crate::Error> {
-        let mut ended = self.2.subscribe();
-        tokio::select! {
-            biased;
-            _ = ended.wait_for(|ended| *ended) => Err("the service has ended".into()),
-            deleted = self.delete_answered(name) => deleted,
-        }
-    }
-
-    async fn delete_answered(&self, name: &str) -> Result<(), crate::Error> {
         while let Some(found) = self.get(name).await? {
             match self.0.delete(name, Some(found.version)).await {
                 Ok(()) => return Ok(()),
