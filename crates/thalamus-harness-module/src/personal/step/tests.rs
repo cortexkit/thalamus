@@ -353,7 +353,7 @@ async fn a_request_gets_a_numbered_plan_and_the_next_one_only_what_it_appends() 
     f.reply("msg_2", "Hi.");
     f.user("msg_3", "And now?");
     let held = json!({"generation": first["generation"], "view": first["view_version"],
-        "epoch": first["render_epoch"], "through": "msg_1", "next": 4,
+        "epoch": first["render_epoch"], "through": "msg_1", "next": 4, "signs": true,
         "tail": [{"mid": "msg_2", "tags": [2]}, {"mid": "msg_3", "tags": [3]}]});
     let next = f.step("msg_3", json!({"held": held})).await.unwrap();
     assert_eq!(next["held"]["same"], true, "{next}");

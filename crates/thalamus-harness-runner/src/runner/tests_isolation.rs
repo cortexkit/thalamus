@@ -147,6 +147,14 @@ async fn maintenance_isolated(pass: Maintenance, race: bool) {
         }
         Ok(())
     }).unwrap();
+    if matches!(pass, Maintenance::Replies) {
+        // The pass runs in a chat that cleans its replies.
+        let cleaned = crate::neutral::reply_text::Replies::cleaned(None);
+        rig.runner
+            .store
+            .content
+            .remember_replies(&reference, cleaned);
+    }
     let mut rows = rig.host.session(|session| session.rows.clone());
     rows.push(row.clone());
     let (entered, reading) = tokio::sync::oneshot::channel();
