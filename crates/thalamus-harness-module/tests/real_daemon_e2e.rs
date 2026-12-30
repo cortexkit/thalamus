@@ -626,6 +626,9 @@ mod operator_confirm;
 #[path = "real_daemon_e2e/turn_event_fetch.rs"]
 mod turn_event_fetch;
 
+#[path = "real_daemon_e2e/damaged_store.rs"]
+mod damaged_store;
+
 #[cfg(unix)]
 #[path = "real_daemon_e2e/tool_call_restart.rs"]
 mod tool_call_restart;

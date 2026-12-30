@@ -13,10 +13,10 @@ use thalamus_harness_module::session_events::{Bodies, Notice};
 const READER: &str = "astrocyte";
 const UNLISTED: &str = "unlisted-test-module";
 
-fn seed_turn_event(data: &Path) -> Notice {
-    let path = data.join("cortexkit").join(MODULE_ID).join("store.db");
+/// What the daemon's HELLO_ACK says about the store at `path`.
+pub(super) fn store_ack(path: &Path) -> subc_protocol::ModuleHelloAckBody {
     scratch::create_private_dir_all(path.parent().unwrap()).unwrap();
-    let ack = subc_protocol::ModuleHelloAckBody {
+    subc_protocol::ModuleHelloAckBody {
         negotiated_ver: subc_protocol::PROTOCOL_VERSION,
         subc_ops: vec![],
         subc_capabilities: vec![],
@@ -33,7 +33,12 @@ fn seed_turn_event(data: &Path) -> Notice {
             })
             .unwrap(),
         ),
-    };
+    }
+}
+
+fn seed_turn_event(data: &Path) -> Notice {
+    let path = data.join("cortexkit").join(MODULE_ID).join("store.db");
+    let ack = store_ack(&path);
     let (store, ledger, _) = thalamus_harness_module::wire::open_ledger(&ack).unwrap();
     let now = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
