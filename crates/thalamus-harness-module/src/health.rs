@@ -280,7 +280,16 @@ impl Health {
         else {
             return;
         };
-        self.lease(lease_reason(store).await);
+        let damage = self
+            .runner
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .upgrade()
+            .map(|runner| runner.database_damage());
+        if damage.as_ref().is_some_and(|damage| damage.detected()) {
+            return;
+        }
+        self.lease(lease_reason(store, damage).await);
     }
     /// Record why the backup catalog could not be written, or `None` when it holds the
     /// pinned bytes.
@@ -534,7 +543,16 @@ impl Health {
             .filter(|age| *age >= bus::UNREACHABLE_AFTER_MS)
             .map(|_| "bus_unreachable".to_owned());
         use HarnessCause as Cause;
+        let store_damaged = runner
+            .as_ref()
+            .is_some_and(|runner| runner.database_damage().detected());
+        let runtime_damage = store_damaged.then(|| crate::runner::STORE_DAMAGED.to_owned());
         let (detail, summary, cause) = [
+            (
+                &runtime_damage,
+                crate::runner::STORE_DAMAGED,
+                Some(Cause::DatabaseDamaged),
+            ),
             // The store and lease stay unopened when settings are refused.
             (
                 &r.settings,
@@ -648,7 +666,8 @@ impl Health {
         })
         .unwrap_or_default();
         // Nothing here can go on without its database, and only a person can bring it back.
-        let damaged = r.preflight.is_some() && r.preflight_cause == Some(Cause::DatabaseDamaged);
+        let damaged = store_damaged
+            || (r.preflight.is_some() && r.preflight_cause == Some(Cause::DatabaseDamaged));
         let status = if damaged {
             HealthStatus::Failing
         } else if detail.is_some() {
@@ -662,7 +681,7 @@ impl Health {
         // Keep the retired scan_cache, bridge_handshake and observations fields in
         // the reply with their existing values for health readers.
         let mut metrics = json!({"reason":detail,"components":{
-            "store":component(&r.store),"lease":component(&r.lease),
+            "store":component(&runtime_damage.or_else(|| r.store.clone())),"lease":component(&r.lease),
             "settings":{"ready":r.settings.is_none(),"reason":r.settings,"warnings":r.settings_warnings},
             "migration":component(&r.migration),
             "preflight":component(&r.preflight),
@@ -820,7 +839,10 @@ fn billing_cause(fact: crate::runner::billing::BillingHealth) -> HarnessCause {
 }
 
 /// Why this process no longer holds `store`'s writer fence, or `None` while it does.
-async fn lease_reason(store: Arc<SqliteStore>) -> Option<String> {
+async fn lease_reason(
+    store: Arc<SqliteStore>,
+    damage: Option<crate::runner::store::DatabaseDamage>,
+) -> Option<String> {
     let held = store.epoch();
     let read = tokio::task::spawn_blocking(move || {
         store.with_read(|connection| {
@@ -839,6 +861,10 @@ async fn lease_reason(store: Arc<SqliteStore>) -> Option<String> {
                 [],
                 |row| row.get::<_, i64>(0),
             )
+        }).inspect_err(|error| {
+            if let Some(damage) = &damage {
+                damage.observe(error);
+            }
         })
     });
     match tokio::time::timeout(LEASE_CHECK_DEADLINE, read).await {

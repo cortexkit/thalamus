@@ -263,6 +263,8 @@ mod card_withdrawal;
 pub mod claude_paths;
 pub(crate) mod client_messages;
 pub(crate) mod closed_parts;
+mod damage;
+pub use damage::DatabaseDamage;
 pub mod dead_lines;
 pub(crate) mod deleted_calls;
 pub(crate) mod display_rules;
@@ -517,7 +519,7 @@ const LINE_CHANGED_FROM: &str = "SELECT MIN(ordinal) FROM (
 
 #[derive(Clone)]
 pub struct Store {
-    db: Arc<SqliteStore>,
+    db: damage::MainDatabase,
     pub cuts: crate::agent_data::cuts::Cuts,
     pub routing: Arc<std::sync::RwLock<Option<Arc<crate::routing::Relay>>>>,
     pub(super) budget_release_wake: Arc<tokio::sync::Notify>,
@@ -825,8 +827,28 @@ impl Tx<'_> {
     pub fn session<T: DeserializeOwned>(&self) -> rusqlite::Result<Option<T>> {
         let record = self
             .tx
-            .prepare_cached("SELECT record FROM harness_runner_session WHERE session_ref=?1")?
-            .query_row([self.session_ref], |r| r.get::<_, String>(0))
+            .prepare_cached(
+                "SELECT CASE WHEN json_extract(record,'$.answer_check') IS NULL
+                          AND json_extract(record,'$.plan_identity') IS NOT NULL
+                     THEN coalesce((SELECT json_set(record,'$.answer_check',
+                                                    json_extract(a.answer,'$.check'))
+                                    FROM harness_runner_request_answers a
+                                    WHERE a.session_ref=?1 AND a.route=?2 AND a.request_id=?3
+                                      AND a.plan_identity=json_extract(record,'$.plan_identity')
+                                      AND json_extract(a.answer,'$.generation')=coalesce(
+                                          json_extract(record,'$.baseline.applied_generation'),0)),
+                                   record)
+                     ELSE record END
+                 FROM harness_runner_session WHERE session_ref=?1",
+            )?
+            .query_row(
+                params![
+                    self.session_ref,
+                    request_answers::PLAN_CHECK_ROUTE,
+                    request_answers::PLAN_CHECK_ID
+                ],
+                |r| r.get::<_, String>(0),
+            )
             .optional()?;
         #[cfg(any(test, feature = "test-seams"))]
         if let Some(record) = &record {
@@ -960,6 +982,7 @@ impl Tx<'_> {
             crate::runner::store::retention_fence::activate(self.tx, self.session_ref)?;
         }
         let old = self.session::<Value>()?.unwrap_or(Value::Null);
+        self.keep_plan_check(&old, &next, now)?;
         if next["ended_reason"].is_null() && next["expired_at"].is_null() {
             if let Some(notes) = old.get("media_notes") {
                 next["media_notes"] = notes.clone();
@@ -1998,7 +2021,7 @@ impl Store {
         let imported = store.with_read(super::import::store::installed_refs)?;
         let opened = Self {
             cuts: crate::agent_data::cuts::Cuts::open(store.clone())?,
-            db: store,
+            db: damage::MainDatabase::new(store),
             content,
             high_water: None,
             signals: Arc::default(),
@@ -2808,6 +2831,10 @@ impl Store {
             store.write(&session_ref, |tx| tx.release_call_args(codec, batch))
         })
         .await?
+    }
+
+    pub(super) fn database_damage(&self) -> DatabaseDamage {
+        self.db.damage.clone()
     }
 
     /// Whether the store's single writer becomes free within `wait`. The check runs on a

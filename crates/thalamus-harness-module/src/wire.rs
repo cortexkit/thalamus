@@ -2354,9 +2354,7 @@ fn not_served(request: &Frame, why: &str) -> Result<Frame, Error> {
     if why != start_hold::STORE_DAMAGED {
         return error(request, "transient", why);
     }
-    let body = serde_json::json!({"code": "host_unavailable", "message": why,
-        "detail": {"host_error": "store_damaged"}});
-    reply(request, FrameType::Error, body)
+    refusal_frame(request, &crate::runner::Refusal::store_damaged())
 }
 
 pub(crate) async fn send(tx: &mpsc::Sender<Frame>, frame: Frame) -> Result<(), Error> {
@@ -3870,7 +3868,18 @@ async fn subscribe_stream(
         Some(serde_json::Value::String(from)) => from.clone(),
         _ => "live".to_owned(),
     };
-    let mut subscription = match runner.subscribe(&binding, &params).await {
+    let damage = runner.database_damage();
+    let result = if damage.detected() {
+        Err(crate::runner::Refusal::store_damaged())
+    } else {
+        let result = runner.subscribe(&binding, &params).await;
+        if damage.detected() {
+            Err(crate::runner::Refusal::store_damaged())
+        } else {
+            result
+        }
+    };
+    let mut subscription = match result {
         Ok(subscription) => subscription,
         Err(refusal) => {
             tracing::info!(target: "runner", caller = %caller, from = %from, code = %refusal.code,
@@ -3897,7 +3906,15 @@ async fn subscribe_stream(
     };
     loop {
         // Waits on the session's change signal; an idle stream does no work.
-        let events = match runner.next_events(&mut subscription).await {
+        let result = runner.next_events(&mut subscription).await;
+        if damage.detected() {
+            log.reason = "store_damaged";
+            if let Ok(ended) = refusal_frame(&frame, &crate::runner::Refusal::store_damaged()) {
+                let _ = send(&egress, ended).await;
+            }
+            return;
+        }
+        let events = match result {
             Ok(events) => events,
             Err(e) => {
                 let (reason, ended) = stream_end_frame(&frame, &e);

@@ -170,6 +170,69 @@ async fn head_backup_behind_yields_to_elsewhere_and_recovers() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn head_backup_wait_spans_two_restarts_unless_work_was_accepted() {
+    for accept_in_between in [false, true] {
+        let (mut f, binding, reference) = idle().await;
+        let key = &reference.r#ref;
+        let door = Arc::new(StandInDoor::uploading());
+        let origin = tokio::time::Instant::now();
+        let epoch = 5_000_000;
+        let driver_at = |f: &Fixture| {
+            let mut driver = drive(f, &door);
+            driver.anchor_backup_clock(origin, epoch);
+            driver
+        };
+        let mut driver = driver_at(&f);
+        driver.settle().await;
+        let healthy = head(&f, &binding).await;
+        let notification = f.runner.store.changes(key);
+        append(&f);
+        advance(30).await;
+        refuse(&door, "unavailable");
+        driver.round().await;
+        assert_eq!(head(&f, &binding).await, healthy);
+        assert!(!notification.has_changed().unwrap());
+
+        advance(14 * 60).await;
+        drop(driver);
+        f.restart();
+        let mut driver = driver_at(&f);
+        refuse(&door, "unavailable");
+        driver.round().await;
+        assert!(head(&f, &binding).await.get("backup").is_none());
+
+        if accept_in_between {
+            driver.settle().await;
+            append(&f);
+            advance(30).await;
+            refuse(&door, "unavailable");
+            driver.round().await;
+        }
+
+        advance(14 * 60).await;
+        drop(driver);
+        f.restart();
+        let mut driver = driver_at(&f);
+        refuse(&door, "unavailable");
+        driver.round().await;
+        let fresh = head(&f, &binding).await;
+        if accept_in_between {
+            assert!(
+                fresh.get("backup").is_none(),
+                "new work waited less than 15 minutes: {fresh}"
+            );
+        } else {
+            assert_eq!(
+                fresh["backup"]["state"], "behind",
+                "two restarts erased the wait: {fresh}"
+            );
+            assert_eq!(fresh["backup"]["since_ms"], epoch + 30_000);
+        }
+        unchanged_history(&healthy, &fresh);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn head_backup_permanent_stop_survives_runner_restart() {
     let (mut f, binding, _) = idle().await;
     let door = Arc::new(StandInDoor::uploading());

@@ -30,7 +30,8 @@ without an automatic retry (`stopped`), or Engram has taken none of its waiting 
 for 15 minutes (`behind`), in that order. The member is absent when there is nothing to
 report, including during a move or when the chat isn't backed up here. Its `since_ms`
 is the refusal time, or for `behind` the time the producer first saw waiting work since
-the last progress. The producer may see that work later than the oldest waiting change.
+the last progress, even across a restart. The producer may see that work later than the
+oldest waiting change.
 `causes`, when present, use the same refusal codes as health. Backup status changes move
 `updated_at`, not `history_version` or the message ordinals. They don't hold up sends or
 runs and aren't shown to the model.

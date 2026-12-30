@@ -173,7 +173,9 @@ pub(crate) mod stopped_reply;
 pub use stopped_reply::StoppedReply;
 #[cfg(any(test, feature = "test-seams"))]
 pub use stopped_reply::KEEPS_STOPPED_REPLIES;
+mod refusals;
 pub mod store;
+pub use refusals::STORE_DAMAGED;
 mod tag_read;
 mod temperature;
 pub use store::session_parts::Shared;
@@ -4029,6 +4031,10 @@ impl Runner {
         lock.lock(caller)
     }
 
+    pub fn database_damage(&self) -> store::DatabaseDamage {
+        self.store.database_damage()
+    }
+
     /// Serve one request. The reply is JSON text, so host message bodies pass through
     /// without being re-encoded.
     pub async fn dispatch(&self, binding: &Binding, body: &[u8]) -> Result<String, Refusal> {
@@ -4048,6 +4054,10 @@ impl Runner {
         body: &[u8],
         deadline: tokio::time::Instant,
     ) -> Result<String, Refusal> {
+        let damage = self.database_damage();
+        if damage.detected() {
+            return Err(Refusal::store_damaged());
+        }
         // Boxed, so the clock's wrapper holds a pointer and not the request's whole
         // future: a send's future is tens of kilobytes, and a debug build sets stack
         // aside for it again at every wrapper that holds it by value.
@@ -4055,6 +4065,9 @@ impl Runner {
             self.dispatch_with_notice(binding, body, deadline, false),
         ))
         .await;
+        if damage.detected() {
+            return Err(Refusal::store_damaged());
+        }
         answered.map_err(|mut refusal| {
             // The detail can hold the session's head.
             if let Some(detail) = &mut refusal.detail {
