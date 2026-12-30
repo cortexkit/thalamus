@@ -707,7 +707,7 @@ async fn routing_uses_the_live_chat_scope_or_a_temporary_personal_scope() {
     assert_eq!(rig.routing.lock().unwrap().scopes[0]["ref"], rig.session);
     let (ty, answer) = rig.daemon.ask(WINDOW, chat("personal.closed")).await;
     assert_eq!(ty, FrameType::Response, "{answer}");
-    assert!(rig.daemon.scopes.is_empty());
+    rig.daemon.scopes_end().await;
     entry(&rig.ask(&request).await);
     assert!(rig.routing.lock().unwrap().scopes[1]["ref"]
         .as_str()

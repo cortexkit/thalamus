@@ -318,7 +318,13 @@ async fn a_closed_chats_notice_waits_until_the_person_opens_it_again() {
     let (runner, reference) = (f.opened.runner.clone(), f.asked.reference.clone());
     f.opened.apps.person.closed(SESSION);
     runner.compaction_wrote(&reference);
-    runner.drain_compaction_notices(&reference).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while runner.notice_waits(&reference) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the notice is tried again and again");
     assert_eq!(f.mc.calls_to("compaction.notice").len(), told);
 
     let database = f._home.path().join("opencode.db");

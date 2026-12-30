@@ -360,7 +360,8 @@ async fn a_module_stop_ends_a_waiting_call_as_not_run() {
             let _settle = drain.on_draining(Notice {
                 reason: reason.clone(),
                 deadline: std::time::SystemTime::now() + Duration::from_secs(20),
-                accepting: true,
+                // With this word a restart is only announced, and calls go on.
+                accepting: reason == RouteCloseReason::DaemonShutdown,
             });
             let answer = execute.await.unwrap();
             assert_eq!(answer["result"]["code"], "call_not_run", "{answer}");

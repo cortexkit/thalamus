@@ -171,6 +171,31 @@ impl Daemon {
         .unwrap_or_else(|_| panic!("the module didn't answer: {calls:?}"))
     }
 
+    /// Serve the module until the last scope has ended. It asks Code Tools about commands
+    /// between the app's word and the end.
+    async fn scopes_end(&mut self) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !self.scopes.is_empty() {
+                let frame = read_frame(&mut self.control)
+                    .await
+                    .unwrap()
+                    .expect("module stopped before its scopes ended");
+                if frame.header.ty != FrameType::Request {
+                    continue;
+                }
+                if frame.header.channel == 0 {
+                    self.scope_request(frame).await;
+                } else {
+                    let body = serde_json::from_slice(&frame.body).unwrap();
+                    self.notices.push((frame.header.channel, body));
+                    self.app_requests.push_back(frame);
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("these scopes never ended: {:?}", self.scopes));
+    }
+
     async fn scope_request(&mut self, frame: Frame) {
         let body: Value = serde_json::from_slice(&frame.body).unwrap();
         let requested = match body["op"].as_str() {
@@ -620,7 +645,7 @@ async fn personal_double_open_keeps_one_session_scope_and_plan_and_one_window_ca
     assert_eq!(daemon.scopes, scopes);
     let (ty, answer) = daemon.ask(8, chat("personal.closed")).await;
     assert_eq!(ty, FrameType::Response, "{answer}");
-    assert!(daemon.scopes.is_empty());
+    daemon.scopes_end().await;
     drop(store);
     daemon.end().await;
 }
