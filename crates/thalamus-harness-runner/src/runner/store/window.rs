@@ -186,6 +186,35 @@ impl Tx<'_> {
             .query_row(params![self.session_ref, lineage], |row| read_u64(row, 0))
     }
 
+    /// Which of `names` are ids of the messages of history line `lineage`, each with its
+    /// ordinal. The messages before the line's window have their numbers only in the index,
+    /// which can also still hold numbers of messages that the line lost.
+    pub(crate) fn ordinals_on_line(
+        &self,
+        lineage: &str,
+        names: &[String],
+    ) -> rusqlite::Result<Vec<(String, u64)>> {
+        let first = self.window_first(lineage)?;
+        self.tx
+            .prepare_cached(
+                "SELECT i.mid,i.ordinal FROM json_each(?3) requested
+                 CROSS JOIN harness_runner_message_index i
+                 WHERE i.session_ref=?1 AND i.mid=requested.value AND (i.ordinal<?4 OR EXISTS(
+                     SELECT 1 FROM harness_runner_entry e
+                     WHERE e.session_ref=?1 AND e.lineage=?2 AND e.mid=i.mid))",
+            )?
+            .query_map(
+                params![
+                    self.session_ref,
+                    lineage,
+                    super::encode(&names)?,
+                    crate::sqlite_integer::sql_i64(first)?
+                ],
+                |row| Ok((row.get(0)?, read_u64(row, 1)?)),
+            )?
+            .collect()
+    }
+
     pub fn message_assignment(&self, mid: &str) -> rusqlite::Result<Option<Assigned>> {
         self.tx.prepare_cached("SELECT ordinal,written_at FROM harness_runner_message_index WHERE session_ref=?1 AND mid=?2")?.query_row(params![self.session_ref,mid], |r| Ok(Assigned { mid: mid.to_owned(), ordinal: read_u64(r, 0)?, written_at: read_u64(r, 1)? })).optional()
     }

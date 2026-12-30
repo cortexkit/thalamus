@@ -257,9 +257,22 @@ async fn pi_session_restart_parks_adopted_worker_after_late_tool_controls() {
 
 #[tokio::test]
 async fn pi_session_restart_adopts_a_busy_holder_and_reopens_from_the_record() {
+    adopts_a_busy_holder(false).await;
+}
+
+/// The chat of an agent, which `harness.host_start` made, is carried as any other.
+#[tokio::test]
+async fn pi_session_restart_adopts_the_busy_holder_of_an_agents_chat() {
+    adopts_a_busy_holder(true).await;
+}
+
+async fn adopts_a_busy_holder(head: bool) {
     let rig = SessionRig::new();
     let (first, pid, token) = rig.first_prompt().await;
     rig.journal_prompt(&first, false).await;
+    if head {
+        open_tests::made_by_host_start(&rig.fixture, &rig.runner, &rig.reference);
+    }
     let run = rig.status("first").await["run_id"].clone();
     assert_eq!(
         rig.runner

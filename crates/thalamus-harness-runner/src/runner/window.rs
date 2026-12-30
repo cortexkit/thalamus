@@ -463,6 +463,21 @@ impl Runner {
         Ok(entries)
     }
 
+    /// Which of `names` are ids under which the runner stored messages of `session_ref`'s
+    /// history, each with the message's ordinal. Looks up these ids alone.
+    pub fn stored_ordinals(
+        &self,
+        session_ref: &str,
+        names: &[String],
+    ) -> Result<Vec<(String, u64)>, crate::Error> {
+        Ok(self
+            .store
+            .snapshot(session_ref, |tx| match tx.session::<SessionRecord>()? {
+                Some(session) => tx.ordinals_on_line(&session.lineage, names),
+                None => Ok(Vec::new()),
+            })?)
+    }
+
     /// Up to `count` entries of `session_ref`'s current history line just before ordinal
     /// `before` (the newest ones when `None`), oldest first, read from the index alone: no
     /// message body is read. No entries for a session not recorded, or past the line's

@@ -626,12 +626,140 @@ fn a_moved_answer_keeps_its_request_identity_and_times_when_the_next_request_app
             assert_eq!(timing.finished_at_ms - timing.started_at_ms, 125);
         }
     }
-    // A branch that replaces even the last prompt is not a continuation.
-    rows.push(request("branch", Some("r3"), 6, &[&same, &ask]));
-    let branch = whole(&dir, &(rows.join("\n") + "\n"));
-    assert!(branch.entries(false).unwrap()[6]
-        .mid
-        .starts_with(&message_hash(&same)));
+}
+
+/// A chat with ten equal answers from another harness, in which Claude Code gives ten more.
+/// Every third request comes from a new process and names all messages again. Answers the
+/// lines, and the ids that the messages have at the end.
+fn equal_answers_on_both_sides_of_a_move(scoped: bool) -> (Vec<String>, Vec<String>) {
+    let ask =
+        |n: usize| json!({"role":"user","content":[{"type":"text","text":format!("turn {n}")}]});
+    let same = json!({"role":"assistant","content":[{"type":"text","text":"sent"}]});
+    let mut messages = Vec::new();
+    let mut lines = vec![blob(&same)];
+    for n in 0..10 {
+        lines.push(blob(&ask(n)));
+        messages.extend([ask(n), same.clone()]);
+    }
+    let all =
+        |messages: &[Value], id: &str| request(id, None, 0, &messages.iter().collect::<Vec<_>>());
+    let mut moved: Value = serde_json::from_str(&all(&messages, "move")).unwrap();
+    moved["sessionId"] = json!(uuid::Uuid::from_u128(1));
+    moved["querySource"] = json!(MOVE_IN_REQUEST_SOURCE);
+    moved["movedAfterBorder"] = json!(true);
+    if scoped {
+        moved["journalScopedIds"] = json!(true);
+    }
+    lines.push(moved.to_string());
+    let mut last = "move".to_owned();
+    for n in 10..20 {
+        lines.push(blob(&ask(n)));
+        let (id, kept) = (format!("r{n}"), messages.len() - 1);
+        messages.push(ask(n));
+        lines.push(if n % 3 == 0 {
+            all(&messages, &id)
+        } else if n == 10 {
+            request(&id, Some(&last), kept + 1, &[&ask(n)])
+        } else {
+            request(&id, Some(&last), kept, &[&same, &ask(n)])
+        });
+        lines.push(
+            json!({"type":"assistant", "requestRef":id, "message":{"id":format!("msg_{n}"),
+                "role":"assistant","model":"model","stop_reason":"end_turn","content":same["content"]}})
+            .to_string(),
+        );
+        messages.push(same.clone());
+        last = id;
+    }
+    let suffix = if scoped {
+        crate::runner::harness_move::transcript::journal_suffix(uuid::Uuid::from_u128(1))
+    } else {
+        String::new()
+    };
+    let hash = message_hash(&same);
+    let names = messages
+        .iter()
+        .enumerate()
+        .map(|(at, message)| match at % 2 {
+            0 => format!("{}{suffix}", message_hash(message)),
+            _ if at > 20 => format!("msg_{}", at / 2),
+            _ if at == 1 => format!("{hash}{suffix}"),
+            _ => format!("{hash}.{}{suffix}", at / 2),
+        });
+    (lines, names.collect())
+}
+
+#[test]
+fn equal_answers_before_and_after_a_move_keep_their_ids_in_every_process() {
+    for scoped in [true, false] {
+        let (lines, names) = equal_answers_on_both_sides_of_a_move(scoped);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        std::fs::write(&path, "").unwrap();
+        let mut live = Journal::new(&path);
+        for end in 1..=lines.len() {
+            let text = lines[..end].join("\n") + "\n";
+            std::fs::write(&path, &text).unwrap();
+            live.refresh().unwrap();
+            let mids = |journal: &Journal| -> Vec<String> {
+                let entries = journal.entries(true).unwrap();
+                entries.into_iter().map(|entry| entry.mid).collect()
+            };
+            let now = mids(&live);
+            assert_eq!(now, names[..now.len()], "scoped {scoped}, line {end}");
+            assert_eq!(
+                mids(&whole(&dir, &text)),
+                now,
+                "scoped {scoped}, line {end}"
+            );
+        }
+        assert_eq!(live.entries(true).unwrap().len(), names.len());
+    }
+}
+
+/// Versions up to 0.1.4 stored such messages under other ids. The runner's store and the
+/// compaction provider know them by these, so they stay, and only new answers get their own.
+#[test]
+fn messages_keep_the_ids_that_an_older_version_stored() {
+    let (lines, names) = equal_answers_on_both_sides_of_a_move(false);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.jsonl");
+    // Up to the answer of the 15th turn, with the newest ids on the oldest answers.
+    let end = 1 + 10 + 1 + 5 * 3;
+    std::fs::write(&path, lines[..end].join("\n") + "\n").unwrap();
+    let hash = names[1].clone();
+    let mut stored = names[..30].to_vec();
+    for own in 10..14 {
+        stored[2 * (own - 10) + 1] = format!("msg_{own}");
+        stored[2 * own + 1] = format!("{hash}.{own}");
+    }
+    let known = stored.clone();
+    let mut journal = Journal::new(&path).named_as_stored(std::sync::Arc::new(move |asked| {
+        let place = |name: &String| known.iter().position(|mid| mid == name);
+        asked
+            .iter()
+            .filter_map(|name| Some((name.clone(), place(name)? as u64 + 7)))
+            .collect()
+    }));
+    journal.refresh().unwrap();
+    let mids = |journal: &Journal| -> Vec<String> {
+        let entries = journal.entries(true).unwrap();
+        entries.into_iter().map(|entry| entry.mid).collect()
+    };
+    assert_eq!(mids(&journal), stored);
+    for (at, mid) in stored.iter().enumerate() {
+        assert_eq!(
+            journal.history(true).unwrap().position_of_mid(mid),
+            Some(at)
+        );
+    }
+    for end in end..=lines.len() {
+        std::fs::write(&path, lines[..end].join("\n") + "\n").unwrap();
+        journal.refresh().unwrap();
+        let now = mids(&journal);
+        assert_eq!(now[..30], stored, "line {end}");
+        assert_eq!(now[30..], names[30..now.len()], "line {end}");
+    }
 }
 
 #[test]

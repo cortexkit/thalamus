@@ -620,6 +620,20 @@ pub(crate) fn runner(f: &Fixture) -> Arc<Runner> {
     f.endpoint.runner.clone()
 }
 
+/// Record the chat `reference` as an agent's, which `harness.host_start` makes.
+#[cfg(any(unix, windows))]
+pub(crate) fn made_by_host_start(f: &Fixture, runner: &crate::runner::Runner, reference: &str) {
+    let mut session = runner.session(reference).unwrap().unwrap();
+    session.head = true;
+    let store = store(f);
+    let store = crate::runner::store::Store::open(store.clone())
+        .unwrap()
+        .with_high_water(crate::high_water::test_handle(&store));
+    store
+        .write(reference, |tx| tx.put_session(&session, runner.now()))
+        .unwrap();
+}
+
 pub(crate) fn store(f: &Fixture) -> Arc<cortexkit_store::SqliteStore> {
     f.store.clone()
 }

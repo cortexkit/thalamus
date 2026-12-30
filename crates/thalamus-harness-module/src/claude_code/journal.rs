@@ -363,6 +363,9 @@ impl Response {
 /// before each read of a session's file; `None` while no runner is attached.
 pub(crate) type ReadMarks = std::sync::Arc<dyn Fn() -> Option<DispatchMark> + Send + Sync>;
 
+/// Which of some ids the runner has stored messages under, each with the message's ordinal.
+pub(crate) type StoredNames = std::sync::Arc<dyn Fn(&[String]) -> Vec<(String, u64)> + Send + Sync>;
+
 /// The most reads a journal keeps marks for while their rows wait to be handed over; past
 /// it, the newest reads are merged.
 const UNHANDED_READS: usize = 64;
@@ -389,6 +392,8 @@ pub struct Journal {
     /// The messages, answers, calls, requests and prompts of the file.
     index: Index,
     unlinked_blobs: std::collections::HashSet<Hash>,
+    /// Asked once, after the file's first read ([`Self::named_as_stored`]).
+    stored_names: Option<StoredNames>,
     logged_unlinked: std::sync::Mutex<std::collections::HashSet<(Hash, usize)>>,
     run: Option<OpenRun>,
     /// The user rows since the newest answer, kept open across request records. A request
@@ -912,6 +917,7 @@ impl Journal {
             unhanded: Vec::new(),
             index: Index::default(),
             unlinked_blobs: Default::default(),
+            stored_names: None,
             logged_unlinked: Default::default(),
             run: None,
             carried: None,
@@ -946,6 +952,13 @@ impl Journal {
         self
     }
 
+    /// This journal, keeping the ids under which the runner stored the messages, as
+    /// `names` answers ([`Self::adopt_stored_names`]).
+    pub(crate) fn named_as_stored(mut self, names: StoredNames) -> Self {
+        self.stored_names = Some(names);
+        self
+    }
+
     /// Read the lines appended since the last refresh. A line still being written (no
     /// newline yet) waits for the next refresh. Answers whether any line was read. A
     /// missing file is a session that hasn't written anything yet.
@@ -957,6 +970,7 @@ impl Journal {
     pub fn refresh(&mut self) -> Result<bool, JournalError> {
         let mark = self.marks.as_ref().and_then(|marks| marks());
         let read = self.read_appended();
+        self.adopt_stored_names();
         // A read that failed may have read some rows before it did.
         if let Some(mark) = mark.filter(|_| !matches!(read, Ok(false))) {
             self.unhanded.push((self.read_to, mark));
@@ -1162,7 +1176,8 @@ impl Journal {
         {
             self.translated_segment = true;
         }
-        if entry["querySource"] == MOVE_IN_REQUEST_SOURCE && entry["movedAfterBorder"] == true {
+        let moved_in = entry["querySource"] == MOVE_IN_REQUEST_SOURCE;
+        if moved_in && entry["movedAfterBorder"] == true {
             self.moved_after_border = true;
             if entry["journalScopedIds"] == true {
                 let Ok(session) = serde_json::from_value(entry["sessionId"].clone()) else {
@@ -1286,9 +1301,251 @@ impl Journal {
                     }
                 }
             }
+            if moved_in {
+                self.note_moved();
+            }
+            self.place_reply();
             return;
         }
-        self.update_open_index(kept, id, appended);
+        self.update_open_index(kept, id);
+        if moved_in {
+            self.note_moved();
+        }
+        self.place_reply();
+    }
+
+    /// The newest request's messages came with the chat from another harness: none of them is
+    /// an answer that this file holds rows of, even when a later answer says the same.
+    fn note_moved(&mut self) {
+        let Ok(path) = &self.latest else { return };
+        let mut counts = HashMap::<MessageKey, usize>::new();
+        for hash in self.shown(path, self.boundaries.len()) {
+            let Some(key) = self.index.find(&hash) else {
+                continue;
+            };
+            let message = self.index.message_at(key);
+            if message.is_none_or(|message| message.role == "assistant") {
+                *counts.entry(key).or_insert_with(|| self.settled_count(key)) += 1;
+            }
+        }
+        for (key, count) in counts {
+            self.index.set_moved(key, count);
+        }
+    }
+
+    /// The newest request's answer takes the place after that request's messages. Its body can
+    /// be one that others have, so its provider id is kept with that place. It can't be found
+    /// again later: when a new process sends all messages, its request has only their bodies,
+    /// and nothing says which answer each of them is.
+    fn place_reply(&mut self) {
+        if !self.segment_open || self.latest.is_err() {
+            return;
+        }
+        let Some((key, mid)) = self
+            .latest_request()
+            .and_then(|request| Some((self.index.reply(request)?, self.index.reply_mid(request)?)))
+        else {
+            return;
+        };
+        let open = self.open_mids_of(key);
+        // An id that a message of the history has already can't name another.
+        if self.names_a_message(mid) {
+            return;
+        }
+        let occurrence = self.settled_count(key) + open.len();
+        if occurrence == 0 && self.index.given(key, 0).is_none() {
+            let mut answers = self.index.answers_of(self.index.hash(key));
+            let only = answers.next() == Some(self.index.mid_text(mid).as_ref());
+            if only && answers.next().is_none() {
+                // Its body alone names it for now, as nearly every answer.
+                return;
+            }
+        }
+        // The first of them had no namesake until now, so its id isn't kept yet.
+        if occurrence > 0 && self.index.moved(key) == 0 && self.index.given(key, 0).is_none() {
+            let settled = self.settled_places(key).first().and_then(|at| {
+                let settled = self.settled.as_ref().ok()?;
+                Some(settled[*at as usize].mid)
+            });
+            if let Some(first) = settled.or(open.first().copied()) {
+                self.index.give(key, 0, first);
+            }
+        }
+        self.index.give(key, occurrence, mid);
+    }
+
+    /// The ids of the newest request's messages with body `key`.
+    fn open_mids_of(&self, key: MessageKey) -> Vec<Mid> {
+        #[cfg(test)]
+        if self.whole_path {
+            let hash = self.index.hash(key);
+            let shown = self.shown(self.latest.as_deref().unwrap_or(&[]), self.boundaries.len());
+            let same = shown.iter().zip(&self.latest_mids);
+            return same
+                .filter(|(other, _)| *other == hash)
+                .filter_map(|(_, mid)| self.index.find_mid(mid))
+                .collect();
+        }
+        let places = self.open_index.positions(key).iter();
+        places
+            .map(|at| self.open_index.entries[*at as usize].mid)
+            .collect()
+    }
+
+    fn names_a_message(&self, mid: Mid) -> bool {
+        #[cfg(test)]
+        if self.whole_path {
+            let mid = self.index.mid_text(mid);
+            return self.latest_mids.iter().any(|other| **other == *mid)
+                || self
+                    .settled_index
+                    .at
+                    .contains_key(&self.index.find_mid(&mid).unwrap());
+        }
+        self.open_index.by_mid.contains_key(&mid) || self.settled_index.at.contains_key(&mid)
+    }
+
+    /// Keep the ids under which the runner stored messages that their body can't tell apart.
+    /// Versions up to 0.1.4 named such a message by counting: when a process went on with a
+    /// chat that came from another harness, the first of the older messages took the id of the
+    /// first own answer that said the same. The compaction provider's marks hang on the ids, so a
+    /// message keeps the one it has, whatever this version would call it.
+    ///
+    /// Only the ids that messages with a repeated body can have are looked up.
+    fn adopt_stored_names(&mut self) {
+        if self.read_to == 0 || self.settled.is_err() || self.latest.is_err() {
+            return;
+        }
+        let Some(stored) = self.stored_names.take() else {
+            return;
+        };
+        let reply = self
+            .latest_request()
+            .filter(|_| self.segment_open)
+            .and_then(|request| self.index.reply(request));
+        let repeated: Vec<(MessageKey, usize)> = self
+            .index
+            .answered()
+            .filter_map(|(key, answers)| {
+                let count = self.settled_count(key)
+                    + self.open_index.positions(key).len()
+                    + usize::from(reply == Some(key));
+                let alone = count == 1 && answers == 1 && self.index.moved(key) == 0;
+                (count > 0 && !alone).then_some((key, count))
+            })
+            .collect();
+        let mut of = HashMap::<String, usize>::new();
+        for (at, (key, count)) in repeated.iter().enumerate() {
+            let hash = self.index.hash(*key);
+            let own = self.index.answers_of(hash).map(str::to_owned);
+            let counted = (0..*count).map(|before| self.index.repeat_id(hash, before));
+            of.extend(own.chain(counted).map(|name| (name, at)));
+        }
+        if of.is_empty() {
+            return;
+        }
+        let names: Vec<String> = of.keys().cloned().collect();
+        let mut found = vec![Vec::new(); repeated.len()];
+        for (name, ordinal) in stored(&names) {
+            if let Some(at) = of.get(&name) {
+                found[*at].push((ordinal, name));
+            }
+        }
+        let mut renamed = false;
+        for ((key, count), mut names) in repeated.into_iter().zip(found) {
+            names.sort_unstable();
+            // The stored messages are the history's first ones, in the same order.
+            if names.is_empty() || names.len() > count {
+                continue;
+            }
+            let mids: Option<Vec<Mid>> = names
+                .iter()
+                .map(|(_, name)| self.index.find_mid(name))
+                .collect();
+            renamed |= mids.is_some_and(|mids| self.rename_repeats(key, count, mids));
+        }
+        if renamed {
+            self.reindex_open_ids();
+        }
+    }
+
+    /// Give the first of the `count` messages with body `key` the ids `mids`; one after them
+    /// whose id is among these is named by its body. Whether any id changed.
+    fn rename_repeats(&mut self, key: MessageKey, count: usize, mut mids: Vec<Mid>) -> bool {
+        for occurrence in mids.len()..count {
+            let now = self
+                .repeat_place(key, occurrence)
+                .map(|entry| entry.mid)
+                .or_else(|| self.index.reply_mid(self.latest_request()?));
+            let Some(now) = now else { return false };
+            let counted = Index::kept(key, occurrence, None).mid;
+            let mid = if mids.contains(&now) { counted } else { now };
+            if mids.contains(&mid) {
+                return false;
+            }
+            mids.push(mid);
+        }
+        let mut changed = Vec::new();
+        for (occurrence, mid) in mids.into_iter().enumerate() {
+            let before = self.repeat_place(key, occurrence).map(|entry| entry.mid);
+            if before != Some(mid) {
+                changed.push((occurrence, before, mid));
+            }
+            self.index.give(key, occurrence, mid);
+        }
+        let settled = self.settled_count(key);
+        for (occurrence, before, _) in &changed {
+            if let (true, Some(before)) = (*occurrence < settled, before) {
+                self.settled_index.at.remove(before);
+            }
+        }
+        for (occurrence, _, mid) in &changed {
+            if let Some(place) = self.settled_places(key).get(*occurrence).copied() {
+                self.settled_index.at.insert(*mid, place);
+                if let Ok(settled) = &mut self.settled {
+                    settled[place as usize].mid = *mid;
+                }
+            } else if let Some(place) = self
+                .open_index
+                .positions(key)
+                .get(occurrence - settled)
+                .copied()
+            {
+                self.open_index.entries[place as usize].mid = *mid;
+            }
+        }
+        !changed.is_empty()
+    }
+
+    /// The history's message with body `key` that `occurrence` of the same come before; `None`
+    /// for the newest request's answer.
+    fn repeat_place(&self, key: MessageKey, occurrence: usize) -> Option<Kept> {
+        let settled = self.settled_places(key);
+        match settled.get(occurrence) {
+            Some(at) => Some(self.settled.as_ref().ok()?[*at as usize]),
+            None => {
+                let open = self.open_index.positions(key);
+                let at = open.get(occurrence - settled.len())?;
+                Some(self.open_index.entries[*at as usize])
+            }
+        }
+    }
+
+    fn reindex_open_ids(&mut self) {
+        self.open_index.by_mid = HashMap::new();
+        for at in 0..self.open_index.entries.len() {
+            let mid = self.open_index.entries[at].mid;
+            push_position(&mut self.open_index.by_mid, mid, at);
+        }
+        #[cfg(test)]
+        {
+            self.latest_mids = self
+                .open_index
+                .entries
+                .iter()
+                .map(|entry| self.index.mid_text(entry.mid).into_owned())
+                .collect();
+        }
     }
 
     fn update_open_index(&mut self, keep: usize, id: &str, appended: Option<(MessageKey, Mid)>) {
@@ -1655,6 +1912,9 @@ impl Journal {
             });
             if let Some(request) = request {
                 self.index.set_reply(&request, &hash);
+                if self.latest_request() == Some(&request) {
+                    self.place_reply();
+                }
                 if self.index.request_at(&request).is_none() {
                     self.unjournalled
                         .entry(request)
@@ -1704,10 +1964,17 @@ impl Journal {
         total: usize,
         exclude: Option<&str>,
     ) -> Option<Mid> {
+        if let Some(mid) = self.index.given(key, occurrence) {
+            return Some(mid);
+        }
         if !self.unlinked_blobs.is_empty() && self.unlinked_blobs.contains(self.index.hash(key)) {
             return None;
         }
-        self.index.answer_at(key, occurrence, total, exclude)
+        let moved = self.index.moved(key);
+        let own = occurrence.checked_sub(moved)?;
+        self.index
+            .answer_at(key, own, total - moved, exclude)
+            .filter(|mid| !self.index.given_within(key, *mid))
     }
 
     /// A compaction boundary was read: the history the journal names so far (the newest
@@ -2118,7 +2385,8 @@ impl Journal {
                 let n = self.settled_count(key) + self.open_index.positions(key).len();
                 #[cfg(test)]
                 self.work.named(1);
-                Some(Index::kept(key, n, self.index.reply_mid(request)))
+                let mid = self.index.given(key, n);
+                Some(Index::kept(key, n, mid.or(self.index.reply_mid(request))))
             })
             .flatten();
         Ok((std::borrow::Cow::Borrowed(&self.open_index.entries), reply))

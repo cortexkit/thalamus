@@ -171,7 +171,12 @@ impl Journal {
             .zip(mids_of(path, &self.index.journal_suffix))
             .map(|(hash, fallback)| {
                 let occurrence = seen.entry(*hash).or_default();
-                let mid = if self.unlinked_blobs.contains(hash) {
+                let key = self.index.find(hash);
+                let moved = key.map_or(0, |key| self.index.moved(key));
+                let given = key.and_then(|key| self.index.given(key, *occurrence));
+                let mid = if let Some(mid) = given {
+                    self.index.mid_text(mid).into_owned()
+                } else if self.unlinked_blobs.contains(hash) || *occurrence < moved {
                     fallback
                 } else {
                     let ids = candidates.entry(*hash).or_insert_with(|| {
@@ -180,10 +185,15 @@ impl Journal {
                             .filter(|mid| Some(*mid) != exclude)
                             .collect()
                     });
-                    if ids.len() > totals[hash] {
+                    if ids.len() > totals[hash] - moved {
                         fallback
                     } else {
-                        ids.get(*occurrence)
+                        ids.get(*occurrence - moved)
+                            .filter(|mid| {
+                                let mid = self.index.find_mid(mid);
+                                !key.zip(mid)
+                                    .is_some_and(|(key, mid)| self.index.given_within(key, mid))
+                            })
                             .map(|mid| (*mid).to_owned())
                             .unwrap_or(fallback)
                     }

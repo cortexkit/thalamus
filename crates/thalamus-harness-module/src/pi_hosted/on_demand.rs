@@ -321,6 +321,8 @@ impl Generation {
     /// process still there. The task checks again before requesting the stop.
     pub(crate) fn refuse(&self, reason: &str) {
         if reason != crate::pi_head::RECOVERING && self.holder.get().is_some_and(holder_live) {
+            tracing::warn!(target: "pi_hosted", session = %self.request.launch.session_ref, %reason,
+                "a Pi's attach was refused; the Pi is stopped");
             self.retire(reason, true);
         }
     }
@@ -1525,6 +1527,8 @@ impl Supervisor {
         };
         if let Some(attached) = &attached {
             if attached.ended().is_none() && (!refusal || holder_live(&attached.record)) {
+                tracing::info!(target: "pi_hosted", session = %generation.request.launch.session_ref,
+                    %reason, "stopping a session's Pi");
                 if let Err(why) = attached.stop(&reason).await {
                     tracing::warn!(target: "pi_hosted", key = %generation.request.key, %why,
                         "the on-demand Pi holder did not take the stop");

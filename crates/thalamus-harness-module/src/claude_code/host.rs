@@ -1248,6 +1248,24 @@ impl ClaudeCodeHost {
         Arc::new(move || me.upgrade()?.runner().map(|runner| runner.dispatch_mark()))
     }
 
+    /// The ids under which the attached runner stored messages of `session_ref`, asked by its
+    /// journal after the first read ([`Journal::named_as_stored`]).
+    fn stored_names(&self, session_ref: &str) -> super::journal::StoredNames {
+        let (me, session_ref) = (self.me.clone(), session_ref.to_owned());
+        Arc::new(move |names| {
+            let Some(runner) = me.upgrade().and_then(|me| me.runner()) else {
+                return Vec::new();
+            };
+            runner
+                .stored_ordinals(&session_ref, names)
+                .unwrap_or_else(|error| {
+                    tracing::warn!(target: "claude_code", session = %session_ref, %error,
+                    "the stored ids of repeated messages couldn't be read");
+                    Vec::new()
+                })
+        })
+    }
+
     /// Stop every tool call of `session` still out, as a cancel of its run or an
     /// interrupting send asks ([`super::mcp::ModuleLane::stop_calls`]).
     async fn stop_calls(&self, session: &Session) {

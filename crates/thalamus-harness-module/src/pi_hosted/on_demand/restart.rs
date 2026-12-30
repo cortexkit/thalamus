@@ -439,6 +439,8 @@ impl Supervisor {
         attached: &Attached,
         reason: &'static str,
     ) -> Result<&'static str, String> {
+        tracing::info!(target: "pi_hosted", holder = %attached.record.host_id, %reason,
+            "stopping a held Pi at the module's start");
         if !supervise::stop_held(attached, reason, &self.settings.secrets).await {
             return Err("the stopped holder and its processes are not proven gone".into());
         }

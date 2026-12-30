@@ -445,6 +445,13 @@ pub(super) struct Index {
     /// The assistant run answering each request: its newest prefix, and its provider id.
     replies: HashMap<Number, Number>,
     reply_ids: HashMap<Number, Number>,
+    /// The ids of messages that their body alone can't tell apart, by the body and how many of
+    /// the same come before it in the history ([`Self::give`]), and the place of each
+    /// provider id among them.
+    given: HashMap<(Number, u32), Mid>,
+    given_to: HashMap<Number, (Number, u32)>,
+    /// How many of the history's messages with a body came with the chat from another harness.
+    moved: HashMap<Number, u32>,
     prompts: HashMap<Number, Prompt>,
 }
 
@@ -758,6 +765,50 @@ impl Index {
         let skipped = excluded.is_some_and(|at| at <= occurrence);
         list.get(occurrence + usize::from(skipped))
             .map(|name| Mid(*name, STORED))
+    }
+
+    /// The message `key` that `occurrence` of the same come before is `mid` from now on, whatever
+    /// the file says later. An id names one place: the one it was given last.
+    pub(super) fn give(&mut self, key: MessageKey, occurrence: usize, mid: Mid) {
+        let here = (key.0, number(occurrence));
+        if mid.1 == STORED {
+            if let Some(before) = self.given_to.insert(mid.0, here).filter(|it| *it != here) {
+                self.given.remove(&before);
+            }
+        }
+        if let Some(before) = self.given.insert(here, mid).filter(|it| *it != mid) {
+            if self.given_to.get(&before.0) == Some(&here) {
+                self.given_to.remove(&before.0);
+            }
+        }
+    }
+
+    /// The id that message `key` with `occurrence` of the same before it was given.
+    pub(super) fn given(&self, key: MessageKey, occurrence: usize) -> Option<Mid> {
+        self.given.get(&(key.0, number(occurrence))).copied()
+    }
+
+    /// Whether `mid` was given to a message with body `key`.
+    pub(super) fn given_within(&self, key: MessageKey, mid: Mid) -> bool {
+        let place = self.given_to.get(&mid.0).filter(|_| mid.1 == STORED);
+        place.is_some_and(|(body, _)| *body == key.0)
+    }
+
+    pub(super) fn set_moved(&mut self, key: MessageKey, count: usize) {
+        self.moved.insert(key.0, number(count));
+    }
+
+    /// How many messages with body `key` came with the chat from another harness.
+    pub(super) fn moved(&self, key: MessageKey) -> usize {
+        self.moved.get(&key.0).map_or(0, |count| *count as usize)
+    }
+
+    /// The bodies some answer has, with how many answers have each.
+    pub(super) fn answered(&self) -> impl Iterator<Item = (MessageKey, usize)> + '_ {
+        self.records.iter().enumerate().filter_map(|(at, record)| {
+            let answers = self.groups.list(&record.answers).len();
+            (answers > 0).then_some((MessageKey(number(at)), answers))
+        })
     }
 
     fn answer_named(&self, mid: &str) -> Option<&Answer> {

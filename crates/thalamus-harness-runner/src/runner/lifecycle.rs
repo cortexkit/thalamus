@@ -98,7 +98,6 @@ impl Runner {
                 return Ok(false);
             };
             if record.key != key
-                || record.head
                 || record.parked
                 || record.ended_reason.is_some()
                 || record.expired_at.is_some()

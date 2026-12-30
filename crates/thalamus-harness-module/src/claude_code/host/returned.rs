@@ -104,6 +104,7 @@ impl ClaudeCodeHost {
                             .is_some_and(|runner| runner.resume_after_restart()),
                     )
                     .leaving_out(left_out)
+                    .named_as_stored(self.stored_names(&launch.session_ref))
                     .noting_reads(self.read_marks()),
             )),
             handed: Mutex::new(None),
