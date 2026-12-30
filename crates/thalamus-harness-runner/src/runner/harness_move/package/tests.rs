@@ -1074,9 +1074,10 @@ async fn a_send_delivered_with_a_result_keeps_all_its_members() {
         chat.runner
             .store
             .write(&chat.reference, |tx| {
+                let key = json!(["sample-module", "sample-ride"]).to_string();
                 tx.put_send(
-                    "sample-ride",
-                    &json!({"send_id":"sample-ride","lineage":lineage,"fields":{},
+                    &key,
+                    &json!({"send_id":key,"lineage":lineage,"fields":{},
                         "delivery":"tool_result","run_id":"fixture-run",
                         "delivery_id":"sample-delivery","state":"accepted","first":false,
                         "accepted_at":1005,

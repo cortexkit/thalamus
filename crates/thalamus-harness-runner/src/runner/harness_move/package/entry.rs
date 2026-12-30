@@ -11,6 +11,7 @@ use crate::neutral::antigravity::reader_tool_name;
 use crate::runner::closed::{message_refusal, InUse};
 use crate::runner::host::{ANTIGRAVITY, CLAUDE_CODE, OPENCODE2};
 use crate::runner::move_hosts::MoveHosts;
+use crate::runner::notices::caller_send_id;
 use crate::runner::Refusal;
 use cortexkit_role_compaction::part::{self as neutral, AttachmentItem, FileMedia, PartBody};
 use cortexkit_role_compaction::read::Role as NeutralRole;
@@ -195,7 +196,9 @@ fn tool(tool: &neutral::ToolPart, id: String, name: &str) -> Result<ToolPart, &'
             .ok_or("a send delivered with a tool result has no text")?;
         let mut delivered = Delivered::new(sent.sender.clone(), text.to_string());
         delivered.template = sent.template.clone();
-        delivered.send_id = sent.send_id.clone();
+        // The runner's own key has the sender in it. The notice beside the result names the send
+        // as its sender did, and a reader that finds two names shows the note twice.
+        delivered.send_id = sent.send_id.as_deref().map(caller_send_id);
         delivered.forms = match &sent.forms {
             Some(forms) => {
                 let forms = serde_json::to_value(forms).and_then(serde_json::from_value);
