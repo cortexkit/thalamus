@@ -470,12 +470,11 @@ impl Runner {
         session_ref: &str,
         names: &[String],
     ) -> Result<Vec<(String, u64)>, crate::Error> {
-        Ok(self
-            .store
+        self.store
             .snapshot(session_ref, |tx| match tx.session::<SessionRecord>()? {
                 Some(session) => tx.ordinals_on_line(&session.lineage, names),
                 None => Ok(Vec::new()),
-            })?)
+            })
     }
 
     /// Up to `count` entries of `session_ref`'s current history line just before ordinal
