@@ -4,7 +4,7 @@ use serde_json::json;
 use thalamus_holder::record::HolderRecord;
 
 fn fixture() -> (tempfile::TempDir, HolderRecord, Compat) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::tests::module_data_dir();
     let identity = thalamus_harness::process_identity::read_identity(std::process::id())
         .unwrap()
         .unwrap();
