@@ -6,6 +6,7 @@ use super::{
 use crate::sqlite_integer::read_u64;
 use cortexkit_role_llm_runner::answer_check::{AnswerCheck, HOST_CODE};
 use cortexkit_role_llm_runner::capabilities::ANSWER_CHECK;
+use cortexkit_role_llm_runner::finish::Finish;
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -727,6 +728,14 @@ impl Runner {
             if tx.fork_of_child(&session.session)?.is_some()
                 || tx.has_open_calls(&run.run_id)?
                 || tx.has_unsettled_answer_calls(session, run)?
+            {
+                return Ok(None);
+            }
+            // The model didn't end by itself when its reply was cut, filtered or failed. Any
+            // other reason, also an unknown one, is its own end.
+            let facts = tx.run_facts(&run.lineage, &run.run_id)?;
+            if let Some(Finish::Length | Finish::ContentFilter | Finish::Error) =
+                facts.and_then(|facts| super::read::normalized_finish(session, &facts))
             {
                 return Ok(None);
             }

@@ -234,6 +234,33 @@ fn record_answer_call(
 }
 
 #[tokio::test]
+async fn answer_check_only_an_end_of_the_models_own_is_reminded() {
+    TEST_DECLARATION
+        .scope(true, async {
+            for (finish, reminded) in [
+                ("stop", true),
+                ("a-later-reason", true),
+                ("length", false),
+                ("content-filter", false),
+                ("error", false),
+            ] {
+                let f = fixture_for(host::OPENCODE2);
+                let (reference, run) = start(&f, &owner(), "say").await;
+                f.host
+                    .push(json!({"id": "note", "type": "assistant", "finish": finish,
+                    "time": {"created": 100, "completed": 101},
+                    "content": [{"type": "text", "text": "A note, no answer"}]}));
+                f.host.stop_turn(&f.host.only());
+                f.observe(&reference).await;
+                let run = stored_run(&f, &reference, &run);
+                assert_eq!(run.reminded.is_some(), reminded, "{finish}");
+                assert_eq!(run.state == "completed", !reminded, "{finish}");
+            }
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn answer_check_a_successful_tool_with_closing_text_needs_no_reminder() {
     TEST_DECLARATION
         .scope(true, async {
