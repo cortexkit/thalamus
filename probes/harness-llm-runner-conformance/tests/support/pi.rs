@@ -298,8 +298,11 @@ pub(super) fn imported_source_key(
     arguments: &Value,
 ) -> Result<Option<String>, HarnessError> {
     // Mark a call as imported only if the assistant entry and its result prove
-    // which local key to replace with the previous runner's key.
-    Ok(read_tool_output(root, name, arguments, Some(call_id))?.map(|(_, _, key, _)| key))
+    // which local key to replace with the previous runner's key. That key starts with Pi's
+    // own id for the session, but the session's record names its imported calls by the
+    // name that the runner gave the session.
+    let output = read_tool_output(root, name, arguments, Some(call_id))?;
+    Ok(output.and_then(|(_, _, key, _)| Some(format!("{name}/{}", key.split_once('/')?.1))))
 }
 
 type StoredOutput = (String, u32, String, String);
