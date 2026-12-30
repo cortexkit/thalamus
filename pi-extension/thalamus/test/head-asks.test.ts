@@ -102,10 +102,14 @@ const answerOf = (plan: object, more: object = {}) => ({ generation: 1, view_ver
 
 function session() {
   const asks = createAsks();
+  const asked: { held?: StepHeld }[] = [];
   let answer: unknown;
   const step = createStep(fake<StepOptions>({ helpers: { toMessages }, clean: async () => (text: string) => text,
     asks, session: "s", connection: {
-      step: async (body: { held?: StepHeld }) => answering(answer, body),
+      step: async (body: { held?: StepHeld }) => {
+        asked.push(body);
+        return answering(answer, body);
+      },
       stepRefused: async () => ({}), stepRendered: async () => ({}),
       available: async () => {}, inOutage: () => false, outageRecovery: () => ({ count: 0, elapsedMs: 0 }),
     } }));
@@ -115,7 +119,7 @@ function session() {
     await step.render(fake({}), manager(entries), timing, M);
     return timing.asked;
   };
-  return { asks, request };
+  return { asks, asked, request };
 }
 
 const first = [message("a", null, "user", "one"), message("b", "a", "assistant", "two")];
@@ -132,6 +136,19 @@ test("a step reports whether its request had to ask", async () => {
   const after = await request(looped, answerOf(loopedPlan));
   assert.equal(after?.must, undefined);
   assert.ok((after?.bytes ?? 0) > 0);
+});
+
+// The module answers in full when it lists more replies than the extension knows: the request
+// could hold one that a person stopped a moment ago.
+test("a request says how many of the replies that no request carries it knows", async () => {
+  const { asked, request } = session();
+  await request(first, answerOf(firstPlan, { excluded_message_ids: ["x", "y"] }));
+  await request([...first, message("c", "b", "user", "three")], answerOf(planOf("c", 3, ...firstPlan.items, entry("c", part("0", 3)))));
+  assert.equal(asked[1]?.held?.left_out, 2);
+  await request([...first, message("c", "b", "user", "three"), message("d", "c", "user", "four")],
+    answerOf(planOf("d", 4, ...firstPlan.items, entry("c", part("0", 3)), entry("d", part("0", 4)))));
+  assert.ok(asked[2]?.held);
+  assert.equal(asked[2].held.left_out, undefined);
 });
 
 

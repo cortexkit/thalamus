@@ -14,6 +14,7 @@ import type {
 import { DELIVERY_KEY, createClient, createThalamus, registryKey, restartTriggersOf, setupWith, toolResult } from "../index.ts";
 import type { RoutingAccessor } from "../routing.ts";
 import { installRouting } from "../routing.ts";
+import type { Held } from "../stitch.ts";
 import type { ModuleCall } from "../wire.ts";
 import { TRUST_ENV, TRUST_ID_ENV } from "../catalog-trust.ts";
 import { fake, offeredEvent } from "./fakes.ts";
@@ -707,6 +708,15 @@ test("a request leaves out the messages a restart left behind, while the module 
   const step = endpoint.calls.filter((call) => call.path === "/oc2/surface").at(-1)?.body;
   assert.equal(step?.newest, "msg_steer");
   assert.deepEqual(step?.restart_triggers, ["msg_r"]);
+  // A request that can be joined to the last one says how many of them it knows, so that the
+  // module can tell a new one.
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  ctx.rows.push({ id: "msg_more", type: "user", text: "more" });
+  await thalamus.context(ctx, request({ sessionID: "ses_1", tools: { board: {} }, messages: [...messages(),
+    { id: "msg_steer", role: "user", content: [{ type: "text", text: "steer" }] },
+    { id: "msg_more", role: "user", content: [{ type: "text", text: "more" }] }] }));
+  const joined = endpoint.calls.filter((call) => call.path === "/oc2/surface").at(-1)?.body.held;
+  assert.equal((joined as Held | undefined)?.left_out, 2);
   // Once the module lists none, the session's requests carry every message again.
   listed = [];
   const later = request({ sessionID: "ses_1", tools: { board: {} }, messages: messages() });

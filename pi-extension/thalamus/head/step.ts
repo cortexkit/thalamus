@@ -713,7 +713,7 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
       if (typeof model === "string" && model) request.model = model;
       if (selected) request.selected = selected;
       if (restart !== undefined) request.restart_trigger = restart;
-      else if (!("not" in prepared)) request.held = prepared.held;
+      else if (!("not" in prepared)) request.held = excluded.size > 0 ? { ...prepared.held, left_out: excluded.size } : prepared.held;
       const answer = await bounded(connection.step(request, Math.max(1, limit.at - now())), limit);
       if (gathered) gathered.answer = answer;
       // Pi goes on to the auth plugin, which gets no account for the request.

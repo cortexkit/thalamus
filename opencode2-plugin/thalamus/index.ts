@@ -1364,7 +1364,10 @@ export function createThalamus({
     const restartTriggers = restartTriggersOf(given);
     // A request that follows a tool result says so: it is never its run's first, even when
     // the run's first one went out without asking.
-    const surface = await surfaceOf(event.sessionID, true, event.model, newest, timing, recorded || "not" in prepared ? undefined : prepared.held,
+    const known = excluded.get(event.sessionID)?.size;
+    const held = recorded || "not" in prepared ? undefined
+      : prepared.held && known ? { ...prepared.held, left_out: known } : prepared.held;
+    const surface = await surfaceOf(event.sessionID, true, event.model, newest, timing, held,
       followsToolResult(appended), joinable ? appended.some((message) => message.role === "tool") : undefined, undefined, restartTriggers);
     timing.wait_ms = now() - asked;
     // The request won't be sent, so it's left as OpenCode built it. The next one may be for

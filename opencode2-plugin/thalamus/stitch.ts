@@ -122,10 +122,12 @@ export type NotJoined =
 // numbers: the module checks that no send rides one of them. `tools` is the module's
 // digest of the tools the kept request went out with, when its answer named one: a run
 // whose tools differ under the same plan generation (structured output adds a tool its
-// next run drops) is then answered in full.
+// next run drops) is then answered in full. `left_out` is how many of the messages that no
+// request carries (`Surface.excluded_message_ids`) the plugin knows: when the module lists more,
+// the appended messages can hold a new one, so it answers in full.
 export type Held = {
   generation: number; view: number | null; epoch: number; through: string;
-  tail: { mid: string; tags: number[] }[]; next?: number; tools?: string;
+  tail: { mid: string; tags: number[] }[]; next?: number; tools?: string; left_out?: number;
 };
 
 // A request that can be joined from the kept one: the appended messages and their

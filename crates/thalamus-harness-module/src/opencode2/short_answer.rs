@@ -52,6 +52,8 @@ pub(crate) enum Differs {
     /// with structured output adds a tool its next run drops, under the same plan
     /// generation, so the generation alone can't tell.
     ToolsChanged,
+    /// The session leaves out a message that the plugin doesn't know of yet.
+    LeftOutChanged,
 }
 
 impl Differs {
@@ -66,6 +68,7 @@ impl Differs {
             Differs::TailEdited => "tail_edited",
             Differs::NumbersDiffer => "numbers_differ",
             Differs::ToolsChanged => "tools_changed",
+            Differs::LeftOutChanged => "left_out_changed",
         }
     }
 }
@@ -116,6 +119,9 @@ pub(crate) fn tail<'a>(
     if tools_differ(held, surface) {
         return Err(Differs::ToolsChanged);
     }
+    if left_out_differs(held, surface) {
+        return Err(Differs::LeftOutChanged);
+    }
     if !same("view", "view_version") {
         return Err(Differs::ViewChanged);
     }
@@ -144,11 +150,7 @@ pub(crate) fn tail<'a>(
         }
         PlanItem::Insert { .. } => false,
     });
-    let mids = tail.iter().filter_map(|item| match item {
-        PlanItem::Entry { mid, .. } => Some(mid.as_str()),
-        PlanItem::Insert { .. } => None,
-    });
-    if !untouched || appends_left_out(held, surface, mids) {
+    if !untouched {
         return Err(Differs::TailEdited);
     }
     // The numbers of each appended message that has any, as the plan gives them and as
@@ -178,25 +180,15 @@ pub(crate) fn tail<'a>(
     Ok(tail)
 }
 
-/// Whether the request would append a message that no request carries: a reply that a person
-/// stopped or a restart cut (`excluded_message_ids`). `appended` are the messages after the
-/// kept request. The plugin learns of a new one from this answer, when it has put the appended
-/// messages together already, so it refuses a short answer over one. One that already had text
-/// also shows in the numbers; a reply stopped before its first word has none.
-fn appends_left_out<'a>(
-    held: &Value,
-    surface: &Value,
-    appended: impl Iterator<Item = &'a str>,
-) -> bool {
-    let Some(left_out) = surface["excluded_message_ids"].as_array() else {
-        return false;
-    };
-    let left_out: Vec<&str> = left_out.iter().filter_map(Value::as_str).collect();
-    // OpenCode 2's plan doesn't list such a message, but OpenCode's ids are in time order.
-    let of_opencode = |mid: &str| mid.starts_with("msg_");
-    let through = held["through"].as_str().filter(|mid| of_opencode(mid));
-    let after = |mid: &&str| through.is_some_and(|through| of_opencode(mid) && *mid > through);
-    left_out.iter().any(after) || appended.into_iter().any(|mid| left_out.contains(&mid))
+/// Whether the plugin knows fewer of the messages that no request carries than there are now
+/// (`excluded_message_ids`: the replies that a person stopped or a restart cut). It has put the
+/// request together before it reads a new one in the answer, so a short answer would send it.
+/// The list only grows, so its length (`held.left_out`) tells.
+fn left_out_differs(held: &Value, surface: &Value) -> bool {
+    let listed = surface["excluded_message_ids"]
+        .as_array()
+        .map_or(0, Vec::len);
+    held["left_out"].as_u64().unwrap_or(0) != listed as u64
 }
 
 /// Whether the plugin's kept request still leads a request of a session with no
@@ -220,6 +212,9 @@ fn unplanned(held: &Value, surface: &Value) -> Result<Vec<String>, Differs> {
     if tools_differ(held, surface) {
         return Err(Differs::ToolsChanged);
     }
+    if left_out_differs(held, surface) {
+        return Err(Differs::LeftOutChanged);
+    }
     if !held["through"].is_string() {
         return Err(Differs::ThroughNotPlanned);
     }
@@ -234,9 +229,7 @@ fn unplanned(held: &Value, surface: &Value) -> Result<Vec<String>, Differs> {
         .as_object()
         .into_iter()
         .flat_map(|drop| drop.keys().map(String::as_str));
-    if dropped.any(|mid| appended.contains(&mid))
-        || appends_left_out(held, surface, appended.iter().copied())
-    {
+    if dropped.any(|mid| appended.contains(&mid)) {
         return Err(Differs::TailEdited);
     }
     let ridden: Vec<String> = rides["items"]
@@ -421,34 +414,31 @@ mod tests {
         ])
     }
 
-    /// Pi stores a reply that a person stopped before its first word, and lists it in the plan
-    /// without a number. OpenCode 2's plan doesn't have it at all.
+    /// A reply that a person stopped before its first word has no number, so nothing else tells
+    /// the module that the plugin is about to send it.
     #[test]
-    fn a_request_that_would_append_a_stopped_reply_is_answered_in_full() {
-        let pi = plan(vec![
-            entry("a0", &[5]),
-            entry("stopped", &[]),
-            entry("c2", &[8, 9]),
-        ]);
-        let mut of_pi = held();
-        of_pi["through"] = json!("a0");
-        of_pi["tail"] = json!([{"mid": "c2", "tags": [8, 9]}]);
-        assert!(tail(&of_pi, &surface(), Some(&pi)).is_ok());
-        for (held, plan, before, new) in [
-            (of_pi, &pi, "f9", "stopped"),
-            (held(), &three(), "msg_0", "msg_ab"),
-        ] {
-            let mut surface = surface();
-            surface["excluded_message_ids"] = json!([before]);
-            assert!(tail(&held, &surface, Some(plan)).is_ok(), "{before}");
-            surface["excluded_message_ids"] = json!([before, new]);
-            let answered = tail(&held, &surface, Some(plan));
-            assert_eq!(answered, Err(Differs::TailEdited), "{new}");
-        }
-        // Without a compaction plan the plugin lists the ids of what it appends.
+    fn a_plugin_that_does_not_know_of_a_stopped_reply_is_answered_in_full() {
+        let plan = three();
+        let knows = |number: Option<u64>| {
+            let mut held = held();
+            if let Some(number) = number {
+                held["left_out"] = json!(number);
+            }
+            held
+        };
         let mut surface = surface();
-        surface["excluded_message_ids"] = json!(["msg_b"]);
-        assert_eq!(unplanned(&held(), &surface), Err(Differs::TailEdited));
+        assert!(tail(&knows(None), &surface, Some(&plan)).is_ok());
+        surface["excluded_message_ids"] = json!(["msg_0", "stopped"]);
+        for (held, expected) in [
+            (knows(None), Err(Differs::LeftOutChanged)),
+            (knows(Some(1)), Err(Differs::LeftOutChanged)),
+            (knows(Some(2)), Ok(())),
+        ] {
+            let planned = tail(&held, &surface, Some(&plan)).map(|_| ());
+            assert_eq!(planned, expected, "{held}");
+            let without_plan = unplanned(&held, &surface).map(|_| ());
+            assert_eq!(without_plan, expected, "{held}");
+        }
     }
 
     /// A plugin that holds the request through a message is answered the plan's items

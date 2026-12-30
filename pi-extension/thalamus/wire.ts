@@ -149,7 +149,10 @@ export type WatchBody = { after_seq: number; tool_order?: PiToolOrder };
 // rendered under, the last entry its plan listed (`through`), the newest entry on Pi's
 // path now (`leaf`), the numbers the extension counts for the parts of the entries Pi
 // appended since (`tail`, by entry, in order), and the first number free after them
-// (`next`). The module's rule is OpenCode 2's (`opencode2::short_answer`).
+// (`next`). `left_out` is how many of the entries that no request carries
+// (`StepAnswer.excluded_message_ids`) the extension knows: when the module lists more, the
+// entries appended since can hold a new one, so it answers in full. The module's rule is
+// OpenCode 2's (`opencode2::short_answer`).
 export type StepHeld = {
   generation: number;
   view: number | null;
@@ -158,6 +161,7 @@ export type StepHeld = {
   leaf: string;
   tail: { mid: string; tags: number[] }[];
   next: number;
+  left_out?: number;
 };
 export type StepBody = {
   at_ms: number; model?: string; held?: StepHeld; restart_trigger?: string;
