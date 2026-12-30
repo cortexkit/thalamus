@@ -238,7 +238,7 @@ impl Chat {
                     row
                 };
                 let kept =
-                    harness_content::served_message(profile, session.cleans_replies(), content)
+                    harness_content::served_message(profile, session.replies().newest(), content)
                         .unwrap();
                 let seal = harness_content::entry_digest(&kept);
                 let role = match harness {

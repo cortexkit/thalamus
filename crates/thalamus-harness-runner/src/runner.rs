@@ -281,6 +281,7 @@ pub use retention::{backfill_removals, replay_removal};
 pub use subscribe::Subscription;
 
 use crate::native_tools::{Provider, Registration};
+use crate::neutral::reply_text::{Cleaning, Replies};
 pub use cortexkit_role_llm_runner::{
     baseline::Baseline, capabilities as groups, describe::Major, errors, ops, send::Delivered,
 };
@@ -2457,6 +2458,13 @@ pub struct SessionRecord {
     /// it may drop it: those two then name nobody until the next message is changed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) changed_messages: bool,
+    /// The message number after which a reply keeps its own section signs ("§ 433 BGB"), in the
+    /// chat, for the compaction provider and in requests ([`reply_text::Replies`]). `None`:
+    /// every reply loses them. A chat in a person's own app starts with 0. No other chat gets a
+    /// number yet, but one that a later build set is followed: builds without this member can't
+    /// recognise such a reply, so the public version before the first that sets it reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) signs_after: Option<u64>,
 }
 
 struct RequestRoute {
@@ -3128,14 +3136,19 @@ impl Reseal {
     }
 }
 
-/// [`SessionRecord::cleans_replies`] from the record's members, for a reader that
+/// [`SessionRecord::replies`] from the record's members, for a reader that
 /// holds the record as JSON.
-pub(crate) fn cleans_replies(
+pub(crate) fn replies_of(
     render_tags: bool,
     has_compaction: bool,
     frozen: &Map<String, Value>,
-) -> bool {
-    (render_tags || has_compaction) && !structured::raw_final_text(frozen)
+    signs_after: Option<u64>,
+) -> Replies {
+    if (render_tags || has_compaction) && !structured::raw_final_text(frozen) {
+        Replies::cleaned(signs_after)
+    } else {
+        Replies::AS_WRITTEN
+    }
 }
 
 impl SessionRecord {
@@ -3179,13 +3192,24 @@ impl SessionRecord {
         bind
     }
 
-    /// Whether this session's model replies are served cleaned of the tag notation the
-    /// model echoes: the session's requests render tag numbers (its plan names a
-    /// compaction provider, or renders tags), and its runs don't keep their final text
+    /// How this session's model replies are served. They are cleaned of the tag notation the
+    /// model echoes when the session's requests render tag numbers (its plan names a
+    /// compaction provider, or renders tags) and its runs don't keep their final text
     /// raw for structured output. A plan change may add a compaction item to a session
     /// that had none, which turns this on from the change's apply; it never turns it off.
-    pub fn cleans_replies(&self) -> bool {
-        cleans_replies(self.render_tags, self.compaction.is_some(), &self.frozen)
+    pub fn replies(&self) -> Replies {
+        replies_of(
+            self.render_tags,
+            self.compaction.is_some(),
+            &self.frozen,
+            self.signs_after,
+        )
+    }
+
+    /// How the reply with message number `ordinal` is cleaned where it always is, whatever
+    /// the session's plan says: for a run that showed numbers, and for the compaction provider.
+    pub(crate) fn numbered_reply(&self, ordinal: u64) -> Cleaning {
+        Replies::cleaned(self.signs_after).at(ordinal)
     }
 
     /// The incarnation readers bind pages to. A record written before incarnations

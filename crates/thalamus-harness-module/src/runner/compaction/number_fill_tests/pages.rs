@@ -265,7 +265,7 @@ async fn page_session_with_ids(runner_entries: bool, nonlexical: bool) -> (Rig, 
         .map(|row| {
             crate::runner::store::harness_content::served_message(
                 crate::compaction::OPENCODE2_SERIALIZER_PROFILE,
-                true,
+                crate::neutral::reply_text::Cleaning::EverySign,
                 row,
             )
             .unwrap()
@@ -702,7 +702,7 @@ async fn replay_page(tool_messages: usize, gap: usize) -> (Rig, Vec<Value>) {
         .map(|row| {
             crate::runner::store::harness_content::served_message(
                 crate::compaction::OPENCODE2_SERIALIZER_PROFILE,
-                true,
+                crate::neutral::reply_text::Cleaning::EverySign,
                 row,
             )
             .unwrap()

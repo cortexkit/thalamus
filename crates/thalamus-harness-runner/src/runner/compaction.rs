@@ -428,6 +428,7 @@ impl Runner {
                 signed_floor,
                 reported_floor,
                 unknown_through,
+                signs_after: session.signs_after,
             },
             effort_change_cache,
         )))

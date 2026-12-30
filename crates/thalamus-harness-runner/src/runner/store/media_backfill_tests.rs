@@ -150,7 +150,7 @@ fn store_rows(store: &Store, session_ref: &str, lineage: &str, rows: &[Stored]) 
             )?;
             for (index, stored) in rows.iter().enumerate() {
                 let ordinal = index as u64 + 1;
-                let served = crate::runner::store::harness_content::served_message(PROFILE, false, &stored.row)
+                let served = crate::runner::store::harness_content::served_message(PROFILE, crate::neutral::reply_text::Cleaning::AsWritten, &stored.row)
                     .unwrap();
                 let raw = stored.row.to_string();
                 entry.execute(params![

@@ -578,11 +578,9 @@ impl Runner {
             tx.owe_fork_budget_release(&record, decided.reply.finish != ForkFinish::ModelError)?;
             // The head's requests show the model a number before each message, and a fork's
             // request begins with the head's. The model copies such numbers into its answer.
-            if tx.cleans_replies()? {
-                let cleaned = crate::neutral::reply_text::clean(&decided.reply.answer);
-                if cleaned != decided.reply.answer {
-                    ask.written = Some(std::mem::replace(&mut decided.reply.answer, cleaned));
-                }
+            let cleaned = tx.replies()?.newest().clean(&decided.reply.answer);
+            if cleaned != decided.reply.answer {
+                ask.written = Some(std::mem::replace(&mut decided.reply.answer, cleaned));
             }
             ask.answer = Some(decided.reply.clone());
             ask.run_id = Some(run_id.to_owned());

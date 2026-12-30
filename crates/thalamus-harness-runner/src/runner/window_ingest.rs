@@ -796,7 +796,7 @@ impl Runner {
                                     && restored(&message.mid)
                                         .map(|prior| prior.tag_rendered)
                                         .or(message.tag_rendered)
-                                        .unwrap_or_else(|| session.cleans_replies())
+                                        .unwrap_or_else(|| session.replies().is_cleaned())
                             } else {
                                 message.tag_rendered.unwrap_or_else(|| {
                                     owner
@@ -1208,7 +1208,7 @@ impl Runner {
                         }
                         let served = store::harness_content::served_message(
                             codec.profile(),
-                            session.cleans_replies(),
+                            session.replies().newest(),
                             entry.value,
                         )
                         .map_err(|error| {

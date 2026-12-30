@@ -51,7 +51,7 @@ impl<'a> From<&'a SweepSession> for Maintenance<'a> {
         Self {
             harness: &session.harness,
             has_content: session.content.is_some(),
-            cleans_replies: session.cleans_replies(),
+            cleans_replies: session.replies().is_cleaned(),
         }
     }
 }
@@ -61,7 +61,7 @@ impl<'a> From<&'a SessionRecord> for Maintenance<'a> {
         Self {
             harness: &session.harness,
             has_content: session.content.is_some(),
-            cleans_replies: session.cleans_replies(),
+            cleans_replies: session.replies().is_cleaned(),
         }
     }
 }
@@ -135,12 +135,13 @@ impl SweepSession {
             .is_empty()
     }
 
-    pub(super) fn cleans_replies(&self) -> bool {
+    fn replies(&self) -> Replies {
         let empty = Map::new();
-        super::cleans_replies(
+        super::replies_of(
             self.render_tags.unwrap_or(false),
             self.compaction_provider.is_some(),
             self.frozen.as_deref().unwrap_or(&empty),
+            None,
         )
     }
 

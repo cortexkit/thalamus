@@ -113,7 +113,7 @@ pub fn entry(
         }
         "shell" => (Role::User, text_part("text", Some(&shell_text(row)))),
         "model-switched" => (Role::User, Vec::new()),
-        "assistant" => (Role::Assistant, assistant_parts(row, known)),
+        "assistant" => (Role::Assistant, assistant_parts(row, ordinal, known)),
         _ => return Err(unreadable("message type this runner doesn't know")),
     };
     // Parts the host leaves out of its requests: unrun calls of a cut reply, and every
@@ -294,7 +294,8 @@ fn padding(base64: &str) -> u64 {
     base64.bytes().rev().take_while(|&b| b == b'=').count() as u64
 }
 
-fn assistant_parts(row: &Value, known: &Known) -> Vec<Part> {
+fn assistant_parts(row: &Value, ordinal: u64, known: &Known) -> Vec<Part> {
+    let cleaning = known.reply(ordinal);
     let mut out = Vec::new();
     for (index, item) in array(&row["content"]).iter().enumerate() {
         let body = match item["type"].as_str() {
@@ -306,7 +307,7 @@ fn assistant_parts(row: &Value, known: &Known) -> Vec<Part> {
                     continue;
                 }
                 PartBody::Text {
-                    text: crate::neutral::reply_text::clean(text).into(),
+                    text: cleaning.clean(text).into(),
                 }
             }
             Some("reasoning") => {

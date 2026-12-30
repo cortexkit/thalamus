@@ -311,7 +311,7 @@ impl Runner {
         mid: &str,
     ) -> Result<(), &'static str> {
         use super::super::window::unreadable;
-        let ((eligible, clean), rows) = self
+        let ((eligible, replies), rows) = self
             .store
             .entries_unlocked(session, |tx| {
                 let stored = tx.message_assignment(mid)?.is_some();
@@ -324,7 +324,7 @@ impl Runner {
                 } else {
                     Vec::new()
                 };
-                Ok(((eligible, stored && eligible && tx.cleans_replies()?), rows))
+                Ok(((eligible, tx.replies()?), rows))
             })
             .map_err(unreadable!())?;
         if !eligible {
@@ -334,7 +334,9 @@ impl Runner {
         let projected = rows.first().filter(|row| row.role == "assistant").map(
             |row| -> Result<Stored, Error> {
                 let raw = serde_json::from_str::<Value>(&row.raw)?;
-                let served = store::harness_content::served_message(codec.profile(), clean, &raw)?;
+                let cleaning = replies.at(row.ordinal);
+                let served =
+                    store::harness_content::served_message(codec.profile(), cleaning, &raw)?;
                 Ok(block_order::stored(codec.profile(), &served)?)
             },
         );

@@ -2734,6 +2734,7 @@ impl Runner {
             // Set by the store when it writes a new record (`Tx::put_session`).
             serves_server_fallback: false,
             changed_messages: false,
+            signs_after: None,
         };
         if head.is_some() {
             // Until the record is written, a refusal undoes the launch, so a refused start

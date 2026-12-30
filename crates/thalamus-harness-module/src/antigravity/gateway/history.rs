@@ -17,7 +17,7 @@ use cortexkit_role_compaction::read::Role;
 use serde_json::{json, Map, Value};
 
 use crate::antigravity::history::pictures::Mark;
-use crate::neutral::{antigravity::StepNames, plan::HostPlan};
+use crate::neutral::{antigravity::StepNames, plan::HostPlan, views::Lowering};
 
 pub(crate) mod checkpoint;
 pub(crate) mod pictures;
@@ -580,13 +580,17 @@ fn render_with_mids(
         }
     }
 
+    let lowering = Lowering {
+        epoch,
+        signs_above: plan.signs_above,
+    };
     let mut out: Vec<Value> = Vec::with_capacity(slots.len());
     for slot in slots {
         let rendered = match slot {
             Slot::Inserted(item) => Some(item),
             Slot::Item(at) => match &known[at] {
                 Known::Entry { mid, parts, .. } => {
-                    let rendered = rendered_entry(&items[at], mid, parts, &modes[&at], epoch)?;
+                    let rendered = rendered_entry(&items[at], mid, parts, &modes[&at], lowering)?;
                     if let Some(users) = sent_users.as_deref_mut() {
                         if rendered.as_ref().is_some_and(|item| item["role"] == "user") {
                             users.push(mid.clone());
@@ -664,7 +668,7 @@ fn rendered_entry(
     mid: &str,
     known: &[Option<String>],
     mode: &Mode<'_>,
-    epoch: u32,
+    lowering: Lowering,
 ) -> Result<Option<Value>, Failed> {
     let Mode::Kept { parts, dropped } = mode else {
         return Ok(Some(item.clone()));
@@ -694,7 +698,7 @@ fn rendered_entry(
         match parts.get(id.as_str()) {
             None => kept.push(part.clone()),
             Some(plan_part) => kept.push(
-                rendered_part(part.clone(), plan_part, reply, epoch, &mut prefixed)
+                rendered_part(part.clone(), plan_part, reply, lowering, &mut prefixed)
                     .map_err(|why| located(why, mid, plan_part))?,
             ),
         }
@@ -735,7 +739,7 @@ fn rendered_part(
     mut part: Value,
     plan_part: &PlanPart,
     reply: bool,
-    epoch: u32,
+    lowering: Lowering,
     prefixed: &mut HashSet<String>,
 ) -> Result<Value, String> {
     for replace in &plan_part.replace {
@@ -772,7 +776,7 @@ fn rendered_part(
         if part["thought"] != true && prefixed.insert(plan_part.id.clone()) {
             if let Some(text) = part["text"].as_str() {
                 let text = if reply {
-                    crate::neutral::views::numbered_reply(tag, text, epoch)
+                    crate::neutral::views::numbered_reply(tag, text, lowering)
                 } else {
                     format!("{}{text}", tag_prefix(tag))
                 };

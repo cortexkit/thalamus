@@ -1394,15 +1394,21 @@ fn view_handover_uses_the_library_attachment_id_check() {
     }
 }
 
-/// A chat that the module's next version served goes on under that version's rule after an undo;
-/// every view applied here leaves a reply's own section signs out, as before.
+/// A chat's replies up to one number lost every section sign when they were sent, and go out
+/// like that for good. The ones after it keep their own.
 #[test]
-fn a_reply_keeps_its_section_signs_only_under_the_next_epoch() {
-    use super::{numbered_reply, RENDER_EPOCH, RENDER_EPOCH_SECTION_SIGNS};
-    let written = "§6§ See § 433 BGB.";
-    let shown = |epoch| numbered_reply(5, written, epoch);
-    assert_eq!(shown(RENDER_EPOCH), "§5§ See  433 BGB.");
-    assert_eq!(shown(RENDER_EPOCH_SECTION_SIGNS), "§5§ See § 433 BGB.");
+fn a_reply_keeps_its_section_signs_from_one_number_on() {
+    use super::{numbered_reply, Lowering, RENDER_EPOCH};
+    let shown = |tag, signs_above| {
+        let lowering = Lowering {
+            epoch: RENDER_EPOCH,
+            signs_above,
+        };
+        numbered_reply(tag, "§4§ See § 433 BGB.", lowering)
+    };
+    assert_eq!(shown(5, None), "§5§ See  433 BGB.");
+    assert_eq!(shown(5, Some(5)), "§5§ See  433 BGB.");
+    assert_eq!(shown(6, Some(5)), "§6§ See § 433 BGB.");
 }
 
 /// What a model wrote after being shown §4§, and how it goes out numbered 5: by the rules
@@ -1410,6 +1416,10 @@ fn a_reply_keeps_its_section_signs_only_under_the_next_epoch() {
 #[test]
 fn a_reply_with_its_own_number_keeps_the_models_white_space() {
     use super::{numbered_reply, RENDER_EPOCH_HOST_NOTES, RENDER_EPOCH_OWN_BYTES};
+    let under = |epoch| super::Lowering {
+        epoch,
+        signs_above: None,
+    };
     for (written, before, now) in [
         ("§5§", "§5§ ", "§5§"),
         ("§5§ ", "§5§ ", "§5§ "),
@@ -1425,12 +1435,12 @@ fn a_reply_with_its_own_number_keeps_the_models_white_space() {
         ("", "§5§ ", "§5§ "),
     ] {
         assert_eq!(
-            numbered_reply(5, written, RENDER_EPOCH_HOST_NOTES),
+            numbered_reply(5, written, under(RENDER_EPOCH_HOST_NOTES)),
             before,
             "{written:?}"
         );
         assert_eq!(
-            numbered_reply(5, written, RENDER_EPOCH_OWN_BYTES),
+            numbered_reply(5, written, under(RENDER_EPOCH_OWN_BYTES)),
             now,
             "{written:?}"
         );

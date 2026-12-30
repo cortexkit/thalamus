@@ -2,7 +2,7 @@ import { pathToFileURL } from "node:url";
 import { failure, within } from "../shim/deadline.ts";
 import { load } from "../vendor/compaction-view/index.mjs";
 import { readPiPackage, versionRefusal } from "./bootstrap.ts";
-import { blockId, RENDER_EPOCH_SECTION_SIGNS, renderWithPlan, UNRECORDED_RENDER_EPOCH } from "./plan.ts";
+import { blockId, renderWithPlan, UNRECORDED_RENDER_EPOCH } from "./plan.ts";
 import type { Clean } from "./plan.ts";
 import type { FailedEdit } from "./plan.ts";
 import type { Row, ToMessages } from "./plan.ts";
@@ -98,9 +98,8 @@ export async function libraryClean(): Promise<Clean> {
   library ??= load();
   const loaded = await library;
   // The library's rule goes by plan version: 6 is the first that keeps a reply's own section signs.
-  return (text, epoch) => {
-    const plan_version = epoch >= RENDER_EPOCH_SECTION_SIGNS ? 6 : 5;
-    const answer = loaded.call("clean_reply_for_plan", { plan_version, text }) as { ok?: { text: string } } | undefined;
+  return (text, keepsSigns) => {
+    const answer = loaded.call("clean_reply_for_plan", { plan_version: keepsSigns ? 6 : 5, text }) as { ok?: { text: string } } | undefined;
     if (!answer?.ok) throw failure("thalamus_clean_failed");
     return answer.ok.text;
   };
@@ -795,7 +794,7 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
         ? withNotes(full.messages, placedByRender(full.messages, full, manager), answer.media_notes, true)
         : full.messages;
       joinedReport = joiner.take({
-        generation, version: timing.view_version ?? null, epoch, through: lastListed(answer.plan),
+        generation, version: timing.view_version ?? null, epoch, signsAbove: answer.plan.signs_above, through: lastListed(answer.plan),
         rows, messages, sources, owners, last, leaf: manager.getLeafId() ?? null,
       }, prepared, answer.held);
       rendered = { messages, sources, owners };

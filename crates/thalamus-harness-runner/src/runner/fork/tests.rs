@@ -623,7 +623,7 @@ async fn a_side_answer_is_told_without_message_numbers_and_repeated_to_the_model
             .store
             .write(&reference, |tx| tx.put_session(&session, 0))
             .unwrap();
-        f.runner.store.content.forget_cleans(&reference);
+        f.runner.store.content.forget_replies(&reference);
         let prepared = f
             .call(&owner, ops::SESSION_FORK_PREPARE, json!({}))
             .await

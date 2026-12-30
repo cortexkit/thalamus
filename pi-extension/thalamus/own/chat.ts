@@ -12,7 +12,7 @@ import { activeRows, libraryClean, rowsAfter } from "../head/step.ts";
 import { createAsks } from "../head/asks.ts";
 import { afterMarker, createMarker, markerDetails } from "../head/marker.ts";
 import type { BoundaryEvent } from "../head/marker.ts";
-import { inserted, RENDER_EPOCH_SECTION_SIGNS, renderWithPlan, UNRECORDED_RENDER_EPOCH } from "../head/plan.ts";
+import { inserted, renderWithPlan, UNRECORDED_RENDER_EPOCH } from "../head/plan.ts";
 import type { Clean, FailedEdit, Row } from "../head/plan.ts";
 import { createJoiner, lastListed } from "../head/stitch.ts";
 import type { Prepared } from "../head/stitch.ts";
@@ -278,7 +278,7 @@ export function createOwnChats({ call, open, saved, helpers, clean = libraryClea
     const rows = withoutToolDetails(activeRows(manager, plan));
     const { messages, sources, owners, last } = renderWithPlan(rows, plan, { clean: await clean(), toMessages, epoch: view.epoch });
     chat.joiner.take({
-      generation: view.generation, version: view.view, epoch: view.epoch, through: lastListed(plan),
+      generation: view.generation, version: view.view, epoch: view.epoch, signsAbove: plan.signs_above, through: lastListed(plan),
       rows, messages, sources, owners, last, leaf: manager.getLeafId() ?? null,
     }, undefined, undefined);
     return messages;
@@ -341,7 +341,7 @@ export function createOwnChats({ call, open, saved, helpers, clean = libraryClea
       const wash = await clean();
       let changed = false;
       const content = message.content.map((block) => {
-        const text = block.type === "text" ? wash(block.text, RENDER_EPOCH_SECTION_SIGNS) : undefined;
+        const text = block.type === "text" ? wash(block.text, true) : undefined;
         if (text === undefined || text === (block as { text: string }).text) return block;
         changed = true;
         return { ...block, text };

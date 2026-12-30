@@ -62,6 +62,24 @@ test("what the module delivered with the new messages is added to them once numb
   assert.equal(joined.tail, 1);
 });
 
+test("an appended reply keeps its section signs as the kept request's plan says", () => {
+  const signs = (text: string, keeps: boolean) => (keeps ? text : text.replaceAll("§", ""));
+  for (const [signsAbove, shown] of [[undefined, "§8§  433 BGB"], [7, "§8§ § 433 BGB"]] as const) {
+    const stitcher = createStitcher();
+    const renders = signsAbove === undefined ? under : { ...under, signsAbove };
+    const first = [user("msg_1", "hi")];
+    stitcher.keep("ses", renders, first, first, 8, { system: "text", tools: {} });
+    const prepared = stitcher.prepare("ses", renders, [...first, reply("msg_2", "§ 433 BGB")], under.route);
+    assert.ok(!("not" in prepared));
+    assert.equal(prepared.held?.signs, signsAbove === undefined ? undefined : true);
+    const [, appended] = prepared.render(signs, asIs);
+    assert.equal(texts([appended!]), texts([reply("msg_2", shown)]));
+  }
+  const stitcher = createStitcher();
+  stitcher.keep("ses", under, [user("msg_1", "hi")], [user("msg_1", "hi")], 8);
+  assert.deepEqual(stitcher.prepare("ses", { ...under, signsAbove: 7 }, [user("msg_1", "hi"), user("msg_2", "on")], under.route), { not: "epoch_changed" });
+});
+
 test("a session without a compaction plan appends its new messages unnumbered", () => {
   const stitcher = createStitcher();
   const plain = { ...under, numbered: false, view: null };

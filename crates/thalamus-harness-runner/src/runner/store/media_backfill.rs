@@ -40,6 +40,7 @@
 //! Builds from before this pass don't know its tables and leave them alone; the records
 //! it rewrites have the shape every build reads.
 use super::*;
+use crate::neutral::reply_text::Cleaning;
 use crate::runner::media::MediaPart;
 use crate::sqlite_integer::{read_u64, sql_i64};
 
@@ -386,7 +387,7 @@ impl Tx<'_> {
         batch: &Batch,
         bodies: &std::collections::HashMap<String, Value>,
     ) -> rusqlite::Result<usize> {
-        let cleans = self.cleans_replies()?;
+        let replies = self.replies()?;
         let (mut staged, mut unread) = (0usize, 0u64);
         for entry in &batch.entries {
             let served = match &entry.held {
@@ -396,13 +397,18 @@ impl Tx<'_> {
                 // rule) until it is moved, and its record describes that form.
                 None => bodies.get(&entry.mid).and_then(|body| {
                     let profile = codec.profile();
+                    let cleaning = replies.at(entry.ordinal);
                     let forms = [
-                        super::harness_content::served_message(profile, cleans, body),
+                        super::harness_content::served_message(profile, cleaning, body),
                         super::harness_content::served_cleaned_before(profile, body),
-                        super::harness_content::served_message(profile, false, body),
+                        super::harness_content::served_message(profile, Cleaning::AsWritten, body),
                     ];
                     // The earlier cleaning is a form only of a session that cleans.
-                    let known = if cleans { &forms[..] } else { &forms[..1] };
+                    let known = if replies.is_cleaned() {
+                        &forms[..]
+                    } else {
+                        &forms[..1]
+                    };
                     known
                         .iter()
                         .find_map(|served| {

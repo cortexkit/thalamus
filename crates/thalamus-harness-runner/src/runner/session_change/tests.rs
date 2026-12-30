@@ -670,7 +670,7 @@ async fn an_added_compaction_item_is_accepted_and_applies_at_the_next_run_bounda
     );
     // Its requests render tag numbers from now on: its replies are served cleaned, and
     // the replies stored before are moved to their cleaned form's digest.
-    assert!(session.cleans_replies());
+    assert!(session.replies().is_cleaned());
     assert!(
         !f.runner
             .store

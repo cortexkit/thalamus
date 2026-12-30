@@ -35,6 +35,10 @@ pub struct HostPlan {
     /// The highest number any covered part has, kept or not, or the marker's checkpoint
     /// when none has one.
     pub last_tag: u64,
+    /// The replies numbered above this keep their own section signs
+    /// ([`super::reply_text::Replies`]); left out when none does.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signs_above: Option<u64>,
 }
 
 impl HostPlan {
@@ -367,6 +371,7 @@ pub fn host_plan(
         drop,
         through: entries.last().map(|entry| entry.mid.clone()),
         last_tag,
+        signs_above: None,
     })
 }
 

@@ -1461,7 +1461,7 @@ impl Runner {
             };
             if crate::runner::store::harness_content::served_if_unchanged(
                 profile,
-                session.cleans_replies(),
+                session.replies().at(entry.ordinal),
                 body,
                 &entry.entry_digest,
             )

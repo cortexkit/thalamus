@@ -315,7 +315,11 @@ export function createOwnChats({ call, saved, clean = libraryClean, limits = asy
     const covered = through === undefined ? messages.length
       : trace(messages, all).findLastIndex(({ owner }) => owner !== null && place.get(owner)! <= through) + 1;
     const head = handed.slice(0, Math.max(0, covered - restored.length));
-    const under: RenderedUnder = { numbered: true, view: view.view, generation: view.generation, marker: view.marker, epoch: view.epoch, route };
+    const signs = view.plan.signs_above;
+    const under: RenderedUnder = {
+      numbered: true, view: view.view, generation: view.generation, marker: view.marker, epoch: view.epoch, route,
+      ...(signs !== undefined ? { signsAbove: signs } : {}),
+    };
     const rendered = renderWithPlan([...restored, ...head], all, view.plan, await clean(), view.epoch);
     const sent = withoutUnsignedReasoning(rendered, event.model?.providerID, event.model?.id);
     if (head.length === handed.length) {

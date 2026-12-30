@@ -83,9 +83,18 @@ pub struct Known {
     /// When messages that came from another harness were written, by message id. The file
     /// that the change of harness wrote can date them otherwise.
     pub written_at: HashMap<String, u64>,
+    /// The message number after which a reply keeps its own section signs
+    /// (`SessionRecord::signs_after`). It is only ever set behind every stored message, so
+    /// no entry that was mapped before changes with it.
+    pub signs_after: Option<u64>,
 }
 
 impl Known {
+    /// How the reply with message number `ordinal` is cleaned of the numbers its model copied.
+    pub(crate) fn reply(&self, ordinal: u64) -> reply_text::Cleaning {
+        reply_text::Replies::cleaned(self.signs_after).at(ordinal)
+    }
+
     /// When message `mid` was written, which its harness's file dates `stored`.
     pub(crate) fn written_at(&self, mid: &str, stored: u64) -> u64 {
         self.written_at.get(mid).copied().unwrap_or(stored)

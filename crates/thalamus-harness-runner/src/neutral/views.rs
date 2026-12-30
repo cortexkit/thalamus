@@ -39,7 +39,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
-use crate::neutral::reply_text::PLAN_VERSION;
+use crate::neutral::reply_text::{Replies, PLAN_VERSION};
 use cortexkit_compaction_view::render::{check_carried, plan_view, plan_view_at};
 use cortexkit_compaction_view::rules::Floor;
 use cortexkit_role_compaction::read::{Cursor, Entry};
@@ -304,10 +304,14 @@ pub const RENDER_EPOCH_HOST_NOTES: u32 = 6;
 /// end is normalised, on every host.
 pub const RENDER_EPOCH_OWN_BYTES: u32 = 7;
 
-/// The epoch from which a reply keeps its own section signs
-/// ([`super::reply_text::KEEPS_SECTION_SIGNS`]). No view gets it yet: a chat that the module's
-/// next version served under it goes on under it after an undo, so its requests keep their bytes.
-pub const RENDER_EPOCH_SECTION_SIGNS: u32 = 8;
+/// How a host turns a plan into the bytes of a request.
+#[derive(Clone, Copy, Debug)]
+pub struct Lowering {
+    /// The rules of the applied view ([`Views::applied_render_epoch`]).
+    pub epoch: u32,
+    /// [`super::plan::HostPlan::signs_above`].
+    pub signs_above: Option<u64>,
+}
 
 /// A reply's text as a request shows it: the number `tag`, then `written` cleaned of the
 /// numbers the model echoed into it. From [`RENDER_EPOCH_OWN_BYTES`] on, a text the model
@@ -315,17 +319,14 @@ pub const RENDER_EPOCH_SECTION_SIGNS: u32 = 8;
 /// than white space (rule T7 of the compaction contract). The provider holds those bytes
 /// from when the model wrote them, so any other form ends the cached prefix there. The
 /// OpenCode 2 plugin and the Pi extension carry the same rule as `numberedReply`.
-pub fn numbered_reply(tag: u64, written: &str, epoch: u32) -> String {
-    use super::reply_text::{clean_for, KEEPS_SECTION_SIGNS};
+pub fn numbered_reply(tag: u64, written: &str, lowering: Lowering) -> String {
     use cortexkit_compaction_view::clean::is_js_space;
     let number = cortexkit_compaction_view::tags::tag_prefix(tag);
-    let rule = match epoch {
-        RENDER_EPOCH_SECTION_SIGNS.. => KEEPS_SECTION_SIGNS,
-        _ => PLAN_VERSION,
-    };
-    let cleaned = clean_for(rule, written);
+    let cleaned = Replies::cleaned(lowering.signs_above)
+        .at(tag)
+        .clean(written);
     let own = written.strip_prefix(number.trim_end());
-    if epoch >= RENDER_EPOCH_OWN_BYTES
+    if lowering.epoch >= RENDER_EPOCH_OWN_BYTES
         && own.is_some_and(|rest| rest.trim_matches(is_js_space) == cleaned)
     {
         return written.to_owned();

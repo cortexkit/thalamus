@@ -6,6 +6,7 @@
 //! the index holds, the one the host gave each message.
 use super::*;
 use crate::claude_code::journal::Journal;
+use crate::neutral::reply_text::Cleaning;
 use crate::sqlite_integer::{read_u64, sql_i64};
 use crate::RunnerAssembly;
 use serde_json::json;
@@ -1082,13 +1083,13 @@ fn indexed_as(mid: &str, digest: String) -> store::entries::Entry {
     }
 }
 
-/// The digest intake stores `message` under: that of its served form, cleaned of echoed
-/// tags when the session `cleans` its replies.
-fn intake_digest(message: &Value, cleans: bool) -> String {
+/// The digest intake stores `message` under: that of its served form, by the session's rule for
+/// replies.
+fn intake_digest(message: &Value, cleaning: Cleaning) -> String {
     store::harness_content::entry_digest(
         &store::harness_content::served_message(
             crate::compaction::ANTHROPIC_SERIALIZER_PROFILE,
-            cleans,
+            cleaning,
             message,
         )
         .unwrap(),
@@ -1104,19 +1105,34 @@ fn the_comparison_finds_a_cleaned_reply_unchanged_and_a_rewritten_one_changed() 
     use crate::claude_code::host::same_body;
     let reply = says("assistant", "§3§ Hello back.");
     // Cleaning changes this reply, so its stored digest isn't that of the file's bytes.
-    assert_ne!(intake_digest(&reply, true), intake_digest(&reply, false));
-    let cleaned = indexed_as("r", intake_digest(&reply, true));
-    assert!(same_body(&cleaned, &reply, true));
+    assert_ne!(
+        intake_digest(&reply, Cleaning::EverySign),
+        intake_digest(&reply, Cleaning::AsWritten)
+    );
+    let cleaned = indexed_as("r", intake_digest(&reply, Cleaning::EverySign));
+    assert!(same_body(
+        &cleaned,
+        &reply,
+        crate::neutral::reply_text::Replies::cleaned(None)
+    ));
     // A reply stored before the session served replies cleaned kept its raw form's digest.
-    let before_cleaning = indexed_as("r", intake_digest(&reply, false));
-    assert!(same_body(&before_cleaning, &reply, true));
+    let before_cleaning = indexed_as("r", intake_digest(&reply, Cleaning::AsWritten));
+    assert!(same_body(
+        &before_cleaning,
+        &reply,
+        crate::neutral::reply_text::Replies::cleaned(None)
+    ));
     // A session that doesn't clean its replies stores and compares the raw form.
-    assert!(same_body(&before_cleaning, &reply, false));
+    assert!(same_body(
+        &before_cleaning,
+        &reply,
+        crate::neutral::reply_text::Replies::AS_WRITTEN
+    ));
     // Claude Code rewrote the reply under the same id.
     assert!(!same_body(
         &cleaned,
         &says("assistant", "§3§ Other words."),
-        true
+        crate::neutral::reply_text::Replies::cleaned(None)
     ));
 }
 
@@ -1171,7 +1187,8 @@ async fn an_unchanged_file_with_cleaned_replies_is_read_again_without_a_rewrite(
         .session(&reference)
         .unwrap()
         .unwrap()
-        .cleans_replies());
+        .replies()
+        .is_cleaned());
     rig.catch_up().await;
     rig.holds_the_journal("the first pass").await;
     let index = |rig: &Rig| rig.runner.stored_entry_index(&rig.reference()).unwrap();
@@ -1190,7 +1207,10 @@ async fn an_unchanged_file_with_cleaned_replies_is_read_again_without_a_rewrite(
         read["messages"][3]["message"]["content"][0]["text"],
         "Echo said hi."
     );
-    assert_eq!(first[1].entry_digest, intake_digest(&calling, true));
+    assert_eq!(
+        first[1].entry_digest,
+        intake_digest(&calling, Cleaning::EverySign)
+    );
     let version = rig.history_version().await;
 
     // A module start: the new host knows nothing of what was handed over, so it walks the
@@ -1282,7 +1302,10 @@ async fn an_unchanged_file_with_cleaned_replies_is_read_again_without_a_rewrite(
     );
     assert_eq!(after.len(), 6, "{after:?}");
     assert_eq!(after[5].mid, "msg_tagged_more");
-    assert_eq!(after[5].entry_digest, intake_digest(&rewritten, true));
+    assert_eq!(
+        after[5].entry_digest,
+        intake_digest(&rewritten, Cleaning::EverySign)
+    );
     let read = rig
         .call("session.read", json!({"from_ordinal": 6, "limit": 5}))
         .await;

@@ -752,6 +752,7 @@ fn counted_messages(
             .and_then(|row| row["id"].as_str())
             .map(str::to_owned),
         last_tag: ready.plan.last_tag,
+        signs_above: ready.plan.signs_above,
     };
     let mut known = ready.known[..from].to_vec();
     for (at, parts) in parts.into_iter().enumerate() {

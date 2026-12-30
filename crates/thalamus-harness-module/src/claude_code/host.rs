@@ -26,6 +26,7 @@ use super::process::{self, Spec};
 use super::stream::{self, Event, Progress};
 use super::{billing, gateway, mcp, tool_names};
 use crate::management::SharedLedger;
+use crate::neutral::reply_text::Replies;
 use crate::runner::host::{
     canonicalize_project_root, ChatPlace, Host, HostState, Launch, Launched, SteerHandoff,
     TurnEnding, UntakenSteers,
@@ -508,7 +509,7 @@ impl Named {
 /// Whether the file's message `body` is the one the runner stored as `held`.
 ///
 /// The runner stores each message under the digest of its served form, not of the bytes
-/// Claude Code wrote ([`served_if_unchanged`]). Under `cleans` a model reply is served
+/// Claude Code wrote ([`served_if_unchanged`]). Under `replies` a model reply is served
 /// without the tag number the model echoed at the start of its text, so a reply that
 /// echoed one is stored under a digest its raw bytes never have. The file's message is
 /// therefore brought to its served form before the digests are compared; comparing the
@@ -519,11 +520,11 @@ impl Named {
 pub(crate) fn same_body(
     held: &crate::runner::store::entries::Entry,
     body: &Value,
-    cleans: bool,
+    replies: Replies,
 ) -> bool {
     crate::runner::store::harness_content::served_if_unchanged(
         crate::compaction::ANTHROPIC_SERIALIZER_PROFILE,
-        cleans,
+        replies.at(held.ordinal),
         body,
         &held.entry_digest,
     )
@@ -2090,12 +2091,12 @@ impl ClaudeCodeHost {
                     session.retry_later();
                     return;
                 }
-                // Whether the session serves its model replies cleaned decides the form
+                // How the session serves its model replies decides the form
                 // each stored reply's digest was taken over.
-                let cleans_replies = match runner.session(&session.reference) {
-                    Ok(Some(record)) => record.cleans_replies(),
+                let replies = match runner.session(&session.reference) {
+                    Ok(Some(record)) => record.replies(),
                     // A session with no record holds no entries to compare.
-                    Ok(None) => false,
+                    Ok(None) => Replies::AS_WRITTEN,
                     Err(refusal) => {
                         tracing::warn!(target: "claude_code", session = %session.reference, error = %refusal.message, "the session's record couldn't be read");
                         session.retry_later();
@@ -2108,7 +2109,7 @@ impl ClaudeCodeHost {
                     &history,
                     named,
                     &journal,
-                    cleans_replies,
+                    replies,
                     changed_from,
                 ) {
                     Ok(found) => (found.stored, found.common, found.rewrite, found.changed),

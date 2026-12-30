@@ -1113,7 +1113,7 @@ async fn a_rewrite_planned_again_keeps_the_mark_a_person_typed() {
         .unwrap();
     let served = store::harness_content::served_message(
         chat.journal.profile,
-        false,
+        crate::neutral::reply_text::Cleaning::AsWritten,
         &entry("command", "kept", &marked(1)),
     )
     .unwrap();

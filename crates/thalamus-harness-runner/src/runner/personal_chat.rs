@@ -463,6 +463,7 @@ impl Runner {
             stopped_message_ids: Default::default(),
             serves_server_fallback: false,
             changed_messages: false,
+            signs_after: Some(0),
             billing_owner: None,
             billing_owner_changed: false,
         }

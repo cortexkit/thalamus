@@ -874,7 +874,7 @@ fn only_the_models_own_words_are_read_for_references() {
         ]})
     };
     let whole = step(json!(5));
-    let reply = Reply::of(&whole).unwrap();
+    let reply = Reply::of(&whole, crate::neutral::reply_text::Cleaning::EverySign).unwrap();
     let records = reply.references(&BTreeMap::new()).records;
     let named: Vec<_> = records
         .iter()
@@ -882,5 +882,12 @@ fn only_the_models_own_words_are_read_for_references() {
         .collect();
     assert_eq!(named, ["2"]);
     assert_eq!(reply.calls[0].name, "echo");
-    assert!(Reply::of(&step(Value::Null)).is_none(), "the step goes on");
+    assert!(
+        Reply::of(
+            &step(Value::Null),
+            crate::neutral::reply_text::Cleaning::EverySign
+        )
+        .is_none(),
+        "the step goes on"
+    );
 }

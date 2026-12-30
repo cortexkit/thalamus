@@ -2380,7 +2380,7 @@ impl Runner {
         }
         // An added compaction item: from the next model step on, the session is compacted
         // by that provider, which first gets Setup for the history already there.
-        let cleaned_before = session.cleans_replies();
+        let cleaned_before = session.replies().is_cleaned();
         if session.compaction.is_none() {
             session.compaction = pending.compaction_added.as_deref().cloned();
         }
@@ -2388,7 +2388,7 @@ impl Runner {
         // model echoes. Replies stored before were sealed over their uncleaned form: the
         // reseal pass moves them to the cleaned form's digest, as it does for a session
         // recorded before replies were served cleaned.
-        let starts_cleaning = !cleaned_before && session.cleans_replies();
+        let starts_cleaning = !cleaned_before && session.replies().is_cleaned();
         let generations = (session.baseline.accepted_generation, pending.generation);
         let rungs = session.baseline.rungs.clone();
         let capabilities = session.baseline.session_capabilities.clone();
@@ -2614,10 +2614,10 @@ impl Runner {
                 through = %floor.through_mid,
                 "a plan change invalidated earlier signed reasoning; it is left out from now on");
         }
-        // Whether the session's replies are served cleaned is remembered per session;
+        // How the session's replies are served is remembered per session;
         // the next read asks the record again.
         if starts_cleaning {
-            self.store.content.forget_cleans(session_ref);
+            self.store.content.forget_replies(session_ref);
         }
         if let Some(item) = &pending.compaction_added {
             tracing::info!(target: "runner", session = %session_ref, generation = pending.generation,
