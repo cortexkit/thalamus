@@ -393,6 +393,12 @@ async fn from_private_pi(recover: bool) {
         .session(&source.session_ref().unwrap())
         .unwrap()
         .unwrap();
+    let holder = runner.private_host_launches(PI).unwrap()[&leaving.key]
+        .private_host_paths
+        .as_ref()
+        .unwrap()
+        .holder_id
+        .clone();
     let handle = leaving.host.unwrap();
     let generation = handle.host.id.0;
     let source_host = pi::host(&fixture);
@@ -411,6 +417,21 @@ async fn from_private_pi(recover: bool) {
     })
     .await
     .expect("the private Pi kept watching the chat that left");
+    if !recover {
+        // Version 0.1.4 would hold up every Pi chat at its start for this record.
+        let supervisor = source_host.session_supervisor().unwrap();
+        let record = thalamus_holder::record::record_path(
+            &thalamus_holder::holders_dir(supervisor.data()),
+            &holder,
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while record.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the record of the stopped Pi stayed");
+    }
     let requests = || -> Vec<Value> {
         let captures = rig.captures().into_iter();
         captures.map(|request| request["body"].clone()).collect()
