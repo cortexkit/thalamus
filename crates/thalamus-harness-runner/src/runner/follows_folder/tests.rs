@@ -171,6 +171,32 @@ fn service(f: &Fixture, route: &Binding) -> Arc<Daemon> {
     daemon
 }
 
+/// A chat from before the rule, or one that began in its program, has no folder on record. The
+/// first one it gets is no change, and its owner reads the head while a turn starts.
+#[tokio::test]
+async fn follows_folder_the_first_known_folder_holds_up_no_head_read() {
+    let f = fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let mut route = owner();
+    route.set_folder(dir.path());
+    let reference = route.session_ref().unwrap();
+    f.call(&route, "session.send", send("hello", "first"))
+        .await
+        .unwrap();
+    f.handover_finished(&reference).await;
+    let known = || f.runner.session(&reference).unwrap().unwrap().live_folder;
+    assert!(known().is_none());
+    f.runner.set_follows_folder(true);
+    service(&f, &route);
+    let _starting = f.runner.send_gate(&reference).await;
+    f.call(&route, "session.head", json!({})).await.unwrap();
+    assert!(known().is_some());
+    // From here on another epoch is a change.
+    route.stamp.as_mut().unwrap().scope_epoch += 1;
+    let busy = f.call(&route, "session.head", json!({})).await.unwrap_err();
+    assert_eq!(busy.code, "transient");
+}
+
 #[tokio::test]
 async fn follows_folder_a_head_read_is_a_barrier_even_across_restart() {
     let mut f = fixture();
@@ -514,6 +540,44 @@ async fn follows_folder_same_send_id_replays_a_direct_refusal_after_the_folder_a
     )
     .await
     .unwrap();
+}
+
+/// "Send now" holds the send gate while its look hands the message over. The rule once made that
+/// look wait for the same gate, and the running turn took its next step without the message.
+#[tokio::test]
+async fn follows_folder_a_message_moved_into_the_running_turn_goes_out_before_the_answer() {
+    let f = fixture();
+    f.host.delivered_steers.store(true, Ordering::Relaxed);
+    f.runner.set_follows_folder(true);
+    let dir = tempfile::tempdir().unwrap();
+    let mut route = owner();
+    route.set_folder(dir.path());
+    let reference = route.session_ref().unwrap();
+    f.runner.daemon_upgrade.scopes.ask_through(Arc::new(Daemon {
+        answer: Mutex::new(Ok(Described {
+            live: route.stamp.clone(),
+            owner_synced: true,
+            owner_configured: true,
+            gone: false,
+        })),
+        questions: AtomicUsize::new(0),
+    }));
+    f.call(&route, "session.send", send("starts the turn", "first"))
+        .await
+        .unwrap();
+    f.handover_finished(&reference).await;
+    f.call(&route, "session.send", send("waits its turn", "queued"))
+        .await
+        .unwrap();
+    let offered = f.host.delivery_offers.load(Ordering::Relaxed);
+    let now = json!({"send_id": "queued", "request_id": "now"});
+    let answer = f.call(&route, "session.promote", now).await.unwrap();
+    assert_eq!(answer["outcome"], "promoted", "{answer}");
+    assert_eq!(
+        f.host.delivery_offers.load(Ordering::Relaxed),
+        offered + 1,
+        "the running turn has the message"
+    );
 }
 
 #[tokio::test]

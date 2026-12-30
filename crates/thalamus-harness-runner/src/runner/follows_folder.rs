@@ -102,7 +102,9 @@ impl Changes {
         self.0.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Called before `after` is stored, so that no reader finds the epoch without its mark.
+    /// Called before `after` is stored, so that no reader finds the epoch without its mark. The
+    /// first folder that a chat is known to have needs none: no start goes ahead before the chat
+    /// has a folder on record, so none can be on its way with an earlier one.
     pub(super) fn note(
         &self,
         reference: &str,
@@ -110,8 +112,10 @@ impl Changes {
         after: Option<&EpochFolder>,
     ) {
         let epoch = |folder: &EpochFolder| (folder.scope.clone(), folder.detached);
-        if let Some(after) = after.filter(|after| before.map(epoch) != Some(epoch(after))) {
-            self.lock().insert(reference.to_owned(), after.scope.epoch);
+        if let (Some(before), Some(after)) = (before, after) {
+            if epoch(before) != epoch(after) {
+                self.lock().insert(reference.to_owned(), after.scope.epoch);
+            }
         }
     }
 
@@ -590,6 +594,14 @@ impl Runner {
                 .lock()
                 .unwrap()
                 .contains(&(reference.to_owned(), String::new()))
+    }
+
+    /// Whether a start in this pass may first move the chat to its project's folder, which
+    /// needs the send gate.
+    pub(super) fn starts_may_move(&self, session: &SessionRecord) -> bool {
+        self.follows_folder()
+            && session.launch.scope.is_some()
+            && NO_FOLDER_STARTS.try_with(|_| ()).is_err()
     }
 
     pub(super) async fn queued_workdir_ready(

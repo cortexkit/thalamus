@@ -214,8 +214,11 @@ impl Runner {
     ) -> Result<(), Error> {
         self.session_io_host(reference, guard, self.catch_up(reference))
             .await?;
-        // Boxed: this runs inside every operation that can start a host.
-        Box::pin(self.observe_inner(reference, false, guard, false))
+        // Boxed: this runs inside every operation that can start a host, also inside a send,
+        // which holds the send gate. It starts no turn, so it needs none.
+        let look = Box::pin(self.observe_inner(reference, false, guard, false));
+        super::follows_folder::NO_FOLDER_STARTS
+            .scope((), look)
             .await
             .map(drop)
     }

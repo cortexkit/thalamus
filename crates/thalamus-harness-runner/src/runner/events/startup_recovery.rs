@@ -307,7 +307,7 @@ impl Runner {
             .holder_managed(session.content.as_ref())
         {
             return self
-                .recover_held_session(session_ref, session, &mut _guard)
+                .recover_held_session(session_ref, session, &mut _guard, _folder_gate.is_some())
                 .await;
         }
         // The record as read before the relaunch waits on the host without the session's
@@ -351,7 +351,7 @@ impl Runner {
         }
         self.recover_structured_submit(session_ref, &session, &mut _guard)
             .await?;
-        self.observe_inner(session_ref, true, &mut _guard, false)
+        self.observe_inner(session_ref, true, &mut _guard, _folder_gate.is_some())
             .await?;
         if session.restore_recovery {
             self.store
@@ -377,6 +377,7 @@ impl Runner {
         session_ref: &str,
         mut session: SessionRecord,
         guard: &mut Option<super::session_lock::SessionGuard>,
+        holds_send_gate: bool,
     ) -> Result<(), Error> {
         let read = session.clone();
         match self
@@ -428,7 +429,10 @@ impl Runner {
         // observation is an ordinary one, which every operation and the watcher run again.
         // One that fails (the session changed meanwhile, as when the held host's end ended
         // its runs) leaves the session recovered rather than waiting on a retry.
-        if let Err(error) = self.observe_inner(session_ref, false, guard, false).await {
+        if let Err(error) = self
+            .observe_inner(session_ref, false, guard, holds_send_gate)
+            .await
+        {
             tracing::info!(target: "runner", session_ref, %error,
                 "a held session's first observation after the restart runs again later");
         }

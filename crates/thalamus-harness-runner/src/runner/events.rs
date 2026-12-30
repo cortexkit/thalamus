@@ -411,17 +411,9 @@ impl Runner {
         })
     }
 
-    /// As [`Self::observe_locked`], for a caller whose message this look is to hand over.
-    pub(super) fn observe_locked_to_hand_over<'a>(
-        &'a self,
-        session_ref: &'a str,
-        guard: &'a mut Option<super::session_lock::SessionGuard>,
-    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
-        Box::pin(self.hand_over_at_a_look(session_ref, guard, false))
-    }
-
-    /// The accepted hand-over task already holds the send gate, including for ordered
-    /// sends whose delivery the observation chooses.
+    /// As [`Self::observe_locked`], for a caller whose message this look is to hand over, and
+    /// who holds the send gate: an accepted send's own task, also for an ordered send whose
+    /// delivery the look chooses, and a message that was just moved into the running turn.
     pub(super) fn observe_locked_at_send<'a>(
         &'a self,
         session_ref: &'a str,
@@ -1065,15 +1057,17 @@ impl Runner {
         }
         // A recovered interrupt must finish stopping the previous turn before its prompt
         // is delivered. A send with tools to install at run start also holds the send
-        // gate so no other prompt reaches the old process. Neither path waits for the gate,
-        // and neither takes it when the caller holds it already.
-        let tool_boundary = self.tool_change_at_run_start(&session).is_some()
-            && sends
-                .iter()
-                .any(|send| send.state == SendState::Accepted && send.delivered.is_none());
+        // gate so no other prompt reaches the old process, and so does a start that may first
+        // move the chat to its project's folder. No path waits for the gate, and none takes it
+        // when the caller holds it already: `holds_send_gate` has to say so, or the pass would
+        // give up at the caller's own gate.
+        let undelivered = sends
+            .iter()
+            .any(|send| send.state == SendState::Accepted && send.delivered.is_none());
         let needs_gate = sends.iter().any(|send| send.interrupt_target.is_some())
-            || tool_boundary
-            || (self.follows_folder() && !sends.is_empty());
+            || (undelivered
+                && (self.tool_change_at_run_start(&session).is_some()
+                    || self.starts_may_move(&session)));
         let _send_gate = if needs_gate && !holds_send_gate {
             match self.send_mutex(session_ref).try_lock_owned() {
                 Ok(gate) => Some(gate),
