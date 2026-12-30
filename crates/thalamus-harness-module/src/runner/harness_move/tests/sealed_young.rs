@@ -311,6 +311,56 @@ async fn a_young_chat_goes_to_another_runner_and_comes_back() {
     }
 }
 
+/// Somebody who stops two turns before their answers leaves two prompts at the end of the chat.
+#[tokio::test]
+async fn a_chat_that_ends_with_unanswered_prompts_moves_as_it_is() {
+    for (from, to) in [
+        (Shape::Opencode2, Shape::ClaudeCode),
+        (Shape::ClaudeCode, Shape::Opencode2),
+    ] {
+        for elsewhere in [false, true] {
+            let case = format!("{from:?} to {to:?}, from another runner: {elsewhere}");
+            let mut rows = unlike_the_rigs(chat(from, 2));
+            for _ in 0..2 {
+                let n = rows.len();
+                rows.extend(from.prompt(n, 1_000 + 10 * n as u64));
+            }
+            let (mut world, mut first) = around(uncut_source_of(from, rows).await).await;
+            let imported = if elsewhere {
+                let (_, package) = go_there(&world, &mut first, "one").await;
+                let package = theirs(&package, |_| {});
+                let request = serve_theirs(&world, package, "two", to.harness());
+                let route = import_route(&first, "two", to.harness());
+                call(&first.runner, &route, IMPORT, request).await
+            } else {
+                let owner = owner_of(&first);
+                let frozen = freeze(&first.runner, &owner, "one", to.harness())
+                    .await
+                    .unwrap();
+                let request = export_request("one", &frozen);
+                let package = call(&first.runner, &owner, EXPORT, request).await.unwrap();
+                let route = destination_route(&owner, to.harness(), "chat-one");
+                let request = import_request("one", to.harness(), &frozen, &package);
+                call(&first.runner, &route, IMPORT, request).await
+            };
+            let imported = imported.unwrap_or_else(|refused| panic!("{case}: {refused:?}"));
+            let new = imported["session_ref_new"].as_str().unwrap();
+            let (intent, _) = first.runner.test_staged_at(new).unwrap();
+            let list = list_of(&world, &intent);
+            assert_whole(&list, &first, &case);
+            let last: Vec<_> = list.messages.iter().rev().take(2).collect();
+            for row in &last {
+                assert_eq!(row.entry.role, Role::User, "{case}");
+                assert_eq!(row.entry.parts.len(), 1, "{case}: each prompt stands alone");
+            }
+            assert_ne!(last[0].entry.mid, last[1].entry.mid, "{case}");
+            let (intent, view) = start_whole(&mut world, &first, &imported).await;
+            let mut second = chat_at(&world, &first, to, &intent, &view);
+            goes_on(&mut second, &first, &case).await;
+        }
+    }
+}
+
 /// Pi and Antigravity have no rig here that goes on, so the staged chat is the end of this test.
 #[tokio::test]
 async fn a_young_chat_is_staged_on_every_other_harness() {

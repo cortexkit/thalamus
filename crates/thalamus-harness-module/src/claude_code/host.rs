@@ -1409,13 +1409,13 @@ impl ClaudeCodeHost {
         session_ref: &str,
         hashes: &[String],
     ) -> Result<Vec<Option<Vec<usize>>>, String> {
-        let before = match self.runner() {
+        let moved = match self.runner() {
             Some(runner) => runner
-                .messages_before(session_ref)
+                .moved_in_use(session_ref)
                 .map_err(|refusal| refusal.message)?,
-            None => 0,
+            None => false,
         };
-        if before == 0 {
+        if !moved {
             return Ok(vec![None; hashes.len()]);
         }
         let session = self

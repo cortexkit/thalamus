@@ -77,14 +77,10 @@ async fn a_final_tool_result_needs_a_complete_exchange() {
         let route = import_route(&rig, case, OPENCODE2);
         let answer = call(&rig.runner, &route, IMPORT, request).await;
         if case != "finished" {
+            // The coordinator knows the contract's codes, and no others end the import for it.
             let refusal = answer.unwrap_err();
-            assert!(
-                matches!(
-                    refusal.code.as_str(),
-                    "harness_move_package_invalid"
-                        | "harness_move_newest_has_tools"
-                        | "harness_move_newest_not_standalone"
-                ),
+            assert_eq!(
+                refusal.code, "harness_move_package_invalid",
                 "{case}: {refusal:?}"
             );
             continue;

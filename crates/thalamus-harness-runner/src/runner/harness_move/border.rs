@@ -184,6 +184,20 @@ impl Runner {
         }
     }
 
+    /// Whether a harness switch brought the session's messages here in use: those after its
+    /// border, or all of them when no older messages had been sealed yet
+    /// ([`crate::neutral::views::Views::moved_in_use`]).
+    pub fn moved_in_use(&self, session_ref: &str) -> Result<bool, Refusal> {
+        match self.compaction() {
+            Some(compaction) => Ok(compaction
+                .sessions
+                .views(session_ref)
+                .map_err(|error| Refusal::transient(&error))?
+                .moved_in_use()),
+            None => Ok(false),
+        }
+    }
+
     /// The `undo_past_sealed` refusal when the session's newest undo removed every message
     /// after its border, `None` otherwise.
     pub(in crate::runner) fn undone_past_border(

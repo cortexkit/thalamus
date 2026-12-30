@@ -561,8 +561,9 @@ impl Head {
             })
     }
 
-    /// The idle head's last entry must be an assistant answer. A user tail would
-    /// merge with the next prompt on resume and lose its entry id and old numbers.
+    /// Without a border, the first view cuts through the idle head's last entry, so that has to
+    /// be an assistant answer: a prompt there would merge with the next one on resume, and the
+    /// cut would name nothing.
     pub fn tail_refusal(&self, translated: &Finished) -> Option<Refusal> {
         tail_refusal(self.newest.as_deref(), translated)
     }
@@ -570,6 +571,14 @@ impl Head {
 
 /// [`Head::tail_refusal`] for a chat whose newest message is `newest`.
 fn tail_refusal(newest: Option<&str>, translated: &Finished) -> Option<Refusal> {
+    // After a border the view cuts no later than what it has summarized, so the newest
+    // messages stay as they are. A person who stopped a turn leaves a prompt without an answer.
+    let prompt = translated.after_border.is_some()
+        && translated.tail_role == Some(mapping::Role::User)
+        && !translated.tail_has_tools;
+    if prompt {
+        return None;
+    }
     if translated.tail_has_tools {
         return Some(Refusal::new(
             "harness_move_newest_has_tools",

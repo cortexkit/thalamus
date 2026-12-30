@@ -134,6 +134,30 @@ pub(super) fn package_invalid(reason: &str) -> Refusal {
     )
 }
 
+/// `refused` as an import may answer it. The translation has codes of its own for a chat that
+/// can't be written for the destination. A coordinator knows only the contract's codes: after an
+/// unknown one it can't tell whether the import is over, and doesn't let the old chat go on.
+fn named_by_contract(refused: Refusal) -> Refusal {
+    const OWN: &[&str] = &[
+        "harness_move_added_entry_without_source",
+        "harness_move_destination_not_fresh",
+        "harness_move_newer_message",
+        "harness_move_newest_has_tools",
+        "harness_move_newest_not_standalone",
+        "harness_move_not_supported",
+        "harness_move_plan_mismatch",
+    ];
+    if !OWN.contains(&refused.code.as_ref()) {
+        return refused;
+    }
+    let reason = refused.code.trim_start_matches("harness_move_");
+    Refusal::new(
+        errors::HARNESS_MOVE_PACKAGE_INVALID,
+        &refused.message,
+        Some(json!({"reason": reason})),
+    )
+}
+
 fn package_gone() -> Refusal {
     Refusal::new(
         errors::HARNESS_MOVE_PACKAGE_GONE,
@@ -1186,6 +1210,7 @@ impl Runner {
         let outcome = self
             .stage_import(binding, &request)
             .await
+            .map_err(named_by_contract)
             .and_then(|answer| serde_json::to_value(answer).map_err(unavailable));
         self.conclude(&asked, outcome)
     }

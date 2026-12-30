@@ -1,6 +1,8 @@
 //! Each trip starts in OpenCode, visits two other programs, then retraces its steps.
 //! The three trips together use every ordered pair once. Read the original messages
 //! after each switch and check the new request at the stand-in, not just the reply.
+//! Before each switch a person stops two turns, so the chat moves with two prompts that
+//! nobody answered.
 use super::super::{harness_move_agy as agy, harness_move_pi as pi};
 use super::*;
 use crate::management::OpenModel;
@@ -25,6 +27,40 @@ async fn real_switch_via_pi_and_antigravity() {
 #[ignore = "needs OpenCode 2, Pi, Claude Code, Antigravity and the holder image; loopback models"]
 async fn real_switch_via_antigravity_and_claude() {
     trip(ANTIGRAVITY, CLAUDE).await;
+}
+
+/// Send `prompt` and stop its turn once the model `has` it. The words around it make the
+/// stand-ins of Claude Code and Antigravity hold their answers.
+async fn stop_before_the_answer(
+    runner: &Runner,
+    binding: &Binding,
+    prompt: &str,
+    has: impl Fn() -> bool,
+) {
+    let words = format!("[[script:stopped]] ANTIGRAVITY_HOLD {prompt}");
+    let send = json!({"send_id": prompt, "prompt": words});
+    let run = started(runner, binding, &send).await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !has() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{prompt} never reached the model"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    call(runner, binding, "run.cancel", json!({"run_id": run}))
+        .await
+        .unwrap();
+    let ended = settle(runner, binding, &run, 60).await;
+    assert_eq!(ended["state"], "cancelled", "{prompt}: {ended}");
+    let own = entries(runner, binding, 0).await;
+    // A program can note the stop in a message of its own, which no request carries.
+    let last = own.iter().rev().find(|entry| entry["role"] != "system");
+    let last = last.unwrap();
+    assert!(
+        last["role"] == "user" && last.to_string().contains(prompt),
+        "{prompt} isn't the newest message: {last}"
+    );
 }
 
 async fn trip(first: &str, second: &str) {
@@ -72,17 +108,19 @@ async fn trip(first: &str, second: &str) {
         .unwrap();
     Box::pin(opencode.start_server()).await.unwrap();
     let capture = rig.root.join("claude-live");
-    let (_upstream, port) = standin(&capture, &json!({}));
+    let stopped = json!({"stopped": [{"text": "Too late.", "hold": 60,
+        "hold_file": "{out}/release"}]});
+    let (_upstream, port) = standin(&capture, &stopped);
     let _claude = Box::pin(serve_claude(&runner, &rig.ledger, &claude, port)).await;
     let out = rig.root.join("agy-upstream");
     let (_model, addr) = agy::upstream(&out);
     let _agent = Box::pin(agy::start_antigravity(&runner, &rig, &agent, addr)).await;
     let home = tempfile::tempdir().unwrap();
     pi::person_settings(home.path());
-    let (_pi_model, port) =
+    let (_pi_model, pi_port) =
         stand_in_model(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."), false);
     let commit = pi_hosted::build_commit().unwrap_or_else(|| "012345678".to_owned());
-    let config = pi::pi_config(&rig.root, port, &commit);
+    let config = pi::pi_config(&rig.root, pi_port, &commit);
     let endpoint = open_tests::endpoint_of(&runner, &pi);
     let hosted = pi_hosted::start_for_move_test(
         &endpoint,
@@ -105,6 +143,59 @@ async fn trip(first: &str, second: &str) {
     .await
     .expect("Pi's catalog was never read");
 
+    // The messages of every request that the model of `harness` got.
+    let opencode_port = rig.port;
+    let asked = |harness: &str| -> Vec<String> {
+        let (requests, field): (Vec<Value>, _) = match harness {
+            CLAUDE => (claude_requests(&capture), "messages"),
+            ANTIGRAVITY => (
+                std::fs::read_to_string(out.join("requests.jsonl"))
+                    .unwrap_or_default()
+                    .lines()
+                    .map(|line| serde_json::from_str::<Value>(line).unwrap()["request"].clone())
+                    .filter(|r| r["tools"].is_array())
+                    .collect(),
+                "contents",
+            ),
+            _ => {
+                let port = if harness == PI {
+                    pi_port
+                } else {
+                    opencode_port
+                };
+                let captures = open_tests::captures(port).into_iter();
+                (captures.map(|r| r["body"].clone()).collect(), "messages")
+            }
+        };
+        requests.iter().map(|r| r[field].to_string()).collect()
+    };
+    // The next answer of `harness`'s model waits, or goes on.
+    let hold = |harness: &str, held: bool| {
+        let file = match harness {
+            CLAUDE => capture.join("release"),
+            ANTIGRAVITY => out.join("release"),
+            _ => {
+                let port = if harness == PI {
+                    pi_port
+                } else {
+                    opencode_port
+                };
+                let path = if held { "hold-next" } else { "release" };
+                let url = format!("http://127.0.0.1:{port}/{path}");
+                let mut curl = std::process::Command::new("curl");
+                let output = curl.args(["-fsS", &url]).output().unwrap();
+                assert!(output.status.success(), "{output:?}");
+                return;
+            }
+        };
+        if held {
+            let _ = std::fs::remove_file(file);
+        } else {
+            std::fs::write(file, "").unwrap();
+        }
+    };
+
+    let mut unanswered: Vec<String> = Vec::new();
     let mut archived: Vec<Value> = Vec::new();
     let mut previous = OPENCODE2;
     let mut last_closed = 0;
@@ -149,39 +240,17 @@ async fn trip(first: &str, second: &str) {
         assert!(json!(old).to_string().contains("SOURCE-PROMPT-0"), "{edge}");
         let prompt = format!("visit-{visit}-first");
         Box::pin(turn(&runner, &moved.binding, &prompt)).await;
-        let requests: Vec<Value> = match to {
-            CLAUDE => claude_requests(&capture),
-            PI => open_tests::captures(port)
-                .into_iter()
-                .map(|r| r["body"].clone())
-                .collect(),
-            OPENCODE2 => rig
-                .captures()
-                .into_iter()
-                .map(|r| r["body"].clone())
-                .collect(),
-            ANTIGRAVITY => std::fs::read_to_string(out.join("requests.jsonl"))
-                .unwrap()
-                .lines()
-                .map(|line| serde_json::from_str::<Value>(line).unwrap()["request"].clone())
-                .filter(|r| r["tools"].is_array())
-                .collect(),
-            _ => unreachable!(),
-        };
-        let field = if to == ANTIGRAVITY {
-            "contents"
-        } else {
-            "messages"
-        };
-        let sent: Vec<_> = requests
-            .iter()
-            .map(|r| r[field].to_string())
+        let sent: Vec<_> = asked(to)
+            .into_iter()
             .filter(|r| r.contains(&prompt))
             .collect();
         assert_eq!(sent.len(), 1, "{edge}: {sent:?}");
         let text = &sent[0];
         assert_eq!(text.matches(&prompt).count(), 1, "{edge}: {text}");
         assert_eq!(text.matches(&kept).count(), 1, "{edge}: {text}");
+        for prompt in unanswered.drain(..) {
+            assert_eq!(text.matches(&prompt).count(), 1, "{edge}: {prompt}: {text}");
+        }
         assert!(
             text.contains(SUMMARY) && !text.contains("SOURCE-PROMPT-0"),
             "{edge}: {text}"
@@ -211,6 +280,19 @@ async fn trip(first: &str, second: &str) {
                     .contains(&reference),
                 "{edge}: the gateway timed out matching a prompt in the translated journal"
             );
+        }
+        for n in 1..=2 {
+            let prompt = format!("visit-{visit}-stopped-{n}");
+            hold(to, true);
+            Box::pin(stop_before_the_answer(
+                &runner,
+                &moved.binding,
+                &prompt,
+                || asked(to).iter().any(|request| request.contains(&prompt)),
+            ))
+            .await;
+            hold(to, false);
+            unanswered.push(prompt);
         }
         previous = to;
         last_closed = border;

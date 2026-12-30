@@ -108,13 +108,20 @@ async fn turn(runner: &Runner, binding: &Binding, prompt: &str) {
 
 /// [`turn`] of a whole send.
 async fn finish(runner: &Runner, binding: &Binding, send: Value) {
+    let run = started(runner, binding, &send).await;
+    let finished = settle(runner, binding, &run, 90).await;
+    assert_eq!(finished["state"], "completed", "{send}: {finished}");
+}
+
+/// The run that `send` starts. A program that has to start first gives none at once.
+async fn started(runner: &Runner, binding: &Binding, send: &Value) -> Value {
     let prompt = send["prompt"].as_str().unwrap();
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(90);
-    let run = loop {
+    loop {
         let sent: Result<Value, Refusal> =
             call(runner, binding, "session.send", send.clone()).await;
         match sent {
-            Ok(sent) if sent["run_id"].is_string() => break sent["run_id"].clone(),
+            Ok(sent) if sent["run_id"].is_string() => return sent["run_id"].clone(),
             Ok(_) => {}
             Err(refusal) if refusal.code == "transient" => {}
             Err(refusal) => panic!("{prompt}: {refusal:?}"),
@@ -124,9 +131,7 @@ async fn finish(runner: &Runner, binding: &Binding, send: Value) {
             "{prompt} started no run"
         );
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    };
-    let finished = settle(runner, binding, &run, 90).await;
-    assert_eq!(finished["state"], "completed", "{prompt}: {finished}");
+    }
 }
 
 /// The session's own entries, as its provider reads them.
@@ -449,7 +454,8 @@ pub(super) async fn photos(runner: &Arc<Runner>, binding: &Binding, rows: &[Valu
 
 /// Switch the chat of `source` to `to` as Agent Coordination does it, with the provider's
 /// first view installed: seal and freeze, export, import, install, start, leave. `covered` is
-/// the last message that the source's view covers.
+/// the last message that the source's view covers, 0 when it covers none: the chat then moves
+/// whole, and its first view cuts nothing.
 pub(super) async fn switch(
     runner: &Arc<Runner>,
     source: &Binding,
@@ -479,12 +485,15 @@ pub(super) async fn switch(
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     };
     let parts = &frozen["sealed"]["parts"];
-    let last = parts.as_array().unwrap().last().unwrap();
-    let border = last["through"]["ordinal"].as_u64().unwrap();
-    assert!(
-        border < covered,
-        "{id}: the border {border} lies in the cut turn"
-    );
+    if let Some(last) = parts.as_array().unwrap().last() {
+        let border = last["through"]["ordinal"].as_u64().unwrap();
+        assert!(
+            border < covered,
+            "{id}: the border {border} lies in the cut turn"
+        );
+    } else {
+        assert_eq!(covered, 0, "{id}: a covered message wasn't closed");
+    }
 
     let package = ask(
         runner,
@@ -527,12 +536,19 @@ pub(super) async fn switch(
         offset = page["next_offset"].as_u64();
     }
     let list: MoveList = serde_json::from_slice(&bytes).unwrap();
-    let cut = provider_cut(&list, covered);
+    let (cut, first_view) = match covered {
+        0 => (String::new(), View::seal(1, Vec::new())),
+        _ => {
+            let cut = provider_cut(&list, covered);
+            let view = view(1, &cut);
+            (cut, view)
+        }
+    };
     ask(
         runner,
         &binding,
         "session.install_view",
-        json!({"view": view(1, &cut), "tag_checkpoint": provider_checkpoint(&list)}),
+        json!({"view": first_view, "tag_checkpoint": provider_checkpoint(&list)}),
     )
     .await
     .unwrap();
@@ -681,11 +697,9 @@ pub(super) struct Source {
     pub covered: u64,
 }
 
-/// A chat of imported turns and two of its own, under a view that keeps the last two turns
-/// before the newest one. The first of them starts with two prompts in a row, which Claude Code
-/// sends as one message. With `between` the view cuts between the two. With `recorded` the
-/// newest turns have everything that can stand beside a message.
-pub(super) async fn source_chat(label: &str, between: bool, recorded: bool) -> Source {
+/// A chat of imported turns and one of its own, with no view yet. The last imported turn starts
+/// with two prompts in a row, which Claude Code sends as one message.
+async fn open_chat(label: &str, recorded: bool) -> Source {
     let mc = Arc::new(super::super::test_providers::Mc::default());
     mc.provides
         .lock()
@@ -699,6 +713,8 @@ pub(super) async fn source_chat(label: &str, between: bool, recorded: bool) -> S
         if row["type"] == "user" {
             row["text"] = json!(format!("SOURCE-PROMPT-{n}"));
         }
+        // The history repeats one recorded turn. A chat's calls have ids of their own.
+        replace_strings(row, "call_probe", &format!("call_probe_{n}"));
     }
     let at = rows.iter().rposition(|row| row["type"] == "user").unwrap();
     let mut before = rows[at].clone();
@@ -735,6 +751,26 @@ pub(super) async fn source_chat(label: &str, between: bool, recorded: bool) -> S
     )
     .await;
     turn(&rig.runner, &source, "SOURCE-TURN-1").await;
+    Source {
+        rig,
+        mc,
+        binding: source,
+        plan,
+        covered: 0,
+    }
+}
+
+/// [`open_chat`] with a second turn, under a view that keeps the last two turns before the
+/// newest one. With `between` the view cuts between the two prompts in a row. With `recorded`
+/// the newest turns have everything that can stand beside a message.
+pub(super) async fn source_chat(label: &str, between: bool, recorded: bool) -> Source {
+    let Source {
+        rig,
+        mc,
+        binding: source,
+        plan,
+        ..
+    } = open_chat(label, recorded).await;
     // The view covers all but the last two turns before this one.
     let own = entries(&rig.runner, &source, 0).await;
     let asked = prompts(&own);
@@ -777,6 +813,59 @@ async fn real_harness_move_after_a_border_there_and_back() {
 #[ignore = "needs OpenCode 2 and a move-proven Claude Code release; loopback model"]
 async fn real_harness_move_after_a_border_between_two_prompts() {
     there_and_back("move-between-prompts", true).await;
+}
+
+/// A chat that has no summary yet moves whole. Claude Code makes one message of the two prompts
+/// in a row all the same, and the gateway takes it apart again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2 and a move-proven Claude Code release; loopback model"]
+async fn real_harness_move_of_a_whole_chat_with_two_prompts_in_a_row() {
+    let Source {
+        mut rig,
+        mc,
+        binding: source,
+        plan,
+        covered,
+    } = open_chat("move-whole", false).await;
+    rig._watcher.abort();
+    rig.running.release().await;
+    let hosts = hosts(&mut rig, &mc, &json!({})).await;
+    let runner = &hosts.runner;
+    let moved = switch(
+        runner,
+        &source,
+        claude_code::HARNESS,
+        &claude_model(),
+        &plan,
+        covered,
+    )
+    .await;
+    assert_eq!(moved.list.border(), None, "a message was closed");
+    let brought = entries(runner, &moved.binding, 0).await;
+    assert_eq!(brought.len(), moved.list.messages.len());
+    let parts = shown(&brought);
+    let first = parts
+        .iter()
+        .position(|part| part.contains("SOURCE-PROMPT-FIRST-OF-TWO"))
+        .expect("the first of the two prompts came along");
+    assert!(parts[first + 1].contains("SOURCE-PROMPT-"), "{parts:?}");
+
+    turn(runner, &moved.binding, "WHOLE-TURN-1").await;
+    turn(runner, &moved.binding, "WHOLE-TURN-2").await;
+    let bodies = claude_requests(&hosts.capture);
+    let first = request_with(&bodies, "WHOLE-TURN-1");
+    let second = request_with(&bodies, "WHOLE-TURN-2");
+    assert_eq!(second[..first.len()], first[..], "the history changed");
+    let text = first.join("\n");
+    let mut from = 0;
+    for part in &parts {
+        let at = text[from..]
+            .find(part)
+            .unwrap_or_else(|| panic!("{part} is missing or out of order: {text}"));
+        from += at + part.len();
+    }
+    let after = entries(runner, &moved.binding, 0).await;
+    assert_eq!(after[..brought.len()], brought[..]);
 }
 
 fn claude_model() -> Value {
@@ -974,9 +1063,10 @@ async fn there_and_back(label: &str, between: bool) {
         .iter()
         .map(|body| String::from_utf8_lossy(body).contains("sealed_through"))
         .collect();
+    // The first runner's, this runner's before the chat leaves, and one after each switch.
     assert_eq!(
         setups,
-        [false, true, true],
+        [false, false, true, true],
         "a moved chat's Setup names its border"
     );
     if let Some(folder) = samples() {
