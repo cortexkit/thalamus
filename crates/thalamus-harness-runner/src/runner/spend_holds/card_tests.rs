@@ -2,6 +2,7 @@
 use super::*;
 use crate::routing::{tests::Fake, CallFailure};
 use std::sync::atomic::Ordering::SeqCst;
+use tokio::sync::oneshot;
 
 struct Paused {
     f: stand_in::Fixture,
@@ -216,6 +217,117 @@ async fn card_withdrawal_isnt_owed_by_a_run_that_was_allowed_to_go_on() {
 fn run_of(paused: &Paused) -> RunRecord {
     let runner = &paused.f.runner;
     runner.admitted_run(&paused.session).unwrap().unwrap()
+}
+
+#[tokio::test]
+async fn card_withdrawal_takes_back_a_first_card_during_or_after_cancel() {
+    for before_end in [true, false] {
+        let f = stand_in::fixture();
+        let owner = stand_in::owner();
+        let session = owner.session_ref().unwrap();
+        let fake = Fake::new();
+        let relay = Relay::open(fake.clone(), f.store.clone(), None).unwrap();
+        f.runner.set_routing(relay.clone());
+        f.runner.set_spend_check_waits(true);
+        f.call(
+            &owner,
+            "session.send",
+            json!({"send_id":"late-card", "prompt":"hello",
+            "model":{"provider":"anthropic","model":"opus"}}),
+        )
+        .await
+        .unwrap();
+        f.handover_finished(&session).await;
+        f.observe(&session).await;
+        let run = f.runner.admitted_run(&session).unwrap().unwrap().run_id;
+
+        *fake.answer.lock().unwrap() =
+            Ok(json!({"account":{"account_id":"a","credential_id":"a-key","method":"apikey"}}));
+        *fake.verdict_reply.lock().unwrap() = Ok(pending());
+        let (entered, asking) = oneshot::channel();
+        let (answer, unblock) = oneshot::channel();
+        *fake.verdict_gate.lock().unwrap() = Some((entered, unblock));
+        let routing = tokio::spawn({
+            let (runner, session) = (f.runner.clone(), session.clone());
+            async move {
+                runner
+                    .route_account_reply(
+                        &session,
+                        &json!({"op":"account_for",
+                "provider":"anthropic", "model":"opus", "request_id":"first", "step":"main",
+                "refusals":true}),
+                    )
+                    .await
+            }
+        });
+        asking.await.unwrap();
+        let (entered, stopping) = oneshot::channel();
+        let (end_turn, unstop) = oneshot::channel();
+        *f.host.pause_next_interrupt.lock().unwrap() = Some((entered, unstop));
+        let stop = tokio::spawn({
+            let runner = f.runner.clone();
+            let request = json!({"method":"run.cancel", "params":{"run_id":run}}).to_string();
+            async move { runner.dispatch(&owner, request.as_bytes()).await }
+        });
+        stopping.await.unwrap();
+        routing.await.unwrap();
+
+        let stored = || {
+            f.runner
+                .store
+                .read(&session, |tx| tx.run_state::<RunRecord>(&run))
+                .unwrap()
+                .unwrap()
+        };
+        assert!(stored().cancel_requested);
+        assert!(!stored().terminal());
+        assert!(f.runner.store.next_card_withdrawal().unwrap().is_none());
+
+        let end = async {
+            end_turn.send(()).unwrap();
+            stop.await.unwrap().unwrap();
+            f.observe(&session).await;
+            assert!(stored().terminal());
+        };
+        tokio::pin!(end);
+        if !before_end {
+            end.as_mut().await;
+        }
+        answer.send(()).unwrap();
+        let withdrawal = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(work) = f.runner.store.next_card_withdrawal().unwrap() {
+                    break work;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("late approval must be withdrawn even before the host ends");
+        assert_eq!(withdrawal.owner, "astrocyte");
+        assert_eq!(
+            withdraw_once(&f.runner.store, &relay, &f.runner.clock)
+                .await
+                .unwrap(),
+            Some(Duration::ZERO)
+        );
+        if before_end {
+            end.as_mut().await;
+        }
+        assert_eq!(
+            withdraw_once(&f.runner.store, &relay, &f.runner.clock)
+                .await
+                .unwrap(),
+            None
+        );
+        let calls = fake.calls.lock().unwrap();
+        let mut withdrawals = calls
+            .iter()
+            .filter(|(_, method, _)| method == "budget.withdraw");
+        let (_, _, body) = withdrawals.next().unwrap();
+        assert_eq!(body["request_id"], withdrawal.request_id);
+        assert!(withdrawals.next().is_none());
+    }
 }
 
 /// The question is asked again while the run ends. What comes back afterwards belongs to nobody:

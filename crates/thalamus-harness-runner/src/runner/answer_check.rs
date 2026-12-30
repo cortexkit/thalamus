@@ -266,13 +266,13 @@ fn make_send(
     }
 }
 
-/// The person's messages of `run`, as the id and place of each, newest first. The run names its
+/// The landed send messages of `run`, as the id and place of each, newest first. The run names its
 /// sends, and only a send says who wrote a message: Claude Code and Antigravity also store the
 /// results of the turn's tools as messages of the user, hundreds in a long turn.
-fn persons_messages(
+fn landed_messages(
     tx: &store::Tx<'_>,
-    session: &SessionRecord,
     run: &RunRecord,
+    mut include: impl FnMut(&store::records::SendFacts) -> bool,
 ) -> rusqlite::Result<Vec<(String, u64)>> {
     let mut messages = Vec::new();
     // A run read without its calls has no `steers` either; the store lists them.
@@ -281,7 +281,7 @@ fn persons_messages(
         let Some((mid, facts)) = tx.landed_send(send)? else {
             continue;
         };
-        if !person(session, &facts) {
+        if !include(&facts) {
             continue;
         }
         let entry = tx.entry_index_by_mid(&run.lineage, &mid)?;
@@ -294,11 +294,11 @@ fn persons_messages(
     Ok(messages)
 }
 
-/// The messages of `persons` among those of a request, and the newest ones of the request up to the
+/// The run's landed sends among the messages of a request, and its newest messages up to the
 /// first that is `stored`: a prompt can reach the gateway before intake has stored it.
 fn carried<'a>(
     newest_first: impl IntoIterator<Item = &'a str>,
-    mut persons: Vec<(String, u64)>,
+    mut landed: Vec<(String, u64)>,
     mut stored: impl FnMut(&str) -> rusqlite::Result<bool>,
 ) -> rusqlite::Result<Vec<String>> {
     let mut named = Vec::new();
@@ -309,11 +309,11 @@ fn carried<'a>(
             continue;
         }
         newer = false;
-        if persons.is_empty() {
+        if landed.is_empty() {
             break;
         }
-        if let Some(at) = persons.iter().position(|(person, _)| person == mid) {
-            named.push(persons.swap_remove(at).0);
+        if let Some(at) = landed.iter().position(|(sent, _)| sent == mid) {
+            named.push(landed.swap_remove(at).0);
         }
     }
     Ok(named)
@@ -599,9 +599,9 @@ impl Runner {
         })
     }
 
-    /// Which messages of the person in run `run_id` a request carries, given the ids of its
-    /// messages, newest first. This runs before each request of a turn that can hold hundreds of
-    /// messages, so it looks up the few that the run's sends wrote, and none of the others.
+    /// Which messages of run `run_id` a request carries, given its message ids, newest first.
+    /// A session plan can change which senders it marks `person` before the run ends. Keep
+    /// the IDs independent of that flag, looking up only the few messages the run's sends wrote.
     pub fn answer_check_rendered<'a>(
         &self,
         reference: &str,
@@ -618,8 +618,8 @@ impl Runner {
             let Some(run) = tx.run_state::<RunRecord>(run_id)? else {
                 return Ok(None);
             };
-            let persons = persons_messages(tx, &session, &run)?;
-            let named = carried(newest_first, persons, |mid| {
+            let landed = landed_messages(tx, &run, |_| true)?;
+            let named = carried(newest_first, landed, |mid| {
                 Ok(tx.entry_ordinal(&session.lineage, mid)?.is_some())
             })?;
             Ok(Some(AnswerCheckRequest::Entries(named)))
@@ -730,7 +730,10 @@ impl Runner {
             {
                 return Ok(None);
             }
-            let Some(prompt) = persons_messages(tx, session, run)?.into_iter().next() else {
+            let Some(prompt) = landed_messages(tx, run, |facts| person(session, facts))?
+                .into_iter()
+                .next()
+            else {
                 return Ok(None);
             };
             let mut replies = tx.tx.prepare_cached(

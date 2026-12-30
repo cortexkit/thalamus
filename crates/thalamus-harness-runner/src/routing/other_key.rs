@@ -118,6 +118,33 @@ impl Present {
         )
     }
 
+    pub(crate) fn abandon_question(
+        &self,
+        relay: &Relay,
+        tx: &rusqlite::Connection,
+        session: &str,
+        run: &str,
+        id: &str,
+    ) -> rusqlite::Result<usize> {
+        relay.abandon_key_question(tx, (session, run), id, &self.module)
+    }
+
+    pub(crate) fn abandon_grant(
+        &self,
+        tx: &rusqlite::Connection,
+        run: &str,
+        grant: &Grant,
+        now: u64,
+        unanswered_verdict: Option<&str>,
+    ) -> rusqlite::Result<usize> {
+        let inserted = self.release_grant(tx, run, grant, now)?;
+        account_release::bind_abandoned_key(tx, &grant.id, unanswered_verdict)?;
+        if unanswered_verdict.is_some() {
+            self.wait_for_provisional_hold(tx, grant, now)?;
+        }
+        Ok(inserted)
+    }
+
     pub(crate) fn wait_for_provisional_hold(
         &self,
         tx: &rusqlite::Connection,
@@ -178,6 +205,7 @@ pub(crate) enum Search {
     Wider(Box<SpendLimitReached>),
     Ended(Box<RunError>),
     Unsettled(crate::runner::spend_wait::Unsettled),
+    Incompatible,
     Unanswered,
 }
 
@@ -262,6 +290,22 @@ fn read_answer(reply: Result<Value, CallFailure>, question: &Value, module: &str
 }
 
 impl Relay {
+    async fn key_router_compatible(&self, present: &Present) -> Option<bool> {
+        let (live, _) = self.provider.target().await.ok()?;
+        if live != present.module {
+            return Some(false);
+        }
+        let names = self.provider.card_capabilities(&live).await?;
+        Some(supports(&names))
+    }
+
+    pub(crate) async fn key_router_changed(&self, present: &Present, deadline: Instant) -> bool {
+        matches!(
+            tokio::time::timeout_at(deadline, self.key_router_compatible(present)).await,
+            Ok(Some(false))
+        )
+    }
+
     pub(crate) fn set_other_key_at_limit(&self, enabled: bool) {
         self.provider.set_other_key_at_limit(enabled);
     }
@@ -318,13 +362,12 @@ impl Relay {
             .as_str()
             .expect("a stored admission id");
         let outcome = tokio::time::timeout_at(deadline, async {
-            let (live, names) = self.provider.target().await.ok()?;
-            if &live != module || !names.is_some_and(|names| supports(&names)) {
-                return None;
+            if !self.key_router_compatible(present).await? {
+                return Some(Search::Incompatible);
             }
             let until = Instant::now() + Duration::from_secs(60);
             let watched =
-                account_release::Question::sent(self, (session, run), id, module, until, false);
+                account_release::Question::for_key(self, (session, run), id, module, until);
             let (send, answer) = tokio::sync::oneshot::channel();
             let relay = self.clone();
             let pending = Pending {
@@ -433,26 +476,22 @@ impl Pending {
     async fn answer(
         self,
         relay: Arc<Relay>,
-        watched: Option<account_release::Question>,
+        watched: account_release::Question,
         until: Instant,
         send: tokio::sync::oneshot::Sender<Search>,
     ) {
-        let watched = if let Some(watched) = watched {
-            let registered = tokio::task::spawn_blocking(move || {
-                let ready = watched.remember_before_send();
-                (ready, watched)
-            })
-            .await;
-            match registered {
-                Ok((Ok(true), watched)) => Some(watched),
-                Ok((_, watched)) => {
-                    watched.finish(false, false).await;
-                    return;
-                }
-                Err(_) => return,
+        let registered = tokio::task::spawn_blocking(move || {
+            let ready = watched.remember_before_send();
+            (ready, watched)
+        })
+        .await;
+        let watched = match registered {
+            Ok((Ok(true), watched)) => watched,
+            Ok((_, watched)) => {
+                watched.finish(false, false).await;
+                return;
             }
-        } else {
-            None
+            Err(_) => return,
         };
         let module = &self.present.module;
         let reply = tokio::time::timeout_at(
@@ -470,9 +509,7 @@ impl Pending {
         let mut parsed = read_answer(reply, &self.question, module);
         if let Search::Grant(grant) = &parsed {
             let Some(runner) = relay.runner.get().and_then(std::sync::Weak::upgrade) else {
-                if let Some(watched) = watched {
-                    watched.finish(true, true).await;
-                }
+                watched.finish(true, true).await;
                 return;
             };
             let grant = grant.clone();
@@ -493,12 +530,10 @@ impl Pending {
                 parsed = Search::Unanswered;
             }
         }
-        if let Some(watched) = watched {
-            if matches!(parsed, Search::Unanswered) {
-                watched.finish(true, true).await;
-            } else {
-                watched.expired().await;
-            }
+        if matches!(parsed, Search::Unanswered) {
+            watched.finish(true, true).await;
+        } else {
+            watched.expired().await;
         }
         let _ = send.send(parsed);
     }
