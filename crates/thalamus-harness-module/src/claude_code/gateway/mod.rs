@@ -1956,6 +1956,12 @@ async fn step(
         let cleared = forward::clear(&*state.sessions, &held)
             .await
             .map_err(|refusal| untrusted(state, hosted, &run, refusal))?;
+        // A restart doesn't wait for a request that itself waits for an account or a limit. So
+        // it can have begun meanwhile, and would cut the answer.
+        state
+            .sessions
+            .hold_before_restart(&hosted.session_ref)
+            .await;
         if sending.is_none() {
             record_handoff().await;
         }
