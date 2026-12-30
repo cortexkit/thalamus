@@ -13,6 +13,8 @@ use std::{
 };
 use tokio::time::Instant;
 
+/// Code Tools takes no route for a person's own chat without it. This question asks nobody.
+const ASKS_PERSON: &str = "asks_person/v1";
 const ANSWER: Duration = Duration::from_secs(2);
 const AGAIN: Duration = Duration::from_secs(60);
 /// How long a scope waits for Code Tools to say anything. It can be away for good.
@@ -30,7 +32,8 @@ pub(super) async fn of(connection_file: &Path, harness: &str, scope: &Scope) -> 
     let id = scope.route_scope();
     let request = json!({"method": "scope.background_tasks",
         "params": {"scope": {"owner": id.owner, "ref": id.scope_ref, "epoch": id.epoch}}});
-    let answer = window::ask(connection_file, harness, scope, "aft", request, ANSWER).await;
+    let to = ("aft", &[ASKS_PERSON][..]);
+    let answer = window::ask(connection_file, harness, scope, to, request, ANSWER).await;
     match answer {
         Ok(answer)
             if answer["running"]

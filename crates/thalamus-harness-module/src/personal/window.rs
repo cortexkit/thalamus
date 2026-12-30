@@ -53,7 +53,7 @@ pub(super) async fn answer(
     };
     let answer = if scope.magic_context {
         let module = super::plan::MAGIC_CONTEXT;
-        ask(connection_file, harness, &scope, module, body, wait).await
+        ask(connection_file, harness, &scope, (module, &[]), body, wait).await
     } else {
         Err(Fault::Away)
     };
@@ -63,12 +63,12 @@ pub(super) async fn answer(
     }
 }
 
-/// Ask `module` about the chat of `scope`.
+/// Ask `module` about the chat of `scope`, on a route that declares `words`.
 pub(super) async fn ask(
     connection_file: &Path,
     harness: &str,
     scope: &Scope,
-    module: &str,
+    (module, words): (&str, &[&str]),
     body: Value,
     wait: Duration,
 ) -> Result<Value, Fault> {
@@ -79,13 +79,18 @@ pub(super) async fn ask(
         .map_err(|_| Fault::Away)?
         .map_err(|_| Fault::Away)?;
     let left = by.saturating_duration_since(tokio::time::Instant::now());
-    let options = CallOptions {
+    let mut options = CallOptions {
         scope: Some(scope.route_scope().selector()),
         timeout: left,
         // The dialog asks again in two seconds; a person who gave a command waits a little.
         route_retry_deadline: left / 2,
         ..Default::default()
     };
+    for word in words {
+        options = options
+            .with_consumer_capability(*word)
+            .expect("a static capability");
+    }
     let target = RouteTarget::ManagementSurface {
         module_id: module.into(),
     };

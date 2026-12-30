@@ -1097,11 +1097,11 @@ impl Apps {
     }
 
     /// The chats of `live` whose scopes are due to end: closed or idle for long, without a call
-    /// that runs, not in `kept`, and not the parent of one that stays.
+    /// that runs, and not the parent of one that stays. With `among`, only those chats.
     fn due<'a>(
         &self,
         live: &'a [Live],
-        kept: &BTreeSet<String>,
+        among: Option<&BTreeSet<String>>,
         now: u64,
     ) -> Result<BTreeSet<&'a str>, Refusal> {
         let mut candidates = BTreeSet::new();
@@ -1109,7 +1109,7 @@ impl Apps {
             if !chat.closing && now.saturating_sub(chat.used) < IDLE_MS {
                 continue;
             }
-            if kept.contains(&chat.scope.session) {
+            if among.is_some_and(|among| !among.contains(&chat.scope.session)) {
                 continue;
             }
             if self
@@ -1146,14 +1146,15 @@ impl Apps {
         Ok(candidates)
     }
 
-    /// The due chats that have to wait for a command of theirs.
-    async fn kept(&self, waiting: &mut Waiting, now: u64) -> BTreeSet<String> {
-        let mut kept = BTreeSet::new();
+    /// The due chats without a command that runs on. Only these may end: a chat can come due
+    /// after this look, when its last call ends, and nobody has asked for its commands yet.
+    async fn finished(&self, waiting: &mut Waiting, now: u64) -> BTreeSet<String> {
+        let mut finished = BTreeSet::new();
         let Ok(live) = self.live() else {
-            return kept;
+            return finished;
         };
-        let Ok(due) = self.due(&live, &kept, now) else {
-            return kept;
+        let Ok(due) = self.due(&live, None, now) else {
+            return finished;
         };
         waiting.only(&due);
         for chat in live
@@ -1167,21 +1168,21 @@ impl Apps {
             } else {
                 true
             };
-            if waits {
-                kept.insert(session.clone());
+            if !waits {
+                finished.insert(session.clone());
             }
         }
-        kept
+        finished
     }
 
     async fn expire(
         &self,
         state: &mut Chats,
         now: u64,
-        kept: &BTreeSet<String>,
+        finished: &BTreeSet<String>,
     ) -> Result<(), Refusal> {
         let live = self.live()?;
-        let candidates = self.due(&live, kept, now)?;
+        let candidates = self.due(&live, Some(finished), now)?;
         if candidates.is_empty() {
             return Ok(());
         }
@@ -1242,9 +1243,9 @@ impl Apps {
                 () = self.closed.notified() => {}
             }
             // Code Tools is asked without the lock: opening a chat needs it.
-            let kept = self.kept(&mut waiting, crate::now().0).await;
+            let finished = self.finished(&mut waiting, crate::now().0).await;
             let mut state = self.state.lock().await;
-            let _ = self.expire(&mut state, crate::now().0, &kept).await;
+            let _ = self.expire(&mut state, crate::now().0, &finished).await;
             state.owner.retry_sync(&self.db).await;
         }
     }
