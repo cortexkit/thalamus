@@ -95,6 +95,7 @@ class Module {
     return { accepted: true, result: { outcome: "completed", result: { content: [{ type: "text", text: "ran" }] } } };
   }
   private advance() { this.waiting = this.asks.shift(); if (this.waiting === undefined) this.ran++; for (const go of this.changed.splice(0)) go(); }
+  replace(question: OwnQuestion) { this.waiting = question; for (const go of this.changed.splice(0)) go(); }
   withdraw() { this.waiting = undefined; this.takesBack = true; for (const go of this.changed.splice(0)) go(); }
   call: OwnCall = (async (path: string, body: { answer?: OwnAnswer; knows?: string }) => {
     this.paths.push(path);
@@ -197,7 +198,7 @@ test("a question goes to the app as it came, and the yes lets the call run", asy
   await until(() => app.open.length === 1);
   assert.equal(module.ran, 0);
   assert.deepEqual(app.asserted, [{
-    sessionID: CHAT, agent: "build", action: "edit", resources: ["src/a.rs"], save: ["*"], metadata: { filepath: "src/a.rs" },
+    sessionID: CHAT, agent: "build", action: "edit", resources: ["src/a.rs"], save: ["*"], metadata: { filepath: "src/a.rs", cortexkit_question: "q1" },
     source: { type: "tool", messageID: "msg_1", id: "call_7" },
   }]);
   app.open[0]!.settle();
@@ -272,6 +273,41 @@ test("a question that nobody waits for any more leaves the screen without touchi
   assert.ok(!app.replies.includes("reject"));
 });
 
+test("taking a question back never answers the one that follows it", async () => {
+  const { app, module, run } = await setup();
+  // OpenCode lists its questions only after the next one has reached the screen.
+  const { list } = app.permission;
+  app.permission.list = async () => { await until(() => app.asserted.length === 2); return list(); };
+  module.asks = [question()];
+  const running = run();
+  await until(() => app.open.length === 1);
+  module.replace(question({ id: "q2", patterns: ["src/b.rs"] }));
+  await until(() => app.replies.length === 1);
+  await until(() => app.open.length === 1);
+  assert.deepEqual(app.open[0]!.resources, ["src/b.rs"]);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(module.ran, 0);
+  app.open[0]!.settle(tagged("Permission.DeclinedError"));
+  await assert.rejects(running);
+  assert.deepEqual(module.answers, [{ question: "q2", outcome: "rejected" }]);
+  assert.equal(module.ran, 0);
+});
+
+test("a question taken back before OpenCode has it never reaches the screen", async () => {
+  const { app, module, run } = await setup();
+  let go = () => {};
+  const { get } = app.agent;
+  app.agent.get = async () => { await new Promise<void>((resolve) => { go = resolve; }); return get(); };
+  module.asks = [question({ permission: "bash", patterns: ["bash_write yes"], about: "terminal_text" })];
+  const running = run();
+  await until(() => module.paths.at(-1) === "/own/tools/wait");
+  module.withdraw();
+  assert.deepEqual(await running, { content: "ended without an answer" });
+  go();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(app.asserted.length, 0);
+});
+
 test("a call survives a restart of the module, and says so when CortexKit isn't there at all", async () => {
   const { app, module, run } = await setup();
   module.asks = [question()];
@@ -324,7 +360,7 @@ test("an unreadable command is asked about as soon as any rule restricts command
     }
     await running;
     // OpenCode's own check of a command that nobody can read looks for a reason.
-    assert.deepEqual(app.asserted[0]!.metadata, asked ? undefined : { reason: "" }, version);
+    assert.deepEqual(app.asserted[0]!.metadata, { ...(asked ? {} : { reason: "" }), cortexkit_question: "q1" }, version);
   }
   // Another call isn't asked about because this one was.
   const { app } = await setup();

@@ -124,7 +124,7 @@ export function createOwnTools({ call, kept, questions, settled = () => {}, away
         call, key: { session_id: sessionID, call_id: id, call_key: `${messageID}/${id}` }, tool: tool.name, args: input ?? {}, ...(reading === undefined ? {} : { reading }),
         limitMs: deadline(tool, input), signal: context.signal, now, onError,
         ask: (question) => questions.ask(question, place),
-        withdraw: () => void questions.withdraw(place).catch(onError),
+        withdraw: (question) => void questions.withdraw(question, place).catch(onError),
       });
       if (typeof reply === "object") waits = typeof reply.step_asks === "string" ? reply.step_asks : undefined;
       if (refused !== undefined) throw refused.error;
