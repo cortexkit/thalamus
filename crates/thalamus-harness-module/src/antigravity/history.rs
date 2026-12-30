@@ -16,9 +16,9 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 pub(super) const PAGE: usize = 32;
 const MAX_STEP: i64 = 16 * 1024 * 1024;
@@ -109,8 +109,43 @@ struct Stored {
     idx: i64,
     kind: u64,
     body: Value,
+    /// The model's thinking, which the body can't hold ([`Journal::thinking_of`]).
+    thinking: Option<String>,
     /// The pictures that the step names, in stored order.
     pictures: Vec<pictures::Mark>,
+}
+
+/// The thinking of the model steps whose bodies were read last. Whoever reads a page of bodies
+/// asks for the thinking of each right after, and to open the step database for one step takes
+/// longer than to read the whole page.
+#[derive(Default)]
+struct Thoughts {
+    /// By the digest of the step's payload.
+    held: HashMap<String, Option<String>>,
+    /// The digests, the oldest first.
+    order: VecDeque<String>,
+    bytes: usize,
+}
+
+impl Thoughts {
+    const STEPS: usize = 512;
+    const BYTES: usize = 1024 * 1024;
+
+    fn hold(&mut self, digest: &str, thinking: Option<String>) {
+        if self.held.contains_key(digest) {
+            return;
+        }
+        self.bytes += thinking.as_ref().map_or(0, String::len);
+        self.held.insert(digest.to_owned(), thinking);
+        self.order.push_back(digest.to_owned());
+        while self.order.len() > Self::STEPS || self.bytes > Self::BYTES {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            let dropped = self.held.remove(&oldest).flatten();
+            self.bytes -= dropped.map_or(0, |text| text.len());
+        }
+    }
 }
 
 /// A stored step for the gateway, which has to know the pictures a request holds for it.
@@ -127,6 +162,7 @@ pub(super) struct Journal {
     decoder: Arc<Decoder>,
     left_out: LeftOut,
     names: StepNames,
+    thoughts: Mutex<Thoughts>,
 }
 
 impl Journal {
@@ -138,6 +174,7 @@ impl Journal {
             decoder,
             names,
             left_out: Arc::new(|| Ok(BTreeSet::new())),
+            thoughts: Mutex::default(),
         }
     }
 
@@ -167,6 +204,7 @@ impl Journal {
             Ok(Stored {
                 idx,
                 kind: step.number("type").unwrap_or_default(),
+                thinking: thinking(&step),
                 pictures: pictures::marks(&step, idx),
                 body,
             })
@@ -484,12 +522,7 @@ impl Journal {
         let Some(payload) = self.sealed_payload(idx, digest)? else {
             return Ok(None);
         };
-        let step = self.decoder.step(&payload)?;
-        Ok(step
-            .named("planner_response")
-            .and_then(|reply| reply.text("thinking"))
-            .filter(|text| !text.is_empty())
-            .map(str::to_owned))
+        Ok(thinking(&self.decoder.step(&payload)?))
     }
 
     fn stored_payload(&self, idx: i64) -> Result<Option<Vec<u8>>, String> {
@@ -586,6 +619,14 @@ impl Journal {
     pub fn before(&self, before: i64, floor: i64) -> Result<Vec<(i64, Value)>, String> {
         self.bodies(NEWEST_FIRST, before, floor, PAGE)
     }
+}
+
+/// The model's thinking in `step`.
+fn thinking(step: &Message<'_>) -> Option<String> {
+    step.named("planner_response")
+        .and_then(|reply| reply.text("thinking"))
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
 }
 
 impl From<Stored> for Sent {
@@ -740,11 +781,16 @@ impl HarnessContent for Journal {
         for idx in mids.iter().filter_map(|id| self.names.index(id)) {
             steps.extend(self.at(&tx, &saved, idx)?);
         }
-        found.extend(
-            self.shown(&tx, &saved, steps)?
-                .into_iter()
-                .map(|step| (self.names.mid(step.idx), step.body)),
-        );
+        let shown = self.shown(&tx, &saved, steps)?;
+        let mut thoughts = self.thoughts.lock().unwrap_or_else(|p| p.into_inner());
+        for step in shown {
+            if let (Some("model"), Some(digest)) =
+                (step.body["kind"].as_str(), step.body["stepDigest"].as_str())
+            {
+                thoughts.hold(digest, step.thinking);
+            }
+            found.insert(self.names.mid(step.idx), step.body);
+        }
         Ok(found)
     }
 
@@ -755,7 +801,14 @@ impl HarnessContent for Journal {
     fn thinking(&self, message: &Value) -> Result<Option<String>, String> {
         let step = message["id"].as_str().and_then(|id| self.names.index(id));
         match (step, message["stepDigest"].as_str()) {
-            (Some(idx), Some(digest)) => self.thinking_of(idx, digest),
+            (Some(idx), Some(digest)) => {
+                let held = self.thoughts.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(thinking) = held.held.get(digest) {
+                    return Ok(thinking.clone());
+                }
+                drop(held);
+                self.thinking_of(idx, digest)
+            }
             _ => Ok(None),
         }
     }
