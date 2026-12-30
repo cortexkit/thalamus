@@ -265,7 +265,8 @@ def verify_target(args):
             with archive.open(entry) as source, destination.open("xb") as output:
                 shutil.copyfileobj(source, output)
         executable.chmod(0o755)
-        version = subprocess.check_output([str(executable), "--version"], text=True, timeout=15).strip()
+        # On an Apple silicon Mac, Rosetta translates the whole Intel program at its first start.
+        version = subprocess.check_output([str(executable), "--version"], text=True, timeout=300).strip()
         if version != f"{BINARY} {args.version} (commit {args.revision})":
             raise ValueError(f"{path}: unexpected --version for {args.revision}: {version!r}")
         if not macos:
