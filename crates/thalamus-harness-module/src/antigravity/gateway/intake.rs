@@ -112,20 +112,12 @@ impl Budget {
         })
     }
 
-    /// Refuse a request that is too long, after taking in what is still on its way, as far as
-    /// the longest request goes. A connection closed with bytes unread is reset, and on Windows
-    /// the agent then sees a broken connection instead of the refusal.
+    /// Refuse a request that is too long, after taking in all that is still on its way, however
+    /// much that is. None of it is kept. A connection closed with bytes unread is reset, and the
+    /// agent can then see a broken connection instead of the refusal.
     async fn refuse(&self, mut body: Incoming) -> Refusal {
-        let mut left = self.most;
-        let _ = tokio::time::timeout(STALL, async {
-            while let Some(Ok(frame)) = body.frame().await {
-                left = left.saturating_sub(frame.data_ref().map_or(0, Bytes::len));
-                if left == 0 {
-                    break;
-                }
-            }
-        })
-        .await;
+        let rest = async { while let Some(Ok(_)) = body.frame().await {} };
+        let _ = tokio::time::timeout(STALL, rest).await;
         self.too_large()
     }
 
@@ -253,13 +245,14 @@ mod tests {
         let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
         let head = format!(
             "POST / HTTP/1.1\r\nhost: {address}\r\nconnection: close\r\ncontent-length: {}\r\n\r\n",
-            101 * KIB
+            300 * KIB
         );
         socket.write_all(head.as_bytes()).await.unwrap();
-        // The length alone refuses it, long before its last piece is on its way.
-        for piece in 0..101 {
+        // The length alone refuses it, long before its last piece is on its way. It is several
+        // times as long as a request may be, and still taken in whole.
+        for piece in 0..100 {
             tokio::time::sleep(Duration::from_millis(5)).await;
-            let sent = socket.write_all(&[b'x'; KIB]).await;
+            let sent = socket.write_all(&[b'x'; 3 * KIB]).await;
             assert!(sent.is_ok(), "closed at piece {piece}: {sent:?}");
         }
         let mut answer = String::new();
