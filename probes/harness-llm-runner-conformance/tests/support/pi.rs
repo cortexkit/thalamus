@@ -193,6 +193,13 @@ pub fn runner_commands(root: &Path, name: &str) -> Result<Vec<String>, HarnessEr
     super::native::runner_command_names(&menu, &baseline.user_commands)
 }
 
+pub(super) fn execution_workdir(root: &Path, name: &str) -> Result<String, HarnessError> {
+    journal(root, &super::native::session(root, name)?)?
+        .first()
+        .and_then(|row| row["cwd"].as_str().map(str::to_owned))
+        .ok_or_else(|| error("Pi did not record a working directory in its native journal"))
+}
+
 pub(super) fn journal(root: &Path, session: &Value) -> Result<Vec<Value>, HarnessError> {
     let file = journal_path(root, session)?;
     let text = std::fs::read_to_string(&file).map_err(error)?;
@@ -304,11 +311,11 @@ fn read_tool_output(
     call_id: Option<&str>,
 ) -> Result<Option<StoredOutput>, HarnessError> {
     let session = super::native::session(root, name)?;
-    let name = session["session"]
+    let journal_id = session["content"]["session"]
         .as_str()
-        .ok_or_else(|| error("recorded Pi session has no runner session name"))?;
+        .ok_or_else(|| error("recorded Pi session has no journal session id"))?;
     let rows = journal(root, &session)?;
-    Ok(stored_tool_output(name, &rows, arguments, call_id))
+    Ok(stored_tool_output(journal_id, &rows, arguments, call_id))
 }
 
 pub(super) fn person_photo_evidence(
@@ -463,6 +470,47 @@ fn pi_notice_result_identifies_the_call_and_exact_stored_output() {
 }
 
 #[test]
+fn hosted_pi_observations_key_calls_by_the_journal_session_id() {
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("data/cortexkit/thalamus-harness");
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("native-session.jsonl");
+    let args = json!({"for":"notice"});
+    let assistant = json!({"type":"message","id":"assistant-entry","message":{
+        "role":"assistant","stopReason":"toolUse",
+        "content":[{"type":"toolCall","id":"call","arguments":args}]}});
+    let result = json!({"type":"message","id":"result-entry","message":{"role":"toolResult",
+        "toolCallId":"call","isError":false,"content":[{"type":"text","text":"stored"}]}});
+    std::fs::write(&file, format!("{assistant}\n{result}\n")).unwrap();
+    let record = json!({"session":"runner-bound-name",
+        "content":{"harness":"pi","file":file,"session":"native-session-id"}});
+    let db = rusqlite::Connection::open(folder.join("store.db")).unwrap();
+    db.execute_batch("CREATE TABLE harness_runner_session (session_ref TEXT, record TEXT)")
+        .unwrap();
+    db.execute(
+        "INSERT INTO harness_runner_session VALUES (?1, ?2)",
+        [
+            super::native::session_ref("runner-bound-name").unwrap(),
+            record.to_string(),
+        ],
+    )
+    .unwrap();
+    let expected = "native-session-id/assistant-entry/call";
+    assert_eq!(
+        notices_stored_output(root.path(), "runner-bound-name", &args)
+            .unwrap()
+            .2,
+        expected
+    );
+    assert_eq!(
+        imported_source_key(root.path(), "runner-bound-name", "call", &args)
+            .unwrap()
+            .as_deref(),
+        Some(expected)
+    );
+}
+
+#[test]
 fn pi_step_key_uses_response_id_or_journal_timestamp_and_raw_usage() {
     let mut row = json!({"type":"message","id":"entry","timestamp":"2026-01-01T00:00:00.001Z",
         "message":{"role":"assistant","provider":"stand-in","model":"script",
@@ -538,7 +586,7 @@ pub fn stage(
     };
     let scripts = listed_scripts(sessions);
     stage_build(root, repo, address, &revision[..9], scripts)?;
-    if mid_run_model::needs_pi_routing(case) {
+    if mid_run_model::needs_pi_routing(case) || super::routing_fixture::spending_case(case) {
         mid_run_model::stage_pi_auth(&root.join(AUTH_FIXTURE), repo, address, scripts)?;
     }
     let agent = root.join("data/cortexkit/thalamus-harness/pi-sessions-agent");

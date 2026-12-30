@@ -1,3 +1,30 @@
 # [host:]case name # reason
 step_events_after_durability # the adapter drives a real module process and sees publication only after it leaves the module, so it cannot observe whether the step record was durable at that moment
 opencode2:tool_result_cut_program_data_empty # OpenCode 2 stores the word `undefined` for an empty content list, so the plugin hands it one empty text, for which OpenCode writes "(no tool output)"; the kit accepts a host's own words only when the empty list itself was handed over
+spend_check_wait_new_send # The module process has no controlled spending clock; the runner checks the pending admission deadline in `spend_check_preflight_retries_the_same_admission_after_restart`.
+spend_check_wait_refuse_deadline # The module process has no controlled spending clock; the runner checks the bound in `spend_check_first_step_does_not_get_another_minute_after_restart`.
+spending_unsettled_resumes # The module process has no controlled spending clock; the in-process host checks recovery in `spending_unsettled_a_kept_step_needs_a_new_allow_before_its_deadline`.
+spending_unsettled_new_send # The module process has no controlled spending clock; the runner tests the private retry and deadline in `spending_unsettled_restart_and_silence_keep_the_first_deadline_and_choice`.
+spending_unsettled_survives_silence # The module process has no controlled spending clock; the runner tests silence after a wait in `spending_unsettled_restart_and_silence_keep_the_first_deadline_and_choice`.
+spending_unsettled_keeps_receipt # The module process has no controlled spending clock; the in-process host checks the kept step's deadline in `spending_unsettled_a_kept_step_needs_a_new_allow_before_its_deadline`.
+spending_unsettled_choice_restart # The module process has no controlled spending clock; the runner tests choice replay across restart in `spending_unsettled_restart_and_silence_keep_the_first_deadline_and_choice`.
+spending_unsettled_missing_choice # The kit requires a controlled spending clock before this case can run; the runner checks the missing choice in `spending_unsettled_no_choice_or_invalid_choice_ends_without_another_try`.
+spending_unsettled_rejected_choice # The module process has no controlled spending clock; the runner checks the rejected choice in `spending_unsettled_no_choice_or_invalid_choice_ends_without_another_try`.
+spending_unsettled_skips_cache_warmup # The adapter has no idle keep-warm price or scheduler-clock fixture; the adjacent outage rule is checked by `spend_check_warming_skips_an_outage_instead_of_stopping_at_a_limit`.
+follows_folder_head_waits # The adapter has no existing folderless head to offer because fresh admission requires a folder; the folder rule is covered by `follows_folder_keeps_the_newest_epoch_and_uses_it_while_the_owner_is_silent`.
+follows_folder_head_queued_waits # The adapter has no existing folderless head and the daemon drains routes of a superseded scope; the queued wait is covered by `follows_folder_queued_start_waits_for_a_folder_after_a_restart`.
+follows_folder_unknown_waits # The adapter cannot seed an idle non-head chat whose earlier association with a local folder is unknown; no exact in-process counterpart was found.
+follows_folder_unknown_queued_waits # The adapter cannot seed an idle non-head chat whose earlier association with a local folder is unknown, and the daemon drains routes of a superseded scope; no exact in-process counterpart was found.
+follows_folder_previously_local_queued_waits # The daemon drains routes of a superseded scope but the kit must poll the originally bound route; the queued wait is covered by `follows_folder_queued_start_waits_for_a_folder_after_a_restart`.
+follows_folder_owner_silent # The daemon answers scope.describe without asking the owner; the runner tests the unanswered lookup in `follows_folder_keeps_the_newest_epoch_and_uses_it_while_the_owner_is_silent`.
+follows_folder_head_barrier_silent # The daemon answers scope.describe and drains routes of a superseded scope; the runner tests the head barrier in `follows_folder_a_head_read_is_a_barrier_even_across_restart`.
+follows_folder_head_barrier_restart # The daemon cannot keep scope.describe silent while attesting a live epoch and drains routes of a superseded scope; the runner tests the barrier across restart in `follows_folder_a_head_read_is_a_barrier_even_across_restart`.
+follows_folder_head_barrier_old_stamp # The daemon drains routes of a superseded scope; the runner tests reads and starts at different epochs in `follows_folder_a_head_read_is_a_barrier_even_across_restart`.
+follows_folder_head_barrier_direct_start # The executable has no hold between choosing the folder and recording a direct run; the related in-process barrier is tested by `follows_folder_a_head_read_is_a_barrier_even_across_restart`.
+follows_folder_head_barrier_queued_start # The executable has no hold between choosing the folder and recording a dequeued run; the related in-process queued boundary is tested by `follows_folder_queued_start_with_a_new_folder_waits_for_an_old_handoff`.
+follows_folder_foreign_waits # The daemon cannot silence scope.describe while attesting the kit route; the runner's detached restore state is checked by `follows_folder_restore_forgets_only_the_replaced_copy`.
+follows_folder_foreign_queued_waits # The daemon cannot silence scope.describe while attesting the kit route; the runner's detached restore state is checked by `follows_folder_restore_forgets_only_the_replaced_copy`.
+follows_folder_known_folderless_runs # The runner has always required a folder for first admission on these hosts, so the adapter cannot start a known-folderless chat under its existing rules.
+follows_folder_missing_direct # Kit finding: the kit compares the whole detail and rejects the permitted `causes` member.
+follows_folder_missing_queued # Kit finding: the kit compares the whole detail and rejects the permitted `causes` member.
+follows_folder_file_in_its_place # Kit finding: the kit compares the whole detail and rejects the permitted `causes` member.

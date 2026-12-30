@@ -108,7 +108,10 @@ pub(super) fn wrote_send(root: &Path, session: &str, id: &str) -> Result<bool, H
     let lineage = session_record["lineage"]
         .as_str()
         .ok_or_else(|| error("the fixture session has no lineage"))?;
-    let run = format!("run_{}", short(&format!("{reference}:{lineage}:{send_key}")));
+    let run = format!(
+        "run_{}",
+        short(&format!("{reference}:{lineage}:{send_key}"))
+    );
     // At these refusal assertions the kit has not sent any other prompt to
     // this session. A history write here is evidence even without a send row.
     db.query_row(
@@ -118,7 +121,8 @@ pub(super) fn wrote_send(root: &Path, session: &str, id: &str) -> Result<bool, H
            OR kind='harness_runner_event' AND EXISTS (
                SELECT 1 FROM json_tree(identity) WHERE atom IN (?2, ?3, ?5))))
          OR kind IN ('harness_delivery', 'harness_outbox') AND substr(identity, 1, length(?4))=?4)",
-        params![reference, send_key, id, delivery, run], |r| r.get(0),
+        params![reference, send_key, id, delivery, run],
+        |r| r.get(0),
     )
     .map_err(error)
 }

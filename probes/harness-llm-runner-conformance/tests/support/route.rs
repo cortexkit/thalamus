@@ -146,8 +146,8 @@ enum Replacement {
     Rebound(Box<Route>),
 }
 
-/// A selected-turn case may stop its private daemon before issuing any case send.
-/// A request never reconnects after a transport failure.
+/// A fixture can deliberately replace a route after restarting the daemon or changing its scope
+/// epoch. A request never reconnects after a transport failure.
 #[derive(Clone)]
 pub(super) struct Rebind(Arc<RwLock<Replacement>>);
 
@@ -156,9 +156,7 @@ impl Rebind {
         use std::os::fd::AsRawFd;
         let mut state = self.0.write().await;
         let Replacement::Original(stream, open) = &*state else {
-            return Err(HarnessError::new(
-                "expected the original selected-turn route",
-            ));
+            return Err(HarnessError::new("expected the original fixture route"));
         };
         let socket = stream.lock().await;
         // SAFETY: the live guard owns the socket while shutdown closes both directions.
@@ -174,17 +172,33 @@ impl Rebind {
     }
 
     pub(super) async fn replace(&self, route: Route) -> Result<(), HarnessError> {
+        self.replace_inner(route, false).await
+    }
+
+    pub(super) async fn advance_scope(&self, route: Route) -> Result<(), HarnessError> {
+        self.replace_inner(route, true).await
+    }
+
+    async fn replace_inner(&self, route: Route, new_epoch: bool) -> Result<(), HarnessError> {
         let mut state = self.0.write().await;
         let Replacement::Detached(original) = &*state else {
-            return Err(HarnessError::new("selected-turn route was not detached"));
+            return Err(HarnessError::new("fixture route was not detached"));
         };
         // The daemon provides a fresh consumer identity after restart. The binding and
         // authorized scope must remain the same.
         let mut original = original.clone();
         original["consumer_identity"] = route.open["consumer_identity"].clone();
+        if new_epoch {
+            let before = original["scope"]["scope_epoch"].as_u64();
+            let after = route.open["scope"]["scope_epoch"].as_u64();
+            if !matches!((before, after), (Some(before), Some(after)) if before < after) {
+                return Err(HarnessError::new("replacement scope epoch did not advance"));
+            }
+            original["scope"]["scope_epoch"] = route.open["scope"]["scope_epoch"].clone();
+        }
         if original != route.open {
             return Err(HarnessError::new(
-                "replacement changed the selected-turn route binding",
+                "replacement changed the fixture route binding",
             ));
         }
         *state = Replacement::Rebound(Box::new(route));

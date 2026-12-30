@@ -18,6 +18,15 @@ fn error(e: impl std::fmt::Display) -> HarnessError {
 }
 
 impl Captures {
+    pub(super) fn main_root(&self) -> Result<PathBuf, HarnessError> {
+        self.instances
+            .iter()
+            .rev()
+            .find(|path| path.file_name().is_some_and(|name| name == "main"))
+            .cloned()
+            .ok_or_else(|| error("no launched main suite instance"))
+    }
+
     pub fn root_for(&self, session: &str) -> Result<PathBuf, HarnessError> {
         let instance = self
             .sessions

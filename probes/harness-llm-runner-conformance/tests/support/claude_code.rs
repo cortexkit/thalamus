@@ -113,6 +113,35 @@ fn session_file(folder: &Path) -> Result<Option<PathBuf>, HarnessError> {
     Ok(None)
 }
 
+pub(super) fn execution_workdir(root: &Path, name: &str) -> Result<String, HarnessError> {
+    let folder = session_folder(root, name)?;
+    let id = folder
+        .file_name()
+        .ok_or_else(|| error("Claude Code session has no id"))?;
+    let filename = format!("{}.jsonl", id.to_string_lossy());
+    let mut latest = None;
+    // A folder move can leave the journal linked in both native project directories.
+    for project in std::fs::read_dir(folder.join("config/projects")).map_err(error)? {
+        let file = project.map_err(error)?.path().join(&filename);
+        if !file.is_file() {
+            continue;
+        }
+        for line in std::fs::read_to_string(file).map_err(error)?.lines() {
+            let row: Value = serde_json::from_str(line).map_err(error)?;
+            if !matches!(row["type"].as_str(), Some("user" | "assistant")) {
+                continue;
+            }
+            if let Some((at, cwd)) = row["timestamp"].as_str().zip(row["cwd"].as_str()) {
+                let observed = (at.to_owned(), cwd.to_owned());
+                latest = latest.into_iter().chain([observed]).max();
+            }
+        }
+    }
+    latest
+        .map(|(_, cwd)| cwd)
+        .ok_or_else(|| error("Claude Code did not record a working directory"))
+}
+
 /// Stage the actual journal in the receiving project's native folder. Only the
 /// host file moves; adoption builds the runner's history index.
 pub(super) fn stage_moved_journal(from: &Path, to: &Path, name: &str) -> Result<(), HarnessError> {

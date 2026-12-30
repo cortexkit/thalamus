@@ -346,6 +346,19 @@ so the rig never declares a group the runner does not serve. The rig adds the fi
 `RenderedModelInput`) and the run-limit groups, which each case also checks in the
 live `role.describe` before it sends a limit.
 
+The spending-wait cases share the scripted router and budget owner. The loopback
+records actual verdict requests and the credential and model on model requests.
+The folder cases publish scope changes through the daemon-attested owner and
+read the folder from the native host. When the daemon drains the old route, the
+direct move and refusal cases open a new route to the same session. For cases
+requiring a silent scope service, a usable old stamp, or a controlled clock the
+module process does not expose, see `known-adapter-gaps.txt`.
+`follows_folder_known_folderless_runs` is not applicable: all three hosts require
+a folder on first admission, and the runner contract preserves existing rules
+for non-head scopes that never named a folder. The three missing-folder refusal cases still
+run; the kit compares the whole detail, including the `causes` member the
+contract requires us to send.
+
 `ToolResultCut` follows the activation constant in the source tree that builds the
 probe's harness executable; it is not an environment option. With the cut compiled
 in, only Claude Code also declares `ToolResultHostLimit`. It reports the published
@@ -536,7 +549,7 @@ OpenCode or daemon:
 
 ## Status
 
-This probe uses conformance kit 0.19.52, pinned in `Cargo.toml`. Run the kit against
+This probe uses conformance kit 0.19.120, pinned in `Cargo.toml`. Run the kit against
 the specific host being reported before quoting a result.
 
 The probe leaves `ZeroDrainStop` undeclared on all three hosts. A zero-budget

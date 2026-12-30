@@ -1436,6 +1436,7 @@ fn serve(
         let mut state = shared.0.lock().unwrap();
         state.requests.push(body.clone());
         let model = body["model"].as_str().unwrap_or("").to_owned();
+        super::routing_fixture::observe_model(&mut state, &model, request.headers());
         let fork_id = fork_of(request.headers());
         let is_fork = fork_id.is_some();
         state.raw.push(RawRequest {

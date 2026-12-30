@@ -70,6 +70,53 @@ pub const MCP_RESULT: &str = "conformance_mcp_result";
 /// requests, the id less this base being the capability version the request installs.
 /// They sit far above the ids the provider uses for its other channel-0 requests.
 const CATALOG_UPDATE_CORR: u64 = 1 << 32;
+const SCOPE_SYNC_CORR: u64 = 1 << 24;
+
+fn scope_sync(scope: &Value, carriers: &Value) -> Value {
+    let mut entry = scope.clone();
+    entry["ref"] = json!("conformance");
+    entry["carriers"] = carriers.clone();
+    json!({"op":"scope.sync","generation":entry["scope_epoch"],"scopes":[entry]})
+}
+
+fn read_scope_fixture(path: &std::path::Path) -> Option<Value> {
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+async fn follow_scope_fixture(
+    writer: std::sync::Arc<tokio::sync::Mutex<tokio::net::tcp::OwnedWriteHalf>>,
+    flags: Flags,
+    path: PathBuf,
+    carriers: Value,
+    mut sent: u64,
+) {
+    let mut tick = tokio::time::interval(Duration::from_millis(25));
+    loop {
+        tick.tick().await;
+        let Some(scope) = read_scope_fixture(&path) else {
+            continue;
+        };
+        let Some(epoch) = scope["scope_epoch"].as_u64().filter(|epoch| *epoch > sent) else {
+            continue;
+        };
+        let frame = Frame::build(
+            FrameType::Request,
+            flags,
+            0,
+            0,
+            SCOPE_SYNC_CORR + epoch,
+            scope_sync(&scope, &carriers).to_string().into_bytes(),
+        )
+        .expect("scope fixture can be sent in one frame");
+        if write_frame(&mut *writer.lock().await, &frame)
+            .await
+            .is_err()
+        {
+            return;
+        }
+        sent = epoch;
+    }
+}
 
 /// Keep the tools provider's declared module capabilities (the manifest's
 /// `capabilities.provides`, which the daemon catalog lists) at what the test process
@@ -316,6 +363,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let nonce = subc_os::launch_nonce()?.ok_or("provider must be supervised")?;
     let id = std::env::var("SUBC_MODULE_ID")?;
     let mid_run_model = std::env::var("CONFORMANCE_MID_RUN_MODEL").as_deref() == Ok("1");
+    let spending_waits = std::env::var_os("CONFORMANCE_SPENDING_WAITS").is_some();
     let thalamus_harness_module::cli::Command::Run(path) =
         thalamus_harness_module::cli::parse(std::env::args_os().skip(1))?
     else {
@@ -399,13 +447,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             | "prefrontal-core"
             | MODEL_CATALOG
     );
+    let scope_fixture = std::env::var_os("CONFORMANCE_SCOPE_FIXTURE").map(PathBuf::from);
+    let mut initial_epoch = 1;
+    let mut carriers = json!([]);
     if owner {
         // Under protocol 0.34 a route bind carries no project, and the runner takes a
         // new session's folder only from its scope, so the owner's scope names it.
         let workdir = std::env::var("CONFORMANCE_WORKDIR")?;
         // The harness may open to any module: the kit makes up the names of its scripted
         // step-transform providers while a case runs (`tests/support/step_hooks.rs`).
-        let mut carriers =
+        let mut modules =
             vec![json!({"principal":{"kind":"reserved","module_id":"thalamus-harness"}})];
         // The owner's scope also admits one other module as a carrier to the harness, so
         // a case can open a non-owner's route under the owner's plain scope (the adapter's
@@ -414,10 +465,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         // harness too, as a session's compaction provider calls back the runner under the
         // session's scope (`compaction-runner/v1`, such as `session.entries`).
         if id == "conformance-owner" {
-            carriers.push(json!({"principal":{"kind":"reserved","module_id":SCOPE_CARRIER},"targets":["thalamus-harness"]}));
-            carriers.push(json!({"principal":{"kind":"reserved","module_id":"conformance-compaction"},"targets":["thalamus-harness"]}));
+            modules.push(json!({"principal":{"kind":"reserved","module_id":SCOPE_CARRIER},"targets":["thalamus-harness"]}));
+            modules.push(json!({"principal":{"kind":"reserved","module_id":"conformance-compaction"},"targets":["thalamus-harness"]}));
         }
-        let sync = json!({"op":"scope.sync","generation":1,"scopes":[{"ref":"conformance","scope_epoch":1,"kind":"head","workdir":workdir,"carriers":carriers}]});
+        carriers = json!(modules);
+        let scope = scope_fixture
+            .as_deref()
+            .and_then(read_scope_fixture)
+            .unwrap_or_else(|| json!({"scope_epoch":1,"kind":"head","workdir":workdir}));
+        initial_epoch = scope["scope_epoch"]
+            .as_u64()
+            .ok_or("missing fixture epoch")?;
+        let sync = scope_sync(&scope, &carriers);
         write_frame(
             &mut stream,
             &Frame::build(
@@ -444,6 +503,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
     let (mut reader, writer) = stream.into_split();
     let writer = std::sync::Arc::new(tokio::sync::Mutex::new(writer));
+    if let Some(path) = scope_fixture.clone() {
+        tokio::spawn(follow_scope_fixture(
+            writer.clone(),
+            flags,
+            path,
+            carriers,
+            initial_epoch,
+        ));
+    }
     if id == "conformance-tools" {
         tokio::spawn(follow_catalog_capabilities(
             writer.clone(),
@@ -453,16 +521,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
     let mut bindings = std::collections::BTreeMap::new();
     while let Some(request) = read_frame(&mut reader).await? {
-        if request.header.ty == FrameType::Response && request.header.corr == 2 && owner {
+        if owner
+            && request.header.channel == 0
+            && (request.header.corr == 2
+                || (SCOPE_SYNC_CORR..CATALOG_UPDATE_CORR).contains(&request.header.corr))
+            && matches!(request.header.ty, FrameType::Response | FrameType::Error)
+        {
             let response: Value = serde_json::from_slice(&request.body)?;
-            if response["results"][0]["outcome"] != "created" {
-                return Err(format!("scope sync failed: {response}").into());
+            let initial = request.header.corr == 2;
+            if initial {
+                if response["results"][0]["outcome"] != "created" {
+                    return Err(format!("scope sync failed: {response}").into());
+                }
+                write_identity(
+                    &PathBuf::from(std::env::var("CONFORMANCE_IDENTITY")?),
+                    &id,
+                    json!(nonce.value()),
+                )?;
             }
-            write_identity(
-                &PathBuf::from(std::env::var("CONFORMANCE_IDENTITY")?),
-                &id,
-                json!(nonce.value()),
-            )?;
+            if let Some(path) = &scope_fixture {
+                let epoch = if initial {
+                    initial_epoch
+                } else {
+                    request.header.corr - SCOPE_SYNC_CORR
+                };
+                let ack = path.with_extension("ack");
+                let temp = ack.with_extension("tmp-ack");
+                std::fs::write(
+                    &temp,
+                    json!({"epoch":epoch, "response":response}).to_string(),
+                )?;
+                std::fs::rename(temp, ack)?;
+            }
             continue;
         }
         if let Ok(path) = std::env::var("CONFORMANCE_WIRE_LOG") {
@@ -532,6 +622,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 match body["method"].as_str() {
                     Some("role.describe") => {
                         let mut reply = json!({"result":{"role":"routing","version":1,"capabilities":["service_tier","pool_block_runner","account_for_card"],"ops":["role.describe","route.pool_block","route.account_for","route.account_observe"],"consumers":[],"requirement_fields":[],"detail_supported":false}});
+                        if spending_waits {
+                            reply["result"]["capabilities"]
+                                .as_array_mut()
+                                .unwrap()
+                                .push(json!("account_continue_billing"));
+                        }
                         if mid_run_model {
                             reply["result"]["capabilities"]
                                 .as_array_mut()
@@ -545,7 +641,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                         reply
                     }
                     Some(method @ ("route.account_observe" | "route.account_release"))
-                        if mid_run_model =>
+                        if mid_run_model || spending_waits =>
                     {
                         match post("/routing", &json!({"method":method,"params":params})).await {
                             Ok((true, result)) => json!({"result":result}),
@@ -563,6 +659,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                         method @ ("route.pool_block" | "route.account_for" | "budget.verdict"),
                     ) if std::env::var_os("CONFORMANCE_MODEL_ADDRESS").is_some() => {
                         match post("/routing", &json!({"method":method,"params":params})).await {
+                            // The scripted Spending Tracker received the question but did not answer.
+                            Ok((true, Value::Null)) => return,
                             Ok((true, result)) => json!({"result":result}),
                             Ok((false, refusal)) => {
                                 ty = FrameType::Error;

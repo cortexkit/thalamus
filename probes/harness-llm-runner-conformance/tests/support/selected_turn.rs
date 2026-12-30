@@ -343,9 +343,7 @@ async fn seed(
     stop_writer(subject, instance).await?;
     let queued = template.is_some();
     store::seed(root, session, id, template)?;
-    let replacement = subject
-        .bound(instance, session, &stamp)
-        .await?;
+    let replacement = subject.bound(instance, session, &stamp).await?;
     let new_record = native::session(root, session)?;
     for field in ["session", "lineage", "owner", "head_selection"] {
         if old_record[field] != new_record[field] {

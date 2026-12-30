@@ -37,8 +37,8 @@ pub fn bound_name(session: &str) -> String {
         "cf-session-retention-",
         "cf-selected_turn_",
     ]
-        .iter()
-        .any(|prefix| session.starts_with(prefix))
+    .iter()
+    .any(|prefix| session.starts_with(prefix))
     {
         format!("ses_{session}")
     } else {
@@ -477,6 +477,20 @@ async fn host(
         },
         native,
     ))
+}
+
+pub(super) async fn execution_workdir(
+    root: &Path,
+    name: &str,
+    grants: &ReadGrants,
+) -> Result<String, HarnessError> {
+    let (client, id) = host(root, name, grants).await?;
+    client
+        .session(&id)
+        .await
+        .map_err(error)?
+        .and_then(|session| session["location"]["directory"].as_str().map(str::to_owned))
+        .ok_or_else(|| error("OpenCode did not record its native session location"))
 }
 
 /// Every message the server holds for `native`, oldest first.

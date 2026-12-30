@@ -15,6 +15,8 @@ use cortexkit_role_harness::{
 };
 #[path = "evidence.rs"]
 mod evidence;
+#[path = "follows_folder.rs"]
+mod follows_folder;
 #[path = "mid_run_model.rs"]
 pub(super) mod mid_run_model;
 #[path = "native_empty.rs"]
@@ -556,6 +558,7 @@ pub struct Subject {
     held_restarts: held_restart::HeldRestarts,
     shutdown_failures: Arc<Mutex<Vec<String>>>,
     current_case: Arc<Mutex<String>>,
+    folders: Mutex<follows_folder::Folders>,
     selected_turn: selected_turn::Fixtures,
     cut_reads: Arc<Mutex<tool_result_cut::Reads>>,
     step_hooks: step_hooks::StepHooks,
@@ -760,11 +763,12 @@ fn case_progress(
         match event {
             SuiteProgress::CaseStarted { case, .. } => {
                 *current_case.lock().unwrap() = case.to_string();
-                if *case == "tool_result_cut_program_data_empty"
-                    && Host::selected() == Host::OpenCode2
+                if (*case == "tool_result_cut_program_data_empty"
+                    && Host::selected() == Host::OpenCode2)
+                    || follows_folder::case_enabled(case)
                 {
-                    // The initial daemon may predate case selection. Relaunch it with
-                    // the handoff recorder before opening the first managed route.
+                    // The initial daemon may predate case selection. Relaunch it with the
+                    // case's native handoff recorder or scope owner fixture before routing.
                     for instance in instances.lock().unwrap().iter().filter_map(Weak::upgrade) {
                         instance.stop(true);
                     }
@@ -802,7 +806,10 @@ fn case_progress(
 }
 
 impl Subject {
-    pub async fn check_selected_turn_opt_in(&self, route: &route::Route) -> Result<(), HarnessError> {
+    pub async fn check_selected_turn_opt_in(
+        &self,
+        route: &route::Route,
+    ) -> Result<(), HarnessError> {
         selected_turn::check_opt_in(self, route).await
     }
 
@@ -901,6 +908,7 @@ impl Subject {
             held_restarts: Default::default(),
             shutdown_failures: Default::default(),
             current_case: Default::default(),
+            folders: Default::default(),
             selected_turn: Default::default(),
             cut_reads: Default::default(),
             step_hooks: Default::default(),
@@ -1197,6 +1205,10 @@ impl Subject {
         )?;
         let owner_env = |id: &str| {
             let mut env = json!({"CONFORMANCE_IDENTITY":root.join(format!("{id}.json")),"CONFORMANCE_WORKDIR":root.join("project")});
+            let case = self.current_case.lock().unwrap();
+            if id == "conformance-owner" && follows_folder::case_enabled(&case) {
+                env["CONFORMANCE_SCOPE_FIXTURE"] = json!(follows_folder::scope_file(root, &case));
+            }
             if speed_fixture() {
                 env["CONFORMANCE_SERVICE_TIER"] = json!("1");
             }
@@ -1316,6 +1328,10 @@ impl Subject {
             if mid_run_model::case_enabled(&self.current_case.lock().unwrap()) {
                 daemon_config["modules"]["conformance-routing"]["env"]
                     ["CONFORMANCE_MID_RUN_MODEL"] = json!("1");
+            }
+            if routing_fixture::spending_case(&case) {
+                daemon_config["modules"]["conformance-routing"]["env"]
+                    ["CONFORMANCE_SPENDING_WAITS"] = json!("1");
             }
         }
         json_file(&root.join("config/cortexkit/subc.jsonc"), &daemon_config)?;
@@ -1481,7 +1497,12 @@ impl Subject {
             serde_json::from_slice(&std::fs::read(root.join(format!("{id}.json"))).map_err(error)?)
                 .map_err(error)?;
         // The principal and scope in the bind are produced by the daemon, not injected into the runner.
-        let mut request = json!({"op":"route.open","target":{"kind":"management_surface","module_id":"thalamus-harness"},"identity":{"project_root":root.join("project"),"harness":self.host.harness(),"session":native::bound_name(session)},"consumer_identity":consumer,"scope":{"owner":{"kind":"reserved","module_id":owner},"ref":"conformance","scope_epoch":1}});
+        let scope_ref = stamp
+            .scope
+            .as_ref()
+            .map_or("conformance", |scope| scope.scope_ref.as_str());
+        let scope_epoch = stamp.scope.as_ref().map_or(1, |scope| scope.scope_epoch);
+        let mut request = json!({"op":"route.open","target":{"kind":"management_surface","module_id":"thalamus-harness"},"identity":{"project_root":root.join("project"),"harness":self.host.harness(),"session":native::bound_name(session)},"consumer_identity":consumer,"scope":{"owner":{"kind":"reserved","module_id":owner},"ref":scope_ref,"scope_epoch":scope_epoch}});
         if !capabilities.is_empty() {
             request["consumer_capabilities"] = json!(capabilities);
         }
@@ -2247,6 +2268,13 @@ impl LlmRunnerSubject for Subject {
         stamp: &RouteStamp,
     ) -> Result<route::Route, HarnessError> {
         let mut route = self.bound(handle, session, stamp).await?;
+        if follows_folder::renews_route(&self.current_case.lock().unwrap()) {
+            self.folders
+                .lock()
+                .unwrap()
+                .routes
+                .insert(session.to_owned(), route.rebind_handle());
+        }
         if self.selected_turn.enabled() && selected_turn::session_enabled(session) {
             self.selected_turn.attach(session, stamp, &mut route);
         }
@@ -2596,6 +2624,20 @@ impl LlmRunnerSubject for Subject {
                 model
             };
             let mut fields = json!({"model":{"provider":provider,"model":model},"plan":plan});
+            if self
+                .model
+                .shared
+                .0
+                .lock()
+                .unwrap()
+                .routing
+                .spending
+                .get(&model)
+                .is_some_and(routing_fixture::Spending::before_receipt)
+            {
+                // A router decision lets the runner check paid admission before handing the prompt over.
+                fields["route_decision_id"] = json!(format!("conformance-spending-{model}"));
+            }
             if mid_run_model::session_enabled(session) {
                 fields.as_object_mut().unwrap().remove("model");
             }
@@ -3331,7 +3373,9 @@ impl LlmRunnerSubject for Subject {
         point: SpendLimitPoint,
         limit: &Value,
     ) -> Result<bool, HarnessError> {
-        if self.host != Host::OpenCode2 {
+        if self.host != Host::OpenCode2
+            && !routing_fixture::spending_case(&self.current_case.lock().unwrap())
+        {
             return Ok(false);
         }
         let mut state = self.model.shared.0.lock().unwrap();
@@ -3348,6 +3392,85 @@ impl LlmRunnerSubject for Subject {
         );
         Ok(true)
     }
+
+    async fn prepare_spend_check_outage(
+        &self,
+        session: &str,
+        point: Option<SpendLimitPoint>,
+    ) -> Result<bool, HarnessError> {
+        let mut state = self.model.shared.0.lock().unwrap();
+        routing_fixture::spending(&mut state, session).outage = point;
+        Ok(true)
+    }
+
+    async fn spend_check_activity(
+        &self,
+        session: &str,
+    ) -> Result<Option<cortexkit_role_llm_runner_conformance::SpendCheckActivity>, HarnessError>
+    {
+        routing_fixture::activity(&mut self.model.shared.0.lock().unwrap(), session).map(Some)
+    }
+
+    async fn prepare_spending_unsettled(
+        &self,
+        session: &str,
+        point: cortexkit_role_llm_runner_conformance::SpendingUnsettledPoint,
+        answer: cortexkit_role_llm_runner_conformance::SpendingUnsettledAnswer,
+    ) -> Result<bool, HarnessError> {
+        use cortexkit_role_llm_runner_conformance::SpendingUnsettledPoint::*;
+        if !matches!(point, BeforeReceipt | AfterReceipt | BetweenSteps) {
+            return Ok(false);
+        }
+        let mut state = self.model.shared.0.lock().unwrap();
+        routing_fixture::spending(&mut state, session).unsettled = Some((point, answer));
+        Ok(true)
+    }
+
+    async fn spending_unsettled_routing_choices(
+        &self,
+        session: &str,
+    ) -> Result<Option<Vec<Option<String>>>, HarnessError> {
+        let mut state = self.model.shared.0.lock().unwrap();
+        Ok(Some(
+            routing_fixture::spending(&mut state, session)
+                .choices
+                .clone(),
+        ))
+    }
+    async fn arrange_follows_folder(
+        &self,
+        session: &str,
+        scenario: cortexkit_role_llm_runner_conformance::FollowsFolderScenario,
+    ) -> Result<Option<String>, HarnessError> {
+        self.arrange_folder(session, scenario).await
+    }
+
+    async fn prepare_follows_folder_epoch(
+        &self,
+        session: &str,
+        previous: Option<&RouteStamp>,
+        describe_available: bool,
+    ) -> Result<Option<(RouteStamp, String)>, HarnessError> {
+        self.folder_epoch(session, previous, describe_available)
+            .await
+    }
+
+    async fn prepare_follows_folder_empty_scope(
+        &self,
+        session: &str,
+        state: cortexkit_role_llm_runner_conformance::FollowsFolderEmptyScope,
+    ) -> Result<Option<RouteStamp>, HarnessError> {
+        self.empty_folder(session, state).await
+    }
+
+    async fn follows_folder_run_workdir(
+        &self,
+        session: &str,
+        _run_id: &str,
+    ) -> Result<String, HarnessError> {
+        self.observe_folder(session).await
+    }
+
     /// OpenCode 2 stores a user message only when a model step takes it: a prompt that
     /// doesn't resume stays in the session's inbox and never becomes a message. Every
     /// stored user message therefore starts a run or joins one, and the runner records
@@ -3781,7 +3904,9 @@ impl LlmRunnerSubject for Subject {
         .await
         .map_err(error)?
         .map_err(error)?;
-        model::stop_all::freeze(&mut self.model.shared.0.lock().unwrap(), session).map_err(error)
+        model::stop_all::freeze(&mut self.model.shared.0.lock().unwrap(), session)
+            .map_err(error)?;
+        self.hold_queued_folder_start(session)
     }
     async fn install_stop_all(
         &self,
@@ -3829,13 +3954,14 @@ impl LlmRunnerSubject for Subject {
     }
     async fn release_model_step(&self, session: &str) -> Result<(), HarnessError> {
         let model = self.model(session);
-        let mut state = self.model.shared.0.lock().unwrap();
-        state.stopped_streams.remove(&model);
-        state.held_prefixes.remove(&model);
-        state.model_holds.release(&model);
-        drop(state);
+        {
+            let mut state = self.model.shared.0.lock().unwrap();
+            state.stopped_streams.remove(&model);
+            state.held_prefixes.remove(&model);
+            state.model_holds.release(&model);
+        }
         self.model.shared.1.notify_all();
-        Ok(())
+        self.finish_queued_folder_fixture(session).await
     }
     async fn release_tool_call(&self, arguments: &Value) -> Result<(), HarnessError> {
         self.model
@@ -3987,6 +4113,8 @@ impl LlmRunnerSubject for Subject {
             "session.export" => Ok(Some(vec![
                 json!({"session_ref": native::session_ref(session)?}),
             ])),
+            // Installs the caller's first view on a staged import; it does not read chat content.
+            "session.install_view" => Ok(None),
             _ => Err(error(format!("unclassified content op {method}"))),
         }
     }
@@ -4080,6 +4208,9 @@ fn advertised_host(host: Host) -> BTreeSet<Capability> {
         Capability::SessionHold,
         Capability::OnSpendLimit,
         Capability::WaitForAccount,
+        Capability::SpendCheckWait,
+        Capability::SpendingUnsettled,
+        Capability::FollowsFolder,
     ]);
     // The kit selects cases before startup. The gateway and the configured
     // loopback providers add both cache groups to the live role description.
@@ -4108,6 +4239,34 @@ fn advertised_hosts_enable_cache_policy_cases() {
             .iter()
             .filter(|case| case.name.starts_with("cache_policy_"))
         {
+            for required in case.requires {
+                assert!(
+                    declared.contains(required),
+                    "{} lacks {} required by {}",
+                    host.harness(),
+                    required.name(),
+                    case.name,
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn advertised_hosts_enable_spending_wait_and_folder_cases() {
+    use cortexkit_role_llm_runner_conformance::CASES;
+
+    for host in [Host::OpenCode2, Host::Pi, Host::ClaudeCode] {
+        let declared = advertised_host(host);
+        for case in CASES.iter().filter(|case| {
+            [
+                "spend_check_wait_",
+                "spending_unsettled_",
+                "follows_folder_",
+            ]
+            .iter()
+            .any(|prefix| case.name.starts_with(prefix))
+        }) {
             for required in case.requires {
                 assert!(
                     declared.contains(required),
