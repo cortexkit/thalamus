@@ -197,6 +197,39 @@ async fn follows_folder_the_first_known_folder_holds_up_no_head_read() {
     assert_eq!(busy.code, "transient");
 }
 
+/// The provider's plan is used up until its next reset, and the message waits for that. Its first
+/// answer says so, also when the start of its turn has to look for the folder too.
+#[tokio::test]
+async fn follows_folder_the_first_answer_names_what_a_message_waits_for() {
+    let f = fixture();
+    f.runner.set_follows_folder(true);
+    let dir = tempfile::tempdir().unwrap();
+    let mut route = owner();
+    route.set_folder(dir.path());
+    let reference = route.session_ref().unwrap();
+    service(&f, &route);
+    let router = crate::routing::tests::Fake::new();
+    *router.capabilities.lock().unwrap() = Some(["pool_block_runner".to_owned()].into());
+    let relay = crate::routing::Relay::new(router.clone());
+    f.runner.set_routing(relay);
+    f.runner.set_plan_waits(true);
+    let mut first = send("hello", "first");
+    first["plan"] = crate::runner::tests::worker_plan();
+    first["plan"]["model"] = json!({"provider":"anthropic", "model":"model-a"});
+    f.call(&route, "session.send", first).await.unwrap();
+    f.handover_finished(&reference).await;
+    f.host.answer(&f.host.only(), "first answer");
+    f.observe(&reference).await;
+
+    *router.pool_block.lock().unwrap() =
+        Ok(json!({"blocked":true, "retry_after_secs":900, "resets_at_ms":2_000_000}));
+    let second = json!({"prompt":"second", "send_id":"second", "delivery":["idle_start"],
+        "wait_for_account":true});
+    let answer = f.call(&route, "session.send", second).await.unwrap();
+    assert_eq!(answer["state"], "pending", "{answer}");
+    assert_eq!(answer["send_awaits"]["reason"], "account_limit", "{answer}");
+}
+
 #[tokio::test]
 async fn follows_folder_a_head_read_is_a_barrier_even_across_restart() {
     let mut f = fixture();

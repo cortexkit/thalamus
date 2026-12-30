@@ -4160,7 +4160,10 @@ impl Runner {
             self.interrupt_host(session_ref, guard, &session).await?;
         }
         super::send_clock::mark("deliver");
-        if stop_again {
+        // The first answer to a message that waits for an account says so. Only the start of its
+        // turn finds out, so an idle chat starts that turn here, while the send holds its gate.
+        let starts_here = send.wait_for_account && send.ordered.is_some() && idle && !blocked;
+        if send_gate.is_some() && (stop_again || starts_here) {
             self.observe_locked_at_send(session_ref, guard).await;
         } else {
             self.observe_locked(session_ref, guard).await;
