@@ -1,7 +1,7 @@
 use super::*;
 use std::path::Path;
 
-/// The folder's files with their bytes. SQLite's own side files may come and go.
+/// The database's bytes, and whether SQLite began to change it.
 fn stored(folder: &Path) -> (Vec<u8>, bool) {
     let kept = std::fs::read(folder.join("store.db")).unwrap();
     (kept, folder.join("store.db-journal").exists())

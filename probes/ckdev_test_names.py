@@ -63,6 +63,9 @@ HARNESS_BINARY_CALLERS = {
     # The pinned daemon launches the internal-disk copy as the module, to prove a
     # claim-bound reader module fetches a stored turn event through `events_get`.
     Path("crates/thalamus-harness-module/tests/real_daemon_e2e/turn_event_fetch.rs"),
+    # The pinned daemon launches the internal-disk copy as the module, to prove it stays
+    # registered and refuses requests while its database is damaged.
+    Path("crates/thalamus-harness-module/tests/real_daemon_e2e/damaged_store.rs"),
     # The pinned daemon launches the internal-disk copy as the module, to prove the
     # daemon refuses a direct operator write at the Locked level without prompting.
     Path("crates/thalamus-harness-module/tests/real_daemon_e2e/operator_confirm.rs"),

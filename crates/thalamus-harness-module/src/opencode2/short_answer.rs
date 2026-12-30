@@ -183,7 +183,7 @@ pub(crate) fn tail<'a>(
 /// Whether the plugin knows fewer of the messages that no request carries than there are now
 /// (`excluded_message_ids`: the replies that a person stopped or a restart cut). It has put the
 /// request together before it reads a new one in the answer, so a short answer would send it.
-/// The list only grows, so its length (`held.left_out`) tells.
+/// The list only grows, so a plugin that knows as many (`held.left_out`) knows them all.
 fn left_out_differs(held: &Value, surface: &Value) -> bool {
     let listed = surface["excluded_message_ids"]
         .as_array()

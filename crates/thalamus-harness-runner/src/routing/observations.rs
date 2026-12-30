@@ -187,7 +187,8 @@ pub(super) async fn send_observations(
             .await
             .unwrap_or_default();
         if let Some((until, mut changed, delivery)) = stream {
-            // Routing reads the stream itself and treats a direct twin as a duplicate.
+            // Routing reads the stream itself, too. The same observation sent directly is a
+            // duplicate for it.
             // Keep the durable row until the bus acknowledges it; an unavailable bus
             // or a bounded wait must still fall back to the existing direct sender.
             // Subscribe before reading the persisted result so an acknowledgement
