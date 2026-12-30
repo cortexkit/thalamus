@@ -425,6 +425,7 @@ impl Runner {
             readers: Some(Vec::new()),
             turn_end_word: None,
             reply_method: None,
+            answer_check: Default::default(),
             baseline: cortexkit_role_llm_runner::baseline::Baseline::new(
                 Vec::new(),
                 "",
