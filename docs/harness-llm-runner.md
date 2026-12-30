@@ -45,13 +45,14 @@ Claude Code has the OpenCode 2 base declaration above with one fewer operation
 `service_tier`).
 Its delivery modes use `turn_system`, not `turn_system_cleared`.
 
-For all four harnesses, the running module appends one operation and four capability
-groups to the lists above and to Antigravity's lists below:
+For all four harnesses, the running module appends these operations and capability groups to the
+lists above and to Antigravity's lists below:
 
 | Common additions | Declared names |
 |---|---|
 | Additional operation | `session.hold` |
-| Additional capabilities | `wait_for_account`, `session_hold`, `on_spend_limit`, `turn_end_stamp`, `mid_run_model`, `spend_check_wait`, `spending_unsettled`, `follows_folder` |
+| Additional capabilities | `wait_for_account`, `session_hold`, `on_spend_limit`, `turn_end_stamp` |
+| Since 0.1.5 | `mid_run_model` with the operation `session.model_change_costs`, `spend_check_wait`, `spending_unsettled`, `follows_folder` |
 
 Every host's description also carries a `harness_move` member (llm-runner §9.29). It
 lists the moves between this runner's own harnesses that the module makes with its

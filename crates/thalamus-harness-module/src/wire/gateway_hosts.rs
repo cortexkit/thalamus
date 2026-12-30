@@ -25,11 +25,22 @@ pub(super) async fn start_antigravity(
             .to_str()
             .ok_or("invalid Antigravity test address")?
             .parse()?;
+        if !addr.ip().is_loopback() {
+            return Err("the Antigravity test address isn't on this computer".into());
+        }
+        // For a rig that has neither a vault with a Google sign-in nor AI Model Routing.
+        let synthetic_account =
+            std::env::var_os("THALAMUS_TEST_ANTIGRAVITY_SYNTHETIC_ACCOUNT").is_some();
         let upstream = Upstream::Loopback {
             addr,
-            synthetic_account: false,
+            synthetic_account,
         };
-        let deps = deps(runner, &host, upstream, Some(resolver))?;
+        let deps = deps(
+            runner,
+            &host,
+            upstream,
+            (!synthetic_account).then_some(resolver),
+        )?;
         return start_antigravity_with_deps(runner, ledger, host, deps).await;
     }
     host.set_logins(crate::listed_logins::ListedLogins::new(resolver.clone()).following(runner));
