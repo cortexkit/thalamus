@@ -65,7 +65,9 @@ async fn personal_scope_keeps_a_chat_with_an_open_call_after_thirty_idle_minutes
     )).unwrap();
 
     let mut state = apps.state.lock().await;
-    apps.expire(&mut state, IDLE_MS + 2).await.unwrap();
+    apps.expire(&mut state, IDLE_MS + 2, &BTreeSet::new())
+        .await
+        .unwrap();
     assert_eq!(apps.scope(session).unwrap(), Some(scope));
     apps.db
         .with_conn_fenced(|tx| {
@@ -77,7 +79,11 @@ async fn personal_scope_keeps_a_chat_with_an_open_call_after_thirty_idle_minutes
         .unwrap();
     // The test has no control wire. It can still observe the durable end that a
     // following connection will sync, without waiting thirty minutes of wall time.
-    let _ = apps.expire(&mut state, 2 * IDLE_MS + 3).await;
+    let running = BTreeSet::from([session.to_owned()]);
+    let later = 2 * IDLE_MS + 3;
+    apps.expire(&mut state, later, &running).await.unwrap();
+    assert!(apps.scope(session).unwrap().is_some(), "a command runs on");
+    let _ = apps.expire(&mut state, later, &BTreeSet::new()).await;
     assert_eq!(apps.scope(session).unwrap(), None);
     opened.high_water.close().unwrap();
 }

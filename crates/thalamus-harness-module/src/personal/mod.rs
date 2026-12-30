@@ -1,6 +1,7 @@
 //! A second runner for chats whose native processes and sign-ins belong to the person.
 mod admission;
 mod apps;
+mod commands;
 mod exchange;
 mod host;
 mod installed;

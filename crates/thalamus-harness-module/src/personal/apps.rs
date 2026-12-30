@@ -1,5 +1,6 @@
 use super::{
     admission::{self, Open},
+    commands::{self, Waiting},
     plan,
     profiles::{self, App, Profile},
     scopes::{self, Owner, Scope},
@@ -177,6 +178,8 @@ pub(crate) struct Apps {
     housekeeping_pi: tokio::sync::Notify,
     tasks: tasks::Tasks,
     notices: tokio::sync::Notify,
+    /// A chat was closed, so its scope may end.
+    closed: tokio::sync::Notify,
 }
 
 #[derive(Default)]
@@ -242,6 +245,7 @@ impl Apps {
             housekeeping_pi: tokio::sync::Notify::new(),
             tasks: tasks::Tasks::default(),
             notices: tokio::sync::Notify::new(),
+            closed: tokio::sync::Notify::new(),
         }
     }
 
@@ -797,7 +801,7 @@ impl Apps {
                     )
                 })
                 .map_err(|_| scopes::unavailable())?;
-            self.expire(&mut state, crate::now().0).await?;
+            self.closed.notify_one();
         }
         Ok(())
     }
@@ -1092,11 +1096,20 @@ impl Apps {
             .collect())
     }
 
-    async fn expire(&self, state: &mut Chats, now: u64) -> Result<(), Refusal> {
-        let live = self.live()?;
+    /// The chats of `live` whose scopes are due to end: closed or idle for long, without a call
+    /// that runs, not in `kept`, and not the parent of one that stays.
+    fn due<'a>(
+        &self,
+        live: &'a [Live],
+        kept: &BTreeSet<String>,
+        now: u64,
+    ) -> Result<BTreeSet<&'a str>, Refusal> {
         let mut candidates = BTreeSet::new();
-        for chat in &live {
+        for chat in live {
             if !chat.closing && now.saturating_sub(chat.used) < IDLE_MS {
+                continue;
+            }
+            if kept.contains(&chat.scope.session) {
                 continue;
             }
             if self
@@ -1119,7 +1132,7 @@ impl Apps {
         // A live child keeps its parent alive, including a parent without an app route.
         loop {
             let count = candidates.len();
-            for chat in &live {
+            for chat in live {
                 if !candidates.contains(chat.scope.session.as_str()) {
                     if let Some(parent) = &chat.scope.parent {
                         candidates.remove(parent.session.as_str());
@@ -1130,6 +1143,45 @@ impl Apps {
                 break;
             }
         }
+        Ok(candidates)
+    }
+
+    /// The due chats that have to wait for a command of theirs.
+    async fn kept(&self, waiting: &mut Waiting, now: u64) -> BTreeSet<String> {
+        let mut kept = BTreeSet::new();
+        let Ok(live) = self.live() else {
+            return kept;
+        };
+        let Ok(due) = self.due(&live, &kept, now) else {
+            return kept;
+        };
+        waiting.only(&due);
+        for chat in live
+            .iter()
+            .filter(|chat| due.contains(chat.scope.session.as_str()))
+        {
+            let (session, at) = (&chat.scope.session, tokio::time::Instant::now());
+            let waits = if waiting.asks(session, at) {
+                let found = commands::of(&self.connection_file, &chat.harness, &chat.scope).await;
+                waiting.heard(session, found, at)
+            } else {
+                true
+            };
+            if waits {
+                kept.insert(session.clone());
+            }
+        }
+        kept
+    }
+
+    async fn expire(
+        &self,
+        state: &mut Chats,
+        now: u64,
+        kept: &BTreeSet<String>,
+    ) -> Result<(), Refusal> {
+        let live = self.live()?;
+        let candidates = self.due(&live, kept, now)?;
         if candidates.is_empty() {
             return Ok(());
         }
@@ -1183,10 +1235,16 @@ impl Apps {
     pub(super) async fn sweep(self: Arc<Self>) {
         let mut interval = tokio::time::interval(Duration::from_secs(5));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut waiting = Waiting::default();
         loop {
-            interval.tick().await;
+            tokio::select! {
+                _ = interval.tick() => {}
+                () = self.closed.notified() => {}
+            }
+            // Code Tools is asked without the lock: opening a chat needs it.
+            let kept = self.kept(&mut waiting, crate::now().0).await;
             let mut state = self.state.lock().await;
-            let _ = self.expire(&mut state, crate::now().0).await;
+            let _ = self.expire(&mut state, crate::now().0, &kept).await;
             state.owner.retry_sync(&self.db).await;
         }
     }

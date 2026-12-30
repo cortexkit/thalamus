@@ -19,8 +19,8 @@ const RUN_WAIT: Duration = Duration::from_secs(18);
 const CHAT_COMMANDS: [&str; 2] = ["flush", "wrapup"];
 const PROJECT_COMMANDS: [&str; 2] = ["dreamer_run_now", "dreamer_run_all"];
 
-/// Why Magic Context gave no answer.
-enum Fault {
+/// Why another part of CortexKit gave no answer.
+pub(super) enum Fault {
     /// It isn't installed or doesn't run, and got nothing.
     Away,
     /// It may have got the request.
@@ -52,7 +52,8 @@ pub(super) async fn answer(
         _ => (command(harness, &scope, params, true)?, RUN_WAIT),
     };
     let answer = if scope.magic_context {
-        ask(connection_file, harness, &scope, body, wait).await
+        let module = super::plan::MAGIC_CONTEXT;
+        ask(connection_file, harness, &scope, module, body, wait).await
     } else {
         Err(Fault::Away)
     };
@@ -62,10 +63,12 @@ pub(super) async fn answer(
     }
 }
 
-async fn ask(
+/// Ask `module` about the chat of `scope`.
+pub(super) async fn ask(
     connection_file: &Path,
     harness: &str,
     scope: &Scope,
+    module: &str,
     body: Value,
     wait: Duration,
 ) -> Result<Value, Fault> {
@@ -84,7 +87,7 @@ async fn ask(
         ..Default::default()
     };
     let target = RouteTarget::ManagementSurface {
-        module_id: super::plan::MAGIC_CONTEXT.into(),
+        module_id: module.into(),
     };
     let identity = BindIdentity::new(harness, scope.session.as_str());
     let answer = consumer
