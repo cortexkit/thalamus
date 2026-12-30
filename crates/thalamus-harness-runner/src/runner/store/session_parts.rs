@@ -536,11 +536,11 @@ impl Store {
         })?;
         let mut moved = 0;
         for reference in inline {
-            let wrote = self.write(&reference, |tx| match tx.session::<T>()? {
+            let wrote = self.change_at_open(&reference, |tx| match tx.session::<T>()? {
                 Some(record) => tx.put_session(&record, now).map(|()| true),
                 None => Ok(false),
-            })?;
-            moved += usize::from(wrote);
+            });
+            moved += usize::from(wrote == Some(true));
         }
         Ok(moved)
     }

@@ -134,7 +134,7 @@ impl Store {
             if !raised_by(applied, &reference, &with_rides, &antigravity, &pi_calls) {
                 continue;
             }
-            if self.write(&reference, |tx| tx.raise_history_version(now))? {
+            if self.change_at_open(&reference, |tx| tx.raise_history_version(now)) == Some(true) {
                 raised += 1;
             }
         }

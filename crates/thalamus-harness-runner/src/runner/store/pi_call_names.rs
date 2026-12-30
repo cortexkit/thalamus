@@ -50,7 +50,8 @@ impl Names {
 
 impl Store {
     /// Rename the calls of this store's hosted Pi sessions, also those that a session took to
-    /// another harness. Returns the sessions whose messages are shown differently now.
+    /// another harness. Returns the sessions whose messages are shown differently now. A chat
+    /// that has left keeps the old names in its copy here, which nobody reads.
     pub(super) fn rename_pi_calls(&self) -> Result<BTreeSet<String>, Error> {
         let sessions: Vec<(String, String, String)> = self.db.with_read(|c| {
             c.prepare(
@@ -75,9 +76,10 @@ impl Store {
             names.0.insert(runner, journal);
             changed.insert(reference);
         }
-        for reference in &changed {
-            self.write(reference, |tx| tx.rename_output_refs(&names))?;
-        }
+        changed.retain(|reference| {
+            let renamed = self.change_at_open(reference, |tx| tx.rename_output_refs(&names));
+            renamed.is_some()
+        });
         let brought: Vec<(String, String, String, String)> = self.db.with_read(|c| {
             c.prepare(
                 "SELECT session_ref, kind, id, facts FROM harness_runner_imported_display
@@ -91,14 +93,16 @@ impl Store {
                 continue;
             };
             if names.rename(&mut facts) {
-                self.write(&reference, |tx| {
+                let renamed = self.change_at_open(&reference, |tx| {
                     tx.tx.execute(
                         "UPDATE harness_runner_imported_display SET facts=?4
                          WHERE session_ref=?1 AND kind=?2 AND id=?3",
                         params![tx.session_ref, kind, id, encode(&facts)?],
                     )
-                })?;
-                changed.insert(reference);
+                });
+                if renamed.is_some() {
+                    changed.insert(reference);
+                }
             }
         }
         Ok(changed)
@@ -161,6 +165,46 @@ mod tests {
     use crate::StoreAssembly;
     use cortexkit_role_llm_runner::output_refs::{records_digest, Descriptor, Record};
     use serde_json::json;
+
+    /// A chat that has left stays frozen for good. It once kept the module from starting.
+    #[test]
+    fn a_chat_that_has_left_is_left_out_and_holds_up_no_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, _ledger) = crate::tests::open(&dir.path().join("store.db"));
+        let record = |name: &str| {
+            json!({"lineage": format!("lin_{name}"), "session": name, "harness": "pi",
+                "content": {"harness": "pi", "session": "journal", "file": "chat.jsonl"},
+                "expired_at": null})
+        };
+        let names = ["ses_a_here", "ses_b_left", "ses_c_here"];
+        let store = Store::open(db.clone()).unwrap();
+        for name in names {
+            store
+                .write(name, |tx| tx.put_session(&record(name), 1))
+                .unwrap();
+        }
+        db.with_conn_fenced(|tx| {
+            tx.execute_batch(
+                "UPDATE harness_runner_display_rules SET applied=8;
+                 INSERT INTO runner_move_cut VALUES ('cut','[]','none');
+                 INSERT INTO runner_move_freeze VALUES ('ses_b_left','cut','ses_b_left','journal');",
+            )
+        })
+        .unwrap();
+        drop(store);
+        let store = Store::open(db).unwrap();
+        assert!(store.write("ses_b_left", |_| Ok(())).is_err());
+        let versions = || {
+            names.map(|name| {
+                let record = store.read(name, |tx| tx.session::<Value>()).unwrap();
+                record.unwrap()["history_version"].as_u64().unwrap()
+            })
+        };
+        let before = versions();
+        assert_eq!(store.raise_history_for_display_rules(2).unwrap(), 2);
+        assert_eq!(versions(), [before[0] + 1, before[1], before[2] + 1]);
+        assert_eq!(store.raise_history_for_display_rules(3).unwrap(), 0);
+    }
 
     #[test]
     fn older_pi_calls_get_their_providers_key_once() {

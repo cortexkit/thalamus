@@ -91,9 +91,32 @@ fn copy(from: &Path, to: &Path) {
     thalamus_harness::test_support::write_executable(to, from).unwrap();
 }
 
+/// Leaves in the stopped module's store a Pi chat that has gone to another harness: the record of
+/// the Pi chat here under other names, frozen for good. Whatever a version changes in the chats at
+/// its first start is refused for it, and every other chat has to start all the same.
+fn leave_a_chat_that_has_left(data: &Path) {
+    let db = rusqlite::Connection::open(data.join("store.db")).unwrap();
+    db.execute_batch(
+        "INSERT OR IGNORE INTO harness_runner_session
+             SELECT 'left', json_set(record, '$.session', 'ses_left', '$.lineage', 'lin_left',
+                                     '$.host', NULL, '$.content.session', 'journal_left',
+                                     '$.content.file', '/gone/session.jsonl'), updated_at
+             FROM harness_runner_session WHERE json_extract(record, '$.harness') = 'pi' LIMIT 1;
+         INSERT OR IGNORE INTO runner_move_cut VALUES ('cut_left', '[]', 'none');
+         INSERT OR IGNORE INTO runner_move_freeze
+             VALUES ('left', 'cut_left', 'ses_left', 'journal_left');",
+    )
+    .unwrap();
+    let left = "SELECT count(*) FROM harness_runner_session WHERE session_ref = 'left'";
+    let left: i64 = db.query_row(left, [], |row| row.get(0)).unwrap();
+    assert_eq!(left, 1);
+}
+
 /// Puts `program` in the module's place, with a configuration that names the plugins of `tree`.
 async fn replace(rig: &mut Rig, way: Way, program: &Path, tree: &Path) {
+    let data = rig.root.join("data/cortexkit/thalamus-harness");
     let place = |rig: &Rig| {
+        leave_a_chat_that_has_left(&data);
         let next = rig.root.join("bin/next");
         copy(program, &next);
         std::fs::rename(&next, &rig.module_exe).unwrap();

@@ -2207,6 +2207,26 @@ impl Store {
         self.transact(session_ref, Passes::Gate, f, |value| value)
     }
 
+    /// [`Self::write`] for a change that the opening of the store makes to every chat it finds.
+    /// `None` for a chat that refuses it: most often one that has left for another harness or
+    /// computer, or is on its way there, whose copy here must stay as it is. It is left out
+    /// then, because one chat must never keep all others from starting. A database that takes
+    /// no change at all is noticed by the write that ends the opening's work.
+    pub(super) fn change_at_open<T>(
+        &self,
+        session_ref: &str,
+        f: impl FnOnce(&mut Tx<'_>) -> rusqlite::Result<T>,
+    ) -> Option<T> {
+        match self.transact(session_ref, Passes::Nothing, f, |value| value) {
+            Ok(value) => Some(value),
+            Err(error) => {
+                tracing::info!(target: "runner", session = %session_ref, %error,
+                    "a chat was left out of a change that this version makes to every chat");
+                None
+            }
+        }
+    }
+
     /// [`Self::write_past_gate`] for the release of a chat that has moved to another harness,
     /// which the fences let through, too.
     #[track_caller]
