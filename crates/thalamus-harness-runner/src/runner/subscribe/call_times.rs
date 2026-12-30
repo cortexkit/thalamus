@@ -289,7 +289,7 @@ mod tests {
             "name":"echo", "arguments":{}, "started_at":5000});
         let finish = json!({"type":"tool_finished", "mid":"e1", "tool_call_id":"call_1",
             "outcome":"ok", "finished_at":6000});
-        let key = store
+        store
             .write(&reference, |tx| {
                 let mut session = tx.session::<SessionRecord>()?.unwrap();
                 session.harness = "pi".into();
@@ -301,8 +301,7 @@ mod tests {
                     });
                 }
                 tx.put_session(&session, 1)?;
-                record_canonical(tx, "pi", &start, Some("assistant"), 1)?;
-                Ok("pi-session/e1/call_1")
+                record_canonical(tx, "pi", &start, Some("assistant"), 1)
             })
             .unwrap();
         assert!(
@@ -322,7 +321,7 @@ mod tests {
         assert_eq!(starts.len(), 1, "{starts:?}");
         assert_eq!(starts[0]["type"], "tool_started", "{starts:?}");
         assert_eq!(starts[0]["started_at"], 100, "{starts:?}");
-        assert_eq!(starts[0]["call_key"], key, "{starts:?}");
+        assert_eq!(starts[0]["call_key"], dispatch_key, "{starts:?}");
 
         store
             .write(&reference, |tx| {

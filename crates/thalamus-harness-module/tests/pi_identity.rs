@@ -14,6 +14,7 @@ fn the_manifest_is_the_union_of_every_hosted_harness() {
     let provides = [
         subc_protocol::scope::FLOW_SCOPES_CAPABILITY,
         subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY,
+        subc_protocol::scope::SCOPE_ON_BEHALF_OF_CAPABILITY,
         subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY,
         cortexkit_role_compaction::COMPACTION_RUNNER_PROVIDES,
         cortexkit_role_agent_data::PROVIDES,

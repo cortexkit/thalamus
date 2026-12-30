@@ -100,6 +100,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module antigravity::host::tests_real::installed::real_antigravity_chat_goes_on_once_it_is_installed_updated_and_removed",
     "thalamus-harness-module antigravity::host::tests_real::plain_feed::real_antigravity_takes_an_automatic_message_as_a_notice",
     "thalamus-harness-module antigravity::host::tests_real::process_tree::real_antigravity_leaves_no_process_behind",
+    "thalamus-harness-module antigravity::host::tests_real::cancelled_call::real_antigravity_finishes_a_call_whose_tool_answers_nothing",
     "thalamus-harness-module antigravity::host::tests_real::cancelled_call::real_antigravity_goes_on_after_a_turn_stopped_during_a_call",
     "thalamus-harness-module antigravity::host::tests_real::steers::real_antigravity_a_steered_reminder_reads_as_its_modules_notice",
     "thalamus-harness-module antigravity::host::tests_real::steers::real_antigravity_a_steer_that_expired_during_the_tool_call_never_goes_in",
@@ -1760,6 +1761,7 @@ TEST_SUPPORT_ONLY = {
     # A picture that a tool read, listed under its call on each host.
     "thalamus-harness-module pi_hosted::tests::real::read_tool::real_pi_read_png_tool_media_refs",
     "thalamus-harness-module pi_hosted::tests::real::read_tool::real_pi_hands_on_the_webp_of_a_tool_as_it_is",
+    "thalamus-harness-module pi_hosted::tests::real::on_demand_restart::real_pi_session_survives_a_module_restart_during_a_tool_call",
     "thalamus-harness-module runner::tests_opencode2_real::read_tool::real_opencode2_read_png_tool_media_refs",
     "thalamus-harness-module runner::tests_opencode2_real::read_tool::real_opencode2_hands_on_the_webp_of_a_tool_as_it_is",
     "thalamus-harness-module runner::tests_claude_code_real::read_tool::real_claude_code_read_png_tool_media_refs",

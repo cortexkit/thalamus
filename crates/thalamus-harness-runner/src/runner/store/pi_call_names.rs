@@ -173,7 +173,7 @@ mod tests {
         let store = Store::open(db).unwrap();
         let session = |name: &str, harness: &str, journal: Option<&str>| {
             json!({"lineage": format!("lin_{name}"), "session": name, "harness": harness,
-                "content": journal.map(|id| json!({"harness": "pi", "session": id})),
+                "content": journal.map(|id| json!({"harness": "pi", "session": id, "file": "chat.jsonl"})),
                 "expired_at": null})
         };
         for (name, harness, journal) in [

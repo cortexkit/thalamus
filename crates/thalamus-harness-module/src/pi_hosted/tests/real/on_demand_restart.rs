@@ -319,6 +319,7 @@ async fn real_pi_session_survives_a_module_restart_during_a_tool_call() {
     let provider = open_tests::provider(&rig.f);
     let mut plan = open_tests::head_plan(false, false, false);
     provider.no_argument_probes(&mut plan, "aft");
+    ends_with_the_restart(&provider, "probe_no_properties");
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
     *provider.tool_gate.lock().unwrap() = Some(gate.clone());
     let turn = open_tests::went_out(
@@ -328,15 +329,14 @@ async fn real_pi_session_survives_a_module_restart_during_a_tool_call() {
             "plan": plan, "model": {"provider": "probe", "model": "probe"}}),
     )
     .await;
-    until("the plan tool to run", 60, &rig.stderr, || {
-        provider
-            .requests
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(module, body)| module == "aft" && body["name"] == "probe_no_properties")
-    })
-    .await;
+    let sent = || {
+        let requests = provider.requests.lock().unwrap();
+        let mut calls = requests.iter().filter(|(module, _)| module == "aft");
+        let call = calls.find(|(_, body)| body["name"] == "probe_no_properties")?;
+        Some(call.1["call_key"].as_str().unwrap().to_owned())
+    };
+    until("the plan tool to run", 60, &rig.stderr, || sent().is_some()).await;
+    let key = sent().unwrap();
     open_tests::made_by_host_start(&rig.f, &runner, &reference);
     let session = runner.session(&reference).unwrap().unwrap();
     let generation = session.host.as_ref().unwrap().host.id.0.clone();
@@ -353,9 +353,25 @@ async fn real_pi_session_survives_a_module_restart_during_a_tool_call() {
         .unwrap()
         .unwrap();
     let pi = holder.host.as_ref().unwrap().identity.clone();
+    let call = runner.tool_call_record(&reference, &key).unwrap().unwrap();
+    let scope = serde_json::from_str(&call.scope).unwrap();
+    runner.set_restarting_with_hosts(true);
+    gate.add_permits(1);
+    until("the call to lose its route", 30, &rig.stderr, || {
+        let errors = provider.tool_errors.lock().unwrap();
+        errors.values().all(|left| left.is_empty())
+    })
+    .await;
     drop((runner, provider));
 
     rig.go_away(hosted).await;
+    let provider = open_tests::provider(&rig.f);
+    provider.late_results.lock().unwrap().insert("aft".into());
+    provider
+        .withdraw_replies
+        .lock()
+        .unwrap()
+        .insert("aft".into(), [Ok(json!({"answer":"unknown_call"}))].into());
     rig.generation
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let hosted = boot(&rig);
@@ -373,9 +389,9 @@ async fn real_pi_session_survives_a_module_restart_during_a_tool_call() {
     .await;
     tokio::time::sleep(Duration::from_secs(8)).await;
     assert_eq!(read_identity(pi.pid).unwrap(), Some(pi));
-    gate.add_permits(100);
+    answers_late(&provider, scope, &key, "ANSWERED_AFTER_THE_RESTART");
     let end = ended(&runner, &owner, &turn["run_id"], 90).await;
-    println!("the turn ended {end}");
+    assert_eq!(end["state"], "completed", "{end}");
     hosted.shutdown().await;
 }
 

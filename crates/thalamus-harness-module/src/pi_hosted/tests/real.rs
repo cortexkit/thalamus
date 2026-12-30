@@ -1930,26 +1930,23 @@ async fn real_hosted_pi_head_held_tool_call_survives_a_module_restart() {
     watcher.abort();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
-async fn real_hosted_pi_head_recovers_an_unanswered_tool_after_restart() {
-    use crate::runner::store::tool_call_records::CallState;
-    let mut rig = rig().await;
-    let original = open_tests::provider(&rig.f);
-    let bash = ("aft".into(), "bash".into());
-    original.late_results.lock().unwrap().insert("aft".into());
-    original.execution_modes.lock().unwrap().push((
+/// A call of aft's `tool` that has reached it loses its route as the daemon closes it for a
+/// restart of this module. aft goes on with it and answers in its late results.
+fn ends_with_the_restart(provider: &crate::runner::test_fakes::FakeProvider, tool: &str) {
+    provider.late_results.lock().unwrap().insert("aft".into());
+    provider.execution_modes.lock().unwrap().push((
         "aft".into(),
-        "bash".into(),
+        tool.into(),
         subc_protocol::manifest::ExecutionMode::Mutating,
     ));
-    original
+    let tool = ("aft".into(), tool.into());
+    provider
         .tool_replies
         .lock()
         .unwrap()
-        .insert(bash.clone(), json!({}));
-    original.tool_errors.lock().unwrap().insert(
-        bash,
+        .insert(tool.clone(), json!({}));
+    provider.tool_errors.lock().unwrap().insert(
+        tool,
         [crate::native_tools::Outcome::unknown_with_route_end(
             "provider_route_closed",
             json!({"cause":"route_closed"}),
@@ -1959,6 +1956,40 @@ async fn real_hosted_pi_head_recovers_an_unanswered_tool_after_restart() {
         )]
         .into(),
     );
+}
+
+/// aft's late result for the call `key`, sent under `scope`: `text`.
+fn answers_late(
+    provider: &crate::runner::test_fakes::FakeProvider,
+    scope: crate::management::SessionScope,
+    key: &str,
+    text: &str,
+) {
+    let subc_protocol::Principal::Reserved { module_id } = scope.owner else {
+        panic!("the provider call didn't use a reserved scope owner");
+    };
+    let entry = cortexkit_role_tool_provider::late_results::LateEntry::new(
+        "result",
+        format!("reserved:{module_id}"),
+        &scope.scope_ref,
+        scope.epoch,
+        format!("reserved:{}", crate::MODULE_ID),
+        key,
+        "settled-after-rebind",
+        crate::now().0,
+    )
+    .with_result(json!({"content":[{"type":"text","text":text}]}));
+    let entry = serde_json::to_value(entry).unwrap();
+    provider.late.lock().unwrap().push(entry);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
+async fn real_hosted_pi_head_recovers_an_unanswered_tool_after_restart() {
+    use crate::runner::store::tool_call_records::CallState;
+    let mut rig = rig().await;
+    let original = open_tests::provider(&rig.f);
+    ends_with_the_restart(&original, "bash");
     let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
     *original.tool_gate.lock().unwrap() = Some(gate.clone());
     let hosted = rig.start().await;
@@ -2035,25 +2066,7 @@ async fn real_hosted_pi_head_recovers_an_unanswered_tool_after_restart() {
         asks,
     )
     .await;
-    let subc_protocol::Principal::Reserved { module_id } = scope.owner else {
-        panic!("the provider call didn't use a reserved scope owner");
-    };
-    let entry = cortexkit_role_tool_provider::late_results::LateEntry::new(
-        "result",
-        format!("reserved:{module_id}"),
-        &scope.scope_ref,
-        scope.epoch,
-        format!("reserved:{}", crate::MODULE_ID),
-        key,
-        "settled-after-rebind",
-        crate::now().0,
-    )
-    .with_result(json!({"content":[{"type":"text","text":"PI_RESULT_AFTER_REBIND"}]}));
-    rebound
-        .late
-        .lock()
-        .unwrap()
-        .push(serde_json::to_value(entry).unwrap());
+    answers_late(&rebound, scope, key, "PI_RESULT_AFTER_REBIND");
     rig.requested("PI_RESULT_AFTER_REBIND").await;
     let runner = open_tests::runner(&rig.f);
     let status = ended(&runner, &core, &turn["run_id"], 30).await;
