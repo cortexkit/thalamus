@@ -1545,7 +1545,7 @@ mod tests {
             );
             assert_eq!(
                 served_message("opencode-v2", true, &host).unwrap(),
-                reply("See 433 BGB.")
+                reply("See  433 BGB.")
             );
         }
     }

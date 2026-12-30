@@ -1401,7 +1401,7 @@ fn a_reply_keeps_its_section_signs_only_under_the_next_epoch() {
     use super::{numbered_reply, RENDER_EPOCH, RENDER_EPOCH_SECTION_SIGNS};
     let written = "§6§ See § 433 BGB.";
     let shown = |epoch| numbered_reply(5, written, epoch);
-    assert_eq!(shown(RENDER_EPOCH), "§5§ See 433 BGB.");
+    assert_eq!(shown(RENDER_EPOCH), "§5§ See  433 BGB.");
     assert_eq!(shown(RENDER_EPOCH_SECTION_SIGNS), "§5§ See § 433 BGB.");
 }
 

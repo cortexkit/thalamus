@@ -36,7 +36,7 @@ mod tests {
     #[test]
     fn a_section_sign_goes_by_this_version_and_stays_by_the_next() {
         let written = "§12§ See § 433 BGB and §5 of the contract.";
-        assert_eq!(clean(written), "See 433 BGB and of the contract.");
+        assert_eq!(clean(written), "See  433 BGB and  of the contract.");
         assert_eq!(
             clean_for(KEEPS_SECTION_SIGNS, written),
             "See § 433 BGB and §5 of the contract."

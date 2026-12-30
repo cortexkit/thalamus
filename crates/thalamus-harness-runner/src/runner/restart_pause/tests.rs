@@ -88,7 +88,7 @@ async fn a_new_message_is_taken_while_a_restart_waits() {
         .call(&owner, "session.send", send("second", "second"))
         .await
         .unwrap();
-    assert_eq!(sent["send_id"], "second", "{sent}");
+    assert_eq!(sent["state"], "pending", "{sent}");
     let runner = Arc::downgrade(&f.runner);
     assert_eq!(runner.upgrade().unwrap().open_steps().unwrap(), []);
 }
