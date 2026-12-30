@@ -18,8 +18,8 @@ rigs stop the runner or its host supervisor. Each supported target runs its nati
 tests in a job beside its build, and the version's files count only when both are
 green. On Linux, x86-64 and arm64 each build on their own
 architecture with pinned cargo-zigbuild and Zig, targeting glibc 2.28. Before
-packaging, the workflow rejects binaries that require a newer glibc. macOS packages build
-on their own architecture; the Intel runner is `macos-15-intel`. The build refuses links
+packaging, the workflow rejects binaries that require a newer glibc. Both macOS packages
+build on Apple silicon; the tests for Intel run on `macos-15-intel`. The build refuses links
 to libraries outside `/usr/lib` and `/System`, including Homebrew libraries.
 The shared `macos-module-app` action signs `Agent Foundational Toolkit.app` (`io.cortexkit.code-tools`)
 with a Developer ID Application certificate, the hardened runtime and no

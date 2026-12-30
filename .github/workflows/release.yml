@@ -96,7 +96,7 @@ jobs:
     name: Build ${{ matrix.target }}
     if: github.ref_type == 'branch'
     needs: verify
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ matrix.builder }}
     # The macOS build alone takes about an hour on a hosted runner, before notarization.
     timeout-minutes: 150
     strategy:
@@ -123,16 +123,19 @@ jobs:
         with:
           node-version: '24'
 
-      - name: Check the native runner platform
+      - name: Check the runner platform
         run: |
           case "$RELEASE_TARGET:$RUNNER_OS:$RUNNER_ARCH" in
-            darwin-arm64:macOS:ARM64|darwin-x64:macOS:X64|linux-x64:Linux:X64|linux-arm64:Linux:ARM64|windows-x64:Windows:X64|windows-arm64:Windows:ARM64) ;;
-            *) echo "::error::$RELEASE_TARGET cannot build natively on $RUNNER_OS $RUNNER_ARCH"; exit 1 ;;
+            darwin-arm64:macOS:ARM64|darwin-x64:macOS:ARM64|linux-x64:Linux:X64|linux-arm64:Linux:ARM64|windows-x64:Windows:X64|windows-arm64:Windows:ARM64) ;;
+            *) echo "::error::$RELEASE_TARGET cannot build on $RUNNER_OS $RUNNER_ARCH"; exit 1 ;;
           esac
 
-      - name: Install the Intel macOS Rust target
+      # Rosetta runs the finished program for the checks of its version.
+      - name: Install the Intel macOS Rust target and Rosetta
         if: matrix.target == 'darwin-x64'
-        run: rustup target add x86_64-apple-darwin
+        run: |
+          rustup target add x86_64-apple-darwin
+          /usr/sbin/softwareupdate --install-rosetta --agree-to-license
 
       - name: Install pinned Linux release tools
         if: runner.os == 'Linux'
@@ -280,6 +283,34 @@ jobs:
             target/release-assets/ck-thalamus-harness-${{ matrix.target }}.zip.sha256
           if-no-files-found: error
 
+  start-intel-mac:
+    name: Start the Intel Mac's files on an Intel Mac
+    needs: [verify, build]
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.verify.outputs.revision }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: build-darwin-x64
+          path: built-assets
+
+      - name: Verify the extracted version, ZIP contents and checksum
+        env:
+          RELEASE_REVISION: ${{ needs.verify.outputs.revision }}
+          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          [[ $(uname -m) == x86_64 ]]
+          python scripts/release/assets.py verify-target built-assets darwin-x64 "$RELEASE_VERSION" "$RELEASE_REVISION"
+
   # Beside the build, so that a version's files can be tried while its tests still run. The
   # files are the version's only when both are green.
   test:
@@ -336,7 +367,7 @@ jobs:
 
   assemble:
     name: Verify all assets and generate the release manifest
-    needs: [verify, build, test]
+    needs: [verify, build, start-intel-mac, test]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:

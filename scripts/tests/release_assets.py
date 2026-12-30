@@ -344,14 +344,16 @@ print({version!r})
     def test_matrix_names_the_rust_target_of_every_archive(self):
         self.assertEqual(assets.TRIPLES.keys(), assets.RUNNERS.keys())
 
-    def test_intel_macos_matrix_uses_the_native_runner_and_rust_target(self):
+    def test_intel_macos_is_built_on_apple_silicon_and_tested_on_intel(self):
         for publish_windows in (False, True):
             with self.subTest(publish_windows=publish_windows):
                 matrix = json.loads(subprocess.check_output([
                     sys.executable, "scripts/release/assets.py", "matrix", str(publish_windows).lower(),
                 ], cwd=assets.ROOT))
-                self.assertIn({"target": "darwin-x64", "runner": "macos-15-intel",
+                self.assertIn({"target": "darwin-x64", "runner": "macos-15-intel", "builder": "macos-latest",
                                "triple": "x86_64-apple-darwin"}, matrix["include"])
+                others = [row for row in matrix["include"] if row["target"] != "darwin-x64"]
+                self.assertTrue(all(row["builder"] == row["runner"] for row in others))
 
     def test_assembly_waits_for_the_intel_macos_zip_and_sidecar(self):
         self.make_inventory([MACOS, "linux-x64", "linux-arm64"])

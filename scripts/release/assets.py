@@ -30,6 +30,9 @@ RUNNERS = {
     "windows-x64": "windows-latest",
     "windows-arm64": "windows-11-arm",
 }
+# Where a target is built, if not on its own system. The tool that collects the notices has no
+# release for Intel Macs, and Apple silicon builds in half the time.
+BUILDERS = {"darwin-x64": "macos-latest"}
 # The Rust target each archive is built for, as the third-party notices name it.
 TRIPLES = {
     "darwin-arm64": "aarch64-apple-darwin",
@@ -355,7 +358,8 @@ def main():
         elif args.command == "verify-target":
             verify_target(args)
         elif args.command == "matrix":
-            print(json.dumps({"include": [{"target": target, "runner": RUNNERS[target], "triple": TRIPLES[target]}
+            print(json.dumps({"include": [{"target": target, "runner": RUNNERS[target], "builder": BUILDERS.get(target, RUNNERS[target]),
+                                           "triple": TRIPLES[target]}
                                           for target in targets(args.publish_windows == "true")]}))
         elif args.command == "assemble":
             args.targets = [args.dry_run_target] if args.dry_run_target else targets(args.publish_windows)
