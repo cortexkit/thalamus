@@ -132,6 +132,6 @@ async fn real_daemon_reports_a_damaged_database_and_leaves_it_alone() {
     .await;
     let status = health["status"].as_str().unwrap_or_default();
     assert!(status.eq_ignore_ascii_case("failing"), "{health}");
-    assert_eq!(health["detail"], refusal["message"], "{health}");
+    assert_eq!(health["summary"], refusal["message"], "{health}");
     assert!(stored(&folder) == before, "the damaged file was changed");
 }
