@@ -139,9 +139,11 @@ jobs:
 
       - name: Install pinned Linux release tools
         if: runner.os == 'Linux'
+        # A package server that stops answering once held a build here for over two hours.
+        timeout-minutes: 10
         run: |
-          sudo apt-get update
-          sudo apt-get install -y binutils zstd
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y binutils zstd
           venv="$RUNNER_TEMP/release-venv"
           python -m venv "$venv"
           "$venv/bin/python" -m pip install 'cargo-zigbuild==0.23.4' 'ziglang==0.16.0'
