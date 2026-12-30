@@ -108,6 +108,21 @@ async fn stop_during_the_call(rig: &Rig, runner: &Runner, binding: &Binding, pro
     );
 }
 
+/// The holder's record of the Pi that runs the chat of `binding`.
+fn pi_record(runner: &Runner, pi: &PiHeadHost, binding: &Binding) -> std::path::PathBuf {
+    let reference = binding.session_ref().unwrap();
+    let key = runner.session(&reference).unwrap().unwrap().key;
+    let launches = runner.private_host_launches(PI).unwrap();
+    let paths = launches[&key].private_host_paths.as_ref().unwrap();
+    let supervisor = pi.session_supervisor().unwrap();
+    let record = thalamus_holder::record::record_path(
+        &thalamus_holder::holders_dir(supervisor.data()),
+        &paths.holder_id,
+    );
+    assert!(record.exists(), "{}", record.display());
+    record
+}
+
 async fn trip(first: &str, second: &str) {
     let Source {
         mut rig,

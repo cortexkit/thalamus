@@ -868,6 +868,55 @@ async fn real_harness_move_of_a_whole_chat_with_two_prompts_in_a_row() {
     assert_eq!(after[..brought.len()], brought[..]);
 }
 
+/// The view decides how long a chat is. Claude Code counts the messages in its own file, and
+/// they hold more than its model takes here. The view leaves the long ones out, so the first
+/// message after the switch is answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2 and a move-proven Claude Code release; loopback model"]
+async fn real_harness_move_of_a_chat_that_only_its_view_makes_short_enough() {
+    let Source {
+        mut rig,
+        mc,
+        binding: source,
+        plan,
+        covered,
+    } = open_chat("move-long", false).await;
+    for n in 1..4 {
+        let send = json!({"send_id": format!("long-{n}"),
+            "prompt": format!("LONG-PROMPT-{n} {}", "many words ".repeat(50_000))});
+        finish(&rig.runner, &source, send).await;
+    }
+    rig._watcher.abort();
+    rig.running.release().await;
+    let hosts = hosts(&mut rig, &mc, &json!({})).await;
+    let runner = &hosts.runner;
+    let model = claude_model();
+    let moved = switch(
+        runner,
+        &source,
+        claude_code::HARNESS,
+        &model,
+        &plan,
+        covered,
+    )
+    .await;
+    let long: Vec<_> = moved
+        .list
+        .messages
+        .iter()
+        .filter(|row| json!(row.entry).to_string().contains("LONG-PROMPT-"))
+        .map(|row| row.entry.mid.clone())
+        .collect();
+    assert_eq!(long.len(), 3);
+    let left_out = |mid| Edit::new(2, EditOp::Drop { mid, part: None });
+    let short = View::seal(2, long.into_iter().map(left_out).collect());
+    apply(runner, &moved.binding, short).await;
+
+    turn(runner, &moved.binding, "SHORT-TURN-1").await;
+    let sent = request_with(&claude_requests(&hosts.capture), "SHORT-TURN-1").join("\n");
+    assert!(sent.contains("SOURCE-PROMPT-") && !sent.contains("LONG-PROMPT-"));
+}
+
 fn claude_model() -> Value {
     json!({"provider":"anthropic","model":"claude-haiku-5-5"})
 }
