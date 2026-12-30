@@ -1304,6 +1304,7 @@ async fn a_gateway_refusal_builds_the_runs_error_from_routings_answer() {
             None,
             None,
             None,
+            false,
             std::future::pending::<()>(),
         )
         .await;

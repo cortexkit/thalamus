@@ -221,6 +221,7 @@ impl gateway::GatewaySessions for ClaudeCodeHost {
                     Some(hold_wait_max_s),
                     None,
                     Some(request_id),
+                    false,
                     std::future::pending::<()>(),
                 )
                 .await

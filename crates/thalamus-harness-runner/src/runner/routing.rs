@@ -6,7 +6,11 @@ use thalamus_harness::ledger::ReceiptState;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SpendAsk<'a> {
     Legacy,
+    /// A gateway's request beside the run's steps, such as a title. Its hold isn't the run's.
     GatewaySide,
+    /// A gateway's question for the account that every request of the run goes out on, so its
+    /// hold is the run's. The gateway checks each step against it before the step goes out.
+    GatewayRun,
     Side,
     Main,
     Claude {
@@ -35,6 +39,8 @@ impl From<bool> for ReportQuestion<'_> {
 /// ([`Runner::admit_after_limit`]).
 #[derive(Clone, Copy)]
 pub struct LimitedRequest<'a> {
+    /// The answer becomes the account of every request of the run.
+    pub for_run: bool,
     /// The id the next attempt is reported under, never one of an earlier attempt.
     pub request_id: &'a str,
     /// The accounts that refused this request at their limit.
@@ -464,11 +470,14 @@ impl Runner {
             hold_wait_max_s,
             request_id,
             request_id,
+            false,
             abort,
         )
         .await
     }
 
+    /// `for_run`: the answer becomes the account of every request of the run, not of this
+    /// one only.
     #[allow(clippy::too_many_arguments)]
     pub async fn admit_gateway_request(
         &self,
@@ -478,6 +487,7 @@ impl Runner {
         hold_wait_max_s: Option<u64>,
         request_id: Option<&str>,
         report_request_id: Option<&str>,
+        for_run: bool,
         abort: impl Future<Output = ()> + Send,
     ) -> Admission {
         self.admit_selection(
@@ -494,17 +504,21 @@ impl Runner {
             },
             true,
             false,
-            if self.takes_spending_unsettled() {
-                SpendAsk::GatewaySide
-            } else {
-                SpendAsk::Legacy
-            },
+            self.gateway_ask(for_run),
             crate::routing::TIMEOUT,
             Some(abort),
             |_| true,
         )
         .await
         .admission
+    }
+
+    fn gateway_ask(&self, for_run: bool) -> SpendAsk<'static> {
+        match for_run {
+            _ if !self.takes_spending_unsettled() => SpendAsk::Legacy,
+            true => SpendAsk::GatewayRun,
+            false => SpendAsk::GatewaySide,
+        }
     }
 
     /// The account that a gateway sends a request on once more, after the provider refused
@@ -557,8 +571,7 @@ impl Runner {
                         run_id,
                         messages_digest,
                     },
-                    None if self.takes_spending_unsettled() => SpendAsk::GatewaySide,
-                    None => SpendAsk::Legacy,
+                    None => self.gateway_ask(request.for_run),
                 },
                 crate::routing::TIMEOUT,
                 Some(abort),
@@ -1118,8 +1131,10 @@ impl Runner {
                 .await;
         }
         if let Some(question) = selection.spend_unchecked.take() {
-            if matches!(spend_ask, SpendAsk::Side | SpendAsk::GatewaySide)
-                && question.unsettled.is_some()
+            if matches!(
+                spend_ask,
+                SpendAsk::Side | SpendAsk::GatewaySide | SpendAsk::GatewayRun
+            ) && question.unsettled.is_some()
             {
                 return self
                     .repeat_side_routing(

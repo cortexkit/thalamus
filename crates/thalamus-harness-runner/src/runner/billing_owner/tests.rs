@@ -99,6 +99,7 @@ async fn gateway_never_asks_for_an_account_while_the_parent_is_unverified() {
         None,
         None,
         Some("cancelled"),
+        false,
         async {
             let _ = cancelled.await;
         },
@@ -121,6 +122,7 @@ async fn gateway_never_asks_for_an_account_while_the_parent_is_unverified() {
         None,
         None,
         Some("restored"),
+        false,
         std::future::pending(),
     );
     tokio::pin!(retry);

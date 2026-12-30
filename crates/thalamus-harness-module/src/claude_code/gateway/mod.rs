@@ -2221,6 +2221,7 @@ fn after_limit<'a>(
                 "anthropic",
                 model,
                 LimitedRequest {
+                    for_run: false,
                     request_id: &next_id,
                     refused: refused_by,
                     main: main.map(|step| (step.run_id, step.messages_digest)),

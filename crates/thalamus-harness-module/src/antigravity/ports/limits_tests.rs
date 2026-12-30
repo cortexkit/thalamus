@@ -67,6 +67,7 @@ async fn a_reply_is_held_to_the_lower_of_the_sends_limit_and_routings() {
                 None,
                 None,
                 Some("request"),
+                true,
                 std::future::pending::<()>(),
             )
             .await;
@@ -76,6 +77,51 @@ async fn a_reply_is_held_to_the_lower_of_the_sends_limit_and_routings() {
             Ok(held),
             "asked {asked:?}, routed {routed:?}"
         );
+    }
+}
+
+/// The run's later steps go out on the account that its first request asked for, so each of them
+/// is checked against that answer's hold. A title beside the run has a hold of its own.
+#[tokio::test]
+async fn a_run_keeps_the_spending_hold_of_the_account_it_asked_for() {
+    for new_rules in [false, true] {
+        for for_run in [true, false] {
+            let (f, _port, session) = chat().await;
+            f.runner.set_spend_check_waits(new_rules);
+            f.runner.set_spending_unsettled(new_rules);
+            let routes = crate::routing::tests::Fake::new();
+            *routes.answer.lock().unwrap() = Ok(json!({
+                "account": {"account_id": "a", "credential_id": "c", "method": "oauth"},
+                "budget_hold": {"hold_id": "h", "expires_at_ms": u64::MAX, "owner": "striatum"},
+            }));
+            f.runner
+                .set_routing(crate::routing::Relay::new(routes.clone()));
+            let admitted = f
+                .runner
+                .admit_gateway_request(
+                    &session.session_ref,
+                    "anthropic",
+                    "claude-opus-5",
+                    None,
+                    None,
+                    Some("request"),
+                    for_run,
+                    std::future::pending::<()>(),
+                )
+                .await;
+            assert!(matches!(admitted, crate::routing::Admission::Chosen(_)));
+            let run = f
+                .runner
+                .admitted_run(&session.session_ref)
+                .unwrap()
+                .unwrap();
+            let kept = run.budget_hold.map(|hold| hold.hold_id);
+            let expected = (for_run || !new_rules).then(|| "h".to_owned());
+            assert_eq!(
+                kept, expected,
+                "new rules {new_rules}, for the run {for_run}"
+            );
+        }
     }
 }
 

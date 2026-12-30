@@ -366,6 +366,7 @@ async fn limited_gateway(
             None,
             None,
             Some("attempt-1"),
+            true,
             std::future::pending::<()>(),
         )
         .await;
@@ -404,6 +405,7 @@ async fn after_limit(
                 request_id: "attempt-2",
                 refused,
                 main: None,
+                for_run: true,
             },
             abort,
         )
