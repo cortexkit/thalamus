@@ -1,4 +1,4 @@
-// CortexKit's tools in a person's own OpenCode: Code Tools' and Magic Context's, beside
+// CortexKit's tools in a person's own OpenCode: Agent Foundational Toolkit' and Magic Context's, beside
 // OpenCode's own and in the place of some.
 //
 // OpenCode has one set of tools for a folder, and a change of it makes every chat there pay

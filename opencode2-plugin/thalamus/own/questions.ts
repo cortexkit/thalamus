@@ -1,11 +1,11 @@
 // The permission questions of CortexKit's tools in a person's own OpenCode.
 //
-// Code Tools asks before it reads, changes or runs something, as OpenCode's own tools do. It
+// Agent Foundational Toolkit asks before it reads, changes or runs something, as OpenCode's own tools do. It
 // can't see OpenCode's rules, so it sends every question with the arguments that OpenCode's
 // `permission.assert` takes, and OpenCode answers it: from the person's rules, or by asking
 // the person. The plugin words nothing and decides nothing, with two exceptions that OpenCode
 // can't express (`about` and `rules_only` below), and there it does what the plugin did that
-// Code Tools had for OpenCode.
+// Agent Foundational Toolkit had for OpenCode.
 import type { Context } from "../host.ts";
 import { readRules, restrictsShell, ruleFor, rulesForReading } from "./rules.ts";
 import type { RuleSets } from "./rules.ts";
@@ -93,7 +93,7 @@ export function createQuestions(host: Host) {
     let metadata = question.metadata ?? {};
     let insist = false;
 
-    // The person allowed everything outside the project in Code Tools' own settings. Then
+    // The person allowed everything outside the project in Agent Foundational Toolkit' own settings. Then
     // only a rule of theirs for that place counts, and no rule means yes.
     if (question.rules_only === true) {
       const sets = await rules(call);
@@ -104,7 +104,7 @@ export function createQuestions(host: Host) {
       }
     }
 
-    // A command that Code Tools can't read fully comes as `*`, and text for a terminal as
+    // A command that Agent Foundational Toolkit can't read fully comes as `*`, and text for a terminal as
     // `bash_write …`. A general "allow" matches both, although the person may have a rule
     // against what is inside. So the question reaches the person as soon as any rule
     // restricts shell commands.
@@ -153,9 +153,9 @@ export function createQuestions(host: Host) {
       if (event.effect !== "allow" || event.action !== "shell" || event.resources.length !== 1 || !event.source) return;
       if (insisted.has(key(event.source, event.resources[0]!))) event.effect = "ask";
     },
-    // Takes a question off the person's screen when the tool no longer waits for it: Code Tools
-    // took it back, or the person stopped the call. OpenCode can't cancel a question of a
-    // plugin, only settle it, and a "reject" settles the questions of all other calls of the
+    // Takes a question off the person's screen when the tool no longer waits for it: Agent
+    // Foundational Toolkit took it back, or the person stopped the call. OpenCode can't cancel a
+    // question of a plugin, only settle it, and a "reject" settles the questions of all other calls of the
     // same reply too. So it's settled with a yes for this one time, which is saved nowhere and
     // which nobody is there to act on (`ask`'s answer is dropped). That holds for this question
     // alone: a yes to the call's next one would let the tool run.

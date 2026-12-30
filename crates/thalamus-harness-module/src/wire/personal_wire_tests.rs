@@ -171,7 +171,7 @@ impl Daemon {
         .unwrap_or_else(|_| panic!("the module didn't answer: {calls:?}"))
     }
 
-    /// Serve the module until the last scope has ended. It asks Code Tools about commands
+    /// Serve the module until the last scope has ended. It asks Agent Foundational Toolkit about commands
     /// between the app's word and the end.
     async fn scopes_end(&mut self) {
         tokio::time::timeout(Duration::from_secs(10), async {

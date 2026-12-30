@@ -427,8 +427,8 @@ test("a general ask is answered by the question about the search", () => {
   assert.deepEqual(read(...Array.from({ length: 1_025 }, (_, i): [string, "deny"] => [`f${i}`, "deny"])), { version: 1, unknown: true });
 });
 
-// The cases that Code Tools holds its own matching against.
-test("read rules match the files that Code Tools takes them for", () => {
+// The cases that Agent Foundational Toolkit holds its own matching against.
+test("read rules match the files that Agent Foundational Toolkit takes them for", () => {
   const cases: { pattern: string; path: string; platform: NodeJS.Platform; matches: boolean }[] = JSON.parse(readFileSync(new URL("./read-rule-wildcards.json", import.meta.url), "utf8"));
   for (const { pattern, path, platform, matches: expected } of cases) assert.equal(matches(path, pattern, platform), expected, `${pattern} on ${path} (${platform})`);
 });

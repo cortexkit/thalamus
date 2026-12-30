@@ -141,7 +141,7 @@ impl Rig {
             let (ty, answer) = self.daemon.ask(channel, request).await;
             assert_eq!(ty, FrameType::Response, "{answer}");
         }
-        // Stand in for a catalog answer admitting Code Tools, keeping the rest
+        // Stand in for a catalog answer admitting Agent Foundational Toolkit, keeping the rest
         // of the frozen plan intact. The store can keep that plan by reference.
         let db = self.store();
         let (reference, frozen): (String, String) = db

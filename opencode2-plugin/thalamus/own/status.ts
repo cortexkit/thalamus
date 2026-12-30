@@ -3,7 +3,7 @@ export const words = {
   away: "CortexKit isn't running. This chat works without it.",
   loading: "Checking CortexKit…",
   notStarted: "This chat hasn't used CortexKit yet.",
-  noMemory: "CortexKit Memory isn't installed or isn't running.",
+  noMemory: "Context and Memory Manager isn't installed or isn't running.",
   noChat: "Open a chat to use CortexKit.",
   noUI: "CortexKit's status and commands need Pi's terminal interface.",
   unknownOutcome: "The connection was lost. The outcome isn't known; the command wasn't repeated.",
@@ -44,7 +44,7 @@ export const words = {
     not_ready: "The summarizer isn't ready yet.",
     preview_stale: "The preview changed. Check it again before running the command.",
     not_started: "This chat hasn't used CortexKit yet.",
-    no_memory: "CortexKit Memory isn't installed or isn't running.",
+    no_memory: "Context and Memory Manager isn't installed or isn't running.",
     no_project: "This folder isn't a project, so it has no nightly work.",
   },
   outcomes: {
@@ -54,7 +54,7 @@ export const words = {
 } as const;
 
 // What a person knows a part of CortexKit as.
-const PARTS: Readonly<Record<string, string>> = { aft: "Code Tools", "magic-context": "CortexKit Memory" };
+const PARTS: Readonly<Record<string, string>> = { aft: "Agent Foundational Toolkit", "magic-context": "Context and Memory Manager" };
 export const outdatedParts = (parts: readonly string[], app: string) =>
   `${parts.map((part) => PARTS[part] ?? part).join(" and ")} ${parts.length > 1 ? "are" : "is"} too old for your own ${app}. Update CortexKit to use ${parts.length > 1 ? "them" : "it"} here.`;
 

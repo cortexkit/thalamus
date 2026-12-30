@@ -207,7 +207,7 @@ test("a set of tools that lacks a slow part is used but not kept for the next st
 
 test("the person hears which part of CortexKit is too old for Pi", async () => {
   const pi = await start({ tooOld: ["magic-context"] });
-  assert.deepEqual(pi.said, ["CortexKit Memory is too old for your own Pi. Update CortexKit to use it here."]);
+  assert.deepEqual(pi.said, ["Context and Memory Manager is too old for your own Pi. Update CortexKit to use it here."]);
   assert.ok(pi.session.getActiveToolNames().includes("aft_search"));
 });
 

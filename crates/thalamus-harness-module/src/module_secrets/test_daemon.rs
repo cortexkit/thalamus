@@ -66,7 +66,7 @@ pub(crate) async fn serve_with(
                             subc_protocol::peer::CallerOrigin::Development,"fixture").unwrap()})).is_some());
                     json!({"op":"route.open","route_channel":7,"route_epoch":1})
                 }
-                // Code Tools, which has no command running for any chat.
+                // Agent Foundational Toolkit, which has no command running for any chat.
                 "route.open" if body["target"]["module_id"] == "aft" => {
                     json!({"op":"route.open","route_channel":8,"route_epoch":1})
                 }

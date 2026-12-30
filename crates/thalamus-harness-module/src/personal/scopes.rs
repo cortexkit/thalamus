@@ -86,7 +86,7 @@ impl Scope {
                 json!({"owner": principal(), "ref": parent.session, "scope_epoch": parent.epoch});
         }
         if !self.housekeeping {
-            // Both send to the chat: Code Tools that a command has ended, Magic Context its
+            // Both send to the chat: Agent Foundational Toolkit that a command has ended, Magic Context its
             // summaries and notes.
             let carriers = [Some("aft"), self.magic_context.then_some("magic-context")];
             let carrier = |id| json!({"principal": reserved(id), "targets": [MODULE_ID]});

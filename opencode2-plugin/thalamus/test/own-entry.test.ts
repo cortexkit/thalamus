@@ -141,7 +141,7 @@ test("without CortexKit OpenCode starts, and a request goes out as OpenCode buil
 
 test("the person hears which part of CortexKit is too old for this app", async () => {
   const own = await app({ answer: (method, params) => params?.path === "/own/tools" ? { tools: [], missing: [], too_old: ["aft", "magic-context"] } : serve(method, params) });
-  assert.deepEqual((await own.words()).hints, ["Code Tools and CortexKit Memory are too old for your own OpenCode. Update CortexKit to use them here."]);
+  assert.deepEqual((await own.words()).hints, ["Agent Foundational Toolkit and Context and Memory Manager are too old for your own OpenCode. Update CortexKit to use them here."]);
   await own.stop!();
 });
 

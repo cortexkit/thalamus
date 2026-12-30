@@ -1242,7 +1242,7 @@ impl Apps {
                 _ = interval.tick() => {}
                 () = self.closed.notified() => {}
             }
-            // Code Tools is asked without the lock: opening a chat needs it.
+            // Agent Foundational Toolkit is asked without the lock: opening a chat needs it.
             let finished = self.finished(&mut waiting, crate::now().0).await;
             let mut state = self.state.lock().await;
             let _ = self.expire(&mut state, crate::now().0, &finished).await;
