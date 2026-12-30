@@ -165,7 +165,12 @@ const AGENT_DATA_MIGRATIONS: &[Migration] = &[Migration {
 
 pub const LEGACY_LEDGER: &str = "harness_ledger";
 
-pub const CHAINS: [(&str, &[Migration]); 41] = [
+const HEAD_BACKUP_MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    statements: include_str!("agent_streams/backup.sql"),
+}];
+
+pub const CHAINS: [(&str, &[Migration]); 42] = [
     (
         thalamus_high_water::NAMESPACE,
         thalamus_high_water::MIGRATIONS,
@@ -240,6 +245,7 @@ pub const CHAINS: [(&str, &[Migration]); 41] = [
         LATE_DISPATCH_EPOCH_MIGRATIONS,
     ),
     ("thalamus_card_withdrawal", CARD_WITHDRAWAL_MIGRATIONS),
+    ("thalamus_head_backup", HEAD_BACKUP_MIGRATIONS),
 ];
 
 pub fn migrate(store: &SqliteStore) -> Result<(), VerifyError> {

@@ -205,13 +205,19 @@ pub(crate) fn fenced(
     key: &str,
     session_ref_naming: bool,
 ) -> Result<bool, crate::Error> {
-    Ok(db.with_read(|conn| {
-        conn.query_row(
-            &format!("SELECT EXISTS(SELECT 1 {FENCES} AND r.session_ref=?2)"),
-            params![session_ref_naming, key],
-            |row| row.get(0),
-        )
-    })?)
+    Ok(db.with_read(|conn| fenced_in(conn, key, session_ref_naming))?)
+}
+
+pub(crate) fn fenced_in(
+    conn: &rusqlite::Connection,
+    key: &str,
+    session_ref_naming: bool,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        &format!("SELECT EXISTS(SELECT 1 {FENCES} AND r.session_ref=?2)"),
+        params![session_ref_naming, key],
+        |row| row.get(0),
+    )
 }
 
 /// The chats that a move is taking or has taken away from here.

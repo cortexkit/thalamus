@@ -209,6 +209,7 @@ fn rows_left(f: &Fixture, reference: &Ref) -> Vec<(&'static str, u64)> {
         ("harness_runner_lineage", "1"),
         ("harness_runner_event", "1"),
         ("harness_runner_send", "instr(record,'First turn')"),
+        ("harness_runner_head_backup", "1"),
     ];
     let count = |table: &str, which: &str| {
         let sql = format!("SELECT count(*) FROM {table} WHERE session_ref=?1 AND {which}");
@@ -245,9 +246,17 @@ async fn the_owners_release_deletes_the_closed_copy_and_keeps_its_name_held() {
         let (mut f, binding, reference) = idle_export().await;
         let key = reference.r#ref.as_str();
         let lineage = f.runner.session(key).unwrap().unwrap().lineage;
+        f.store
+            .with_conn(|conn| {
+                conn.execute(
+                "INSERT INTO harness_runner_head_backup(session_ref, updated_at) VALUES (?1, 123)",
+                [key],
+            )
+            })
+            .unwrap();
         let (door, producer) = exported(&f, &reference).await;
         close(&f, &reference, &to).await;
-        assert!(!rows_left(&f, &reference).is_empty());
+        assert!(rows_left(&f, &reference).contains(&("harness_runner_head_backup", 1)));
         let stranger = crate::runner::stand_in::binding_as(PROVIDER);
         let refused = ask(&f, &stranger, ops::SESSION_RELEASE).await.unwrap_err();
         assert_eq!(refused.code, "scope_owner_mismatch");

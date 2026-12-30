@@ -47,7 +47,7 @@ fn old_rows(conn: &Connection) -> Vec<(String, u32, i64)> {
                                   'thalamus_restored_sessions', 'thalamus_budget_release_run',
                                   'thalamus_routing_paid_credits', 'thalamus_limits_word',
                                   'thalamus_budget_release_owner', 'thalamus_late_dispatch_epoch',
-                                  'thalamus_card_withdrawal')
+                                  'thalamus_card_withdrawal', 'thalamus_head_backup')
          ORDER BY namespace, version",
     )
     .unwrap()
@@ -132,6 +132,7 @@ fn new_chains() -> BTreeMap<String, u32> {
         ("thalamus_tool_result".into(), 1),
         ("thalamus_late_dispatch_epoch".into(), 1),
         ("thalamus_card_withdrawal".into(), 1),
+        ("thalamus_head_backup".into(), 1),
         ("thalamus_call_recovery".into(), 1),
         ("thalamus_idle_checks".into(), 1),
         ("thalamus_closed_parts".into(), 1),
@@ -771,6 +772,7 @@ fn a_previous_store_upgrades_to_an_indexed_delivery_retirement_lookup() {
     previous.remove("thalamus_tool_result");
     previous.remove("thalamus_late_dispatch_epoch");
     previous.remove("thalamus_card_withdrawal");
+    previous.remove("thalamus_head_backup");
     previous.remove("thalamus_call_recovery");
     previous.remove("thalamus_idle_checks");
     previous.remove("thalamus_closed_parts");
@@ -876,6 +878,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
                         | "harness_runner_bring_back"
                         | "harness_runner_bring_back_owed"
                         | "harness_runner_stream_version"
+                        | "harness_runner_head_backup"
                         | "harness_delivery_session"
                         | "harness_runner_budget_release"
                         | "harness_runner_budget_release_due"
@@ -959,6 +962,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
             "harness_runner_client_message",
             "harness_runner_closed_part",
             "harness_runner_closed_session",
+            "harness_runner_head_backup",
             "harness_runner_held_step",
             "harness_runner_imported_display",
             "harness_runner_imported_media",

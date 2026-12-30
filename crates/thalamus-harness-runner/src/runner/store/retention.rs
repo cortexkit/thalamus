@@ -235,6 +235,7 @@ const STREAM_TABLES: &[&str] = &[
     "harness_runner_journal_position",
     "harness_runner_bring_back",
     "harness_runner_stream_version",
+    "harness_runner_head_backup",
 ];
 
 impl Store {

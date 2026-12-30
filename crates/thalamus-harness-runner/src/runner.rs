@@ -470,6 +470,7 @@ pub const GROUPS_PI: &[&str] = &[
     // Groups the shared runner serves on Pi as on the other hosts, proved on real Pi
     // (`pi_hosted/tests/real/shared_groups.rs`), whose readers passed the recorded samples.
     groups::HEAD_SENDER,
+    groups::HEAD_BACKUP,
     groups::TURN_DIRECTIVES,
     groups::RICH_UI_STAMP,
     groups::SYSTEM_TEXT_DEFAULT,
@@ -846,6 +847,7 @@ pub const GROUPS_OPENCODE2: &[&str] = &[
     groups::DELIVERY_ORDER,
     groups::TEMPLATE_DATETIME,
     groups::HEAD_SENDER,
+    groups::HEAD_BACKUP,
     groups::SENDER_SUCCESSION,
     groups::APP_READERS,
     groups::TRANSCRIPT_READS,
@@ -1082,6 +1084,7 @@ pub const GROUPS_CLAUDE_CODE: &[&str] = &[
     groups::DELIVERY_ORDER,
     groups::TEMPLATE_DATETIME,
     groups::HEAD_SENDER,
+    groups::HEAD_BACKUP,
     groups::APP_READERS,
     groups::TRANSCRIPT_READS,
     groups::HOST_HISTORY,
@@ -1406,6 +1409,7 @@ pub const GROUPS_ANTIGRAVITY: &[&str] = &[
     groups::STOP_ALL,
     groups::SEND_IDS,
     groups::HEAD_SENDER,
+    groups::HEAD_BACKUP,
     groups::SENDER_SUCCESSION,
     groups::TEMPLATE_DATETIME,
     groups::SYSTEM_TEXT_DEFAULT,

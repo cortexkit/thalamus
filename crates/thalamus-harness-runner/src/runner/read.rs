@@ -3731,13 +3731,19 @@ impl Runner {
         let catalog = self
             .store
             .read(session_ref, |tx| tx.entry_catalog(&session.lineage))?;
-        let (cut, waiting) = self.store.snapshot(session_ref, |tx| {
+        let (cut, waiting, backup) = self.store.snapshot(session_ref, |tx| {
             let waiting = if session.hold.as_ref().is_some_and(|hold| hold.on) {
                 None
             } else {
                 super::plan_wait::waiting_head(tx)?
             };
-            Ok((tx.window_cut(&session.lineage)?, waiting))
+            let backup =
+                if self.move_cover.get().is_some() && crate::agent_streams::backs_up(session) {
+                    tx.head_backup()?
+                } else {
+                    None
+                };
+            Ok((tx.window_cut(&session.lineage)?, waiting, backup))
         })?;
         // Where the host's newest marker starts what the model sees; without a marker that is
         // the chat's first message. It isn't the first message stored here: a chat that came
@@ -3753,6 +3759,12 @@ impl Runner {
             first_ordinal,
             session.last_activity,
         );
+        if let Some(status) = backup {
+            meta.updated_at = Some(session.last_activity.max(status.updated_at));
+            if let Some(backup) = status.backup {
+                meta = meta.with_backup(backup);
+            }
+        }
         if self.serves_turn_end_stamps() {
             if let Some(reply) = super::turn_end_stamp::plan_reply(session) {
                 meta = meta.with_plan_reply(reply);

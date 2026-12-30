@@ -13,6 +13,8 @@ use serde_json::json;
 use std::sync::Arc;
 
 #[cfg(test)]
+mod backup;
+#[cfg(test)]
 mod export_recovery;
 #[cfg(test)]
 mod fences;

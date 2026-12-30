@@ -181,8 +181,9 @@ fn role_describe_documentation_lists_actual_ops_and_groups() {
         ops.extend(extra_ops.iter().cloned());
         assert_eq!(strings(&recorded["majors"][0]["ops"]), ops, "{harness}");
         let mut capabilities = strings(&base["capabilities"]);
-        // The published descriptions of the four rules predate causes and the reminder.
-        capabilities.retain(|name| name != "causes" && name != "answer_check");
+        // The published descriptions predate `causes`, `answer_check` and `head_backup`.
+        capabilities
+            .retain(|name| !matches!(name.as_str(), "causes" | "answer_check" | "head_backup"));
         capabilities.extend(extra_groups.iter().cloned());
         assert_eq!(
             strings(&recorded["capabilities"]),

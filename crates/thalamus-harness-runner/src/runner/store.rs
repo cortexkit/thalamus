@@ -910,6 +910,12 @@ impl Tx<'_> {
         Ok(())
     }
 
+    pub(super) fn head_backup(
+        &self,
+    ) -> rusqlite::Result<Option<crate::agent_streams::backup::HeadState>> {
+        crate::agent_streams::backup::read(self.tx, self.session_ref)
+    }
+
     pub(super) fn set_session_hold(&self, hold: &super::hold::State) -> rusqlite::Result<()> {
         let hold = serde_json::to_string(hold)
             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
@@ -2135,7 +2141,7 @@ impl Store {
             .unwrap_or_else(|p| p.into_inner())
             .retain(|session, sender| !forget(session) || sender.receiver_count() > 0);
     }
-    pub(super) fn window_changed(&self, session_ref: &str) {
+    pub(crate) fn window_changed(&self, session_ref: &str) {
         self.sender(session_ref)
             .send_modify(|n| *n = n.wrapping_add(1));
     }

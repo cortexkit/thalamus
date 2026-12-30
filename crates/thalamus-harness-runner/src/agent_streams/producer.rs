@@ -5,6 +5,7 @@
 //! new messages. A pass derives frames from the harness data with read-only handles,
 //! never takes a session's lock, and runs on this task, not on any step or turn path:
 //! hosts only [`super::note`] a change, which never blocks.
+use super::backup;
 use super::cursor::{Cursor, Cursors, IdChanges, Position};
 use super::door::{Digest, Door, DoorError, Offsets, Transport, OFFSETS_WATCH};
 use super::frame::Kind;
@@ -70,6 +71,8 @@ pub struct Head {
 pub trait Heads: Send + Sync {
     async fn heads(&self) -> Result<Vec<Head>, crate::Error>;
 
+    fn backup_changed(&self, _session_ref: &str) {}
+
     fn follows_folder(&self) -> bool {
         false
     }
@@ -124,6 +127,7 @@ struct Stream {
     /// code of its first refusal.
     held_up: Option<(Instant, String)>,
     stopped: Option<(String, String)>,
+    backup: backup::Progress,
     /// When Engram is asked again about a stream that another computer held.
     ask_again: Option<Instant>,
     /// Engram was asked again, and the stream hasn't gone on since.
@@ -167,6 +171,7 @@ impl Stream {
             backoff: Duration::ZERO,
             held_up: None,
             stopped: None,
+            backup: backup::Progress::default(),
             ask_again: None,
             asked_again: false,
             pending: None,
@@ -192,6 +197,18 @@ impl Stream {
         self.cursor
             .as_ref()
             .map_or(0, |cursor| cursor.end.saturating_sub(cursor.cloud))
+    }
+
+    fn waiting_to_admit(&self) -> bool {
+        self.dirty
+            || self
+                .cursor
+                .as_ref()
+                .is_some_and(|cursor| cursor.partial.is_some())
+    }
+
+    fn admitted_end(&self) -> u64 {
+        self.cursor.as_ref().map_or(0, |cursor| cursor.end)
     }
 
     fn covered(&self) -> bool {
@@ -500,6 +517,7 @@ fn task(parts: Parts) -> Result<Task, crate::Error> {
     super::discard::take_up_stopped(&parts.store)?;
     let fenced = super::discard::fenced(&parts.store)?;
     let (inbox, wake) = super::subscribe(&parts.store);
+    let backup_status = backup::load(&parts.store)?;
     let export_journal = Journal(parts.store);
     let suspended_exports = export_journal.suspended()?;
     let door = Door::new(parts.door);
@@ -516,6 +534,9 @@ fn task(parts: Parts) -> Result<Task, crate::Error> {
         naming: parts.naming,
         stops: parts.stops,
         streams: BTreeMap::new(),
+        backup_status,
+        backup_heads: BTreeSet::new(),
+        backup_clock: backup::Clock::new(),
         fenced,
         filling: None,
         restored: parts.restored,
@@ -545,6 +566,13 @@ pub struct Driver {
 impl Driver {
     pub fn new(parts: Parts) -> Result<Self, crate::Error> {
         Ok(Self { task: task(parts)? })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cover(&mut self) -> Cover {
+        let (send, receive) = tokio::sync::mpsc::channel(1);
+        self.task.cover_requests = Some(receive);
+        Cover(send)
     }
 
     /// One round, after any cover in flight has answered.
@@ -609,6 +637,9 @@ struct Task {
     naming: ContainerNaming,
     stops: StopSink,
     streams: BTreeMap<String, Stream>,
+    backup_status: BTreeMap<String, backup::Status>,
+    backup_heads: BTreeSet<String>,
+    backup_clock: backup::Clock,
     /// Once deletion is confirmed, neither discovery nor a queued move may resurrect
     /// its producer. The fence is reloaded before the first round after a restart.
     fenced: BTreeSet<String>,
@@ -703,6 +734,13 @@ impl Task {
             self.request_export(request);
         }
         self.take_notes();
+        for key in &self.backup_heads {
+            if let Some(stream) = self.streams.get_mut(key) {
+                if stream.waiting_to_admit() {
+                    stream.backup.start_waiting(Instant::now());
+                }
+            }
+        }
         let mut worked = self.check(now);
         worked |= self.ended_watches();
         // Steady streams first, most recently active first.
@@ -728,7 +766,59 @@ impl Task {
         }
         worked |= self.ended_watches();
         worked |= self.release_watches();
+        self.report_backup();
         worked
+    }
+
+    fn report_backup(&mut self) {
+        let now = Instant::now();
+        for key in &self.backup_heads {
+            if self.fenced.contains(key) || self.suspended_exports.contains(key) {
+                continue;
+            }
+            let Some(stream) = self.streams.get_mut(key) else {
+                continue;
+            };
+            let waiting = stream.waiting_to_admit();
+            let end = stream.admitted_end();
+            let advanced = stream.backup.observe(waiting, end, now);
+            let previous = self.backup_status.get(key);
+            let next = stream.backup.status(
+                previous,
+                stream.stopped.as_ref().map(|(code, _)| code.as_str()),
+                stream
+                    .held_up
+                    .as_ref()
+                    .map(|(_, code)| code.as_str())
+                    .or(stream.backup.retrying.then_some("unavailable")),
+                advanced,
+                now,
+                &self.backup_clock,
+            );
+            if next.as_ref() == previous {
+                continue;
+            }
+            match backup::save(
+                &self.export_journal.0,
+                key,
+                next.as_ref(),
+                self.backup_clock.ms(now),
+            ) {
+                Ok(changed) => {
+                    if let Some(next) = next {
+                        self.backup_status.insert(key.clone(), next);
+                    } else {
+                        self.backup_status.remove(key);
+                    }
+                    if changed {
+                        self.heads.backup_changed(key);
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(target: "agent_streams", session = %key, %error, "couldn't record the chat's backup status")
+                }
+            }
+        }
     }
 
     fn request(&mut self, request: Request) {
@@ -900,6 +990,9 @@ impl Task {
                         self.recheck.insert(key.clone());
                     }
                     stream.cursor = cursor;
+                    stream
+                        .backup
+                        .observe(false, stream.admitted_end(), Instant::now());
                 }
                 Err(error) => {
                     let _ = waiter.send(Err(DoorError::new("unavailable", error.to_string())));
@@ -1049,23 +1142,23 @@ impl Task {
         };
         let now = Instant::now();
         let due = |stream: &Stream| stream.ask_again.is_some_and(|at| at <= now);
-        let left = if self.streams.values().any(due) {
-            match crate::agent_data::receive::handoff::moved_away(&self.export_journal.0) {
-                Ok(keys) => Some(keys),
-                Err(error) => {
-                    tracing::warn!(target: "agent_streams", %error, "couldn't read which chats moved away");
-                    None
-                }
+        let left = match crate::agent_data::receive::handoff::moved_away(&self.export_journal.0) {
+            Ok(keys) => keys,
+            Err(error) => {
+                tracing::warn!(target: "agent_streams", %error, "couldn't read which chats moved away");
+                return;
             }
-        } else {
-            None
         };
+        self.backup_heads.clear();
         for head in heads {
             if self.fenced.contains(&head.session_ref)
                 || moving.contains(&head.session_ref)
                 || owed.contains(&head.session_ref)
             {
                 continue;
+            }
+            if !left.contains(&head.session_ref) {
+                self.backup_heads.insert(head.session_ref.clone());
             }
             match self.streams.get_mut(&head.session_ref) {
                 Some(stream) => {
@@ -1089,11 +1182,7 @@ impl Task {
                     }
                     stream.head.last_activity = head.last_activity;
                     stream.head.source = head.source;
-                    if due(stream)
-                        && left
-                            .as_ref()
-                            .is_some_and(|left| !left.contains(&head.session_ref))
-                    {
+                    if due(stream) && !left.contains(&head.session_ref) {
                         stream.ask_again = None;
                         stream.asked_again = true;
                         stream.stopped = None;
@@ -1109,6 +1198,9 @@ impl Task {
                                 self.recheck.insert(key.clone());
                             }
                             stream.cursor = cursor;
+                            stream
+                                .backup
+                                .observe(false, stream.admitted_end(), Instant::now());
                         }
                         Err(error) => {
                             tracing::warn!(target: "agent_streams", session = %key, %error, "couldn't read a stream's cursor");
@@ -1861,6 +1953,7 @@ impl Task {
                 stream.backoff = Duration::ZERO;
                 let told = stream.held_up_long().is_some() || stream.asked_again;
                 stream.held_up = None;
+                stream.backup.retrying = false;
                 stream.asked_again = false;
                 if told {
                     self.report_stops();
@@ -1869,6 +1962,7 @@ impl Task {
             }
             Outcome::Waiting => false,
             Outcome::Retry(error) => {
+                stream.backup.retrying = true;
                 stream.backoff = if stream.backoff.is_zero() {
                     self.pacing.backoff_start
                 } else {
@@ -1911,6 +2005,7 @@ impl Task {
                 stream.ask_again = super::refusals::held_elsewhere(&code)
                     .then(|| Instant::now() + super::refusals::HELD_ELSEWHERE_RETRY);
                 stream.stopped = Some((code, message));
+                stream.backup.refused_at = Some(Instant::now());
                 stream.retry_at = None;
                 self.report_stops();
                 true
@@ -1943,10 +2038,16 @@ impl Task {
                 Some((code, _)) if super::refusals::ownership_stop(code) && !stream.asked_again => {
                     None
                 }
-                Some((code, _)) => Some(format!("agent stream stopped: {key}: {code}")),
-                None => stream
-                    .held_up_long()
-                    .map(|code| format!("not backed up for over an hour: {key}: {code}")),
+                Some((code, _)) => Some(format!(
+                    "agent stream stopped: {key}: {}",
+                    backup::cause(code, false).code
+                )),
+                None => stream.held_up_long().map(|code| {
+                    format!(
+                        "not backed up for over an hour: {key}: {}",
+                        backup::cause(code, true).code
+                    )
+                }),
             })
             .collect();
         (self.stops)(match stopped.as_slice() {
@@ -2059,6 +2160,12 @@ impl RunnerHeads {
 
 #[async_trait::async_trait]
 impl Heads for RunnerHeads {
+    fn backup_changed(&self, session_ref: &str) {
+        if let Some(runner) = self.runner.upgrade() {
+            runner.store.window_changed(session_ref);
+        }
+    }
+
     fn follows_folder(&self) -> bool {
         self.runner
             .upgrade()

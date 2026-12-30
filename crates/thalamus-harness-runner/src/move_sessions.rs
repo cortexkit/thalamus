@@ -318,6 +318,12 @@ pub const TABLES: &[(&str, Treatment, CarryTreatment, SnapshotTreatment)] = {
             Ref,
             Local,
         ),
+        (
+            "harness_runner_head_backup",
+            NotMoved("the backup status describes this computer"),
+            Ref,
+            Local,
+        ),
         // A discard authorizes deletion of streams under this module's binding on
         // this computer. That authorization must not travel with the session.
         (

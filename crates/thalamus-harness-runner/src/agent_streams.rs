@@ -12,6 +12,7 @@
 //! turn path, never holds a session's lock across an Engram call, and reads harness data
 //! with its own read-only handles. The module starts it once for all of them; it backs
 //! off when Engram's door is unavailable.
+pub(crate) mod backup;
 pub mod bring_back;
 pub mod cursor;
 pub mod discard;
