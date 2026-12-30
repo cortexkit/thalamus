@@ -1572,7 +1572,7 @@ When Thalamus and Routing both support switching keys at a spending limit, a ste
 go on with another paid key from the same provider. This happens only when the first
 key hit its own limit. The new key must pass the spending check for the whole step.
 The model stays the same, finished tools do not run again, and each step is billed to
-the key that sent it. This option is off by default.
+the key that sent it.
 Antigravity uses a Google subscription sign-in, not an API key, so it has no key
 to switch to.
 
