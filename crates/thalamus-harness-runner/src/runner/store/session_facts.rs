@@ -7,7 +7,10 @@ use serde::de::DeserializeOwned;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::MutexGuard;
 
-const MAX_SESSIONS: usize = 4_096;
+/// The most sessions whose facts are kept. The sweep visits every session that hasn't expired
+/// once a minute. If there are more of them than this, most visits have to read the session's
+/// record again. A computer that runs agents all day has thousands of them.
+const MAX_SESSIONS: usize = 16_384;
 pub(super) const MAX_PROJECTION_BYTES: usize = 4 * 1024;
 
 #[derive(Default)]
@@ -28,7 +31,13 @@ impl Cache {
     fn entry(&mut self, reference: &str) -> &mut Entry {
         if !self.entries.contains_key(reference) {
             if self.entries.len() == MAX_SESSIONS {
-                self.entries.clear();
+                // Every second one, whichever it is: the sweep comes to the sessions in the
+                // same order each time, so the longest unused is the next one it needs.
+                let mut keep = false;
+                self.entries.retain(|_, _| {
+                    keep = !keep;
+                    keep
+                });
             }
             self.generation = self
                 .generation
@@ -243,6 +252,22 @@ pub(in crate::runner) fn shadow_enabled() -> bool {
 #[cfg(test)]
 mod tests {
     use crate::runner::{stand_in, tests_sweep_cost};
+
+    #[test]
+    fn more_sessions_than_are_kept_still_find_facts_from_the_pass_before() {
+        let mut cache = super::Cache::default();
+        let sessions = super::MAX_SESSIONS + super::MAX_SESSIONS / 8;
+        let mut kept = 0;
+        for pass in 0..4 {
+            for session in 0..sessions {
+                let reference = session.to_string();
+                kept += usize::from(pass > 0 && cache.entries.contains_key(&reference));
+                cache.entry(&reference);
+                assert!(cache.entries.len() <= super::MAX_SESSIONS);
+            }
+        }
+        assert!(kept > sessions, "{kept} of {} visits", 3 * sessions);
+    }
 
     #[tokio::test]
     async fn a_cross_session_commit_and_a_new_writer_fence_both_retire_cached_facts() {
