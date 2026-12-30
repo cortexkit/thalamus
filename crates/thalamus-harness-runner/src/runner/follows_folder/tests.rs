@@ -191,10 +191,18 @@ async fn follows_folder_a_head_read_is_a_barrier_even_across_restart() {
     f.observe(&reference).await;
     *daemon.answer.lock().unwrap() = Err(NoAnswer::Failed);
     let gate = f.runner.send_gate(&reference).await;
+    // A start on its way chose its folder at this epoch, or chooses it at a later one.
+    f.call(&old, "session.head", json!({})).await.unwrap();
     let busy = f.call(&hold, "session.head", json!({})).await.unwrap_err();
     assert_eq!(busy.code, "transient");
+    let earlier = f.call(&old, "session.head", json!({})).await.unwrap_err();
+    assert_eq!(earlier.code, "transient");
     drop(gate);
     f.call(&hold, "session.head", json!({})).await.unwrap();
+    let gate = f.runner.send_gate(&reference).await;
+    f.call(&hold, "session.head", json!({})).await.unwrap();
+    f.call(&old, "session.head", json!({})).await.unwrap();
+    drop(gate);
     f.restart();
     f.runner.set_follows_folder(true);
     f.runner.daemon_upgrade.scopes.ask_through(daemon);

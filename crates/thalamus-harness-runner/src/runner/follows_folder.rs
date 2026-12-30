@@ -10,7 +10,11 @@ use cortexkit_role_llm_runner::{
     send::REASON_START_REFUSED,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::Path, sync::atomic::Ordering};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::Path,
+    sync::{atomic::Ordering, Mutex},
+};
 use subc_protocol::scope::ScopeStamp;
 use thalamus_harness::{contract::DeliveryId, ledger::ReceiptState};
 
@@ -88,6 +92,42 @@ impl EpochFolder {
     }
 }
 
+/// The chats that took a newer epoch of their scope, each with that epoch, until their owner
+/// has read their head at it. A start that chose its folder before may still be on its way.
+#[derive(Default)]
+pub(super) struct Changes(Mutex<HashMap<String, u64>>);
+
+impl Changes {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, u64>> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Called before `after` is stored, so that no reader finds the epoch without its mark.
+    pub(super) fn note(
+        &self,
+        reference: &str,
+        before: Option<&EpochFolder>,
+        after: Option<&EpochFolder>,
+    ) {
+        let epoch = |folder: &EpochFolder| (folder.scope.clone(), folder.detached);
+        if let Some(after) = after.filter(|after| before.map(epoch) != Some(epoch(after))) {
+            self.lock().insert(reference.to_owned(), after.scope.epoch);
+        }
+    }
+
+    fn waits(&self, reference: &str) -> bool {
+        self.lock().contains_key(reference)
+    }
+
+    /// No start that chose its folder before `epoch` is on its way any more.
+    fn confirmed(&self, reference: &str, epoch: u64) {
+        let mut changes = self.lock();
+        if changes.get(reference).is_some_and(|new| *new <= epoch) {
+            changes.remove(reference);
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum FolderRule {
     NoRule,
@@ -124,9 +164,10 @@ fn refusal_route(send: &str) -> String {
 const REFUSAL_ANSWER: &str = "folder";
 
 impl Runner {
-    /// A successful owner head read acknowledges this epoch. Take the send
-    /// gate only while sampling the head: a start can be between choosing a
-    /// folder and becoming visible as a run. Never wait for it under the chat lock.
+    /// A successful owner head read acknowledges this epoch. The first one after a change
+    /// takes the send gate while the head is sampled: a start can be between choosing a
+    /// folder and becoming visible as a run. Never wait for it under the chat lock. Every
+    /// later start chooses its folder from the recorded epoch, so later reads need no gate.
     pub(super) fn folder_barrier(
         &self,
         reference: &str,
@@ -160,13 +201,17 @@ impl Runner {
                     "the scope's folder change is not recorded yet",
                 ));
             }
+            if !self.folder_changes.waits(reference) {
+                return Ok(None);
+            }
         }
-        self.send_mutex(reference)
-            .try_lock_owned()
-            .map(Some)
-            .map_err(|_| {
-                Refusal::transient("a message may still be starting in the earlier folder")
-            })
+        let gate = self.send_mutex(reference).try_lock_owned().map_err(|_| {
+            Refusal::transient("a message may still be starting in the earlier folder")
+        })?;
+        if let Some(folder) = session.and_then(|session| session.live_folder.as_ref()) {
+            self.folder_changes.confirmed(reference, folder.scope.epoch);
+        }
+        Ok(Some(gate))
     }
 
     pub fn set_follows_folder(&self, on: bool) {
@@ -390,6 +435,11 @@ impl Runner {
                 if let Ok(_write) =
                     self.move_activity(reference, crate::agent_data::freeze::Work::Write)
                 {
+                    self.folder_changes.note(
+                        reference,
+                        current.live_folder.as_ref(),
+                        folder.as_ref(),
+                    );
                     current.live_folder = folder;
                     if let Some(later) = &later {
                         current.launch.scope = Some(later.clone());

@@ -134,6 +134,11 @@ impl Runner {
             if self.follows_folder() {
                 if let Some(folder) = noted.folder.clone() {
                     folder.remember_in_chat(&mut session.live_folder);
+                    self.folder_changes.note(
+                        reference,
+                        read.live_folder.as_ref(),
+                        session.live_folder.as_ref(),
+                    );
                 }
             }
             let runs = self
