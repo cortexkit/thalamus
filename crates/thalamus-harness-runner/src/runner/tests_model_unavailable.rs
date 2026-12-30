@@ -288,6 +288,34 @@ async fn a_plan_that_is_admitted_is_judged_first_and_keeps_its_own_refusal() {
     }
 }
 
+/// A program that isn't running can't say which models it has. A missing sign-in is named all
+/// the same, because asking again wouldn't help. A model that the published list lacks stays
+/// open: the chat's own program may know it.
+#[tokio::test]
+async fn a_missing_sign_in_is_named_while_the_program_cannot_be_asked() {
+    let ended = ModelUnavailable::SignInEnded { on: None };
+    for (why, named) in [
+        (None, false),
+        (Some(Unknown), false),
+        (Some(NotSignedIn), true),
+        (Some(ended), true),
+    ] {
+        let rig = stand_in::fixture();
+        rig.host.cold_models.store(true, SeqCst);
+        set(&rig, "openai", "gone", why);
+        let mut first = tests::send("first", "first");
+        first["plan"] = tests::worker_plan();
+        first["plan"]["model"] = json!({"provider": "openai", "model": "gone"});
+        let refused = say(&rig, first).await.unwrap_err();
+        if named {
+            assert_eq!(code_and_detail(&refused), plan_refusal());
+        } else {
+            assert_eq!(refused.code, errors::TRANSIENT, "{refused:?}");
+        }
+        assert!(rig.runner.session(&reference()).unwrap().is_none());
+    }
+}
+
 /// The host has no such provider or model, by its own list or at the launch.
 #[tokio::test]
 async fn a_model_the_host_does_not_have_is_unknown_when_the_message_named_it() {

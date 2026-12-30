@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thalamus_harness::ledger::RunModel;
 
+use super::host::ModelsUnknown;
+use super::model_unavailable::ModelUnavailable;
 use super::service_tier::ServiceTier;
 use super::Refusal;
 use cortexkit_role_llm_runner::errors;
@@ -192,11 +194,13 @@ impl super::Runner {
                 // the same reference makes its answer stale.
                 let route = self
                     .session_io_host(session_ref, guard, host.model_route(&model, directory))
-                    .await?
-                    .map_err(models_unknown)?;
+                    .await?;
                 // A model that no turn could run on, because its provider has no sign-in, say,
-                // can't be selected.
-                let unavailable = route.is_some()
+                // can't be selected. A missing sign-in is the answer also while the host
+                // can't be asked: the same question later wouldn't help. A model that the
+                // published list lacks may still be known to the chat's own program.
+                let asked = route.is_ok();
+                let unavailable = matches!(route, Ok(Some(_)) | Err(ModelsUnknown::Unavailable))
                     && Box::pin(self.model_unavailable_locked(
                         session_ref,
                         guard,
@@ -205,15 +209,17 @@ impl super::Runner {
                         &model,
                     ))
                     .await?
-                    .is_some_and(|why| {
-                        !wait_for_account
-                            || !matches!(
-                                why,
-                                super::model_unavailable::ModelUnavailable::SignInEnded { .. }
-                            )
+                    .is_some_and(|why| match why {
+                        ModelUnavailable::SignInEnded { .. } => !wait_for_account,
+                        ModelUnavailable::NotSignedIn => true,
+                        ModelUnavailable::Unknown => asked,
                     });
+                let route = match route {
+                    _ if unavailable => None,
+                    route => route.map_err(models_unknown)?,
+                };
                 // Neither can a variant the host can't run the model in.
-                route.filter(|_| !unavailable).filter(|_| {
+                route.filter(|_| {
                     named_variant(plan).is_none_or(|variant| host.selects_variant(&model, variant))
                 })
             }
@@ -352,7 +358,7 @@ impl super::Runner {
             .await?
             .map_err(models_unknown)?;
         if route.is_none() {
-            return Err(super::host::ModelUnavailable::Unknown.send_refusal(&model));
+            return Err(ModelUnavailable::Unknown.send_refusal(&model));
         }
         if let Some(variant) = variant.as_deref() {
             check_variant(&**host, &model, variant)?;
@@ -423,8 +429,8 @@ pub(crate) fn plan_refusal(problem: PlanModelProblem) -> Refusal {
 
 /// The refusal while the host can't yet say which models it can select: retryable, so
 /// the caller asks again once the host knows (a Pi head's Pi has attached, say).
-pub(crate) fn models_unknown(error: super::host::ModelsUnknown) -> Refusal {
-    if let super::host::ModelsUnknown::LaunchRefused(reply) = error {
+pub(crate) fn models_unknown(error: ModelsUnknown) -> Refusal {
+    if let ModelsUnknown::LaunchRefused(reply) = error {
         return super::send::launch_refusal(reply, &[]);
     }
     Refusal::new(
@@ -509,7 +515,7 @@ mod tests {
     /// unsupported model, so core asks again instead of dropping its plan change.
     #[test]
     fn a_host_that_cant_say_yet_refuses_retryably() {
-        let refused = models_unknown(crate::runner::host::ModelsUnknown::Unavailable);
+        let refused = models_unknown(ModelsUnknown::Unavailable);
         assert_eq!(refused.code, errors::TRANSIENT, "{refused:?}");
         assert_ne!(refused.code, errors::INVALID_PARAMS);
     }
