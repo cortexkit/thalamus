@@ -2266,6 +2266,30 @@ impl Runner {
             .map_err(unavailable)
     }
 
+    /// [`Self::plan_in_force`] for a fork of `session`. The first view of a chat that has just
+    /// changed its harness waits for the chat's next model step, but a fork can be asked before
+    /// that. Without the view its request would hold only the newest messages, with no summary
+    /// of what came before.
+    pub(super) async fn plan_for_fork(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+    ) -> Result<Option<(crate::neutral::plan::HostPlan, Option<u64>, u32)>, Refusal> {
+        if let (Some(_), Some(facts)) = (self.compaction(), self.compaction_facts(session).await?) {
+            self.install_moved_view(session_ref, session, &facts)
+                .await?;
+        }
+        self.plan_in_force(session_ref).await
+    }
+
+    /// The version of the view that a fork of the session would be rendered from.
+    #[cfg(any(test, feature = "test-seams"))]
+    pub async fn fork_view_version_for_test(&self, session_ref: &str) -> Option<u64> {
+        let session = self.session(session_ref).unwrap().unwrap();
+        let plan = self.plan_for_fork(session_ref, &session).await.unwrap();
+        plan.and_then(|(_, version, _)| version)
+    }
+
     /// A host couldn't render the session's applied compaction view `view_version` where
     /// `at` says (`/oc2/step/render_failed`, `/pi/step/render_failed`, and the Claude Code
     /// gateway in process): the view's rendering fallback moves one way, from rendering it

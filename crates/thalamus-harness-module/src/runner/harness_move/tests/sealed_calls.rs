@@ -1354,6 +1354,31 @@ async fn a_chat_can_change_before_its_first_message_after_a_switch() {
     }
 }
 
+/// A side question can come before the chat's first message after a switch. Its request is made
+/// from the chat's messages, and the older ones are only in the summary of the first view.
+#[tokio::test]
+async fn a_side_question_right_after_a_switch_has_the_summary() {
+    let (system, tools) = surface();
+    for (from, to) in [
+        (Shape::Opencode2, Shape::ClaudeCode),
+        (Shape::ClaudeCode, Shape::Opencode2),
+    ] {
+        let (mut world, mut first) = usual(from).await;
+        let moved = move_chat(&mut world, &mut first, "one", to.harness()).await;
+        let mut second = chat_at(&world, &first, to, &moved.intent, &moved.view);
+        second.version = moved.view.version;
+        second.hand_over(1).await;
+        // The later view waits for the chat's own next request, as in every chat.
+        for _ in 0..2 {
+            let asked = second.runner.fork_view_version_for_test(&second.key).await;
+            assert_eq!(asked, Some(moved.view.version), "{from:?} to {to:?}");
+        }
+        second.step(&system, &tools).await;
+        let asked = second.runner.fork_view_version_for_test(&second.key).await;
+        assert_eq!(asked, Some(second.version), "{from:?} to {to:?}");
+    }
+}
+
 /// How many parts, sessions with a part, and moves the store still names.
 fn rows_left(world: &World) -> (u64, u64, u64) {
     world
@@ -1615,6 +1640,34 @@ async fn a_freeze_belongs_to_one_move_and_one_key() {
         rig.runner.check_move_intake(&rig.key).unwrap();
     }
     move_chat(&mut world, &mut rig, "two", CLAUDE_CODE).await;
+}
+
+/// A caller that waited too long asks again with the same key while the package is still written.
+/// Both calls name the same package, and the import can read it.
+#[tokio::test]
+async fn an_export_asked_for_again_while_it_runs_gives_the_same_package() {
+    let (_world, first) = usual(Shape::Opencode2).await;
+    let owner = owner_of(&first);
+    let frozen = freeze(&first.runner, &owner, "one", CLAUDE_CODE)
+        .await
+        .unwrap();
+    let request = export_request("one", &frozen);
+    let ask = || {
+        call(
+            &first.runner,
+            &owner,
+            "harness_move.export",
+            request.clone(),
+        )
+    };
+    let (package, again) = tokio::join!(ask(), ask());
+    let package = package.unwrap();
+    assert_eq!(again.unwrap(), package);
+    let route = destination_route(&owner, CLAUDE_CODE, "chat-one");
+    let request = import_request("one", CLAUDE_CODE, &frozen, &package);
+    call(&first.runner, &route, "harness_move.import", request)
+        .await
+        .unwrap();
 }
 
 /// A chat that never moved can go without sealed files. One that depends on them can't.
@@ -2217,7 +2270,7 @@ fn record_describe(answer: &Value) {
         return;
     }
     let mut recorded: Value = serde_json::from_str(include_str!(
-        "../../../../test-vectors/thalamus-sealed-history-describe-v5.7/role-describe.json"
+        "../../../../test-vectors/thalamus-sealed-history-describe-v5.8/role-describe.json"
     ))
     .unwrap();
     assert_eq!(answer["implementation_version"], env!("CARGO_PKG_VERSION"));

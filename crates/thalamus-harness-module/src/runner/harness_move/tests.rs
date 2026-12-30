@@ -1123,6 +1123,34 @@ fn claude_call(id: &str) -> Option<Value> {
     ))
 }
 
+/// OpenCode 2 refuses a finished call whose content is an empty list. Model Runner reads the list
+/// as the source has it, and an empty text would be a part that the chat never had.
+#[tokio::test]
+async fn harness_move_reverse_writes_an_empty_answer_as_its_reader_takes_it() {
+    for (broca, content) in [
+        (false, json!([{"type":"text","text":""}])),
+        (true, json!([])),
+    ] {
+        let answer = json!([{"type":"tool_result","tool_use_id":"call_1","content":[]}]);
+        let rows = [
+            claude_call("call_1"),
+            Some(claude_message("user", answer)),
+            Some(claude_message(
+                "assistant",
+                json!([{"type":"text","text":"Done."}]),
+            )),
+        ];
+        let (_, export) = map_reverse_for(&rows, broca).await;
+        let parts = export["messages"][0]["content"].as_array().unwrap();
+        let call = parts.iter().find(|part| part["type"] == "tool").unwrap();
+        assert_eq!(call["state"]["status"], "completed");
+        assert_eq!(
+            call["state"]["content"], content,
+            "for Model Runner: {broca}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn harness_move_reverse_parked_journal_reads_at_most_one_index_page() {
     let rows = (0..128 * SOURCE_PAGE)

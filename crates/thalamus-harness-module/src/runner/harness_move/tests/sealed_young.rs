@@ -311,6 +311,28 @@ async fn a_young_chat_goes_to_another_runner_and_comes_back() {
     }
 }
 
+/// Say in `package` that its last reply and what follows it are the end of one turn. The rig's
+/// messages belong to no turn, and a call at the end of another runner's package needs that word.
+fn ends_its_turn(package: &mut Package) {
+    let lines: Vec<&[u8]> = package.bytes.split(|byte| *byte == b'\n').collect();
+    let mut rows: Vec<Value> = lines
+        .iter()
+        .filter(|line| !line.is_empty())
+        .map(|line| serde_json::from_slice(line).unwrap())
+        .collect();
+    let reply = rows.iter().rposition(|row| row["role"] == "assistant");
+    let turn = &mut rows[reply.unwrap()..];
+    let last = turn.len() - 1;
+    for (at, row) in turn.iter_mut().enumerate() {
+        row["facts"]["run"] =
+            json!({"run_id": "stopped", "episode": "stopped", "final": at == last});
+    }
+    package.bytes = rows
+        .iter()
+        .flat_map(|row| format!("{row}\n").into_bytes())
+        .collect();
+}
+
 /// Somebody who stops two turns before their answers leaves two prompts at the end of the chat.
 /// One who stops a turn during a call leaves the call and its result there.
 #[tokio::test]
@@ -336,7 +358,10 @@ async fn a_chat_that_ends_with_stopped_turns_moves_as_it_is() {
             let (mut world, mut first) = around(uncut_source_of(from, rows).await).await;
             let imported = if elsewhere {
                 let (_, package) = go_there(&world, &mut first, "one").await;
-                let package = theirs(&package, |_| {});
+                let mut package = theirs(&package, |_| {});
+                if call_last {
+                    ends_its_turn(&mut package);
+                }
                 let request = serve_theirs(&world, package, "two", to.harness());
                 let route = import_route(&first, "two", to.harness());
                 call(&first.runner, &route, IMPORT, request).await
@@ -357,10 +382,9 @@ async fn a_chat_that_ends_with_stopped_turns_moves_as_it_is() {
             let list = list_of(&world, &intent);
             assert_whole(&list, &first, &case);
             let tail = || list.messages.iter().rev();
-            let after = tail().take_while(|row| {
-                let parts = json!(row.entry.parts).to_string();
-                row.entry.role != Role::User || parts.contains("tool")
-            });
+            // A message that only holds a call's result has no parts of its own.
+            let after =
+                tail().take_while(|row| row.entry.role != Role::User || row.entry.parts.is_empty());
             let after = after.count();
             assert_eq!(after > 0, call_last, "{case}: the call comes along");
             let last: Vec<_> = tail().skip(after).take(2).collect();
