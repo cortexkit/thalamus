@@ -364,7 +364,12 @@ impl<'a, W: Write> Transcript<'a, W> {
         // OpenCode refuses an empty list on errors and renders any text in
         // it in addition to the error message. Keep only actual attachments.
         // Model Runner consumes the original export shape, including [].
-        let parts = result_parts(content, !is_error);
+        let mut parts = result_parts(content, !is_error);
+        if parts.is_empty() && !is_error && !self.broca {
+            // An empty list on one finished call makes OpenCode refuse the whole import. Our
+            // OpenCode plugin stores an empty text for such an answer, too.
+            parts.push(json!({"type":"text","text":""}));
+        }
         if self.broca || !is_error || !parts.is_empty() {
             part["state"]["content"] = json!(parts);
         }

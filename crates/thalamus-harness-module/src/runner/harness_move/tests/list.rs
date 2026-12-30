@@ -78,10 +78,17 @@ fn rich(shape: Shape, first: usize, at: u64) -> Vec<Value> {
 
 /// A chat whose turn after the border is [`rich`], with a turn after it that the view keeps.
 pub(super) async fn rich_source(shape: Shape) -> (Rig, Border) {
+    rich_source_with(shape, |_| {}).await
+}
+
+/// [`rich_source`], whose [`rich`] turn `change` alters first.
+async fn rich_source_with(shape: Shape, change: impl FnOnce(&mut [Value])) -> (Rig, Border) {
     let turn = per_turn(shape);
     let mut rows = chat(shape, 2);
     let first = rows.len();
-    rows.extend(rich(shape, first, 5_000));
+    let mut added = rich(shape, first, 5_000);
+    change(&mut added);
+    rows.extend(added);
     for (n, mut row) in chat(shape, 1).into_iter().enumerate() {
         row["id"] = json!(crate::runner::compaction::rig::mid(rows.len()));
         row["time"]["created"] = json!(6_000 + n);
@@ -126,6 +133,36 @@ pub(super) fn origins(list: &MoveList2) -> Vec<Value> {
             json!([row.entry.role, parts, source])
         })
         .collect()
+}
+
+/// OpenCode 2 refuses a whole import for one finished call whose content is an empty list.
+#[tokio::test]
+async fn harness_move_gives_opencode_an_empty_text_for_an_answer_without_content() {
+    let (rig, border) = rich_source_with(Shape::ClaudeCode, |rows| {
+        let results = &mut rows[2]["message"]["content"];
+        results[0]["content"] = json!([]);
+        results[1]["content"] = json!("");
+    })
+    .await;
+    let moved = moved(&rig, Direction::ToOpenCode, Some(&border))
+        .await
+        .unwrap();
+    let states: Vec<&Value> = moved
+        .rows
+        .iter()
+        .flat_map(|row| row["content"].as_array().into_iter().flatten())
+        .filter(|part| {
+            ["call_pictures", "call_words"]
+                .iter()
+                .any(|id| part["id"] == *id)
+        })
+        .map(|part| &part["state"])
+        .collect();
+    assert_eq!(states.len(), 2);
+    for state in states {
+        assert_eq!(state["status"], "completed");
+        assert_eq!(state["content"], json!([{"type":"text","text":""}]));
+    }
 }
 
 #[tokio::test]
