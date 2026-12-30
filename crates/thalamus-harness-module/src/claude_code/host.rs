@@ -1716,6 +1716,8 @@ impl ClaudeCodeHost {
     /// Code wrote itself to go on with its running turn (the note before its safety retry):
     /// no send wrote that row, so no run starts with it, and the file read proves it
     /// ([`super::journal::Journal::entry_facts`]) instead of the wait running out.
+    /// And it can end with a message that Claude Code took into the running turn after its
+    /// last answer: that one starts no run, either.
     async fn await_run_start(
         &self,
         runner: &Runner,
@@ -1728,7 +1730,9 @@ impl ClaudeCodeHost {
             if runner.active_run_start(&session.reference).as_deref() == Some(&mid) {
                 return Landed::Started;
             }
-            if Self::continues_turn(session, &mid).await {
+            if runner.joined_active_run(&session.reference, &mid)
+                || Self::continues_turn(session, &mid).await
+            {
                 return Landed::Continues;
             }
             if Instant::now() >= deadline || session.closed.load(Ordering::SeqCst) {
@@ -2719,7 +2723,8 @@ impl ClaudeCodeHost {
 enum Landed {
     /// The request's prompt started the session's newest active run.
     Started,
-    /// The request ends with Claude Code's own row going on with the running turn.
+    /// The request goes on with the running turn: it ends with Claude Code's own row, or with
+    /// a message that joined the turn after its last answer.
     Continues,
     /// Neither showed within [`JOURNAL_WAIT`].
     TimedOut,

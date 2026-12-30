@@ -181,6 +181,43 @@ async fn real_claude_code_plain_steer_at_the_last_request_runs_its_pass_in_the_r
     steer_at_the_last_request("cc-plain-steer-last-request", json!({"delivery": "steer"})).await;
 }
 
+/// The same behind the module's gateway, which holds a run's first request until the run has
+/// started. The request for the steer belongs to the run that is there, so it must not wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_steer_at_the_last_request_waits_for_no_run_start() {
+    let rig = Rig::start("cc-steer-last-gateway").await;
+    let routed = rig.route_through_gateway().await;
+    let binding = rig.binding("cc-steer-last-gateway");
+    // The answer takes its time, so that the steer comes while it's written.
+    *routed.upstream.pace.lock().unwrap() = Some(std::time::Duration::from_millis(500));
+    routed.answer([
+        named_reply("msg_last", "The run is done."),
+        named_reply("msg_steered", SECOND),
+    ]);
+    let run = rig
+        .start_run(
+            &binding,
+            json!({"prompt": TURN, "send_id": "turn", "model": model(), "plan": plan()}),
+        )
+        .await;
+    rig.wait_started(&binding, "turn").await;
+    let steer = json!({"prompt": STEER, "send_id": "steer", "delivery": "steer"});
+    let sent = rig.call(&binding, "session.send", steer).await;
+    assert!(sent.get("code").is_none(), "{sent}");
+    let status = settle(&rig.runner, &binding, &run, 120).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    assert_eq!(status["usage"]["steps"], 2, "{status}");
+    assert_eq!(runs_after_setup(&rig, &binding).len(), 1);
+    assert!(
+        !crate::claude_code::host::UNMATCHED_PROMPTS
+            .lock()
+            .unwrap()
+            .contains(&binding.session_ref().unwrap()),
+        "the steer's request waited for a run to start"
+    );
+}
+
 /// A steer sent while the run's tool call runs joins the same turn after the tool's
 /// result: the next request carries the result and then the steer's wrapped words, never
 /// inside the `tool_result` block.

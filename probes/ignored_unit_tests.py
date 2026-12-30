@@ -1293,6 +1293,7 @@ LOCAL_HOST_BINARY = {
     # belongs to the run; a steer during a tool call joins after the tool's result.
     "thalamus-harness-module runner::tests_claude_code_real::turn_end_steers::real_claude_code_list_steer_at_the_last_request_runs_its_pass_in_the_run",
     "thalamus-harness-module runner::tests_claude_code_real::turn_end_steers::real_claude_code_plain_steer_at_the_last_request_runs_its_pass_in_the_run",
+    "thalamus-harness-module runner::tests_claude_code_real::turn_end_steers::real_claude_code_steer_at_the_last_request_waits_for_no_run_start",
     "thalamus-harness-module runner::tests_claude_code_real::turn_end_steers::real_claude_code_steer_during_a_tool_call_joins_after_its_result",
     # "Send now" (`session.promote`): a queued message promoted while a tool runs joins
     # the turn after the tool's result, never inside it.

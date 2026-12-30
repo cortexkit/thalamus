@@ -1504,6 +1504,16 @@ impl Runner {
         self.active_run(session_ref)?.start_message
     }
 
+    /// Whether message `mid` went into the active run as one of its steps.
+    pub fn joined_active_run(&self, session_ref: &str, mid: &str) -> bool {
+        let Some(run) = self.active_run(session_ref) else {
+            return false;
+        };
+        let owner = self.store.read(session_ref, |tx| tx.mid_owner(mid));
+        run.start_message.is_some_and(|start| start != mid)
+            && matches!(owner, Ok(Some((owner, _))) if owner == run.run_id)
+    }
+
     /// The plan-note form of a request to `model` on a host whose auth plugin places the
     /// notes (Pi): the one the plugin reported it places for that model
     /// (`turn_notes::Support::plan_note_form`), or `None`.
