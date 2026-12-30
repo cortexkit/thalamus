@@ -325,6 +325,7 @@ pub(crate) struct DeliveredMessage {
 }
 pub mod deferred_interrupts;
 pub mod failing_turns;
+mod pi_call_names;
 pub(crate) mod report_acks;
 pub(crate) mod request_answers;
 pub(crate) mod restore_calls;

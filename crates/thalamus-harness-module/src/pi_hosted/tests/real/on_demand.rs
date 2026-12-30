@@ -1342,21 +1342,18 @@ async fn real_pi_send_started_call_joins_its_journal_dispatch() {
         .unwrap();
     let mid = reply["id"].as_str().unwrap();
     let call_id = call["id"].as_str().unwrap();
-    let served_key = format!("{}/{mid}/{call_id}", owner.identity.session);
-    let dispatch_key = format!("{journal_id}/{mid}/{call_id}");
+    // The key that the provider gets, and every reader too.
+    let key = format!("{journal_id}/{mid}/{call_id}");
     let store = crate::runner::store::Store::open(sqlite).unwrap();
     let (module, pin) = store
-        .snapshot(&reference, |tx| {
-            assert!(tx.call_dispatch(&served_key)?.is_none());
-            Ok(tx.call_dispatch(&dispatch_key)?.unwrap())
-        })
+        .snapshot(&reference, |tx| Ok(tx.call_dispatch(&key)?.unwrap()))
         .unwrap();
     assert_eq!(module, "aft");
     assert_eq!(dispatched["schema_pin"], pin);
-    eprintln!("Pi dispatch key: {dispatch_key}; served key: {served_key}");
+    assert_eq!(dispatched["call_key"], key);
     let run = &sent["run_id"];
     let list = || open_tests::call_as(&runner, &owner, "run.tool_calls", json!({"run_id":run}));
-    assert_eq!(list().await.unwrap()["calls"][0]["call_key"], served_key);
+    assert_eq!(list().await.unwrap()["calls"][0]["call_key"], key);
 
     let mut history = runner
         .subscribe(&owner, &json!({"from":"start"}))
@@ -1366,7 +1363,7 @@ async fn real_pi_send_started_call_joins_its_journal_dispatch() {
         loop {
             let frames = runner.poll(&mut history).unwrap();
             if let Some(started) = frames.into_iter().find(|frame| {
-                frame["event"]["type"] == "tool_started" && frame["event"]["call_key"] == served_key
+                frame["event"]["type"] == "tool_started" && frame["event"]["call_key"] == key
             }) {
                 break started;
             }
@@ -1380,7 +1377,7 @@ async fn real_pi_send_started_call_joins_its_journal_dispatch() {
             .await
             .unwrap();
         runner.poll(&mut live).unwrap().into_iter().find(|frame| {
-            frame["event"]["type"] == "tool_started" && frame["event"]["call_key"] == served_key
+            frame["event"]["type"] == "tool_started" && frame["event"]["call_key"] == key
         })
     } else {
         None
@@ -1394,7 +1391,7 @@ async fn real_pi_send_started_call_joins_its_journal_dispatch() {
     assert_eq!(mid_step["event"], started["event"]);
     assert_eq!(started["event"]["schema_pin"], pin);
     let times = store
-        .snapshot(&reference, |tx| tx.call_times(&dispatch_key))
+        .snapshot(&reference, |tx| tx.call_times(&key))
         .unwrap();
     assert_eq!(started["event"]["started_at"].as_u64(), times.dispatched_at);
     assert!(times.dispatched_at.is_some());
@@ -1407,13 +1404,13 @@ async fn real_pi_send_started_call_joins_its_journal_dispatch() {
     let finished = frames
         .iter()
         .map(|frame| &frame["event"])
-        .find(|event| event["type"] == "tool_finished" && event["call_key"] == served_key)
+        .find(|event| event["type"] == "tool_finished" && event["call_key"] == key)
         .unwrap();
     assert!(times.answered_at.is_some());
     assert_eq!(finished["finished_at"].as_u64(), times.answered_at);
     assert_eq!(finished["schema_pin"], pin);
     let listed = list().await.unwrap();
-    assert_eq!(listed["calls"][0]["call_key"], served_key);
+    assert_eq!(listed["calls"][0]["call_key"], key);
     assert_eq!(listed["calls"][0]["dispatched_to"], module);
     let display = open_tests::call_as(
         &runner,
@@ -1433,27 +1430,22 @@ async fn real_pi_send_started_call_joins_its_journal_dispatch() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|part| part["call_key"] == served_key)
+        .find(|part| part["call_key"] == key)
         .unwrap();
     assert_eq!(shown["schema_pin"], pin);
-    let refusal = open_tests::call_as(
-        &runner,
-        &owner,
-        "session.read",
-        json!({"tag":0,"call_key":served_key}),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(refusal.code, "unknown_tag", "{refusal:?}");
-    let internal = open_tests::call_as(
-        &runner,
-        &owner,
-        "session.read",
-        json!({"tag":0,"call_key":dispatch_key}),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(internal.code, "unknown_call", "{internal:?}");
+    // A reader may still have the name that versions up to 0.1.4 gave the call.
+    let older = format!("{}/{mid}/{call_id}", owner.identity.session);
+    for (named, code) in [
+        (key, "unknown_tag"),
+        (older, "unknown_tag"),
+        (format!("another/{mid}/{call_id}"), "unknown_call"),
+    ] {
+        let params = json!({"tag":0, "call_key":named});
+        let refusal = open_tests::call_as(&runner, &owner, "session.read", params)
+            .await
+            .unwrap_err();
+        assert_eq!(refusal.code, code, "{named}: {refusal:?}");
+    }
     hosted.shutdown().await;
 }
 

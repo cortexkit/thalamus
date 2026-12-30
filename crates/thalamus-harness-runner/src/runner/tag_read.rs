@@ -85,8 +85,15 @@ fn numbers_unknown_tag() -> Refusal {
 /// gave one of the session's calls.
 fn call_message<'a>(session: &SessionRecord, key: &'a str) -> Option<(&'a str, &'a str)> {
     let rest = if session.harness == crate::runner::host::PI {
-        key.strip_prefix(session.session.as_str())?
-            .strip_prefix('/')?
+        // The journal names a call. Versions up to 0.1.4 served the runner's name instead,
+        // and a caller may have kept it.
+        let journal = match &session.content {
+            Some(store::harness_content::ContentLocator::Pi { session, .. }) => session.as_str(),
+            _ => session.session.as_str(),
+        };
+        [journal, session.session.as_str()]
+            .into_iter()
+            .find_map(|name| key.strip_prefix(name)?.strip_prefix('/'))?
     } else if let Some(scoped) = step_scoped(session, key) {
         scoped?
     } else {
@@ -212,10 +219,9 @@ impl Runner {
             } else {
                 keys.derived(&index, call_mid, key.to_owned())?
             };
-            if keyed.carrier.is_some() || keyed.key != key {
+            if keyed.carrier.is_some() || !keyed.is(key) {
                 return Ok(None);
             }
-            // The journal key is an internal lookup, not another accepted wire key.
             keyed.recorded(|stored| {
                 let record = tx.tool_call_record(stored)?;
                 if history && record.is_some() {

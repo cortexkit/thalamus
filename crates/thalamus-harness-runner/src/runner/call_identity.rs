@@ -43,10 +43,10 @@ pub(crate) fn pi_calls(entry: &Value) -> impl Iterator<Item = &Value> {
         .filter(|block| block["type"] == "toolCall")
 }
 
-/// The durable key this module gives a Pi tool call is `<runner session name>/<assistant
-/// entry id>/<call id>` ([`CallKeys::pi`]). The model may reuse its call id on a later step,
-/// and Pi entry ids are unique only within a session. The extension addresses dispatch
-/// with the same suffix but uses the journal session id. Pi hands every call of a reply
+/// The durable key this module gives a Pi tool call is `<journal session id>/<assistant
+/// entry id>/<call id>` ([`CallKeys::pi`]): the extension forms it, and the tool's provider
+/// gets it. The model may reuse its call id on a later step, and Pi entry ids are unique only
+/// within a session. Pi hands every call of a reply
 /// that stopped to use tools to execution once that reply is stored, so such a reply's
 /// calls have keys and any other reply's calls (cut off before Pi ran them) have none.
 /// Return the entry id of a reply that stopped to use tools and a call with an id.
@@ -97,7 +97,8 @@ pub struct Keyed {
     pub key: String,
     pub carrier: Option<String>,
     own: String,
-    pi_dispatch: Option<String>,
+    /// The key under which versions up to 0.1.4 served a Pi call, when it was another one.
+    pi_named: Option<String>,
 }
 
 impl Keyed {
@@ -107,8 +108,13 @@ impl Keyed {
             own: key.clone(),
             key,
             carrier: None,
-            pi_dispatch: None,
+            pi_named: None,
         }
+    }
+
+    /// Whether this module names or has named the call `key`.
+    pub(super) fn is(&self, key: &str) -> bool {
+        self.key == key || self.pi_named.as_deref() == Some(key)
     }
 
     /// Try the keys the call may be recorded under, in its own session's transaction.
@@ -119,7 +125,7 @@ impl Keyed {
         for key in [
             Some(self.key.as_str()),
             (self.own != self.key).then_some(self.own.as_str()),
-            self.pi_dispatch.as_deref().filter(|key| *key != self.key),
+            self.pi_named.as_deref().filter(|key| *key != self.key),
         ]
         .into_iter()
         .flatten()
@@ -227,12 +233,21 @@ impl CallKeys {
         mid: &str,
         call: &str,
     ) -> rusqlite::Result<Keyed> {
-        let own = format!("{}/{mid}/{call}", self.session);
-        let mut keyed = self.served(index, mid, own, || pi_imported_key(mid, call))?;
-        keyed.pi_dispatch = self
+        let named = format!("{}/{mid}/{call}", self.session);
+        let journal = self
             .pi_names
             .as_ref()
-            .and_then(|names| names.journal_key(&keyed.own));
+            .and_then(|names| names.journal_key(&named));
+        // Keys that a moved session kept for some of its calls are stored under the runner's
+        // name for the session.
+        let mut keyed = self.served(index, mid, named.clone(), || pi_imported_key(mid, call))?;
+        if let Some(journal) = journal {
+            if keyed.carrier.is_none() {
+                keyed.key = journal.clone();
+            }
+            keyed.own = journal;
+            keyed.pi_named = Some(named);
+        }
         Ok(keyed)
     }
 
@@ -250,8 +265,8 @@ impl CallKeys {
 
     /// The stems of the durable keys this session gives the calls message `mid` made under
     /// its own name, besides the bare `<mid>` every host keyed by message shares: a key is
-    /// `<stem>/<call id>`. Pi's keys name the runner session (`<session>/<mid>`), and a
-    /// hosted Pi's dispatch the journal's own session id as well. Deleting by each stem's
+    /// `<stem>/<call id>`. Pi's keys name the journal's session id (`<session>/<mid>`), and
+    /// versions up to 0.1.4 kept some facts under the runner's name for it. Deleting by each stem's
     /// exact range removes this message's calls and no other's.
     pub(in crate::runner) fn named_stems(&self, mid: &str) -> Vec<String> {
         let mut stems = vec![format!("{}/{mid}", self.session)];
@@ -327,7 +342,7 @@ impl CallKeys {
                     key: key.clone(),
                     carrier: Some(import.carrier.clone()),
                     own,
-                    pi_dispatch: None,
+                    pi_named: None,
                 });
             }
         }
@@ -347,7 +362,7 @@ impl CallKeys {
                 key: imported(),
                 carrier: Some(import.carrier.clone()),
                 own,
-                pi_dispatch: None,
+                pi_named: None,
             },
             None => Keyed::own(own),
         })
@@ -429,7 +444,7 @@ impl PiNames {
 }
 
 /// Where call `keyed` was dispatched and the schema pin it ran under: recorded under its
-/// served key, this module's own key, or Pi's journal key. Older Pi extensions recorded
+/// served key, this module's own key, or an older one of Pi. Older Pi extensions recorded
 /// a call under its call id `call` alone.
 pub(crate) fn dispatch_of(
     tx: &store::Tx<'_>,

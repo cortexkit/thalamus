@@ -46,10 +46,16 @@ use std::collections::BTreeSet;
 /// 8. An Antigravity reply is shown without a turn that the model made up after it
 ///    ([`crate::neutral::antigravity::next_turn`]). Every Antigravity session is raised at
 ///    start.
-pub(crate) const DISPLAY_RULES: u64 = 8;
+/// 9. A hosted Pi's call is served under the key that its tool's provider got
+///    ([`super::pi_call_names`]). Raised at start: the Pi sessions whose journal has a name of
+///    its own, and those that such a session's calls went to with a change of harness.
+pub(crate) const DISPLAY_RULES: u64 = 9;
 
 /// The first display rules that show an Antigravity reply without a made-up turn.
 const NEXT_TURN_RULES: u64 = 8;
+
+/// The first display rules under which a Pi call has its provider's key.
+const PI_CALL_RULES: u64 = 9;
 
 /// The first display rules whose change a start leaves to the media backfill.
 const MEDIA_BACKFILL_RULES: u64 = 4;
@@ -63,12 +69,14 @@ pub(crate) const SERVES_SERVER_FALLBACK: &str = "serves_server_fallback";
 
 /// Whether moving a store from display rules `applied` to this build's changes how
 /// `session_ref`'s stored messages are shown. `with_rides` lists the sessions holding an
-/// entry stored for a send delivered with a tool result, `antigravity` those on that harness.
+/// entry stored for a send delivered with a tool result, `antigravity` those on that harness,
+/// and `pi_calls` those showing a call of a renamed Pi session.
 fn raised_by(
     applied: u64,
     session_ref: &str,
     with_rides: &BTreeSet<String>,
     antigravity: &BTreeSet<String>,
+    pi_calls: &BTreeSet<String>,
 ) -> bool {
     // Rules 1 and 2 change how every session is shown; rule 3 only those with such an
     // entry. A store behind rule 2 is raised everywhere anyway.
@@ -77,6 +85,7 @@ fn raised_by(
     applied < 2
         || (applied < 3 && with_rides.contains(session_ref))
         || (applied < NEXT_TURN_RULES && antigravity.contains(session_ref))
+        || pi_calls.contains(session_ref)
 }
 
 impl Store {
@@ -115,9 +124,14 @@ impl Store {
             .query_map([crate::runner::host::ANTIGRAVITY], |r| r.get(0))?
             .collect()
         })?;
+        let pi_calls = if applied < PI_CALL_RULES {
+            self.rename_pi_calls()?
+        } else {
+            BTreeSet::new()
+        };
         let mut raised = 0;
         for reference in self.session_refs()? {
-            if !raised_by(applied, &reference, &with_rides, &antigravity) {
+            if !raised_by(applied, &reference, &with_rides, &antigravity, &pi_calls) {
                 continue;
             }
             if self.write(&reference, |tx| tx.raise_history_version(now))? {
