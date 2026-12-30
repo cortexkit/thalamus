@@ -314,7 +314,12 @@ fn refusals(reply: &Value) -> Value {
         "results": results.map(|results| results.iter().map(brief).collect::<Vec<_>>())})
 }
 
+/// The refusal for whatever the person can only try again. The app shows no more than this
+/// sentence, so the log says which step gave up.
+#[track_caller]
 pub(super) fn unavailable() -> Refusal {
+    tracing::warn!(target: "personal", at = %std::panic::Location::caller(),
+        "a person's chat can't be opened yet");
     Refusal::new(
         "personal_chat_unavailable",
         "CortexKit could not open this chat yet.",
