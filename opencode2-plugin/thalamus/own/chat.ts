@@ -75,7 +75,8 @@ export type OwnOptions = {
 // and again after it told that something changed.
 // `head` are the messages that go in front of a history that the app keeps.
 // While `away` is true, the chat's requests go out with OpenCode's own tools (./tools.ts).
-type Chat = { history: "app" | "view" | undefined; guidance: string | undefined; head: PlanInsert[]; away?: boolean };
+// `given_back` is when the answer was asked for that gave the history to the app.
+type Chat = { history: "app" | "view" | undefined; given_back?: number; guidance: string | undefined; head: PlanInsert[]; away?: boolean };
 
 export function createOwnChats({ call, saved, clean = libraryClean, limits = async () => undefined, compacts = async () => false, waits, now = () => performance.now(), onError = () => {} }: OwnOptions) {
   const patience = createPatience(waits, now);
@@ -198,7 +199,9 @@ export function createOwnChats({ call, saved, clean = libraryClean, limits = asy
       chat.guidance = typeof step.guidance === "string" && step.guidance !== "" ? namedHere(step.guidance) : undefined;
       if (step.history === "app") {
         chat.history = "app";
+        chat.given_back = body.at_ms;
         chat.head = step.head ?? [];
+        setTimeout(() => void saved.giveBack(session, body.at_ms).catch(onError), 0);
         stitcher.forget(session);
         asks.forget(session);
         lead(event, chat.head);
@@ -214,7 +217,7 @@ export function createOwnChats({ call, saved, clean = libraryClean, limits = asy
         return done("joined", (prepared as Prepared).under.view);
       }
       try {
-        const view = await full(ctx, event, handed, step, route, chat.guidance, report);
+        const view = await full(ctx, event, handed, step, body.at_ms, route, chat.guidance, report);
         guide(event, chat.guidance);
         return done("full", view);
       } catch (error) {
@@ -240,7 +243,7 @@ export function createOwnChats({ call, saved, clean = libraryClean, limits = asy
       return done("joined", prepared.under.view);
     }
     let lost = misfit !== undefined || chat.history === "view";
-    const kept = misfit === undefined ? await saved.read(session).catch((error) => { onError(error); lost = true; return undefined; }) : undefined;
+    const kept = misfit === undefined ? await saved.read(session, chat.given_back).catch((error) => { onError(error); lost = true; return undefined; }) : undefined;
     if (kept === undefined && !lost) {
       lead(event, chat.head);
       guide(event, chat.guidance);
@@ -274,7 +277,7 @@ export function createOwnChats({ call, saved, clean = libraryClean, limits = asy
   // Renders the request in full from the module's answer, and saves the view for the time
   // when the module can't be asked.
   async function full(ctx: Host, event: SessionContext, handed: readonly Message[], step: Extract<OwnStep, { history: "view" }>,
-    route: string, guidance: string | undefined, report: { differ?: OwnRenderedBody["differ"] }): Promise<number | null> {
+    asked_at: number, route: string, guidance: string | undefined, report: { differ?: OwnRenderedBody["differ"] }): Promise<number | null> {
     if (!step.plan || !Number.isSafeInteger(step.generation)) throw failure("cortexkit_step_without_plan");
     const session = event.sessionID;
     const rows = await ctx.session.context({ sessionID: session });
@@ -293,7 +296,7 @@ export function createOwnChats({ call, saved, clean = libraryClean, limits = asy
     // counting still gives the module's numbers.
     const compared = compareWithPlan(trace(handed, rows), step.plan, marker);
     if (compared.differ) report.differ = { mid: compared.differ.mid, part: compared.differ.part };
-    setTimeout(() => void saved.write(session, view).catch(onError), 0);
+    setTimeout(() => void saved.write(session, view, asked_at).catch(onError), 0);
     return view.view;
   }
 
@@ -388,7 +391,7 @@ export function createOwnChats({ call, saved, clean = libraryClean, limits = asy
       stitcher.forget(session);
       asks.forget(session);
       const summarized = chats.get(session)?.history === "view"
-        || await saved.read(session).then((view) => view !== undefined, () => true);
+        || await saved.read(session, chats.get(session)?.given_back).then((view) => view !== undefined, () => true);
       if (!summarized) return;
       const rows = await ctx.session.context({ sessionID: session }).catch(() => []);
       if (markerOf(rows) === null) throw stale();

@@ -18,7 +18,7 @@ import { createJoiner, lastListed } from "../head/stitch.ts";
 import type { Prepared } from "../head/stitch.ts";
 import type { AgentMessage, BoundaryResult, ExtensionContext, PiModel } from "../host.ts";
 import { failure } from "../shim/deadline.ts";
-import type { HostPlan, PlanInsert } from "../wire.ts";
+import type { HostPlan, PlanInsert, PlanItem } from "../wire.ts";
 import { createPatience } from "./patience.ts";
 import type { Waits } from "./patience.ts";
 import type { SavedView, SavedViews } from "./saved.ts";
@@ -74,11 +74,12 @@ export type OwnOptions = {
 // What the module last said about a chat, and the chat's last request. `history` is
 // undefined until the module said something, and again after it told that something changed.
 // `told` says that `guidance` is the module's word and not only what was kept.
+// `given_back` is when the answer was asked for that gave the history to Pi.
 // `head` are the messages that go in front of a history that Pi keeps.
 // While `away` is true, the chat has Pi's own tools (./tools.ts).
 type Chat = {
   away?: boolean;
-  history: "app" | "view" | undefined; guidance: string | undefined; told: boolean; head: readonly PlanInsert[];
+  history: "app" | "view" | undefined; given_back?: number; guidance: string | undefined; told: boolean; head: readonly PlanInsert[];
   joiner: ReturnType<typeof createJoiner>; marker: ReturnType<typeof createMarker>;
 };
 
@@ -182,7 +183,7 @@ export function createOwnChats({ call, open, saved, helpers, clean = libraryClea
       }
       if (ctx.model?.maxTokens) body.output = ctx.model.maxTokens;
       const level = effort();
-      if (level !== undefined) body.effort = level;
+      if (level !== undefined) body.variant = level;
       if (leaf !== undefined) body.leaf = leaf;
       if (held !== undefined) body.held = held;
       const asked = now();
@@ -193,7 +194,9 @@ export function createOwnChats({ call, open, saved, helpers, clean = libraryClea
       tell(chat, step.guidance);
       if (step.history === "app") {
         chat.history = "app";
+        chat.given_back = body.at_ms;
         chat.head = step.head ?? [];
+        setTimeout(() => void saved.giveBack(session, body.at_ms).catch(onError), 0);
         chat.joiner.forget();
         asks.forget(session);
         return own();
@@ -201,13 +204,13 @@ export function createOwnChats({ call, open, saved, helpers, clean = libraryClea
       chat.history = "view";
       chat.head = [];
       asks.sent(session, { ...decided, must: decided.must ?? "no_facts" }, step.asks, selection);
-      if (held !== undefined && !("not" in prepared) && step.held?.same === true && step.plan === undefined) {
-        return done("joined", prepared.kept.version, await joined(chat, prepared));
-      }
       try {
+        if (held !== undefined && !("not" in prepared) && step.held?.same === true && step.plan === undefined) {
+          return done("joined", prepared.kept.version, await joined(chat, prepared, step.held.tail));
+        }
         const view = viewOf(step, chat.guidance);
         const messages = await fromView(chat, manager, view);
-        setTimeout(() => void saved.write(session, view).catch(onError), 0);
+        setTimeout(() => void saved.write(session, view, body.at_ms).catch(onError), 0);
         return done("full", view.view, messages);
       } catch (error) {
         if (codeOf(error) !== "plan_stale") {
@@ -227,7 +230,7 @@ export function createOwnChats({ call, open, saved, helpers, clean = libraryClea
     delete report.request;
     if (stale === undefined && !("not" in prepared)) return done("joined", prepared.kept.version, await joined(chat, prepared));
     let lost = stale !== undefined || chat.history === "view";
-    const kept = stale === undefined ? await saved.read(session).catch((error) => { onError(error); lost = true; return undefined; }) : undefined;
+    const kept = stale === undefined ? await saved.read(session, chat.given_back).catch((error) => { onError(error); lost = true; return undefined; }) : undefined;
     if (kept === undefined && !lost) return own();
     if (kept !== undefined) {
       try {
@@ -246,11 +249,12 @@ export function createOwnChats({ call, open, saved, helpers, clean = libraryClea
     throw Object.assign(new Error(VIEW_STALE_TEXT), { code: VIEW_STALE });
   }
 
-  // The kept request with the entries that Pi appended since, numbered by counting on. The
-  // messages already sent go out again as the same objects.
-  async function joined(chat: Chat, prepared: Prepared): Promise<AgentMessage[]> {
+  // The kept request with the entries that Pi appended since: with the numbers of the module's
+  // `tail`, or numbered by counting on when the module wasn't asked. The messages already sent go
+  // out again as the same objects.
+  async function joined(chat: Chat, prepared: Prepared, tail?: readonly PlanItem[]): Promise<AgentMessage[]> {
     const { generation, version, epoch } = prepared.kept;
-    return chat.joiner.join(prepared, undefined, await clean(), { generation, version, epoch }).messages;
+    return chat.joiner.join(prepared, tail, await clean(), { generation, version, epoch }).messages;
   }
 
   function viewOf(step: Extract<OwnStep, { history: "view" }>, guidance: string | undefined): SavedView {

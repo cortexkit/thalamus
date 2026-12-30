@@ -425,9 +425,53 @@ test("two copies of the plugin can save the same chat at once", async () => {
   const dir = await folder();
   const view = (generation: number) => ({ generation, view: null, epoch: 1, plan: { items: [], drop: {}, last_tag: 0 }, guidance: undefined, marker: null, below: [] });
   const writers = [createSavedViews(dir), createSavedViews(dir)];
-  for (let round = 0; round < 20; round++) await Promise.all(writers.map((saved, i) => saved.write("ses_1", view(2 * round + i))));
+  for (let round = 0; round < 20; round++) await Promise.all(writers.map((saved, i) => saved.write("ses_1", view(2 * round + i), 1)));
   assert.deepEqual((await readdir(dir)).filter((name) => name.endsWith(".part")), []);
   assert.ok((await writers[0]!.read("ses_1"))!.generation >= 38);
+});
+
+test("an older answer never takes the place of a newer one, whichever window writes last", async () => {
+  const dir = await folder();
+  const view = (generation: number) => ({ generation, view: null, epoch: 1, plan: { items: [], drop: {}, last_tag: 0 }, guidance: undefined, marker: null, below: [] });
+  const [one, two] = [createSavedViews(dir), createSavedViews(dir)];
+  const generation = async () => (await one.read("a"))?.generation;
+  await one.write("a", view(2), 200);
+  await two.write("a", view(1), 100);
+  assert.equal(await generation(), 2);
+  // An answer that gave the history to the app counts by the same rule.
+  await two.giveBack("a", 150);
+  assert.equal(await generation(), 2);
+  await two.giveBack("a", 300);
+  assert.equal(await generation(), undefined);
+  await one.write("a", view(2), 200);
+  assert.equal(await generation(), undefined);
+  await one.write("a", view(4), 400);
+  assert.equal(await generation(), 4);
+  assert.equal(await one.read("a", 500), undefined, "the note of a later answer isn't written yet");
+  // The computer's clock was set back.
+  await one.write("a", view(5), Date.now() + 60_000);
+  await one.write("a", view(6), 600);
+  assert.equal(await generation(), 6);
+  await one.giveBack("never", 1);
+  assert.deepEqual(await readdir(dir), ["a.json"]);
+});
+
+test("a history that the module gave back to the app stays the app's when nobody answers", async () => {
+  const { app, module, chats, plugin } = await setup();
+  talked(app, module);
+  await send(chats, app);
+  app.reply("done");
+  app.prompt("next");
+  module.history = "app";
+  await send(chats, app);
+  module.away = true;
+  app.reply("done again");
+  app.prompt("and now?");
+  for (const which of [chats, plugin()]) {
+    const sent = texts(await send(which, app));
+    assert.equal(sent[0], "old question");
+    assert.equal(sent.at(-1), "and now?");
+  }
 });
 
 test("Windows refuses to replace a file that is open elsewhere, and a moment later the plugin does it", async () => {
@@ -446,14 +490,14 @@ test("a view that is too large isn't saved, and an id that isn't plain names no 
   const dir = await folder();
   const view = { generation: 1, view: 1, epoch: 7, plan: { items: [], drop: {}, last_tag: 0 }, guidance: undefined, marker: null, below: ["x".repeat(200)] };
   const small = createSavedViews(dir, 100);
-  await small.write("a", view);
+  await small.write("a", view, 1);
   assert.ok((await stat(join(dir, "a.json"))).size <= 100);
   // The chat had a view, so it isn't taken for one that never had any.
   await assert.rejects(small.read("a"), { code: "cortexkit_view_unreadable" });
   const saved = createSavedViews(dir);
-  await saved.write("../outside", view);
+  await saved.write("../outside", view, 1);
   assert.equal(await saved.read("../outside"), undefined);
-  await saved.write("a", view);
+  await saved.write("a", view, 1);
   assert.deepEqual((await saved.read("a"))!.below, view.below);
 });
 

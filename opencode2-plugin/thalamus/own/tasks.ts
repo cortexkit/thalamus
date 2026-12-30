@@ -58,7 +58,7 @@ export type TaskResult =
   | { state: "failed"; started: "no" | "maybe"; code: TaskFailure; message: string; retry_after_ms?: number };
 
 // How the app asks a model. `ask` answers failures and doesn't throw. `end` clears up after a
-// conversation.
+// conversation. Either can take as long as the app does, also after `signal` was aborted.
 export type Asking = {
   ask(task: Question, signal: AbortSignal): Promise<TaskResult>;
   end(conversation: string): Promise<void>;
@@ -66,6 +66,9 @@ export type Asking = {
 
 // How long an answer waits for a module that is away, for example during an update.
 const KEPT_MS = 30 * 60_000;
+// How long a stopped request may still say whether a model had it, and how long clearing up may
+// hold up an app that closes.
+const STOPPING_MS = 1_000;
 const MESSAGE_CHARS = 500;
 
 export const failed = (code: TaskFailure, started: "no" | "maybe", error?: unknown, retry_after_ms?: number): TaskResult => {
@@ -73,6 +76,16 @@ export const failed = (code: TaskFailure, started: "no" | "maybe", error?: unkno
   const message = (typeof said === "string" && said !== "" ? said : typeof error === "string" ? error : code).slice(0, MESSAGE_CHARS);
   return { state: "failed", started, code, message, ...(retry_after_ms === undefined ? {} : { retry_after_ms }) };
 };
+
+// `work`, or `otherwise` when `work` takes longer than `ms`.
+async function within<T>(work: Promise<T>, ms: number, otherwise: T): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([work, new Promise<T>((resolve) => { timer = setTimeout(resolve, ms, otherwise); })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 export function createTasks(asking: Asking, { onError = () => {} }: { onError?: (error: unknown) => void } = {}) {
   type Held = { conversation: string; result: Promise<TaskResult>; stop: AbortController; over?: ReturnType<typeof setTimeout> };
@@ -96,8 +109,13 @@ export function createTasks(asking: Asking, { onError = () => {} }: { onError?: 
       const stop = new AbortController();
       let late = false;
       const timer = setTimeout(() => { late = true; stop.abort(); }, task.ms);
-      const result = asking.ask(task, stop.signal)
-        .catch((error) => { onError(error); return failed("failed", "maybe", error); })
+      const asked = asking.ask(task, stop.signal)
+        .catch((error) => { onError(error); return failed("failed", "maybe", error); });
+      // The app may never answer a request that was stopped.
+      const stopped = new Promise<TaskResult>((resolve) => stop.signal.addEventListener("abort", () => {
+        void within(asked, STOPPING_MS, failed("failed", "maybe")).then(resolve);
+      }, { once: true }));
+      const result = Promise.race([asked, stopped])
         .then((given) => {
           if (!stop.signal.aborted || given.state === "done") return given;
           // What the app says about a request that was stopped is only that it was stopped.
@@ -117,7 +135,7 @@ export function createTasks(asking: Asking, { onError = () => {} }: { onError?: 
       for (const [, { stop }] of over) stop.abort();
       await Promise.all(over.map(([, { result }]) => result));
       for (const [id, held] of over) forget(id, held);
-      await asking.end(conversation).catch(onError);
+      await within(asking.end(conversation).catch(onError), STOPPING_MS, undefined);
     },
     async stop(): Promise<void> {
       await Promise.all([...new Set([...tasks.values()].map(({ conversation }) => conversation))].map((conversation) => this.end(conversation)));

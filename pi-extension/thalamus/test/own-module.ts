@@ -54,6 +54,11 @@ export class Module {
     this.asked.push(body as OwnStepBody);
     if (this.history === "app") return { history: "app", guidance: "Use the tools.", ...(this.head ? { head: this.head } : {}) } satisfies OwnStep;
     const answer = { history: "view", guidance: "Numbers name parts.", generation: 1, asks: { act: true }, view_version: this.version, render_epoch: 1 };
-    return (body as OwnStepBody).held?.view === this.version ? { ...answer, held: { same: true, tail: [] } } : { ...answer, plan: this.plan() };
+    const { held } = body as OwnStepBody;
+    const plan = this.plan();
+    if (held?.view !== this.version) return { ...answer, plan };
+    const entries = this.app.entries().map(({ id }) => id);
+    const tail = plan.items.filter((item) => item.item === "entry" && entries.indexOf(item.mid) > entries.indexOf(held.through));
+    return { ...answer, held: { same: true, tail } };
   }) as OwnCall;
 }
