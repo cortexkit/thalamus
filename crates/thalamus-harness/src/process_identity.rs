@@ -62,6 +62,97 @@ pub struct ProcessIdentity {
     pub uid: ProcessOwner,
 }
 
+impl ProcessIdentity {
+    /// The kernel's creation time in Unix milliseconds. Linux identities from a previous
+    /// boot cannot be placed on the current boot's clock.
+    pub fn started_at_ms(&self) -> Option<u64> {
+        started_at_ms(&self.start)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn started_at_ms(start: &str) -> Option<u64> {
+    let (boot, ticks) = start.rsplit_once(':')?;
+    if std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .ok()?
+        .trim()
+        != boot
+    {
+        return None;
+    }
+    let ticks: u64 = ticks.parse().ok()?;
+    let rate = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).ok()?;
+    let stat = std::fs::read_to_string("/proc/stat").ok()?;
+    let boot: u64 = stat
+        .lines()
+        .find_map(|line| line.strip_prefix("btime "))?
+        .parse()
+        .ok()?;
+    boot.checked_mul(1000)?
+        .checked_add(ticks.checked_mul(1000)?.checked_div(rate)?)
+}
+
+#[cfg(target_os = "macos")]
+fn started_at_ms(start: &str) -> Option<u64> {
+    let (seconds, micros) = start.split_once(':')?;
+    seconds
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(1000)?
+        .checked_add(micros.parse::<u64>().ok()? / 1000)
+}
+
+#[cfg(windows)]
+fn started_at_ms(start: &str) -> Option<u64> {
+    let ticks: u64 = start.parse().ok()?;
+    (ticks / 10_000).checked_sub(11_644_473_600_000)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn started_at_ms(_: &str) -> Option<u64> {
+    None
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn process_birth_time_places_a_new_child_on_the_wall_clock() {
+    use std::process::{Command, Stdio};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let now = || {
+        u64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap()
+    };
+    let before = now();
+    let mut child = OwnedChild::spawn(
+        Command::new("sh")
+            .args(["-c", "read line"])
+            .stdin(Stdio::piped()),
+    )
+    .unwrap();
+    let identity = read_identity(child.id()).unwrap().unwrap();
+    let born = identity.started_at_ms().unwrap();
+    let after = now();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    // Linux's boot time is rounded to seconds in /proc/stat.
+    assert!(
+        (before.saturating_sub(1_000)..=after + 1_000).contains(&born),
+        "{identity:?}: {born} not near {before}–{after}"
+    );
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn process_birth_time_converts_windows_filetime_to_unix_milliseconds() {
+    assert_eq!(started_at_ms("116444736123456789"), Some(12_345));
+    assert_eq!(started_at_ms("116444735999999999"), None);
+}
+
 /// Unix effective UID or Windows token user SID in string form.
 #[cfg(windows)]
 pub type ProcessOwner = String;

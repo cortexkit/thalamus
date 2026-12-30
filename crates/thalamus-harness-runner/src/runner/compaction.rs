@@ -2094,6 +2094,38 @@ impl Runner {
         Some(rows)
     }
 
+    /// Personal OpenCode can seek its copied rows directly by id. It does not need to
+    /// hydrate and map the runner's whole numbered window to find the start of this range.
+    pub fn personal_kept_view(
+        &self,
+        session_ref: &str,
+    ) -> Result<(Option<String>, String), Refusal> {
+        let session = self
+            .session(session_ref)?
+            .ok_or_else(|| Refusal::invalid("session_id"))?;
+        let views = self
+            .compaction()
+            .ok_or_else(|| unavailable("this module holds no compaction state"))?
+            .sessions
+            .views(session_ref)
+            .map_err(unavailable)?;
+        let cut = views
+            .applied
+            .as_ref()
+            .and_then(crate::neutral::views::cut_through)
+            .or_else(|| views.base.as_ref().map(|base| &base.through))
+            .or(views.anchor.as_ref())
+            .or_else(|| views.moved.as_ref().map(|moved| &moved.through));
+        let stamp = json!([
+            session.incarnation,
+            views.applied_name(),
+            cut,
+            views.marker,
+            views.fallback()
+        ]);
+        Ok((cut.cloned(), stamp.to_string()))
+    }
+
     /// The host's stored messages below compaction marker `marker` that the applied
     /// view keeps: after its cut (all of them when it has none), oldest first. The host
     /// builds a request only from its newest marker on, so its plugin rebuilds these.

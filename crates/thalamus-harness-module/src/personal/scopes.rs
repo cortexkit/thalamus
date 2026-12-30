@@ -174,9 +174,27 @@ pub(super) struct Owner {
     current: Option<Arc<Connection>>,
     generation: u64,
     synced: bool,
+    sync_version: u64,
 }
 
 impl Owner {
+    pub(super) fn version(&self) -> u64 {
+        self.sync_version
+    }
+
+    pub(super) fn holds(&self, version: u64) -> bool {
+        self.synced && self.sync_version == version
+    }
+
+    pub(super) async fn ensure_current(
+        &mut self,
+        from_route: Arc<Connection>,
+        db: &SqliteStore,
+    ) -> Result<(), Refusal> {
+        self.connected(self.current.clone().unwrap_or(from_route), db)
+            .await
+    }
+
     pub(super) fn needs_sync(&mut self) {
         self.synced = false;
     }
@@ -231,6 +249,7 @@ impl Owner {
             .call(json!({"op":"scope.sync", "generation": self.generation, "scopes":records}))
             .await?;
         accepted(&reply, self.generation, records.len())?;
+        self.sync_version += 1;
         self.synced = true;
         Ok(())
     }

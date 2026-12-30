@@ -1,5 +1,8 @@
 use super::*;
-use std::{fs, io::Write};
+use std::{fs, io::Write, time::Instant};
+
+#[path = "notices/opening.rs"]
+mod opening;
 
 const WINDOW: u16 = 7;
 const CALLER: u16 = 21;
@@ -28,7 +31,7 @@ impl Stopped {
             daemon,
         };
         if let Some(channel) = channel {
-            rig.open(channel).await;
+            rig.open_window(channel, WINDOW, None).await;
             rig.caller(CALLER, "chat", false, None).await;
         }
         rig
@@ -37,6 +40,18 @@ impl Stopped {
 
 impl Rig {
     async fn new(harness: &'static str) -> Self {
+        Self::new_with_pid(harness, None).await
+    }
+
+    async fn new_with_pid(harness: &'static str, process: Option<(u32, Instant)>) -> Self {
+        Self::new_with_sdk(harness, process, None).await
+    }
+
+    async fn new_with_sdk(
+        harness: &'static str,
+        process: Option<(u32, Instant)>,
+        sdk: Option<crate::module_secrets::test_daemon::Extension>,
+    ) -> Self {
         let root = crate::tests::module_data_dir();
         config(root.path(), true);
         let app = tempfile::tempdir().unwrap();
@@ -69,14 +84,15 @@ impl Rig {
                 )
                 .unwrap();
         }
-        let daemon = Self::boot(root.path()).await;
+        let daemon =
+            Daemon::start_with_sdk(root.path(), &[crate::personal::SCOPE_CAPABILITY], sdk).await;
         let mut rig = Self {
             root,
             app,
             harness,
             daemon,
         };
-        rig.open(WINDOW).await;
+        rig.open_window(WINDOW, WINDOW, process).await;
         rig.caller(CALLER, "chat", false, None).await;
         rig
     }
@@ -112,6 +128,10 @@ impl Rig {
     }
 
     async fn open(&mut self, channel: u16) {
+        self.open_window(channel, channel, None).await;
+    }
+
+    async fn open_window(&mut self, channel: u16, process: u16, identity: Option<(u32, Instant)>) {
         let harness = self.harness;
         let app = self.app.path();
         let (ty, answer) = self
@@ -120,12 +140,12 @@ impl Rig {
                 0,
                 json!({"op":"route.bind","route_channel":channel,"epoch":1,
             "principal":subc_protocol::Principal::Direct,"confined":"no",
-            "identity":{"harness":harness,"session":format!("own-app-fixture-{channel}")},
+            "identity":{"harness":harness,"session":format!("own-app-fixture-{process}")},
             "target":{"kind":"management_surface","module_id":crate::MODULE_ID}}),
             )
             .await;
         assert_eq!(ty, FrameType::Response, "{answer}");
-        let (attach, open) = if harness == "pi" {
+        let (mut attach, open) = if harness == "pi" {
             (
                 json!({"method":"personal.attach","params":{"format":1,"app":{"harness":"pi","version":"1.12.0"},
                 "plugin":"1.0.0","folder":app,"store":{"sessions":app.join("sessions"),"config":app}}}),
@@ -137,6 +157,10 @@ impl Rig {
                 chat("personal.open"),
             )
         };
+        if let Some((pid, born)) = identity {
+            attach["params"]["app"]["pid"] = json!(pid);
+            attach["params"]["app"]["uptime_ms"] = json!(born.elapsed().as_millis() as u64);
+        }
         for request in [attach, open] {
             let (ty, answer) = self.daemon.ask(channel, request).await;
             assert_eq!(ty, FrameType::Response, "{answer}");
@@ -617,6 +641,80 @@ async fn personal_notice_pi_close_and_file_end_allow_expiry() {
     .await
     .expect("closing Pi did not release its handover");
     assert!(rig.daemon.app_requests.is_empty());
+    rig.daemon.end().await;
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn personal_notice_pi_keeps_its_live_process_until_that_process_exits() {
+    let born = Instant::now();
+    let mut first_process = tokio::process::Command::new("sh")
+        .args(["-c", "read line"])
+        .stdin(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut rig = Rig::new_with_pid("pi", Some((first_process.id().unwrap(), born))).await;
+    rig.pending("first", json!(["idle_start", "steer"])).await;
+    let (frame, first) = rig.next_notice().await;
+    assert_eq!(frame.header.channel, WINDOW);
+    rig.reply(&frame, json!({"state":"handed"})).await;
+
+    const SECOND: u16 = 8;
+    rig.open(SECOND).await;
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(rig.pi_file())
+        .unwrap();
+    writeln!(
+        file,
+        "{}",
+        json!({"type":"message","id":"next","parentId":"reply","timestamp":AT,
+        "message":{"role":"user","content":"Next turn","timestamp":3}})
+    )
+    .unwrap();
+    let (ty, answer) = rig
+        .daemon
+        .ask(
+            SECOND,
+            request(
+                "personal.exchange",
+                json!({"path":"/own/step","body":{
+        "session_id":"chat","request":"next","newest":"next","leaf":"next","wait_ms":2000,
+        "provider":"fixture","model":"small","context":8000,"output":1000}}),
+            ),
+        )
+        .await;
+    assert_eq!(ty, FrameType::Response, "{answer}");
+    // A later notice reaching the second window shows dispatch made it past the first.
+    rig.pending("barrier", json!(["idle_start", "steer"])).await;
+    loop {
+        let (frame, notice) = rig.next_notice().await;
+        if notice != first {
+            assert_eq!(frame.header.channel, SECOND);
+            rig.reply(&frame, json!({"state":"handed"})).await;
+            break;
+        }
+        assert_eq!(
+            frame.header.channel, WINDOW,
+            "a second window took the queued notice"
+        );
+        rig.reply(&frame, json!({"state":"handed"})).await;
+    }
+    assert_eq!(rig.status("first").await["state"], "pending");
+
+    first_process.kill().await.unwrap();
+    rig.changed(SECOND).await;
+    let (frame, retry) = rig.next_notice().await;
+    assert_eq!(frame.header.channel, SECOND);
+    assert_eq!(retry, first);
+    pi_entry(&rig, &retry);
+    rig.reply(&frame, json!({"state":"handed"})).await;
+    rig.changed(SECOND).await;
+    assert_eq!(
+        rig.expect("first", "delivered").await["delivered"]["ref"],
+        "pi-entry"
+    );
     rig.daemon.end().await;
 }
 

@@ -21,6 +21,7 @@ import type { OwnTool } from "../own/wire.ts";
 import { fake } from "./fakes.ts";
 import type { Observed } from "./fakes.ts";
 import { Module } from "./own-module.ts";
+import { withoutProviderCredentials } from "./provider-env.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const PI_CLI = join(here, "..", "node_modules", "@earendil-works", "pi-coding-agent", "dist", "cli.js");
@@ -127,14 +128,18 @@ for (const start_ of [true, false]) test(`a notice during a turn is read at the 
 });
 
 test("a chat gets the tools and the guidance ahead of its first request, and the module hears which app this is", async () => {
+  const before = Math.floor(process.uptime() * 1000);
   const pi = await start();
   pi.module.history = "app";
   pi.replies([fauxToolCall("read", { path: "a" })], "done");
   await pi.session.prompt("Look at a");
   await settle();
   assert.deepEqual(pi.errors, []);
+  const uptime = pi.sent[0]!.params.app.uptime_ms;
+  assert.ok(Number.isInteger(uptime) && uptime >= before && uptime <= Math.floor(process.uptime() * 1000));
   assert.deepEqual(pi.sent[0], { method: "personal.attach", params: {
-    format: 1, app: { harness: "pi", version: PI_VERSION }, plugin: VERSION, folder: pi.cwd, store: { sessions: join(pi.agentDir, "sessions"), config: pi.agentDir },
+    format: 1, app: { harness: "pi", version: PI_VERSION, pid: process.pid, uptime_ms: uptime }, plugin: VERSION, folder: pi.cwd,
+    store: { sessions: join(pi.agentDir, "sessions"), config: pi.agentDir },
   } });
   assert.deepEqual(pi.sent.find(({ method }) => method === "personal.open")!.params, { session_id: pi.manager.getSessionId(), file: pi.manager.getSessionFile() });
   const [first, second] = pi.requests;
@@ -219,7 +224,8 @@ test("a chat that has begun keeps the tools that it has", async () => {
   assert.ok(!again.session.getActiveToolNames().includes("grep"));
 });
 
-test("the module gets Pi's models and a task's answer, and the chat stays as it is", async () => {
+test("the module gets Pi's models and a task's answer, and the chat stays as it is", async (t) => {
+  withoutProviderCredentials(t);
   const pi = await start();
   const { models: [first] } = await pi.ask("models", {}) as { models: [{ provider: string; model: string }] };
   assert.deepEqual([first.provider, first.model], ["faux", "model"]);

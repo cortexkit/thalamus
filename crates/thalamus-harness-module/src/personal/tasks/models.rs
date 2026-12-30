@@ -316,11 +316,10 @@ impl Tasks {
             return Ok(unavailable());
         };
         if apps
-            .state
+            .owner
             .lock()
             .await
-            .owner
-            .connected(control.clone(), &apps.db)
+            .ensure_current(control.clone(), &apps.db)
             .await
             .is_err()
         {
@@ -335,10 +334,9 @@ impl Tasks {
         };
         let answer = ask(apps, &scope, question, &context.harness, &input.task).await;
         let _ = apps
-            .state
+            .owner
             .lock()
             .await
-            .owner
             .apply_records(
                 vec![],
                 vec![json!({"ref":scope.scope_ref,"scope_epoch":scope.epoch})],
@@ -349,7 +347,6 @@ impl Tasks {
 }
 
 async fn ephemeral(apps: &Apps, context: &Context) -> Option<SessionScope> {
-    let mut state = apps.state.lock().await;
     let epoch = apps.epoch().ok()?;
     let scope = SessionScope {
         owner: Principal::Reserved {
@@ -367,7 +364,12 @@ async fn ephemeral(apps: &Apps, context: &Context) -> Option<SessionScope> {
     if let Some(project) = &scope.project_id {
         record["project_id"] = json!(project);
     }
-    state.owner.apply_records(vec![record], vec![]).await.ok()?;
+    apps.owner
+        .lock()
+        .await
+        .apply_records(vec![record], vec![])
+        .await
+        .ok()?;
     Some(scope)
 }
 

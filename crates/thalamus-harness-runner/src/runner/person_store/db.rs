@@ -14,6 +14,8 @@ pub(super) struct Store {
     blob_directory: Option<PathBuf>,
     identity: FileIdentity,
     state: Mutex<State>,
+    #[cfg(any(test, feature = "test-seams"))]
+    pub(super) hydrations: std::sync::atomic::AtomicUsize,
 }
 
 struct State {
@@ -47,9 +49,16 @@ impl Store {
                 last_use: Instant::now(),
                 reaper: false,
             }),
+            #[cfg(any(test, feature = "test-seams"))]
+            hydrations: Default::default(),
         });
         store.read(|_, _, _| Ok(()))?;
         Ok(store)
+    }
+
+    #[cfg(any(test, feature = "test-seams"))]
+    pub(super) fn count_hydration(&self) {
+        self.hydrations.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(super) fn read<T>(

@@ -8,6 +8,9 @@ use super::{
 };
 
 mod housekeeping;
+mod locks;
+mod open;
+mod process;
 use crate::{
     native_tools::SubcProvider,
     runner::{store::harness_content::ContentLocator, Refusal, Runner},
@@ -22,10 +25,11 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Weak,
+        Arc, OnceLock, Weak,
     },
     time::Duration,
 };
+use thalamus_harness::process_identity::ProcessIdentity;
 use tokio::sync::Mutex;
 
 #[path = "tasks.rs"]
@@ -75,6 +79,7 @@ pub(crate) enum AppRequestError {
 pub(crate) struct AppRoute {
     harness: String,
     pub(super) process: String,
+    pub(super) identity: OnceLock<ProcessIdentity>,
     state: Arc<Mutex<RouteState>>,
     live: AtomicBool,
     pub(super) notice: Arc<dyn Notice>,
@@ -88,6 +93,7 @@ impl AppRoute {
         Self {
             harness,
             process,
+            identity: OnceLock::new(),
             state: Arc::default(),
             live: AtomicBool::new(true),
             notice,
@@ -155,6 +161,7 @@ struct Opened {
     answer: Value,
 }
 
+#[derive(Clone)]
 struct Attached {
     folder: PathBuf,
     profile: Profile,
@@ -172,6 +179,8 @@ pub(crate) struct Apps {
     pub(super) person: Arc<super::host::Person>,
     pub(super) choices: Choices,
     state: Mutex<Chats>,
+    owner: Mutex<Owner>,
+    chat_locks: locks::ChatLocks,
     checks: super::installed::Checks,
     housekeeping_connected: tokio::sync::Notify,
     housekeeping_opencode: tokio::sync::Notify,
@@ -184,7 +193,6 @@ pub(crate) struct Apps {
 
 #[derive(Default)]
 struct Chats {
-    owner: Owner,
     routes: BTreeMap<String, Vec<Weak<AppRoute>>>,
 }
 
@@ -202,6 +210,8 @@ struct Attach {
 struct Version {
     harness: App,
     version: String,
+    pid: Option<u32>,
+    uptime_ms: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -239,6 +249,8 @@ impl Apps {
             person,
             choices,
             state: Mutex::default(),
+            owner: Mutex::default(),
+            chat_locks: locks::ChatLocks::default(),
             checks: super::installed::Checks::default(),
             housekeeping_connected: tokio::sync::Notify::new(),
             housekeeping_opencode: tokio::sync::Notify::new(),
@@ -261,21 +273,27 @@ impl Apps {
         self.notices.notified().await;
     }
 
-    pub(super) async fn notice_window(&self, session: &str) -> Option<Arc<AppRoute>> {
+    pub(super) async fn notice_windows(&self, session: &str) -> Vec<Arc<AppRoute>> {
         self.state
             .lock()
             .await
             .routes
-            .get(session)?
-            .iter()
+            .get(session)
+            .into_iter()
+            .flatten()
             .rev()
             .filter_map(Weak::upgrade)
-            .find(|route| route.live())
+            .filter(|route| route.live())
+            .collect()
     }
 
     pub(crate) async fn connected(&self, connection: Arc<scopes::Connection>) {
-        let mut state = self.state.lock().await;
-        let _ = state.owner.connected(connection, &self.db).await;
+        let _ = self
+            .owner
+            .lock()
+            .await
+            .connected(connection, &self.db)
+            .await;
         self.housekeeping_connected.notify_one();
     }
 
@@ -407,6 +425,11 @@ impl Apps {
             answer: answer.clone(),
             check: None,
         };
+        if app == App::Pi {
+            if let Some(identity) = process::bind(input.app.pid, input.app.uptime_ms) {
+                let _ = route.identity.set(identity);
+            }
+        }
         self.tasks.attached(route, &attached, input.app.version);
         state.attached = Some(attached);
         Ok(answer)
@@ -420,7 +443,7 @@ impl Apps {
         method: &str,
         params: Value,
     ) -> Result<Value, Refusal> {
-        let mut route_state = route.state.lock().await;
+        let route_state = route.state.lock().await;
         if !route.live() {
             return Err(scopes::unavailable());
         }
@@ -455,10 +478,8 @@ impl Apps {
             "personal.open" => {
                 let input: Open =
                     serde_json::from_value(params).map_err(|_| admission::missing())?;
-                let answer = self
-                    .open(route, &mut route_state, connection, managed, input)
-                    .await;
                 drop(route_state);
+                let answer = self.open(route, connection, managed, input, false).await;
                 if answer.is_ok() {
                     self.notices_changed();
                 }
@@ -466,18 +487,9 @@ impl Apps {
             }
             "personal.closed" => {
                 let id = native_id(&params)?;
-                if !route_state.opened.contains_key(id) {
-                    return Err(admission::missing());
-                }
-                if route.harness == "pi" {
-                    let attached = route_state.attached.as_ref().expect("admitted app");
-                    super::notices::db::window_closed(
-                        &self.db,
-                        &session(&attached.profile, id),
-                        &route.process,
-                    )?;
-                }
-                self.close_one(route, &mut route_state, id).await?;
+                let profile = attached.profile.clone();
+                drop(route_state);
+                self.close_one(route, &profile, id, true).await?;
                 self.notices_changed();
                 Ok(json!({}))
             }
@@ -500,8 +512,9 @@ impl Apps {
                     self.notices_changed();
                     return Ok(json!({}));
                 }
-                let changed = self.change(&mut route_state, id, &params).await?;
+                let profile = attached.profile.clone();
                 drop(route_state);
+                let changed = self.change(route, &profile, id, &params).await?;
                 self.notices_changed();
                 if let Some(session) = changed {
                     self.look(harness, &session);
@@ -541,28 +554,20 @@ impl Apps {
                     let id = native_id(&body)?;
                     let opened = route_state.opened.get(id).ok_or_else(admission::missing)?;
                     let input = opened.request.clone();
-                    self.open(route, &mut route_state, connection, managed, input)
-                        .await?;
-                    let attached = route_state
-                        .attached
-                        .as_ref()
-                        .expect("an open chat has an attached app");
-                    let session = session(&attached.profile, id);
+                    let profile = attached.profile.clone();
+                    drop(route_state);
+                    self.open(route, connection, managed, input, true).await?;
+                    let session = session(&profile, id);
+                    let harness = profile.app.harness();
                     if let Some(op) = super::tools::operation(path) {
-                        let harness = attached.profile.app.harness();
                         let lane = self.tools.lane(harness, &session)?;
-                        drop(route_state);
                         return lane.call(&self.catalogs, op, body).await;
                     }
                     super::exchange::Chat {
-                        reference: crate::runner::route_session_ref(
-                            attached.profile.app.harness(),
-                            &session,
-                        ),
+                        reference: crate::runner::route_session_ref(harness, &session),
                         session,
                     }
                 };
-                drop(route_state);
                 if path == "/own/step" {
                     self.runner.person_message_taken(&chat.session);
                 }
@@ -577,211 +582,52 @@ impl Apps {
         }
     }
 
-    async fn open(
-        &self,
-        route: &Arc<AppRoute>,
-        route_state: &mut RouteState,
-        connection: Option<&Arc<scopes::Connection>>,
-        managed: &Runner,
-        request: Open,
-    ) -> Result<Value, Refusal> {
-        let native = &request.session_id;
-        if !admission::valid_id(native) {
-            return Err(admission::missing());
-        }
-        let attached = route_state.attached.as_ref().expect("admitted app");
-        let profile = &attached.profile;
-        let harness = profile.app.harness();
-        let session = session(profile, native);
-        admission::check_managed(managed, profile.app, native)?;
-        let mut state = self.state.lock().await;
-        let existing = self.scope(&session)?;
-        if let (Some(opened), Some(scope)) = (route_state.opened.get(native), &existing) {
-            if opened.scope_epoch == scope.epoch {
-                tasks::remember_chat(self, &profile.profile_id, scope)?;
-                self.touch(&session, crate::now().0)?;
-                return Ok(opened.answer.clone());
-            }
-        }
-        profiles::app_store(&self.root, profile.app, &profile.store_path, false)
-            .map_err(|_| admission::unsupported())?;
-        let connection = connection.cloned().ok_or_else(scopes::unavailable)?;
-        state.owner.connected(connection, &self.db).await?;
-        let (file, ancestors, temporary) = match profile.app {
-            App::Opencode2 => (
-                None,
-                admission::opencode_parents(profile, &request, managed)?,
-                false,
-            ),
-            App::Pi => {
-                let file = admission::pi_file(profile, &request)?;
-                let temporary = file.is_none();
-                (file, Vec::new(), temporary)
-            }
-        };
-        let needs_catalog =
-            existing.is_none() || self.runner.personal_plan_needs_catalog(harness, &session)?;
-        let catalog = if needs_catalog {
-            tokio::time::timeout(Duration::from_secs(2), self.catalogs.catalog())
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .unwrap_or(Value::Null)
-        } else {
-            Value::Null
-        };
-        let installed: Vec<String> = catalog["modules"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|module| {
-                module["capabilities"]["provides"]
-                    .as_array()
-                    .is_some_and(|tokens| {
-                        tokens.iter().any(|token| token == super::SCOPE_CAPABILITY)
-                    })
-            })
-            .filter_map(|module| module["module_id"].as_str().map(str::to_owned))
-            .collect();
-        let mut upsert = Vec::new();
-        let mut scope = if let Some(scope) = existing {
-            scope
-        } else {
-            let folder = admission::folder(&attached.folder)?;
-            let project_id = admission::project(&self.connection_file, &catalog, &folder).await?;
-            let workdir = folder.to_str().ok_or_else(scopes::unavailable)?;
-            let mut parent = None;
-            for id in ancestors {
-                let session = self::session(profile, &id);
-                let scope = match self.scope(&session)? {
-                    Some(scope) => scope,
-                    None => Scope {
-                        session,
-                        epoch: self.epoch()?,
-                        workdir: workdir.into(),
-                        project_id: project_id.clone(),
-                        parent: parent.clone(),
-                        magic_context: false,
-                        housekeeping: false,
-                    },
-                };
-                if self.scope(&scope.session)?.is_none() {
-                    upsert.push(scope.clone());
-                }
-                parent = Some(scope.parent());
-            }
-            Scope {
-                session: session.clone(),
-                epoch: self.epoch()?,
-                workdir: workdir.into(),
-                project_id,
-                parent,
-                magic_context: false,
-                housekeeping: false,
-            }
-        };
-        let new_scope = self.scope(&scope.session)?.is_none();
-        let carries = scope.magic_context;
-        scope.magic_context |= installed.iter().any(|id| id == plan::MAGIC_CONTEXT);
-        if new_scope || carries != scope.magic_context {
-            upsert.push(scope.clone());
-        }
-        let now = crate::now().0;
-        if !upsert.is_empty() {
-            state.owner.apply(&upsert, &[]).await?;
-        }
-        let setting = self
-            .choices
-            .guidance(&profile.profile_id, scope.project_id.as_deref());
-        let order = plan::order();
-        let chat = crate::runner::PersonalChat {
-            harness,
-            id: native,
-            session: &session,
-            folder: &scope.workdir,
-            content: content(profile, native, file.as_deref()),
-            head: scope.parent.is_none(),
-            scope: scope.route_scope(),
-            plan: plan::items(&installed, &setting, !temporary, scope.parent.is_some()),
-            provider_order: &order,
-        };
-        let answer = match self.runner.admit_personal_chat(chat).await {
-            Ok(answer) => answer,
-            Err(refusal) => {
-                tracing::warn!(target: "personal", app = harness, code = %refusal.code,
-                    reason = %refusal.message, "a person's chat could not be admitted");
-                if !upsert.is_empty() {
-                    state.owner.needs_sync();
-                    state.owner.retry_sync(&self.db).await;
-                }
-                return Err(scopes::unavailable());
-            }
-        };
-        // Only finished admissions belong in the next control connection's full sync.
-        // An interrupted open uses a higher epoch when the app tries it again.
-        if !upsert.is_empty() {
-            if let Err(error) = self.save_scopes(
-                harness,
-                &upsert,
-                &scope,
-                &request,
-                file.as_ref(),
-                temporary,
-                now,
-            ) {
-                state.owner.needs_sync();
-                return Err(error);
-            }
-        }
-        tasks::remember_chat(self, &profile.profile_id, &scope)?;
-        self.touch(&session, now)?;
-        let routes = state.routes.entry(session).or_default();
-        let weak = Arc::downgrade(route);
-        routes.retain(|route| route.strong_count() > 0);
-        if !routes.iter().any(|route| route.ptr_eq(&weak)) {
-            routes.push(weak);
-        }
-        route_state.opened.insert(
-            native.clone(),
-            Opened {
-                scope_epoch: scope.epoch,
-                request,
-                answer: answer.clone(),
-            },
-        );
-        Ok(answer)
-    }
-
     async fn close_one(
         &self,
         route: &Arc<AppRoute>,
-        route_state: &mut RouteState,
+        profile: &Profile,
         id: &str,
+        reported: bool,
     ) -> Result<(), Refusal> {
-        let Some(attached) = &route_state.attached else {
-            return Ok(());
-        };
-        if route_state.opened.remove(id).is_none() {
-            return Ok(());
+        let session = session(profile, id);
+        let _chat = self.chat_locks.lock(&session).await;
+        {
+            let mut route_state = route.state.lock().await;
+            if !route_state.opened.contains_key(id) {
+                return if reported {
+                    Err(admission::missing())
+                } else {
+                    Ok(())
+                };
+            }
+            if reported && route.harness == "pi" {
+                super::notices::db::window_closed(&self.db, &session, &route.process)?;
+            }
+            route_state.opened.remove(id);
         }
-        let session = session(&attached.profile, id);
-        let mut state = self.state.lock().await;
-        let others = if let Some(routes) = state.routes.get_mut(&session) {
-            routes.retain(|other| {
-                other
-                    .upgrade()
-                    .is_some_and(|other| !Arc::ptr_eq(route, &other) && other.live())
-            });
-            !routes.is_empty()
-        } else {
-            false
+        let others = {
+            let mut state = self.state.lock().await;
+            if let Some(routes) = state.routes.get_mut(&session) {
+                routes.retain(|other| {
+                    other
+                        .upgrade()
+                        .is_some_and(|other| !Arc::ptr_eq(route, &other) && other.live())
+                });
+                if routes.is_empty() {
+                    state.routes.remove(&session);
+                    false
+                } else {
+                    true
+                }
+            } else {
+                false
+            }
         };
         if !others {
-            state.routes.remove(&session);
             self.person.closed(&session);
             self.runner.person_message_taken(&session);
             // The runner sees a turn that nobody goes on with any more, and ends it.
-            let (runner, harness) = (self.runner.clone(), attached.profile.app.harness());
+            let (runner, harness) = (self.runner.clone(), profile.app.harness());
             let reference = crate::runner::route_session_ref(harness, &session);
             let stopping = self
                 .tools
@@ -808,10 +654,14 @@ impl Apps {
 
     pub(crate) async fn close_route(&self, route: Arc<AppRoute>) {
         self.tasks.changed();
-        let mut state = route.state.lock().await;
+        let state = route.state.lock().await;
+        let Some(profile) = state.attached.as_ref().map(|attach| attach.profile.clone()) else {
+            return;
+        };
         let open: Vec<_> = state.opened.keys().cloned().collect();
+        drop(state);
         for id in open {
-            let _ = self.close_one(&route, &mut state, &id).await;
+            let _ = self.close_one(&route, &profile, &id, false).await;
         }
         self.notices_changed();
     }
@@ -837,39 +687,38 @@ impl Apps {
         let workdir = folder.to_str().ok_or_else(scopes::unavailable)?.to_owned();
         let mut scope = Scope::catalog(self.epoch()?, workdir, project_id);
         scope.magic_context = carries;
-        let mut state = self.state.lock().await;
-        state.owner.connected(connection, &self.db).await?;
-        state.owner.apply(std::slice::from_ref(&scope), &[]).await?;
+        let mut owner = self.owner.lock().await;
+        owner.ensure_current(connection, &self.db).await?;
+        owner.apply(std::slice::from_ref(&scope), &[]).await?;
         Ok(scope)
     }
 
     pub(super) async fn end_catalog_scope(&self, scope: &Scope) -> Result<(), Refusal> {
-        let mut state = self.state.lock().await;
-        let result = state.owner.apply(&[], std::slice::from_ref(scope)).await;
+        let mut owner = self.owner.lock().await;
+        let result = owner.apply(&[], std::slice::from_ref(scope)).await;
         if result.is_err() {
-            state.owner.retry_sync(&self.db).await;
+            owner.retry_sync(&self.db).await;
         }
         result
     }
 
     async fn change(
         &self,
-        route_state: &mut RouteState,
+        route: &AppRoute,
+        profile: &Profile,
         native: &str,
         change: &Value,
     ) -> Result<Option<String>, Refusal> {
         // Deletions include chats the app never opened in this window. A chat imported
         // directly into Magic Context can have no local runner record at all.
-        if change["deleted"] != true && !route_state.opened.contains_key(native) {
+        let session = session(profile, native);
+        let _chat = self.chat_locks.lock(&session).await;
+        if change["deleted"] != true && !route.state.lock().await.opened.contains_key(native) {
             return Err(admission::missing());
         }
-        let profile = &route_state.attached.as_ref().expect("admitted app").profile;
-        let session = session(profile, native);
-        let mut state = self.state.lock().await;
         if change["deleted"] == true {
-            self.erase(&mut state, profile, native, &session, true)
-                .await?;
-            route_state.opened.remove(native);
+            self.erase(profile, native, &session, true).await?;
+            route.state.lock().await.opened.remove(native);
             Ok(None)
         } else if let Some(id) = change["undone_to"]
             .as_str()
@@ -888,7 +737,6 @@ impl Apps {
 
     async fn erase(
         &self,
-        state: &mut Chats,
         profile: &Profile,
         native: &str,
         session: &str,
@@ -897,15 +745,16 @@ impl Apps {
         views::remove(&self.root, profile, native).map_err(|_| scopes::unavailable())?;
         let harness = profile.app.harness();
         let reference = crate::runner::route_session_ref(harness, session);
-        // A list cannot seal between the removal of its index and the deletion report.
-        let _listing = self.runner.lock_personal_listing(&reference).await;
         if let Some(tools) = self.tools.close(harness, session) {
             tools
                 .cancel_personal_chat(reference.clone(), session.to_owned())
                 .await;
         }
+        // A chat listing cannot finish between removing its index and recording the deletion.
+        let listing = self.runner.lock_personal_listing(&reference).await;
         self.runner.erase_personal_chat(harness, session).await?;
         self.clear_chat_list_files(&reference);
+        let mut owner = self.owner.lock().await;
         let scopes = self.branch(session)?;
         self.end_scopes(&scopes)?;
         self.db
@@ -923,14 +772,15 @@ impl Apps {
                 Ok(())
             })
             .map_err(|_| scopes::unavailable())?;
+        drop(listing);
         if reported {
             self.housekeeping_wake(profile.app).notify_one();
         }
         self.tasks.erased(session);
-        state.routes.remove(session);
+        self.state.lock().await.routes.remove(session);
         self.person.closed(session);
         if !scopes.is_empty() {
-            state.owner.apply(&[], &scopes).await?;
+            owner.apply(&[], &scopes).await?;
         }
         Ok(())
     }
@@ -1175,21 +1025,31 @@ impl Apps {
         finished
     }
 
-    async fn expire(
-        &self,
-        state: &mut Chats,
-        now: u64,
-        finished: &BTreeSet<String>,
-    ) -> Result<(), Refusal> {
+    async fn expire(&self, now: u64, finished: &BTreeSet<String>) -> Result<(), Refusal> {
         let live = self.live()?;
         let candidates = self.due(&live, Some(finished), now)?;
-        if candidates.is_empty() {
+        // A sweep must not interrupt an opening or make unrelated chats wait for it.
+        let guards: Vec<_> = candidates
+            .into_iter()
+            .filter_map(|chat| {
+                self.chat_locks
+                    .try_lock(chat)
+                    .map(|guard| (chat.to_owned(), guard))
+            })
+            .collect();
+        if guards.is_empty() {
             return Ok(());
         }
+        let allowed = guards.iter().map(|(chat, _)| chat.clone()).collect();
+        let live = self.live()?;
+        let candidates = self.due(&live, Some(&allowed), now)?;
         let ended: Vec<_> = live
             .iter()
             .filter(|chat| candidates.contains(chat.scope.session.as_str()))
             .collect();
+        if ended.is_empty() {
+            return Ok(());
+        }
         for chat in &ended {
             if chat.temporary {
                 let reference =
@@ -1205,6 +1065,7 @@ impl Apps {
             .iter()
             .map(|chat| chat.scope.clone())
             .collect::<Vec<_>>();
+        let mut owner = self.owner.lock().await;
         self.end_scopes(&scopes)?;
         self.db
             .with_conn_fenced(|tx| {
@@ -1222,7 +1083,7 @@ impl Apps {
         for chat in ended.iter().filter(|chat| chat.temporary) {
             self.tasks.erased(&chat.scope.session);
         }
-        state.owner.apply(&[], &scopes).await
+        owner.apply(&[], &scopes).await
     }
 
     pub(super) fn start_tasks(&self) -> Result<(), Refusal> {
@@ -1242,11 +1103,9 @@ impl Apps {
                 _ = interval.tick() => {}
                 () = self.closed.notified() => {}
             }
-            // Agent Foundational Toolkit is asked without the lock: opening a chat needs it.
             let finished = self.finished(&mut waiting, crate::now().0).await;
-            let mut state = self.state.lock().await;
-            let _ = self.expire(&mut state, crate::now().0, &finished).await;
-            state.owner.retry_sync(&self.db).await;
+            let _ = self.expire(crate::now().0, &finished).await;
+            self.owner.lock().await.retry_sync(&self.db).await;
         }
     }
 }

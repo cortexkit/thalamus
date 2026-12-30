@@ -7,7 +7,7 @@ use std::sync::{Arc, Weak};
 /// larger. A plugin answer travels to the holder as one line, base64 over JSON-escaped
 /// texts, so at most about 2.7 times this; the holder closes the module's connection on a
 /// line over 16 MiB (`thalamus_holder::protocol::MAX_LINE`).
-pub(super) const ROWS_PAGE_BYTES: usize = 4 << 20;
+pub(super) const ROWS_PAGE_BYTES: usize = crate::runner::person_store::KEPT_PAGE_BYTES;
 
 /// One page of the rows kept below a compaction marker, as `page` asks for it:
 /// `{from, set?}`. The answer holds the texts from row `from` on, up to

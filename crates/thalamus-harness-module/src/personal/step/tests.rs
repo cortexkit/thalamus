@@ -498,6 +498,67 @@ async fn the_app_gets_a_marker_with_the_whole_summary_and_then_the_messages_behi
 }
 
 #[tokio::test]
+async fn personal_rows_hydrate_only_the_requested_page_and_one_lookahead() {
+    let f = Fixture::new().await;
+    // Keep the database live across pages, as it is when the OpenCode plugin reads them.
+    f.app.execute_batch("PRAGMA journal_mode=WAL").unwrap();
+    let large = "x".repeat(1 << 20);
+    for i in 0..10 {
+        f.user(&format!("row-{i}"), &large);
+    }
+    f.row("marker", "compaction", compacted(Value::Null));
+    let Store::OpenCode(chat) = &f.asked.live.store else {
+        unreachable!()
+    };
+    let read = |marker: &str, page: Value| {
+        f.asked.clone().answer(
+            "/own/rows",
+            json!({"marker":marker,"session_id":"ses_1","page":page}),
+        )
+    };
+    let mut page = json!({"from":0});
+    let mut read_ids = Vec::new();
+    let mut pages = 0;
+    loop {
+        let before = chat.hydrations_for_test();
+        let answer = read("marker", page).await.unwrap();
+        let texts = answer["row_texts"]
+            .as_array()
+            .unwrap_or_else(|| panic!("page {pages} had no rows: {answer}"));
+        assert!(
+            chat.hydrations_for_test() - before <= texts.len() + 1,
+            "page {pages} hydrated rows outside its byte budget"
+        );
+        for text in texts {
+            let row: Value = serde_json::from_str(text.as_str().unwrap()).unwrap();
+            read_ids.push(row["id"].as_str().unwrap().to_owned());
+        }
+        pages += 1;
+        let Some(next) = answer["next"].as_u64() else {
+            break;
+        };
+        assert_eq!(next as usize, read_ids.len());
+        page = json!({"from":next,"set":answer["set"]});
+        if pages == 1 {
+            let before = chat.hydrations_for_test();
+            assert_eq!(
+                read("row-9", page.clone()).await.unwrap()["refused"],
+                "rows_changed"
+            );
+            assert_eq!(chat.hydrations_for_test(), before);
+            f.app
+                .execute("INSERT INTO event_sequence VALUES('another-chat',1)", [])
+                .unwrap();
+        }
+    }
+    assert_eq!(pages, 4);
+    assert_eq!(
+        read_ids,
+        (0..10).map(|i| format!("row-{i}")).collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
 async fn an_app_that_stops_waiting_finds_the_answer_at_its_next_request() {
     let f = Fixture::new().await;
     f.managed();
