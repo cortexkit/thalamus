@@ -92,6 +92,10 @@ impl Host for Person {
         self.chat(&session.0).is_some_and(|live| live.compacts())
     }
 
+    fn waits_for_a_person(&self, session: &SessionId) -> bool {
+        self.chat(&session.0).is_none()
+    }
+
     fn unavailable_cause(&self, _: &str, _: &SessionId) -> Option<&'static str> {
         Some(AWAY)
     }

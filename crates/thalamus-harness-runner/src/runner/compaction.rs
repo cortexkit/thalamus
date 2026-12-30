@@ -1859,7 +1859,10 @@ impl Runner {
         }
         // A session whose host isn't running has no transcript to read: its notice
         // waits, stored, for the session's next write.
-        if session.host.is_none() {
+        let Some(handle) = &session.host else {
+            return Ok(After::Idle);
+        };
+        if self.host_for(&session)?.waits_for_a_person(&handle.id) {
             return Ok(After::Idle);
         }
         let Some(mut facts) = self.compaction_facts(&session).await? else {

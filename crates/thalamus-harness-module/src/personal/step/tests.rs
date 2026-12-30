@@ -302,6 +302,38 @@ async fn without_magic_context_the_app_keeps_its_history() {
     assert_eq!(f.indexed(), ["msg_1"]);
 }
 
+/// The model's limits are known only while the app is open, so a notice can't be written.
+#[tokio::test]
+async fn a_closed_chats_notice_waits_until_the_person_opens_it_again() {
+    let mut f = Fixture::new().await;
+    f.managed();
+    f.user("msg_1", "Hello.");
+    f.step("msg_1", json!({})).await.unwrap();
+    f.reply("msg_2", "Hi.");
+    f.user("msg_3", "And now?");
+    f.step("msg_3", json!({})).await.unwrap();
+    f.notice().await;
+    let told = f.mc.calls_to("compaction.notice").len();
+
+    let (runner, reference) = (f.opened.runner.clone(), f.asked.reference.clone());
+    f.opened.apps.person.closed(SESSION);
+    runner.compaction_wrote(&reference);
+    runner.drain_compaction_notices(&reference).await;
+    assert_eq!(f.mc.calls_to("compaction.notice").len(), told);
+
+    let database = f._home.path().join("opencode.db");
+    let store = || {
+        let store = OpenCodeStore::open(&database)?.chat("ses_1");
+        Ok(Live::new(Store::OpenCode(store)))
+    };
+    f.chat.asked = f.opened.apps.asked(SESSION, reference, store).unwrap();
+    f.reply("msg_4", "Now this.");
+    f.user("msg_5", "Thanks.");
+    f.step("msg_5", json!({})).await.unwrap();
+    f.notice().await;
+    assert!(f.mc.calls_to("compaction.notice").len() > told);
+}
+
 #[tokio::test]
 async fn a_request_gets_a_numbered_plan_and_the_next_one_only_what_it_appends() {
     let f = Fixture::new().await;

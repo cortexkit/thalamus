@@ -1044,6 +1044,11 @@ pub trait Host: std::any::Any + Send + Sync {
     fn compacts_by_itself(&self, _session: &SessionId) -> bool {
         false
     }
+    /// Whether nothing runs session `session` until a person opens it again, in an app of
+    /// theirs. This module opens the sessions of its own hosts whenever it needs them.
+    fn waits_for_a_person(&self, _session: &SessionId) -> bool {
+        false
+    }
     /// Whether this host renders each step from a compaction view's render plan, so a
     /// session whose plan names a compaction provider can run on it
     /// (`cortexkit-role-compaction`).
