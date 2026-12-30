@@ -22,6 +22,7 @@ import type { HostPlan, PlanInsert } from "../wire.ts";
 import { createPatience } from "./patience.ts";
 import type { Waits } from "./patience.ts";
 import type { SavedView, SavedViews } from "./saved.ts";
+import { neverSent } from "./wire.ts";
 import type { OwnCall, OwnOpened, OwnRenderedBody, OwnStep, OwnStepBody } from "./wire.ts";
 import { asRecord, DISPLAY } from "./rows/shared.ts";
 
@@ -74,7 +75,9 @@ export type OwnOptions = {
 // undefined until the module said something, and again after it told that something changed.
 // `told` says that `guidance` is the module's word and not only what was kept.
 // `head` are the messages that go in front of a history that Pi keeps.
+// While `away` is true, the chat has Pi's own tools (./tools.ts).
 type Chat = {
+  away?: boolean;
   history: "app" | "view" | undefined; guidance: string | undefined; told: boolean; head: readonly PlanInsert[];
   joiner: ReturnType<typeof createJoiner>; marker: ReturnType<typeof createMarker>;
 };
@@ -101,9 +104,10 @@ export function createOwnChats({ call, open, saved, helpers, clean = libraryClea
 
   // Asks the module about a request. No answer and a refusal are the same for the person:
   // the request goes out without the module.
-  async function ask(body: Omit<OwnStepBody, "wait_ms">, first: boolean): Promise<Exclude<OwnStep, { refused: string }> | undefined> {
+  async function ask(chat: Chat, body: Omit<OwnStepBody, "wait_ms">): Promise<Exclude<OwnStep, { refused: string }> | undefined> {
     try {
-      const step = await patience.ask(first ? "first" : "step", (ms) => call("/own/step", { ...body, wait_ms: ms }, ms));
+      const step = await patience.ask(chat.history === undefined ? "first" : "step", (ms) => call("/own/step", { ...body, wait_ms: ms }, ms));
+      chat.away = false;
       if ("refused" in step) {
         onError(Object.assign(new Error(step.message ?? step.refused), { code: step.refused }));
         return undefined;
@@ -142,7 +146,7 @@ export function createOwnChats({ call, open, saved, helpers, clean = libraryClea
 
     // Pi keeps its own history here, so the module is asked once for each prompt, to hear
     // whether that changed.
-    if (chat.history === "app" && event.messages.at(-1)?.role === "toolResult") return own();
+    if (chat.history === "app" && !chat.away && event.messages.at(-1)?.role === "toolResult") return own();
 
     let prepared: Prepared | { not: string };
     try {
@@ -157,7 +161,7 @@ export function createOwnChats({ call, open, saved, helpers, clean = libraryClea
     const fresh = "not" in prepared ? [] : prepared.fresh.map((row) => (row.entry.type === "message" ? row.entry.message : row.entry));
     const decided = asks.decide(session, fresh, !("not" in prepared), selection);
     report.asked = decided.must === undefined ? { bytes: decided.bytes } : { must: decided.must, bytes: decided.bytes };
-    if (chat.history === "view" && decided.must === undefined && !("not" in prepared) && asks.acts(session)) {
+    if (chat.history === "view" && !chat.away && decided.must === undefined && !("not" in prepared) && asks.acts(session)) {
       const messages = await joined(chat, prepared);
       asks.sent(session, decided, undefined, selection);
       return done("joined", prepared.kept.version, messages);
@@ -182,7 +186,7 @@ export function createOwnChats({ call, open, saved, helpers, clean = libraryClea
       if (leaf !== undefined) body.leaf = leaf;
       if (held !== undefined) body.held = held;
       const asked = now();
-      const step = await ask(body, chat.history === undefined);
+      const step = await ask(chat, body);
       report.wait_ms += now() - asked;
       if (step === undefined) break;
       report.request = body.request;
@@ -293,19 +297,22 @@ export function createOwnChats({ call, open, saved, helpers, clean = libraryClea
     context,
     // The system text of a run: Pi's own, then the guidance for CortexKit's tools. Pi sets
     // it once for each prompt, ahead of the chat's first request, so opening the chat tells
-    // it. A Pi that was started again while CortexKit is away takes it from the last view:
-    // another system text would cost the chat its prompt cache.
+    // it. A chat with Pi's own tools goes without the guidance, because it explains ours.
     async guided(session: string, systemPrompt: string): Promise<string> {
       const chat = await chatOf(session);
-      if (!chat.told) {
+      if (!chat.told || chat.away) {
         try {
           tell(chat, (await patience.ask("first", (ms) => open(session, ms))).guidance);
+          chat.away = false;
         } catch (error) {
           onError(error);
+          // Later in a chat only a call decides that (`left`): other tools cost a new prompt
+          // cache, and CortexKit is away for a moment at each update, too.
+          if (neverSent(error) || String(codeOf(error)).startsWith("personal_")) chat.away = true;
           chat.guidance ??= (await saved.read(session).catch(() => undefined))?.guidance;
         }
       }
-      return chat.guidance === undefined ? systemPrompt : `${systemPrompt}\n\n${chat.guidance}`;
+      return chat.guidance === undefined || chat.away ? systemPrompt : `${systemPrompt}\n\n${chat.guidance}`;
     },
     // The end of a turn, where Pi appends the compaction entry that the module waits for.
     async boundary(event: BoundaryEvent, manager: Asker["sessionManager"]): Promise<BoundaryResult | undefined> {
@@ -343,6 +350,14 @@ export function createOwnChats({ call, open, saved, helpers, clean = libraryClea
       const chat = chats.get(session);
       if (chat?.history === "app") chat.history = undefined;
       asks.toolSettled(session, "module");
+    },
+    // Whether the chat's requests can offer CortexKit's tools. A chat without them asks at each
+    // request, so it has them again soon after CortexKit answers.
+    runs: (session: string) => chats.get(session)?.away !== true,
+    // A call of the chat found no CortexKit.
+    left(session: string) {
+      const chat = chats.get(session);
+      if (chat) chat.away = true;
     },
     // A call of a CortexKit tool settled, and its answer said what waits, if anything.
     toolSettled: (session: string, waits: string | undefined) => asks.toolSettled(session, waits),

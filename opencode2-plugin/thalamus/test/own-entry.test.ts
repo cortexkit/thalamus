@@ -21,7 +21,7 @@ const TOOLS = [{ name: "search", description: "Finds code", input_schema: { type
 type Listed = { id?: string; source: { type: string; target?: string }; state: { status: string } };
 
 // A person's OpenCode with one project folder.
-async function app({ plugins = [] as Listed[], env = {} as NodeJS.ProcessEnv, sessions = {} as Record<string, object | null>, answer = (() => ({})) as (method: string, params: any) => unknown, away = false, hooked = true } = {}) {
+async function app({ plugins = [] as Listed[], env = {} as NodeJS.ProcessEnv, sessions = {} as Record<string, object | null>, answer = (() => ({})) as (method: string, params: any) => unknown, away = (): boolean => false, hooked = true, apps = [] as string[] } = {}) {
   const home = await mkdtemp(join(tmpdir(), "own-entry-"));
   const hooks = new Map<string, (event: any) => Promise<void>>();
   const offered = new Set<string>();
@@ -57,7 +57,7 @@ async function app({ plugins = [] as Listed[], env = {} as NodeJS.ProcessEnv, se
       },
     },
     tool: { transform: async (callback: (editor: unknown) => void) => {
-      callback({ get: () => undefined, remove: (name: string) => offered.delete(name), add: (tool: { name: string; execute: (input: unknown, context: unknown) => Promise<unknown> }) => { offered.add(tool.name); tools.set(tool.name, tool); } });
+      callback({ get: (name: string) => apps.includes(name) ? { id: name, name, options: {} } : undefined, remove: (name: string) => offered.delete(name), add: (tool: { name: string; execute: (input: unknown, context: unknown) => Promise<unknown> }) => { offered.add(tool.name); tools.set(tool.name, tool); } });
       return { dispose: async () => offered.clear() };
     } },
     // The person's rules allow everything but one kind of command.
@@ -76,9 +76,9 @@ async function app({ plugins = [] as Listed[], env = {} as NodeJS.ProcessEnv, se
   const stop = await setupOwn(ctx, {
     env: { XDG_DATA_HOME: home, ...env },
     dial: () => async (asked): Promise<Route> => {
-      if (away) throw Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" });
+      if (away()) throw Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" });
       ask = asked;
-      return { live: true, close() {}, async request(method, params) { sent.push({ method, params }); return answer(method, params); } };
+      return { get live() { return !away(); }, close() {}, async request(method, params) { sent.push({ method, params }); return answer(method, params); } };
     },
   });
   const request = async (session = "ses_1", tools: Record<string, object> = {}) => {
@@ -127,7 +127,7 @@ test("a chat gets the tools and the guidance, and the module hears which app thi
 });
 
 test("without CortexKit OpenCode starts, and a request goes out as OpenCode built it", async () => {
-  const own = await app({ away: true });
+  const own = await app({ away: () => true });
   assert.deepEqual([...own.offered], []);
   const { system, messages } = await own.request();
   const { hints } = await own.words();
@@ -185,6 +185,37 @@ test("a tool of one kind of chat is taken out of the other kind's requests", asy
   const offered = async (session: string) => Object.keys((await own.request(session, { search: {}, keep: {}, shell: {}, theirs: {} })).tools);
   assert.deepEqual(await offered("ses_1"), ["search", "shell", "theirs"]);
   assert.deepEqual(await offered("ses_part"), ["search", "keep", "theirs"]);
+});
+
+test("while CortexKit isn't running, a chat works with OpenCode's own tools", async () => {
+  const home = await mkdtemp(join(tmpdir(), "own-away-"));
+  const kept = await keptTools(dataFolder({ XDG_DATA_HOME: home }), "opencode2", "/work/project");
+  await kept.write([...TOOLS, { name: "bash", stands_in: "shell", input_schema: { type: "object", properties: {} } }]);
+  let stopped = true;
+  const own = await app({ away: () => stopped, answer: serve, env: { XDG_DATA_HOME: home }, apps: ["shell"] });
+  const request = async (denied = false) => {
+    const { tools, system } = await own.request("ses_1", { search: { of: "ours" }, ...(denied ? {} : { shell: { of: "ours" } }), opencode_shell: { of: "the app" }, theirs: { of: "another" } });
+    return { tools, guided: system.length > 1 };
+  };
+  const apps = { tools: { shell: { of: "the app" }, theirs: { of: "another" } }, guided: false };
+  const ours = { tools: { search: { of: "ours" }, shell: { of: "ours" }, theirs: { of: "another" } }, guided: true };
+  assert.deepEqual(await request(), apps, "the app was started without CortexKit");
+  assert.deepEqual((await request(true)).tools, { theirs: { of: "another" } }, "OpenCode took the tool out for this agent");
+  // The link tries again a second after an attempt that failed.
+  const again = () => new Promise((resolve) => setTimeout(resolve, 1_050));
+  stopped = false;
+  await again();
+  assert.deepEqual(await request(), ours);
+  stopped = true;
+  // The service is away for a moment at each update, and other tools cost a new prompt cache.
+  assert.deepEqual(await request(), ours);
+  const call = own.tools.get("shell")!.execute({}, { sessionID: "ses_1", messageID: "msg_1", id: "call_1", agent: "build", signal: new AbortController().signal });
+  await assert.rejects(call, /CortexKit isn't running/);
+  assert.deepEqual(await request(), apps, "a call found no CortexKit");
+  stopped = false;
+  await again();
+  assert.deepEqual(await request(), ours);
+  await own.stop!();
 });
 
 test("in a process of a Fonso nothing is registered", async () => {

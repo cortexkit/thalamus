@@ -5,6 +5,9 @@
 // when a chat opens. It comes from the last answer of the module, kept on disk, which
 // also makes it independent of whether CortexKit runs at that moment. A newer answer replaces
 // the file and counts from the next start.
+//
+// A person must be able to work without CortexKit. So a chat that finds it stopped gets Pi's own
+// tools until it answers again, which is worth a new prompt cache.
 import { argumentCheck, loadPiSchema } from "../head/arguments.ts";
 import type { PiSchema } from "../head/arguments.ts";
 import type { PiToolResult } from "../head/tools.ts";
@@ -22,7 +25,7 @@ const STANDS_IN: Readonly<Record<string, string>> = Object.freeze({ read: "read"
 // How long asking for the tools may take. Only a start without a kept set waits for it.
 const TOOLS_MS = 10_000;
 
-const AWAY = "CortexKit isn't running, so this tool can't work right now. Nothing was done.";
+const AWAY = "CortexKit isn't running, so nothing was done. From the next step on you have Pi's own tools: call the one you need, with the input that it asks for.";
 
 // Where the tools are kept between two starts.
 export type KeptTools = { read(): Promise<OwnTool[] | undefined>; write(tools: readonly OwnTool[]): Promise<void> };
@@ -32,6 +35,10 @@ export type OwnToolsOptions = {
   kept: KeptTools;
   // A call settled, and its answer said what waits for the next request, if anything.
   settled?: (session: string, waits: string | undefined) => void;
+  // A call waited in vain for a CortexKit that isn't running.
+  away?: (session: string) => void;
+  // The tools that Pi has by itself, by their names.
+  pis?: () => Readonly<Record<string, ToolDefinition>>;
   loadSchema?: () => Promise<PiSchema>;
   // This process has fewer tools than it should have, until it is started again.
   incomplete?: () => void;
@@ -50,7 +57,29 @@ function structured(value: unknown, content: PiToolResult["content"]) {
   return image === undefined ? undefined : { ...record, data: image.data } as PiToolResult["structuredContent"];
 }
 
-export function createOwnTools({ call, kept, settled = () => {}, incomplete = () => {}, outdated = () => {}, loadSchema = loadPiSchema, now = () => performance.now(), onError = () => {} }: OwnToolsOptions) {
+export function createOwnTools({ call, kept, settled = () => {}, away = () => {}, pis = () => ({}), incomplete = () => {}, outdated = () => {}, loadSchema = loadPiSchema, now = () => performance.now(), onError = () => {} }: OwnToolsOptions) {
+  const ours: ToolDefinition[] = [];
+  let running = true;
+  // Our active tools that Pi has no counterpart for, while Pi's own ones stand in.
+  let hidden: string[] = [];
+
+  // Gives the chat the tools that work now: ours, or Pi's own ones while CortexKit isn't running.
+  // A change counts from the chat's next request.
+  function offer(pi: Pick<ExtensionAPI, "registerTool" | "getActiveTools" | "setActiveTools">, runs: boolean): void {
+    if (runs === running || ours.length === 0) return;
+    running = runs;
+    if (runs) {
+      for (const tool of ours) pi.registerTool(tool);
+      pi.setActiveTools([...new Set([...pi.getActiveTools(), ...hidden])]);
+      return;
+    }
+    const own = pis();
+    const active = pi.getActiveTools();
+    hidden = ours.map(({ name }) => name).filter((name) => own[name] === undefined && active.includes(name));
+    for (const { name } of ours) if (own[name] !== undefined) pi.registerTool(own[name]);
+    pi.setActiveTools(active.filter((name) => !hidden.includes(name)));
+  }
+
   // Offers the tools and answers their names. Pi waits for this before it takes a prompt.
   async function start(pi: Pick<ExtensionAPI, "registerTool">): Promise<string[]> {
     const known = await kept.read().catch((error) => { onError(error); return undefined; });
@@ -83,14 +112,16 @@ export function createOwnTools({ call, kept, settled = () => {}, incomplete = ()
       // version doesn't know.
       if (name === undefined) continue;
       const input = parameters(tool);
-      pi.registerTool({
+      const definition: ToolDefinition = {
         name, label: name, description: tool.description ?? "",
         parameters: input as ToolDefinition["parameters"],
         ...(schema === undefined ? {} : { prepareArguments: argumentCheck(name, input, () => schema) as ToolDefinition["prepareArguments"] }),
         ...(tool.output_schema === undefined ? {} : { outputSchema: tool.output_schema as ToolDefinition["outputSchema"] }),
         ...toolRow(name),
         execute: (id, params, signal, _onUpdate, ctx) => execute(tool, id, params, signal, ctx),
-      });
+      };
+      pi.registerTool(definition);
+      ours.push(definition);
       offered.push(name);
     }
     return offered;
@@ -109,7 +140,10 @@ export function createOwnTools({ call, kept, settled = () => {}, incomplete = ()
         withdraw: () => dialog?.abort(),
       });
       if (typeof reply === "object") waits = typeof reply.step_asks === "string" ? reply.step_asks : undefined;
-      if (reply === "away") throw Object.assign(new Error(AWAY), { code: "cortexkit_away" });
+      if (reply === "away") {
+        away(session);
+        throw Object.assign(new Error(AWAY), { code: "cortexkit_away" });
+      }
       if (reply === "unknown") return piResult(TOOL_OUTCOME_UNKNOWN);
       if (reply.accepted === false) throw failure(reply.reason ?? "tool_refused");
       const result = outcomeResult(reply.result, false, undefined);
@@ -142,5 +176,5 @@ export function createOwnTools({ call, kept, settled = () => {}, incomplete = ()
     }
   }
 
-  return { start };
+  return { start, offer };
 }

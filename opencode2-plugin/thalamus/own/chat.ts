@@ -38,6 +38,7 @@ import { createPatience } from "./patience.ts";
 import type { Waits } from "./patience.ts";
 import type { SavedView, SavedViews } from "./saved.ts";
 import type { PlanInsert } from "../wire.ts";
+import { neverSent } from "./wire.ts";
 import type { OwnCall, OwnRenderedBody, OwnStep, OwnStepBody } from "./wire.ts";
 
 // The system text and the tools of a kept request belong to the app and are taken from the
@@ -73,7 +74,8 @@ export type OwnOptions = {
 // What the module last said about a chat. `history` is undefined until it said something,
 // and again after it told that something changed.
 // `head` are the messages that go in front of a history that the app keeps.
-type Chat = { history: "app" | "view" | undefined; guidance: string | undefined; head: PlanInsert[] };
+// While `away` is true, the chat's requests go out with OpenCode's own tools (./tools.ts).
+type Chat = { history: "app" | "view" | undefined; guidance: string | undefined; head: PlanInsert[]; away?: boolean };
 
 export function createOwnChats({ call, saved, clean = libraryClean, limits = async () => undefined, compacts = async () => false, waits, now = () => performance.now(), onError = () => {} }: OwnOptions) {
   const patience = createPatience(waits, now);
@@ -94,9 +96,11 @@ export function createOwnChats({ call, saved, clean = libraryClean, limits = asy
 
   // Asks the module about a request. No answer and a refusal are the same for the person:
   // the request goes out without the module.
-  async function ask(body: Omit<OwnStepBody, "wait_ms">, first: boolean): Promise<Exclude<OwnStep, { refused: string }> | undefined> {
+  async function ask(chat: Chat, body: Omit<OwnStepBody, "wait_ms">): Promise<Exclude<OwnStep, { refused: string }> | undefined> {
+    const first = chat.history === undefined;
     try {
       const step = await patience.ask(first ? "first" : "step", (ms) => call("/own/step", { ...body, wait_ms: ms }, ms));
+      chat.away = false;
       if ("refused" in step) {
         onError(failure(step.refused, step.message));
         return undefined;
@@ -105,6 +109,9 @@ export function createOwnChats({ call, saved, clean = libraryClean, limits = asy
       return step;
     } catch (error) {
       onError(error);
+      // Later in a chat only a call decides that (`left`): other tools cost a new prompt cache,
+      // and CortexKit is away for a moment at each update, too.
+      if (first && (neverSent(error) || String(codeOf(error)).startsWith("personal_"))) chat.away = true;
       return undefined;
     }
   }
@@ -148,14 +155,14 @@ export function createOwnChats({ call, saved, clean = libraryClean, limits = asy
 
     // The app keeps its own history here, so the module is asked once for each prompt, to
     // hear whether that changed.
-    if (chat.history === "app" && handed.at(-1)?.role === "tool") {
+    if (chat.history === "app" && !chat.away && handed.at(-1)?.role === "tool") {
       lead(event, chat.head);
       guide(event, chat.guidance);
       return done("app");
     }
     const decided: { must: MustAsk | undefined; bytes: number } = asks.decide(session, appended, joinable, selection);
     report.asked = decided.must === undefined ? { bytes: decided.bytes } : { must: decided.must, bytes: decided.bytes };
-    if (chat.history === "view" && decided.must === undefined && joinable && asks.acts(session)) {
+    if (chat.history === "view" && !chat.away && decided.must === undefined && joinable && asks.acts(session)) {
       await join(event, handed, prepared as Prepared);
       asks.sent(session, decided, undefined, selection);
       guide(event, chat.guidance);
@@ -184,7 +191,7 @@ export function createOwnChats({ call, saved, clean = libraryClean, limits = asy
         body.fresh_results = appended.some((message) => message.role === "tool");
       }
       const asked = now();
-      const step = await ask(body, chat.history === undefined);
+      const step = await ask(chat, body);
       report.wait_ms += now() - asked;
       if (step === undefined) break;
       report.request = body.request;
@@ -340,7 +347,8 @@ export function createOwnChats({ call, saved, clean = libraryClean, limits = asy
   }
 
   function guide(event: SessionContext, guidance: string | undefined) {
-    if (guidance !== undefined) event.system = [...event.system, { type: "text", text: guidance }];
+    // It explains tools that the request doesn't have then.
+    if (guidance !== undefined && !chats.get(event.sessionID)?.away) event.system = [...event.system, { type: "text", text: guidance }];
   }
 
   // OpenCode is about to compact the chat. When Magic Context looks after its history, the
@@ -399,6 +407,11 @@ export function createOwnChats({ call, saved, clean = libraryClean, limits = asy
     },
     // Whether the chat made a request in this process.
     knows: (session: string) => chats.has(session),
+    // Whether the chat's next request can offer CortexKit's tools. A chat without them asks at
+    // each request, so it has them again as soon as CortexKit answers.
+    runs: (session: string) => chats.get(session)?.away !== true,
+    // A call of the chat found no CortexKit.
+    left(session: string) { chatOf(session).away = true; },
     // A call of a CortexKit tool settled: the request with its result needn't ask.
     toolSettled: (session: string, waits: string | undefined, call?: string) => asks.toolSettled(session, waits, call),
     // The chat was deleted.

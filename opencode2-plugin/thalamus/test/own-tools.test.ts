@@ -142,7 +142,7 @@ async function setup(version?: string) {
 
 test("a tool with a role takes the app's place, name and permission, and the others stand beside", async () => {
   const { app, run } = await setup();
-  assert.deepEqual([...app.tools.keys()].sort(), ["edit", "patch", "read", "search", "shell", "write"]);
+  assert.deepEqual([...app.tools.keys()].sort(), ["edit", "opencode_read", "opencode_shell", "patch", "read", "search", "shell", "write"]);
   assert.equal(app.tools.get("shell")!.description, "Runs a command.");
   assert.equal(app.tools.get("shell")!.options!.permission, "shell");
   assert.equal(app.tools.get("edit")!.description, "the app's");
@@ -281,7 +281,7 @@ test("a call survives a restart of the module, and says so when CortexKit isn't 
   app.open[0]!.settle();
   assert.deepEqual(await running, { content: [{ type: "text", text: "ran" }] });
   module.fails = Array.from({ length: 50 }, () => unsent("away"));
-  await assert.rejects(run(), /CortexKit isn't running.*Nothing was done/);
+  await assert.rejects(run(), /CortexKit isn't running, so nothing was done.*OpenCode's own tools/);
 });
 
 test("a place outside the project asks only when a rule of the person's says so", async () => {

@@ -1,18 +1,19 @@
 // The entry of the extension in a person's own Pi (own/index.ts), run by Pi's own session with
 // the stand-in model that comes with Pi. The module is played by the test.
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, realpath } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall } from "@earendil-works/pi-ai";
+import * as piPackage from "@earendil-works/pi-coding-agent";
 import {
   createAgentSession, DefaultResourceLoader, sessionEntryToContextMessages, SessionManager, SettingsManager, VERSION as PI_VERSION,
 } from "@earendil-works/pi-coding-agent";
 import { loadPiSchema } from "../head/arguments.ts";
 import type { ExtensionAPI } from "../host.ts";
-import { setupOwn } from "../own/index.ts";
+import { pisTools, setupOwn } from "../own/index.ts";
 import type { Asked, Route } from "../own/link.ts";
 import { storeOf } from "../own/store.ts";
 import { VERSION } from "../own/version.ts";
@@ -61,11 +62,11 @@ async function start({ home, manager: open = (cwd, dir) => SessionManager.create
       (pi.registerProvider as (provider: typeof faux.provider) => void)(faux.provider);
       setupOwn(pi, {
         env: { XDG_DATA_HOME: join(home, "data"), ...env }, loadSchema: () => loadPiSchema({ entry: PI_CLI }), waits: { first: 200, step: 200, silent: 50, marker: 200 },
-        pi: async () => ({ version: PI_VERSION, agentDir, toMessages: sessionEntryToContextMessages }),
+        pi: async () => ({ version: PI_VERSION, agentDir, toMessages: sessionEntryToContextMessages, tools: (folder, settings) => pisTools(piPackage as Parameters<typeof pisTools>[0], folder, settings) }),
         dial: () => async (asked): Promise<Route> => {
           if (module.away) throw Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" });
           ask = asked;
-          return { live: true, close() {}, async request(method, params) { sent.push({ method, params }); return answer(method, params); } };
+          return { get live() { return !module.away; }, close() {}, async request(method, params) { sent.push({ method, params }); return answer(method, params); } };
         },
       });
     }],
@@ -154,6 +155,41 @@ test("without CortexKit Pi works by itself, and the person hears that its tools 
   assert.notEqual(pi.requests[0]!.tools.get("read"), "CortexKit reads.");
   assert.equal(pi.said.length, 1);
   assert.match(pi.said[0]!, /missing until you restart Pi/);
+});
+
+test("while CortexKit isn't running, a chat works with Pi's own tools", async () => {
+  const { home, session } = await start();
+  await session.prompt("Hi").catch(() => {});
+  session.dispose();
+  const pi = await start({ home, away: true });
+  pi.module.history = "app";
+  await writeFile(join(pi.cwd, "note.txt"), "the gate code is 7391");
+  const turn = async (text: string) => {
+    const from = pi.requests.length;
+    pi.replies([fauxToolCall("read", { path: "note.txt" })], [fauxToolCall("read", { path: "note.txt" })], "done");
+    await pi.session.prompt(text);
+    await settle();
+    const [first, , last] = pi.requests.slice(from);
+    const results = pi.manager.getBranch().flatMap((entry) => (entry.type === "message" && entry.message.role === "toolResult" ? [JSON.stringify(entry.message.content)] : [])).slice(-2);
+    return { first: first!, last: last!, results };
+  };
+  const alone = await turn("The app was started without CortexKit");
+  assert.ok(alone.results.every((result) => result.includes("7391")), String(alone.results));
+  assert.notEqual(alone.first.tools.get("read"), "CortexKit reads.");
+  assert.ok(!alone.first.tools.has("aft_search") && alone.first.tools.has("bash"));
+  assert.ok(!alone.first.system.includes("Use the tools."));
+  // The link tries again a second after an attempt that failed.
+  const again = () => new Promise((resolve) => setTimeout(resolve, 1_050));
+  pi.module.away = false;
+  await again();
+  const back = await turn("CortexKit runs again");
+  assert.ok(back.results.every((result) => result.includes("read ran")), String(back.results));
+  assert.equal(back.last.tools.get("read"), "CortexKit reads.");
+  pi.module.away = true;
+  const left = await turn("It stops while the chat is open");
+  assert.match(left.results[0]!, /CortexKit isn't running/);
+  assert.match(left.results[1]!, /7391/);
+  assert.deepEqual(pi.errors, []);
 });
 
 test("a set of tools that lacks a slow part is used but not kept for the next start", async () => {

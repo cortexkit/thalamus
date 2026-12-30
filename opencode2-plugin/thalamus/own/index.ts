@@ -95,7 +95,7 @@ export async function setupOwn(ctx: Host, { dial, env = process.env, log = () =>
     limits: modelLimits(ctx), compacts: remembered(60_000, () => compactsByItself(folder, store, env)),
   });
   const questions = createQuestions(ctx);
-  const tools = createOwnTools({ call: link.call, kept: await keptTools(data, "opencode2", folder), questions, settled: chats.toolSettled, onError,
+  const tools = createOwnTools({ call: link.call, kept: await keptTools(data, "opencode2", folder), questions, settled: chats.toolSettled, away: chats.left, onError,
     incomplete: () => say("Some of CortexKit's tools are missing until you restart OpenCode, because CortexKit wasn't ready in time."),
     outdated: (parts) => say(outdatedParts(parts, "OpenCode")) });
   const asking = await createAsking(ctx, folder, onError);
@@ -128,11 +128,16 @@ export async function setupOwn(ctx: Host, { dial, env = process.env, log = () =>
 
   await ctx.session.hook("context", async (event) => {
     if (!await alone()) return;
-    if (tools.differ()) tools.trim(event.tools, await parentOf(event.sessionID) === undefined ? "chat" : "subagent");
-    await chats.context(ctx, event);
+    const kind = tools.differ() && await parentOf(event.sessionID) !== undefined ? "subagent" : "chat";
+    try { await chats.context(ctx, event); }
+    finally { tools.offer(event.tools, kind, chats.runs(event.sessionID)); }
   });
+  // A summary that a model writes goes out with the chat's tools, for the prompt cache's sake.
   await ctx.session.hook("compaction", async (event) => {
-    if (await alone()) await chats.compaction(event);
+    if (!await alone()) return;
+    const kind = tools.differ() && await parentOf(event.sessionID) !== undefined ? "subagent" : "chat";
+    tools.offer(event.tools, kind, chats.runs(event.sessionID));
+    await chats.compaction(event);
   });
   // A message for the running turn goes in after the tools that run now, so one that only waits
   // is asked to end. A queued one comes after the turn anyway.

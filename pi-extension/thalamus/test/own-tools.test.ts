@@ -135,5 +135,5 @@ test("a dialog that nobody waits for any more closes, and its answer goes nowher
 test("the tools stay offered while CortexKit is away, and a call says that nothing was done", async () => {
   const { state, run } = await setup({ kept: TOOLS });
   state.away = true;
-  await assert.rejects(run("bash"), /CortexKit isn't running.*Nothing was done/);
+  await assert.rejects(run("bash"), /CortexKit isn't running, so nothing was done.*Pi's own tools/);
 });
