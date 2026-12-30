@@ -29,7 +29,7 @@ impl ShutdownLink {
         if let Some(rig) = rig {
             drain.set_runner(&rig.fixture.runner);
         }
-        let (mut module, mut daemon) = tokio::io::duplex(8192);
+        let (mut module, daemon) = tokio::io::duplex(8192);
         let (tx, replies) = tokio::sync::mpsc::channel(8);
         let control = tokio::spawn({
             let drain = drain.clone();
