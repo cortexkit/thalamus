@@ -27,6 +27,9 @@ export type ToMessages = (entry: SessionEntry) => AgentMessage[];
 // A message as rendered: one of Pi's, or a copy with its content replaced.
 type Rendered = AgentMessage & { content?: string | ContentBlock[] };
 
+// Takes the numbers the model copied out of a reply, by the rule of a render epoch.
+export type Clean = (text: string, epoch: number) => string;
+
 const prefix = (tag: number) => `\u00a7${tag}\u00a7 `;
 
 // A reply's text as a request shows it: its number, then the text cleaned of the numbers
@@ -34,9 +37,9 @@ const prefix = (tag: number) => `\u00a7${tag}\u00a7 `;
 // them, so any other form ends the cached prefix there; a text the model already started
 // with the right number therefore stays as written unless cleaning removes more than white
 // space. The module has the same rule (`neutral::views::numbered_reply`).
-export function numberedReply(tag: number, written: string, clean: (text: string) => string, epoch: number): string {
+export function numberedReply(tag: number, written: string, clean: Clean, epoch: number): string {
   const number = prefix(tag);
-  const cleaned = clean(written);
+  const cleaned = clean(written, epoch);
   const own = number.trimEnd();
   if (epoch >= RENDER_EPOCH_OWN_BYTES && written.startsWith(own) && written.slice(own.length).trim() === cleaned) return written;
   return number + cleaned;
@@ -55,6 +58,7 @@ const isText = (block: ContentBlock | undefined): block is TextBlock => block?.t
 export const UNRECORDED_RENDER_EPOCH = 1;
 export const RENDER_EPOCH_RESULT_EDITS = 3;
 export const RENDER_EPOCH_OWN_BYTES = 7;
+export const RENDER_EPOCH_SECTION_SIGNS = 8;
 
 // A tool result's content with `instruction` applied: replaced text, kept attachments
 // (image blocks, by their index), then the prefix in front of the result text.
@@ -106,7 +110,7 @@ function renderResult(message: ToolResultMessage, instruction: Instruction, epoc
 // One message's content blocks with each part's instruction applied. Blocks the plan
 // drops are left out; blocks that aren't parts (empty text) stay as they are.
 function renderContent(message: Rendered, instructions: Map<string, Instruction>, dropped: Set<string>,
-  clean: (text: string) => string, epoch: number): Rendered {
+  clean: Clean, epoch: number): Rendered {
   const assistant = message.role === "assistant";
   const render = (block: ContentBlock, instruction: Instruction) => {
     let out: ContentBlock = block;
@@ -152,7 +156,7 @@ function inserted(item: PlanInsert) {
 // this render (the plan's own last number, or the last one given to a newer entry).
 // Throws `plan_stale` when the rows no longer hold what the plan names.
 export function renderWithPlan(rows: readonly Row[], plan: HostPlan,
-  { clean, toMessages, epoch = UNRECORDED_RENDER_EPOCH }: { clean: (text: string) => string; toMessages: ToMessages; epoch?: number }) {
+  { clean, toMessages, epoch = UNRECORDED_RENDER_EPOCH }: { clean: Clean; toMessages: ToMessages; epoch?: number }) {
   const at = new Map(rows.map((row, index) => [row.id, index]));
   const through = plan.through == null ? -1 : at.get(plan.through);
   if (through === undefined) throw stale();

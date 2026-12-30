@@ -579,10 +579,9 @@ impl Runner {
             // The head's requests show the model a number before each message, and a fork's
             // request begins with the head's. The model copies such numbers into its answer.
             if tx.cleans_replies()? {
-                let cleaned = cortexkit_compaction_view::clean::clean_reply(&decided.reply.answer);
-                if cleaned.text != decided.reply.answer {
-                    let answer = cleaned.text.to_string();
-                    ask.written = Some(std::mem::replace(&mut decided.reply.answer, answer));
+                let cleaned = crate::neutral::reply_text::clean(&decided.reply.answer);
+                if cleaned != decided.reply.answer {
+                    ask.written = Some(std::mem::replace(&mut decided.reply.answer, cleaned));
                 }
             }
             ask.answer = Some(decided.reply.clone());

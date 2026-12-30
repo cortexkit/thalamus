@@ -15,7 +15,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-use cortexkit_compaction_view::PLAN_VERSION;
+use crate::neutral::reply_text::PLAN_VERSION;
 use cortexkit_role_compaction::notice::{Conditions, Event};
 use cortexkit_role_compaction::read::Entry;
 use cortexkit_role_compaction::ride::RideRequest;

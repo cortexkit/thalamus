@@ -437,9 +437,7 @@ fn entries_of(messages: &[(String, Value)]) -> Vec<Entry> {
                             let text = block["text"].as_str().unwrap_or_default();
                             PartBody::Text {
                                 text: if role == Role::Assistant {
-                                    cortexkit_compaction_view::clean::clean_reply(text)
-                                        .text
-                                        .into()
+                                    crate::neutral::reply_text::clean(text).into()
                                 } else {
                                     text.into()
                                 },
@@ -543,7 +541,7 @@ fn plan_of(entries: &[Entry], view: &View) -> HostPlan {
     host_plan(
         entries,
         Some(view),
-        cortexkit_compaction_view::PLAN_VERSION,
+        crate::neutral::reply_text::PLAN_VERSION,
         None,
         &unbound(),
         None,

@@ -36,7 +36,7 @@ pub(crate) fn clean_answer(value: &mut Value) -> bool {
         }
         if let Some(Value::String(text)) = part.get_mut("text") {
             let answer = crate::neutral::antigravity::next_turn::without_next_turn(text);
-            let clean = cortexkit_compaction_view::clean::clean_reply(answer).text;
+            let clean = crate::neutral::reply_text::clean(answer);
             if clean != *text {
                 *text = clean;
                 changed = true;

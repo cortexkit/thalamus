@@ -4873,7 +4873,7 @@ mod tests {
         use crate::neutral::views::{
             RENDER_EPOCH, RENDER_EPOCH_CUT_REPLIES, RENDER_EPOCH_EFFORT_MARKERS,
             RENDER_EPOCH_HOST_NOTES, RENDER_EPOCH_OWN_BYTES, RENDER_EPOCH_RESULT_EDITS,
-            UNRECORDED_RENDER_EPOCH,
+            RENDER_EPOCH_SECTION_SIGNS, UNRECORDED_RENDER_EPOCH,
         };
         let render = include_str!("../../../../opencode2-plugin/thalamus/render.ts");
         assert_eq!(
@@ -4900,7 +4900,11 @@ mod tests {
             declared_ms(render, "RENDER_EPOCH_OWN_BYTES"),
             u64::from(RENDER_EPOCH_OWN_BYTES)
         );
-        // A view applied now is served by the plugin's newest rules.
+        assert_eq!(
+            declared_ms(render, "RENDER_EPOCH_SECTION_SIGNS"),
+            u64::from(RENDER_EPOCH_SECTION_SIGNS)
+        );
+        // The epoch after it is only for chats that a later version of the module served.
         assert_eq!(RENDER_EPOCH, RENDER_EPOCH_OWN_BYTES);
     }
 

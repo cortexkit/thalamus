@@ -6,8 +6,8 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::neutral::reply_text::PLAN_VERSION;
 use async_trait::async_trait;
-use cortexkit_compaction_view::PLAN_VERSION;
 use cortexkit_role_compaction::read::Entry;
 use cortexkit_role_compaction::setup::ModelRef;
 use cortexkit_role_compaction::view::{Edit, EditOp, View};

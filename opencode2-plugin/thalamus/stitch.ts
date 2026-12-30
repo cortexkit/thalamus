@@ -27,7 +27,7 @@ import { numberMessage } from "./number.ts";
 import type { OpenCalls } from "./number.ts";
 import type { MediaSummary } from "./media.ts";
 import { renderNumbered } from "./render.ts";
-import type { Message } from "./render.ts";
+import type { Clean, Message } from "./render.ts";
 
 // What the kept messages were rendered under. A request with another one is rendered in
 // full.
@@ -153,7 +153,7 @@ export type Prepared = {
   media: MediaSummary | undefined;
   sentLength: number;
   // The request's messages: the ones already sent, then the appended ones rendered.
-  render(clean: (text: string) => string, appended: Appended): Message[];
+  render(clean: Clean, appended: Appended): Message[];
 };
 
 const same = (a: RenderedUnder, b: RenderedUnder): NotJoined | undefined =>
@@ -317,7 +317,7 @@ export function createStitcher(sessionsKept: number = SESSIONS_KEPT, now: () => 
     // `extra` next: `request`'s own messages, then `extra` numbered by counting on from
     // it and rendered as any appended message is. Nothing kept is changed and nothing is
     // kept for it: a fork is built from this (index.ts `forkBase`).
-    after(request: Sent, extra: readonly Message[]): { head: Head | undefined; render(clean: (text: string) => string, appended: Appended): Message[] } | { not: NotJoined } {
+    after(request: Sent, extra: readonly Message[]): { head: Head | undefined; render(clean: Clean, appended: Appended): Message[] } | { not: NotJoined } {
       const counted = numberTail(request.under, extra, request.next, request.calls);
       if ("not" in counted) return counted;
       return {

@@ -1742,7 +1742,7 @@ fn showable(raw: &str, kind: &str, clean: bool) -> String {
         }
         _ => raw,
     };
-    cortexkit_compaction_view::clean::clean_reply(settled).text
+    crate::neutral::reply_text::clean(settled)
 }
 
 fn message_control(tx: &mut store::Tx<'_>, event: Value) {

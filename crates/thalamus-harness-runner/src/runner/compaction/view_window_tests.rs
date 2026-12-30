@@ -291,7 +291,7 @@ async fn a_pending_undo_view_reopens_its_earlier_cut_for_the_next_model_request(
     let expected = crate::neutral::plan::host_plan(
         &all,
         views.pending.as_ref(),
-        cortexkit_compaction_view::PLAN_VERSION,
+        crate::neutral::reply_text::PLAN_VERSION,
         None,
         &ProviderRules::new(SignedParts::None, EditCost::Suffix),
         None,

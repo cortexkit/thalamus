@@ -283,9 +283,7 @@ fn part(
     let text = |text: &str| {
         (!text.is_empty()).then(|| PartBody::Text {
             text: if role == Role::Assistant {
-                cortexkit_compaction_view::clean::clean_reply(text)
-                    .text
-                    .into()
+                crate::neutral::reply_text::clean(text).into()
             } else {
                 text.into()
             },

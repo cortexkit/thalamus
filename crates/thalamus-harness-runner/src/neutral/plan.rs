@@ -95,7 +95,7 @@ pub fn rendered_tokens_sized(
 ) -> u64 {
     // The plan version only decides which rides render, and the estimate counts each
     // kept part whole, rides included, so any version gives the same estimate.
-    let version = cortexkit_compaction_view::PLAN_VERSION;
+    let version = crate::neutral::reply_text::PLAN_VERSION;
     let Ok(plan) = host_plan(entries, view, version, window, rules, floor)
         .or_else(|_| host_plan(entries, None, version, window, rules, floor))
     else {

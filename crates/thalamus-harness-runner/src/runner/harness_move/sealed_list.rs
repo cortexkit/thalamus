@@ -10,11 +10,11 @@
 //! destination will read, and holds them against the list.
 
 use super::{beside, mapping::Source, spool::Spool, unavailable, Refusal, CLAUDE_CODE};
+use crate::neutral::reply_text::clean;
 use crate::neutral::{self, mapping::map_numbered_rows, Known};
 use crate::runner::closed::Bodies;
 use crate::runner::thinking;
 use crate::runner_snapshot::display::Delivery;
-use cortexkit_compaction_view::clean::clean_reply;
 use cortexkit_role_compaction::move_list::{
     EntryRef, MoveList, MoveRow, SourceAttachment, SourceEntry, SourcePart,
 };
@@ -1039,10 +1039,7 @@ impl OriginPart {
         // was written, and the other without the number.
         let holds = |text: &str| {
             self.words.as_deref().is_none_or(|words| {
-                text.contains(words)
-                    || clean_reply(text)
-                        .text
-                        .contains(clean_reply(words).text.as_str())
+                text.contains(words) || clean(text).contains(clean(words).as_str())
             })
         };
         match (&self.body, &to.body) {

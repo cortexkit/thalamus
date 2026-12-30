@@ -193,7 +193,7 @@ async fn an_omission_survives_restart_and_a_setup_without_the_declaration() {
     let plan = crate::neutral::plan::host_plan(
         &recorded,
         None,
-        cortexkit_compaction_view::PLAN_VERSION,
+        crate::neutral::reply_text::PLAN_VERSION,
         None,
         &facts().rules(),
         None,
@@ -258,7 +258,7 @@ async fn a_refused_declaring_setup_does_not_undo_its_transcript_numbers() {
     let plan = crate::neutral::plan::host_plan(
         &render,
         None,
-        cortexkit_compaction_view::PLAN_VERSION,
+        crate::neutral::reply_text::PLAN_VERSION,
         None,
         &facts().rules(),
         None,

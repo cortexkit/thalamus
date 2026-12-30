@@ -36,8 +36,8 @@ import type { Appended, Head, Held, Prepared, RenderedUnder } from "./stitch.ts"
 import type { Gathered, Recorder } from "./record.ts";
 import { compareWithPlan } from "./number.ts";
 import type { NumbersCompared } from "./number.ts";
-import { carriesRides, leavesOutHostNotes, placePlanNotes, renderWithPlan, trace, UNRECORDED_RENDER_EPOCH, withoutHostNotes, withoutMessages, withoutParts, withoutUnsignedReasoning, withRides, withRidesByCall } from "./render.ts";
-import type { FailedEdit, Message } from "./render.ts";
+import { carriesRides, leavesOutHostNotes, placePlanNotes, RENDER_EPOCH_SECTION_SIGNS, renderWithPlan, trace, UNRECORDED_RENDER_EPOCH, withoutHostNotes, withoutMessages, withoutParts, withoutUnsignedReasoning, withRides, withRidesByCall } from "./render.ts";
+import type { Clean, FailedEdit, Message } from "./render.ts";
 import { conversionFor, restoreRow } from "./restore.ts";
 import type { Conversion } from "./restore.ts";
 import { installRouting, keptTurnNotes, rememberAccountChoice, rememberCache, rememberTurnNotes, toolCallStarted } from "./routing.ts";
@@ -773,17 +773,15 @@ function inputSchema(tool: PlanTool) {
     : schema;
 }
 
-// The view library's `clean_reply`, which removes from a reply the numbers the model
-// wrote into it itself.
-type Clean = (text: string) => string;
-
 // The view library, loaded once, for cleaning a reply of the model's own tag notation.
 let library: ReturnType<typeof load> | undefined;
 async function libraryClean(): Promise<Clean> {
   library ??= load();
   const loaded = await library;
-  return (text) => {
-    const answer = loaded.call("clean_reply", { text }) as { ok?: { text: string } } | undefined;
+  // The library's rule goes by plan version: 6 is the first that keeps a reply's own section signs.
+  return (text, epoch) => {
+    const plan_version = epoch >= RENDER_EPOCH_SECTION_SIGNS ? 6 : 5;
+    const answer = loaded.call("clean_reply_for_plan", { plan_version, text }) as { ok?: { text: string } } | undefined;
     if (!answer?.ok) throw failure("thalamus_clean_failed");
     return answer.ok.text;
   };

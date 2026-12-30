@@ -9,7 +9,6 @@ use broca_session_store::record::{CallFacts, ImportReceipt, Record, RunEnd, RunS
 use broca_session_store::session::{
     is_broca_id_form, MediaError, NoPartRef, Session, SessionError, MAX_BATCH_RECORDS,
 };
-use cortexkit_compaction_view::PLAN_VERSION;
 use cortexkit_lease::LeaseHandle;
 use sha2::{Digest, Sha256};
 
@@ -20,6 +19,9 @@ use crate::{unsupported, ArchiveError, ClosedMessage, SealedPart, SealedThrough,
 /// A seal reads its open log whole; bound the number of rows in each seal step rather than
 /// accumulating a long history in one open log.
 pub const MAX_STEP_MESSAGES: usize = 20_000;
+/// The compaction library's plan version by which the harness numbered the parts for its
+/// compaction provider: the runner's own (`neutral::reply_text::PLAN_VERSION`).
+pub(super) const NUMBERED_FOR_PLAN: u32 = 5;
 pub(super) const RECEIPT_SHAPE: &str = "thalamus-harness-archive";
 
 pub struct Writer {
@@ -425,8 +427,7 @@ fn start(first: u64) -> RunStart {
         context_limit: None,
         service_tier: None,
         route_decision_id: None,
-        // The rules under which the harness numbered the parts for its compaction provider.
-        compaction_plan_version: Some(PLAN_VERSION),
+        compaction_plan_version: Some(NUMBERED_FOR_PLAN),
         auth_selection: None,
         run_choices: None,
         origin: None,

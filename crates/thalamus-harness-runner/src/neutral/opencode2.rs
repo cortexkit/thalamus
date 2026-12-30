@@ -306,9 +306,7 @@ fn assistant_parts(row: &Value, known: &Known) -> Vec<Part> {
                     continue;
                 }
                 PartBody::Text {
-                    text: cortexkit_compaction_view::clean::clean_reply(text)
-                        .text
-                        .into(),
+                    text: crate::neutral::reply_text::clean(text).into(),
                 }
             }
             Some("reasoning") => {

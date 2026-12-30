@@ -2,7 +2,8 @@ import { pathToFileURL } from "node:url";
 import { failure, within } from "../shim/deadline.ts";
 import { load } from "../vendor/compaction-view/index.mjs";
 import { readPiPackage, versionRefusal } from "./bootstrap.ts";
-import { blockId, renderWithPlan, UNRECORDED_RENDER_EPOCH } from "./plan.ts";
+import { blockId, RENDER_EPOCH_SECTION_SIGNS, renderWithPlan, UNRECORDED_RENDER_EPOCH } from "./plan.ts";
+import type { Clean } from "./plan.ts";
 import type { FailedEdit } from "./plan.ts";
 import type { Row, ToMessages } from "./plan.ts";
 import { exchangeOf, OUTAGE_MS } from "./connect.ts";
@@ -20,9 +21,6 @@ import type { TrustCheck } from "./catalog-trust.ts";
 import type { PlanNotes } from "./plan-notes.ts";
 import type { HostPlan, PlanItem, Ride, StepAnswer, StepBody, TurnNote } from "../wire.ts";
 
-// The view library's `clean_reply`, which removes from a reply the numbers the model
-// wrote into it itself.
-export type Clean = (text: string) => string;
 // Pi's own helpers the renderer uses, from the running Pi.
 // `convertToLlm` is Pi's own conversion of a session's messages into what a provider
 // receives, which a fork's request (head/forks.ts) goes through as the head's do.
@@ -99,8 +97,10 @@ let library: ReturnType<typeof load> | undefined;
 async function libraryClean(): Promise<Clean> {
   library ??= load();
   const loaded = await library;
-  return (text) => {
-    const answer = loaded.call("clean_reply", { text }) as { ok?: { text: string } } | undefined;
+  // The library's rule goes by plan version: 6 is the first that keeps a reply's own section signs.
+  return (text, epoch) => {
+    const plan_version = epoch >= RENDER_EPOCH_SECTION_SIGNS ? 6 : 5;
+    const answer = loaded.call("clean_reply_for_plan", { plan_version, text }) as { ok?: { text: string } } | undefined;
     if (!answer?.ok) throw failure("thalamus_clean_failed");
     return answer.ok.text;
   };

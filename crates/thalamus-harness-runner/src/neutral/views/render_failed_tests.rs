@@ -3,8 +3,8 @@
 //! every plan of that version renders by it, and each move owes the provider one report
 //! in the shape of what is served from then on.
 
+use crate::neutral::reply_text::PLAN_VERSION;
 use cortexkit_compaction_view::rules::Floor;
-use cortexkit_compaction_view::PLAN_VERSION;
 use cortexkit_role_compaction::read::Entry;
 use cortexkit_role_compaction::rules::{EditCost, ProviderRules, SignedParts};
 use cortexkit_role_compaction::view::{Edit, EditOp, View, ViewRefusal};

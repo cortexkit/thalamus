@@ -1,4 +1,4 @@
-use cortexkit_compaction_view::PLAN_VERSION;
+use crate::neutral::reply_text::PLAN_VERSION;
 use cortexkit_role_compaction::read::Entry;
 use cortexkit_role_compaction::rules::{ProviderRules, RuleBreak, SignedParts};
 use cortexkit_role_compaction::view::{Edit, EditOp, View, ViewRefusal};

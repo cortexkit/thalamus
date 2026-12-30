@@ -83,6 +83,9 @@ export const RENDER_EPOCH_HOST_NOTES = 6;
 // From this epoch on, a reply that already starts with its number goes out byte for byte
 // as the model wrote it when cleaning would change only white space (`numberedReply`).
 export const RENDER_EPOCH_OWN_BYTES = 7;
+// From this epoch on, a reply keeps its own section signs ("§ 433 BGB") when the numbers the
+// model copied are taken out (index.ts `libraryClean`).
+export const RENDER_EPOCH_SECTION_SIGNS = 8;
 
 // restore.ts also marks a restored failed call's result part `resultType: "error"`.
 export type ResultPart = Omit<ToolResultPart, "result"> & { readonly result: ResultValue; readonly resultType?: "error" };
@@ -94,7 +97,8 @@ export type Part = Exclude<ContentPart, ToolResultPart> | ResultPart;
 export type Message = Omit<RequestMessage, "content"> & { readonly content: string | readonly Part[] };
 // A message traced to the row it came from (`trace`).
 export type Traced = { message: Message; owner: string | null; ids: (string | null)[] };
-type Clean = (text: string) => string;
+// Takes the numbers the model copied out of a reply, by the rule of a render epoch.
+export type Clean = (text: string, epoch: number) => string;
 
 const prefix = (tag: number) => `\u00a7${tag}\u00a7 `;
 
@@ -105,7 +109,7 @@ const prefix = (tag: number) => `\u00a7${tag}\u00a7 `;
 // space. The module has the same rule (`neutral::views::numbered_reply`).
 export function numberedReply(tag: number, written: string, clean: Clean, epoch: number): string {
   const number = prefix(tag);
-  const cleaned = clean(written);
+  const cleaned = clean(written, epoch);
   const own = number.trimEnd();
   if (epoch >= RENDER_EPOCH_OWN_BYTES && written.startsWith(own) && written.slice(own.length).trim() === cleaned) return written;
   return number + cleaned;

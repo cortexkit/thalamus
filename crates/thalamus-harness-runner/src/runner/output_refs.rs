@@ -49,9 +49,7 @@ impl<'a> Reply<'a> {
         let text = |value: &'a Value| value.as_str().unwrap_or_default();
         // A model sometimes starts its reply with a number it saw before the messages of its
         // request. Readers never see that number.
-        let cleaned = |value: &'a Value| {
-            Cow::from(cortexkit_compaction_view::clean::clean_reply(text(value)).text)
-        };
+        let cleaned = |value: &'a Value| Cow::from(crate::neutral::reply_text::clean(text(value)));
         if super::call_identity::is_pi_entry(message) {
             let body = &message["message"];
             if body["role"] != "assistant" {

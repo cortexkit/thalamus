@@ -39,9 +39,9 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
+use crate::neutral::reply_text::PLAN_VERSION;
 use cortexkit_compaction_view::render::{check_carried, plan_view, plan_view_at};
 use cortexkit_compaction_view::rules::Floor;
-use cortexkit_compaction_view::PLAN_VERSION;
 use cortexkit_role_compaction::read::Entry;
 use cortexkit_role_compaction::rules::{ProviderRules, SignedParts};
 use cortexkit_role_compaction::view::{AppliedView, Edit, EditOp, InsertAt, View, ViewRefusal};
@@ -235,7 +235,7 @@ pub struct FallbackMove {
 /// riding a tool result follow it even when the view replaced its output.
 pub const UNRECORDED_PLAN_VERSION: u32 = 2;
 
-/// The newest host render epoch, used for a view applied now.
+/// The host render epoch of a view applied now.
 pub const RENDER_EPOCH: u32 = 7;
 
 /// The epoch from which a view's output and attachment edits of one tool result apply
@@ -277,6 +277,11 @@ pub const RENDER_EPOCH_HOST_NOTES: u32 = 6;
 /// end is normalised, on every host.
 pub const RENDER_EPOCH_OWN_BYTES: u32 = 7;
 
+/// The epoch from which a reply keeps its own section signs
+/// ([`super::reply_text::KEEPS_SECTION_SIGNS`]). No view gets it yet: a chat that the module's
+/// next version served under it goes on under it after an undo, so its requests keep their bytes.
+pub const RENDER_EPOCH_SECTION_SIGNS: u32 = 8;
+
 /// A reply's text as a request shows it: the number `tag`, then `written` cleaned of the
 /// numbers the model echoed into it. From [`RENDER_EPOCH_OWN_BYTES`] on, a text the model
 /// already started with that number stays exactly as written unless cleaning removes more
@@ -284,9 +289,14 @@ pub const RENDER_EPOCH_OWN_BYTES: u32 = 7;
 /// from when the model wrote them, so any other form ends the cached prefix there. The
 /// OpenCode 2 plugin and the Pi extension carry the same rule as `numberedReply`.
 pub fn numbered_reply(tag: u64, written: &str, epoch: u32) -> String {
-    use cortexkit_compaction_view::clean::{clean_reply, is_js_space};
+    use super::reply_text::{clean_for, KEEPS_SECTION_SIGNS};
+    use cortexkit_compaction_view::clean::is_js_space;
     let number = cortexkit_compaction_view::tags::tag_prefix(tag);
-    let cleaned = clean_reply(written).text;
+    let rule = match epoch {
+        RENDER_EPOCH_SECTION_SIGNS.. => KEEPS_SECTION_SIGNS,
+        _ => PLAN_VERSION,
+    };
+    let cleaned = clean_for(rule, written);
     let own = written.strip_prefix(number.trim_end());
     if epoch >= RENDER_EPOCH_OWN_BYTES
         && own.is_some_and(|rest| rest.trim_matches(is_js_space) == cleaned)

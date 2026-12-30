@@ -86,7 +86,7 @@ cortexkit-role-agent-data = "=0.5.6"
 # The Claude Code gateway uses this protocol to serve history reads with message tags
 # it assigns.
 # `saved-output-files`: the writer of the files that keep a cut tool result whole.
-cortexkit-role-llm-runner = { version = "=0.10.115", features = ["saved-output-files", "causes"] }
+cortexkit-role-llm-runner = { version = "=0.10.117", features = ["saved-output-files", "causes"] }
 cortexkit-role-budget = "=0.1.29"
 cortexkit-role-routing = "=0.10.34"
 fusiform-protocol = "=0.110.0"
@@ -104,7 +104,7 @@ cortexkit-claustrum-client = "=0.27.1"
 # The compaction wire contract and the library that renders replacement history views.
 cortexkit-role-compaction = "=0.5.8"
 cortexkit-tokens = "=0.2.2"
-cortexkit-compaction-view = "=0.7.1"
+cortexkit-compaction-view = "=0.8.0"
 
 # Managed storage crates share a crates.io source so the daemon's HELLO_ACK
 # descriptor and the leased store opener use the same StorageDescriptor type.

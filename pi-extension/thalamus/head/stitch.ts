@@ -16,7 +16,7 @@
 // be joined; the module logs that (`step joined`).
 import { numberAfter } from "./numbered.ts";
 import { renderWithPlan, stale } from "./plan.ts";
-import type { Row, ToMessages } from "./plan.ts";
+import type { Clean, Row, ToMessages } from "./plan.ts";
 import type { AgentMessage, ContentBlock } from "../host.ts";
 import type { HostPlan, PlanItem, StepHeld } from "../wire.ts";
 
@@ -102,7 +102,7 @@ function resultForSentCall(fresh: readonly Row[]): boolean {
 // from the kept request's last number. Without `tail` (a request that didn't ask the
 // module), the new entries are rendered as entries newer than a plan are: numbered by
 // counting on from the kept request's last number, each number shown, nothing riding.
-function joinedFrom(prepared: Prepared, tail: readonly PlanItem[] | undefined, clean: (text: string) => string,
+function joinedFrom(prepared: Prepared, tail: readonly PlanItem[] | undefined, clean: Clean,
   toMessages: ToMessages, withRides: WithRides): { messages: AgentMessage[]; sources: (string | undefined)[]; owners: (string | undefined)[]; last: number; appended: number } {
   const { kept, fresh, held } = prepared;
   // The items for entries a request that didn't ask already sent (`unlisted`) are in the
@@ -185,7 +185,7 @@ export function createJoiner(toMessages: ToMessages, withRides: WithRides) {
       // full render with one that stands is no case the module makes.
       return { not: answer.same ? "answered_in_full" : answer.why };
     },
-    join(prepared: Prepared, tail: readonly PlanItem[] | undefined, clean: (text: string) => string,
+    join(prepared: Prepared, tail: readonly PlanItem[] | undefined, clean: Clean,
       answer: { generation: number | null; version: number | null; epoch: number }): { messages: AgentMessage[]; sources: (string | undefined)[]; owners: (string | undefined)[]; appended: number } {
       const joined = joinedFrom(prepared, tail, clean, toMessages, withRides);
       // An answer's plan items list the entries after `through`; a request that didn't

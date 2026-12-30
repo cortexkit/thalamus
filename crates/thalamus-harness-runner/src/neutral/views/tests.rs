@@ -200,7 +200,7 @@ fn an_accepted_view_waits_for_the_next_step_boundary() {
 /// session with no view renders at the library's version.
 #[test]
 fn a_view_renders_at_the_plan_version_it_was_first_rendered_at() {
-    use cortexkit_compaction_view::PLAN_VERSION;
+    use crate::neutral::reply_text::PLAN_VERSION;
     let entries = entries();
     let rules = rules(SignedParts::None);
     assert_eq!(Views::default().applied_plan_version(), PLAN_VERSION);
@@ -538,7 +538,7 @@ fn an_applied_view_whose_strip_no_longer_holds_is_refused() {
     let edits_only = crate::neutral::plan::host_plan(
         &entries,
         Some(&View::seal(1, edits.clone())),
-        cortexkit_compaction_view::PLAN_VERSION,
+        crate::neutral::reply_text::PLAN_VERSION,
         None,
         &rules,
         None,
@@ -553,7 +553,7 @@ fn an_applied_view_whose_strip_no_longer_holds_is_refused() {
     let refused = crate::neutral::plan::host_plan(
         &entries,
         Some(&anchorless),
-        cortexkit_compaction_view::PLAN_VERSION,
+        crate::neutral::reply_text::PLAN_VERSION,
         None,
         &rules,
         None,
@@ -1391,6 +1391,17 @@ fn view_handover_uses_the_library_attachment_id_check() {
             );
         }
     }
+}
+
+/// A chat that the module's next version served goes on under that version's rule after an undo;
+/// every view applied here leaves a reply's own section signs out, as before.
+#[test]
+fn a_reply_keeps_its_section_signs_only_under_the_next_epoch() {
+    use super::{numbered_reply, RENDER_EPOCH, RENDER_EPOCH_SECTION_SIGNS};
+    let written = "§6§ See § 433 BGB.";
+    let shown = |epoch| numbered_reply(5, written, epoch);
+    assert_eq!(shown(RENDER_EPOCH), "§5§ See 433 BGB.");
+    assert_eq!(shown(RENDER_EPOCH_SECTION_SIGNS), "§5§ See § 433 BGB.");
 }
 
 /// What a model wrote after being shown §4§, and how it goes out numbered 5: by the rules

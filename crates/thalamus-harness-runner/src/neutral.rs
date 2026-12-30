@@ -33,6 +33,7 @@ pub mod pi;
 pub mod plan;
 pub mod provider;
 pub mod read;
+pub mod reply_text;
 pub mod rides;
 pub mod route;
 pub mod serve;

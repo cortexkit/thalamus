@@ -9,7 +9,7 @@
 //! message after the fact that the model never sees, left out of the served form so
 //! the harness's own bookkeeping can't change a message's served bytes.
 use super::super::promote::{PromotionEvidence, SteerReply};
-use crate::neutral::antigravity::StepNames;
+use crate::neutral::{antigravity::StepNames, reply_text};
 use serde::{Deserialize, Serialize};
 #[cfg(any(test, feature = "test-seams"))]
 use serde_json::json;
@@ -533,7 +533,7 @@ pub fn served_message(
             .map_err(|error| error.to_string())?
     };
     if cleans_replies {
-        clean_reply_text(profile, &mut served, Cleaning::Current);
+        clean_reply_text(profile, &mut served, reply_text::PLAN_VERSION);
     }
     Ok(served)
 }
@@ -545,17 +545,9 @@ pub fn served_message(
 /// rule carry the digest of that form ([`served_with_seal`]).
 const EARLIER_CLEANING_PLAN: u32 = 3;
 
-/// Which of the view library's reply-cleaning rules to clean a reply by.
-#[derive(Clone, Copy)]
-enum Cleaning {
-    /// The rule every read and every model request uses.
-    Current,
-    /// The rule before it, only to recognise a digest taken under it.
-    Earlier,
-}
-
-/// Clean each text part of a model reply in place, in `profile`'s message shape.
-fn clean_reply_text(profile: &str, message: &mut Value, cleaning: Cleaning) {
+/// Clean each text part of a model reply in place, in `profile`'s message shape, as the view
+/// library's plan version `version` cleans it.
+fn clean_reply_text(profile: &str, message: &mut Value, version: u32) {
     let parts = match profile {
         // An OpenCode 2 row: `{"type": "assistant", "content": [{"type": "text", ...}]}`.
         crate::compaction::OPENCODE2_SERIALIZER_PROFILE if message["type"] == "assistant" => {
@@ -580,17 +572,8 @@ fn clean_reply_text(profile: &str, message: &mut Value, cleaning: Cleaning) {
             continue;
         }
         if let Some(text) = part.get("text").and_then(Value::as_str) {
-            let cleaned = match cleaning {
-                Cleaning::Current => cortexkit_compaction_view::clean::clean_reply(text),
-                // The library knows every version up to its own, so the earlier one
-                // always answers; the current rule stands in only to keep this total.
-                Cleaning::Earlier => cortexkit_compaction_view::clean::clean_reply_for_plan(
-                    EARLIER_CLEANING_PLAN,
-                    text,
-                )
-                .unwrap_or_else(|| cortexkit_compaction_view::clean::clean_reply(text)),
-            };
-            part["text"] = Value::String(cleaned.text);
+            let cleaned = reply_text::clean_for(version, text);
+            part["text"] = Value::String(cleaned);
         }
     }
 }
@@ -598,9 +581,14 @@ fn clean_reply_text(profile: &str, message: &mut Value, cleaning: Cleaning) {
 /// A model reply's served form as the earlier cleaning rule gave it
 /// ([`EARLIER_CLEANING_PLAN`]). Never served: it exists to recognise a stored digest.
 pub(crate) fn served_cleaned_before(profile: &str, message: &Value) -> Result<Value, String> {
+    served_cleaned_for(EARLIER_CLEANING_PLAN, profile, message)
+}
+
+/// A model reply's served form as the view library's plan version `version` cleans it.
+fn served_cleaned_for(version: u32, profile: &str, message: &Value) -> Result<Value, String> {
     let mut served = cortexkit_role_llm_runner::served_bytes::served_body(profile, message, true)
         .map_err(|error| error.to_string())?;
-    clean_reply_text(profile, &mut served, Cleaning::Earlier);
+    clean_reply_text(profile, &mut served, version);
     Ok(served)
 }
 
@@ -709,8 +697,16 @@ fn match_seal(
         return Ok(None);
     }
     let before = served_cleaned_before(profile, host)?;
-    if is_digest_of(&before, digest) || is_digest_of(&served_message(profile, false, host)?, digest)
-    {
+    let earlier = is_digest_of(&before, digest);
+    if !earlier {
+        // The module's next version stores a reply with its own section signs. After an undo such
+        // a reply is still the same message, and keeps the text that its readers have.
+        let next = served_cleaned_for(reply_text::KEEPS_SECTION_SIGNS, profile, host)?;
+        if is_digest_of(&next, digest) {
+            return Ok(Some((next, Sealed::Current)));
+        }
+    }
+    if earlier || is_digest_of(&served_message(profile, false, host)?, digest) {
         let retexted = before != served;
         let shown = if retexted { before } else { served };
         return Ok(Some((shown, Sealed::Earlier { retexted })));
@@ -1463,6 +1459,29 @@ mod tests {
                 .map(|(_, sealed)| sealed),
             Some(Sealed::Earlier { retexted: false })
         );
+    }
+
+    /// After an undo, a reply that the module's next version stored with its own section signs is
+    /// read as that version served it. Everything this version stores itself is without them.
+    #[test]
+    fn a_reply_that_the_next_version_stored_is_still_read() {
+        for written in ["§7§ See § 433 BGB.", "See § 433 BGB."] {
+            let reply = |text: &str| {
+                json!({"id": "a1", "type": "assistant", "time": {"created": 1},
+                    "content": [{"type": "text", "text": text}]})
+            };
+            let host = reply(written);
+            let next = reply("See § 433 BGB.");
+            assert_eq!(
+                served_with_seal("opencode-v2", true, &host, &entry_digest(&next)).unwrap(),
+                Some((next, Sealed::Current)),
+                "{written}"
+            );
+            assert_eq!(
+                served_message("opencode-v2", true, &host).unwrap(),
+                reply("See 433 BGB.")
+            );
+        }
     }
 
     /// An answer with calls that a build up to 0.1.0 stored before it was sent back carries the

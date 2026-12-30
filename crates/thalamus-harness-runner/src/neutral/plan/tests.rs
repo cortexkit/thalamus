@@ -2,8 +2,8 @@ use cortexkit_role_compaction::read::Role;
 use cortexkit_role_compaction::view::{Edit, EditOp, InsertAt, InsertedMessage, View};
 use serde_json::{json, Value};
 
+use crate::neutral::reply_text::PLAN_VERSION;
 use cortexkit_compaction_view::render::PlanItem;
-use cortexkit_compaction_view::PLAN_VERSION;
 
 use super::host_plan;
 

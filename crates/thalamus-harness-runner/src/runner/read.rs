@@ -4235,7 +4235,7 @@ impl Runner {
                     .iter()
                     .map(|text| {
                         if clean {
-                            cortexkit_compaction_view::clean::clean_reply(text).text
+                            crate::neutral::reply_text::clean(text)
                         } else {
                             text.clone()
                         }

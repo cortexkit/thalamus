@@ -305,9 +305,7 @@ fn text_part(id: &str, text: &str, role: &Role) -> Option<Part> {
             id,
             PartBody::Text {
                 text: if *role == Role::Assistant {
-                    cortexkit_compaction_view::clean::clean_reply(text)
-                        .text
-                        .into()
+                    crate::neutral::reply_text::clean(text).into()
                 } else {
                     text.into()
                 },

@@ -177,7 +177,7 @@ impl Reply {
     /// numbers a model can repeat from a history that shows them.
     pub fn answer(&self) -> String {
         let words = &self.text[..self.before_call.unwrap_or(self.text.len())];
-        cortexkit_compaction_view::clean::clean_reply(words).text
+        crate::neutral::reply_text::clean(words)
     }
 
     /// What arrived for accounting, including thinking not signed for reuse in a request.
