@@ -2101,6 +2101,12 @@ async fn run_inner(
     };
     tracing::info!(target: "lifecycle", ?row, ?reason,
         "the control connection ended; stopping");
+    // Without a notice and without a restart of our own, the service itself is gone.
+    let service_ended =
+        reason.is_none_or(|reason| *reason == subc_client_rs::RouteCloseReason::DaemonShutdown);
+    if service_ended {
+        secrets.service_ended();
+    }
     if let Some(watcher) = watcher {
         watcher.abort();
     }
@@ -2189,8 +2195,12 @@ async fn run_inner(
     // that left less than the drain's own bound waits only until the budget ends, and
     // whatever the drain couldn't send stays in the outbox for the next start.
     if let Some(routing) = &routing {
-        let drain_deadline =
-            stop_deadline.min(tokio::time::Instant::now() + crate::routing::DRAIN_BUDGET);
+        let budget = if service_ended {
+            crate::routing::STORE_BUDGET
+        } else {
+            crate::routing::DRAIN_BUDGET
+        };
+        let drain_deadline = stop_deadline.min(tokio::time::Instant::now() + budget);
         routing.drain(drain_deadline).await;
     }
     health.connected(false);
