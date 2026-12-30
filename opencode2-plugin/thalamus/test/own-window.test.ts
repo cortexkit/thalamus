@@ -8,7 +8,7 @@ import { deferred, settled, stubModule, windowCases } from "./own-window-rig.ts"
 type Context = Plugin.Context;
 type Keymap = ReturnType<Parameters<Context["keymap"]["layer"]>[0]>;
 
-function build(service: ReturnType<typeof stubModule>, env = {}, argv: string[] = []) {
+function build(service: ReturnType<typeof stubModule>, env = {}, argv: string[] = [], said = async (): Promise<unknown> => ({ hints: [] })) {
   let selected = "";
   let watched = () => {};
   const events = new Map<string, (event: { data: { sessionID: string } }) => void>();
@@ -21,7 +21,7 @@ function build(service: ReturnType<typeof stubModule>, env = {}, argv: string[] 
   const notices: string[] = [];
   const poll = () => service.calls.filter(({ method }) => method === "personal.status").length;
   const ctx = {
-    app: { version: "2.7.0", channel: "latest" }, location: { directory: "/work/window-test" },
+    app: { version: "2.7.0", channel: "latest" }, client: { rpc: () => ({ words: said }) }, location: { directory: "/work/window-test" },
     data: { on: (name: string, handler: (event: { data: { sessionID: string } }) => void) => { events.set(name, handler); return () => {}; } },
     keymap: { layer: (factory: () => Keymap) => { keymap = factory(); } },
     ui: {
@@ -61,6 +61,22 @@ test("OpenCode registers no panel or command for a managed launch or a remote at
   assert.equal(build(service, { THALAMUS_MANAGED_HEAD: "yes" }).registered(), undefined);
   assert.equal(build(service, {}, ["bun", "opencode", "attach", "https://elsewhere.invalid"]).registered(), undefined);
   assert.deepEqual(service.calls, []);
+});
+
+test("OpenCode's window says why CortexKit does nothing in a folder, and each hint once", async (t) => {
+  const service = stubModule();
+  const words: { off?: string; hints: string[] } = { off: "An old CortexKit plugin still runs.", hints: ["Restart OpenCode."] };
+  const rig = build(service, {}, [], async () => words);
+  t.after(rig.close);
+  rig.switchTo("A");
+  await settled();
+  assert.match(rig.panel(), /An old CortexKit plugin still runs\./);
+  await rig.run("ctx-flush");
+  assert.deepEqual([rig.notices, service.calls], [["An old CortexKit plugin still runs."], []]);
+  delete words.off;
+  for (const session of ["B", "A"]) { rig.switchTo(session); await settled(); }
+  assert.deepEqual(rig.notices.slice(1), ["Restart OpenCode."]);
+  assert.match(rig.panel(), /41/);
 });
 
 test("OpenCode polls only while the status dialog is open", async (t) => {

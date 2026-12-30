@@ -29,6 +29,12 @@ export function storeOf(channel: string, env: NodeJS.ProcessEnv = process.env, h
 // leaving a chat to an OpenCode that never compacts it. Settings that an organization's server
 // or a management profile delivers aren't in these files and stay unseen.
 export async function compactsByItself(folder: string, store: Store, env: NodeJS.ProcessEnv = process.env, managed: string = managedFolder()): Promise<boolean> {
+  const texts = await settingsTexts(folder, store, env, managed);
+  return !texts.some(({ text }) => /"compaction"\s*:[\s\S]{0,2000}?"auto"\s*:\s*false/.test(text));
+}
+
+// The settings files that OpenCode reads in this folder and that are there, without comments.
+export async function settingsTexts(folder: string, store: Store, env: NodeJS.ProcessEnv = process.env, managed: string = managedFolder()): Promise<{ file: string; text: string }[]> {
   const projects = join(store.config, "project");
   const folders = [store.config, managed, ...(await absent(readdir(projects), [])).map((name) => join(projects, name))];
   for (let at = resolve(folder); ; at = dirname(at)) {
@@ -37,9 +43,9 @@ export async function compactsByItself(folder: string, store: Store, env: NodeJS
   }
   const files = folders.flatMap((at) => ["opencode.json", "opencode.jsonc"].map((name) => join(at, name)));
   if (env.OPENCODE_CONFIG) files.push(resolve(folder, env.OPENCODE_CONFIG));
-  const texts = await Promise.all(files.map((file) => absent(readFile(file, "utf8"), "")));
-  return ![...texts, env.OPENCODE_CONFIG_CONTENT ?? ""].some((text) =>
-    /"compaction"\s*:[\s\S]{0,2000}?"auto"\s*:\s*false/.test(withoutComments(text)));
+  const texts = await Promise.all(files.map(async (file) => ({ file, text: await absent(readFile(file, "utf8"), "") })));
+  return [...texts, { file: "OPENCODE_CONFIG_CONTENT", text: env.OPENCODE_CONFIG_CONTENT ?? "" }]
+    .flatMap(({ file, text }) => text === "" ? [] : [{ file, text: withoutComments(text) }]);
 }
 
 // The folder of an administrator's settings (OpenCode's packages/core/src/config/discovery.ts).

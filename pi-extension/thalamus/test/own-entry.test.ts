@@ -205,8 +205,21 @@ test("beside one of the replaced extensions and in a Fonso's process it leaves e
     assert.deepEqual([pi.sent, pi.errors, pi.requests[0]!.texts], [[], [], ["Hi"]]);
     assert.ok(!pi.session.getActiveToolNames().includes("aft_search"));
   }
-  assert.match(beside.said[0]!, /@cortexkit\/pi-magic-context is still in your Pi settings/);
+  assert.match(beside.said[0]!, /@cortexkit\/pi-magic-context\) is still in your Pi settings/);
   assert.deepEqual(managed.said, []);
+});
+
+test("an old extension that leaves its work to this one doesn't count", async () => {
+  const marks = globalThis as Record<symbol, Set<string> | undefined>;
+  const aside = Symbol.for("cortexkit.steps-aside/v1");
+  marks[aside] = new Set(["@cortexkit/aft-pi"]);
+  try {
+    const pi = await start({ others: [(host) => host.registerCommand("aft-status", { handler: async () => {} })] });
+    pi.replies("hello");
+    await pi.session.prompt("Hi");
+    assert.notEqual(pi.sent.length, 0);
+    assert.deepEqual(pi.said, []);
+  } finally { delete marks[aside]; }
 });
 
 test("the view's requests, the clean reply and the module's compaction entry stand in Pi's own file", async () => {

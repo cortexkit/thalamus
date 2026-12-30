@@ -29,7 +29,10 @@ import { VERSION } from "./version.ts";
 import { createPiWindow } from "./window.ts";
 
 // A command of each extension that this one takes the place of. Beside one of them there would
-// be two programs that rewrite a chat's history, so then this one leaves everything alone.
+// be two programs that rewrite a chat's history, so then this one leaves everything alone. An
+// old one that leaves its work to this one says so with its package's name in this set, for as
+// long as it is loaded.
+const ASIDE = Symbol.for("cortexkit.steps-aside/v1");
 const REPLACED: Readonly<Record<string, string>> = Object.freeze({ "aft-status": "@cortexkit/aft-pi", "ctx-status": "@cortexkit/pi-magic-context" });
 // How long a Pi that closes waits to say so. The module sees the connection end in any case.
 const CLOSE_MS = 1_000;
@@ -65,11 +68,12 @@ export function setupOwn(pi: ExtensionAPI, { dial, env = process.env, pi: runnin
   async function begin(ctx: ExtensionContext) {
     const check = env.CORTEXKIT_OWN_CHECK;
     const say = (message: string) => { if (ctx.hasUI && ctx.mode === "tui") ctx.ui.notify(message, "info"); };
+    const aside = (globalThis as Record<symbol, unknown>)[ASIDE];
     const old = pi.getCommands().filter(({ name }) => !window.registered || name !== "ctx-status")
-      .map(({ name }) => REPLACED[name]).find((name) => name !== undefined);
+      .map(({ name }) => REPLACED[name]).find((name) => name !== undefined && !(aside instanceof Set && aside.has(name)));
     if (old !== undefined) {
       reportOldPlugin(check, old);
-      say(`CortexKit's new extension stays off here, because ${old} is still in your Pi settings. Remove that entry and restart Pi.`);
+      say(`An old CortexKit extension (${old}) is still in your Pi settings, so the new one does nothing here. Remove or update the old one, then restart Pi.`);
       return undefined;
     }
     if (!check) window.register();

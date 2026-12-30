@@ -4,6 +4,8 @@
 // may fail here therefore never fails the setup: without CortexKit the person's OpenCode
 // works as if this plugin weren't there.
 import type { Context, PluginDefinition } from "../host.ts";
+import { besideOld, standsAside, WORDS } from "./beside.ts";
+import type { Beside, Words } from "./beside.ts";
 import { createAsking } from "./asking.ts";
 import { createOwnChats } from "./chat.ts";
 import { createLink } from "./link.ts";
@@ -24,25 +26,17 @@ import { outdatedParts } from "./status.ts";
 import { createOwnTools } from "./tools.ts";
 import { VERSION } from "./version.ts";
 
-// The plugins that this one takes the place of, by package and by the id they give
-// themselves. Beside one of them there would be two programs that rewrite a chat's history,
-// so then this one leaves everything alone.
-const REPLACED = ["@cortexkit/aft-opencode", "aft-opencode", "@cortexkit/opencode-magic-context", "opencode-magic-context"];
-
-type Host = Pick<Context, "app" | "location" | "plugin" | "event" | "agent" | "permission" | "tool" | "model" | "provider" | "integration"> & {
+type Host = Pick<Context, "app" | "location" | "plugin" | "event" | "agent" | "permission" | "tool" | "model" | "provider" | "integration" | "rpc"> & {
   readonly session: Pick<Context["session"], "hook" | "context" | "compact" | "get" | "create" | "remove" | "generate" | "list" | "synthetic">;
 };
 
 export type OwnParts = {
   dial: (folder: string) => Dial;
   env?: NodeJS.ProcessEnv;
-  // Tells the person something. OpenCode shows a server plugin's words only through a part of
-  // it that runs in the window.
-  say?: (message: string) => void;
   log?: Log;
 };
 
-export async function setupOwn(ctx: Host, { dial, env = process.env, say = () => {}, log = () => {} }: OwnParts): Promise<(() => Promise<void>) | undefined> {
+export async function setupOwn(ctx: Host, { dial, env = process.env, log = () => {} }: OwnParts): Promise<(() => Promise<void>) | undefined> {
   if (managedProcess(env)) return undefined;
   const store = storeOf(ctx.app.channel, env);
   if (store === undefined) return undefined;
@@ -50,6 +44,8 @@ export async function setupOwn(ctx: Host, { dial, env = process.env, say = () =>
   const check = env.CORTEXKIT_OWN_CHECK;
   const data = dataFolder(env);
   const onError = (error: unknown) => log("a request went on without CortexKit", error);
+  const hints = new Set<string>();
+  const say = (message: string) => { hints.add(message); };
 
   // The chat whose call runs this one, if it is a subagent's. That never changes.
   const parents = new Map<string, Promise<string | undefined>>();
@@ -88,8 +84,8 @@ export async function setupOwn(ctx: Host, { dial, env = process.env, say = () =>
   if (check) {
     // The plugin registry describes other plugins only once setup has returned.
     setImmediate(() => void (async () => {
-      const old = await besideOld(ctx);
-      if (old) reportOldPlugin(check, old);
+      const old = await besideOld(ctx, folder, store, env);
+      if (old) reportOldPlugin(check, old.plugin);
       else await link.call("/own/tools", {}, 10_000);
     })().catch(onError).finally(link.stop));
     return link.stop;
@@ -114,15 +110,21 @@ export async function setupOwn(ctx: Host, { dial, env = process.env, say = () =>
 
   // Whether one of the replaced plugins runs here, too. It is looked up at the first request,
   // when OpenCode has set all plugins up.
-  let beside: Promise<boolean> | undefined;
-  const alone = async () => !(await (beside ??= besideOld(ctx).then(async (old) => {
-    if (old === undefined) return false;
-    say(`CortexKit's new plugin stays off here, because ${old} is still in your OpenCode configuration. Remove that entry and restart OpenCode.`);
+  let beside: Promise<Beside | undefined> | undefined;
+  const alone = async () => (await (beside ??= besideOld(ctx, folder, store, env).then(async (old) => {
+    if (old === undefined) return undefined;
+    log(standsAside(old));
     const taken = offered;
     offered = undefined;
     await taken?.dispose();
-    return true;
-  }).catch((error) => { onError(error); return false; })));
+    return old;
+  }).catch((error) => { onError(error); return undefined; }))) === undefined;
+  try {
+    await ctx.rpc.register(WORDS, { words: async (): Promise<Words> => {
+      const old = await (beside ?? besideOld(ctx, folder, store, env));
+      return { ...(old === undefined ? {} : { off: standsAside(old) }), hints: [...hints] };
+    } });
+  } catch (error) { onError(error); }
 
   await ctx.session.hook("context", async (event) => {
     if (!await alone()) return;
@@ -167,18 +169,6 @@ export default {
 
 function introduction(ctx: Host, store: Store, folder: string) {
   return { format: 1, app: { harness: "opencode2", version: ctx.app.version, channel: ctx.app.channel }, plugin: VERSION, folder, store };
-}
-
-// The name of a replaced plugin that OpenCode runs in this folder.
-async function besideOld(ctx: Pick<Host, "plugin">): Promise<string | undefined> {
-  const { data } = await ctx.plugin.list();
-  for (const { id, source, state } of data) {
-    if (state.status !== "active") continue;
-    const target = source.type === "package" ? source.target.replace(/(?<=.)@[^/]*$/, "") : undefined;
-    const old = REPLACED.find((name) => name === id || name === target);
-    if (old !== undefined) return target ?? old;
-  }
-  return undefined;
 }
 
 // Answers `ask`'s last answer again for `ms`. A failure isn't kept.

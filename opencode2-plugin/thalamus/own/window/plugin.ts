@@ -1,4 +1,6 @@
 import type { Plugin } from "@opencode/plugin/tui";
+import { WORDS } from "../beside.ts";
+import type { Words } from "../beside.ts";
 import { createLink } from "../link.ts";
 import type { Dial } from "../link.ts";
 import { liveDial } from "../live-service.ts";
@@ -7,7 +9,10 @@ import { commandArgs, commands, simpleStatus, words } from "../status.ts";
 import type { CommandName, CommandView, StatusView } from "../status.ts";
 import { storeOf } from "../store.ts";
 import { VERSION } from "../version.ts";
-import { createWindowState } from "../window-state.ts";
+import { createWindowState, STANDS_ASIDE } from "../window-state.ts";
+
+// The status shows for up to 1.5 seconds that it is being checked.
+const WORDS_MS = 500;
 
 type Context = Plugin.Context;
 type Parts = { dial?: (folder: string) => Dial; env?: NodeJS.ProcessEnv; argv?: readonly string[] };
@@ -33,6 +38,7 @@ export function setupWindow(ctx: Context, present: Presentation, {
   if (!store || !folder || openWindows().has(folder)) return;
   openWindows().add(folder);
 
+  const notice = (message: string) => ctx.ui.toast.show({ title: words.title, message });
   const link = createLink({
     dial: dial(folder),
     attach: () => {
@@ -44,7 +50,16 @@ export function setupWindow(ctx: Context, present: Presentation, {
   });
   let current: string | undefined;
   let open = false;
-  const state = createWindowState(link.appRequest, (view) => present.update(view, current));
+  const told = new Set<string>();
+  // Asks the module, unless the part that sees the chats says why CortexKit does nothing here.
+  const request: typeof link.appRequest = async (...question) => {
+    const { off, hints = [] } = await ctx.client.rpc(WORDS)
+      .words({}, { location: { directory: folder }, signal: AbortSignal.timeout(WORDS_MS) }).catch(() => ({})) as Partial<Words>;
+    if (off !== undefined) throw Object.assign(new Error(off), { code: STANDS_ASIDE });
+    for (const hint of hints) if (!told.has(hint)) { told.add(hint); notice(hint); }
+    return link.appRequest(...question);
+  };
+  const state = createWindowState(request, (view) => present.update(view, current));
   const pick = () => {
     const route = ctx.ui.router.current();
     current = route.type === "session" ? route.sessionID : undefined;
@@ -58,8 +73,6 @@ export function setupWindow(ctx: Context, present: Presentation, {
     if (event.data.sessionID === current) state.answering();
   });
   const offSlot = ctx.ui.slot({ append: "sidebar.content", render: (props) => present.panel(props.sessionID) });
-  const notice = (message: string) => ctx.ui.toast.show({ title: words.title, message });
-
   const showStatus = () => {
     if (open) return;
     open = true;

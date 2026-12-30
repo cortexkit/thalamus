@@ -12,6 +12,8 @@ import type { Asked, Route } from "../own/link.ts";
 import { createLog } from "../own/log.ts";
 import { dataFolder, keptTools, managedProcess, viewsFolder } from "../own/place.ts";
 import { compactsByItself, storeOf } from "../own/store.ts";
+import { besideOld, standsAside } from "../own/beside.ts";
+import type { Words } from "../own/beside.ts";
 import { VERSION } from "../own/version.ts";
 import { fake } from "./fakes.ts";
 
@@ -26,7 +28,7 @@ async function app({ plugins = [] as Listed[], env = {} as NodeJS.ProcessEnv, se
   const tools = new Map<string, { execute: (input: unknown, context: unknown) => Promise<unknown> }>();
   const decided: string[] = [];
   const sent: { method: string; params: any }[] = [];
-  const said: string[] = [];
+  let words: () => Promise<Words> = async () => ({ hints: [] });
   const events: unknown[] = [];
   const inbox = new Map<string, unknown>();
   let wake = () => {};
@@ -34,6 +36,7 @@ async function app({ plugins = [] as Listed[], env = {} as NodeJS.ProcessEnv, se
   const publish = (event: unknown) => { events.push(event); wake(); };
   const ctx = fake<Parameters<typeof setupOwn>[0]>({
     app: { name: "opencode", version: "2.7.0", channel: "latest" },
+    rpc: { register: async (_definition: unknown, handlers: { words: () => Promise<Words> }) => { words = handlers.words; return { dispose: async () => {} }; } },
     location: { directory: "/work/project" },
     plugin: { list: async () => ({ data: plugins }) },
     event: { subscribe: ({ signal }: { signal: AbortSignal }) => ({ async *[Symbol.asyncIterator]() {
@@ -71,7 +74,7 @@ async function app({ plugins = [] as Listed[], env = {} as NodeJS.ProcessEnv, se
     integration: { connection: { active: async () => ({ type: "env", name: "ANTHROPIC_API_KEY" }) } },
   });
   const stop = await setupOwn(ctx, {
-    env: { XDG_DATA_HOME: home, ...env }, say: (message) => said.push(message),
+    env: { XDG_DATA_HOME: home, ...env },
     dial: () => async (asked): Promise<Route> => {
       if (away) throw Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" });
       ask = asked;
@@ -83,7 +86,7 @@ async function app({ plugins = [] as Listed[], env = {} as NodeJS.ProcessEnv, se
     await hooks.get("context")!(fake<SessionContext>(event));
     return event;
   };
-  return { home, hooks, offered, tools, decided, sent, said, publish, stop, request, inbox, ask: (method: string, params: unknown) => ask(method, params, new AbortController().signal) };
+  return { home, hooks, offered, tools, decided, sent, words: () => words(), publish, stop, request, inbox, ask: (method: string, params: unknown) => ask(method, params, new AbortController().signal) };
 }
 const serve = (method: string, { path }: { path?: string }) => method !== "personal.exchange" ? {}
   : path === "/own/tools" ? { tools: TOOLS } : path === "/own/step" ? { history: "app", guidance: "Use search." } : {};
@@ -127,17 +130,18 @@ test("without CortexKit OpenCode starts, and a request goes out as OpenCode buil
   const own = await app({ away: true });
   assert.deepEqual([...own.offered], []);
   const { system, messages } = await own.request();
-  assert.deepEqual([system.length, messages.length, own.said.length], [1, 1, 1]);
-  assert.match(own.said[0]!, /missing until you restart OpenCode/);
+  const { hints } = await own.words();
+  assert.deepEqual([system.length, messages.length, hints.length], [1, 1, 1]);
+  assert.match(hints[0]!, /missing until you restart OpenCode/);
   await own.stop!();
   const refused = await app({ answer: () => { throw Object.assign(new Error("Switched off."), { code: "personal_chats_off" }); } });
-  assert.deepEqual(refused.said, [], "switched off is the person's own choice");
+  assert.deepEqual(await refused.words(), { hints: [] }, "switched off is the person's own choice");
   await refused.stop!();
 });
 
 test("the person hears which part of CortexKit is too old for this app", async () => {
   const own = await app({ answer: (method, params) => params?.path === "/own/tools" ? { tools: [], missing: [], too_old: ["aft", "magic-context"] } : serve(method, params) });
-  assert.deepEqual(own.said, ["Code Tools and CortexKit Memory are too old for your own OpenCode. Update CortexKit to use them here."]);
+  assert.deepEqual((await own.words()).hints, ["Code Tools and CortexKit Memory are too old for your own OpenCode. Update CortexKit to use them here."]);
   await own.stop!();
 });
 
@@ -200,13 +204,53 @@ test("beside a plugin that this one replaces it takes its tools back and leaves 
     const own = await app({ plugins: [plugin], answer: serve });
     const { system } = await own.request();
     await own.request("ses_2");
-    assert.deepEqual([system.length, own.offered.size, own.said.length, paths(own.sent).includes("/own/step")], [1, 0, 1, false]);
+    assert.deepEqual([system.length, own.offered.size, paths(own.sent).includes("/own/step")], [1, 0, false]);
+    assert.match((await own.words()).off!, /^An old CortexKit plugin \(@cortexkit\/\S+\) still runs, so the new one does nothing in this folder\./);
     await own.stop!();
   }
   const failed = await app({ plugins: [{ id: "aft-opencode", source: { type: "local" }, state: { status: "failed" } }], answer: serve });
   await failed.request();
-  assert.deepEqual([failed.offered.size, failed.said], [1, []]);
+  assert.deepEqual([failed.offered.size, await failed.words()], [1, { hints: [] }]);
   await failed.stop!();
+});
+
+test("an old plugin that leaves its work to this one doesn't count, in its folder and as the only one", async () => {
+  const marks = globalThis as Record<symbol, Set<string> | undefined>;
+  const aside = Symbol.for("cortexkit.steps-aside/v1");
+  const active = { state: { status: "active" } } as const;
+  const byName = { source: { type: "package", target: "@cortexkit/aft-opencode@0.82.0" }, ...active } as const;
+  const byPath = { id: "aft-opencode", source: { type: "local" }, ...active } as const;
+  const works = async (plugins: Listed[]) => {
+    const own = await app({ plugins, answer: serve });
+    await own.request();
+    const worked = paths(own.sent).includes("/own/step");
+    assert.equal((await own.words()).off === undefined, worked);
+    await own.stop!();
+    return worked;
+  };
+  try {
+    marks[aside] = new Set(["@cortexkit/aft-opencode\n/work/project"]);
+    assert.ok(await works([byName]));
+    assert.ok(await works([byPath]));
+    assert.ok(!await works([byName, byPath]), "one of the two still works");
+    assert.ok(!await works([byName, { id: "opencode-magic-context", source: { type: "local" }, ...active }]));
+    marks[aside] = new Set(["@cortexkit/aft-opencode\n/work/another", "@cortexkit/aft-opencode"]);
+    assert.ok(!await works([byName]), "it stepped aside in another folder");
+  } finally { delete marks[aside]; }
+});
+
+test("the settings file that still names an old plugin is named", async () => {
+  const home = await mkdtemp(join(tmpdir(), "own-beside-"));
+  const folder = join(home, "project");
+  await mkdir(folder);
+  const store = storeOf("latest", { XDG_CONFIG_HOME: join(home, "config") }, home)!;
+  const list = async () => ({ data: [{ source: { type: "package", target: "@cortexkit/opencode-magic-context@latest" }, state: { status: "active" } }] });
+  const beside = () => besideOld(fake<Parameters<typeof besideOld>[0]>({ plugin: { list } }), folder, store, {});
+  assert.deepEqual(await beside(), { plugin: "@cortexkit/opencode-magic-context" });
+  const file = join(folder, "opencode.jsonc");
+  await writeFile(file, '{ "plugins": ["@cortexkit/opencode-magic-context@latest"] }');
+  assert.deepEqual(await beside(), { plugin: "@cortexkit/opencode-magic-context", file });
+  assert.match(standsAside((await beside())!), /is still listed in .*opencode\.jsonc, so the new one does nothing/);
 });
 
 test("the module hears of a deletion and an undo, and a chat it calls changed asks again", async () => {

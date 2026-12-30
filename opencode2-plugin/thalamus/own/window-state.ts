@@ -8,6 +8,8 @@ const STATUS_WAIT = 1_500;
 const COMMAND_WAIT = 10_000;
 const RUN_WAIT = 20_000;
 const AGE = 60_000;
+// The code of an error whose own message is for the person.
+export const STANDS_ASIDE = "stands_aside";
 
 type UI = {
   show: (preview: PreviewView) => Promise<boolean | undefined>;
@@ -22,6 +24,7 @@ const needsPreview = (answer: unknown, version: string) => {
 };
 const statusMessage = (error: unknown) => {
   const code = fault(error).code;
+  if (code === STANDS_ASIDE) return (error as Error).message;
   return code === "not_started" ? words.notStarted : code === "no_memory" ? words.noMemory : words.away;
 };
 const noticeLine = ({ sentence, lines }: CommandView) =>
@@ -117,7 +120,8 @@ export function createWindowState(request: Link["appRequest"], publish: (view: S
     const preview = async () => {
       try { return buildPreview(await request("personal.command_preview", args, COMMAND_WAIT)); }
       catch (error) {
-        ui.notice(fault(error).unsent || !fault(error).code ? words.away : reasonSentence(fault(error).code));
+        const { code, unsent } = fault(error);
+        ui.notice(code === STANDS_ASIDE ? statusMessage(error) : unsent || !code ? words.away : reasonSentence(code));
         return undefined;
       }
     };
