@@ -241,14 +241,6 @@ impl Connection for DaemonConnection {
                 "reply":test_trace_reply(&result)}),
             );
         }
-        #[cfg(feature = "test-support")]
-        if let Some((path, seq)) = budget_trace {
-            append_test_trace(
-                &path,
-                json!({"pid":std::process::id(), "seq":seq,
-                "reply":test_trace_reply(&result)}),
-            );
-        }
         result.map_err(failure)
     }
 }

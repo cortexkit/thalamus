@@ -1388,7 +1388,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2191,7 +2191,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2787,7 +2787,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3087,7 +3087,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "52d1cfed4120b4d927bf7c0f86d2087a4a7d6027c906d9f9d525a80573b9be51"
 dependencies = [
  "libc",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3145,9 +3145,9 @@ dependencies = [
 
 [[package]]
 name = "subc-client-rs"
-version = "0.52.45"
+version = "0.52.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c254aec45f30eb6855f374dfe8f626a8daeddac87b839155489a3eb091a24fe2"
+checksum = "1906e02f26fffa523fdd015458d2a13e1cd49b68be7df8a43c70bae101a8835c"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -3180,9 +3180,9 @@ dependencies = [
 
 [[package]]
 name = "subc-control"
-version = "0.52.35"
+version = "0.52.38"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b8ddf98e68eec3e5a86412d453866aeac2faa9296617a833b1f42bb73ddc304b"
+checksum = "f580ae574081894d7658ee39a43a039faa551ca787982a3d55f2e179ad9eb7fc"
 dependencies = [
  "serde",
  "serde_json",
@@ -3201,9 +3201,9 @@ dependencies = [
 
 [[package]]
 name = "subc-os"
-version = "0.1.102"
+version = "0.1.103"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d5e24c298f3c30d04006ef6dae6f3d89865d629194ad4d5f88c7c9acb737b7ae"
+checksum = "9b2225585d787f762cecd385eea554867707080f597d516c1e2040876faa94c8"
 dependencies = [
  "libc",
  "plist",
@@ -3234,9 +3234,9 @@ dependencies = [
 
 [[package]]
 name = "subc-protocol"
-version = "0.40.27"
+version = "0.40.29"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "496f9ec7eb1aa9b354b7e55fd18b3e22f482535520883e1f7230817d3c30a4af"
+checksum = "525da02293eb5d38fb2ed8f31d20a9b917ed44b4102cde2d7cb96e0427973194"
 dependencies = [
  "base64 0.22.1",
  "cortexkit-causes",
@@ -3249,9 +3249,9 @@ dependencies = [
 
 [[package]]
 name = "subc-transport"
-version = "0.20.5"
+version = "0.20.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cdb7e3bc860f7bd6c0f6bcbf582e4d0de9da5ee4e531887c8181f6cac131486b"
+checksum = "0ff83327b6e147756c39c3f1210a1c3f806753629582faabac0e5da81d47d953"
 dependencies = [
  "getrandom 0.2.17",
  "hmac",
@@ -3342,15 +3342,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "thalamus-harness"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "cortexkit-role-agent-data",
  "cortexkit-role-llm-runner 0.10.113",
@@ -3369,7 +3369,7 @@ dependencies = [
 
 [[package]]
 name = "thalamus-harness-archive"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "base64 0.22.1",
  "broca-neutral",
@@ -3392,7 +3392,7 @@ dependencies = [
 
 [[package]]
 name = "thalamus-harness-module"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "async-nats",
  "async-trait",
@@ -3476,7 +3476,7 @@ dependencies = [
 
 [[package]]
 name = "thalamus-harness-opencode"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "base64 0.22.1",
  "broca-owner-only",
@@ -3496,7 +3496,7 @@ dependencies = [
 
 [[package]]
 name = "thalamus-harness-pi"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "broca-owner-only",
  "rand 0.8.7",
@@ -3509,7 +3509,7 @@ dependencies = [
 
 [[package]]
 name = "thalamus-harness-runner"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "async-nats",
  "async-trait",
@@ -3565,7 +3565,7 @@ dependencies = [
 
 [[package]]
 name = "thalamus-harness-support"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "broca-owner-only",
  "libc",
@@ -3581,7 +3581,7 @@ dependencies = [
 
 [[package]]
 name = "thalamus-high-water"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "broca-owner-only",
  "cortexkit-cli-output",
@@ -3599,7 +3599,7 @@ dependencies = [
 
 [[package]]
 name = "thalamus-holder"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3626,7 +3626,7 @@ dependencies = [
 
 [[package]]
 name = "thalamus-host-supervisor"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "libc",
 ]
@@ -3922,7 +3922,7 @@ checksum = "f2f6fb2847f6742cd76af783a2a2c49e9375d0a111c7bef6f71cd9e738c72d6e"
 dependencies = [
  "memoffset",
  "tempfile",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

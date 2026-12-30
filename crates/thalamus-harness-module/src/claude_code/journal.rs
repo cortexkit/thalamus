@@ -1212,27 +1212,6 @@ impl Journal {
                     .last_request()
                     .is_some_and(|last| last.id == base)
             });
-        // A translated answer has no provider ID. When a new answer says
-        // exactly the same thing, its own requestRef still identifies it if
-        // the next request keeps its whole parent and appends that answer.
-        // Do not change the names already issued by older journal formats.
-        let appended = if extends
-            && !self.index.journal_suffix.is_empty()
-            && self.latest.as_ref().is_ok_and(|path| path.len() == keep)
-        {
-            base.and_then(|base| {
-                let key = self.index.reply(base)?;
-                let hash = self.index.hash(key);
-                let mid = self.index.reply_mid(base)?;
-                (tail.first() == Some(hash)
-                    && self.unlinked_blobs.contains(hash)
-                    && !self.open_index.by_mid.contains_key(&mid)
-                    && !self.settled_index.at.contains_key(&mid))
-                .then_some((key, mid))
-            })
-        } else {
-            None
-        };
         let latest_index = self.index.request_count();
         let request = RequestRef {
             id,
@@ -1556,7 +1535,7 @@ impl Journal {
         }
     }
 
-    fn update_open_index(&mut self, keep: usize, id: &str, appended: Option<(MessageKey, Mid)>) {
+    fn update_open_index(&mut self, keep: usize, id: &str) {
         let hidden = self
             .latest
             .as_ref()
@@ -1587,7 +1566,7 @@ impl Journal {
             .index
             .last_request()
             .and_then(|last| last.started_at_ms);
-        for (at, key) in suffix.into_iter().enumerate() {
+        for key in suffix {
             let occurrence = self.settled_count(key) + self.open_index.positions(key).len();
             let unseen = remaining.get_mut(&key).unwrap();
             let total = occurrence + *unseen;
@@ -2170,7 +2149,7 @@ impl Journal {
     /// Index the newest request's messages anew, from the first on.
     fn reindex_open(&mut self) {
         if let Some(id) = self.index.last_request().map(|last| last.id.to_owned()) {
-            self.update_open_index(0, &id, None);
+            self.update_open_index(0, &id);
         }
     }
 

@@ -171,7 +171,7 @@ jobs:
         uses: actions/checkout@v5
         with:
           repository: cortexkit/subconscious
-          ref: af0d4d883aa106f87f05e2a5f20c694606fb4bb9
+          ref: 3b63c1ac6b5a083d48a67972d653aa97fc97804d
           path: subconscious
           persist-credentials: false
 

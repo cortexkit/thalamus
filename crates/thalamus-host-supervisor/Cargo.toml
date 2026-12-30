@@ -1,6 +1,6 @@
 [package]
 name = "thalamus-host-supervisor"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2021"
 license.workspace = true
 publish = false
