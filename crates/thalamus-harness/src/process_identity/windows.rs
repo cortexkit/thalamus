@@ -14,6 +14,13 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
 };
 
+mod file_owner;
+mod list;
+mod unlink;
+pub use file_owner::store_owned_by_current_user;
+pub use list::{processes_of_current_user, UserProcess};
+pub use unlink::unlink_beneath;
+
 fn open(pid: u32) -> Result<Option<OwnedHandle>, IdentityError> {
     if pid <= 4 {
         return Err(IdentityError::Mismatch(pid));
@@ -83,48 +90,61 @@ pub(super) fn current_sid() -> io::Result<String> {
 }
 
 fn token_user_sid(process: HANDLE) -> io::Result<String> {
+    let token = process_token(process)?;
+    let (buffer, _) = token_information(&token, TokenUser, size_of::<TOKEN_USER>())?;
+    // SAFETY: the successful TokenUser query initialized the aligned TOKEN_USER and its SID.
+    let user = unsafe { &*buffer.as_ptr().cast::<TOKEN_USER>() };
+    sid_string(user.User.Sid)
+}
+
+fn process_token(process: HANDLE) -> io::Result<OwnedHandle> {
     let mut token = null_mut();
     // SAFETY: process is valid and token is a writable handle slot.
     if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: OpenProcessToken returned a real handle owned by this call.
-    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    Ok(unsafe { OwnedHandle::from_raw_handle(token) })
+}
+
+fn token_information(
+    token: &OwnedHandle,
+    class: windows_sys::Win32::Security::TOKEN_INFORMATION_CLASS,
+    minimum: usize,
+) -> io::Result<(Vec<MaybeUninit<usize>>, usize)> {
     let raw = token.as_raw_handle();
     let mut bytes = 0;
     // SAFETY: a zero-length buffer requests only the required length.
-    let result = unsafe { GetTokenInformation(raw, TokenUser, null_mut(), 0, &mut bytes) };
+    let result = unsafe { GetTokenInformation(raw, class, null_mut(), 0, &mut bytes) };
     if result == 0 {
         let error = io::Error::last_os_error();
         if error.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) {
             return Err(error);
         }
     }
-    if (bytes as usize) < size_of::<TOKEN_USER>() {
-        return Err(io::Error::other("incomplete process token user"));
+    if (bytes as usize) < minimum {
+        return Err(io::Error::other("incomplete process token information"));
     }
     // The returned TOKEN_USER contains a pointer, so align its storage to pointer width.
     let mut buffer =
         vec![MaybeUninit::<usize>::uninit(); (bytes as usize).div_ceil(size_of::<usize>())];
     let mut written = 0;
     // SAFETY: buffer has room for `bytes` bytes; written is a writable size output.
-    if unsafe {
-        GetTokenInformation(
-            raw,
-            TokenUser,
-            buffer.as_mut_ptr().cast(),
-            bytes,
-            &mut written,
-        )
-    } == 0
+    if unsafe { GetTokenInformation(raw, class, buffer.as_mut_ptr().cast(), bytes, &mut written) }
+        == 0
     {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: the successful TokenUser query initialized the aligned TOKEN_USER and its SID.
-    let user = unsafe { &*buffer.as_ptr().cast::<TOKEN_USER>() };
+    if written < minimum as u32 || written > bytes {
+        return Err(io::Error::other("incomplete process token information"));
+    }
+    Ok((buffer, written as usize))
+}
+
+fn sid_string(sid: windows_sys::Win32::Security::PSID) -> io::Result<String> {
     let mut text = null_mut();
-    // SAFETY: user.User.Sid points into buffer, and text is a writable pointer slot.
-    if unsafe { ConvertSidToStringSidW(user.User.Sid, &mut text) } == 0 {
+    // SAFETY: callers pass a SID from a live token buffer or security descriptor.
+    if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: the successful conversion allocated a NUL-terminated UTF-16 SID string.

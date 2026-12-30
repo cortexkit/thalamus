@@ -39,6 +39,26 @@ use super::notices::Outbox;
 use super::session::timing::span;
 use super::views::{Rendered, Views};
 
+/// Set a chat's starting number without overwriting an existing floor or other view state.
+pub(crate) fn write_number_floor(
+    db: &rusqlite::Connection,
+    session_ref: &str,
+    floor: u64,
+) -> rusqlite::Result<()> {
+    let encode = |error| rusqlite::Error::ToSqlConversionFailure(Box::new(error));
+    let outbox = serde_json::to_string(&Outbox::default()).map_err(encode)?;
+    let setup = serde_json::to_string(&SetupState::default()).map_err(encode)?;
+    db.prepare_cached(
+        "INSERT INTO runner_compaction_session(session_ref,views,outbox,setup)
+         VALUES (?1,json_object('import_tag_floor',json(?2)),?3,?4)
+         ON CONFLICT(session_ref) DO UPDATE
+         SET views=json_set(views,'$.import_tag_floor',json(?2))
+         WHERE json_extract(views,'$.import_tag_floor') IS NULL",
+    )?
+    .execute(params![session_ref, floor.to_string(), outbox, setup])?;
+    Ok(())
+}
+
 mod omissions;
 pub(crate) use omissions::recorded_for_message;
 pub use omissions::seed_omitted_parts;
@@ -160,6 +180,11 @@ pub struct SetupState {
     /// moved chat's sealed history. Omitted while false, as the members above.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sealed_history: bool,
+    /// Whether the provider declared `compaction-host-compacted/v1` at its latest Setup
+    /// (compaction contract M3): only then do Setup and notices name the newest message that
+    /// the host's own compaction replaces. Omitted while false, as the members above.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub host_compacted: bool,
     /// The model provider's latest length refusal of one of the session's requests, kept
     /// until a view newer than the one applied then applies ([`KeptRefusal`]). Kept here
     /// so it survives a restart of this module without a table of its own. Omitted while
@@ -408,22 +433,23 @@ impl CompactionStore {
         if floors.peek().is_none() {
             return Ok(());
         }
-        let outbox = serde_json::to_string(&Outbox::default())?;
-        let setup = serde_json::to_string(&SetupState::default())?;
         self.store.with_conn_fenced(|tx| {
-            let mut write = tx.prepare_cached(
-                "INSERT INTO runner_compaction_session(session_ref,views,outbox,setup)
-                 VALUES (?1,json_object('import_tag_floor',json(?2)),?3,?4)
-                 ON CONFLICT(session_ref) DO UPDATE
-                 SET views=json_set(views,'$.import_tag_floor',json(?2))
-                 WHERE json_extract(views,'$.import_tag_floor') IS NULL",
-            )?;
             for (session_ref, floor) in floors {
-                write.execute(params![session_ref, floor.to_string(), outbox, setup])?;
+                write_number_floor(tx, session_ref, floor)?;
             }
             Ok(())
         })?;
         Ok(())
+    }
+
+    pub(super) fn seed_number_floor(
+        &self,
+        session_ref: &str,
+        floor: u64,
+    ) -> Result<(), crate::Error> {
+        self.read_anew_after(session_ref, || {
+            self.write_number_floors([(session_ref, floor)])
+        })
     }
 
     #[cfg(any(test, feature = "test-seams"))]

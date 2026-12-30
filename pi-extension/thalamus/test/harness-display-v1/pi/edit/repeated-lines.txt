@@ -1,0 +1,11 @@
+CALL
+edit note.txt
+COLLAPSED
+edited note.txt (+1/-1)
+EXPANDED
+-1 a
+  2 b
+  3 a
+ -4 a
+  5 b
+ +4 a

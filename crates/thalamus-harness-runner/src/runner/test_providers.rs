@@ -54,6 +54,8 @@ pub struct Mc {
     pub catalog_down: AtomicBool,
     /// Hold the next notice before the provider receives it.
     pub notice_gate: Mutex<Option<NoticeGate>>,
+    /// The answer to `compaction.setup`; `ready` when unset.
+    pub setup_answer: Mutex<Option<Value>>,
     /// Hold the answer to the next Setup after the provider received it.
     pub setup_gate: Mutex<Option<NoticeGate>>,
 }
@@ -99,7 +101,10 @@ impl Mc {
                 let by_phase = self.phase_answers.lock().unwrap().get(phase).cloned();
                 by_phase.or_else(|| self.hook_answer.lock().unwrap().clone())
             }
-            Some("compaction.setup") => Some(json!({"answer": "ready"})),
+            Some("compaction.setup") => {
+                let answer = self.setup_answer.lock().unwrap().clone();
+                Some(answer.unwrap_or_else(|| json!({"answer": "ready"})))
+            }
             Some("compaction.notice") => Some(json!({"answer": "received"})),
             Some("compaction.ride") => Some(match self.ride_view.lock().unwrap().clone() {
                 Some(view) => json!({"answer": "view", "view": view}),

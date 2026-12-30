@@ -97,8 +97,17 @@ fn main() {
 fn embed_trees(root: &Path, has_git_dir: bool) -> io::Result<()> {
     let tracked = has_git_dir
         .then(|| {
+            // A new file that isn't in Git yet belongs to the tree too. Left out, the plugin
+            // would miss an import and nobody would hear of it before an app loads it.
             Command::new("git")
-                .args(["ls-files", "--cached", "-z", "--"])
+                .args([
+                    "ls-files",
+                    "--cached",
+                    "--others",
+                    "--exclude-standard",
+                    "-z",
+                    "--",
+                ])
                 .args(HOST_TREES.map(|(_, tree)| tree))
                 .current_dir(root)
                 .output()

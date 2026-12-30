@@ -2,7 +2,7 @@
 use cortexkit_role_llm_runner::run::HeldCall;
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use subc_client_rs::CallError;
 use tokio::sync::watch;
@@ -27,19 +27,33 @@ struct State {
     stopping: bool,
 }
 
+/// Shared with the module's one daemon connection, independently of its runners.
+type DaemonConnectionState = watch::Sender<State>;
+
+/// The upgrade handle of one runner. Held calls and scope recovery are local to it.
 #[derive(Default)]
 pub struct Upgrade {
-    state: watch::Sender<State>,
+    state: Arc<DaemonConnectionState>,
     held: Mutex<HeldByDispatch>,
     /// The scopes whose epoch the daemon refused. They are kept here because everything that
     /// opens a session's route already holds this value, to wait out an announced reconnect.
     pub scopes: std::sync::Arc<crate::scope_epochs::ScopeEpochs>,
     /// The daemon's list of modules. It is kept here so that one watch follows it for the
     /// whole module: the list has half a megabyte, and each watch loads it at each change.
-    pub(crate) catalog: crate::native_tools::subc_route::CatalogCache,
+    pub(crate) catalog: Arc<crate::native_tools::subc_route::CatalogCache>,
 }
 
 impl Upgrade {
+    /// Another runner over the same daemon connection, with independent held calls and scopes.
+    pub fn for_another_runner(&self) -> Self {
+        Self {
+            state: self.state.clone(),
+            held: Mutex::default(),
+            scopes: Arc::new(self.scopes.for_another_runner()),
+            catalog: self.catalog.clone(),
+        }
+    }
+
     #[cfg(any(unix, test, feature = "test-support", feature = "test-seams"))]
     pub fn raise(&self) {
         self.state.send_if_modified(|state| {
@@ -167,6 +181,39 @@ impl Upgrade {
         calls.reverse();
         calls
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn personal_held_calls_keep_their_own_identity_through_one_daemon_upgrade() {
+    let managed = Upgrade::default();
+    let personal = managed.for_another_runner();
+    let session = "same-session";
+    let run = "same-run";
+    let held = |at_ms| {
+        HeldCall::new(
+            "same-call".to_owned(),
+            "aft".to_owned(),
+            "tool".to_owned(),
+            "held".to_owned(),
+            at_ms,
+        )
+    };
+    let managed_call = managed.hold(session, Some(run.into()), held(11), 1);
+    let personal_call = personal.hold(session, Some(run.into()), held(22), 1);
+
+    let generation = managed.generation();
+    managed.raise();
+    assert!(personal.cut_off(generation));
+    assert_eq!(personal.generation(), managed.generation());
+    managed.clear();
+    assert!(personal.ready().await);
+    assert_eq!(managed.held_calls(session, run)[0].held_at_ms(), 11);
+    assert_eq!(personal.held_calls(session, run)[0].held_at_ms(), 22);
+    drop(personal_call);
+    assert!(personal.held_calls(session, run).is_empty());
+    assert_eq!(managed.held_calls(session, run)[0].held_at_ms(), 11);
+    drop(managed_call);
 }
 
 #[derive(Clone, Copy)]

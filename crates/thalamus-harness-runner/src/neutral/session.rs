@@ -120,8 +120,9 @@ impl Item {
 pub struct Facts {
     /// The session's harness, kept only in memory for diagnostics, never sent in Setup.
     pub harness: String,
-    /// Whether a host this runner has can start the provider's child sessions: the
-    /// session's own host, or the one Setup names. Kept only in memory, never sent in
+    /// Whether the provider can have its own work done: a host this runner has can start its
+    /// child sessions (the session's own host, or the one Setup names), or the session is a
+    /// person's own chat and the app answers its questions. Kept only in memory, never sent in
     /// Setup or stored.
     pub child_sessions_available: bool,
     /// The plan's compaction item: the provider module and the preset, the session's
@@ -155,6 +156,12 @@ pub struct Facts {
     /// The harness Setup names for the sessions the provider creates for this session's
     /// work (`child_harness`, W5.1), when the session's own host can't create them.
     pub child_harness: Option<String>,
+    /// Whether the session's host compacts by itself, which Setup says (`host_can_compact`).
+    pub host_can_compact: bool,
+    /// Whether every request of the session is planned behind its Setup, one after the other,
+    /// as in a person's own app. Then a view that the provider hands over while Setup is open
+    /// is always in time for the request at hand.
+    pub requests_follow_setup: bool,
     /// The session's signed floor its requests render under
     /// ([`crate::runner::signed_floor`]): every plan leaves out the signed parts at or
     /// before it on a route that binds them, and every view is checked under it. It
@@ -418,6 +425,7 @@ impl Facts {
             detects_cache_expiry: self.detects_cache_expiry,
             detects_account_change: self.detects_account_change,
             child_harness: self.child_harness.as_deref(),
+            host_can_compact: self.host_can_compact,
             signed_floor: self
                 .reported_floor()
                 .filter(|_| floor_declared)
@@ -1024,6 +1032,87 @@ impl Compaction {
             .await
     }
 
+    pub(crate) async fn personal_fork_floor(
+        &self,
+        session_ref: &str,
+        floor: Option<u64>,
+    ) -> Result<(), String> {
+        if let Some(floor) = floor {
+            let _guard = self.lock(session_ref).lock_owned().await;
+            if self.read(session_ref)?.views.import_tag_floor.is_none() {
+                self.store
+                    .seed_number_floor(session_ref, floor)
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn personal_fork(
+        &self,
+        session_ref: &str,
+        origin: Option<cortexkit_role_compaction::setup::ForkedFrom>,
+        copied_marker: bool,
+    ) -> Result<(), String> {
+        let _guard = self.lock(session_ref).lock_owned().await;
+        let mut stored = self.load(session_ref)?;
+        if stored.views.personal_fork != origin
+            || stored.views.personal_copied_marker != copied_marker
+        {
+            let views = Arc::make_mut(&mut stored.views);
+            if views.applied.is_some() && (origin.is_some() || copied_marker) {
+                views.personal_fork_consumed = true;
+            }
+            views.personal_fork = if views.personal_fork_consumed {
+                None
+            } else {
+                origin
+            };
+            views.personal_copied_marker = copied_marker;
+            self.save(session_ref, &mut stored)?;
+        }
+        Ok(())
+    }
+
+    async fn setup_personal_fork(
+        views: &Views,
+        route: &dyn Route,
+        host_compacted: bool,
+        entries: &[Entry],
+    ) -> Result<Option<cortexkit_role_compaction::setup::ForkedFrom>, String> {
+        if let Some(origin) = &views.personal_fork {
+            if route
+                .provides(cortexkit_role_compaction::COMPACTION_FORKS_PROVIDES)
+                .await
+                .unwrap_or(false)
+            {
+                return Ok(Some(origin.clone()));
+            }
+        } else if views.personal_copied_marker
+            && host_compacted
+            && views.waits_behind().is_some_and(|through| {
+                let prefix = usize::try_from(through.ordinal)
+                    .ok()
+                    .and_then(|end| entries.get(..end));
+                prefix.is_some_and(|prefix| {
+                    prefix.last().is_some_and(|last| last.mid == through.mid)
+                        && prefix
+                            .iter()
+                            .enumerate()
+                            .all(|(i, entry)| entry.ordinal == i as u64 + 1)
+                })
+            })
+        {
+            // A copied marker with no provable origin stands as the app's own summary.
+            // A provider that can read the messages before the marker can compact it as a new chat.
+            return Ok(None);
+        }
+        if views.personal_copied_marker {
+            return Err("the provider cannot manage the app's copied compaction marker".into());
+        }
+        Ok(None)
+    }
+
     async fn setup_with_media(
         &self,
         session_ref: &str,
@@ -1071,6 +1160,22 @@ impl Compaction {
             )
             .await
             .unwrap_or(false);
+        let host_compacted = self
+            .declares(
+                &facts.provider,
+                route,
+                cortexkit_role_compaction::COMPACTION_HOST_COMPACTED_PROVIDES,
+            )
+            .await
+            .unwrap_or(false);
+        let personal_fork = {
+            let views = self.views(session_ref)?;
+            if views.personal_fork_consumed || views.applied.is_some() {
+                None
+            } else {
+                Self::setup_personal_fork(&views, route, host_compacted, entries).await?
+            }
+        };
         let omission_setup = self.omitted.token(session_ref);
         let omitted_parts = self.omitted.project(session_ref, entries);
         let named = Named::of(&omitted_parts);
@@ -1081,15 +1186,16 @@ impl Compaction {
         let no_reply_yet = !entries
             .iter()
             .any(|entry| entry.role == cortexkit_role_compaction::read::Role::Assistant);
-        let (applied, sealed_through, statement_seq) = {
+        let (applied, sealed_through, compacted_through, statement_seq) = {
             let _guard = self.lock(session_ref).lock_owned().await;
             let views = &self.read(session_ref)?.views;
             let applied = views.applied_name();
+            let compacted_through = views.waits_behind().filter(|_| host_compacted).cloned();
             let sealed_through = views.sealed_through().filter(|_| sealed_history);
             let statement_seq = stamped
                 .then(|| self.next_statement_seq(session_ref))
                 .transpose()?;
-            (applied, sealed_through, statement_seq)
+            (applied, sealed_through, compacted_through, statement_seq)
         };
         let signed_floor = route
             .provides(cortexkit_role_compaction::COMPACTION_SIGNED_FLOOR_PROVIDES)
@@ -1106,7 +1212,8 @@ impl Compaction {
             self.setup_declaration(facts, route, role::COMPACTION_MEDIA_LIMITS_PROVIDES, true)
                 .await
         };
-        let view_in_setup = no_reply_yet && applied.is_none();
+        let view_in_setup = (no_reply_yet || facts.requests_follow_setup) && applied.is_none();
+        let sends_fork = personal_fork.is_some();
         let mut request =
             super::setup::request(&facts.setup_session(signed_floor), applied, newest, now_ms);
         if view_in_setup {
@@ -1115,6 +1222,12 @@ impl Compaction {
         request = request.with_media_limits(facts.media.clone(), media_declared == Some(true));
         if let Some(through) = sealed_through {
             request = request.with_sealed_through(through);
+        }
+        if let Some(through) = compacted_through.filter(|_| personal_fork.is_none()) {
+            request = request.with_host_compacted_through(through, true);
+        }
+        if let Some(origin) = personal_fork {
+            request = request.with_forked_from(origin, true);
         }
         if let Some(seq) = statement_seq {
             request = request.with_statement_order(generation.clone(), seq, true)?;
@@ -1126,8 +1239,8 @@ impl Compaction {
         // Both calls leave the module with the session's lock released, as every call to
         // another module does here: that lock also orders the session's model steps. What
         // they answer is stored under the lock below.
-        let (outcome, declared, notes_declared, render_failed_declared) = tokio::join!(
-            provider::setup(route, &request),
+        let ((outcome, left_to_host), declared, notes_declared, render_failed_declared) = tokio::join!(
+            provider::setup_and_who_compacts(route, &request),
             self.setup_declaration(
                 facts,
                 route,
@@ -1164,6 +1277,7 @@ impl Compaction {
             .insert(session_ref.to_owned(), numbers_unknown);
         stored.setup.signed_floor = signed_floor;
         stored.setup.sealed_history = sealed_history;
+        stored.setup.host_compacted = host_compacted && !sends_fork;
         stored.setup.notes_tokens = notes_declared.unwrap_or_else(|error| {
             tracing::info!(target: "runner", session_ref, provider = %facts.provider, %error,
                 "the catalog couldn't say whether the provider takes separate note counts; they stay in the system count until the next Setup");
@@ -1178,6 +1292,14 @@ impl Compaction {
                     (media_declared == Some(true)).then(|| facts.serving_route());
                 stored.setup.failed_at_ms = None;
                 stored.outbox.set_up(named);
+                if stored.views.left_to_host != left_to_host {
+                    tracing::info!(target: "compaction", session = session_ref, ?left_to_host,
+                        "who compacts the session changed: the host while this is set, else the provider");
+                    let dropped = Arc::make_mut(&mut stored.views).leave_to_host(left_to_host);
+                    if let Some((version, refusal)) = dropped {
+                        stored.outbox.event(Event::ViewRefused { version, refusal });
+                    }
+                }
                 self.setups
                     .lock()
                     .expect("setups")
@@ -1437,11 +1559,19 @@ impl Compaction {
                     pending.version = version;
                     pending.through = through;
                     pending.checkpoint = checkpoint;
-                    let refused = failed.contains(&pending.id);
+                    // A person's own app also compacts when it wants to, under an id of its
+                    // own, and takes the same text. The asked marker isn't needed then.
+                    if let Some(id) = standing(&pending.through, checkpoint) {
+                        pending.id = id;
+                        pending.written = true;
+                        stored.outbox.event(Event::MarkerWritten { version });
+                    }
+                    let refused = !pending.written && failed.contains(&pending.id);
                     if refused {
                         pending.id = new_id();
                     }
-                    let retry = refused || pending.asked_at_ms + MARKER_RETRY_MS <= now_ms;
+                    let retry = refused
+                        || !pending.written && pending.asked_at_ms + MARKER_RETRY_MS <= now_ms;
                     if retry {
                         pending.asked_at_ms = now_ms;
                     }
@@ -2413,6 +2543,10 @@ impl Compaction {
             if stored.setup.sealed_history {
                 notice.sealed_through = stored.views.sealed_through();
             }
+            if let Some(through) = stored.views.waits_behind() {
+                notice = notice
+                    .with_host_compacted_through(through.clone(), stored.setup.host_compacted);
+            }
             (notice, wake)
         };
         let (notice, woke) = notice;
@@ -3286,6 +3420,57 @@ impl Compaction {
         self.save(session_ref, &mut stored)
     }
 
+    /// The host's requests start with a compaction of its own from now on, or don't any more
+    /// ([`super::views::Views::note_host_compaction`]). The provider is owed a notice, which
+    /// the caller sends: it hands over a view that reaches behind the compaction.
+    pub(crate) async fn host_compacted(
+        &self,
+        session_ref: &str,
+        now: Option<super::views::HostCompacted>,
+        reached: &[String],
+    ) -> Result<(), String> {
+        let _guard = self.lock(session_ref).lock_owned().await;
+        let mut stored = self.load(session_ref)?;
+        let refused = Arc::make_mut(&mut stored.views).note_host_compaction(now, reached);
+        for (version, refusal) in refused {
+            log_refused(
+                session_ref,
+                version,
+                &refusal,
+                "the host compacted by itself",
+            );
+            stored.outbox.event(Event::ViewRefused { version, refusal });
+        }
+        self.wake(session_ref);
+        self.save(session_ref, &mut stored)
+    }
+
+    /// The views when the host's next request goes out as the host builds it, because the
+    /// person left compaction to the host or no view reaches behind the host's own compaction
+    /// yet. `None` when the request has to be planned, which also calls Setup.
+    pub(crate) async fn hosts_own_request(
+        &self,
+        session_ref: &str,
+    ) -> Result<Option<Arc<Views>>, String> {
+        if !self.set_up_here(session_ref) {
+            return Ok(None);
+        }
+        let _guard = self.lock(session_ref).lock_owned().await;
+        let mut stored = self.load(session_ref)?;
+        let views = &stored.views;
+        if !stored.setup.ready || (views.left_to_host.is_none() && views.waits_behind().is_none()) {
+            return Ok(None);
+        }
+        if views.pending.is_some() {
+            if views.left_to_host != Some(true) {
+                return Ok(None);
+            }
+            Arc::make_mut(&mut stored.views).in_front();
+            self.save(session_ref, &mut stored)?;
+        }
+        Ok(Some(stored.views.clone()))
+    }
+
     /// A host couldn't render applied view `version` of the session where `at` says
     /// (compaction contract W6.6a): move the view's rendering fallback one way
     /// ([`Views::render_failed`]), which every later plan of that version renders by.
@@ -3615,6 +3800,14 @@ pub fn is_withheld(error: &str) -> bool {
 /// render it and it renders no view ([`super::views::RenderFallback::NoView`]), its steps
 /// are refused until the provider's next view applies.
 fn withheld(views: &super::views::Views) -> Option<&'static str> {
+    if views.left_to_host.is_some() {
+        return Some("the person left the session's compaction to the host");
+    }
+    if views.waits_behind().is_some() {
+        return Some(
+            "the host compacted the session by itself, and no view reaches behind that yet",
+        );
+    }
     if views.rendered().is_none() {
         if views.moved.is_some() || views.border.is_some() {
             return Some(

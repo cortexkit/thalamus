@@ -177,17 +177,29 @@ async fn wait_json(path: &std::path::Path, ready: impl Fn(&Value) -> bool) -> Va
 #[tokio::test]
 #[ignore = "requires THALAMUS_SUBCONSCIOUS_ROOT at the pinned test daemon revision"]
 async fn real_daemon_handshake_role_describe_and_unrequested_registration_eof() {
-    daemon_handshake(false).await;
+    daemon_handshake(false, None).await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 #[ignore = "requires THALAMUS_SUBCONSCIOUS_ROOT at the pinned test daemon revision"]
 async fn real_daemon_delivers_daemon_shutdown_to_the_opted_in_harness() {
-    daemon_handshake(true).await;
+    daemon_handshake(true, None).await;
 }
 
-async fn daemon_handshake(#[cfg_attr(not(unix), allow(unused_variables))] shutdown: bool) {
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires THALAMUS_PERSONAL_SUBC_BIN providing scope-personal/v1 and peer-confined/v1"]
+async fn real_daemon_admits_and_ends_a_personal_pi_chat() {
+    let daemon = std::env::var_os("THALAMUS_PERSONAL_SUBC_BIN")
+        .expect("point THALAMUS_PERSONAL_SUBC_BIN at a new daemon with personal scope support");
+    daemon_handshake(false, Some(daemon.into())).await;
+}
+
+async fn daemon_handshake(
+    #[cfg_attr(not(unix), allow(unused_variables))] shutdown: bool,
+    personal_daemon: Option<std::path::PathBuf>,
+) {
     let rig = scratch::scratch("real-daemon");
     let binary = ckdev_binary(env!("CARGO_BIN_EXE_ck-thalamus-harness"));
     let vault = ckdev_binary(env!("CARGO_BIN_EXE_harness-native-fixture"));
@@ -195,7 +207,8 @@ async fn daemon_handshake(#[cfg_attr(not(unix), allow(unused_variables))] shutdo
         binary.file_name().unwrap().to_str().unwrap(),
         format!("ckdev-thalamus-harness{}", std::env::consts::EXE_SUFFIX),
     );
-    let source = pinned_daemon::build_ck_subc();
+    let personal = personal_daemon.is_some();
+    let source = personal_daemon.unwrap_or_else(pinned_daemon::build_ck_subc);
     let daemon_binary = ckdev_binary(&source);
     // On Windows the daemon's kill-on-close Job Object ends the module when
     // the daemon dies, so the module's exit cannot prove it observed registration EOF.
@@ -225,7 +238,12 @@ async fn daemon_handshake(#[cfg_attr(not(unix), allow(unused_variables))] shutdo
         scratch::create_private_dir_all(dir).unwrap();
     }
     let harness_config = rig.join("harness-config.json");
-    std::fs::write(&harness_config, br#"{"format":2}"#).unwrap();
+    let deployment = if personal {
+        json!({"format":2,"personal_chats":{"enabled":true}})
+    } else {
+        json!({"format":2})
+    };
+    std::fs::write(&harness_config, deployment.to_string()).unwrap();
     let vault_ready = rig.join("vault-ready");
     let vault_metadata = rig.join("vault-metadata.json");
     std::fs::write(
@@ -329,6 +347,10 @@ async fn daemon_handshake(#[cfg_attr(not(unix), allow(unused_variables))] shutdo
     );
     std::fs::write(&vault_ready, "ready").unwrap();
     wait_json(&vault_metadata, |metadata| metadata["items"] == json!([])).await;
+    if personal {
+        exercise_personal_route(&mut consumer, &mut corr, &rig, &data).await;
+        return;
+    }
     #[cfg(windows)]
     let instance = {
         let snapshot = rpc(
@@ -500,6 +522,98 @@ async fn daemon_handshake(#[cfg_attr(not(unix), allow(unused_variables))] shutdo
             "unrequested registration EOF must exit nonzero so the daemon restarts the module"
         );
     }
+}
+
+async fn exercise_personal_route(
+    consumer: &mut TcpStream,
+    corr: &mut u64,
+    rig: &std::path::Path,
+    data: &std::path::Path,
+) {
+    let app = rig.join("pi");
+    let sessions = app.join("sessions");
+    scratch::create_private_dir_all(&sessions).unwrap();
+    let target = RouteTarget::ManagementSurface {
+        module_id: MODULE_ID.into(),
+    };
+    let open = json!({"op":"route.open","target":target,"identity":{"harness":"pi","session":"own-app-real-daemon", "project_root":app}});
+    let route = route_open(
+        consumer,
+        corr,
+        open,
+        Instant::now() + Duration::from_secs(60),
+    )
+    .await
+    .unwrap();
+    let channel = route["route_channel"].as_u64().unwrap() as u16;
+    let epoch = route["route_epoch"].as_u64().unwrap() as u32;
+    *corr += 1;
+    let attached = rpc(
+        consumer,
+        channel,
+        epoch,
+        *corr,
+        json!({"method":"personal.attach","params":{
+            "format":1,"app":{"harness":"pi","version":"1"}, "plugin":"1", "folder":app,
+            "store":{"sessions":sessions,"config":app}
+        }}),
+    )
+    .await;
+    assert!(attached["result"]["profile_id"].is_string(), "{attached}");
+    *corr += 1;
+    let opened = rpc(
+        consumer,
+        channel,
+        epoch,
+        *corr,
+        json!({"method":"personal.open","params":{"session_id":"test-chat"}}),
+    )
+    .await;
+    assert!(opened["result"].is_object(), "{opened}");
+    let personal = [data.join(MODULE_ID), data.join("cortexkit").join(MODULE_ID)]
+        .into_iter()
+        .map(|root| root.join("personal/personal.db"))
+        .find(|path| path.is_file())
+        .expect("the test daemon opened the isolated personal database");
+    let db =
+        rusqlite::Connection::open_with_flags(personal, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let scope: String = db
+        .query_row("SELECT scope FROM personal_app_chat", [], |row| row.get(0))
+        .unwrap();
+    let scope: Value = serde_json::from_str(&scope).unwrap();
+    let probe = json!({"op":"route.open","target":target,
+        "identity":{"harness":"pi","session":scope["ref"]},
+        "scope":{"owner":{"kind":"reserved","module_id":MODULE_ID},"ref":scope["ref"],"scope_epoch":scope["scope_epoch"]}});
+    *corr += 1;
+    let (kind, body) = rpc_frame(consumer, 0, 0, *corr, probe.clone()).await;
+    assert_eq!(kind, FrameType::Error);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["code"],
+        "scope_not_carrier"
+    );
+    *corr += 1;
+    rpc(
+        consumer,
+        channel,
+        epoch,
+        *corr,
+        json!({"method":"personal.closed","params":{"session_id":"test-chat"}}),
+    )
+    .await;
+    *corr += 1;
+    let (kind, body) = rpc_frame(consumer, 0, 0, *corr, probe).await;
+    assert_eq!(kind, FrameType::Error);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["code"],
+        "scope_not_live"
+    );
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM personal_app_chat", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
 }
 
 #[path = "real_daemon_e2e/config_gate.rs"]

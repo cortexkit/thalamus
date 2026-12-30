@@ -94,7 +94,7 @@ export async function loadPiHelpers({ entry }: { entry?: string } = {}): Promise
 // The view library's reply cleaning, loaded once: a model reply is sent without the
 // tag notation it echoed, by the same rule the module serves replies by.
 let library: ReturnType<typeof load> | undefined;
-async function libraryClean(): Promise<Clean> {
+export async function libraryClean(): Promise<Clean> {
   library ??= load();
   const loaded = await library;
   // The library's rule goes by plan version: 6 is the first that keeps a reply's own section signs.

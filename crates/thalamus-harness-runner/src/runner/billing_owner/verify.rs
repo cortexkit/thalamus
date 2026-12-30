@@ -48,6 +48,9 @@ impl Runner {
         if !matches_scope(scope, stamp) {
             return Ok(false);
         }
+        if self.mode == crate::runner::RunnerMode::Personal {
+            return Ok(true);
+        }
         let candidate = verified(stamp).map_err(Problem::refusal)?;
         let mut allowed = true;
         for item in self.store.scope_sessions(scope)? {
@@ -78,6 +81,9 @@ impl Runner {
         reference: &str,
         session: &SessionRecord,
     ) -> Result<(), Refusal> {
+        if self.mode == crate::runner::RunnerMode::Personal {
+            return Ok(());
+        }
         session.check_billing_start()?;
         if !session.needs_parent() {
             return Ok(());

@@ -87,6 +87,14 @@ pub enum ContentLocator {
     /// A session on the module's shared OpenCode 2 server, read through its HTTP API.
     /// `server` is that server's state folder, which names it across restarts.
     Opencode2 { session: String, server: String },
+    /// A chat in a person's own OpenCode 2, read from that app's database file. Another
+    /// program owns the file, so it's only ever opened to read. `blobs` is the folder with the
+    /// chat's pictures and large results.
+    PersonOpencode2 {
+        database: PathBuf,
+        blobs: PathBuf,
+        session: String,
+    },
     /// A Claude Code session file, read through the request journal Claude Code writes
     /// into it, and the session id it belongs to.
     ClaudeCode { file: PathBuf, session: String },
@@ -105,7 +113,7 @@ impl ContentLocator {
         match self {
             Self::Opencode { .. } => "opencode",
             Self::Pi { .. } => "pi",
-            Self::Opencode2 { .. } => crate::runner::host::OPENCODE2,
+            Self::Opencode2 { .. } | Self::PersonOpencode2 { .. } => crate::runner::host::OPENCODE2,
             Self::ClaudeCode { .. } => crate::runner::host::CLAUDE_CODE,
             Self::Antigravity { .. } => crate::runner::host::ANTIGRAVITY,
         }
@@ -532,10 +540,30 @@ pub fn served_message(
         cortexkit_role_llm_runner::served_bytes::served_body(profile, message, true)
             .map_err(|error| error.to_string())?
     };
+    if profile == crate::compaction::PI_SERIALIZER_PROFILE {
+        omit_pi_tool_display(&mut served);
+    }
     if cleans_replies {
         clean_reply_text(profile, &mut served, reply_text::PLAN_VERSION);
     }
     Ok(served)
+}
+
+/// A tool row's UI data is not part of a stored or served Pi entry.
+pub fn omit_pi_tool_display(entry: &mut Value) {
+    const DISPLAY: &str = "cortexkit/harness-display";
+    if entry["type"] != "message" || entry["message"]["role"] != "toolResult" {
+        return;
+    }
+    let message = entry["message"]
+        .as_object_mut()
+        .expect("tool result message");
+    let Some(details) = message.get_mut("details").and_then(Value::as_object_mut) else {
+        return;
+    };
+    if details.remove(DISPLAY).is_some() && details.is_empty() {
+        message.remove("details");
+    }
 }
 
 /// The view library's plan version whose reply cleaning came before the current one's.
@@ -586,8 +614,7 @@ pub(crate) fn served_cleaned_before(profile: &str, message: &Value) -> Result<Va
 
 /// A model reply's served form as the view library's plan version `version` cleans it.
 fn served_cleaned_for(version: u32, profile: &str, message: &Value) -> Result<Value, String> {
-    let mut served = cortexkit_role_llm_runner::served_bytes::served_body(profile, message, true)
-        .map_err(|error| error.to_string())?;
+    let mut served = served_message(profile, false, message)?;
     clean_reply_text(profile, &mut served, version);
     Ok(served)
 }
@@ -854,6 +881,17 @@ impl ContentSources {
                 self.adapters
                     .opencode2_reader(session, server, self.number_fill_pages.clone())
             }
+            ContentLocator::PersonOpencode2 {
+                database,
+                blobs,
+                session,
+            } => Arc::new(
+                crate::runner::person_store::OpenCodeStore::open_with_blob_directory(
+                    database, blobs,
+                )
+                .map_err(|error| error.to_string())?
+                .chat(session),
+            ),
             ContentLocator::ClaudeCode { file, .. } => {
                 self.adapters.claude_code_journal(file, host_text_rules)
             }
@@ -1228,6 +1266,7 @@ impl HarnessContent for PiJournal {
             // goes before any edit applies (`window_ingest::pi_served`).
             let mut entry = found.entry;
             super::entry_codec::pi_delivery::unmark_entry(&mut entry);
+            omit_pi_tool_display(&mut entry);
             let served = pi_served_body(&entry, edit)
                 .map_err(|error| format!("Pi entry {id} unreadable: {error}"))?;
             out.insert(id, served);
@@ -1261,6 +1300,7 @@ impl PiJournal {
                 // Served as the runner stored it: without the module's command mark, which
                 // goes before any edit applies (`window_ingest::pi_served`).
                 super::entry_codec::pi_delivery::unmark_entry(&mut entry);
+                omit_pi_tool_display(&mut entry);
                 pi_served_body(&entry, edit)
                     .map_err(|error| format!("Pi entry {} unreadable: {error}", entry["id"]))?
             } else {
@@ -1297,6 +1337,32 @@ impl PiJournal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pi_tool_display_does_not_change_served_rows_or_their_seals() {
+        let body = json!({"type":"message","id":"result","message":{"role":"toolResult",
+            "toolCallId":"call","content":[{"type":"text","text":"model text"}]}});
+        for plain in [body.clone(), {
+            let mut plain = body;
+            plain["message"]["details"] = json!({"truncation":{"truncated":false}});
+            plain
+        }] {
+            let mut shown = plain.clone();
+            shown["message"]["details"]["cortexkit/harness-display"] =
+                json!({"diff":"display only"});
+            let sealed = entry_digest(&plain);
+            assert_eq!(served_message("pi", true, &plain).unwrap(), plain);
+            assert_eq!(served_message("pi", true, &shown).unwrap(), plain);
+            assert_eq!(
+                served_if_unchanged("pi", true, &shown, &sealed).unwrap(),
+                Some(plain)
+            );
+            shown["message"]["content"][0]["text"] = json!("changed text");
+            assert!(served_if_unchanged("pi", true, &shown, &sealed)
+                .unwrap()
+                .is_none());
+        }
+    }
 
     #[test]
     fn the_opencode_strip_list_leaves_out_only_a_user_messages_summary() {

@@ -762,11 +762,13 @@ pub fn version() -> String {
     )
 }
 
-/// `{"<namespace>": <highest version>, ...}` for every chain in [`chain_versions`],
-/// the form `probes/rollback_floor_check.py` reads.
+/// Highest versions of the reported chains, including the personal-task chain that is
+/// installed only in `personal.db`. This is the form `probes/rollback_floor_check.py` reads.
 pub fn migration_chains() -> String {
     let chains: serde_json::Map<String, serde_json::Value> = chain_versions()
         .into_iter()
+        .chain([crate::personal::tasks::db::chain_version()])
+        .chain([crate::personal::notices::db::chain_version()])
         .map(|(namespace, version)| (namespace.to_string(), version.into()))
         .collect();
     serde_json::Value::Object(chains).to_string()
@@ -1033,6 +1035,8 @@ mod tests {
                     ("thalamus_routing_admissions", 1_u32),
                     ("thalamus_agent_data", 1_u32),
                     ("thalamus_stream_discard", 1_u32),
+                    ("thalamus-personal-tasks", 1_u32),
+                    ("thalamus-personal-notices", 1_u32),
                     ("thalamus_media_boundary", 1_u32),
                     ("thalamus_legacy_discard", 1_u32),
                     ("thalamus_tool_call_prune", 1_u32),

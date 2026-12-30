@@ -1,0 +1,130 @@
+// CortexKit's tools in a person's own Pi: Code Tools' and Magic Context's, beside Pi's own
+// and in the place of some.
+//
+// A change of the tools makes every chat pay for a new prompt cache, so the set is fixed
+// when a chat opens. It comes from the last answer of the module, kept on disk, which
+// also makes it independent of whether CortexKit runs at that moment. A newer answer replaces
+// the file and counts from the next start.
+import { argumentCheck, loadPiSchema } from "../head/arguments.ts";
+import type { PiSchema } from "../head/arguments.ts";
+import { callKey, deadline, outcomeResult, parameters, piResult, TOOL_OUTCOME_UNKNOWN } from "../head/tools.ts";
+import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "../host.ts";
+import { failure } from "../shim/deadline.ts";
+import { toolRow } from "./rows/index.ts";
+import { asRecord, DISPLAY } from "./rows/shared.ts";
+import { runCall } from "./running.ts";
+import type { Answered } from "./running.ts";
+import type { OwnCall, OwnQuestion, OwnTool } from "./wire.ts";
+
+// Pi's own name for each kind of tool that one of ours can stand in for.
+const STANDS_IN: Readonly<Record<string, string>> = Object.freeze({ read: "read", write: "write", edit: "edit", shell: "bash", grep: "grep" });
+// How long asking for the tools may take. Only a start without a kept set waits for it.
+const TOOLS_MS = 10_000;
+
+const AWAY = "CortexKit isn't running, so this tool can't work right now. Nothing was done.";
+
+// Where the tools are kept between two starts.
+export type KeptTools = { read(): Promise<OwnTool[] | undefined>; write(tools: readonly OwnTool[]): Promise<void> };
+
+export type OwnToolsOptions = {
+  call: OwnCall;
+  kept: KeptTools;
+  // A call settled, and its answer said what waits for the next request, if anything.
+  settled?: (session: string, waits: string | undefined) => void;
+  loadSchema?: () => Promise<PiSchema>;
+  // This process has fewer tools than it should have, until it is started again.
+  incomplete?: () => void;
+  // These parts of CortexKit are too old for a person's own app.
+  outdated?: (parts: readonly string[]) => void;
+  now?: () => number;
+  onError?: (error: unknown) => void;
+};
+
+export function createOwnTools({ call, kept, settled = () => {}, incomplete = () => {}, outdated = () => {}, loadSchema = loadPiSchema, now = () => performance.now(), onError = () => {} }: OwnToolsOptions) {
+  // Offers the tools and answers their names. Pi waits for this before it takes a prompt.
+  async function start(pi: Pick<ExtensionAPI, "registerTool">): Promise<string[]> {
+    const known = await kept.read().catch((error) => { onError(error); return undefined; });
+    const lacking = () => { if (known === undefined) incomplete(); };
+    const asked = call("/own/tools", {}, TOOLS_MS).then(({ tools, missing = [], too_old = [] }) => {
+      if (!Array.isArray(tools)) throw failure("cortexkit_tools_unknown");
+      if (too_old.length > 0) outdated(too_old);
+      // An incomplete set would cost the person those tools at the next start, too.
+      if (missing.length > 0) lacking();
+      else if (JSON.stringify(tools) !== JSON.stringify(known)) void kept.write(tools).catch(onError);
+      return tools;
+    });
+    if (known !== undefined) asked.catch(onError);
+    const tools = known ?? await asked.catch((error: { code?: unknown }) => {
+      onError(error);
+      // The person hears of a refusal in its own words (link.ts).
+      if (!String(error?.code).startsWith("personal_")) lacking();
+      return [];
+    });
+    if (tools.length === 0) return [];
+    // Pi corrects a call's arguments to fit the schema before it runs a tool, which can change
+    // what the model asked for. The check refuses such a call instead (../head/arguments.ts).
+    // Without Pi's validator, Pi's own behaviour is what the person has for every other tool.
+    const schema = await loadSchema().catch((error) => { onError(error); return undefined; });
+    const offered: string[] = [];
+    for (const tool of tools) {
+      if (tool.only === "subagent") continue;
+      const name = tool.stands_in === undefined ? tool.name : STANDS_IN[tool.stands_in];
+      // Pi has no counterpart for every kind, and a newer module may name a kind that this
+      // version doesn't know.
+      if (name === undefined) continue;
+      const input = parameters(tool);
+      pi.registerTool({
+        name, label: name, description: tool.description ?? "",
+        parameters: input as ToolDefinition["parameters"],
+        ...(schema === undefined ? {} : { prepareArguments: argumentCheck(name, input, () => schema) as ToolDefinition["prepareArguments"] }),
+        ...toolRow(name),
+        execute: (id, params, signal, _onUpdate, ctx) => execute(tool, id, params, signal, ctx),
+      });
+      offered.push(name);
+    }
+    return offered;
+  }
+
+  async function execute(tool: OwnTool, id: string, params: unknown, signal: AbortSignal | undefined, ctx: ExtensionContext) {
+    const session = ctx.sessionManager.getSessionId();
+    let dialog: AbortController | undefined;
+    // A call without an answer may have left something waiting that nobody told about.
+    let waits: string | undefined = "tool_answer_unknown";
+    try {
+      const { reply } = await runCall({
+        call, key: { session_id: session, call_id: id, call_key: callKey(ctx.sessionManager, session, id) ?? `${session}/${id}` },
+        tool: tool.name, args: params ?? {}, limitMs: deadline(tool, params), signal, now, onError,
+        ask: (question) => ask(ctx, question, (dialog = new AbortController()).signal),
+        withdraw: () => dialog?.abort(),
+      });
+      if (typeof reply === "object") waits = typeof reply.step_asks === "string" ? reply.step_asks : undefined;
+      if (reply === "away") throw Object.assign(new Error(AWAY), { code: "cortexkit_away" });
+      if (reply === "unknown") return piResult(TOOL_OUTCOME_UNKNOWN);
+      if (reply.accepted === false) throw failure(reply.reason ?? "tool_refused");
+      const result = outcomeResult(reply.result, false, undefined);
+      const details = asRecord(reply.details);
+      return details === undefined ? result : { ...result, details: { [DISPLAY]: details } };
+    } finally {
+      settled(session, waits);
+    }
+  }
+
+  // Puts a question to the person. Pi has no permission rules, and its own tools ask nobody.
+  // So only the exceptions reach the person, as with the extension that Code Tools had for Pi.
+  async function ask(ctx: ExtensionContext, question: OwnQuestion, taken: AbortSignal): Promise<Answered> {
+    if (question.exception !== true) return { answer: { outcome: "allowed" } };
+    // In RPC mode a dialog goes to a program that may never answer it, so only Pi's own
+    // screen counts.
+    const { mode } = ctx as { mode?: string };
+    if (!ctx.hasUI || (mode !== undefined && mode !== "tui")) return { answer: { outcome: "unavailable" } };
+    try {
+      const yes = await ctx.ui.confirm(question.message ?? question.patterns.join(", "), "", { signal: taken });
+      return { answer: { outcome: yes ? "allowed" : "rejected" } };
+    } catch (error) {
+      onError(error);
+      return { answer: { outcome: "unavailable" } };
+    }
+  }
+
+  return { start };
+}

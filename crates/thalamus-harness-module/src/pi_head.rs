@@ -314,6 +314,7 @@ pub(crate) use moved::ModelNames;
 #[cfg(any(unix, windows))]
 mod on_demand;
 pub mod open;
+pub(crate) use open::intake::{counted, standing_row};
 mod sign_ins;
 pub(crate) mod structured;
 pub(crate) mod turn_end;

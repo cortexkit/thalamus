@@ -1,0 +1,6 @@
+{
+  "tool": "ast_search",
+  "args": {"lang":"typescript","pattern":"console.log($$$ARGS)"},
+  "reply": {"text":"Found one expression in note.ts."},
+  "expected": {"details":{"total_matches":1,"files_searched":3,"matches":[{"file":"note.ts","line":8,"column":2,"text":"console.log(1, 2)","meta_variables":{"ARGS":["1",",","2"]},"meta_variable_text":{"ARGS":"1, 2"}}]}}
+}

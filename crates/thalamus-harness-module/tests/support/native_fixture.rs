@@ -7,6 +7,8 @@ use subc_transport::{authenticate_client, connection_file, read_frame, write_fra
 #[cfg(all(target_os = "linux", feature = "real-routing"))]
 mod approval_fixture;
 mod module_secrets_fixture;
+#[path = "native_fixture/questions.rs"]
+mod questions;
 #[cfg(all(target_os = "linux", feature = "real-routing"))]
 mod routing_fixture;
 mod turn_event_reader;
@@ -118,6 +120,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         String::from_utf8_lossy(&ack.body)
     );
     let evidence = PathBuf::from(std::env::var("FIXTURE_EVIDENCE")?);
+    let mut permission = (id == "aft" && std::env::var("FIXTURE_QUESTIONS").as_deref() == Ok("1"))
+        .then(questions::Fixture::default);
     if id == "prefrontal-core" {
         let sync = core_scope_sync();
         write_frame(
@@ -191,6 +195,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 Frame::build(request.header.ty, flags, channel, epoch, corr, request.body)?;
             write_frame(&mut stream, &answer).await?;
             continue;
+        }
+        if let Some(permission) = &mut permission {
+            if let Some(replies) = permission.answer(&request, flags)? {
+                for reply in replies {
+                    write_frame(&mut stream, &reply).await?;
+                }
+                continue;
+            }
         }
         if request.header.ty != FrameType::Request {
             continue;

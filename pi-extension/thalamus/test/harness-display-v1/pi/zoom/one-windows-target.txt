@@ -1,0 +1,8 @@
+CALL
+zoom src\mod.rs 2 symbols
+COLLAPSED
+hello src\mod.rs
+fn hello() {}
+EXPANDED
+hello src\mod.rs
+fn hello() {}

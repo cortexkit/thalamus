@@ -9,7 +9,7 @@ import type { HeadSession } from "./bootstrap.ts";
 import { toolReplyLost } from "./connect.ts";
 import type { EntryReader } from "./step.ts";
 import type { AgentMessage, ExtensionAPI, ExtensionContext, ToolDefinition } from "../host.ts";
-import type { ConfirmAnswer, PlanTool, SurfaceAnswer } from "../wire.ts";
+import type { ConfirmAnswer, PlanTool, SurfaceAnswer, ToolOutcome } from "../wire.ts";
 
 // A surface as the extension keeps it: the plan generation its tools and system text
 // belong to, and whether it is a change offered for install that isn't confirmed yet.
@@ -40,7 +40,8 @@ const CONFIRM_RETRY_MS = 500;
 // and the controls between them are all that can follow it while its calls run.
 const CALL_KEY_WALK = 512;
 
-function deadline(tool: PlanTool, args: unknown) {
+// How long a call may take before the extension gives up on it.
+export function deadline(tool: PlanTool, args: unknown) {
   const reply = tool.reply;
   if (!reply || !Number.isSafeInteger(reply.max_ms)) return UNDECLARED_CALL_MS + REPLY_MARGIN_MS;
   const max = reply.max_ms!;
@@ -75,6 +76,21 @@ export function piResult(result: unknown): PiToolResult {
     return { content, details: undefined, ...(given.structuredContent !== undefined ? { structuredContent: given.structuredContent as PiToolResult["structuredContent"] } : {}), ...status };
   }
   return { content: [{ type: "text", text: JSON.stringify(result) }], details: undefined, ...status };
+}
+
+// What a settled call answers the model with, or the error that Pi records for it and the
+// model reads as the call's result. `stopped` says that the person stopped it, who then
+// knows why it was cancelled.
+export function outcomeResult(outcome: ToolOutcome | undefined, stopped: boolean, provider: string | undefined): PiToolResult {
+  if (outcome?.outcome === "completed") return piResult(outcome.result);
+  if (outcome?.outcome === "cancelled" && !stopped) {
+    return piResult({
+      output: "The call was cancelled before it finished, so it may have run partly or fully. Check its effects before repeating it.",
+      isError: true,
+    });
+  }
+  if (outcome?.outcome === "provider_unavailable") throw new Error(`provider_unavailable: ${provider ?? "unknown"}`);
+  throw new Error(JSON.stringify(outcome ?? { outcome: "invalid_reply" }));
 }
 
 // The schema Pi is given for a plan tool.
@@ -291,20 +307,8 @@ export function registerPlanTools(pi: ExtensionAPI, { session, onError = () => {
             }
             if (reply?.accepted === false) throw new Error(reply.reason ?? "tool_refused");
             const outcome = reply?.result;
-            if (outcome?.outcome === "completed") {
-              if (reply?.run_over === true && turn) turn.over = true;
-              return piResult(outcome.result);
-            }
-            if (outcome?.outcome === "cancelled" && !signal?.aborted) {
-              return piResult({
-                output: "The call was cancelled before it finished, so it may have run partly or fully. Check its effects before repeating it.",
-                isError: true,
-              });
-            }
-            // The call ended without a result. Pi records the throw as a failed call,
-            // and the model reads this text as the error result.
-            if (outcome?.outcome === "provider_unavailable") throw new Error(`provider_unavailable: ${tool.module_id ?? "unknown"}`);
-            throw new Error(JSON.stringify(outcome ?? { outcome: "invalid_reply" }));
+            if (outcome?.outcome === "completed" && reply?.run_over === true && turn) turn.over = true;
+            return outcomeResult(outcome, signal?.aborted === true, tool.module_id);
           } catch (error) {
             if (key !== undefined && !settled && !signal?.aborted && toolReplyLost(error)) {
               return piResult(TOOL_OUTCOME_UNKNOWN);

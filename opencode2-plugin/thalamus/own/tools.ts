@@ -1,0 +1,132 @@
+// CortexKit's tools in a person's own OpenCode: Code Tools' and Magic Context's, beside
+// OpenCode's own and in the place of some.
+//
+// OpenCode has one set of tools for a folder, and a change of it makes every chat there pay
+// for a new prompt cache. So the set is fixed when the plugin starts. It comes from the last
+// answer of the module, kept on disk, which also makes it independent of whether CortexKit
+// runs at that moment. A newer answer replaces the file and counts from the next start.
+import type { Registration } from "@opencode/plugin/promise/registration";
+import type { Context, ToolContext, ToolEditor } from "../host.ts";
+import { deadline, inputSchema, outcomeResult, TOOL_OUTCOME_UNKNOWN, toolResult } from "../tools.ts";
+import { describedHere, namedHere } from "./names.ts";
+import type { QuestionedCall, Questions } from "./questions.ts";
+import { runCall } from "./running.ts";
+import type { OwnCall, OwnTool } from "./wire.ts";
+
+// OpenCode's own name for each kind of tool that one of ours can stand in for.
+const STANDS_IN: Readonly<Record<string, string>> = Object.freeze({
+  read: "read", write: "write", edit: "edit", patch: "patch", shell: "shell", grep: "grep", glob: "glob",
+});
+// The tools that look through files the model didn't name one by one.
+const SEARCHES: ReadonlySet<string> = new Set(["grep", "glob", "search", "outline", "zoom", "callgraph", "inspect", "conflicts", "ast_search", "ast_replace"]);
+// How long asking for the tools may take. Only a start without a kept set waits for it.
+const TOOLS_MS = 10_000;
+
+const AWAY = "CortexKit isn't running, so this tool can't work right now. Nothing was done.";
+
+const failure = (code: string, message = code) => Object.assign(new Error(message), { code });
+
+// Where the tools of this folder are kept between two starts.
+export type KeptTools = { read(): Promise<OwnTool[] | undefined>; write(tools: readonly OwnTool[]): Promise<void> };
+
+export type OwnToolsOptions = {
+  call: OwnCall;
+  kept: KeptTools;
+  questions: Questions;
+  // A call settled, and its answer said what waits for the next request, if anything.
+  settled?: (session: string, waits: string | undefined, call: string) => void;
+  // This process has fewer tools than it should have, until it is started again.
+  incomplete?: () => void;
+  // These parts of CortexKit are too old for a person's own app.
+  outdated?: (parts: readonly string[]) => void;
+  now?: () => number;
+  onError?: (error: unknown) => void;
+};
+
+type Added = Parameters<ToolEditor["add"]>[0];
+
+export function createOwnTools({ call, kept, questions, settled = () => {}, incomplete = () => {}, outdated = () => {}, now = () => performance.now(), onError = () => {} }: OwnToolsOptions) {
+  // The tools that only one kind of chat has, by the names that OpenCode knows them by.
+  const lacks = { chat: [] as string[], subagent: [] as string[] };
+
+  // Offers the tools in this folder. The answer takes them back.
+  async function start(ctx: { readonly tool: Pick<Context["tool"], "transform"> }): Promise<Registration | undefined> {
+    const known = await kept.read().catch((error) => { onError(error); return undefined; });
+    const lacking = () => { if (known === undefined) incomplete(); };
+    const asked = call("/own/tools", {}, TOOLS_MS).then(({ tools, missing = [], too_old = [] }) => {
+      if (!Array.isArray(tools)) throw failure("cortexkit_tools_unknown");
+      if (too_old.length > 0) outdated(too_old);
+      // An incomplete set would cost the person those tools at the next start, too.
+      if (missing.length > 0) lacking();
+      else if (JSON.stringify(tools) !== JSON.stringify(known)) void kept.write(tools).catch(onError);
+      return tools;
+    });
+    if (known !== undefined) asked.catch(onError);
+    const tools = known ?? await asked.catch((error: { code?: unknown }) => {
+      onError(error);
+      // The person hears of a refusal in its own words (link.ts).
+      if (!String(error?.code).startsWith("personal_")) lacking();
+      return [];
+    });
+    if (tools.length === 0) return undefined;
+    for (const { name, stands_in, only } of tools) {
+      const known = stands_in === undefined ? name : STANDS_IN[stands_in];
+      if (known === undefined || only === undefined) continue;
+      lacks[only === "chat" ? "subagent" : "chat"].push(known);
+    }
+    return ctx.tool.transform((editor) => {
+      for (const tool of tools) {
+        const name = tool.stands_in === undefined ? tool.name : STANDS_IN[tool.stands_in];
+        // A newer module may name a kind that this version doesn't know. OpenCode's own tool
+        // then stays, and ours isn't offered twice under another name.
+        if (name === undefined) continue;
+        // The permission that OpenCode's own tool is filed under decides whether an agent is
+        // offered the tool at all: an agent that may not edit sees neither `edit` nor `write`.
+        const permission = editor.get(name)?.options?.permission;
+        editor.remove(name);
+        editor.add({
+          name,
+          description: namedHere(tool.description ?? ""),
+          input: describedHere(inputSchema(tool)) as Added["input"],
+          options: { codemode: false, ...(permission === undefined ? {} : { permission }) },
+          execute: (input: unknown, context: ToolContext) => execute(tool, input, context),
+        });
+      }
+    });
+  }
+
+  async function execute(tool: OwnTool, input: unknown, context: ToolContext) {
+    const { sessionID, messageID, id } = context;
+    const place: QuestionedCall = { sessionID, messageID, id, ...(context.agent ? { agent: context.agent } : {}) };
+    // A call without an answer may have left something waiting that nobody told about.
+    let waits: string | undefined = "tool_answer_unknown";
+    try {
+      const reading = SEARCHES.has(tool.name) ? await questions.reading(place) : undefined;
+      const { reply, refused } = await runCall({
+        // A model can use a call id again in a later step, so the key names the message too.
+        call, key: { session_id: sessionID, call_id: id, call_key: `${messageID}/${id}` }, tool: tool.name, args: input ?? {}, ...(reading === undefined ? {} : { reading }),
+        limitMs: deadline(tool, input), signal: context.signal, now, onError,
+        ask: (question) => questions.ask(question, place),
+        withdraw: () => void questions.withdraw(place).catch(onError),
+      });
+      if (typeof reply === "object") waits = typeof reply.step_asks === "string" ? reply.step_asks : undefined;
+      if (refused !== undefined) throw refused.error;
+      if (reply === "away") throw failure("cortexkit_away", AWAY);
+      if (reply === "unknown") return toolResult(TOOL_OUTCOME_UNKNOWN);
+      if (reply.accepted === false) throw failure(reply.reason ?? "tool_refused");
+      return outcomeResult(reply.result, false);
+    } finally {
+      settled(sessionID, waits, id);
+    }
+  }
+
+  // Takes the tools out of a request that this kind of chat doesn't have. OpenCode offers one
+  // set to every chat of the folder.
+  function trim(offered: Record<string, unknown>, kind: "chat" | "subagent"): void {
+    for (const name of lacks[kind]) delete offered[name];
+  }
+  // Whether the two kinds differ at all.
+  const differ = () => lacks.chat.length + lacks.subagent.length > 0;
+
+  return { start, trim, differ };
+}

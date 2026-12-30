@@ -1,0 +1,12 @@
+CALL
+write note.txt
+COLLAPSED
+1 erste
+ -2 ältere 🌱
+ +2 neuere 🪴
+  3 Ende ohne Newline
+EXPANDED
+1 erste
+ -2 ältere 🌱
+ +2 neuere 🪴
+  3 Ende ohne Newline

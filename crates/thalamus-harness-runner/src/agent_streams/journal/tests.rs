@@ -671,7 +671,7 @@ async fn an_undo_removes_its_rows_and_the_same_numbers_written_anew_replace_them
     }
     driver.settle().await;
     assert_eq!(text(&rig.streamed(20).unwrap()), "step 20");
-    crate::agent_streams::note(REF, crate::agent_streams::Change::RunEnded);
+    crate::agent_streams::note(&rig.store, REF, crate::agent_streams::Change::RunEnded);
     driver.settle().await;
     assert_eq!(text(&rig.streamed(20).unwrap()), "third 20");
 }

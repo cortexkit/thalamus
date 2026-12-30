@@ -142,7 +142,7 @@ function renderContent(message: Rendered, instructions: Map<string, Instruction>
   return { ...message, content } as Rendered;
 }
 
-function inserted(item: PlanInsert) {
+export function inserted(item: PlanInsert) {
   // An inserted message carries only its role and text, as the view gives them.
   return { role: item.role, content: item.texts.map((text) => ({ type: "text", text })), timestamp: 0 } as Rendered;
 }

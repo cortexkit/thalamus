@@ -591,6 +591,9 @@ impl Runner {
         deadline: Instant,
         relay: &Relay,
     ) -> Result<(), Stop> {
+        if self.mode == super::RunnerMode::Personal {
+            return Ok(());
+        }
         let step = plugin_request_id
             .map(str::to_owned)
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
@@ -637,6 +640,9 @@ impl Runner {
         messages_digest: &str,
         credential_id: Option<&str>,
     ) -> Answer {
+        if self.mode == super::RunnerMode::Personal {
+            return Answer::Forward { step_token: None };
+        }
         loop {
             let answer = self
                 .ask_claude_spend(session, run_id, messages_digest, credential_id)

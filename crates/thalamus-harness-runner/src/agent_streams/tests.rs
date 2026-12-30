@@ -12,6 +12,22 @@ use super::*;
 use serde_json::{json, Value};
 use std::time::Duration;
 
+#[test]
+fn personal_change_with_the_same_reference_never_reaches_the_managed_stream_inbox() {
+    let root = crate::tests::module_data_dir();
+    std::fs::create_dir(root.path().join("personal")).unwrap();
+    let (managed, _) = crate::tests::open(&root.path().join("store.db"));
+    let (personal, _) = crate::tests::open(&root.path().join("personal/personal.db"));
+    let (inbox, _) = subscribe(&managed);
+    note(&personal, "same-session", Change::Finished);
+    assert!(inbox.lock().unwrap().is_empty());
+    note(&managed, "same-session", Change::Finished);
+    assert_eq!(
+        *inbox.lock().unwrap(),
+        [("same-session".into(), Change::Finished)]
+    );
+}
+
 /// The sessions a test streams, changed as it goes.
 #[derive(Default)]
 struct FixedHeads(Mutex<Vec<Head>>);
@@ -1824,14 +1840,14 @@ async fn a_record_stream_follows_puts_edits_and_removals() {
     // The reply finishes; an earlier message is edited.
     db.put("msg_4", "assistant", 4, 20, &done("there"));
     db.put("msg_2", "assistant", 2, 21, &done("hi, edited"));
-    note("oc", Change::Finished);
+    note(&rig.store, "oc", Change::Finished);
     driver.settle().await;
     assert_eq!(rig.replay("oc").records, db.expected());
 
     // An undo removes the newest turn. The host reports it, and the ids are compared.
     db.0.execute("DELETE FROM session_message WHERE seq >= 3", [])
         .unwrap();
-    note("oc", Change::Removed);
+    note(&rig.store, "oc", Change::Removed);
     driver.settle().await;
     assert_eq!(rig.replay("oc").records, db.expected());
     assert_eq!(rig.replay("oc").records.len(), 2);
@@ -1866,7 +1882,7 @@ async fn a_runs_end_checks_that_runs_rows_and_a_day_later_all_are() {
         for seq in run * RUN + 1..=(run + 1) * RUN {
             db.put(&format!("msg_{seq}"), "user", seq, seq, &message("first"));
         }
-        note("oc", Change::Finished);
+        note(&rig.store, "oc", Change::Finished);
         driver.settle().await;
         if run == 2 {
             edit(1);
@@ -1874,7 +1890,7 @@ async fn a_runs_end_checks_that_runs_rows_and_a_day_later_all_are() {
             db.0.execute("DELETE FROM session_message WHERE id = 'msg_2'", [])
                 .unwrap();
         }
-        note("oc", Change::RunEnded);
+        note(&rig.store, "oc", Change::RunEnded);
         driver.settle().await;
     }
     assert_eq!(edited(), ["msg_257"], "only the ended run's rows are read");
@@ -1883,7 +1899,7 @@ async fn a_runs_end_checks_that_runs_rows_and_a_day_later_all_are() {
     tokio::time::pause();
     tokio::time::advance(Pacing::default().compare_all).await;
     tokio::time::resume();
-    note("oc", Change::RunEnded);
+    note(&rig.store, "oc", Change::RunEnded);
     driver.settle().await;
     assert_eq!(edited(), ["msg_1", "msg_257"]);
     assert_eq!(rig.replay("oc").records, db.expected());
@@ -2085,7 +2101,7 @@ async fn a_record_stream_grown_past_twice_its_messages_is_snapshotted() {
             11 + edit,
             &format!(r#"{{"time":{{"created":1}},"text":"edit {edit}"}}"#),
         );
-        note("oc", Change::RunEnded);
+        note(&rig.store, "oc", Change::RunEnded);
         driver.settle().await;
     }
     let container = container_ref("oc");
@@ -2097,7 +2113,7 @@ async fn a_record_stream_grown_past_twice_its_messages_is_snapshotted() {
     assert_eq!(replay.records, db.expected());
     // Once snapshotted, the stream doesn't snapshot again until its own edits grow it.
     let snapshots = rig.door.checkpoints(&container).len();
-    note("oc", Change::RunEnded);
+    note(&rig.store, "oc", Change::RunEnded);
     driver.settle().await;
     assert_eq!(rig.door.checkpoints(&container).len(), snapshots);
     assert!(matches!(
@@ -2318,7 +2334,7 @@ async fn a_lost_unconfirmed_edit_is_resent_after_engram_rewinds() {
     assert_eq!(rig.replay(session).records, original);
 
     db.put("msg_1", "user", 1, 11, r#"{"text":"edited version"}"#);
-    note(session, Change::Finished);
+    note(&rig.store, session, Change::Finished);
     driver.settle().await;
     assert!(rig.stored(session).end > covered.end);
     assert_eq!(rig.replay(session).records, db.expected());
@@ -2419,7 +2435,7 @@ async fn a_steady_records_pass_only_reads_digests_for_rows_under_review() {
     let removed_bytes = db.expected().last().unwrap().1.len() as u64;
     db.0.execute("DELETE FROM session_message WHERE seq = 257", [])
         .unwrap();
-    note(session, Change::Removed);
+    note(&rig.store, session, Change::Removed);
     driver.settle().await;
     assert_eq!(rig.replay(session).records, db.expected());
     let index = driver.cursors();

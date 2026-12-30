@@ -1,0 +1,6 @@
+CALL
+write fresh.txt
+COLLAPSED
++1 🌱
+EXPANDED
++1 🌱

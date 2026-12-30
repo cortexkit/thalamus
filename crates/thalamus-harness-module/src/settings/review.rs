@@ -96,16 +96,31 @@ fn fields(request: ConfigReviewRequest, candidate: ReviewedTuple) -> Vec<FieldCh
             }
             let mut field = FieldChange::new(
                 MODULE_ID,
-                path,
+                path.clone(),
                 RecordedValue::new(old.cloned().unwrap_or(Value::Null)),
                 RecordedValue::new(new.cloned().unwrap_or(Value::Null)),
-                ApplyKind::ModuleRestart,
+                applies(&path),
             );
             field.old_source = old_source;
             field.new_source = new_source;
             Some(field)
         })
         .collect()
+}
+
+/// How a change at `path` applies: as the nearest setting at or above it says.
+fn applies(path: &str) -> ApplyKind {
+    let mut node = schema().normalized();
+    let mut kind = &node["x-ck-apply"];
+    for key in path.split('/').skip(1) {
+        let key = key.replace("~1", "/").replace("~0", "~");
+        let Some(child) = subc_config::child_schema(node, &key) else {
+            break;
+        };
+        node = child;
+        kind = node.get("x-ck-apply").unwrap_or(kind);
+    }
+    serde_json::from_value(kind.clone()).expect("every setting says how it applies")
 }
 
 fn leaf_paths(value: &Value, path: &str, paths: &mut BTreeSet<String>) {

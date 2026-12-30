@@ -1,0 +1,12 @@
+CALL
+edit old.txt
+COLLAPSED
+One edit applied. (+2/-1)
+EXPANDED
+One edit applied. (+2/-1)
+ old.txt → new.txt (+1/-1)
+  1 shared
+ -2 older
+ +2 newer
+ added.txt (+1/-0)
+ +1 new

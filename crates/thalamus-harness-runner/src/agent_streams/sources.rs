@@ -108,7 +108,7 @@ impl Source {
                 },
                 session.clone(),
             )),
-            ContentLocator::Opencode { .. } => None,
+            ContentLocator::Opencode { .. } | ContentLocator::PersonOpencode2 { .. } => None,
         }
     }
 

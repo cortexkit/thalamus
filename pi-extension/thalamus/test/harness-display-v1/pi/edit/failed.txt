@@ -1,0 +1,6 @@
+CALL
+edit note.txt
+COLLAPSED
+Fixture reply
+EXPANDED
+Fixture reply

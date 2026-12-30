@@ -58,6 +58,38 @@ impl RuntimeTree {
         }))
     }
 
+    pub(crate) fn embedded_file(self, path: &str) -> Option<&'static [u8]> {
+        self.manifest()
+            .iter()
+            .find(|file| file.path == path)
+            .map(|file| file.bytes)
+    }
+
+    /// Publish a whole private tree; only finished files become visible to the app.
+    pub(crate) fn place_personal(self, stage: &Path, destination: &Path) -> io::Result<()> {
+        let manifest = self.manifest();
+        if verify(destination, manifest)? {
+            return Ok(());
+        }
+        if private_fs::directory_chain(destination)? {
+            return Err(at(
+                destination,
+                "the published plugin does not match the binary",
+            ));
+        }
+        if private_fs::directory_chain(stage)? {
+            fs::remove_dir_all(stage)?;
+        }
+        private_fs::create_dir(stage)?;
+        complete(stage, manifest)?;
+        for file in manifest {
+            let path = stage.join(file.path);
+            seal_personal_file(&path).map_err(|error| at(&path, error))?;
+        }
+        publish_new(stage, destination)?;
+        files::sync_dir(destination.parent().expect("a plugin has a parent"))
+    }
+
     /// The folder [`Self::prepare`] writes the tree to.
     pub fn folder(self, data: &Path) -> PathBuf {
         data.join(FOLDER).join(self.folder_name())
@@ -119,6 +151,32 @@ impl RuntimeTree {
             "runtime tree failed verification after extraction",
         ))
     }
+}
+
+fn seal_personal_file(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    let file = private_fs::open_regular(path)?;
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        // A read handle cannot set attributes on Windows. The staged tree is private;
+        // open the leaf itself and check its type before changing even its attributes.
+        fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?
+    };
+    let metadata = file.metadata()?;
+    #[cfg(windows)]
+    if !private_fs::regular(&metadata) {
+        return Err(at(path, "not a regular file"));
+    }
+    let mut permissions = metadata.permissions();
+    permissions.set_readonly(true);
+    file.set_permissions(permissions)
 }
 
 impl RuntimeTree {
@@ -248,7 +306,7 @@ fn verify(dir: &Path, manifest: &[EmbeddedFile]) -> io::Result<bool> {
     Ok(directory_id(dir)? == before)
 }
 
-fn ensure_dir(dir: &Path, base: &Path) -> io::Result<()> {
+pub(crate) fn ensure_dir(dir: &Path, base: &Path) -> io::Result<()> {
     if private_fs::directory_chain(dir)? {
         return Ok(());
     }
@@ -310,7 +368,7 @@ fn directory_id(path: &Path) -> io::Result<(u64, u64)> {
     files::volume_identity(&dir).map_err(|error| at(path, error))
 }
 
-fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let parent = path.parent().expect("runtime file has a parent");
     let parent_id = directory_id(parent)?;
     private_fs::regular_file_at(path)?;
@@ -345,7 +403,7 @@ fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-fn write_lock(path: &Path) -> io::Result<File> {
+pub(crate) fn write_lock(path: &Path) -> io::Result<File> {
     if !private_fs::regular_file_at(path)? {
         match private_fs::create_file(path) {
             Ok(_) => (),

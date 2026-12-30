@@ -72,13 +72,20 @@ fn completed(fd: RawFd, status: i32) {
     let _ = frame(fd, control::DONE, 0);
 }
 
-/// Only a successful fork constructs this authority. The child stays in the module's process
-/// group and session, so it is only ever signalled by its own positive PID: a signal to its
-/// group would reach the module and every other process the module started.
+/// Only a successful fork constructs this authority. Managed hosts stay in the module's
+/// group and can be signalled only by their own PID. A check can own a separate group.
 struct UnreapedChild {
     pid: libc::pid_t,
     reaped: bool,
     status: i32,
+    group: Group,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Group {
+    Shared,
+    AwaitingSetup,
+    Private,
 }
 
 // SIGCHLD also describes stops and continuations. A nonzero PID alone is not
@@ -98,6 +105,7 @@ impl UnreapedChild {
             pid,
             reaped: false,
             status: RUNNING,
+            group: Group::Shared,
         }
     }
     fn peek(&mut self) -> io::Result<i32> {
@@ -169,6 +177,7 @@ impl UnreapedChild {
     }
     fn reap(&mut self) -> io::Result<i32> {
         if !self.reaped {
+            self.signal_private_group(rustix::process::Signal::KILL);
             loop {
                 if unsafe { libc::waitpid(self.pid, &mut self.status, 0) } >= 0 {
                     break;
@@ -183,13 +192,38 @@ impl UnreapedChild {
         }
         Ok(self.status)
     }
+
+    fn signal_private_group(&self, signal: rustix::process::Signal) -> bool {
+        use rustix::process::{getpgrp, kill_process_group};
+        // The setup acknowledgement proves our own fork created this group. Even after
+        // waitid(WNOWAIT) reports exit, the unreaped leader's number stays reserved, so
+        // it cannot name another group's leader. After reaping it we never signal it again.
+        let Some(group) = self.private_group(getpgrp()) else {
+            return false;
+        };
+        let _ = kill_process_group(group, signal);
+        true
+    }
+
+    fn private_group(
+        &self,
+        supervisor_group: rustix::process::Pid,
+    ) -> Option<rustix::process::Pid> {
+        use rustix::process::Pid;
+        if self.reaped || self.group != Group::Private || self.pid <= 1 {
+            return None;
+        }
+        Pid::from_raw(self.pid).filter(|group| *group != supervisor_group)
+    }
     fn stop(&mut self, mut report: Option<&mut StopReport>) -> io::Result<i32> {
         if let Some(report) = report.as_mut() {
             report.record("before_sigterm");
         }
         #[cfg(feature = "test-support")]
         crate::test_support::owner_event(&format!("SIGTERM child={}", self.pid));
-        self.signal(libc::SIGTERM);
+        if !self.signal_private_group(rustix::process::Signal::TERM) {
+            self.signal(libc::SIGTERM);
+        }
         let deadline = Instant::now() + crate::KEEPER_GRACE;
         while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
             let timeout = remaining.as_millis().max(1).min(i32::MAX as u128) as i32;
@@ -202,7 +236,9 @@ impl UnreapedChild {
         }
         #[cfg(feature = "test-support")]
         crate::test_support::owner_event(&format!("SIGKILL child={}", self.pid));
-        self.signal(libc::SIGKILL);
+        if self.group != Group::Private {
+            self.signal(libc::SIGKILL);
+        }
         self.reap()
     }
 }
@@ -227,6 +263,7 @@ struct Config {
     inherited: Vec<RawFd>,
     stop_report: Option<std::path::PathBuf>,
     keeper: bool,
+    private_group: bool,
     command: Command,
 }
 
@@ -277,9 +314,10 @@ impl Config {
             ));
         }
         let stop_report = (!args[4].is_empty()).then(|| std::path::PathBuf::from(&args[4]));
-        let keeper = match args[5].to_str() {
-            Some("owner") => false,
-            Some("keeper") => true,
+        let (keeper, private_group) = match args[5].to_str() {
+            Some("owner") => (false, false),
+            Some("keeper") => (true, false),
+            Some("private-group") => (false, true),
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -296,6 +334,7 @@ impl Config {
             inherited,
             stop_report,
             keeper,
+            private_group,
             command,
         })
     }
@@ -462,9 +501,14 @@ fn run_inner(mut config: Config, module_death: ModuleDeath, exit: RawFd) -> io::
             if pause_before_setup {
                 libc::raise(libc::SIGSTOP);
             }
-            // No setsid here: the host stays in the module's process group and session, the
-            // containment the daemon keeps and ends. A host in a session of its own would
-            // outlive a terminal stop that signals that group.
+        }
+        // Only a short-lived check gets a session of its own. Managed hosts keep the
+        // daemon's containment and must end with it on a terminal stop.
+        if config.private_group {
+            if let Err(error) = rustix::process::setsid() {
+                setup_failure(setup_write.as_raw_fd(), &error.into());
+                std::process::exit(127);
+            }
         }
         let _ = frame(setup_write.as_raw_fd(), 0, 0);
         let mut permit = [0u8; 4];
@@ -500,6 +544,9 @@ fn run_inner(mut config: Config, module_death: ModuleDeath, exit: RawFd) -> io::
         }
     }
     let mut child = UnreapedChild::new(pid);
+    if config.private_group {
+        child.group = Group::AwaitingSetup;
+    }
     let mut report = config.stop_report.take().map(|path| StopReport {
         path,
         report: crate::stop_report::Report::new(pid),
@@ -605,7 +652,7 @@ fn supervise(
             return Ok(());
         }
         // This descriptor is watched even before exec has completed. The child is
-        // already ours, so cleanup at any stage targets only its PID.
+        // already ours. Before setup acknowledges a private group, only its PID is safe.
         if ready[0].revents != 0 {
             #[cfg(feature = "test-support")]
             crate::test_support::owner_event("owner poll woke");
@@ -763,6 +810,9 @@ fn supervise(
                 setup_bytes.drain(..8);
                 if stage == 0 {
                     if !published {
+                        if child.group == Group::AwaitingSetup {
+                            child.group = Group::Private;
+                        }
                         word(owner_fd, child.pid)?;
                         published = true;
                     }
@@ -812,10 +862,8 @@ fn supervise(
                     libc::_exit(73);
                 }
             }
-            // The host has already ended: reap it at once. The stop ladder's SIGTERM and
-            // grace are for a host that still runs; here they would only hold this
-            // supervisor, and the process that launched it and waits for its exit (a
-            // holder, for a keeper), half a second for nothing.
+            // The leader has already ended. Reaping kills any remaining private group
+            // members first, without making a managed holder wait through the stop ladder.
             child.reap()?;
             let _ = frame(exit, control::DONE, 0);
             if owner.is_some() {
@@ -831,7 +879,7 @@ mod tests;
 
 #[cfg(test)]
 mod signal_tests {
-    use super::UnreapedChild;
+    use super::{Group, UnreapedChild};
 
     /// Only the child's own PID above init may reach kill(2): 0 is the caller's own group, 1 is
     /// init, and a negative number is a whole group or, at -1, every process of this user.
@@ -842,6 +890,7 @@ mod signal_tests {
                 pid,
                 reaped: false,
                 status: crate::RUNNING,
+                group: Group::Shared,
             };
             let mut sent = Vec::new();
             let reply = child.signal_with(libc::SIGKILL, |target, signal| {
@@ -859,6 +908,28 @@ mod signal_tests {
         });
         assert_eq!(reply, 1);
         assert_eq!(sent, [(4100, libc::SIGTERM)]);
+    }
+
+    #[test]
+    fn a_private_group_requires_its_own_setup_and_an_unreaped_leader() {
+        use rustix::process::Pid;
+        let supervisor_group = Pid::from_raw(4200).unwrap();
+        let mut child = UnreapedChild::new(4100);
+        for group in [Group::Shared, Group::AwaitingSetup] {
+            child.group = group;
+            assert_eq!(child.private_group(supervisor_group), None);
+        }
+        child.group = Group::Private;
+        assert_eq!(child.private_group(Pid::from_raw(child.pid).unwrap()), None);
+        child.status = 0;
+        assert_eq!(child.private_group(supervisor_group), Pid::from_raw(4100));
+        child.reaped = true;
+        assert_eq!(child.private_group(supervisor_group), None);
+        child.reaped = false;
+        for pid in [1, 0, -1, -4100, i32::MIN] {
+            child.pid = pid;
+            assert_eq!(child.private_group(supervisor_group), None);
+        }
     }
 }
 

@@ -43,8 +43,12 @@ struct Connection {
 
 impl Claims {
     pub(super) fn new(tx: mpsc::Sender<Frame>) -> Self {
+        Self::new_at(tx, 1 << 63)
+    }
+
+    pub(crate) fn new_at(tx: mpsc::Sender<Frame>, first: u64) -> Self {
         Self {
-            next: AtomicU64::new(1 << 63),
+            next: AtomicU64::new(first),
             connection: Mutex::new(Some(Connection {
                 tx,
                 pending: HashMap::new(),
@@ -69,7 +73,7 @@ impl Claims {
             .take();
     }
 
-    pub(super) fn receive(&self, frame: &Frame) -> bool {
+    pub(crate) fn receive(&self, frame: &Frame) -> bool {
         if frame.header.channel != 0
             || !matches!(frame.header.ty, FrameType::Response | FrameType::Error)
         {
@@ -90,7 +94,7 @@ impl Claims {
     }
 
     /// Send any request of this module's to the daemon, and wait for its reply.
-    pub(super) async fn call(&self, request: &impl serde::Serialize) -> Result<Frame, ClaimError> {
+    pub(crate) async fn call(&self, request: &impl serde::Serialize) -> Result<Frame, ClaimError> {
         let corr = self.next.fetch_add(1, Ordering::Relaxed);
         let (send, receive) = oneshot::channel();
         let tx = {

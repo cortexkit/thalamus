@@ -35,6 +35,7 @@ impl ExecImage {
         inherited: &[RawFd],
         environment: Environment,
         options: &WatchOptions,
+        private_group: bool,
     ) -> io::Result<Self> {
         let cstring = |value: &std::ffi::OsStr| {
             CString::new(value.as_bytes()).map_err(|_| {
@@ -71,7 +72,14 @@ impl ExecImage {
                     .as_deref()
                     .map_or(std::ffi::OsStr::new(""), |path| path.as_os_str()),
             )?,
-            CString::new(if options.keeper { "keeper" } else { "owner" }).unwrap(),
+            CString::new(if private_group {
+                "private-group"
+            } else if options.keeper {
+                "keeper"
+            } else {
+                "owner"
+            })
+            .unwrap(),
             cstring(command.get_program())?,
         ];
         for argument in command.get_args() {
@@ -193,6 +201,45 @@ impl PreparedWatch {
         environment: Environment,
         options: &WatchOptions,
     ) -> io::Result<Self> {
+        Self::install_mode(
+            command,
+            executable,
+            build_identity,
+            inherited,
+            environment,
+            options,
+            false,
+        )
+    }
+
+    /// An installer check runs in a private process group that ends when its owner leaves.
+    /// Managed hosts instead stay in the module's group and only their own PID is signalled.
+    pub fn install_private_group(
+        command: &mut Command,
+        executable: &Path,
+        build_identity: &str,
+        environment: Environment,
+    ) -> io::Result<Self> {
+        Self::install_mode(
+            command,
+            executable,
+            build_identity,
+            &[],
+            environment,
+            &WatchOptions::default(),
+            true,
+        )
+    }
+
+    fn install_mode(
+        command: &mut Command,
+        executable: &Path,
+        build_identity: &str,
+        inherited: &[RawFd],
+        environment: Environment,
+        options: &WatchOptions,
+        private_group: bool,
+    ) -> io::Result<Self> {
         if inherited.iter().any(|fd| *fd < 3) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -254,6 +301,7 @@ impl PreparedWatch {
             inherited,
             environment,
             options,
+            private_group,
         )?;
         unsafe {
             command.pre_exec(move || {

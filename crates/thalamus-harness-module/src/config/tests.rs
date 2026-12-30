@@ -220,6 +220,27 @@ fn pi_sign_in_plugins_are_deployment_paths_in_order() {
 }
 
 #[test]
+fn personal_chats_default_off_and_changing_the_deployment_requires_restart() {
+    let default = resolve(&json!({"format":2}), Settings::default());
+    let disabled = resolve(
+        &json!({"format":2,"personal_chats":{"enabled":false}}),
+        Settings::default(),
+    );
+    let enabled = resolve(
+        &json!({"format":2,"personal_chats":{"enabled":true}}),
+        Settings::default(),
+    );
+    assert!(!default.personal_chats_enabled && !disabled.personal_chats_enabled);
+    assert!(enabled.personal_chats_enabled);
+    #[cfg(not(windows))]
+    {
+        assert!(default.same_settings(&disabled));
+        assert!(!default.same_settings(&enabled));
+    }
+    assert!(Deployment::parse(br#"{"format":2,"personal_chats":{"enabled":"true"}}"#).is_err());
+}
+
+#[test]
 fn installed_hosts_use_defaults_without_creating_a_user_file() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("config.json"), installed().to_string()).unwrap();

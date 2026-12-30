@@ -5,7 +5,7 @@ use subc_protocol::{
 
 // Outbound routes, the catalog used to find providers, and supervised consumer claims
 // lack substitutes. The config gate declares its three RPCs together as a capability.
-const REQUIRED_OPS: &[&str] = &[
+pub(super) const REQUIRED_OPS: &[&str] = &[
     "route.open",
     "catalog.list",
     "catalog.watch",

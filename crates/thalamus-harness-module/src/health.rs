@@ -49,6 +49,10 @@ struct Readiness {
     /// The sentence a person reads for `preflight`, one for each kind of reason.
     preflight_summary: String,
     restore_retention: Option<String>,
+    personal_store: Option<String>,
+    personal_replaced_stores: [usize; 2],
+    personal_runner: Weak<crate::runner::Runner>,
+    personal_late_results: Weak<<crate::management::SharedLedger as std::ops::Deref>::Target>,
     /// Why the routing outbox is degraded: how many account observations it has parked
     /// because routing's answer couldn't be read, and the oldest one's event id. Cleared
     /// once none is parked.
@@ -109,6 +113,10 @@ impl Default for Health {
                 preflight_cause: None,
                 preflight_summary: String::new(),
                 restore_retention: None,
+                personal_store: None,
+                personal_replaced_stores: [0; 2],
+                personal_runner: Weak::new(),
+                personal_late_results: Weak::new(),
                 routing_outbox: None,
                 held_settings: None,
                 plugin_fallbacks: Default::default(),
@@ -135,6 +143,34 @@ impl crate::session_events::Registry for Health {
 }
 
 impl Health {
+    pub(crate) fn personal_runner(
+        &self,
+        runner: &Arc<crate::runner::Runner>,
+        ledger: &crate::management::SharedLedger,
+    ) {
+        let mut readiness = self.readiness.write().unwrap_or_else(|p| p.into_inner());
+        readiness.personal_runner = Arc::downgrade(runner);
+        readiness.personal_late_results = Arc::downgrade(ledger);
+    }
+
+    pub(crate) fn personal_store(&self, error: String) {
+        let mut readiness = self.readiness.write().unwrap_or_else(|p| p.into_inner());
+        tracing::warn!(target: "personal", reason = %error, "personal chats are unavailable");
+        readiness.personal_store = Some(error);
+    }
+
+    pub(crate) fn personal_replaced_stores(&self, harness: &str, count: usize) {
+        let which = match harness {
+            "opencode2" => 0,
+            "pi" => 1,
+            _ => return,
+        };
+        self.readiness
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .personal_replaced_stores[which] = count;
+    }
+
     pub(crate) fn plugin_fallbacks(&self, notes: std::collections::BTreeMap<&'static str, String>) {
         self.readiness.write().unwrap().plugin_fallbacks = notes;
     }
@@ -542,6 +578,11 @@ impl Health {
             ),
             (&r.host, r.host_summary, r.host_cause.clone()),
             (
+                &r.personal_store,
+                r.personal_store.as_deref().unwrap_or_default(),
+                None,
+            ),
+            (
                 &r.observation,
                 "Some activity from the harness wasn't recorded",
                 Some(Cause::EventsNotKept),
@@ -645,6 +686,25 @@ impl Health {
             "sealed_history":component(&archive_space),
         },"sessions":r.sessions,"observations":0,
             "bus_unreachable_age_ms":bus_unreachable_age_ms});
+        if r.personal_store.is_some() {
+            metrics["components"]["personal_store"] = component(&r.personal_store);
+        }
+        if let Some(runner) = r.personal_runner.upgrade() {
+            let mut store = component(&r.personal_store);
+            let replaced = r.personal_replaced_stores.iter().sum::<usize>();
+            if replaced > 0 {
+                store["deletion_sweep"] = json!({
+                    "reason": "store_may_have_been_replaced",
+                    "stores": replaced,
+                    "message": "Missing chats were left alone because an app store may have been replaced or restored."
+                });
+            }
+            store["recovery"] = runner.recovery_status();
+            if let Some(ledger) = r.personal_late_results.upgrade() {
+                store["late_results"] = crate::native_tools::late_stream_snapshot(&ledger);
+            }
+            metrics["components"]["personal_store"] = store;
+        }
         // A bundled fallback still works; it must not drive a restart.
         for (name, reason) in &r.plugin_fallbacks {
             metrics["components"][*name] = json!({"ready":true,"reason":reason});

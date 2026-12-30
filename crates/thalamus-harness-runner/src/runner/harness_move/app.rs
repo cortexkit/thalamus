@@ -630,6 +630,27 @@ fn read_page(mut file: impl Read + Seek, page: ListPage, total: u64) -> Result<V
     }))
 }
 
+pub fn personal_list_page(
+    file: std::fs::File,
+    list_id: String,
+    offset: u64,
+    limit: u64,
+    total: u64,
+) -> Result<Value, Refusal> {
+    if limit == 0 {
+        return Err(Refusal::invalid("limit"));
+    }
+    read_page(
+        file,
+        ListPage {
+            list_id,
+            offset,
+            limit,
+        },
+        total,
+    )
+}
+
 #[test]
 fn app_harness_move_page_caps_bytes_even_inside_a_codepoint() {
     let data = "é".repeat(PAGE_BYTES as usize).into_bytes();

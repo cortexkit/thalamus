@@ -232,6 +232,36 @@ public version, never rewritten) and a fresh store, and compares their stored sc
 text. Run it with `THALAMUS_WRITE_SCHEMA_BASELINE=1` only to move the first of these on
 deliberately. Raising a chain version also raises the rollback floor (§5).
 
+### Personal chats
+
+With `personal_chats.enabled` set in the deployment file (off by default), the module
+opens `<module data folder>/personal/personal.db`. This private SQLite store has its own
+writer lease, namespace, delivery ledger and high-water state. It uses the same runner
+migration chains as `store.db`, but neither runner can see sessions in the other's database,
+even when both use the same session reference. An older build ignores the personal folder.
+
+The separate `thalamus-personal-apps` migration chain exists only in `personal.db`.
+It records a random store ID for each app and canonical store path, and a random
+profile ID for each store and canonical configuration folder. Chat rows keep the
+live scope record, last use, Pi journal and fork location when present, and the
+latest reported undo. The scope epoch allocator outlives deleted chats so reopening
+a name cannot reuse an ended epoch. The runner's session record keeps its frozen
+plan and provider-specific chat identities. The store is still release format 1.
+
+The additive `thalamus-personal-tasks` database migration adds tables only in
+`personal.db`. They keep the chat's most recently admitted profile, folder and
+project, the key for opaque sign-in IDs, and background task receipts. A receipt
+records the question's identity, a keyed digest instead of the question text,
+which app process took it, and the result. Erasure discards the result text and
+leaves a short-lived record so callers can tell that the chat was deleted.
+Task receipts expire after a day or when the conversation ends. This migration
+does not change the managed store's release number.
+
+The personal runner does not publish managed session events, stream histories to backup,
+seal closed history or collect payer records. The personal store is not yet included in
+the backup catalogue or restore commands. If it is damaged or from a newer build, the
+module reports the personal store problem and continues to serve managed chats.
+
 ## 3. Removals journal
 
 Deletions that must stay deleted when an older copy of `store.db` comes back are

@@ -1,0 +1,8 @@
+CALL
+zoom 2 locations 2 targets
+COLLAPSED
+hello 2 locations
+fn hello() {}
+EXPANDED
+hello 2 locations
+fn hello() {}

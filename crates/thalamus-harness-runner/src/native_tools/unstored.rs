@@ -20,6 +20,14 @@ const KEPT_BYTES: usize = 64 * 1024 * 1024;
 #[cfg(test)]
 const KEPT_BYTES: usize = 256 * 1024;
 
+/// Whether this store waits for a result from provider `?1`: of a call that it sent, of one that
+/// was handed back, or of a person's command.
+pub(super) const WAITS: &str = "SELECT
+    EXISTS(SELECT 1 FROM harness_runner_tool_call WHERE provider=?1 AND state IN ('dispatched','held'))
+    OR EXISTS(SELECT 1 FROM harness_runner_yielded_call WHERE provider=?1 AND noticed_at IS NULL)
+    OR EXISTS(SELECT 1 FROM harness_runner_user_command WHERE json_extract(record,'$.provider')=?1
+          AND json_extract(record,'$.forwarded') AND terminal_ms IS NULL)";
+
 /// How long an entry is kept that no record says anyone waits for: as long as a call that
 /// ended without an answer waits for a late one ([`super::call_yield`]).
 const UNSURE_KEPT: Duration = Duration::from_secs(300);
@@ -245,6 +253,21 @@ pub(super) fn take_in(
     let mut ledger = ledger.lock().map_err(|_| Outcome::Cancelled)?;
     let (mut stored, mut held) = (Vec::new(), Vec::new());
     for entry in entries {
+        if health.local_dispatches_only && !waiting(&entry.call_key) {
+            // The provider reads us as one module. A call in the other store is not one
+            // of ours, even if the provider delivers it on a route opened by this runner.
+            let local = ledger.agent_data_store().with_read(|conn| {
+                conn.prepare_cached("SELECT
+                    EXISTS(SELECT 1 FROM harness_runner_tool_call WHERE provider=?1 AND provider_key=?2)
+                    OR EXISTS(SELECT 1 FROM harness_runner_yielded_call WHERE provider=?1 AND provider_key=?2)
+                    OR EXISTS(SELECT 1 FROM harness_runner_user_command WHERE call_key=?2
+                          AND json_extract(record,'$.provider')=?1 AND json_extract(record,'$.forwarded'))")?
+                    .query_row(rusqlite::params![provider, entry.call_key], |row| row.get::<_, bool>(0))
+            }).map_err(|_| Outcome::Cancelled)?;
+            if !local {
+                continue;
+            }
+        }
         if entry.scope_pinned {
             held.push(entry);
             continue;

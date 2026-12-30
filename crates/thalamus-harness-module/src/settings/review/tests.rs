@@ -38,6 +38,7 @@ fn review_applies_user_overlay_to_defaults_without_reading_the_snapshot_path() {
             "payer": {"declare": []},
             "pi": {"enabled": false, "fork_tools": true, "drain_max_minutes": 0,
                    "sessions_max": 6, "idle_stop_minutes": 2, "env": {"EXTRA": ""}},
+            "personal_apps": {},
         })
     );
     for (path, layer) in [
@@ -113,6 +114,27 @@ fn review_uses_the_immutable_base_and_reports_source_only_changes() {
         .fields
         .iter()
         .all(|field| field.apply == ApplyKind::ModuleRestart));
+}
+
+#[test]
+fn a_change_of_a_persons_own_apps_applies_without_a_new_start() {
+    let mut input = request(Some(
+        r#"{"personal_apps": {"prof-1": {"guidance": false, "projects": {"pj-1": {"guidance": true}}}}}"#,
+    ));
+    let old = candidate(&request(None)).unwrap();
+    input.base = Some(ConfigView::new(
+        9,
+        old.effective,
+        old.sources,
+        vec![],
+        ConfigStatus::Active,
+    ));
+    let reply = review(input);
+    assert!(reply.refusals.is_empty());
+    assert!(!reply.fields.is_empty());
+    for field in &reply.fields {
+        assert_eq!(field.apply, ApplyKind::Live, "{}", field.path);
+    }
 }
 
 fn refuses(text: &str, pointer: &str, reason: &str) {

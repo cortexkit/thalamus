@@ -84,7 +84,7 @@ export const RENDER_EPOCH_HOST_NOTES = 6;
 // as the model wrote it when cleaning would change only white space (`numberedReply`).
 export const RENDER_EPOCH_OWN_BYTES = 7;
 // From this epoch on, a reply keeps its own section signs ("§ 433 BGB") when the numbers the
-// model copied are taken out (index.ts `libraryClean`).
+// model copied are taken out (clean.ts `libraryClean`).
 export const RENDER_EPOCH_SECTION_SIGNS = 8;
 
 // restore.ts also marks a restored failed call's result part `resultType: "error"`.
@@ -593,7 +593,7 @@ function withoutThoughtSignature(call: ToolCallPart): ToolCallPart {
   return out;
 }
 
-function inserted(item: PlanInsert): Message {
+export function inserted(item: PlanInsert): Message {
   return { role: item.role, content: item.texts.map((text) => ({ type: "text", text })) };
 }
 
@@ -922,4 +922,15 @@ export function withoutUnsignedReasoning(messages: readonly Message[], provider:
     if (content.length > 0) out.push({ ...message, content });
   }
   return changed ? out : messages;
+}
+
+// The id of the newest stored message a model request carries. OpenCode gives a message built
+// from a stored row that row's id. A tool result has none and follows its call's message, and
+// a system message is OpenCode's own note, whose id (from 2.7.0 on) needn't be a stored row's.
+export function newestId(messages: readonly Message[] | undefined): string | undefined {
+  for (let at = (messages?.length ?? 0) - 1; at >= 0; at--) {
+    const message = messages![at];
+    if (message?.role !== "system" && typeof message?.id === "string" && message.id) return message.id;
+  }
+  return undefined;
 }

@@ -88,6 +88,26 @@ impl Index {
 }
 
 impl Store {
+    /// Personal admission must also refuse a retained or archived managed chat:
+    /// the live index alone stops naming a chat when its host is detached.
+    pub fn holds_native_session(&self, harness: &str, native: &str) -> Result<bool, Error> {
+        if self.live_native_session(harness, native).is_some() {
+            return Ok(true);
+        }
+        Ok(self.db.with_read(|db| {
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM harness_runner_session
+                  WHERE json_extract(record,'$.harness')=?1 AND ?2 IN (
+                    json_extract(record,'$.host.id'), json_extract(record,'$.host.native_id'),
+                    json_extract(record,'$.launch.native_id'), json_extract(record,'$.content.session'),
+                    json_extract(record,'$.session')
+                  )) OR EXISTS(SELECT 1 FROM harness_runner_retired_native WHERE native_id=?2)",
+                rusqlite::params![harness, native],
+                |row| row.get::<_, bool>(0),
+            )
+        })?)
+    }
+
     pub(in crate::runner) fn returned(&self, reference: &str, rebuilt: bool) {
         if rebuilt {
             self.native_sessions
@@ -133,6 +153,66 @@ impl Store {
 mod tests {
     use crate::runner::stand_in::{fixture, owner};
     use serde_json::json;
+
+    #[tokio::test]
+    async fn personal_native_check_includes_a_managed_chat_after_release_and_archival() {
+        let f = fixture();
+        let reference = owner().session_ref().unwrap();
+        f.call(
+            &owner(),
+            "session.send",
+            json!({"prompt":"hello","send_id":"managed-native"}),
+        )
+        .await
+        .unwrap();
+        let mut record = f.runner.session(&reference).unwrap().unwrap();
+        record.host = None;
+        record.harness = "opencode2".into();
+        record.launch.native_id = Some(thalamus_harness::contract::NativeSessionId(
+            "managed-native".into(),
+        ));
+        record.ended_reason = Some("released".into());
+        f.runner
+            .store
+            .write(&reference, |tx| tx.put_session(&record, 1))
+            .unwrap();
+        assert_eq!(
+            f.runner
+                .store
+                .live_native_session("opencode2", "managed-native"),
+            None
+        );
+        assert!(f
+            .runner
+            .store
+            .holds_native_session("opencode2", "managed-native")
+            .unwrap());
+        assert!(!f
+            .runner
+            .store
+            .holds_native_session("opencode2", "different-native")
+            .unwrap());
+        f.runner
+            .store
+            .db
+            .with_conn_fenced(|tx| {
+                tx.execute(
+                    "DELETE FROM harness_runner_session WHERE session_ref=?1",
+                    [&reference],
+                )?;
+                tx.execute(
+                    "INSERT INTO harness_runner_retired_native VALUES ('managed-native')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(f
+            .runner
+            .store
+            .holds_native_session("opencode2", "managed-native")
+            .unwrap());
+    }
 
     #[tokio::test]
     async fn native_session_index_follows_committed_host_moves_and_retirement() {

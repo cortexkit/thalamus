@@ -1,0 +1,10 @@
+CALL
+ast search typescript console.log($$$ARGS)
+COLLAPSED
+1 match · 1 file · 3 searched
+EXPANDED
+1 match · 1 file · 3 searched
+
+note.ts
+  1. 8:2 console.log(1, 2)
+     ARGS = 1, 2

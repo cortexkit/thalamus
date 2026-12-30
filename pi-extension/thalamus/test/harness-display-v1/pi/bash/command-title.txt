@@ -1,0 +1,10 @@
+CALL
+bash printf   Grüße   abcdef🌱abcdef🌱abcdef🌱abcdef🌱abcdef🌱ab...
+COLLAPSED
+exit 0: Grüße 🌱
+EXPANDED
+Grüße 🌱
+
+ exit 0
+
+ 3ms

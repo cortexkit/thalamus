@@ -91,6 +91,77 @@ fn launch(command: &mut Command) -> (OwnerWatch, u32) {
     watch.start().unwrap();
     (watch, pid)
 }
+
+#[cfg(target_os = "linux")]
+fn launch_check(child_file: &Path) -> (OwnerWatch, u32, u32) {
+    let mut command = Command::new("/bin/sh");
+    command.args(["-c", "trap 'exit 0' TERM; (trap '' TERM; exec sleep 8) & printf '%s\\n' \"$!\" > \"$1\"; wait", "check"])
+        .arg(child_file).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    let prepared = PreparedWatch::install_private_group(
+        &mut command,
+        Path::new(BINARY),
+        &thalamus_host_supervisor::fixture_build_identity(),
+        Environment::Inherit,
+    )
+    .unwrap();
+    let (mut watch, pid) = prepared.finish(command.spawn().unwrap()).unwrap();
+    watch.start().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let child = loop {
+        if let Some(pid) = fs::read_to_string(child_file)
+            .ok()
+            .and_then(|text| text.trim().parse().ok())
+        {
+            break pid;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the check app never started its child"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(group_and_session(pid), (pid, pid));
+    assert_eq!(group_and_session(child), (pid, pid));
+    (watch, pid, child)
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn completing_a_private_check_stops_its_app_and_children() {
+    let scratch = Scratch::new();
+    let (mut watch, app, child) = launch_check(&scratch.0.join("grandchild"));
+    watch.close_owner();
+    assert!(watch.wait_supervisor().unwrap().success());
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while alive(child) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!alive(app), "check app survived its supervisor");
+    assert!(
+        !alive(child),
+        "check app's child ignored TERM and was not killed before the reap"
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn private_check_group_stops_when_the_module_dies() {
+    let name = "private_check_group_stops_when_the_module_dies";
+    if role(name) {
+        let ready = PathBuf::from(std::env::var_os(READY).unwrap());
+        let (watch, app, child) = launch_check(&ready.with_extension("grandchild"));
+        publish(watch.supervisor_id(), app, child);
+    }
+    let scratch = Scratch::new();
+    let ready = scratch.0.join("ready");
+    let mut module = module(name, &ready, false);
+    let processes = read_ready(&mut module, &ready);
+    assert_eq!(processes.len(), 3);
+    assert!(
+        !stop_module(&mut module, &processes),
+        "the private check group survived its owner"
+    );
+}
 fn role(name: &str) -> bool {
     std::env::var(ROLE).ok().as_deref() == Some(name)
 }

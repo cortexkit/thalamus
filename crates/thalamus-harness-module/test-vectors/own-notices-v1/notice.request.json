@@ -1,0 +1,11 @@
+{
+  "method": "personal_app/notice",
+  "params": {
+    "session_id": "ses_example",
+    "message_id": "msg_3e990ad24de64cddba8560408941b960",
+    "text": "The command finished.\n",
+    "label": "Notice from Code Tools",
+    "source": "aft",
+    "start": true
+  }
+}

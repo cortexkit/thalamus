@@ -266,6 +266,9 @@ impl Runner {
         session: &str,
         value: &Value,
     ) -> Result<Value, &'static str> {
+        if self.mode == super::RunnerMode::Personal {
+            return Ok(json!({"choice":null}));
+        }
         if value["op"] == "unused" {
             let relay = self
                 .store
@@ -872,6 +875,9 @@ impl Runner {
         withholds: impl FnOnce(&crate::routing::Selection) -> bool,
     ) -> crate::routing::Selection {
         use crate::routing::Selection;
+        if self.mode == super::RunnerMode::Personal {
+            return Selection::of(Admission::NoRouter);
+        }
         let ReportQuestion {
             id: report_request_id,
             continuation,

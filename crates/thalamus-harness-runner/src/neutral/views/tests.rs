@@ -619,6 +619,7 @@ fn a_view_sealed_for_this_runners_setup_keeps_its_anchor_and_applies() {
             detects_cache_expiry: false,
             detects_account_change: false,
             child_harness: None,
+            host_can_compact: false,
             signed_floor: None,
         },
         None,

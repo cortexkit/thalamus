@@ -89,6 +89,7 @@ pub use thalamus_harness_runner::native_tools;
 pub use thalamus_harness_runner::neutral;
 pub mod opencode2;
 pub(crate) use thalamus_harness_runner::payer;
+mod personal;
 pub mod pi_head;
 pub mod pi_hosted;
 pub(crate) mod pi_program;
@@ -104,6 +105,9 @@ pub use thalamus_harness_runner::removals;
 pub mod restore_install;
 pub mod retention_apply_command;
 use thalamus_harness_runner::routing;
+#[cfg(all(test, feature = "test-support", target_os = "linux"))]
+#[path = "runner/person_store_real.rs"]
+mod person_store_real;
 pub mod runner;
 mod runner_assembly;
 pub use runner_assembly::{RunnerAssembly, StoreAssembly};

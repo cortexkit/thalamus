@@ -1306,6 +1306,35 @@ impl Runner {
     }
 
     /// [`Self::entries_at`], with every row that was read for it, oldest first.
+    pub(in crate::runner) async fn own_list_entries(
+        &self,
+        reference: &str,
+        session: &SessionRecord,
+        at: &[(u64, String)],
+        newest: u64,
+    ) -> Result<(Vec<Entry>, Vec<Value>), Why> {
+        // A listed chat has no runner-written messages or interrupted runner requests.
+        let line = Line {
+            cut: newest,
+            written: Vec::new(),
+            left: Vec::new(),
+            placement_probes: 0,
+        };
+        let base = WindowBase {
+            through: String::new(),
+            ordinal: newest,
+            checkpoint: 0,
+        };
+        let window = Window {
+            rows: &[],
+            entries: &[],
+            base: &base,
+        };
+        self.entries_at_checked(reference, session, at, &window, &line, &mut 0, true)
+            .await
+    }
+
+    /// [`Self::entries_at`], with every row that was read for it, oldest first.
     #[allow(clippy::too_many_arguments)]
     async fn entries_at_checked(
         &self,

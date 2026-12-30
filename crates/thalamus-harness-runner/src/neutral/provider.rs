@@ -93,18 +93,33 @@ pub enum SetupOutcome {
 }
 
 pub async fn setup(route: &dyn Route, request: &SetupRequest) -> SetupOutcome {
-    match answer::<SetupAnswer>(route, ops::COMPACTION_SETUP, request, ANSWER_DEADLINE).await {
-        Ok(SetupAnswer::Ready) => SetupOutcome::Ready,
-        // An answer this runner doesn't know is no Setup: the session keeps its view and
-        // calls Setup again, as after a refusal.
-        Ok(_) => SetupOutcome::Unavailable("setup answer this runner doesn't know".into()),
-        Err(CallError::Refused(refusal)) => SetupOutcome::Refused(refusal),
-        Err(CallError::Failed(reason)) => SetupOutcome::Unavailable(reason),
-        Err(error) => match unopened(&error) {
-            Some(crate::absent::Absence::Away) => SetupOutcome::Away,
-            _ => SetupOutcome::Gone,
-        },
-    }
+    setup_and_who_compacts(route, request).await.0
+}
+
+/// [`setup`], and whether the person left compaction to the host: then the provider manages
+/// the session all the same, and the value says whether it puts messages in front of the
+/// host's requests.
+pub(crate) async fn setup_and_who_compacts(
+    route: &dyn Route,
+    request: &SetupRequest,
+) -> (SetupOutcome, Option<bool>) {
+    let outcome =
+        match answer::<SetupAnswer>(route, ops::COMPACTION_SETUP, request, ANSWER_DEADLINE).await {
+            Ok(SetupAnswer::Ready) => SetupOutcome::Ready,
+            Ok(SetupAnswer::HostCompacts { head }) if request.host_can_compact == Some(true) => {
+                return (SetupOutcome::Ready, Some(head));
+            }
+            // An answer this runner doesn't know is no Setup: the session keeps its view and
+            // calls Setup again, as after a refusal.
+            Ok(_) => SetupOutcome::Unavailable("setup answer this runner doesn't know".into()),
+            Err(CallError::Refused(refusal)) => SetupOutcome::Refused(refusal),
+            Err(CallError::Failed(reason)) => SetupOutcome::Unavailable(reason),
+            Err(error) => match unopened(&error) {
+                Some(crate::absent::Absence::Away) => SetupOutcome::Away,
+                _ => SetupOutcome::Gone,
+            },
+        };
+    (outcome, None)
 }
 
 /// The provider's answer to a notice, or `None` when it has none to give (refused or

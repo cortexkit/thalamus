@@ -37,6 +37,9 @@ pub struct Session<'a> {
     /// such as summarizer children (`child_harness`). Sent only when the session's
     /// own host can't create sessions; `None` leaves them on the session's own harness.
     pub child_harness: Option<&'a str>,
+    /// Whether the session's host compacts by itself when a session gets full, so that the
+    /// person can leave it to the host (`host_can_compact`).
+    pub host_can_compact: bool,
     /// The session's signed floor, for a provider that declared
     /// `compaction-signed-floor/v1`; `None` for every other provider and for a session
     /// without a floor.
@@ -63,6 +66,9 @@ pub fn request(
     }
     if let Some(harness) = session.child_harness {
         request = request.with_child_harness(harness);
+    }
+    if session.host_can_compact {
+        request = request.with_host_can_compact(true);
     }
     if let Some(newest) = newest {
         request = request.with_newest(newest);

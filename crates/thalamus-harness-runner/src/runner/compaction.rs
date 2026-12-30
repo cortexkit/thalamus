@@ -401,11 +401,14 @@ impl Runner {
         // clock that can prove the cache expired (`cache_policy`).
         let detects_cache_expiry = self.lists_cache_provider(&session.harness, &model.provider);
         let detects_account_change = self.host_for(session)?.names_request_accounts();
+        let host_can_compact = self.host_for(session)?.compacts_by_itself(&handle.id);
         let child_harness = self.child_harness(&session.harness).map(str::to_owned);
         Ok(Some((
             Facts {
                 harness: session.harness.clone(),
-                child_sessions_available: self.host_for(session)?.starts_sessions()
+                // Summaries of a person's own chat are written by the app, without a chat for them.
+                child_sessions_available: self.mode == super::RunnerMode::Personal
+                    || self.host_for(session)?.starts_sessions()
                     || child_harness.is_some(),
                 provider: item.provider.clone(),
                 preset: item.preset.clone(),
@@ -420,6 +423,8 @@ impl Runner {
                 detects_cache_expiry,
                 detects_account_change,
                 child_harness,
+                host_can_compact,
+                requests_follow_setup: self.mode == super::RunnerMode::Personal,
                 signed_floor,
                 reported_floor,
                 unknown_through,
@@ -738,8 +743,9 @@ impl Runner {
             }
         }
         if found.is_none() {
-            let cut_history =
-                views.moved.is_some() || views.marker.as_ref().is_some_and(|marker| marker.written);
+            let cut_history = views.moved.is_some()
+                || views.host_compacted.is_some()
+                || views.marker.as_ref().is_some_and(|marker| marker.written);
             let anchor = views.anchor.clone().filter(|_| cut_history || !render);
             found = Some(if let Some(anchor) = anchor {
                 let read = match views.moved.as_ref().filter(|moved| moved.through == anchor) {
@@ -881,6 +887,107 @@ impl Runner {
                 Refusal::new(&refusal.code, &refusal.message, refusal.detail)
             }
         }
+    }
+
+    /// The refusal of `view` when the host compacted the session by itself and the view
+    /// doesn't reach behind that. The index alone says where both stand.
+    async fn cuts_before_host_compaction(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        view: &cortexkit_role_compaction::view::View,
+    ) -> Result<Option<cortexkit_role_compaction::view::ViewRefusal>, Refusal> {
+        let Some(compaction) = self.compaction() else {
+            return Ok(None);
+        };
+        let views = compaction
+            .sessions
+            .views(session_ref)
+            .map_err(unavailable)?;
+        let Some(compacted) = views
+            .host_compacted
+            .as_ref()
+            .filter(|_| views.left_to_host.is_none())
+        else {
+            return Ok(None);
+        };
+        let short = match crate::neutral::views::cut_through(view) {
+            None => true,
+            Some(cut) => {
+                let line = self.whole_line(session_ref, session).await?;
+                self.indexed_ordinal(session_ref, session, &line, cut)?
+                    .is_some_and(|cut| cut < compacted.through.ordinal)
+            }
+        };
+        Ok(short.then(|| crate::neutral::views::cut_before_host_compaction(compacted)))
+    }
+
+    /// The host's requests start with its own compaction: its message `marker` replaces every
+    /// message up to `through`. `None` when no such compaction stands any more.
+    pub(super) async fn host_compacted(
+        &self,
+        session_ref: &str,
+        now: Option<(String, String)>,
+    ) -> Result<(), Refusal> {
+        let (Some(session), Some(compaction)) = (self.session(session_ref)?, self.compaction())
+        else {
+            return Ok(());
+        };
+        let views = compaction
+            .sessions
+            .views(session_ref)
+            .map_err(unavailable)?;
+        let held = views.host_compacted.as_ref();
+        let same = |(marker, through): &(String, String)| {
+            held.is_some_and(|held| held.marker == *marker && held.through.mid == *through)
+        };
+        if now.as_ref().map_or(held.is_none(), same) {
+            return Ok(());
+        }
+        let mut reached = Vec::new();
+        let now = match now {
+            None => None,
+            Some((marker, through)) => {
+                let (entry, _) = self
+                    .entry_with_results(session_ref, &session, &through)
+                    .await?
+                    .ok_or_else(|| {
+                        unavailable(
+                            "the last message before the host's own compaction can't be read",
+                        )
+                    })?;
+                let line = self.whole_line(session_ref, &session).await?;
+                for view in [&views.applied, &views.pending].into_iter().flatten() {
+                    let Some(cut) = crate::neutral::views::cut_through(view) else {
+                        continue;
+                    };
+                    let at = self.indexed_ordinal(session_ref, &session, &line, cut)?;
+                    if at.is_some_and(|at| at >= entry.ordinal) {
+                        reached.push(cut.clone());
+                    }
+                }
+                Some(crate::neutral::views::HostCompacted {
+                    marker,
+                    through: cortexkit_role_compaction::read::Cursor::new(
+                        entry.ordinal,
+                        entry.mid,
+                        entry.digest,
+                    ),
+                })
+            }
+        };
+        tracing::info!(target: "compaction", session = session_ref,
+            through = now.as_ref().map(|now| now.through.ordinal),
+            "the host's own compaction of the session changed");
+        compaction
+            .sessions
+            .host_compacted(session_ref, now, &reached)
+            .await
+            .map_err(unavailable)?;
+        if let Some(runner) = self.self_ref.upgrade() {
+            runner.compaction_wrote(session_ref);
+        }
+        Ok(())
     }
 
     /// The answer of `session.apply_view` refusing view `version` for `refusal`: not
@@ -1354,6 +1461,17 @@ impl Runner {
         session: &SessionRecord,
         rows: &[R],
     ) -> Result<crate::neutral::Known, Refusal> {
+        self.compaction_known_for(session_ref, session, rows, true)
+            .await
+    }
+
+    pub(super) async fn compaction_known_for<R: std::borrow::Borrow<Value>>(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        rows: &[R],
+        attribute_replies: bool,
+    ) -> Result<crate::neutral::Known, Refusal> {
         let rows: Vec<&Value> = rows.iter().map(std::borrow::Borrow::borrow).collect();
         let row_facts = RowFacts(&rows);
         let owner = match &session.owner.principal {
@@ -1457,6 +1575,41 @@ impl Runner {
             .filter_map(|(message, speaks_for)| Some((message.mid.clone(), speaks_for?)))
             .collect();
         known.notices = notice_origins(owner, delivered);
+        if self.mode == RunnerMode::Personal {
+            let candidates: Vec<_> = rows
+                .iter()
+                .filter_map(|row| {
+                    let mid = row["id"].as_str()?;
+                    let notice = match session.harness.as_str() {
+                        "opencode2" if row["type"] == "synthetic" => mid,
+                        "pi" if row["type"] == "custom_message"
+                            && row["customType"] == "cortexkit-notice" =>
+                        {
+                            row["details"]["cortexkit"]["id"].as_str()?
+                        }
+                        _ => return None,
+                    };
+                    Some((mid, notice))
+                })
+                .collect();
+            if !candidates.is_empty() {
+                let origins = self.store.read(session_ref, |tx| {
+                    use rusqlite::OptionalExtension;
+                    // The app may have written the message before replying. Its row and
+                    // our handover record together establish the origin even then.
+                    let mut query = tx.tx.prepare_cached("SELECT source FROM personal_notice
+                        WHERE message_id=?1 AND chat=?2 AND (state='delivered' OR handing_to IS NOT NULL)")?;
+                    let mut origins = HashMap::new();
+                    for (mid, notice) in candidates {
+                        if let Some(source) = query.query_row(rusqlite::params![notice, session.session], |row| row.get::<_, String>(0)).optional()? {
+                            origins.insert(mid.to_owned(), cortexkit_role_compaction::read::NoticeOrigin::new(source));
+                        }
+                    }
+                    Ok(origins)
+                })?;
+                known.notices.extend(origins);
+            }
+        }
         // Sends delivered with a tool result (llm-runner's `tool_result` delivery): the
         // carrying tool part lists them in its `delivered` list, in delivery order, as
         // the compaction contract requires, so the provider sees what the model saw. A
@@ -1478,11 +1631,13 @@ impl Runner {
                 .push(item);
         }
         if let Some(compaction) = self.compaction() {
-            known.generated_under = compaction
-                .sessions
-                .generated_under(session_ref, &row_facts.replies(&session.harness))
-                .await
-                .map_err(unavailable)?;
+            if attribute_replies {
+                known.generated_under = compaction
+                    .sessions
+                    .generated_under(session_ref, &row_facts.replies(&session.harness))
+                    .await
+                    .map_err(unavailable)?;
+            }
             if marks_omitted_parts(&session.harness) {
                 // Any row can hold omitted parts: a message a restart left behind may be
                 // the module's own resume marker, a user row.
@@ -3467,6 +3622,15 @@ impl Runner {
         let cut = view
             .as_ref()
             .and_then(|view| crate::neutral::views::cut_through(view).cloned());
+        // Refused before its window is read: that would be everything behind an old cut.
+        if let Some(view) = view.as_ref().filter(|view| view.verify()) {
+            if let Some(refusal) = self
+                .cuts_before_host_compaction(&session_ref, &session, view)
+                .await?
+            {
+                return Ok(self.view_refused_answer(&session_ref, view.version, refusal));
+            }
+        }
         let window_started = std::time::Instant::now();
         // The window's messages are kept beside its entries: a read reaching back before
         // the window takes what the cut's entry needs from them ([`before`]).

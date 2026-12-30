@@ -77,9 +77,17 @@ fn escape(value: &[u8]) -> String {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct FileStamp {
+pub(crate) struct FileIdentity {
     dev: u64,
     ino: u64,
+    // When the filesystem provides it, creation time also distinguishes a new file
+    // that reused the inode of a removed database while no connection was open.
+    created: Option<std::time::SystemTime>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    identity: FileIdentity,
     size: u64,
     modified_seconds: i64,
     modified_nanos: i64,
@@ -90,8 +98,11 @@ impl FileStamp {
         use std::os::unix::fs::MetadataExt;
         let metadata = std::fs::metadata(path)?;
         Ok(Self {
-            dev: metadata.dev(),
-            ino: metadata.ino(),
+            identity: FileIdentity {
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+                created: metadata.created().ok(),
+            },
             size: metadata.len(),
             modified_seconds: metadata.mtime(),
             modified_nanos: metadata.mtime_nsec(),
@@ -108,8 +119,11 @@ impl FileStamp {
         // FILETIME counts 100 ns intervals since 1601, not seconds since Unix epoch.
         let ticks = metadata.last_write_time();
         Ok(Self {
-            dev,
-            ino,
+            identity: FileIdentity {
+                dev,
+                ino,
+                created: metadata.created().ok(),
+            },
             size: metadata.len(),
             modified_seconds: (ticks / 10_000_000) as i64 - 11_644_473_600,
             modified_nanos: (ticks % 10_000_000) as i64 * 100,
@@ -183,14 +197,9 @@ impl ReadGuard {
                 .ok()
                 .zip(self.live_companions.as_ref())
                 .is_some_and(|(now, old)| {
-                    now.iter()
-                        .zip(old)
-                        .all(|(a, b)| a.dev == b.dev && a.ino == b.ino)
+                    now.iter().zip(old).all(|(a, b)| a.identity == b.identity)
                 });
-            pair == (true, true)
-                && same_companions
-                && current.dev == self.stamp.dev
-                && current.ino == self.stamp.ino
+            pair == (true, true) && same_companions && current.identity == self.stamp.identity
         };
         if !valid {
             return Err("database_read_busy".into());
@@ -204,6 +213,13 @@ pub struct Reader {
     guard: Option<ReadGuard>,
 }
 impl Reader {
+    /// Identity of the database at open, independent of the current WAL epoch.
+    pub(crate) fn file_identity(&self) -> Option<FileIdentity> {
+        self.guard
+            .as_ref()
+            .map(|guard| guard.stamp.identity.clone())
+    }
+
     pub(crate) fn opened(conn: Connection, guard: ReadGuard) -> Result<Self> {
         guard.validate()?;
         Ok(Self {

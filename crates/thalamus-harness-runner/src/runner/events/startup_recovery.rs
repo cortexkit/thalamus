@@ -262,6 +262,11 @@ impl Runner {
                     "redoes":{"host_admission":session.launch.native_id, "unhanded_sends":unhanded}, "indeterminate":indeterminate}));
                 Ok(())
             })?;
+        if self.mode == super::super::RunnerMode::Personal {
+            // The module cannot relaunch the person's app. Each host's tool handler
+            // takes up open provider calls without waiting for the app to reconnect.
+            return Ok(());
+        }
         if self
             .park_quiescent(session_ref, &mut session, &mut _guard, true)
             .await?

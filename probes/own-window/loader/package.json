@@ -1,0 +1,9 @@
+{
+  "name": "cortexkit-own-window-probe",
+  "version": "0.0.0",
+  "type": "module",
+  "exports": {
+    ".": "./server.ts",
+    "./tui": "./window.ts"
+  }
+}

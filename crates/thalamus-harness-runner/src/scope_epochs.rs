@@ -171,12 +171,19 @@ enum Noted {
 
 #[derive(Default)]
 pub struct ScopeEpochs {
-    describe: RwLock<Option<Arc<dyn Describe>>>,
+    describe: Arc<RwLock<Option<Arc<dyn Describe>>>>,
     sessions: RwLock<Option<std::sync::Weak<dyn Sessions>>>,
     refused: Mutex<HashMap<Key, Refused>>,
 }
 
 impl ScopeEpochs {
+    pub(crate) fn for_another_runner(&self) -> Self {
+        Self {
+            describe: self.describe.clone(),
+            ..Self::default()
+        }
+    }
+
     /// Ask through `describe` from now on. Without one, a refused open stays refused.
     pub fn ask_through(&self, describe: Arc<dyn Describe>) {
         *self

@@ -71,10 +71,13 @@ LOCAL_RESTORE_TRIALS = {
 LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_claude_code_real::through_a_proxy::real_claude_code_a_chat_goes_through_the_computers_proxy",
     "thalamus-harness-module antigravity::host::tests_real::through_a_proxy::real_antigravity_a_chat_goes_through_the_computers_proxy",
+    "thalamus-harness-module person_store_real::real_person_store_matches_http_before_and_after_shutdown",
     "thalamus-harness-module runner::tests_opencode2_real::through_a_proxy::real_opencode2_a_chat_goes_through_the_computers_proxy",
     "thalamus-harness-module runner::tests_opencode2_real::through_a_proxy::real_opencode2_a_proxy_that_refuses_ends_the_run_with_its_code",
     "thalamus-harness-module pi_hosted::tests::real::through_a_proxy::real_pi_a_chat_goes_through_the_computers_proxy",
     "thalamus-harness-module pi_hosted::tests::real::through_a_proxy::real_pi_a_proxy_that_refuses_ends_the_run_with_its_code",
+    "thalamus-harness-module personal::installed::check::tests::real_opencode_loads_the_personal_folder_and_passes_check",
+    "thalamus-harness-module personal::installed::check::tests::real_pi_loads_the_personal_folder_and_passes_check",
     "thalamus-harness-module antigravity::host::tests_real::idle_stop::real_antigravity_a_long_idle_chat_goes_on_soon_after_its_agent_stopped",
     "thalamus-harness-module antigravity::host::tests_real::parity::quiet_call::real_antigravity_a_long_call_costs_few_reads_and_its_answer_shows_at_once",
     "thalamus-harness-module runner::tests_claude_code_real::idle_stop::real_claude_code_a_long_idle_chat_goes_on_soon_after_its_process_stopped",
@@ -1636,6 +1639,8 @@ NATIVE_SIGN_IN = {
 # Tests that print release-mode timing and write-volume samples, not pass/fail
 # correctness claims. Running them in CI's debug build would measure a different workload.
 LOCAL_BENCHMARKS = {
+    # Bounded intake of a disposable 100,000-message personal OpenCode chat.
+    "thalamus-harness-module personal::apps::chat_list::tests::own_chat_list_measures_one_hundred_thousand_messages",
     # One payer sweep with the watermark behind and past a large payer store.
     "thalamus-harness-module runner_tests::payer_tests::payer_sweep_cost_at_300k_records",
     # The module's process CPU per Pi model step at 1,000 and 150,000 journal entries,
@@ -1789,6 +1794,9 @@ TEST_SUPPORT_ONLY = {
 
 WINDOWS_ONLY = {
     "thalamus-harness process_identity::owned_windows::tests::node_reads_the_inherited_token_from_descriptor_three",
+    "thalamus-harness-module personal::apps::tests::windows_real::real_personal_windows_opencode_2_6_7_turn_matches_its_store",
+    "thalamus-harness-module personal::apps::tests::windows_real::real_personal_windows_opencode_2_7_0_turn_matches_its_store",
+    "thalamus-harness-module personal::apps::tests::windows_real::real_personal_windows_pi_1_12_0_turn_matches_its_store",
 }
 
 # Tests that need a company's policy on the computer, which only the systems with a place for one

@@ -188,7 +188,7 @@ impl Intake {
     }
 }
 
-fn counted(entry: &Value) -> bool {
+pub(crate) fn counted(entry: &Value) -> bool {
     // The trigger starts Pi's turn over the stored prompt. It is not a second entry
     // of the turn, and neither the transcript nor a render plan should count it.
     crate::pi_head::promotion_trigger(entry).is_none()
@@ -225,7 +225,8 @@ fn note_cut(end: &mut Option<u64>, ordinal: u64) {
     *end = Some(end.map_or(ordinal, |end| end.min(ordinal)));
 }
 
-fn standing_row(found: &Found) -> Result<(String, Value), &'static str> {
+/// An entry's id and the body that the runner compares and serves.
+pub(crate) fn standing_row(found: &Found) -> Result<(String, Value), &'static str> {
     Ok((
         id_of(&found.entry).ok_or("invalid_message")?.to_owned(),
         served(found)?,

@@ -329,6 +329,8 @@ fn version_and_migration_chains_are_offline() {
                 ("thalamus_routing_admissions", 1_u32),
                 ("thalamus_agent_data", 1_u32),
                 ("thalamus_stream_discard", 1_u32),
+                ("thalamus-personal-tasks", 1_u32),
+                ("thalamus-personal-notices", 1_u32),
                 ("thalamus_media_boundary", 1_u32),
                 ("thalamus_legacy_discard", 1_u32),
                 ("thalamus_tool_call_prune", 1_u32),

@@ -709,8 +709,11 @@ impl AntigravityHost {
         turn.sent.notify_one();
         if let Some(runner) = self.runner() {
             runner.host_reported(&session.reference).await;
+            runner.note_agent_stream_change(
+                &session.reference,
+                crate::agent_streams::Change::RunEnded,
+            );
         }
-        crate::agent_streams::note(&session.reference, crate::agent_streams::Change::RunEnded);
     }
 
     async fn watch_turn(

@@ -259,6 +259,147 @@
       ],
       "x-ck-level": "expert"
     },
+    "personal_apps": {
+      "default": {},
+      "description": "Choose how CortexKit works in your own OpenCode and Pi, by app profile on this computer.",
+      "patternProperties": {
+        "^[A-Za-z0-9_.:-]{1,128}$": {
+          "description": "Choices for one app profile.",
+          "properties": {
+            "background_extensions": {
+              "description": "Load these Pi extensions when Pi works in the background, for example one that signs you in.",
+              "items": {
+                "description": "Pi extension.",
+                "pattern": "^[^\\x00-\\x1f\\x7f]{1,1024}$",
+                "type": "string",
+                "x-ck-apply": "live",
+                "x-ck-layers": [
+                  "user"
+                ],
+                "x-ck-required": false
+              },
+              "maxItems": 64,
+              "title": "Extensions for background work",
+              "type": "array",
+              "uniqueItems": true,
+              "x-ck-apply": "live",
+              "x-ck-layers": [
+                "user"
+              ],
+              "x-ck-required": false
+            },
+            "guidance": {
+              "description": "Tell the model how to use Magic Context's tools. On when left out.",
+              "title": "Memory guidance",
+              "type": "boolean",
+              "x-ck-apply": "live",
+              "x-ck-guards": false,
+              "x-ck-layers": [
+                "user"
+              ],
+              "x-ck-required": false
+            },
+            "guidance_skip_marks": {
+              "description": "Leave the guidance out for an agent whose own text holds one of these marks.",
+              "items": {
+                "description": "Text that marks an agent.",
+                "pattern": "^[^\\x00-\\x1f\\x7f]{1,1024}$",
+                "type": "string",
+                "x-ck-apply": "live",
+                "x-ck-layers": [
+                  "user"
+                ],
+                "x-ck-required": false
+              },
+              "maxItems": 64,
+              "title": "Agents without memory guidance",
+              "type": "array",
+              "uniqueItems": true,
+              "x-ck-apply": "live",
+              "x-ck-guards": false,
+              "x-ck-layers": [
+                "user"
+              ],
+              "x-ck-required": false
+            },
+            "projects": {
+              "description": "Choose something else for a single project, by its project ID.",
+              "patternProperties": {
+                "^[A-Za-z0-9_.:-]{1,128}$": {
+                  "description": "Choices for one project.",
+                  "properties": {
+                    "guidance": {
+                      "description": "Tell the model how to use Magic Context's tools. On when left out.",
+                      "title": "Memory guidance",
+                      "type": "boolean",
+                      "x-ck-apply": "live",
+                      "x-ck-guards": false,
+                      "x-ck-layers": [
+                        "user"
+                      ],
+                      "x-ck-required": false
+                    },
+                    "guidance_skip_marks": {
+                      "description": "Leave the guidance out for an agent whose own text holds one of these marks.",
+                      "items": {
+                        "description": "Text that marks an agent.",
+                        "pattern": "^[^\\x00-\\x1f\\x7f]{1,1024}$",
+                        "type": "string",
+                        "x-ck-apply": "live",
+                        "x-ck-layers": [
+                          "user"
+                        ],
+                        "x-ck-required": false
+                      },
+                      "maxItems": 64,
+                      "title": "Agents without memory guidance",
+                      "type": "array",
+                      "uniqueItems": true,
+                      "x-ck-apply": "live",
+                      "x-ck-guards": false,
+                      "x-ck-layers": [
+                        "user"
+                      ],
+                      "x-ck-required": false
+                    }
+                  },
+                  "type": "object",
+                  "unevaluatedProperties": false,
+                  "x-ck-apply": "live",
+                  "x-ck-layers": [
+                    "user"
+                  ],
+                  "x-ck-required": false
+                }
+              },
+              "title": "Single projects",
+              "type": "object",
+              "unevaluatedProperties": false,
+              "x-ck-apply": "live",
+              "x-ck-layers": [
+                "user"
+              ],
+              "x-ck-required": false
+            }
+          },
+          "type": "object",
+          "unevaluatedProperties": false,
+          "x-ck-apply": "live",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-required": false
+        }
+      },
+      "title": "Your own OpenCode and Pi",
+      "type": "object",
+      "unevaluatedProperties": false,
+      "x-ck-apply": "live",
+      "x-ck-layers": [
+        "user"
+      ],
+      "x-ck-level": "advanced"
+    },
     "pi": {
       "description": "Configure how CortexKit runs Pi sessions.",
       "properties": {
@@ -379,7 +520,7 @@
   },
   "type": "object",
   "unevaluatedProperties": false,
-  "x-ck-apply": "module_restart",
+  "x-ck-apply": "live",
   "x-ck-layers": [
     "user"
   ]

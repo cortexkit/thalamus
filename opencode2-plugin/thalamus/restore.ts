@@ -337,3 +337,8 @@ function toolResult(part: ToolItem, state: ToolStateFields, providerMetadata: Pr
     ? { type: "tool-result", id: part.id, name: part.name, result: value, providerExecuted: part.executed, providerMetadata }
     : { type: "tool-result", id: part.id, name: part.name, providerExecuted: part.executed, providerMetadata, result: value };
 }
+
+/** `rows`, kept below a compaction marker, rebuilt as OpenCode would build them for `model`. */
+export function restoredBelow(rows: readonly StoredRow[], model: ModelRef, conversion: Conversion): Message[] {
+  return rows.flatMap((row) => restoreRow(row, model, "restored", conversion));
+}

@@ -10,7 +10,7 @@ description = "The Thalamus harness runner: sessions, the runner store and the a
 # The runner code that the module's `test-support` feature enabled before the runner had
 # its own crate (the conformance retention clock and other test-only behaviour). The
 # module's `test-support` feature turns it on; shipped builds never enable it.
-test-support = ["dep:rustix"]
+test-support = []
 # Test-only: compiles the runner's named crash points (src/runner/crash_hook.rs). The
 # module's `runner-crash-hooks` feature turns it on; shipped builds never enable it.
 runner-crash-hooks = []
@@ -19,7 +19,7 @@ runner-crash-hooks = []
 # module's dev-dependency turns it on, so neither a shipped build nor a `cargo build`
 # of the module (such as the holder image built with `test-support`) contains it.
 # Behaviour that would act unasked waits for `test_seams::switch_on`.
-test-seams = ["dep:rustix", "dep:tracing-subscriber"]
+test-seams = ["dep:tracing-subscriber"]
 
 [dependencies]
 broca-protocol = { git = "https://github.com/cortexkit/broca.git", rev = "49c5855c2666e99b0d8d4585b0fee4e6dcddd79c" }
@@ -79,12 +79,9 @@ jsonschema = { version = "=0.58.6", default-features = false }
 tracing-subscriber = { version = "0.3", optional = true }
 jiff = { version = "0.2.39", default-features = false, features = ["std", "tzdb-bundle-always"] }
 
-[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
-# Process CPU time (`ClockId::ProcessCPUTime`) for the step-cost measurements
-# (`tests::process_cpu_us`), compiled only for tests.
-rustix = { version = "1", features = ["time"], optional = true }
-
 [target.'cfg(unix)'.dependencies]
+# Directory-relative blob reads, and the process CPU clock for test measurements.
+rustix = { version = "1", features = ["fs", "time"] }
 # Unix open flags the standard library doesn't name (O_NOFOLLOW).
 libc = { workspace = true }
 

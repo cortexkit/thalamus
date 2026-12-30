@@ -805,7 +805,7 @@ impl StreamMove {
     ) -> Arc<StandInDoor> {
         let mut driver = self.driver(receiver, hosts);
         for _ in 0..3 {
-            super::note(&self.reference, super::Change::RunEnded);
+            receiver.note_agent_stream_change(&self.reference, super::Change::RunEnded);
             driver.settle().await;
         }
         assert_eq!(driver.stopped(&self.reference), None);

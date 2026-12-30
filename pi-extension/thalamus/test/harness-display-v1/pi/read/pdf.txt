@@ -1,0 +1,6 @@
+CALL
+read note.pdf
+COLLAPSED
+[Pi result]
+EXPANDED
+[Pi result]

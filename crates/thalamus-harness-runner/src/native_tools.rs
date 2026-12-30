@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
     sync::{Arc, Weak},
     time::Duration,
@@ -277,6 +277,10 @@ pub trait Route: Send + Sync {
     }
     /// The provider and runner both opted into progress and cancellation on this route.
     fn call_keepalive(&self) -> bool {
+        false
+    }
+    /// Personal routes enforce their own reply limit so it can pause for a question.
+    fn pauses_reply_clock(&self) -> bool {
         false
     }
     /// Execute a tool for a model. The answer still has to pass the result's hooks and the
@@ -573,13 +577,19 @@ pub(crate) fn tool_harness() -> &'static str {
 #[derive(Clone, Debug)]
 pub struct SessionBind {
     pub identity: subc_protocol::BindIdentity,
+    pub(crate) providers: BTreeMap<String, subc_protocol::BindIdentity>,
 }
 
 impl SessionBind {
-    pub(crate) fn new(harness: &str, session: &str) -> Self {
+    pub fn new(harness: &str, session: &str) -> Self {
         Self {
             identity: subc_protocol::BindIdentity::new(harness, session),
+            providers: BTreeMap::new(),
         }
+    }
+
+    pub(crate) fn for_provider(&self, module: &str) -> &subc_protocol::BindIdentity {
+        self.providers.get(module).unwrap_or(&self.identity)
     }
 }
 
@@ -602,11 +612,21 @@ pub(crate) fn tool_bind(
     }
 }
 
+pub(crate) fn tool_bind_for(
+    host_session: &str,
+    bind: Option<&SessionBind>,
+    module: &str,
+) -> subc_protocol::BindIdentity {
+    bind.map(|bind| bind.for_provider(module).clone())
+        .unwrap_or_else(|| tool_bind(host_session, None))
+}
+
 /// Reaches tool modules through the daemon. A route names no project: each session's
 /// route opens under that session's scope, which carries its folder.
 pub struct SubcProvider {
     connection_file: PathBuf,
     upgrade: Arc<crate::runner::daemon_upgrade::Upgrade>,
+    questions: Option<Arc<questions::Book>>,
 }
 impl SubcProvider {
     pub fn with_upgrade(
@@ -616,7 +636,23 @@ impl SubcProvider {
         Arc::new(Self {
             connection_file,
             upgrade,
+            questions: None,
         })
+    }
+
+    pub fn personal(
+        connection_file: PathBuf,
+        upgrade: Arc<crate::runner::daemon_upgrade::Upgrade>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            connection_file,
+            upgrade,
+            questions: Some(Arc::new(questions::Book::default())),
+        })
+    }
+
+    pub fn questions(&self) -> Option<&questions::Book> {
+        self.questions.as_deref()
     }
 
     async fn open_capabilities(
@@ -677,6 +713,7 @@ mod legacy_late_scope;
 use crate::scope_epochs::LegacyScope;
 use legacy_late_scope::LegacyWait;
 mod provider_wait;
+pub mod questions;
 pub(crate) mod result_intake;
 pub(crate) mod saved_outputs;
 mod unstored;
@@ -1365,7 +1402,7 @@ fn custody_opt_in(module_id: &str, catalog: &CatalogAnswer) -> bool {
     }
 }
 
-async fn fetch_catalog_inner<T: serde::de::DeserializeOwned>(
+pub(crate) async fn fetch_catalog_inner<T: serde::de::DeserializeOwned>(
     provider: &Arc<dyn Provider>,
     module_id: &str,
     bind: &subc_protocol::BindIdentity,
@@ -1561,12 +1598,12 @@ where
     // The saved intake cursor covers only committed entries. The provider checks its
     // incarnation, while the current route checks this custodian's authority.
     if health.seed_ack(stored.as_deref().and_then(cursor).as_ref()) {
-        health.ack_due(provider, &request).await;
+        health.ack_due(ledger, provider, &request).await;
     }
     if !read_on {
         // Too much waits in memory: nothing more is read until some of it is
         // settled, which asks for the next read.
-        health.ack_due(provider, &request).await;
+        health.ack_due(ledger, provider, &request).await;
         return Ok(LatePage {
             keys: Vec::new(),
             more: false,
@@ -1640,7 +1677,7 @@ where
     let cursor = next.to_string();
     let more = wire["more"].as_bool().unwrap_or(false);
     if page.is_empty() && stored.as_deref() == Some(cursor.as_str()) {
-        health.ack_due(provider, &request).await;
+        health.ack_due(ledger, provider, &request).await;
         return Ok(LatePage {
             keys: Vec::new(),
             more,
@@ -1652,7 +1689,7 @@ where
     if committed && !page.is_empty() {
         health.set_ack(Some(next.clone()));
     }
-    health.ack_due(provider, &request).await;
+    health.ack_due(ledger, provider, &request).await;
     Ok(LatePage { keys, more })
 }
 
@@ -1802,7 +1839,7 @@ impl RouteSource {
             route: None,
             provider,
             module_id: module_id.to_owned(),
-            bind: tool_bind(host_session, bind),
+            bind: tool_bind_for(host_session, bind, module_id),
             scope,
         }
     }
@@ -1886,6 +1923,7 @@ struct LateFeed {
 
 #[derive(Default)]
 struct StreamHealth {
+    local_dispatches_only: bool,
     events: std::sync::atomic::AtomicU64,
     reads: std::sync::atomic::AtomicU64,
     invalid_page: std::sync::atomic::AtomicBool,
@@ -1942,7 +1980,7 @@ impl StreamHealth {
         }
     }
 
-    async fn ack_due<F, Fut>(&self, provider: &str, request: &F)
+    async fn ack_due<F, Fut>(&self, ledger: &SharedLedger, provider: &str, request: &F)
     where
         F: Fn(Value) -> Fut,
         Fut: std::future::Future<Output = Result<Value, LateReadError>>,
@@ -1965,6 +2003,9 @@ impl StreamHealth {
                 _ => return,
             }
         };
+        if !others_have_read(ledger, provider, &through) {
+            return;
+        }
         match request(json!({"name": "late_results.ack", "arguments": {"through": through}})).await
         {
             Ok(_) => self.set_ack(None),
@@ -2222,6 +2263,9 @@ impl ReadHealth {
 /// before its address can name another.
 struct LedgerFeeds {
     ledger: Weak<<SharedLedger as std::ops::Deref>::Target>,
+    /// The data folder of the module whose runner this is, once it said so
+    /// ([`share_late_results`]).
+    module: Option<PathBuf>,
     providers: HashMap<String, Weak<LateFeed>>,
     /// A deferred open is still deferred if all of the feed's offers lapse and it exits.
     open_retries: Arc<OpenRetries>,
@@ -2239,6 +2283,7 @@ impl LedgerFeeds {
     fn new(ledger: &SharedLedger) -> Self {
         Self {
             ledger: Arc::downgrade(ledger),
+            module: None,
             providers: Default::default(),
             open_retries: Default::default(),
             ended_scopes: Default::default(),
@@ -2251,6 +2296,62 @@ impl LedgerFeeds {
 }
 type Feeds = HashMap<usize, LedgerFeeds>;
 static FEEDS: std::sync::OnceLock<std::sync::Mutex<Feeds>> = std::sync::OnceLock::new();
+
+/// Several runners of one module, each with its own store, can call the same provider. The
+/// provider knows only the module: it gives each of them every result, and forgets what any of
+/// them acknowledges. So a runner takes in only the results of calls that its own store sent,
+/// and acknowledges only what the module's other runners don't wait for. Say it for each runner
+/// of the module whose data folder is `module`, before its first feed opens.
+pub fn share_late_results(ledger: &SharedLedger, module: &std::path::Path) {
+    let mut feeds = FEEDS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    feeds.retain(|_, feeds| feeds.ledger.strong_count() > 0);
+    feeds
+        .entry(Arc::as_ptr(ledger) as usize)
+        .or_insert_with(|| LedgerFeeds::new(ledger))
+        .module = Some(module.to_owned());
+}
+
+/// Whether each other runner of this module has read `provider`'s feed as far as `through`, or
+/// waits for no result of it. One that waits reads on by itself, so the acknowledgement goes out
+/// at a later try.
+fn others_have_read(ledger: &SharedLedger, provider: &str, through: &Value) -> bool {
+    use cortexkit_role_tool_provider::late_results::Cursor;
+    let others: Vec<SharedLedger> = {
+        let Some(feeds) = FEEDS.get() else {
+            return true;
+        };
+        let feeds = feeds.lock().unwrap_or_else(|p| p.into_inner());
+        let own = Arc::as_ptr(ledger) as usize;
+        let Some(module) = feeds.get(&own).and_then(|feeds| feeds.module.as_ref()) else {
+            return true;
+        };
+        feeds
+            .iter()
+            .filter(|(other, feeds)| **other != own && feeds.module.as_ref() == Some(module))
+            .filter_map(|(_, feeds)| feeds.ledger.upgrade())
+            .collect()
+    };
+    let through = serde_json::from_value::<Cursor>(through.clone()).ok();
+    others.iter().all(|other| {
+        let other = other.lock().unwrap_or_else(|p| p.into_inner());
+        let read = other.late_cursor(provider).ok().flatten();
+        let read = read.and_then(|cursor| serde_json::from_str::<Cursor>(&cursor).ok());
+        let past = read.zip(through.as_ref()).is_some_and(|(read, through)| {
+            read.provider_incarnation == through.provider_incarnation && read.seq >= through.seq
+        });
+        // A store that can't be read may still wait for something.
+        past || other
+            .agent_data_store()
+            .with_read(|conn| {
+                conn.prepare_cached(unstored::WAITS)?
+                    .query_row([provider], |row| row.get::<_, bool>(0))
+            })
+            .is_ok_and(|waits| !waits)
+    })
+}
 
 fn existing_late_feeds(ledger: &SharedLedger) -> Vec<Arc<LateFeed>> {
     let Some(feeds) = FEEDS.get() else {
@@ -2295,6 +2396,7 @@ fn late_feed(ledger: &SharedLedger, provider: &str) -> Arc<LateFeed> {
     if let Some(feed) = feeds.providers.get(provider).and_then(Weak::upgrade) {
         return feed;
     }
+    let local_dispatches_only = feeds.module.is_some();
     let feed = Arc::new(LateFeed {
         ledger: ledger.clone(),
         provider: provider.to_owned(),
@@ -2305,7 +2407,12 @@ fn late_feed(ledger: &SharedLedger, provider: &str) -> Arc<LateFeed> {
         stream: feeds
             .streams
             .entry(provider.to_owned())
-            .or_default()
+            .or_insert_with(|| {
+                Arc::new(StreamHealth {
+                    local_dispatches_only,
+                    ..StreamHealth::default()
+                })
+            })
             .clone(),
         state: std::sync::Mutex::new(FeedState {
             waiters: HashMap::new(),
@@ -3406,7 +3513,7 @@ impl Lane {
             let catalog = cached_catalog(
                 &provider,
                 &module_id,
-                &owner_context.bind.identity,
+                owner_context.bind.for_provider(&module_id),
                 &scope,
                 catalog_request(selection),
                 &mut catalog_cache,
@@ -3672,7 +3779,7 @@ impl OwnerLane {
     async fn await_held_result(
         &self,
         route: &Arc<dyn Route>,
-        session: &SessionHandle,
+        _session: &SessionHandle,
         call_id: &str,
     ) -> TerminalReply {
         let waiter = late_waiter(
@@ -3683,7 +3790,7 @@ impl OwnerLane {
                 route: Some(route.clone()),
                 provider: self.provider.clone(),
                 module_id: self.module_id.clone(),
-                bind: tool_bind(&session.native_id.0, Some(&self.bind)),
+                bind: self.provider_bind(),
                 scope: self.scope.clone(),
             }),
             &self.scope,
@@ -3721,7 +3828,7 @@ impl OwnerLane {
     fn watch_late(
         &self,
         route: &Arc<dyn Route>,
-        session: &SessionHandle,
+        _session: &SessionHandle,
         tool: &CatalogTool,
         identity: &CallIdentity<'_>,
         target: NoticeTarget,
@@ -3733,7 +3840,7 @@ impl OwnerLane {
                 route: Some(route.clone()),
                 provider: self.provider.clone(),
                 module_id: self.module_id.clone(),
-                bind: tool_bind(&session.native_id.0, Some(&self.bind)),
+                bind: self.provider_bind(),
                 scope: self.scope.clone(),
             }) as Arc<dyn LateSource>
         });
@@ -3845,12 +3952,15 @@ impl OwnerLane {
     }
 
     /// Reopen the original scope and bind, retaining typed refusals for withdrawal.
-    async fn open_for(&self, session: &SessionHandle) -> Result<OpenedRoute, Outcome> {
-        let bind = tool_bind(&session.native_id.0, Some(&self.bind));
+    async fn open_for(&self, _session: &SessionHandle) -> Result<OpenedRoute, Outcome> {
+        let bind = self.provider_bind();
         self.provider
             .open_detailed(&self.module_id, Some(&bind), Some(&self.scope))
             .await
             .map_err(RouteOpenError::withdraw_outcome)
+    }
+    fn provider_bind(&self) -> subc_protocol::BindIdentity {
+        self.bind.for_provider(&self.module_id).clone()
     }
     fn deadline(tool: &CatalogTool, args: &Value) -> u64 {
         Self::reply_limit(tool, args, false)
@@ -3870,7 +3980,7 @@ impl OwnerLane {
         )
     }
     /// The lane's route to this module, opened on demand and reused across tool calls.
-    async fn open_route(&self, session: SessionHandle) -> Result<SlotRoute, RouteOpenError> {
+    async fn open_route(&self, _session: SessionHandle) -> Result<SlotRoute, RouteOpenError> {
         let mut slot = self.route.lock().await;
         if self.closed.load(std::sync::atomic::Ordering::Acquire) {
             return Err(Outcome::Cancelled.into());
@@ -3880,7 +3990,7 @@ impl OwnerLane {
                 return Ok(open.clone());
             }
         }
-        let bind = tool_bind(&session.native_id.0, Some(&self.bind));
+        let bind = self.provider_bind();
         let opened = if self.reply_custody {
             self.provider
                 .open_custody(&self.module_id, Some(&bind), Some(&self.scope))
@@ -3960,7 +4070,13 @@ impl OwnerLane {
                 outbound.as_mut().poll(cx)
             }
         });
-        let request = tokio::time::timeout(budget, send);
+        let request = async {
+            if route.pauses_reply_clock() {
+                Ok(send.await)
+            } else {
+                tokio::time::timeout(budget, send).await
+            }
+        };
         tokio::pin!(request);
         let reply = tokio::select! {
             biased;
@@ -4111,7 +4227,9 @@ impl OwnerLane {
             let mut deadline = limit(route.as_ref());
             let mut policy = Policy::with(
                 Format::at_dispatch(route.as_ref(), tool.result_format.as_ref()),
-                identity.cut.on_route(&self.bind.identity),
+                identity
+                    .cut
+                    .on_route(self.bind.for_provider(&self.module_id)),
             );
             let record = |format, epoch| {
                 identity
@@ -4311,7 +4429,7 @@ impl OwnerLane {
                                     ledger: self.ledger.clone(),
                                     module_id: self.module_id.clone(),
                                     call_key: call_id.to_owned(),
-                                    bind: tool_bind(&session.native_id.0, Some(&self.bind)),
+                                    bind: self.provider_bind(),
                                     scope: self.scope.clone(),
                                     carrier: self.carrier.clone(),
                                     dispatch_epoch: route.scope_epoch(),
@@ -4488,7 +4606,7 @@ impl OwnerLane {
         &self,
         target: NoticeTarget,
         route: &Arc<dyn Route>,
-        session: &SessionHandle,
+        _session: &SessionHandle,
         tool: &CatalogTool,
         call_id: &str,
         log: Option<&dyn CallLog>,
@@ -4515,7 +4633,7 @@ impl OwnerLane {
             route: Some(route.clone()),
             provider: self.provider.clone(),
             module_id: self.module_id.clone(),
-            bind: tool_bind(&session.native_id.0, Some(&self.bind)),
+            bind: self.provider_bind(),
             scope: self.scope.clone(),
         });
         let ledger = self.ledger.clone();

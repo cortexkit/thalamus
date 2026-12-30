@@ -1,0 +1,6 @@
+{
+  "tool": "conflicts",
+  "args": {},
+  "reply": {"text":"1 file, 1 conflict\n\nnote.txt:3\n  <<<<<<< HEAD\n  orange\n  =======\n  blue\n  >>>>>>> other"},
+  "expected": {"details":{}}
+}

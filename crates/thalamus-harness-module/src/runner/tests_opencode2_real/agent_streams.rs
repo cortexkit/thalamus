@@ -7,7 +7,7 @@ use crate::agent_data::receive::{Connected, Host, Server};
 use crate::agent_streams::restore::ImportHost;
 use crate::agent_streams::round_trip::{Listed, Streaming};
 use crate::agent_streams::stand_in::StandInDoor;
-use crate::agent_streams::{note, Change, Pacing};
+use crate::agent_streams::{Change, Pacing};
 use crate::opencode2::runner_hosts::LiveHosts;
 use crate::runner::store::harness_content::ContentLocator;
 use cortexkit_role_agent_data::errors::ErrorBody;
@@ -956,12 +956,13 @@ async fn settled_export(
     client: &thalamus_harness_opencode::v2::Client,
     native: &str,
     reference: &str,
+    runner: &crate::runner::Runner,
     streaming: &mut Streaming,
 ) -> bytes::Bytes {
     let mut last = client.session_export(native).await.unwrap().unwrap();
     for _ in 0..20 {
         // As the OpenCode 2 driver notes a run's end.
-        note(reference, Change::RunEnded);
+        runner.note_agent_stream_change(reference, Change::RunEnded);
         streaming.settle().await;
         let now = client.session_export(native).await.unwrap().unwrap();
         if now == last {
@@ -1027,7 +1028,7 @@ async fn real_opencode2_session_is_rebuilt_exactly_from_its_stream() {
         .collect();
     assert_eq!(ran, ["bash", "edit"], "the shell call and the edit ran");
     let client = host.running_client().await.unwrap();
-    let original = settled_export(&client, &native, &reference, &mut streaming).await;
+    let original = settled_export(&client, &native, &reference, &rig.runner, &mut streaming).await;
     // The stream stops here: what the session holds now is what it must come back as.
     streaming.stop();
     let fifth = json!({"prompt": "Fifth turn.", "send_id": "t5"});
@@ -1175,7 +1176,7 @@ async fn real_opencode2_quick_session_comes_back_by_itself() {
     );
     streaming.settle().await;
     let client = host.running_client().await.unwrap();
-    let original = settled_export(&client, &native, &reference, &mut streaming).await;
+    let original = settled_export(&client, &native, &reference, &rig.runner, &mut streaming).await;
     streaming.stop();
     let third = json!({"prompt": "Third turn.", "send_id": "t3"});
     let before = rig.turn(&binding, third).await;
@@ -1397,7 +1398,7 @@ async fn comes_back_elsewhere(moved: bool) {
         None => {
             let mut streaming = Streaming::start(Listed::new(&old.runner, &[&reference]), live);
             streaming.settle().await;
-            settled_export(&client, &session, &reference, &mut streaming).await;
+            settled_export(&client, &session, &reference, &old.runner, &mut streaming).await;
             streaming.stop();
             streaming.door.clone()
         }

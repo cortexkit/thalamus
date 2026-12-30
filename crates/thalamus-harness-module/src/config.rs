@@ -271,6 +271,8 @@ pub(crate) struct Deployment {
     // Accept old deployment files without asking owners to edit them before a rollback.
     #[serde(default, rename = "closed_history")]
     _closed_history: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    personal_chats: PersonalChats,
     #[serde(default, deserialize_with = "present")]
     opencode2: Option<OpenCodeDeployment>,
     #[serde(default, deserialize_with = "present")]
@@ -284,6 +286,13 @@ pub(crate) struct Deployment {
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ModelFactsDeployment {
+    #[serde(default)]
+    enabled: bool,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersonalChats {
     #[serde(default)]
     enabled: bool,
 }
@@ -572,6 +581,7 @@ fn deployment_objects(json: &serde_json::Value) -> Result<(), Problem> {
         "/claude_code",
         "/antigravity",
         "/model_facts",
+        "/personal_chats",
     ] {
         let Some(value) = json.pointer(at) else {
             continue;
@@ -599,7 +609,11 @@ fn deployment_objects(json: &serde_json::Value) -> Result<(), Problem> {
 #[derive(Clone, Default)]
 pub(crate) struct LaunchConfig {
     pub settings: Settings,
+    /// The part of the settings that applies while the module runs. In `settings` it stays as
+    /// it was at the start.
+    pub personal: settings::personal::Choices,
     pub model_facts_enabled: bool,
+    pub personal_chats_enabled: bool,
     /// The OpenCode 2 that `config.json` names, while it is switched on. In the copy that
     /// [`Self::with_installed`] makes, also the installed one.
     pub opencode2: Option<crate::opencode2::Config>,
@@ -703,7 +717,7 @@ impl LaunchConfig {
 
     #[cfg(not(windows))]
     pub(crate) fn same_settings(&self, other: &Self) -> bool {
-        self.settings == other.settings
+        !self.settings.needs_a_start_for(&other.settings)
             && self.opencode2 == other.opencode2
             && self.finds_opencode2 == other.finds_opencode2
             && self.pi_settings() == other.pi_settings()
@@ -712,6 +726,7 @@ impl LaunchConfig {
             && self.antigravity == other.antigravity
             && self.finds_antigravity == other.finds_antigravity
             && self.model_facts_enabled == other.model_facts_enabled
+            && self.personal_chats_enabled == other.personal_chats_enabled
     }
 
     pub(crate) fn read(data: &Path, deployment: &Path, user: &Path) -> Result<Self, FileProblem> {
@@ -804,9 +819,11 @@ impl LaunchConfig {
                 gateway: true,
             });
         Self {
+            personal: settings::personal::Choices::new(settings.personal_apps.clone()),
             settings,
             // An installed OpenCode has no model list of its own.
             model_facts_enabled: deployment.model_facts.enabled || finds_opencode2,
+            personal_chats_enabled: deployment.personal_chats.enabled,
             opencode2,
             finds_opencode2,
             user_folder: PathBuf::new(),

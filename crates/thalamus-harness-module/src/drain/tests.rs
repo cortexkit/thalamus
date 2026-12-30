@@ -1,4 +1,24 @@
 use super::*;
+
+#[tokio::test]
+async fn personal_and_managed_runners_both_stop_admitting_calls_during_the_drain() {
+    let managed = crate::runner::stand_in::fixture();
+    let personal = crate::runner::stand_in::fixture();
+    let drain = Drain::default();
+    drain.set_runner(&managed.runner);
+    drain.set_personal_runner(&personal.runner);
+    let settlement = drain
+        .on_draining(Notice {
+            reason: RouteCloseReason::DaemonShutdown,
+            deadline: SystemTime::now() + STOP_BOUND,
+            accepting: true,
+        })
+        .unwrap();
+    assert!(settlement.managed.is_some());
+    assert!(settlement.personal.is_some());
+    assert!(managed.runner.begin_daemon_shutdown(true).is_none());
+    assert!(personal.runner.begin_daemon_shutdown(true).is_none());
+}
 use subc_protocol::session::ModuleControlCommand;
 use subc_protocol::RouteCloseReason as ProtocolReason;
 

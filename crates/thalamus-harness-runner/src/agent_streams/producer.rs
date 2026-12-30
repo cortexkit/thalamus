@@ -499,9 +499,9 @@ fn task(parts: Parts) -> Result<Task, crate::Error> {
     let cursors = Arc::new(Cursors::for_naming(parts.store.clone(), parts.naming)?);
     super::discard::take_up_stopped(&parts.store)?;
     let fenced = super::discard::fenced(&parts.store)?;
+    let (inbox, wake) = super::subscribe(&parts.store);
     let export_journal = Journal(parts.store);
     let suspended_exports = export_journal.suspended()?;
-    let (inbox, wake) = super::subscribe();
     let door = Door::new(parts.door);
     Ok(Task {
         check_door: door.with_read_limit(RECOVERY_READ_LIMIT),

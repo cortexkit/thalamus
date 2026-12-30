@@ -8,6 +8,7 @@ mod marked_message;
 mod new_place;
 #[cfg(test)]
 mod opencode1_store;
+pub mod opencode_rows;
 pub mod store;
 pub mod view;
 

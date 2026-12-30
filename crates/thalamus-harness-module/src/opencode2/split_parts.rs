@@ -1,46 +1,4 @@
-use serde::Deserialize;
-use serde_json::value::RawValue;
-
-/// Build an import envelope from the message object (including its `id` and `type`)
-/// and the `session_part.data` values in ordinal order.
-pub(crate) fn hydrate(message: &str, part_rows: &[String]) -> Result<String, crate::Error> {
-    if part_rows.is_empty() {
-        return Ok(message.to_owned());
-    }
-
-    #[derive(Deserialize)]
-    struct Split<'a> {
-        #[serde(borrow)]
-        content: &'a RawValue,
-    }
-
-    let split: Split<'_> = serde_json::from_str(message)?;
-    let content = split.content.get();
-    if content != "[]" {
-        return Err("a split OpenCode message must have an empty inline content array".into());
-    }
-
-    // OpenCode leaves the content key in place when splitting. Fill its empty array
-    // at the original byte offset to keep the order and spelling of the stored fields.
-    let start = content.as_ptr() as usize - message.as_ptr() as usize;
-    let (before, after) = message.split_at(start + 1);
-    let mut envelope = String::with_capacity(message.len());
-    envelope.push_str(before);
-    for (ordinal, part) in part_rows.iter().enumerate() {
-        if !serde_json::from_str::<&RawValue>(part)?
-            .get()
-            .starts_with('{')
-        {
-            return Err("an OpenCode part must be a JSON object".into());
-        }
-        if ordinal > 0 {
-            envelope.push(',');
-        }
-        envelope.push_str(part);
-    }
-    envelope.push_str(after);
-    Ok(envelope)
-}
+pub(crate) use thalamus_harness_runner::runner::import::opencode_rows::hydrate;
 
 #[cfg(test)]
 mod tests {

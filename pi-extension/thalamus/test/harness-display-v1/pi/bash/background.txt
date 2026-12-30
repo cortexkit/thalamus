@@ -1,0 +1,6 @@
+CALL
+bash sleep 3
+COLLAPSED
+Started.
+EXPANDED
+Started.

@@ -349,10 +349,11 @@ impl Runner {
         let mut without_install = Vec::new();
         let mut with_install = Vec::new();
         let deadline = tokio::time::Instant::now() + super::plan::ADMISSION_DEADLINE;
-        let bind = &session.session_bind().identity;
+        let bind = &session.session_bind();
         let answers = futures_util::future::join_all(catalogs.into_iter().map(|catalog| {
             async move {
                 let id = &catalog.provider;
+                let bind = bind.for_provider(id);
                 let evaluated = async {
                     let probe = probe_plan_catalog(provider, id, bind, scope, catalog.request.clone()).await?;
                     if probe == catalog.digest {

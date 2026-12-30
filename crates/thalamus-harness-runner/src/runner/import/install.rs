@@ -961,14 +961,7 @@ fn list_rows<'a>(
             let (index, row) = rows
                 .find(|(_, row)| row["id"] == entry.mid.as_str())
                 .ok_or_else(|| unreadable(Some(entry.mid.clone())))?;
-            let (
-                pi,
-                PartList {
-                    host_count,
-                    draft_count,
-                    kept,
-                },
-            ) = if let Some((source, models)) =
+            let (pi, parts) = if let Some((source, models)) =
                 captured.opencode.as_ref().zip(replay_models.as_ref())
             {
                 (None, source.parts(row, entry, models[index])?)
@@ -976,38 +969,73 @@ fn list_rows<'a>(
                 debug_assert_eq!(harness, "pi");
                 (Some(pi::descriptor(row)), pi::parts(row, entry)?)
             };
-            let (positions, parts): (Vec<_>, Vec<_>) = kept.into_iter().unzip();
-            let changed = positions.len() != host_count
-                || positions.len() != draft_count
-                || positions
-                    .iter()
-                    .copied()
-                    .ne((0..positions.len() as u64).map(Some));
-            let numbers = entry
-                .parts
-                .iter_mut()
-                .enumerate()
-                .filter_map(|(part, content)| {
-                    content
-                        .tag
-                        .take()
-                        .map(|number| json!({"part":part, "number":number}))
-                })
-                .collect();
-            let mid = row["id"]
-                .as_str()
-                .ok_or_else(|| unreadable(Some(entry.mid.clone())))?;
-            Ok(ListRow {
-                entry: entry.ordinal,
-                mid,
-                source_mid: mid,
-                pi,
-                numbers,
-                parts,
-                source_parts: changed.then_some(positions),
-            })
+            listed_row(row, entry, pi, parts)
         })
         .collect()
+}
+
+fn listed_row<'a>(
+    row: &'a Value,
+    entry: &mut Entry,
+    pi: Option<pi::Descriptor<'a>>,
+    parts: PartList,
+) -> Result<ListRow<'a>, Refusal> {
+    let PartList {
+        host_count,
+        draft_count,
+        kept,
+    } = parts;
+    let (positions, parts): (Vec<_>, Vec<_>) = kept.into_iter().unzip();
+    let changed = positions.len() != host_count
+        || positions.len() != draft_count
+        || positions
+            .iter()
+            .copied()
+            .ne((0..positions.len() as u64).map(Some));
+    let numbers = entry
+        .parts
+        .iter_mut()
+        .enumerate()
+        .filter_map(|(part, content)| {
+            content
+                .tag
+                .take()
+                .map(|number| json!({"part":part, "number":number}))
+        })
+        .collect();
+    let mid = row["id"]
+        .as_str()
+        .ok_or_else(|| unreadable(Some(entry.mid.clone())))?;
+    Ok(ListRow {
+        entry: entry.ordinal,
+        mid,
+        source_mid: mid,
+        pi,
+        numbers,
+        parts,
+        source_parts: changed.then_some(positions),
+    })
+}
+
+/// Use the import's native part IDs, but take the ordinal and tags from live mapping.
+pub(in crate::runner) fn own_list_row(
+    row: &Value,
+    entry: &mut Entry,
+    opencode: Option<(&Value, Option<&str>, Vec<u64>)>,
+) -> Result<Value, Refusal> {
+    let (pi, parts) = if let Some((model, version, ordinals)) = opencode {
+        (
+            None,
+            opencode2::own_parts(row, entry, model, version, ordinals)?,
+        )
+    } else {
+        (Some(pi::descriptor(row)), pi::parts(row, entry)?)
+    };
+    serde_json::to_value(listed_row(row, entry, pi, parts)?).map_err(internal)
+}
+
+pub(in crate::runner) fn own_pi_descriptor(row: &Value) -> Result<Value, Refusal> {
+    serde_json::to_value(pi::descriptor(row)).map_err(internal)
 }
 
 pub fn prepare(

@@ -53,7 +53,19 @@ impl Describe for Asker {
         if reply.header.ty != FrameType::Response || reply.header.epoch != 0 {
             return Err(NoAnswer::Failed);
         }
-        match serde_json::from_slice(&reply.body) {
+        let response = serde_json::from_slice(&reply.body).or_else(|_| {
+            let mut raw: serde_json::Value = serde_json::from_slice(&reply.body)?;
+            if let Some(stamp) = raw.get_mut("scope") {
+                let (personal, parsed) = super::reader::scope(stamp.clone());
+                if personal {
+                    *stamp = serde_json::to_value(
+                        parsed.map_err(<serde_json::Error as serde::de::Error>::custom)?,
+                    )?;
+                }
+            }
+            serde_json::from_value(raw)
+        });
+        match response {
             Ok(ModuleControlResponseToModule::ScopeDescribe {
                 status,
                 scope,

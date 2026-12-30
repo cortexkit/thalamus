@@ -20,6 +20,38 @@ use opencode1::Origin;
 pub use opencode2::classify_native as classify_opencode2;
 pub(crate) use pi::classify as classify_pi;
 
+impl Unsupported {
+    pub fn own_refusal(self) -> Refusal {
+        Refusal::new(
+            "unsupported",
+            "the chat can't be read",
+            Some(serde_json::json!(self)),
+        )
+    }
+}
+
+pub fn own_pi_file(
+    location: &Path,
+    id: &str,
+    read_header: impl Fn(&Path) -> Option<Value>,
+) -> Result<Option<PathBuf>, Refusal> {
+    let read = std::fs::read_dir(location)
+        .map_err(|_| Unsupported::whole_session(Code::Unreadable).own_refusal())?;
+    pi::install_candidate(read, id, |path| Ok(read_header(path)))
+        .map_err(|_| Unsupported::whole_session(Code::Unreadable).own_refusal())?
+        .transpose()
+        .map_err(Unsupported::own_refusal)
+}
+
+pub fn check_own_pi(path: &Path, id: &str, version: Option<u64>, size: u64) -> Result<(), Refusal> {
+    match classify_pi(path, id, version, size) {
+        Ok(check) => check
+            .unsupported
+            .map_or(Ok(()), |reason| Err(reason.own_refusal())),
+        Err(_) => Err(Unsupported::whole_session(Code::Unreadable).own_refusal()),
+    }
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum State {

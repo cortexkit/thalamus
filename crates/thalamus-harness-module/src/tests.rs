@@ -100,8 +100,10 @@ async fn a_full_start_records_exactly_the_reported_chains() {
             .collect()
         })
         .unwrap();
-    let reported: std::collections::BTreeMap<String, u32> =
+    let mut reported: std::collections::BTreeMap<String, u32> =
         serde_json::from_str(&crate::cli::migration_chains()).unwrap();
+    assert_eq!(reported.remove("thalamus-personal-tasks"), Some(1));
+    assert_eq!(reported.remove("thalamus-personal-notices"), Some(1));
     assert_eq!(recorded, reported);
     drop(opened);
     let _ = std::fs::remove_dir_all(&root);
@@ -125,6 +127,7 @@ fn the_release_names_a_new_store_number_only_when_an_older_program_cannot_open_i
         serde_json::json!({
             "store.db": crate::cli::store_number(),
             "payer/payer.db": crate::payer::store::schema_number(),
+            "personal/personal.db": crate::personal::STORE_NUMBER,
         }),
         "correct the numbers in scripts/release/stores.json"
     );

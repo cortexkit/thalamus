@@ -1,0 +1,17 @@
+{
+  "result": {
+    "folder": "/home/example/colours",
+    "harness": "opencode2",
+    "list": {
+      "bytes": 1737,
+      "id": "own_1111111111111111111111111111111100000000000000000000000000000002",
+      "messages": 8,
+      "sha256": "4324d9b7e1c992dc7ddfcf7edfbb2c4461fd7f1f48c03edb19d69162155ecaee"
+    },
+    "session": "own-11111111111111111111111111111111-ses_00000000000000000000000000001",
+    "session_ref": "11111111111111111111111111111111",
+    "source_version": "00000000000000000000000000000002",
+    "tag_floor": 4821,
+    "tag_highest": 4829
+  }
+}

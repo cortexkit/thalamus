@@ -1,0 +1,157 @@
+import { randomUUID } from "node:crypto";
+import type { Link } from "./link.ts";
+import { buildOutcome, buildPreview, buildStatus, reasonSentence, simpleStatus, words } from "./status.ts";
+import type { Command, CommandView, PreviewView, StatusView } from "./status.ts";
+
+const POLL = 2_000;
+const STATUS_WAIT = 1_500;
+const COMMAND_WAIT = 10_000;
+const RUN_WAIT = 20_000;
+const AGE = 60_000;
+
+type UI = {
+  show: (preview: PreviewView) => Promise<boolean | undefined>;
+  notice: (message: string) => void;
+};
+type ErrorReply = { code?: string; unsent?: boolean; closeReason?: string; kind?: string };
+const fault = (error: unknown) => (error ?? {}) as ErrorReply;
+const needsPreview = (answer: unknown, version: string) => {
+  const r = answer as { outcome?: unknown; reason?: unknown; code?: unknown; version?: unknown } | null;
+  return r?.outcome === "preview_stale" || r?.reason === "preview_stale" || r?.code === "preview_stale"
+    || (typeof r?.version === "string" && r.version !== version);
+};
+const statusMessage = (error: unknown) => {
+  const code = fault(error).code;
+  return code === "not_started" ? words.notStarted : code === "no_memory" ? words.noMemory : words.away;
+};
+const noticeLine = ({ sentence, lines }: CommandView) =>
+  [sentence, ...lines.map(({ label, value }) => `${label}: ${value}`)].join(words.separator);
+
+export function createWindowState(request: Link["appRequest"], publish: (view: StatusView | undefined) => void, now = Date.now) {
+  let selected: string | undefined;
+  let generation = 0;
+  let pending: number | undefined;
+  let refreshAgain = false;
+  let latest: unknown;
+  let ageTimer: ReturnType<typeof setTimeout> | undefined;
+  let dialogTimer: ReturnType<typeof setInterval> | undefined;
+  let activeCommand = false;
+
+  function show(reply: unknown, at: number) {
+    latest = reply;
+    const time = now();
+    const stamp = (reply as { status?: { as_of_ms?: unknown } } | null)?.status?.as_of_ms;
+    clearTimeout(ageTimer);
+    if (typeof stamp === "number" && Number.isFinite(stamp) && stamp >= 0 && stamp + AGE > time) {
+      // Fading an on-screen snapshot must not turn into background network polling.
+      ageTimer = setTimeout(() => { if (at === generation && latest === reply) publish(buildStatus(reply, now())); }, Math.min(stamp + AGE - time, 2 ** 31 - 1));
+      ageTimer.unref?.();
+    }
+    publish(buildStatus(reply, time));
+  }
+
+  async function refresh() {
+    const session_id = selected;
+    if (!session_id) return;
+    const at = generation;
+    if (pending === at) {
+      refreshAgain = true;
+      return;
+    }
+    pending = at;
+    try {
+      const reply = await request("personal.status", { session_id }, STATUS_WAIT);
+      if (at === generation) show(reply, at);
+    } catch (error) {
+      if (at !== generation) return;
+      latest = undefined;
+      clearTimeout(ageTimer);
+      if (fault(error).code === "personal_app_unsupported") publish(undefined);
+      else publish(simpleStatus(statusMessage(error)));
+    } finally {
+      if (pending === at) pending = undefined;
+      if (at === generation && refreshAgain) {
+        refreshAgain = false;
+        void refresh();
+      }
+    }
+  }
+
+  // A chat's first request opens it in CortexKit, and its turn can go on for a long time.
+  function answering() {
+    if ((latest as { reason?: unknown } | undefined)?.reason === "not_started") void refresh();
+  }
+
+  function select(session: string | undefined) {
+    if (session === selected) return;
+    generation++;
+    selected = session;
+    refreshAgain = false;
+    latest = undefined;
+    clearTimeout(ageTimer);
+    publish(session ? simpleStatus(words.loading) : undefined);
+    void refresh();
+  }
+
+  function dialog(open: boolean) {
+    clearInterval(dialogTimer);
+    dialogTimer = undefined;
+    if (!open) return;
+    void refresh();
+    dialogTimer = setInterval(() => { void refresh(); }, POLL);
+    dialogTimer.unref?.();
+  }
+
+  async function command(spec: Command, ui: UI) {
+    const session_id = selected;
+    const at = generation;
+    if (!session_id) { ui.notice(words.noChat); return; }
+    if (activeCommand) return;
+    activeCommand = true;
+    const args = { session_id, ...spec };
+    const sameChat = () => {
+      if (at === generation) return true;
+      ui.notice(words.changedChat);
+      return false;
+    };
+    const preview = async () => {
+      try { return buildPreview(await request("personal.command_preview", args, COMMAND_WAIT)); }
+      catch (error) {
+        ui.notice(fault(error).unsent || !fault(error).code ? words.away : reasonSentence(fault(error).code));
+        return undefined;
+      }
+    };
+    try {
+      let next = await preview();
+      while (next && sameChat()) {
+        const { version, available } = next;
+        if (!await ui.show(next) || !available || !version || !sameChat()) return;
+        const current = await preview();
+        if (!current || !sameChat()) return;
+        // The confirmation belongs to the exact preview the person saw.
+        if (!current.available || current.version !== version) { next = current; continue; }
+        try {
+          const result = await request("personal.command_run", { ...args, version, invocation_id: randomUUID() }, RUN_WAIT);
+          if (!needsPreview(result, version)) {
+            ui.notice(noticeLine(buildOutcome(result)));
+            if (at === generation) void refresh();
+            return;
+          }
+        } catch (error) {
+          if (!needsPreview(error, version)) {
+            const e = fault(error);
+            const refusal = reasonSentence(e.code);
+            ui.notice(e.unsent ? words.away : (e.closeReason || refusal === words.unavailable) ? words.unknownOutcome : refusal);
+            return;
+          }
+        }
+        if (!sameChat()) return;
+        next = await preview();
+      }
+    } finally {
+      activeCommand = false;
+    }
+  }
+
+  return { select, refresh, answering, dialog, command, stop: () => { dialog(false); select(undefined); } };
+}

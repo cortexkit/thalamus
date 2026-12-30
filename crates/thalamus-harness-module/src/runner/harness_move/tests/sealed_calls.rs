@@ -467,6 +467,7 @@ impl World {
             Default::default(),
             crate::runner_assembly::adapters(),
             Box::new(self.moves.clone()),
+            crate::runner::RunnerMode::Managed,
         )
         .unwrap();
         // The chats' folders are made up.

@@ -254,12 +254,7 @@ fn capture(
             // The converter stores data-URL images as inline files, without an
             // @file label that could take a separate position in the draft.
             Family::Converted => true,
-            Family::Native => stamp
-                .version
-                .as_deref()
-                .and_then(|version| version.strip_prefix("2.4."))
-                .and_then(|patch| patch.parse::<u64>().ok())
-                .is_some_and(|patch| patch >= 6),
+            Family::Native => modern_attachments(stamp.version.as_deref()),
         },
     };
     let ordinals = &mut source.split_ordinals;
@@ -564,6 +559,33 @@ pub(super) struct Source {
     split_ordinals: HashMap<String, Vec<u64>>,
     model: Value,
     modern_attachments: bool,
+}
+
+fn modern_attachments(version: Option<&str>) -> bool {
+    version
+        .and_then(|version| version.strip_prefix("2.4."))
+        .and_then(|patch| patch.parse::<u64>().ok())
+        .is_some_and(|patch| patch >= 6)
+}
+
+pub(super) fn own_parts(
+    row: &Value,
+    entry: &Entry,
+    model: &Value,
+    version: Option<&str>,
+    ordinals: Vec<u64>,
+) -> Result<PartList, Refusal> {
+    let split_ordinals = if ordinals.is_empty() {
+        HashMap::new()
+    } else {
+        HashMap::from([(entry.mid.clone(), ordinals)])
+    };
+    Source {
+        split_ordinals,
+        model: Value::Null,
+        modern_attachments: modern_attachments(version),
+    }
+    .parts(row, entry, model)
 }
 
 impl Source {

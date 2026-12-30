@@ -1,0 +1,6 @@
+CALL
+edit note.txt
+COLLAPSED
++16000/-16000 (diff truncated)
+EXPANDED
++16000/-16000 (diff truncated)

@@ -58,7 +58,9 @@ function carriesUnanswered(tail: readonly Message[], answered: ReadonlySet<strin
     && message.content.some((part) => part.type === "tool-result" && !answered.has(part.id)));
 }
 
-export function createAsks() {
+// `hostTools` says that the host runs tools of its own, whose results the module never
+// answers and needn't count.
+export function createAsks({ hostTools = false }: { hostTools?: boolean } = {}) {
   const sessions = new Map<string, Session>();
   return {
     // Why the request appending `tail` to the session's last one must ask, with how many
@@ -71,7 +73,7 @@ export function createAsks() {
         : state.waits !== undefined ? `waits:${state.waits}`
         : !joinable ? "nothing_to_join"
         : !followsToolResult(tail) && !state.runStart ? "run_start"
-        : followsToolResult(tail) && carriesUnanswered(tail, state.answered) ? "unanswered_call"
+        : !hostTools && followsToolResult(tail) && carriesUnanswered(tail, state.answered) ? "unanswered_call"
         : state.model !== model ? "model"
         : state.everyStep ? "limit"
         : state.room !== undefined && state.grown + bytes >= state.room ? "room"

@@ -1,0 +1,8 @@
+{
+  "bind": {"harness": "opencode2", "session": "own-housekeeping"},
+  "known": [
+    {"method": "chat.known", "params": {"harness": "opencode2", "limit": 500}},
+    {"method": "chat.known", "params": {"harness": "opencode2", "after": "own-abc-ses_2", "limit": 500}}
+  ],
+  "erase": {"method": "chat.erase", "params": {"harness": "opencode2", "session": "own-abc-ses_1"}}
+}

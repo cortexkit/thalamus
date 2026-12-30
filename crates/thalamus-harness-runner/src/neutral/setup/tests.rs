@@ -50,6 +50,7 @@ fn setup_carries_limits_rules_detected_causes_view_and_newest_entry() {
         detects_cache_expiry: false,
         detects_account_change: false,
         child_harness: None,
+        host_can_compact: false,
         signed_floor: None,
     };
     let view = AppliedView::new(3, "c");
@@ -97,12 +98,14 @@ fn setup_names_the_child_harness_only_when_it_has_one() {
         detects_cache_expiry: false,
         detects_account_change: false,
         child_harness: None,
+        host_can_compact: false,
         signed_floor: None,
     };
     let own = serde_json::to_value(request(&session, None, None, 42)).unwrap();
     assert!(own.get("child_harness").is_none(), "{own}");
     let elsewhere = Session {
         child_harness: Some("opencode2"),
+        host_can_compact: false,
         ..session
     };
     let named = serde_json::to_value(request(&elsewhere, None, None, 42)).unwrap();

@@ -1,0 +1,10 @@
+CALL
+bash Print hello
+COLLAPSED
+exit 0: Grüße 🌱
+EXPANDED
+Grüße 🌱
+
+ exit 0
+
+ 3ms

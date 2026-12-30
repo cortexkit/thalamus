@@ -14,7 +14,7 @@ import pyte
 
 
 class Terminal:
-    def __init__(self, argv, env, cwd, output, rows=42, columns=120):
+    def __init__(self, argv, env, cwd, output, rows=42, columns=120, background=None):
         self.master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', rows, columns, 0, 0))
         self.process = subprocess.Popen(argv, stdin=slave, stdout=slave, stderr=slave, cwd=cwd, env=env)
@@ -23,6 +23,7 @@ class Terminal:
         self.stream = pyte.Stream(self.screen)
         self.decoder = codecs.getincrementaldecoder('utf-8')('replace')
         self.raw = output.open('wb')
+        self.background = background
 
     def pump(self, seconds: float = 1):
         until = time.monotonic() + seconds
@@ -42,6 +43,8 @@ class Terminal:
                 os.write(self.master, b'\x1b[1;1R')
             if b'\x1b[c' in data or b'\x1b[0c' in data:
                 os.write(self.master, b'\x1b[?1;2c')
+            if self.background and b'\x1b]11;?' in data:
+                os.write(self.master, b'\x1b]11;rgb:' + self.background + b'\x1b\\')
             self.stream.feed(self.decoder.decode(data))
 
     def send(self, text, delay=.6):

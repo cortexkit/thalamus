@@ -6,7 +6,7 @@ use hyper::StatusCode;
 use rand::RngCore;
 use std::path::Path;
 
-pub(super) mod intake;
+pub(crate) mod intake;
 mod model_offers;
 #[cfg(any(unix, windows))]
 mod session;

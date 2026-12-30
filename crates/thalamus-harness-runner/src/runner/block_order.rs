@@ -632,6 +632,10 @@ impl Runner {
     }
 
     pub fn block_order_on(&self, harness: &str) -> bool {
+        // A person's own app shows its replies itself, so no stored reply waits for a display.
+        if self.mode == super::RunnerMode::Personal {
+            return false;
+        }
         #[cfg(any(test, feature = "test-seams"))]
         if let Some(enabled) = *self
             .block_order_for_test

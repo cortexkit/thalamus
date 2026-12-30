@@ -110,6 +110,8 @@ struct Index {
     off_path: HashSet<String>,
     /// Target id to the offset of the active path's last edit of it.
     edits: HashMap<String, u64>,
+    /// The offset of the newest compaction among the entries walked so far.
+    compaction: Option<u64>,
     /// Where a backward walk resumes: the oldest walked entry's offset and the parent it
     /// still needs. `None` once the walk reached the root.
     frontier: Option<(u64, String)>,
@@ -729,6 +731,9 @@ impl Journal {
                     continue;
                 }
                 self.index.push_oldest(&want, offset);
+                if fields.kind == "compaction" {
+                    self.index.compaction.get_or_insert(offset);
+                }
                 // Walking backward, the first edit of a target met is the path's last.
                 if fields.kind == "context_edit" {
                     if let Some(target) = fields.target_id {
@@ -850,6 +855,9 @@ impl Journal {
                             self.index.edits.insert(target, at);
                         }
                     }
+                    if fields.kind == "compaction" {
+                        self.index.compaction = Some(at);
+                    }
                     self.index.push_newest(&id, at);
                     self.index.leaf = Some(id);
                 }
@@ -899,6 +907,9 @@ impl Journal {
             }
             let id = fields.id.clone().unwrap_or_default();
             self.index.push_newest(&id, offset);
+            if fields.kind == "compaction" {
+                self.index.compaction = Some(offset);
+            }
             if fields.kind == "context_edit" {
                 if let Some(target) = fields.target_id {
                     self.index.edits.insert(target, offset);

@@ -163,7 +163,9 @@ impl Runner {
         let reference = binding.session_ref()?;
         let session = self.store.snapshot(&reference, |tx| tx.admission())?;
         let Some(session) = session else {
-            super::billing_owner::check_first_route(binding)?;
+            if self.mode == super::RunnerMode::Managed {
+                super::billing_owner::check_first_route(binding)?;
+            }
             return Ok(());
         };
         let window = || -> Result<(), Refusal> {
@@ -180,6 +182,10 @@ impl Runner {
             Ok(())
         };
         if session.owner.admits(binding) {
+            if self.mode == super::RunnerMode::Personal {
+                self.note_later_scope(&reference, session.scope.as_ref(), binding);
+                return window();
+            }
             *changed = super::billing_owner::renewal(&session, binding)?;
             // A mismatched scope must never replace the one used for late bills.
             if !session.billing_owner_changed

@@ -1038,6 +1038,12 @@ pub trait Host: std::any::Any + Send + Sync {
     fn names_request_accounts(&self) -> bool {
         false
     }
+    /// Whether this host compacts session `session` by itself when it gets full. Only then can
+    /// a person leave the compaction of their sessions to it. The hosts that this module runs
+    /// have it switched off.
+    fn compacts_by_itself(&self, _session: &SessionId) -> bool {
+        false
+    }
     /// Whether this host renders each step from a compaction view's render plan, so a
     /// session whose plan names a compaction provider can run on it
     /// (`cortexkit-role-compaction`).

@@ -1,0 +1,6 @@
+CALL
+edit note.txt
+COLLAPSED
++1/-1 (diff truncated)
+EXPANDED
++1/-1 (diff truncated)

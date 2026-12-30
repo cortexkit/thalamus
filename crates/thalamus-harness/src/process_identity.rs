@@ -85,6 +85,10 @@ pub use pinned::{PinError, PinnedProcess};
 pub use recovery::{recovery_snapshot, report_recovery, RecoveryReport};
 pub use thalamus_host_supervisor::Environment as HostEnvironment;
 pub use thalamus_host_supervisor::{WatchOptions, KEEPER_GRACE, REAP_MARGIN};
+#[cfg(windows)]
+pub use windows::{
+    processes_of_current_user, store_owned_by_current_user, unlink_beneath, UserProcess,
+};
 
 /// Why an identity could not be read or does not grant signalling authority. Each host maps
 /// these onto its own error type's variants of the same names.

@@ -1,4 +1,5 @@
 {
   "payer/payer.db": 3,
+  "personal/personal.db": 1,
   "store.db": 31
 }

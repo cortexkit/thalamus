@@ -5,6 +5,8 @@ use subc_transport::{read_frame, write_frame};
 use tokio::net::{TcpListener, TcpStream};
 
 mod keepalive;
+#[cfg(test)]
+mod personal;
 pub mod sdk;
 
 impl Lane {
@@ -1099,9 +1101,7 @@ async fn every_tool_route_binds_the_sessions_own_identity() {
         {"module_id": "magic-context"}
     ]))
     .unwrap();
-    let bind = SessionBind {
-        identity: subc_protocol::BindIdentity::new("opencode2", "ses_head"),
-    };
+    let bind = SessionBind::new("opencode2", "ses_head");
     let lane = Lane::freeze(provider.clone(), ledger, scope(), &selections, bind)
         .await
         .unwrap();
@@ -1138,6 +1138,120 @@ async fn every_tool_route_binds_the_sessions_own_identity() {
             ),
         ]
     );
+}
+
+#[tokio::test]
+async fn personal_provider_names_survive_first_call_late_result_cancel_and_restart() {
+    let mut fixture = crate::runner::stand_in::fixture();
+    let owner = crate::runner::stand_in::owner();
+    fixture
+        .call(
+            &owner,
+            "session.send",
+            json!({"prompt":"seed","send_id":"personal-bind"}),
+        )
+        .await
+        .unwrap();
+    let mut record = fixture
+        .runner
+        .session(&owner.session_ref().unwrap())
+        .unwrap()
+        .unwrap();
+    let harness = "opencode2";
+    let opaque = "own-store-actual-chat";
+    let reference = crate::runner::route_session_ref(harness, opaque);
+    record.harness = harness.into();
+    record.session = opaque.into();
+    record.launch.session_ref.clone_from(&reference);
+    record.frozen.make_mut().insert(
+        "provider_binds".into(),
+        json!({"aft":{"harness":"opencode", "session":"actual-chat"}}),
+    );
+    fixture
+        .runner
+        .store
+        .write(&reference, |tx| tx.put_session(&record, 1))
+        .unwrap();
+    let (_root, ledger) = freeze_ledger();
+    let provider = FakeAft::new(1_000);
+    let mut memory = catalog(1_000);
+    memory["tools"] = json!([memory["tools"][0].clone()]);
+    memory["tools"][0]["name"] = json!("ctx_note");
+    provider
+        .catalogs
+        .lock()
+        .unwrap()
+        .insert("magic-context".into(), memory);
+    let selections: Vec<Selection> = serde_json::from_value(json!([
+        {"module_id": "aft", "allow": ["read"]}, {"module_id": "magic-context"}
+    ]))
+    .unwrap();
+    let session = SessionHandle {
+        id: SessionId(opaque.into()),
+        native_id: NativeSessionId(opaque.into()),
+        host: HostHandle {
+            id: HostId("personal-app".into()),
+            harness: HarnessIdentity::Opencode2,
+        },
+    };
+
+    for restarted in [false, true] {
+        if restarted {
+            fixture.restart();
+        }
+        let persisted = fixture.runner.session(&reference).unwrap().unwrap();
+        let bind = persisted.session_bind();
+        let lane = Lane::freeze(
+            provider.clone(),
+            ledger.clone(),
+            scope(),
+            &selections,
+            bind.clone(),
+        )
+        .await
+        .unwrap();
+        provider.opens.lock().unwrap().clear();
+        for entry in &lane.entries {
+            // These are the route used to dispatch, a fresh late-feed route, and the
+            // fresh route used to withdraw when the dispatch route is no longer live.
+            entry.open_route(session.clone()).await.unwrap();
+            let late = Arc::new(RouteSource::opening(
+                provider.clone(),
+                &entry.module_id,
+                opaque,
+                Some(&bind),
+                scope(),
+            ));
+            assert!(late.open(false).await.unwrap().is_some());
+            entry.open_for(&session).await.unwrap().route.close().await;
+        }
+        let actual: Vec<_> = provider
+            .opens
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(module, bind, _)| {
+                let bind = bind.as_ref().unwrap();
+                (module.clone(), bind.harness.clone(), bind.session.clone())
+            })
+            .collect();
+        let expected = [
+            (
+                "aft".to_owned(),
+                "opencode".to_owned(),
+                "actual-chat".to_owned(),
+            ),
+            (
+                "magic-context".to_owned(),
+                "opencode2".to_owned(),
+                opaque.to_owned(),
+            ),
+        ]
+        .into_iter()
+        .flat_map(|bind| std::iter::repeat_n(bind, 3))
+        .collect::<Vec<_>>();
+        assert_eq!(actual, expected, "restarted: {restarted}");
+    }
 }
 
 /// A catalog read declares the hosted session's identity even before a tool runs.
@@ -1323,9 +1437,7 @@ async fn pushing_lane() -> (tempfile::TempDir, Arc<FakeAft>, Arc<Lane>, SessionH
     let provider = FakeAft::new(1000);
     provider.mode.store(5, Ordering::SeqCst);
     let policy = serde_json::from_value(json!({"module_id":"aft","allow":["bash"]})).unwrap();
-    let bind = SessionBind {
-        identity: subc_protocol::BindIdentity::new("opencode2", "core-session"),
-    };
+    let bind = SessionBind::new("opencode2", "core-session");
     let lane = Lane::freeze(provider.clone(), ledger, scope(), &[policy], bind)
         .await
         .unwrap();

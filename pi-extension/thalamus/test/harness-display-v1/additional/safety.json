@@ -1,0 +1,6 @@
+{
+  "tool": "safety",
+  "args": {"op":"history","path":"note.txt"},
+  "reply": {"text":"The history of note.txt has one entry."},
+  "expected": {"details":{"file":"note.txt","entries":[{"backup_id":"first","timestamp":1735689600,"description":"Before updating the title"}]}}
+}

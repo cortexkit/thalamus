@@ -1,0 +1,118 @@
+// What the plugin in a person's own OpenCode and the module say to each other. The managed
+// plugin's exchanges are in ../wire.ts; the shapes that both share come from there.
+import type { AsksAnswer } from "../asks.ts";
+import type { FailedEdit } from "../render.ts";
+import type { Held } from "../stitch.ts";
+import type { HostPlan, PlanInsert, PlanItem, PlanTool, RowsAnswer, RowsBody, ToolCallKey, ToolReply } from "../wire.ts";
+
+// POST /own/step: before a model request that has something to ask. `newest` is the newest
+// stored message the request carries. The module reads the chat's new messages from
+// OpenCode's store up to it. `context` and `output` are the model's limits as OpenCode
+// knows them. `compacts` says that OpenCode compacts the chat by itself when it gets full.
+//
+// `request` names the question and `wait_ms` is how long the app waits for the answer. An
+// answer that comes later is dropped, so the module answers in time with the view in use and
+// counts a view as used only when the report names the question whose answer brought it.
+export type OwnStepBody = {
+  request: string; wait_ms: number; session_id: string; at_ms: number; provider?: string; model?: string; variant?: string;
+  newest?: string; context?: number; output?: number; compacts?: true;
+  held?: Held; after_tool?: true; fresh_results?: boolean;
+};
+
+// How a request is to go out.
+//
+// `history` says who looks after the chat's old messages. With `app` the plugin leaves the
+// messages alone, now and until the module says otherwise, and only puts `head` in front of
+// them: what the project and the person are about, for somebody who wants OpenCode's own
+// compaction and Magic Context's memories. With `view` it renders them from
+// `plan`, or joins them to the last request when `held.same` says so (../stitch.ts).
+// `guidance` is the text that follows OpenCode's own system text.
+export type OwnStep =
+  | { refused: string; message?: string }
+  | { history: "app"; guidance?: string | null; head?: PlanInsert[] }
+  | {
+    history: "view"; guidance?: string | null; generation: number; asks?: AsksAnswer;
+    held?: { same: true; tail: PlanItem[] } | { same: false; why: string };
+    plan?: HostPlan; view_version?: number; render_epoch?: number;
+  };
+
+// POST /own/step/rendered: after a request went out. Nothing waits for it.
+export type OwnRenderedBody = {
+  session_id: string; elapsed_ms: number; wait_ms: number; view_version: number | null;
+  newest?: string;
+  // How the messages went out: as OpenCode built them, joined to the last request, or
+  // rendered in full. `kept` says that the module's answer wasn't there and the last view
+  // was used without it.
+  went: "app" | "joined" | "full"; kept?: true;
+  // The question whose answer this request went out with.
+  request?: string;
+  asked: { must?: string; bytes: number };
+  differ?: { mid: string; part: number };
+};
+
+// `marker` is the id of a compaction marker that the module wants OpenCode to write at the
+// view's cut, so that OpenCode loads the chat from there and not from its start.
+export type OwnRenderedAnswer = { marker?: string } | null | undefined;
+
+// POST /own/marker: OpenCode is about to compact the chat, because the module wanted a
+// marker, because the chat got long, or because the person asked for it. `summary` is the
+// view's whole summary and `keep` the first message after its cut. An answer without a
+// summary leaves the compaction to OpenCode. `asked` says that the module wanted it.
+export type OwnMarkerAnswer = { summary?: string; keep?: string; checkpoint?: unknown; refused?: string };
+
+// The answer to `personal.open`. `guidance` is the text that tells the model about CortexKit's
+// tools, null when there is none, and absent when the person switched it off here.
+export type OwnOpened = { guidance?: string | null };
+
+// One of CortexKit's tools for this folder. `stands_in` names the kind of OpenCode's own tool
+// whose place it takes; without it the tool is offered beside OpenCode's. `only` keeps it to
+// the chats that a person has, or to those that a chat starts for a part of its work.
+export type OwnTool = PlanTool & { stands_in?: string; only?: "chat" | "subagent" };
+
+// The tools of this folder. `missing` names the parts of CortexKit that are installed and
+// didn't answer in time, so their tools aren't in the list. `too_old` names those that run here
+// in a version from before people's own apps.
+export type OwnToolsAnswer = { tools: OwnTool[]; missing?: string[]; too_old?: string[] };
+
+// What OpenCode's rules say about reading files, in their order, the last match counting. A
+// tool that looks through many files leaves out those that they close. `unknown` when the
+// rules can't be read. Pi has no such rules and sends nothing.
+export type ReadRules =
+  | { readonly version: 1; readonly rules: readonly { readonly resource: string; readonly effect: "allow" | "deny" | "ask" }[] }
+  | { readonly version: 1; readonly unknown: true };
+
+// A permission question of a running call, as its provider sent it. `permission`, `patterns`,
+// `always` and `metadata` are the arguments of OpenCode's `permission.assert`. `exception`
+// tells a question that no rule usually answers (a file outside the project, say) from an
+// ordinary one. `rules_only` and `about` are explained where they count (questions.ts).
+export type OwnQuestion = {
+  id: string; message?: string; permission: string; patterns: string[]; always: string[];
+  metadata?: Record<string, unknown>; exception?: boolean;
+  rules_only?: boolean; about?: "unreadable_command" | "terminal_text";
+};
+export type OwnAnswer = {
+  question: string; message?: string;
+  outcome: "allowed" | "denied_by_rule" | "rejected" | "cancelled" | "unavailable";
+};
+// While a call is pending, `question` is the one it waits on now. A reply without it says that
+// no question is open any more.
+export type OwnToolReply = Pick<ToolReply, "pending" | "held" | "accepted" | "reason" | "result" | "step_asks"> & { question?: OwnQuestion };
+
+export type OwnRoutes = {
+  "/own/step": { body: OwnStepBody; answer: OwnStep };
+  "/own/step/rendered": { body: OwnRenderedBody; answer: OwnRenderedAnswer };
+  "/own/step/render_failed": { body: { session_id: string; view_version: number; edit: FailedEdit }; answer: { retry?: boolean } };
+  "/own/rows": { body: RowsBody; answer: RowsAnswer };
+  "/own/tools": { body: Record<string, never>; answer: OwnToolsAnswer };
+  "/own/tools/execute": { body: ToolCallKey & { tool: string; args: unknown; read_rules?: ReadRules }; answer: OwnToolReply };
+  "/own/tools/wait": { body: ToolCallKey & { answer?: OwnAnswer; knows?: string }; answer: OwnToolReply };
+  "/own/tools/cancel": { body: ToolCallKey; answer: unknown };
+  "/own/marker": { body: { session_id: string; asked?: true }; answer: OwnMarkerAnswer };
+};
+
+// Sends `body` to the module and answers its reply. It throws when the service or the module
+// can't be reached, or when `ms` pass without an answer. An error of a request that surely
+// never left the app is marked with `unsent`.
+export type OwnCall = <Path extends keyof OwnRoutes>(path: Path, body: OwnRoutes[Path]["body"], ms: number) => Promise<OwnRoutes[Path]["answer"]>;
+export const unsent = (message: string) => Object.assign(new Error(message), { code: "cortexkit_away", unsent: true });
+export const neverSent = (error: unknown) => (error as { unsent?: unknown } | null | undefined)?.unsent === true;

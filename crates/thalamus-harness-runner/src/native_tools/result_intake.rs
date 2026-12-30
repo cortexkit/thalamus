@@ -323,6 +323,7 @@ impl Policy {
             negotiated,
             hooked: None,
             unnamed: None,
+            display: None,
         }
     }
 
@@ -536,6 +537,8 @@ pub struct Intake {
     /// The digest of [`Self::recorded`] without the name of a file, when the note names one.
     /// Each call has a file of its own, so only this tells that two calls gave the same result.
     unnamed: Option<[u8; 32]>,
+    /// Only the live personal Pi reply may carry this. It is not part of the outcome.
+    pub(crate) display: Option<Value>,
 }
 
 /// The digest that tells whether two calls were answered the same.
@@ -551,6 +554,7 @@ impl From<Outcome> for Intake {
             negotiated: false,
             hooked: None,
             unnamed: None,
+            display: None,
         }
     }
 }
@@ -597,22 +601,64 @@ impl Intake {
 
 /// A provider's reply to a call, as it came in. Its text is read only through
 /// [`Self::read`].
-pub struct ProviderReply(Value);
+pub struct ProviderReply {
+    body: Value,
+    display: Option<Value>,
+}
+
+const DISPLAY_KEY: &str = "cortexkit/harness-display";
+const DISPLAY_LIMIT: usize = 256 * 1024;
+
+/// Take the reserved display member before validating, cutting or saving the result.
+fn take_display(body: &mut Value) -> Option<Value> {
+    fn remove(result: &mut Value) -> Option<Value> {
+        let meta = result.get_mut("_meta")?.as_object_mut()?;
+        let display = meta.remove(DISPLAY_KEY)?;
+        if meta.is_empty() {
+            result.as_object_mut()?.remove("_meta");
+        }
+        Some(display)
+    }
+    let direct = remove(body);
+    // A legacy relay can wrap the whole reply. In a content reply, `result` beside
+    // `content` is provider data, not another envelope.
+    if body.get("content").is_none() && body.get("output").is_none() {
+        return body.get_mut("result").and_then(remove).or(direct);
+    }
+    direct
+}
 
 impl ProviderReply {
     pub fn new(body: Value) -> Self {
-        Self(body)
+        Self::from_route(body, false)
+    }
+
+    pub(super) fn from_route(mut body: Value, accepts_display: bool) -> Self {
+        let display = take_display(&mut body);
+        let display = if let (true, Some(display)) = (accepts_display, display) {
+            if display["details"].is_object()
+                && serde_json::to_vec(&display).is_ok_and(|bytes| bytes.len() <= DISPLAY_LIMIT)
+            {
+                Some(display["details"].clone())
+            } else {
+                tracing::debug!(target: "native_tools", "ignored malformed or oversized tool display data");
+                None
+            }
+        } else {
+            None
+        };
+        Self { body, display }
     }
 
     /// The reply taken out of the `result` a relay may have wrapped it in, for a fork's call
     /// while a test has the cut turned off.
-    pub(crate) fn unwrapped(self, policy: &Policy) -> Self {
-        match self.0 {
-            Value::Object(mut body) if !policy.cut && body.contains_key("result") => {
-                Self(body.remove("result").unwrap_or_default())
+    pub(crate) fn unwrapped(mut self, policy: &Policy) -> Self {
+        if !policy.cut {
+            if let Some(result) = self.body.get_mut("result") {
+                return Self::new(result.take());
             }
-            body => Self(body),
         }
+        self
     }
 
     /// The reply to a request to let a held call go. It says what becomes of the call and
@@ -620,17 +666,18 @@ impl ProviderReply {
     pub(super) fn yield_answer(
         self,
     ) -> Option<cortexkit_role_tool_provider::call_yield::YieldAnswer> {
-        super::call_yield::read_answer(self.0)
+        super::call_yield::read_answer(self.body)
     }
 
     /// The reply as a result still to be hooked and cut, or the outcome of a call whose
     /// provider answered something that isn't a result.
     pub(crate) fn read(self, policy: Policy) -> Result<UncutResult, Outcome> {
-        let decoded = policy.validate(&self.0)?;
+        let decoded = policy.validate(&self.body)?;
         Ok(UncutResult {
-            body: self.0,
+            body: self.body,
             decoded,
             policy,
+            display: self.display,
         })
     }
 }
@@ -641,6 +688,7 @@ pub(crate) struct UncutResult {
     body: Value,
     decoded: Option<ToolResult>,
     policy: Policy,
+    display: Option<Value>,
 }
 
 impl UncutResult {
@@ -688,9 +736,16 @@ impl UncutResult {
             mut body,
             mut decoded,
             mut policy,
+            display,
         } = self;
+        let with_display = |mut intake: Intake| {
+            if matches!(intake.outcome, Outcome::Completed { .. }) {
+                intake.display = display;
+            }
+            intake
+        };
         if !hooks.any() {
-            return policy.validated_saving(body, decoded).await;
+            return with_display(policy.validated_saving(body, decoded).await);
         }
         if !policy.cut {
             // Only a test turns the cut off. A hooked result is cut anyway: there is one way
@@ -709,7 +764,7 @@ impl UncutResult {
         }
         // A result with neither text nor data gives a hook nothing to see or change.
         let Some(mut reply) = hooked::HookedReply::of_result(&body, decoded.as_ref()) else {
-            return policy.validated_saving(body, decoded).await;
+            return with_display(policy.validated_saving(body, decoded).await);
         };
         let failed = match &decoded {
             Some(typed) => typed.is_error == Some(true),
@@ -730,7 +785,9 @@ impl UncutResult {
                     None,
                 )
             }
-            Verdict::Answered if !reply.changed() => policy.validated_saving(body, decoded).await,
+            Verdict::Answered if !reply.changed() => {
+                with_display(policy.validated_saving(body, decoded).await)
+            }
             Verdict::Answered if !reply.has_text() => {
                 // Only the data went through the hooks. What the model gets is made from the
                 // reply as for any other result without text.
@@ -918,7 +975,8 @@ impl TerminalReply {
             if code == super::LATE_SCOPE_MISMATCH)
     }
 
-    pub(crate) fn payload(result: Value) -> Self {
+    pub(crate) fn payload(mut result: Value) -> Self {
+        take_display(&mut result);
         Self(Terminal::Payload(result))
     }
 
@@ -934,7 +992,7 @@ impl TerminalReply {
         kind: ResultKind,
     ) -> Intake {
         match self.0 {
-            Terminal::Payload(result) => match ProviderReply(result).read(policy.clone()) {
+            Terminal::Payload(result) => match ProviderReply::new(result).read(policy.clone()) {
                 Ok(result) => result.settle(hooks, kind).await,
                 Err(outcome) => outcome.into(),
             },

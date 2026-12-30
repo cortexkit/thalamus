@@ -189,7 +189,7 @@ impl OwnerLane {
             fetch_catalog_inner(
                 &self.provider,
                 &self.module_id,
-                &self.bind.identity,
+                self.bind.for_provider(&self.module_id),
                 &self.scope,
                 self.catalog_request.clone(),
                 true,

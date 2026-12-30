@@ -127,6 +127,115 @@ fn text(text: &str) -> Value {
     json!({"content": [{"type": "text", "text": text}]})
 }
 
+#[test]
+fn personal_only_late_results_do_not_enter_the_managed_store() {
+    let root = crate::tests::module_data_dir();
+    std::fs::create_dir(root.path().join("personal")).unwrap();
+    let (managed, ledger) = crate::tests::open(&root.path().join("store.db"));
+    let (personal, _) = crate::tests::open(&root.path().join("personal/personal.db"));
+    for (store, key) in [(&managed, "managed-key"), (&personal, "personal-key")] {
+        store
+            .with_conn_fenced(|tx| {
+                tx.execute(
+            "INSERT INTO harness_runner_user_command VALUES ('same-session','invoke',?1,?2,NULL)",
+            rusqlite::params![key, json!({"provider":PROVIDER,"forwarded":true}).to_string()],
+        )
+            })
+            .unwrap();
+    }
+    share_late_results(&ledger, root.path());
+    let feed = late_feed(&ledger, PROVIDER);
+    let page = [
+        ("managed-key", "managed result"),
+        ("personal-key", "personal result"),
+    ]
+    .into_iter()
+    .map(|(key, message)| {
+        Incoming::new(
+            key.to_owned(),
+            key.to_owned(),
+            json!({"result":text(message)}).to_string(),
+            false,
+        )
+    })
+    .collect();
+    assert!(take_in(
+        &ledger,
+        PROVIDER,
+        &feed.stream,
+        page,
+        r#"{"seq":2}"#,
+        |_| false
+    )
+    .unwrap());
+    let ledger = ledger.lock().unwrap();
+    assert_eq!(
+        ledger.late_entries(PROVIDER, "managed-key").unwrap().len(),
+        1
+    );
+    assert!(ledger
+        .late_entries(PROVIDER, "personal-key")
+        .unwrap()
+        .is_empty());
+    assert!(entries_of(&feed.stream, "personal-key").is_empty());
+}
+
+/// A provider forgets what one of the module's runners acknowledges, so neither acknowledges a
+/// result that the other still waits for.
+#[tokio::test(start_paused = true)]
+async fn a_runner_keeps_a_result_at_the_provider_that_the_other_one_waits_for() {
+    let (managed, personal) = (Rig::new(), Rig::new());
+    let module = managed._dir.path();
+    share_late_results(&managed.ledger, module);
+    share_late_results(&personal.ledger, module);
+    let waits = |rig: &Rig, key: &str| {
+        let store = rig.ledger.lock().unwrap().agent_data_store().clone();
+        let row = "INSERT INTO harness_runner_yielded_call
+            (session_ref,call_key,provider,provider_key,carrier,tool,scope,yielded_at)
+            VALUES ('chat','model-call',?1,?2,?3,'work','{}',1)";
+        let values = rusqlite::params![PROVIDER, key, crate::MODULE_ID];
+        store
+            .with_conn_fenced(|tx| tx.execute(row, values))
+            .unwrap();
+    };
+    let read = async |rig: &Rig| {
+        tokio::time::advance(LATE_ACK_RETRY_MAX).await;
+        let request = |body| managed.feed.answer(body);
+        let page = pull_late(
+            &rig.ledger,
+            PROVIDER,
+            &rig.health,
+            request,
+            |_| false,
+            |_| false,
+        );
+        page.await.unwrap_or_else(|error| panic!("{error:?}"));
+    };
+    let forgotten = || managed.feed.asked().1;
+
+    waits(&personal, "plain/personal");
+    managed.feed.give("plain/personal", text("the person's"));
+    read(&managed).await;
+    read(&managed).await;
+    assert_eq!((managed.cursor(), forgotten()), (Some(1), None));
+    read(&personal).await;
+    assert_eq!(forgotten(), Some(1), "the other one waits for nothing");
+
+    // The other way round, and across a start of the provider: what a runner read before it
+    // says nothing about what comes after.
+    waits(&managed, "plain/managed");
+    *managed.feed.incarnation.lock().unwrap() += 1;
+    managed.feed.give("plain/managed", text("a Fonso's"));
+    managed.feed.asked.lock().unwrap().clear();
+    read(&personal).await;
+    read(&personal).await;
+    read(&personal).await;
+    assert_eq!((personal.cursor(), forgotten()), (Some(2), None));
+    read(&managed).await;
+    read(&managed).await;
+    assert_eq!(forgotten(), Some(2));
+}
+
 /// A result with hooks to pass is not stored and not acknowledged until its call is settled.
 /// What comes after it is taken in meanwhile.
 #[tokio::test(start_paused = true)]

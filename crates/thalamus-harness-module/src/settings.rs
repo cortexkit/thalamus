@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::harness_versions::Harness;
+use personal::PersonalApps;
 
 pub(crate) mod review;
 
@@ -99,6 +100,9 @@ macro_rules! settings_object {
     };
 }
 
+// After the macro, which it uses.
+pub(crate) mod personal;
+
 settings_object!(Settings {
     // Expert: carrying hosts across restarts is a deployment-level decision.
     carry_containment: bool = true => |value| level(boolean(
@@ -133,9 +137,19 @@ settings_object!(Settings {
         "Antigravity",
         "Configure how CortexKit runs Antigravity sessions.",
     ), "simple"),
+    #[serde(deserialize_with = "unique_keys")]
+    personal_apps: PersonalApps = PersonalApps::new() => |_| level(personal::schema(), "advanced"),
 });
 
 impl Settings {
+    /// Whether a module that runs with these settings has to start anew for `other`. What
+    /// applies while it runs doesn't count.
+    pub(crate) fn needs_a_start_for(&self, other: &Self) -> bool {
+        let mut taken = self.clone();
+        taken.personal_apps.clone_from(&other.personal_apps);
+        taken != *other
+    }
+
     /// The harnesses that the person switched off.
     pub(crate) fn switched_off(&self) -> impl Iterator<Item = Harness> {
         [
@@ -170,7 +184,7 @@ settings_object!(OpenCode {
         "type": "array", "uniqueItems": true,
         "items": optional(json!({"type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$"}), "OpenCode provider ID."),
     }), "Enabled providers", "Enable only these OpenCode providers, or omit this setting to use installed logins and launcher defaults."), "advanced"),
-    #[serde(deserialize_with = "unique_env")]
+    #[serde(deserialize_with = "unique_keys")]
     env: Env = Env::new() => |value| level(env(value), "expert"),
 });
 settings_object!(Pi {
@@ -187,7 +201,7 @@ settings_object!(Pi {
         "Pi idle timeout",
         "Stop an on-demand Pi with no active run or waiting message after 1 to 4,294,967,295 idle minutes.",
     ), "advanced"),
-    #[serde(deserialize_with = "unique_env")]
+    #[serde(deserialize_with = "unique_keys")]
     env: Env = Env::new() => |value| level(env(value), "expert"),
 });
 settings_object!(ClaudeCode {
@@ -303,28 +317,33 @@ fn env(value: &Env) -> Value {
     )
 }
 
-fn unique_env<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Env, D::Error> {
-    struct Unique;
-    impl<'de> serde::de::Visitor<'de> for Unique {
-        type Value = Env;
+/// A map whose file names no key twice. The JSON reader would keep the last one and lose what
+/// the person wrote before.
+fn unique_keys<'de, D: serde::Deserializer<'de>, V: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, V>, D::Error> {
+    struct Unique<V>(std::marker::PhantomData<V>);
+    impl<'de, V: Deserialize<'de>> serde::de::Visitor<'de> for Unique<V> {
+        type Value = BTreeMap<String, V>;
 
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("a map of unique variable names to strings")
+            f.write_str("a map of unique names")
         }
 
-        fn visit_map<M: serde::de::MapAccess<'de>>(self, mut entries: M) -> Result<Env, M::Error> {
-            let mut env = Env::new();
+        fn visit_map<M: serde::de::MapAccess<'de>>(
+            self,
+            mut entries: M,
+        ) -> Result<Self::Value, M::Error> {
+            let mut map = BTreeMap::new();
             while let Some((key, value)) = entries.next_entry()? {
-                if env.insert(key, value).is_some() {
-                    return Err(serde::de::Error::custom(
-                        "repeated environment variable name",
-                    ));
+                if map.insert(key, value).is_some() {
+                    return Err(serde::de::Error::custom("repeated name"));
                 }
             }
-            Ok(env)
+            Ok(map)
         }
     }
-    deserializer.deserialize_map(Unique)
+    deserializer.deserialize_map(Unique(std::marker::PhantomData))
 }
 
 pub(crate) fn schema() -> Value {
@@ -332,6 +351,9 @@ pub(crate) fn schema() -> Value {
         Settings::schema(),
         "Thalamus (Third-Party Harnesses) settings.",
     );
+    // Every section says how it applies. The root allows a section that applies at once only
+    // when it is marked so itself.
+    schema["x-ck-apply"] = json!("live");
     for (host, fields) in [
         (
             "opencode2",
@@ -467,6 +489,7 @@ pub(crate) fn from_effective(value: &Value) -> Result<Settings, Problem> {
                 .entry("fork_tools")
                 .or_insert_with(|| json!(Antigravity::default().fork_tools));
         }
+        view.entry("personal_apps").or_insert_with(|| json!({}));
     }
     let settings = serde_json::from_value(view.clone())
         .map_err(|_| Problem::new("", "invalid effective settings"))?;

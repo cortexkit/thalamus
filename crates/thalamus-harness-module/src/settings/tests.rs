@@ -92,11 +92,11 @@ fn generated_schema_matches_the_committed_schema_and_subc_accepts_it() {
     assert_eq!(from_effective(&defaults).unwrap(), Settings::default());
     assert_eq!(
         subc_config::raw_digest(file).as_str(),
-        "sha256:e5821bdaee5ae699e1da6da5b35d870db3f3a0a625038635b072a7c220ca7095"
+        "sha256:1b0aca25f536e09759cc7a9ee8361e1782e64b42ee7fe2f6571071966ff94b96"
     );
     assert_eq!(
         managed.digest().unwrap().as_str(),
-        "sha256:42f117efe72bb4da0e81108df96acaecdfc5aea27e735b9ba231f33f0c5aabba"
+        "sha256:ae9d05cba9b7760e42f4b1d3b87a5616486035bea703eceeba735031c904ad2e"
     );
 }
 
@@ -115,7 +115,7 @@ fn module_page_has_one_heading_per_setting() {
 
     // The coverage checker allows groups without headings. Treat the groups as
     // leaves in a second pass so the page must introduce each group as well.
-    let groups = json!({"properties": {"payer": {}, "opencode2": {}, "pi": {}, "claude_code": {}, "antigravity": {}}});
+    let groups = json!({"properties": {"payer": {}, "opencode2": {}, "pi": {}, "claude_code": {}, "antigravity": {}, "personal_apps": {}}});
     let missing_groups = subc_config::settings_coverage(&groups, page)
         .unwrap()
         .missing;
@@ -159,6 +159,7 @@ fn settings_levels_match_the_desktop_switch_map() {
         ("/antigravity", "simple"),
         ("/antigravity/enabled", "simple"),
         ("/antigravity/fork_tools", "advanced"),
+        ("/personal_apps", "advanced"),
     ]
     .into_iter()
     .map(|(path, level)| (path.to_owned(), level.to_owned()))
@@ -246,7 +247,8 @@ fn check_annotations(node: &Value, vocabulary: &jsonschema::Validator) {
     assert!(node["description"]
         .as_str()
         .is_some_and(|text| !text.is_empty()));
-    assert_eq!(node["x-ck-apply"], "module_restart");
+    let live = ["live", "module_restart"].contains(&node["x-ck-apply"].as_str().unwrap());
+    assert!(live, "{node}");
     assert_eq!(node["x-ck-layers"], json!(["user"]));
     if node["type"] == "object" {
         assert_eq!(node["unevaluatedProperties"], false);

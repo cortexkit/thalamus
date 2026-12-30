@@ -1587,6 +1587,9 @@ impl Runner {
         admission_id: Option<&str>,
         sign_in: Option<&cortexkit_role_routing::sign_in::AttemptSignIn>,
     ) -> Result<bool, &'static str> {
+        if self.mode == crate::runner::RunnerMode::Personal {
+            return Ok(!matches!(Report::read(report), Read::NotBilling));
+        }
         // Every billing report taken is logged with its attempt id, also the ones that
         // write no row: when a request ends up without a payer row, these lines say
         // whether its report never arrived or arrived and was set aside.

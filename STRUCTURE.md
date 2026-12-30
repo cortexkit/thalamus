@@ -127,6 +127,15 @@ Tests marked `#[ignore]` that name `THALAMUS_OPENCODE2_BIN`, `PI_BIN` or
 `THALAMUS_CLAUDE_CODE_BIN` drive a real OpenCode 2, Pi or Claude Code with a loopback
 stand-in model. Each needs its pinned version:
 
+- **Personal apps on Windows x64:** in native Git Bash with Node 24 and nextest, run
+  `bash probes/opencode-windows/run-personal.sh <scratch-directory>`. This stages and
+  verifies OpenCode 2.6.7 and 2.7.0, installs the lockfile's Pi 1.12.0, and tests plugin
+  placement, Setup with and without the plugin, and personal turns against their stores.
+  A Windows host without registry access can take a second argument containing the two
+  verified packages under `2.6.7/` and `2.7.0/`, and `pi-npm-cache.tar.gz` holding the
+  npm cache's `_cacache` directory. Stage the packages with `probes/opencode-windows/fetch.sh`
+  and fill the cache on a networked machine with `npm ci --os=win32 --cpu=x64 --ignore-scripts`
+  against the Pi extension's package and lockfile.
 - **OpenCode 2.5.1:** `probes/opencode-linux/fetch.sh <folder>` fetches the default
   Linux build and checks its digests; set `THALAMUS_OPENCODE2_BIN=<folder>/opencode`.
   Pass another version the script lists to validate or roll back to it.

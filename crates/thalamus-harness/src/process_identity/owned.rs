@@ -334,17 +334,37 @@ impl OwnedChild {
         options: &super::WatchOptions,
         record: impl FnOnce(&ProcessIdentity) -> io::Result<()>,
     ) -> Result<Self, IdentityError> {
+        Self::spawn_watched_mode(command, inherited_fds, environment, options, record, false)
+    }
+
+    fn spawn_watched_mode(
+        command: &mut std::process::Command,
+        inherited_fds: &[i32],
+        environment: super::HostEnvironment,
+        options: &super::WatchOptions,
+        record: impl FnOnce(&ProcessIdentity) -> io::Result<()>,
+        private_group: bool,
+    ) -> Result<Self, IdentityError> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             let target = crate::owner_watch::supervisor_target()?;
-            let watch = crate::owner_watch::PreparedWatch::install_with(
-                command,
-                &target.executable,
-                &target.identity,
-                inherited_fds,
-                environment,
-                options,
-            )?;
+            let watch = if private_group {
+                crate::owner_watch::PreparedWatch::install_private_group(
+                    command,
+                    &target.executable,
+                    &target.identity,
+                    environment,
+                )?
+            } else {
+                crate::owner_watch::PreparedWatch::install_with(
+                    command,
+                    &target.executable,
+                    &target.identity,
+                    inherited_fds,
+                    environment,
+                    options,
+                )?
+            };
             let mut supervisor = command.spawn()?;
             let stdin = supervisor.stdin.take();
             let stdout = supervisor.stdout.take();
@@ -371,7 +391,14 @@ impl OwnedChild {
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
-            let _ = (command, inherited_fds, environment, options, record);
+            let _ = (
+                command,
+                inherited_fds,
+                environment,
+                options,
+                record,
+                private_group,
+            );
             Err(IdentityError::UnsupportedPlatform)
         }
     }
@@ -474,6 +501,35 @@ pub struct OwnedAsyncChild {
 }
 
 impl OwnedAsyncChild {
+    /// A check owns a private process group, including processes the checked app starts.
+    pub fn spawn_watched_private_group(
+        command: &mut tokio::process::Command,
+        environment: super::HostEnvironment,
+    ) -> Result<Self, IdentityError> {
+        Self::from_watched(OwnedChild::spawn_watched_mode(
+            command.as_std_mut(),
+            &[],
+            environment,
+            &super::WatchOptions::default(),
+            |_| Ok(()),
+            true,
+        )?)
+    }
+
+    /// Ask the supervisor to stop what it owns. The caller can wait for cleanup or drop the
+    /// child; losing the owner is enough for the supervisor to finish the same stop.
+    pub fn start_watched_stop(&self) -> io::Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Child::Watched(watch) = &mut self.process.lock()?.child {
+            watch.close_owner();
+            return Ok(());
+        }
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "child has no supervisor",
+        ))
+    }
+
     /// Tokio pipes with the same private supervisor as [`OwnedChild::spawn_watched`].
     pub fn spawn_watched(command: &mut tokio::process::Command) -> Result<Self, IdentityError> {
         Self::spawn_watched_with(command, &[], super::HostEnvironment::Inherit)
@@ -501,13 +557,16 @@ impl OwnedAsyncChild {
         options: &super::WatchOptions,
         record: impl FnOnce(&ProcessIdentity) -> io::Result<()>,
     ) -> Result<Self, IdentityError> {
-        let mut child = OwnedChild::spawn_watched_recorded(
+        Self::from_watched(OwnedChild::spawn_watched_recorded(
             command.as_std_mut(),
             inherited_fds,
             environment,
             options,
             record,
-        )?;
+        )?)
+    }
+
+    fn from_watched(mut child: OwnedChild) -> Result<Self, IdentityError> {
         Ok(Self {
             process: child.process(),
             stdin: child

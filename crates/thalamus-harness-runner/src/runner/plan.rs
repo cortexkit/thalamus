@@ -23,6 +23,8 @@ use super::{
     unfetched::{self, Missed},
     Refusal,
 };
+
+pub(super) mod personal;
 use crate::native_tools::{fetch_plan_catalog as fetch_catalog, All, Allow, Provider, Selection};
 use cortexkit_role_llm_runner::{
     baseline::{AbsentItem, Baseline, BaselineItem},
@@ -278,7 +280,7 @@ pub(super) fn composed(
 /// The plan's `compaction_item`: `{provider, preset, params?}`, carried verbatim. The
 /// preset names the session's role, which llm-runner requires and Setup carries
 /// unchanged.
-fn compaction_item(
+pub(super) fn compaction_item(
     plan: &Map<String, Value>,
     composition: &Map<String, Value>,
 ) -> Result<Option<crate::neutral::session::Item>, Refusal> {

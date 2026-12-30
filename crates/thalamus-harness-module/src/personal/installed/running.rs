@@ -1,0 +1,347 @@
+use crate::personal::profiles::App;
+use serde::Serialize;
+use std::path::{Path, PathBuf};
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+};
+
+#[derive(Serialize)]
+pub(super) struct Running {
+    pid: u32,
+    folder: Option<PathBuf>,
+    kind: &'static str,
+}
+
+pub(super) struct Snapshot {
+    data: PathBuf,
+    processes: BTreeMap<u32, Process>,
+    managed: BTreeSet<u32>,
+}
+
+struct Process {
+    parent: u32,
+    #[cfg(unix)]
+    command: String,
+    #[cfg(windows)]
+    program: PathBuf,
+    #[cfg(windows)]
+    arguments: Option<Vec<std::ffi::OsString>>,
+}
+
+impl Snapshot {
+    #[cfg(windows)]
+    pub(super) async fn read(data: &Path) -> Option<Self> {
+        use thalamus_harness::process_identity::processes_of_current_user;
+
+        let data = data.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let processes = processes_of_current_user(&[
+                "opencode.exe",
+                "opencode2.exe",
+                "node.exe",
+                "bun.exe",
+            ])
+            .ok()?
+            .into_iter()
+            .map(|record| {
+                (
+                    record.pid,
+                    Process {
+                        parent: record.parent,
+                        program: record.program,
+                        arguments: record.arguments,
+                    },
+                )
+            })
+            .collect();
+            let managed = holders(&data);
+            Some(Self {
+                data: data.canonicalize().unwrap_or(data),
+                processes,
+                managed,
+            })
+        })
+        .await
+        .ok()?
+    }
+
+    #[cfg(unix)]
+    pub(super) async fn read(data: &Path) -> Option<Self> {
+        let uid = thalamus_harness::process_identity::current_uid().ok()?;
+        let mut ps = tokio::process::Command::new("/bin/ps");
+        ps.args(["-ww", "-ax", "-o", "uid=,pid=,ppid=,command="])
+            .kill_on_drop(true);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), ps.output())
+            .await
+            .ok()?
+            .ok()?;
+        if !result.status.success() {
+            return None;
+        }
+        let processes = String::from_utf8_lossy(&result.stdout)
+            .lines()
+            .filter_map(|line| {
+                let (owner, line) = first(line)?;
+                if owner.parse::<u32>().ok()? != uid {
+                    return None;
+                }
+                let (pid, line) = first(line)?;
+                let (parent, command) = first(line)?;
+                Some((
+                    pid.parse().ok()?,
+                    Process {
+                        parent: parent.parse().ok()?,
+                        command: command.to_owned(),
+                    },
+                ))
+            })
+            .collect();
+        let managed = holders(data);
+        Some(Self {
+            data: data.to_owned(),
+            processes,
+            managed,
+        })
+    }
+
+    #[cfg(windows)]
+    pub(super) fn app(&self, app: App, program: &Path) -> Vec<Running> {
+        let selected = program
+            .canonicalize()
+            .unwrap_or_else(|_| program.to_owned());
+        self.processes
+            .iter()
+            .filter_map(|(&pid, process)| {
+                if self.started_by_module(pid) {
+                    return None;
+                }
+                let name = process.program.file_name()?.to_str()?.to_ascii_lowercase();
+                let arguments = process.arguments.as_deref().unwrap_or_default();
+                let exe = process
+                    .program
+                    .canonicalize()
+                    .unwrap_or_else(|_| process.program.clone());
+                let applies = match app {
+                    App::Opencode2 => {
+                        exe == selected || matches!(name.as_str(), "opencode.exe" | "opencode2.exe")
+                    }
+                    App::Pi => {
+                        name == "pi.exe"
+                            || (matches!(name.as_str(), "node.exe" | "bun.exe")
+                                && windows_pi_entry(arguments))
+                    }
+                };
+                if !applies || exe.starts_with(&self.data) {
+                    return None;
+                }
+                let kind = if app == App::Opencode2
+                    && arguments
+                        .iter()
+                        .any(|arg| arg == "serve" || arg == "server")
+                {
+                    "server"
+                } else {
+                    "window"
+                };
+                // Obtaining a running process's current directory would require reading its memory.
+                Some(Running {
+                    pid,
+                    folder: None,
+                    kind,
+                })
+            })
+            .collect()
+    }
+
+    #[cfg(unix)]
+    pub(super) fn app(&self, app: App, program: &Path) -> Vec<Running> {
+        let program = program
+            .canonicalize()
+            .unwrap_or_else(|_| program.to_owned());
+        self.processes
+            .iter()
+            .filter_map(|(&pid, process)| {
+                if self.started_by_module(pid) {
+                    return None;
+                }
+                let (arg0, arguments) = first(&process.command)?;
+                let exe = exe(pid).unwrap_or_else(|| PathBuf::from(arg0));
+                let name = exe.file_name()?.to_str()?;
+                let applies = match app {
+                    App::Opencode2 => exe == program || matches!(name, "opencode" | "opencode2"),
+                    App::Pi => {
+                        name == "pi" || (matches!(name, "node" | "bun") && pi_entry(pid, arguments))
+                    }
+                };
+                if !applies || exe.starts_with(&self.data) {
+                    return None;
+                }
+                let kind = if app == App::Opencode2
+                    && arguments
+                        .split_whitespace()
+                        .any(|arg| matches!(arg, "serve" | "server"))
+                {
+                    "server"
+                } else {
+                    "window"
+                };
+                Some(Running {
+                    pid,
+                    folder: cwd(pid),
+                    kind,
+                })
+            })
+            .collect()
+    }
+
+    fn started_by_module(&self, mut pid: u32) -> bool {
+        for _ in 0..128 {
+            if pid == std::process::id() || self.managed.contains(&pid) {
+                return true;
+            }
+            let Some(process) = self.processes.get(&pid) else {
+                break;
+            };
+            if process.parent == pid || process.parent <= 1 {
+                break;
+            }
+            pid = process.parent;
+        }
+        false
+    }
+}
+
+#[cfg(unix)]
+fn first(line: &str) -> Option<(&str, &str)> {
+    let line = line.trim_start();
+    let end = line.find(char::is_whitespace).unwrap_or(line.len());
+    (end > 0).then(|| (&line[..end], line[end..].trim_start()))
+}
+
+fn holders(data: &Path) -> BTreeSet<u32> {
+    use thalamus_harness::process_identity::read_identity;
+    use thalamus_holder::record;
+    let Ok(files) = fs::read_dir(thalamus_holder::holders_dir(data)) else {
+        return BTreeSet::new();
+    };
+    files
+        .flatten()
+        .filter(|file| file.path().extension().is_some_and(|ext| ext == "json"))
+        .filter_map(|file| record::read_record(&file.path()).ok().flatten())
+        .flat_map(|record| {
+            let host = record.host.map(|host| host.identity);
+            #[cfg(unix)]
+            {
+                host
+            }
+            #[cfg(windows)]
+            {
+                [
+                    host,
+                    Some(record.holder.identity),
+                    record.keeper.map(|keeper| keeper.identity),
+                ]
+                .into_iter()
+                .flatten()
+            }
+        })
+        .filter_map(|identity| {
+            let pid = identity.pid;
+            (read_identity(pid).ok().flatten().as_ref() == Some(&identity)).then_some(pid)
+        })
+        .collect()
+}
+
+#[cfg(windows)]
+fn windows_pi_entry(arguments: &[std::ffi::OsString]) -> bool {
+    arguments
+        .iter()
+        .filter_map(|arg| arg.to_str())
+        .find(|arg| !arg.starts_with('-'))
+        .is_some_and(|script| {
+            let script = script.replace('\\', "/").to_ascii_lowercase();
+            script.contains("/@earendil-works/pi-coding-agent/") || script.ends_with("/pi")
+        })
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn personal_windows_running_leaves_out_the_modules_process_tree_and_non_pi_nodes() {
+    fn process(parent: u32, program: &str, args: &[&str]) -> Process {
+        Process {
+            parent,
+            program: program.into(),
+            arguments: Some(args.iter().map(Into::into).collect()),
+        }
+    }
+    let pids: Vec<_> = (10..)
+        .filter(|pid| *pid != std::process::id())
+        .take(6)
+        .collect();
+    let s = Snapshot {
+        data: r"Q:\test\module".into(),
+        processes: [
+            (pids[0], process(0, r"Q:\test\bin\OpenCode.exe", &["serve"])),
+            (
+                pids[1],
+                process(
+                    0,
+                    r"Q:\test\node.exe",
+                    &[r"Q:\test\their Pi\node_modules\@earendil-works\pi-coding-agent\dist\cli.js"],
+                ),
+            ),
+            (
+                pids[2],
+                process(0, r"Q:\test\node.exe", &[r"Q:\test\another.js"]),
+            ),
+            (
+                pids[3],
+                process(std::process::id(), r"Q:\test\opencode.exe", &[]),
+            ),
+            (pids[4], process(pids[5], r"Q:\test\opencode.exe", &[])),
+            (pids[5], process(0, r"Q:\test\keeper.exe", &[])),
+        ]
+        .into(),
+        managed: [pids[5]].into(),
+    };
+    let rows =
+        |app| serde_json::to_value(s.app(app, Path::new(r"Q:\test\not-the-same.exe"))).unwrap();
+    assert_eq!(
+        rows(App::Opencode2),
+        serde_json::json!([{"pid":pids[0],"folder":null,"kind":"server"}])
+    );
+    assert_eq!(
+        rows(App::Pi),
+        serde_json::json!([{"pid":pids[1],"folder":null,"kind":"window"}])
+    );
+}
+
+#[cfg(unix)]
+fn exe(pid: u32) -> Option<PathBuf> {
+    fs::read_link(format!("/proc/{pid}/exe")).ok()
+}
+
+#[cfg(unix)]
+fn cwd(pid: u32) -> Option<PathBuf> {
+    fs::read_link(format!("/proc/{pid}/cwd")).ok()
+}
+
+#[cfg(unix)]
+fn pi_entry(pid: u32, arguments: &str) -> bool {
+    let names_pi =
+        |arg: &str| arg.contains("/@earendil-works/pi-coding-agent/") || arg.ends_with("/pi");
+    if let Ok(args) = fs::read(format!("/proc/{pid}/cmdline")) {
+        let args = String::from_utf8_lossy(&args);
+        args.split('\0')
+            .skip(1)
+            .find(|arg| !arg.starts_with('-'))
+            .is_some_and(names_pi)
+    } else {
+        arguments
+            .split_whitespace()
+            .find(|arg| !arg.starts_with('-'))
+            .is_some_and(names_pi)
+    }
+}

@@ -338,11 +338,11 @@ impl Runner {
         };
         // The route binds as the session's tool routes do, so the provider finds the
         // session's work by the bind's attested key, never by anything in the request.
-        let bind = crate::native_tools::tool_bind(&host.native_id.0, Some(&session.session_bind()));
+        let bind = session.session_bind();
         let asks = providers.iter().map(|target| {
             let tools = tools.clone();
-            let bind = bind.clone();
             let provider = &target.module;
+            let bind = crate::native_tools::tool_bind_for(&host.native_id.0, Some(&bind), provider);
             let declared = declared.contains(provider);
             let away = target.peer.is_some() && !connected.contains(provider);
             async move {

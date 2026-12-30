@@ -116,7 +116,7 @@ pub(crate) async fn withdraw_retiring_calls(
     let Some(plans) = runner.plan_provider() else {
         return;
     };
-    let bind = session.session_bind().identity;
+    let bind = session.session_bind();
     futures_util::future::join_all(calls.iter().map(|call| async {
         let Ok(scope) = serde_json::from_str(&call.scope) else {
             tracing::warn!(target: "head_tools", provider = %call.provider, call_key = %call.key,
@@ -125,7 +125,7 @@ pub(crate) async fn withdraw_retiring_calls(
         };
         let withdrawal = Withdrawal {
             plans: plans.as_ref(),
-            bind: &bind,
+            bind: bind.for_provider(&call.provider),
             scope: &scope,
             provider: &call.provider,
             key: &call.key,
@@ -182,6 +182,10 @@ pub(super) struct KeyedEntry {
     /// The call it is, so a request naming its key for another call is refused.
     fingerprint: Fingerprint,
     cancelled: Arc<Mutex<bool>>,
+    /// Only the first live host reply takes this, never a read of the record.
+    display: Option<Value>,
+    /// A window can close while the call is still settling.
+    display_closed: bool,
     /// How long the call's hooks have been out.
     pub(super) hook_times: HookTimes,
 }
@@ -630,7 +634,7 @@ impl HeadTools {
                     });
                     return match waiting {
                         Some(Ok(answer)) => Ok(self
-                            .answer_of_wait(&map_key, answer, until)
+                            .answer_on_watch(&map_key, answer, until, op == ToolOp::Wait)
                             .await
                             .unwrap_or_else(lost)),
                         Some(Err(reason)) => Err(reason),
@@ -658,8 +662,14 @@ impl HeadTools {
                     return Err(KEY_CONFLICT)
                 }
                 (Some(record), _) => {
-                    self.answer_recorded(target.clone(), reference, &record, until)
-                        .await
+                    self.answer_recorded(
+                        target.clone(),
+                        reference,
+                        &record,
+                        until,
+                        op == ToolOp::Wait,
+                    )
+                    .await
                 }
             };
             if let Some(answer) = answer {
@@ -709,7 +719,7 @@ impl HeadTools {
             Err((_, claimed)) if claimed != *asked => return Err(KEY_CONFLICT),
             Err((already, _)) => {
                 drop(activity);
-                return Ok(self.answer_of_wait(&map_key, already, until).await);
+                return Ok(self.answer_on_watch(&map_key, already, until, false).await);
             }
         };
         let stopped = self.stopped_before_sent(reference).or_else(|| {
@@ -988,11 +998,29 @@ impl HeadTools {
         reference: &str,
         record: &ToolCallRecord,
         until: Instant,
+        collecting: bool,
     ) -> Option<Value> {
+        let map_key = (reference.to_owned(), record.call_key.clone());
         if let Some(answer) = answer_of(record) {
+            // A wait can arrive between settlement on disk and delivery to the app.
+            let live = collecting
+                .then(|| {
+                    self.keyed
+                        .lock()
+                        .unwrap()
+                        .get(&map_key)
+                        .filter(|entry| entry.display.is_some())
+                        .map(|entry| entry.answer.clone())
+                })
+                .flatten();
+            if let Some(live) = live {
+                return self
+                    .answer_of_wait(&map_key, live, until)
+                    .await
+                    .or(Some(answer));
+            }
             return Some(answer);
         }
-        let map_key = (reference.to_owned(), record.call_key.clone());
         let waiting = self
             .keyed
             .lock()
@@ -1000,7 +1028,9 @@ impl HeadTools {
             .get(&map_key)
             .map(|entry| entry.answer.clone());
         if let Some(answer) = waiting {
-            return self.answer_of_wait(&map_key, answer, until).await;
+            return self
+                .answer_on_watch(&map_key, answer, until, collecting)
+                .await;
         }
         if record.incarnation == self.incarnation || record.withdrawal_retry_at().is_some() {
             // This instance sent the call and no longer waits on it here: the record is
@@ -1018,10 +1048,11 @@ impl HeadTools {
         // its unanswered calls settled by the cut's seal instead (`Runner::seal_restart_cut`).
         // A host asking for the call again did outlive it. Recover a non-Pure call
         // from the original provider's feed if it declares one; otherwise keep the
-        // withdrawal fallback. A Pure call can still be resent below.
-        if self.runner.resume_after_restart()
+        // withdrawal fallback. Personal calls can't be resent: a new request could ask
+        // again about an action the person already allowed or rejected.
+        if (self.runner.resume_after_restart() || self.runner.is_personal())
             && record.state == CallState::Dispatched
-            && !pure(record)
+            && (!pure(record) || self.runner.is_personal())
         {
             let answer = self.take_up_inherited(reference.to_owned(), record.clone(), false)?;
             return self.answer_of_wait(&map_key, answer, until).await;
@@ -1049,10 +1080,21 @@ impl HeadTools {
         answer: watch::Receiver<Option<Value>>,
         until: Instant,
     ) -> Option<Value> {
+        self.answer_on_watch(map_key, answer, until, true).await
+    }
+
+    async fn answer_on_watch(
+        &self,
+        map_key: &(String, String),
+        answer: watch::Receiver<Option<Value>>,
+        until: Instant,
+        collecting: bool,
+    ) -> Option<Value> {
         // Subscribe before the check, so a hold in between is not missed.
         let holds = self.runner.holds.subscribe();
         let held = answer.borrow().is_none() && self.runner.call_is_held(&map_key.0, &map_key.1);
-        self.answer_while(map_key, answer, until, holds, held).await
+        self.answer_while(map_key, answer, until, holds, held, collecting)
+            .await
     }
 
     /// [`Self::answer_of_wait`] for a call that this request sent. `holds` was taken before
@@ -1064,7 +1106,7 @@ impl HeadTools {
         until: Instant,
         holds: watch::Receiver<u64>,
     ) -> Option<Value> {
-        self.answer_while(map_key, answer, until, holds, false)
+        self.answer_while(map_key, answer, until, holds, false, true)
             .await
     }
 
@@ -1075,8 +1117,12 @@ impl HeadTools {
         until: Instant,
         holds: watch::Receiver<u64>,
         held: bool,
+        collecting: bool,
     ) -> Option<Value> {
-        match self.settle_keyed(map_key, answer, until, holds, held).await {
+        match self
+            .settle_keyed(map_key, answer, until, holds, held, collecting)
+            .await
+        {
             Settled::Answer(answer) => Some(answer),
             Settled::Pending { held: true } => Some(json!({"pending": true, "held": true})),
             Settled::Pending { held: false } => Some(json!({"pending": true})),
@@ -1095,9 +1141,10 @@ impl HeadTools {
         until: Instant,
         mut holds: watch::Receiver<u64>,
         held: bool,
+        collecting: bool,
     ) -> Settled {
         let (reference, key) = map_key;
-        let settled = loop {
+        let mut settled = loop {
             tokio::select! {
                 biased;
                 settled = answer.wait_for(Option::is_some) => {
@@ -1113,6 +1160,18 @@ impl HeadTools {
         };
         if settled.is_none() {
             self.release(map_key, &answer);
+        }
+        if let Some(reply) = settled.as_mut().filter(|_| collecting) {
+            let display = self
+                .keyed
+                .lock()
+                .unwrap()
+                .get_mut(map_key)
+                .filter(|entry| entry.answer.same_channel(&answer))
+                .and_then(|entry| entry.display.take());
+            if let Some(display) = display {
+                reply["details"] = display;
+            }
         }
         settled.map_or(Settled::Ended, Settled::Answer)
     }
@@ -1161,6 +1220,8 @@ impl HeadTools {
                 answer: answer.clone(),
                 fingerprint,
                 cancelled: cancelled.clone(),
+                display: None,
+                display_closed: false,
                 hook_times: HookTimes::default(),
             },
         );
@@ -1195,6 +1256,21 @@ impl HeadTools {
                 .is_some_and(|entry| entry.answer.same_channel(&answer))
             {
                 keyed.remove(&map_key);
+            }
+        });
+    }
+
+    /// Display goes away sooner than the in-memory fallback for a failed durable write.
+    fn expire_display(keyed: Keyed, key: (String, String), answer: watch::Receiver<Option<Value>>) {
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            if let Some(entry) = keyed
+                .lock()
+                .unwrap()
+                .get_mut(&key)
+                .filter(|entry| entry.answer.same_channel(&answer))
+            {
+                entry.display = None;
             }
         });
     }
@@ -1345,7 +1421,7 @@ impl HeadTools {
             // Keep it until recording the outcome and taking the provider's stored
             // late result can commit together.
             let prior = prior_result.into_inner().unwrap();
-            let intake = match prior {
+            let mut intake = match prior {
                 Some((result, format)) => {
                     let policy = Policy::with(format, sent.cut_settings(&runner));
                     result.settle(policy, &sent.hooks, ResultKind::Result).await
@@ -1417,6 +1493,16 @@ impl HeadTools {
             } else {
                 Runner::settle_tool_answer
             };
+            let map_key = (sent.reference.clone(), sent.key.clone());
+            let display_channel = intake.display.take().and_then(|display| {
+                let mut keyed = keyed.lock().unwrap();
+                let channel = settled.subscribe();
+                let entry = keyed
+                    .get_mut(&map_key)
+                    .filter(|entry| !entry.display_closed && entry.answer.same_channel(&channel))?;
+                entry.display = Some(display);
+                Some(channel)
+            });
             let committed = write_outcome(
                 &sent.key,
                 publish_by.unwrap_or_else(|| live_write_deadline(sent.deadline)),
@@ -1442,6 +1528,20 @@ impl HeadTools {
                 }
             }
             let recorded = recorded_answer(&runner, &sent.reference, &sent.key);
+            if let Some(channel) = display_channel {
+                if committed == Some(false) || committed.is_none() && recorded.is_some() {
+                    if let Some(entry) = keyed
+                        .lock()
+                        .unwrap()
+                        .get_mut(&map_key)
+                        .filter(|entry| entry.answer.same_channel(&channel))
+                    {
+                        entry.display = None;
+                    }
+                } else {
+                    Self::expire_display(keyed.clone(), map_key.clone(), channel);
+                }
+            }
             let known = recorded
                 .as_ref()
                 .is_some_and(|answer| crate::runner::shutdown_tools::known(&answer["result"]));
@@ -1476,7 +1576,6 @@ impl HeadTools {
             }
             // Keep the answer briefly for a host that loses the reply even when no
             // durable copy could be written.
-            let map_key = (sent.reference.clone(), sent.key.clone());
             sending
                 .dispatch
                 .finished(known, log.handed_back.load(Ordering::Acquire));
@@ -1643,10 +1742,10 @@ impl HeadTools {
         let scope = serde_json::from_str::<SessionScope>(&record.scope).ok()?;
         let plans = self.runner.plan_provider()?;
         let session = self.runner.session(reference).ok().flatten()?;
-        let bind = session.session_bind().identity;
+        let bind = session.session_bind();
         let withdrawal = Withdrawal {
             plans: plans.as_ref(),
-            bind: &bind,
+            bind: bind.for_provider(&record.provider),
             scope: &scope,
             provider: &record.provider,
             key: &record.provider_key,
@@ -1678,8 +1777,14 @@ impl HeadTools {
                 .for_route(record.remote_route()),
         );
         let hooks = self.runner.result_hooks(&reference, &record.call_key);
-        let deadline = instant_at(record.deadline_at.saturating_sub(RELAY_MARGIN_MS));
-        let until = instant_at(record.deadline_at);
+        let mut deadline = instant_at(record.deadline_at.saturating_sub(RELAY_MARGIN_MS));
+        let mut until = instant_at(record.deadline_at);
+        if self.runner.is_personal() && matches!(recovery, Recovery::Restart) {
+            // The original reply limit may have elapsed on the wall clock while the
+            // personal route was paused. Give the new route time to read its outcome.
+            deadline = deadline.max(Instant::now() + WITHDRAW_BUDGET);
+            until = until.max(deadline + WITHDRAW_GRACE);
+        }
         let log = RecordLog {
             runner: self.runner.clone(),
             reference: reference.clone(),
@@ -2095,8 +2200,37 @@ impl HeadTools {
         Resend::Sent
     }
 
-    /// A `cancel` of a keyed call. Only a call this instance sent runs in its lane; one an
-    /// earlier run of the module sent can't be reached any more, and its record waits on.
+    /// Capture the last window's calls before another window can reopen the chat.
+    pub fn cancel_personal_chat(
+        self: &Arc<Self>,
+        reference: String,
+        session: String,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let mut keys = std::collections::BTreeSet::new();
+        if self.runner.is_personal() {
+            for ((name, key), entry) in self.keyed.lock().unwrap().iter_mut() {
+                if name == &reference {
+                    entry.display_closed = true;
+                    entry.display = None;
+                    keys.insert(key.clone());
+                }
+            }
+            if let Ok(open) = self.runner.open_tool_calls_of(&reference) {
+                keys.extend(open.into_iter().map(|record| record.call_key));
+            }
+        }
+        let tools = self.clone();
+        async move {
+            futures_util::future::join_all(
+                keys.iter()
+                    .map(|key| tools.keyed_cancel(&reference, &session, key)),
+            )
+            .await;
+        }
+    }
+
+    /// A call from this instance can be cancelled on its original route. A personal
+    /// app can also stop a call it inherited after that route closed.
     async fn keyed_cancel(
         &self,
         reference: &str,
@@ -2118,9 +2252,11 @@ impl HeadTools {
             .keyed
             .lock()
             .unwrap()
-            .get(&call)
+            .get_mut(&call)
             .map(|entry| {
                 *entry.cancelled.lock().unwrap() = true;
+                entry.display_closed = true;
+                entry.display = None;
             })
             .is_some();
         if record.is_none() && !claimed {
@@ -2139,6 +2275,22 @@ impl HeadTools {
                 record.as_ref().map_or(key, |record| &record.provider_key),
             )
             .await;
+        } else if let Some(record) =
+            record.filter(|record| self.runner.is_personal() && record.state.open())
+        {
+            if let Some(session) = self.runner.session(reference).ok().flatten() {
+                withdraw_retiring_calls(
+                    &self.runner,
+                    &session,
+                    &[AwaitedCall {
+                        key: record.provider_key,
+                        provider: record.provider,
+                        scope: record.scope,
+                        carrier: self.carrier.into(),
+                    }],
+                )
+                .await;
+            }
         }
         Ok(json!({"accepted": true}))
     }
@@ -2264,7 +2416,7 @@ impl HeadTools {
         let tools = self.clone();
         let waiting = answer.clone();
         tokio::spawn(async move {
-            if !pending && pure(&record) {
+            if !pending && pure(&record) && !tools.runner.is_personal() {
                 let taken_up = tools
                     .resend_or_lose(
                         None,
@@ -2280,7 +2432,7 @@ impl HeadTools {
                 }
             } else if !pending
                 && record.state == CallState::Dispatched
-                && tools.runner.resume_after_restart()
+                && (tools.runner.resume_after_restart() || tools.runner.is_personal())
                 && tools.inherited_late_results(&reference, &record).await
             {
                 let target = tools.notice_target(&reference);
@@ -2355,7 +2507,7 @@ impl HeadTools {
         crate::native_tools::catalog_has_late_results(
             &provider,
             &record.provider,
-            &session.session_bind().identity,
+            session.session_bind().for_provider(&record.provider),
             &scope,
             request,
         )
@@ -2506,11 +2658,14 @@ pub async fn await_late(
     // when that comes (a person may take minutes to consent), so while the feed can be
     // read only a call still `dispatched` gives up at its deadline.
     let kept = matches!(recovery, Recovery::KeptHost);
-    let deadline = instant_at(if kept {
+    let mut deadline = instant_at(if kept {
         record.deadline_at
     } else {
         record.deadline_at.saturating_sub(RELAY_MARGIN_MS)
     });
+    if runner.is_personal() && (kept || matches!(recovery, Recovery::Restart)) {
+        deadline = deadline.max(Instant::now() + LATE_CHECK);
+    }
     let lapses = (record.state == CallState::Dispatched).then_some(deadline);
     let overdue = async {
         match lapses {
@@ -2596,6 +2751,7 @@ pub async fn await_late(
         && matches!(recovery, Recovery::Restart)
         && record.state == CallState::Dispatched
         && pure(&record)
+        && !runner.is_personal()
     {
         // The next request may send this explicitly read-only call under a fresh key.
         return;
@@ -2673,7 +2829,10 @@ fn held_place(
             ledger: ledger.clone(),
             module_id: record.provider.clone(),
             call_key: record.provider_key.clone(),
-            bind: session.session_bind().identity,
+            bind: session
+                .session_bind()
+                .for_provider(&record.provider)
+                .clone(),
             scope: scope.clone(),
             carrier: carrier.to_owned(),
             dispatch_epoch,

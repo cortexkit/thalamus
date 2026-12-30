@@ -259,12 +259,20 @@ impl Runner {
             self.command_tasks.forget_session(session_ref);
             return Ok(());
         }
+        let bind = if self.mode == super::RunnerMode::Personal {
+            self.session(session_ref)?
+                .map(|record| record.session_bind())
+                .unwrap_or_else(|| {
+                    crate::native_tools::SessionBind::new(&session.harness, &session.session)
+                })
+        } else {
+            crate::native_tools::SessionBind::new(&session.harness, &session.session)
+        };
         self.offer_sources(
             session_ref,
             session.scope.as_ref(),
             session.providers(),
-            &session.harness,
-            &session.session,
+            &bind,
         );
         self.poll_commands(session_ref).await
     }
@@ -347,8 +355,7 @@ impl Runner {
             session_ref,
             session.launch.scope.as_ref(),
             providers,
-            &session.harness,
-            &session.session,
+            &session.session_bind(),
         );
     }
 
@@ -357,8 +364,7 @@ impl Runner {
         session_ref: &str,
         scope: Option<&crate::management::SessionScope>,
         providers: std::collections::BTreeSet<&str>,
-        harness: &str,
-        session: &str,
+        bind: &crate::native_tools::SessionBind,
     ) {
         let (Some(plans), Some(scope)) = (&self.plans, scope) else {
             return;
@@ -368,14 +374,11 @@ impl Runner {
         }
         for provider in providers {
             crate::native_tools::keep_late_source(&self.ledger, provider, session_ref, || {
-                let bind = crate::native_tools::SessionBind {
-                    identity: subc_protocol::BindIdentity::new(harness, session),
-                };
                 Arc::new(crate::native_tools::RouteSource::opening(
                     plans.clone(),
                     provider,
-                    session,
-                    Some(&bind),
+                    &bind.identity.session,
+                    Some(bind),
                     scope.clone(),
                 ))
             });
@@ -814,9 +817,10 @@ impl Runner {
             std::time::Duration::from_secs(2),
             provider.open(
                 module,
-                Some(&crate::native_tools::tool_bind(
+                Some(&crate::native_tools::tool_bind_for(
                     &session.session,
                     Some(&session.bind),
+                    module,
                 )),
                 session.scope.as_ref(),
             ),

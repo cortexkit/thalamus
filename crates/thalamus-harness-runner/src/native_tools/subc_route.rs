@@ -139,29 +139,28 @@ fn spawn_identity(row: &Value) -> Option<(&str, u64)> {
 
 impl CatalogCache {
     fn keepalive(&self, generation: u64, module_id: &str) -> bool {
-        let Ok(slot) = self.watched.try_lock() else {
-            return false;
-        };
-        let Some(watch) = slot
-            .as_ref()
-            .filter(|watch| watch.generation == generation && watch.watched.has_changed().is_ok())
-        else {
-            return false;
-        };
+        self.provides(generation, module_id, CALL_KEEPALIVE_CAPABILITY) == Some(true)
+    }
+
+    /// Whether the module declares `capability`, or `None` while the daemon's list of
+    /// modules isn't here.
+    fn provides(&self, generation: u64, module_id: &str, capability: &str) -> Option<bool> {
+        let slot = self.watched.try_lock().ok()?;
+        let watch = slot.as_ref().filter(|watch| {
+            watch.generation == generation && watch.watched.has_changed().is_ok()
+        })?;
         let snapshot = watch.watched.borrow();
         let Some(Ok(catalog)) = snapshot.as_ref() else {
-            return false;
+            return None;
         };
-        catalog["modules"].as_array().is_some_and(|rows| {
+        Some(catalog["modules"].as_array().is_some_and(|rows| {
             rows.iter().any(|row| {
                 row["module_id"] == module_id
                     && row["capabilities"]["provides"]
                         .as_array()
-                        .is_some_and(|names| {
-                            names.iter().any(|name| name == CALL_KEEPALIVE_CAPABILITY)
-                        })
+                        .is_some_and(|names| names.iter().any(|name| name == capability))
             })
-        })
+        }))
     }
 
     pub(super) fn tool_provider_listed(&self, generation: u64, module_id: &str) -> Option<bool> {
@@ -376,7 +375,9 @@ struct Transport {
     /// Requests on this route that haven't settled yet ([`InFlight`]).
     in_flight: Arc<std::sync::atomic::AtomicUsize>,
     tool_result_v1: bool,
+    harness_display: bool,
     call_keepalive: bool,
+    questions: Option<super::questions::RouteQuestions>,
 }
 
 /// Counts one request on a route while it waits for its answer. A route's connection
@@ -449,6 +450,9 @@ impl Route for Transport {
     fn call_keepalive(&self) -> bool {
         self.call_keepalive
     }
+    fn pauses_reply_clock(&self) -> bool {
+        self.questions.is_some()
+    }
     async fn request_model_tool(
         &self,
         body: Value,
@@ -457,7 +461,7 @@ impl Route for Transport {
         let mut failure = Failure::default();
         self.request_body(body, budget, true, &mut failure)
             .await
-            .map(super::ProviderReply::new)
+            .map(|body| super::ProviderReply::from_route(body, self.harness_display))
             .map_err(|outcome| {
                 let lost = if failure.provider_refusal {
                     super::ToolFailure::refused(outcome)
@@ -501,7 +505,7 @@ fn route_was_gone(error: &subc_client_rs::CallError, closed: bool) -> bool {
 impl Transport {
     async fn request_body(
         &self,
-        body: Value,
+        mut body: Value,
         budget: Duration,
         tool: bool,
         failure: &mut Failure,
@@ -515,6 +519,18 @@ impl Transport {
         let mut cancel_on_drop = CancelOnDrop(Some(cancelled));
         let consumer = self.consumer.clone();
         let handle = self.handle;
+        let running = match (&self.questions, body["call_key"].as_str()) {
+            (Some(route), Some(key)) if tool => Some(route.start(key)?),
+            (Some(_), None) if tool => return Err(Outcome::unavailable()),
+            _ => None,
+        };
+        if let Some(rules) = running.as_ref().and_then(|_| {
+            let route = self.questions.as_ref()?;
+            route.read_rules(body["call_key"].as_str()?)
+        }) {
+            body["read_rules"] = rules;
+        }
+        let question_clock = running.as_ref().map(|running| running.call.clone());
         let body = serde_json::to_vec(&body).map_err(|_| Outcome::unavailable())?;
         let (answer, waiting) = oneshot::channel();
         let progress = tool && self.call_keepalive;
@@ -522,13 +538,35 @@ impl Transport {
             // The caller enforces the hard deadline. Keep the request
             // registered long enough to send CANCEL when the deadline expires.
             let options = subc_client_rs::CallOptions {
-                timeout: if tool {
+                // Personal calls enforce their real clocks below. The SDK's last-resort
+                // limit must leave room for several questions, each open up to 24 hours.
+                timeout: if question_clock.is_some() {
+                    budget + Duration::from_secs(365 * 24 * 60 * 60)
+                } else if tool {
                     budget + Duration::from_secs(2)
                 } else {
                     budget
                 },
                 ..Default::default()
             };
+            if let Some(clock) = question_clock {
+                let (cancel, frames, reply) =
+                    consumer.request_cancellable_with_progress(&handle, body, false, options);
+                tokio::pin!(reply);
+                let received = tokio::select! {
+                    biased;
+                    result = &mut reply => Some(result),
+                    _ = cancellation => None,
+                    _ = super::questions::timed_out(&clock, budget, progress.then_some(frames)) => None,
+                };
+                let stop = received.is_none();
+                let _ = answer
+                    .send(received.map(|result| result.map(subc_client_rs::CallReply::into_body)));
+                if stop {
+                    let _ = timeout(Duration::from_secs(2), cancel.cancel()).await;
+                }
+                return;
+            }
             if progress {
                 let (cancel, frames, reply) =
                     consumer.request_cancellable_with_progress(&handle, body, false, options);
@@ -669,8 +707,11 @@ pub(super) const RELEASE_CAPABILITIES: &[&str] = &[
     HELD_RELEASE_V1,
 ];
 pub(super) const FORK_CAPABILITIES: &[&str] = &[TOOL_RESULT_V1_CAPABILITY];
+const HARNESS_DISPLAY: &str = "harness-display/v1";
 
 mod progress;
+pub(super) const SILENCE: Duration =
+    Duration::from_millis(cortexkit_role_tool_provider::KEEPALIVE_SILENCE_MS);
 
 pub(super) async fn open(
     provider: &SubcProvider,
@@ -705,6 +746,30 @@ pub(super) async fn open(
                 .with_consumer_capability(capability)
                 .expect("static tool capability");
         }
+        let questions = provider.questions.as_ref().map(|book| {
+            // While the daemon's list isn't here, the member goes out: a provider that
+            // doesn't know it passes over it, and one that does mustn't miss it.
+            let follows_read_rules = provider.upgrade.catalog.provides(
+                provider.upgrade.generation(),
+                module_id,
+                super::questions::READ_RULES,
+            ) != Some(false);
+            book.route(scope.scope_ref.clone(), follows_read_rules)
+        });
+        if let Some(questions) = &questions {
+            for &capability in super::questions::CAPABILITIES {
+                options = options
+                    .with_consumer_capability(capability)
+                    .expect("static personal tool capability");
+            }
+            questions.register(&options.reverse_requests);
+        }
+        let harness_display = questions.is_some() && bind.harness == crate::runner::host::PI;
+        if harness_display {
+            options = options
+                .with_consumer_capability(HARNESS_DISPLAY)
+                .expect("static personal Pi capability");
+        }
         let generation = provider.upgrade.generation();
         let keepalive = consumer_capabilities != RELEASE_CAPABILITIES
             && provider.upgrade.catalog.keepalive(generation, module_id)
@@ -730,8 +795,12 @@ pub(super) async fn open(
             handle,
             module_id.to_owned(),
             scope.epoch,
-            consumer_capabilities.contains(&TOOL_RESULT_V1_CAPABILITY),
+            (
+                consumer_capabilities.contains(&TOOL_RESULT_V1_CAPABILITY),
+                harness_display,
+            ),
             keepalive,
+            questions,
         )
     })
     .await
@@ -797,8 +866,9 @@ fn start(
     handle: subc_client_rs::RouteHandle,
     module_id: String,
     scope_epoch: u64,
-    tool_result_v1: bool,
+    (tool_result_v1, harness_display): (bool, bool),
     call_keepalive: bool,
+    questions: Option<super::questions::RouteQuestions>,
 ) -> Result<OpenedRoute, Outcome> {
     let mut events = consumer.push_events(&handle).map_err(call_failure)?;
     let (tx, pushes) = mpsc::channel(64);
@@ -832,7 +902,9 @@ fn start(
     Ok(OpenedRoute {
         route: Arc::new(Transport {
             tool_result_v1,
+            harness_display,
             call_keepalive,
+            questions,
             module_id,
             scope_epoch,
             consumer,

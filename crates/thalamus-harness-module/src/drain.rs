@@ -176,17 +176,49 @@ pub(crate) struct Drain {
 struct State {
     notice: Option<Notice>,
     runner: Weak<Runner>,
+    personal: Weak<Runner>,
+}
+
+type Settle = crate::runner::shutdown_tools::Settle;
+
+pub(crate) struct Settlements {
+    managed: Option<Settle>,
+    personal: Option<Settle>,
+}
+
+impl Settlements {
+    pub(crate) async fn until(&self, deadline: Instant) {
+        async fn settle(runner: Option<&Settle>, deadline: Instant) {
+            if let Some(runner) = runner {
+                runner.until(deadline).await;
+            }
+        }
+        tokio::join!(biased; settle(self.managed.as_ref(), deadline), settle(self.personal.as_ref(), deadline));
+    }
+
+    pub(crate) async fn publish_unknown_until(&self, deadline: Instant) {
+        async fn publish(runner: Option<&Settle>, deadline: Instant) {
+            if let Some(runner) = runner {
+                runner.publish_unknown_until(deadline).await;
+            }
+        }
+        tokio::join!(biased; publish(self.managed.as_ref(), deadline), publish(self.personal.as_ref(), deadline));
+    }
 }
 
 impl State {
-    fn apply_notice(&self) -> Option<crate::runner::shutdown_tools::Settle> {
+    fn apply_notice(&self, runner: &Weak<Runner>, carries_hosts: bool) -> Option<Settle> {
         let notice = self.notice.as_ref()?;
         if notice.accepting_restart() {
             return None;
         }
-        let runner = self.runner.upgrade()?;
-        runner.set_restarting_with_hosts(notice.reason == RouteCloseReason::Restart);
+        let runner = runner.upgrade()?;
+        runner
+            .set_restarting_with_hosts(carries_hosts && notice.reason == RouteCloseReason::Restart);
         runner.stop_waiting_for_providers();
+        if !carries_hosts {
+            runner.close_steer_replays();
+        }
         if notice.reason == RouteCloseReason::DaemonShutdown {
             runner.begin_daemon_shutdown(notice.accepting)
         } else {
@@ -212,7 +244,13 @@ impl Drain {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.runner = Arc::downgrade(runner);
         // A notice before the runner was attached had no calls to wait for.
-        state.apply_notice();
+        state.apply_notice(&state.runner, true);
+    }
+
+    pub(crate) fn set_personal_runner(&self, runner: &Arc<Runner>) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.personal = Arc::downgrade(runner);
+        state.apply_notice(&state.personal, false);
     }
 
     pub(crate) fn runner(&self) -> Option<Arc<Runner>> {
@@ -233,10 +271,7 @@ impl Drain {
     /// Record the notice and fence new tool calls on daemon shutdown. The caller waits
     /// for the returned settlement alongside the control reader. The stop itself runs
     /// after the control connection ends. A later notice replaces an earlier one.
-    pub(crate) fn on_draining(
-        &self,
-        notice: Notice,
-    ) -> Option<crate::runner::shutdown_tools::Settle> {
+    pub(crate) fn on_draining(&self, notice: Notice) -> Option<Settlements> {
         let remaining = notice
             .deadline
             .duration_since(SystemTime::now())
@@ -246,9 +281,10 @@ impl Drain {
             "the daemon is draining this module");
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.notice = Some(notice);
-        let settlement = state.apply_notice();
+        let managed = state.apply_notice(&state.runner, true);
+        let personal = state.apply_notice(&state.personal, false);
         self.noticed.send_replace(true);
-        settlement
+        (managed.is_some() || personal.is_some()).then_some(Settlements { managed, personal })
     }
 
     /// Once the daemon has sent a drain notice.

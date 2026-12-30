@@ -1,0 +1,10 @@
+CALL
+bash exit 7
+COLLAPSED
+exit 7: Grüße 🌱
+EXPANDED
+Grüße 🌱
+
+ exit 7
+
+ 3ms

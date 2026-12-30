@@ -1,0 +1,6 @@
+CALL
+write empty.txt
+COLLAPSED
++0/-0
+EXPANDED
++0/-0

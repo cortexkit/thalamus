@@ -64,6 +64,7 @@ impl Connection {
         health: Arc<Health>,
         management: Arc<harness_ops::StatusReader>,
         serving: watch::Receiver<Serving>,
+        personal: crate::personal::Access,
         drain: Arc<Drain>,
         claims: Option<Arc<registration::Claims>>,
         #[cfg(not(windows))] signal: Arc<Upgrade>,
@@ -77,6 +78,18 @@ impl Connection {
         #[cfg(not(all(feature = "runner-crash-hooks", debug_assertions, unix)))]
         let mut reader = reader;
         let replies = Arc::new(config_gate::Replies::default());
+        let scope_connection = _ack
+            .subc_capabilities
+            .iter()
+            .any(|name| name == crate::personal::SCOPE_CAPABILITY)
+            .then(|| {
+                // Claims are rebound during an upgrade. Scope writes must instead stay
+                // on the exact connection whose HELLO advertised personal scopes.
+                Arc::new(crate::personal::scopes::Connection::new(
+                    Arc::new(registration::Claims::new_at(tx.clone(), 1 << 60)),
+                    _ack,
+                ))
+            });
         #[cfg(not(windows))]
         let notice = Arc::new(Notice::new(signal));
         let work = {
@@ -87,7 +100,7 @@ impl Connection {
                 let result = tokio::select! {
                     biased;
                      result = serve_control(
-                         &mut reader, &tx, health.clone(), serving, &drain, claims.clone(), Some(&replies),
+                         &mut reader, &tx, health.clone(), serving, personal, scope_connection, &drain, claims.clone(), Some(&replies),
                          Some(management),
                          #[cfg(not(windows))]
                          LIVE_UPGRADE.then_some(&*notice),
@@ -244,6 +257,8 @@ pub(super) struct Control<'a> {
     #[cfg(not(windows))]
     serving: watch::Sender<Serving>,
     #[cfg(not(windows))]
+    personal: crate::personal::Access,
+    #[cfg(not(windows))]
     claims: Option<Arc<registration::Claims>>,
     #[cfg(not(windows))]
     asker: Option<Arc<scope_describe::Asker>>,
@@ -268,6 +283,7 @@ impl<'a> Control<'a> {
         management: Arc<harness_ops::StatusReader>,
         drain: Arc<Drain>,
         serving: watch::Sender<Serving>,
+        personal: crate::personal::Access,
         scopes: &crate::scope_epochs::ScopeEpochs,
         #[cfg(not(windows))] signal: Arc<Upgrade>,
         adopted: bool,
@@ -295,6 +311,7 @@ impl<'a> Control<'a> {
             health.clone(),
             management.clone(),
             serving.subscribe(),
+            personal.clone(),
             Arc::clone(&drain),
             claims.clone(),
             #[cfg(not(windows))]
@@ -317,6 +334,8 @@ impl<'a> Control<'a> {
             drain,
             #[cfg(not(windows))]
             serving,
+            #[cfg(not(windows))]
+            personal,
             #[cfg(not(windows))]
             claims,
             #[cfg(not(windows))]
@@ -414,11 +433,11 @@ impl<'a> Control<'a> {
         }
     }
 
-    /// The daemon says that the view of the settings changed. A change that this process can't
-    /// take makes the daemon start a new one, so the view should have the settings this process
-    /// runs with, as when the person turns Settings protection on. The daemon still waits for
-    /// the answer, and takes a view without one for refused. `Err` when the connection ended
-    /// meanwhile.
+    /// The daemon says that the view of the settings changed. What applies while the module
+    /// runs is taken here. A change of anything else makes the daemon start a new process, so
+    /// the rest of the view should be what this one runs with, as when the person turns
+    /// Settings protection on. The daemon waits for the answer, and takes a view without one
+    /// for refused. `Err` when the connection ended meanwhile.
     async fn look_at_settings_again(
         &mut self,
         config: &LaunchConfig,
@@ -434,10 +453,11 @@ impl<'a> Control<'a> {
                 return Ok(());
             }
         };
+        let taken = take_live(config, &loaded);
         let Some(mut report) = loaded.report else {
             return Ok(());
         };
-        if loaded.config.settings != config.settings {
+        if !taken {
             tracing::warn!(target: "settings", generation = report.generation,
                 "the daemon offered other settings to a running module; they need a new start");
             config_gate::not_applied(&mut report, "these settings need a new start of the module");
@@ -548,6 +568,7 @@ impl<'a> Control<'a> {
             self.health.clone(),
             self.management.clone(),
             self.serving.subscribe(),
+            self.personal.clone(),
             self.drain.clone(),
             self.claims.clone(),
             self.signal.clone(),
@@ -563,6 +584,7 @@ impl<'a> Control<'a> {
                 loaded = load_settings(&self.wire.tx, &self.wire.replies, &self.ack, self.root, self.deployment, self.user) => loaded.map_err(Err)?,
             };
             let matches = retained.same_settings(&loaded.config);
+            take_live(retained, &loaded);
             if !matches {
                 tracing::info!(target: "settings", "settings changed during the daemon upgrade; restarting the runner to apply them");
             }
@@ -591,6 +613,22 @@ impl<'a> Control<'a> {
         self.serving.send_replace(saved);
         Ok(())
     }
+}
+
+/// Take what applies while the module runs from settings that were read again. `false` when
+/// something else in them differs, which needs a new start; then nothing is taken, because
+/// that start takes all of it. Built-in defaults, which stand in for settings that nobody
+/// approved, take nothing from the person's running choices either.
+fn take_live(running: &LaunchConfig, loaded: &config_gate::Loaded) -> bool {
+    if running.settings.needs_a_start_for(&loaded.config.settings) {
+        return false;
+    }
+    if loaded.unapproved.is_none() {
+        running
+            .personal
+            .set(loaded.config.settings.personal_apps.clone());
+    }
+    true
 }
 
 #[cfg(test)]

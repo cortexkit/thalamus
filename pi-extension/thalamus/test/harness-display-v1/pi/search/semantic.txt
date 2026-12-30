@@ -1,0 +1,12 @@
+CALL
+search say hello
+COLLAPSED
+semantic: ready mode=unknown query="say hello" topK=10
+
+note.txt
+  ↳ (unknown) [symbol] lines 1
+EXPANDED
+semantic: ready mode=unknown query="say hello" topK=10
+
+note.txt
+  ↳ (unknown) [symbol] lines 1

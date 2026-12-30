@@ -21,9 +21,10 @@
 //!   request.
 mod kept_texts;
 
+pub(crate) use self::kept_texts::rows_page;
 #[cfg(test)]
 use self::kept_texts::ROWS_PAGE_BYTES;
-use self::kept_texts::{rows_page, same_message, KeptTexts};
+use self::kept_texts::{same_message, KeptTexts};
 use super::Opencode2Host;
 use crate::bridge::shim_v4::{self, Transport};
 use crate::runner::request_rides::RidePlan;

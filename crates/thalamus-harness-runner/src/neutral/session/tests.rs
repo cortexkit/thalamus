@@ -128,6 +128,8 @@ fn facts() -> Facts {
         detects_cache_expiry: false,
         detects_account_change: false,
         child_harness: None,
+        host_can_compact: false,
+        requests_follow_setup: false,
         signed_floor: None,
         reported_floor: None,
         unknown_through: None,

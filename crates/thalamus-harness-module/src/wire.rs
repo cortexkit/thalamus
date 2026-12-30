@@ -14,9 +14,7 @@ use std::{
     time::Duration,
 };
 use subc_protocol::{
-    manifest::*,
-    session::{ModuleControlRequest, ModuleControlResponse},
-    ErrorBody, Flags, Frame, FrameType, ModuleHelloAckBody, ModuleHelloBody, Priority,
+    manifest::*, ErrorBody, Flags, Frame, FrameType, ModuleHelloAckBody, ModuleHelloBody, Priority,
     PROTOCOL_VERSION,
 };
 use subc_transport::{authenticate_client, connection_file, read_frame, write_frame};
@@ -28,6 +26,8 @@ use tokio::{
 };
 
 mod agent_data;
+mod control_requests;
+use control_requests::{blocking_control, control, BlockingControl};
 mod diagnostics_findings;
 mod health_check;
 use health_check::current_health;
@@ -37,6 +37,10 @@ pub(crate) use health_check::{health_answer_for_test, settings_health_for_test};
 pub(crate) mod move_samples;
 mod operator_confirm;
 mod paired_device;
+mod personal_app;
+mod personal_routes;
+#[cfg(test)]
+mod personal_wire_tests;
 #[cfg(test)]
 mod retention_apply_tests;
 mod upgrade;
@@ -89,7 +93,7 @@ pub(crate) fn manifest_with_harnesses(
         vec![harness_ops::INSTALL.into(), harness_ops::REMOVE.into()],
     ]
     .concat();
-    ModuleManifest::builder(MODULE_ID, env!("CARGO_PKG_VERSION"))
+    let titled = ModuleManifest::builder(MODULE_ID, env!("CARGO_PKG_VERSION"))
         .trust_tier(Some(TrustTier::FirstParty))
         // OpenCode, Pi, Claude Code and Antigravity run as this module's child programs, with
         // their sign-in plugins.
@@ -107,6 +111,8 @@ pub(crate) fn manifest_with_harnesses(
                 // A worker's spending checks need the agent it works for, not just its project.
                 subc_protocol::scope::SCOPE_ON_BEHALF_OF_CAPABILITY.into(),
                 subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.into(),
+                crate::personal::SCOPE_CAPABILITY.into(),
+                crate::personal::CONFINED_CAPABILITY.into(),
                 cortexkit_role_compaction::COMPACTION_RUNNER_PROVIDES.into(),
                 cortexkit_role_agent_data::PROVIDES.into(),
                 crate::doctor::PROVIDES.into(),
@@ -252,7 +258,7 @@ pub(crate) fn manifest_with_harnesses(
                     kind: ManagementOperationKind::Mutate,
                     description: Some("Stage the compaction view before starting an imported chat.".into()),
                 },
-            ],
+            ].into_iter().chain(personal_app::operations()).collect(),
             config_schema: serde_json::json!({"type":"object","properties":{},"additionalProperties":false}),
             observability: vec![],
             identity_scope: vec![IdentityScope::Project, IdentityScope::Session],
@@ -302,7 +308,13 @@ pub(crate) fn manifest_with_harnesses(
         .operation_title(chat_import::INSTALL, "Install an existing chat")
         .expect("chat import has a declared operation and a valid title")
         .operation_title(chat_import::INSTALL_VIEW, "Stage an imported chat's view")
-        .expect("import view staging has a declared operation and a valid title")
+        .expect("import view staging has a declared operation and a valid title");
+    personal_app::titles()
+        .fold(titled, |manifest, (operation, title)| {
+            manifest
+                .operation_title(operation, title)
+                .expect("each operation for a person's own app has a valid title")
+        })
         // A Lucide icon name; the apps show a generic icon if they don't know it.
         .icon("blocks")
         .expect("the module icon is a valid Lucide name")
@@ -375,12 +387,12 @@ pub(crate) const MODULE_NAME: &str = "Thalamus";
 /// The runner's compaction: each session's provider state and the routes to
 /// providers, attesting this module's id. Sessions a store restore affected move to
 /// fresh history lines first.
-fn open_compaction(
+pub(crate) fn open_compaction(
     runner: &Arc<crate::runner::Runner>,
     store: &Arc<cortexkit_store::SqliteStore>,
     high_water: Arc<thalamus_high_water::HighWater>,
     connection_file: std::path::PathBuf,
-    root: &std::path::Path,
+    moved_views_under: Option<&std::path::Path>,
 ) -> Result<(), Error> {
     let compaction = crate::runner::Compacting {
         sessions: crate::neutral::session::Compaction::new(
@@ -400,7 +412,7 @@ fn open_compaction(
         )),
         last_requests: Default::default(),
         notices: Default::default(),
-        moved_views: Some(crate::moved_view::folder(root)),
+        moved_views: moved_views_under.map(crate::moved_view::folder),
     };
     restore_runner_sessions(runner, store, &high_water, Arc::new(compaction))
 }
@@ -675,6 +687,7 @@ pub(crate) fn open_runner(
     let events = crate::session_events::Publisher::open(store.clone(), health.as_ref())?;
     events.start_with_bus(bus.clone());
     health.late_results(ledger);
+    crate::native_tools::share_late_results(ledger, root);
     let route_events =
         crate::fact_events::Publisher::open(store.clone(), crate::session_events::ROUTE_FACT)?;
     route_events.start(Arc::new(crate::session_events::live::FactBus::new(
@@ -774,6 +787,7 @@ pub(crate) fn open_runner(
             upgrade.clone(),
         )),
         upgrade,
+        crate::runner::RunnerMode::Managed,
     )?;
     runner.set_fork_tools_on(crate::claude_code::HARNESS, claude_code_fork_tools);
     runner.set_fork_tools_on(
@@ -859,7 +873,7 @@ pub(crate) fn open_runner(
         store,
         high_water,
         connection_file_path.to_path_buf(),
-        root,
+        Some(root),
     )?;
     // Nothing below fails. What outlives the runner starts only here, so an attempt that
     // failed above leaves nothing running beside the next one.
@@ -1287,7 +1301,7 @@ mod config_gate;
 mod daemon_features;
 pub(crate) mod disabled_hosts;
 mod gateway_hosts;
-mod registration;
+pub(crate) mod registration;
 mod routing_declaration;
 #[cfg(test)]
 mod routing_tests;
@@ -1340,38 +1354,7 @@ pub(crate) fn attach_generation(root: &std::path::Path, epoch: u64) -> u64 {
 }
 
 #[cfg(test)]
-mod generation_tests {
-    /// An instance attaches above every generation its holders took, even when its lease's
-    /// epoch is lower (a lease file lost), and at its epoch when that is higher.
-    #[test]
-    fn an_instance_attaches_above_every_holders_generation_and_its_lease_epoch() {
-        let root = tempfile::tempdir().unwrap();
-        assert_eq!(super::attach_generation(root.path(), 5), 5);
-        let dir = thalamus_holder::holders_dir(root.path());
-        thalamus_holder::record::private_dir(&dir).unwrap();
-        let identity = thalamus_harness::process_identity::read_identity(std::process::id())
-            .unwrap()
-            .unwrap();
-        for (host, highest) in [("opencode2", 7u64), ("pi-demo", 3)] {
-            let record: thalamus_holder::record::HolderRecord = serde_json::from_value(serde_json::json!({
-                "version": 1, "host_id": host,
-                "holder": {"identity": identity, "exe_digest": "image", "protocol": "thalamus-holder/1"},
-                "control_endpoint": "127.0.0.1:1", "pin": "pinned-image",
-                "launch_digest": "launch", "plugin": {"digest": "plugin"},
-                "highest_generation": highest,
-            }))
-            .unwrap();
-            thalamus_holder::record::write_record(
-                &thalamus_holder::record::record_path(&dir, host),
-                &record,
-            )
-            .unwrap();
-        }
-        std::fs::write(dir.join("unreadable.json"), "not a record").unwrap();
-        assert_eq!(super::attach_generation(root.path(), 5), 8);
-        assert_eq!(super::attach_generation(root.path(), 20), 20);
-    }
-}
+mod generation_tests;
 
 async fn run_inner(
     connection_file_path: PathBuf,
@@ -1434,6 +1417,7 @@ async fn run_inner(
     let silent = crate::holder_launch::compat::SilentHolders::default();
     let storage = ModuleStorage::from_ack(&ack)?;
     let root = &storage.root;
+    let personal = crate::personal::Access::opening(root.clone());
     let deployment = crate::config::config_path(root);
     // The status operations and the hosts share one install store, version list and set of
     // version probes: a pin a host takes is what refuses a removal.
@@ -1455,6 +1439,7 @@ async fn run_inner(
         management.clone(),
         drain.clone(),
         serving.clone(),
+        personal.clone(),
         &signal.scopes,
         #[cfg(not(windows))]
         signal.clone(),
@@ -1492,6 +1477,9 @@ async fn run_inner(
         );
     };
     let config = Arc::new(loaded.config);
+    if !config.personal_chats_enabled {
+        personal.disable();
+    }
     management.set_switched_off(config.settings.switched_off().collect());
     let warnings = config.warnings.iter().map(|warning| {
         tracing::warn!(target: "settings", pointer = %warning.pointer, reason = warning.reason, "settings warning");
@@ -1942,7 +1930,22 @@ async fn run_inner(
         && (config.pi.is_none() || pi.is_some())
         && (!config.hosts_claude_code() || claude_code.is_some())
         && (!config.hosts_antigravity() || antigravity.is_some());
+    let personal_task = (config.personal_chats_enabled && ended.is_none() && start_error.is_none())
+        .then(|| {
+            personal.start(
+                root.clone(),
+                connection_file_path.clone(),
+                &signal,
+                health.clone(),
+                drain.clone(),
+                config.personal.clone(),
+            )
+        });
     let mut recovery_jobs = tokio::task::JoinSet::<()>::new();
+    if ended.is_none() && start_error.is_none() {
+        let root = root.clone();
+        recovery_jobs.spawn_blocking(move || crate::personal::refresh_installed_plugins(&root));
+    }
     let phase_started = tokio::time::Instant::now();
     let producer = match (&runner, stream_store) {
         (Some(runner), Some((store, restored))) if ended.is_none() && start_error.is_none() => {
@@ -2068,6 +2071,7 @@ async fn run_inner(
     // here, the end of the control connection.
     let notice = drain.notice();
     let stop_deadline = crate::drain::stop_deadline(tokio::time::Instant::now());
+    let personal_stop = personal_task.map(|task| task.stop(stop_deadline));
     // A restart keeps the held hosts only while the instance the daemon starts next can
     // adopt them: the build now at this module's placed path says so, by its own
     // measurement when it is this build, and by its `stage-compatibility` answer when a
@@ -2213,6 +2217,9 @@ async fn run_inner(
     } else {
         Ok(())
     };
+    if let Some(stopped) = personal_stop {
+        stopped.await;
+    }
     if startup_failed {
         if let Err(error) = ledger_stop.and(payer_stop) {
             tracing::warn!(target: "lifecycle", %error, "store cleanup failed after startup failed");
@@ -2616,6 +2623,8 @@ pub(crate) async fn serve_from<R: AsyncRead + Unpin>(
         tx,
         health,
         serving,
+        crate::personal::Access::default(),
+        None,
         drain,
         claims,
         config_replies,
@@ -2632,6 +2641,8 @@ async fn serve_control<R: AsyncRead + Unpin>(
     tx: &mpsc::Sender<Frame>,
     health: Arc<Health>,
     serving: tokio::sync::watch::Receiver<Serving>,
+    personal: crate::personal::Access,
+    scope_connection: Option<Arc<crate::personal::scopes::Connection>>,
     drain: &crate::drain::Drain,
     claims: Option<Arc<registration::Claims>>,
     config_replies: Option<&config_gate::Replies>,
@@ -2646,6 +2657,23 @@ async fn serve_control<R: AsyncRead + Unpin>(
     let mut subscriptions =
         std::collections::HashMap::<(u16, u32, u64), tokio::task::AbortHandle>::new();
     let mut runner_jobs = tokio::task::JoinSet::new();
+    let mut personal_jobs = tokio::task::JoinSet::new();
+    let mut app_jobs = tokio::task::JoinSet::new();
+    let mut apps = personal_app::Routes::default();
+    let notices = Arc::new(personal_app::Notices::default());
+    if let Some(connection) = scope_connection
+        .as_ref()
+        .filter(|connection| connection.supported)
+    {
+        let (personal, serving, connection) =
+            (personal.clone(), serving.clone(), connection.clone());
+        app_jobs.spawn(async move {
+            if let (Ok(apps), Ok(_)) = (personal.apps().await, served_once_started(serving).await) {
+                apps.connected(connection).await;
+            }
+        });
+    }
+    let mut personal_subscriptions = std::collections::HashMap::new();
     let confirmations = Arc::new(operator_confirm::Confirmations::default());
     let mut routes = std::collections::BTreeMap::<(u16, u32), RouteBinding>::new();
     // The routes of paired devices; an entry counts only while `routes` still has its route.
@@ -2668,8 +2696,10 @@ async fn serve_control<R: AsyncRead + Unpin>(
             // Resolve replies to module requests here; their waiters must not block
             // the reader that also serves the daemon and the caller's route.
             if claims.as_ref().is_some_and(|claims| claims.receive(&frame))
+                || scope_connection.as_ref().is_some_and(|connection| connection.receive(&frame))
                 || config_replies.is_some_and(|replies| replies.receive(&frame))
                 || confirmations.receive(&frame)
+                || notices.receive(&frame)
             {
                 continue;
             }
@@ -2679,7 +2709,9 @@ async fn serve_control<R: AsyncRead + Unpin>(
                     let key = (frame.header.channel, frame.header.epoch);
                     routes.remove(&key);
                     readers.remove(&key);
+                    personal_app::close_route(&personal, &mut apps, &notices, &mut app_jobs, key);
                     end_subscriptions(&mut subscriptions, key);
+                    end_subscriptions(&mut personal_subscriptions, key);
                     confirmations.close_route(key);
                 }
                 FrameType::Push if frame.header.channel == 0 => {
@@ -2787,7 +2819,9 @@ async fn serve_control<R: AsyncRead + Unpin>(
                              for key in affected {
                                  routes.remove(&key);
                                  readers.remove(&key);
+                                 personal_app::close_route(&personal, &mut apps, &notices, &mut app_jobs, key);
                                  end_subscriptions(&mut subscriptions, key);
+                                 end_subscriptions(&mut personal_subscriptions, key);
                                  confirmations.close_route(key);
                             }
                         }
@@ -2845,6 +2879,10 @@ async fn serve_control<R: AsyncRead + Unpin>(
                                         if let Ok(target) =
                                             serde_json::from_value(body["target"].clone())
                                         {
+                                            let stale: Vec<_> = apps.keys().copied().filter(|(old_channel, _)| *old_channel == channel).collect();
+                                            for key in stale {
+                                                personal_app::close_route(&personal, &mut apps, &notices, &mut app_jobs, key);
+                                            }
                                             routes.retain(|&(bound_channel, bound_epoch), _| {
                                                 if bound_channel == channel && bound_epoch != epoch {
                                                     confirmations.close_route((bound_channel, bound_epoch));
@@ -2858,14 +2896,20 @@ async fn serve_control<R: AsyncRead + Unpin>(
                                             if let Some(device) = paired_device::Device::of(&body) {
                                                 devices.insert((channel, epoch), device);
                                             }
-                                            readers.insert((channel, epoch), reader::Reader::from_bind(&body));
+                                            let (reader, stamp) = reader::Reader::from_bind(&body, &target);
+                                            if reader.app {
+                                                let notice = Arc::new(personal_app::Reverse::new(tx.clone(), notices.clone(), channel, epoch));
+                                                let harness = body["identity"]["harness"].as_str().expect("an app bind names its harness");
+                                                let process = body["identity"]["session"].as_str().expect("an app bind names its session");
+                                                apps.insert((channel, epoch), Arc::new(crate::personal::AppRoute::new(harness.into(), process.into(), notice)));
+                                            }
+                                            readers.insert((channel, epoch), reader);
                                             routes.insert(
                                                 (channel, epoch),
                                                 (
                                                     principal,
                                                     target,
-                                                    serde_json::from_value(body["scope"].clone())
-                                                        .ok(),
+                                                    stamp,
                                                     serde_json::from_value(
                                                         body["identity"].clone(),
                                                     )
@@ -2903,9 +2947,16 @@ async fn serve_control<R: AsyncRead + Unpin>(
                     }
                 }
                 FrameType::Request => {
-                    let binding = routes
-                        .get(&(frame.header.channel, frame.header.epoch))
-                        .cloned();
+                    let key = (frame.header.channel, frame.header.epoch);
+                    let binding = routes.get(&key).cloned();
+                    if let Some(operation) = personal_app::intercept(&frame, readers.get(&key), binding.as_ref()) {
+                        personal_app::enqueue(frame, operation, apps.get(&key).cloned(), &personal, scope_connection.as_ref(), &serving, tx, &mut app_jobs).await?;
+                        continue;
+                    }
+                    if let Some(reader) = readers.get(&key).filter(|reader| reader.personal) {
+                        personal_routes::enqueue(frame, binding, reader, &personal, &serving, tx, &mut personal_jobs, &mut personal_subscriptions).await?;
+                        continue;
+                    }
                     if agent_data::is_route(binding.as_ref()) {
                         let principal = binding.as_ref().and_then(|(principal, ..)| principal.as_ref());
                         let request = match crate::agent_data::admit(principal)
@@ -3598,11 +3649,8 @@ async fn serve_control<R: AsyncRead + Unpin>(
                 }
                 FrameType::Cancel => {
                     confirmations.cancel(&frame);
-                    if let Some(handle) = subscriptions.remove(&(
-                        frame.header.channel,
-                        frame.header.epoch,
-                        frame.header.corr,
-                    )) {
+                    let key = (frame.header.channel, frame.header.epoch, frame.header.corr);
+                    if let Some(handle) = subscriptions.remove(&key).or_else(|| personal_subscriptions.remove(&key)) {
                         let running = !handle.is_finished();
                         handle.abort();
                         // A cancelled stream keeps its correlation's flow-control slot,
@@ -3981,95 +4029,61 @@ pub(crate) fn event_request(
     }
 }
 
-/// The daemon's questions whose answer can take a while, and so never on the control loop.
-enum BlockingControl {
-    Health,
-    Review,
-}
-
-fn blocking_control(frame: &Frame) -> Option<BlockingControl> {
-    #[derive(serde::Deserialize)]
-    struct Op<'a> {
-        op: &'a str,
-    }
-    match serde_json::from_slice::<Op<'_>>(&frame.body).ok()?.op {
-        subc_protocol::config::CONFIG_REVIEW_OP => Some(BlockingControl::Review),
-        "health.check" => Some(BlockingControl::Health),
-        _ => None,
-    }
-}
-
-async fn control(frame: &Frame, health: &Arc<Health>) -> Result<Frame, Error> {
-    let mut body: serde_json::Value = serde_json::from_slice(&frame.body)?;
-    match body["op"].as_str() {
-        Some(config_gate::SCHEMA_OP) => {
-            return reply(frame, FrameType::Response, config_gate::schema_reply()?);
-        }
-        Some(subc_protocol::config::CONFIG_REVIEW_OP) => {
-            let request =
-                serde_json::from_value::<subc_protocol::config::ConfigReviewRequest>(body)
-                    .map_err(|_| "invalid config.review snapshots")?;
-            let response =
-                tokio::task::spawn_blocking(move || crate::settings::review::review(request))
-                    .await?;
-            return reply(frame, FrameType::Response, serde_json::to_value(response)?);
-        }
-        _ => {}
-    }
-    if body.get("op").and_then(|op| op.as_str()) == Some("route.bind") {
-        // The scope field is daemon-supplied caller metadata, retained by the dispatch router.
-        // Remove it before parsing the closed route-bind DTO so new metadata attributes from
-        // a newer daemon do not prevent an otherwise valid connection. A scope that can't be
-        // read at all refuses the bind: a route without one has more rights than a scoped one.
-        let scope = body.as_object_mut().and_then(|bind| bind.remove("scope"));
-        if let Some(scope) = scope.filter(|scope| !scope.is_null()) {
-            serde_json::from_value::<subc_protocol::scope::ScopeStamp>(scope)
-                .map_err(|_| "the route's scope can't be read")?;
-        }
-    }
-    let request: ModuleControlRequest = serde_json::from_value(body)?;
-    let response = match request {
-        ModuleControlRequest::RouteBind { .. } => ModuleControlResponse::RouteBindAck {},
-        ModuleControlRequest::HealthCheck {} => {
-            return reply(
-                frame,
-                FrameType::Response,
-                health_check::body(health.clone()).await?,
-            );
-        }
-    };
-    reply(frame, FrameType::Response, serde_json::to_value(response)?)
-}
-
 #[cfg(test)]
 mod runner_wire_tests {
     use super::*;
     use serde_json::json;
-
-    #[test]
-    fn session_hold_is_recognized_but_unserved_routes_get_the_unknown_method_reply() {
-        let frame = Frame::build(
-            FrameType::Request,
-            flags(),
-            7,
-            1,
-            1,
-            br#"{"method":"session.hold","params":{"on":true,"rev":1}}"#.to_vec(),
-        )
-        .unwrap();
-        let (method, params) = runner_operation(&frame).unwrap().unwrap();
-        assert_eq!(method, "session.hold");
-        assert_eq!(params, json!({"on":true,"rev":1}));
-        let rejected = unserved_runner_method(&frame, &method).unwrap();
-        let unknown = error(&frame, "invalid_request", unknown_method(&frame)).unwrap();
-        assert_eq!(rejected.body, unknown.body);
-    }
 
     async fn launch_for_wire_test(
         root: &std::path::Path,
         observe: impl FnOnce(&crate::runner::Runner, &tokio::sync::watch::Sender<Serving>)
             + Send
             + 'static,
+    ) -> (
+        tokio::task::JoinHandle<Result<(), Error>>,
+        TcpStream,
+        tokio::task::JoinHandle<()>,
+    ) {
+        launch_with_daemon_ops(root, observe, &[]).await
+    }
+
+    pub(super) async fn launch_with_daemon_ops(
+        root: &std::path::Path,
+        observe: impl FnOnce(&crate::runner::Runner, &tokio::sync::watch::Sender<Serving>)
+            + Send
+            + 'static,
+        ops: &[&str],
+    ) -> (
+        tokio::task::JoinHandle<Result<(), Error>>,
+        TcpStream,
+        tokio::task::JoinHandle<()>,
+    ) {
+        launch_with_daemon_caps(root, observe, ops, &[]).await
+    }
+
+    pub(super) async fn launch_with_daemon_caps(
+        root: &std::path::Path,
+        observe: impl FnOnce(&crate::runner::Runner, &tokio::sync::watch::Sender<Serving>)
+            + Send
+            + 'static,
+        ops: &[&str],
+        capabilities: &[&str],
+    ) -> (
+        tokio::task::JoinHandle<Result<(), Error>>,
+        TcpStream,
+        tokio::task::JoinHandle<()>,
+    ) {
+        launch_with_daemon_sdk(root, observe, ops, capabilities, None).await
+    }
+
+    pub(super) async fn launch_with_daemon_sdk(
+        root: &std::path::Path,
+        observe: impl FnOnce(&crate::runner::Runner, &tokio::sync::watch::Sender<Serving>)
+            + Send
+            + 'static,
+        ops: &[&str],
+        capabilities: &[&str],
+        extension: Option<crate::module_secrets::test_daemon::Extension>,
     ) -> (
         tokio::task::JoinHandle<Result<(), Error>>,
         TcpStream,
@@ -4125,8 +4139,8 @@ mod runner_wire_tests {
         let ack = ModuleHelloAckBody {
             resume_token: None,
             negotiated_ver: 2,
-            subc_ops: vec![],
-            subc_capabilities: vec![],
+            subc_ops: ops.iter().map(|op| (*op).to_owned()).collect(),
+            subc_capabilities: capabilities.iter().map(|name| (*name).to_owned()).collect(),
             machine_id: None,
             storage: Some(
                 serde_json::to_value(StorageDescriptor {
@@ -4160,8 +4174,8 @@ mod runner_wire_tests {
             loop {
                 tokio::select! {
                     accepted = listener.accept() => {
-                        clients.spawn(crate::module_secrets::test_daemon::serve(accepted.unwrap().0,
-                            key.clone(), daemon_id, version.into(), vault.clone()));
+                        clients.spawn(crate::module_secrets::test_daemon::serve_with(accepted.unwrap().0,
+                            key.clone(), daemon_id, version.into(), vault.clone(), extension.clone()));
                     }
                     _ = clients.join_next(), if !clients.is_empty() => {},
                 }
@@ -4437,8 +4451,9 @@ mod runner_wire_tests {
             (FrameType::Response, 0, 1)
         );
         assert!(matches!(
-            serde_json::from_slice::<ModuleControlResponse>(&ack.body).unwrap(),
-            ModuleControlResponse::RouteBindAck {}
+            serde_json::from_slice::<subc_protocol::session::ModuleControlResponse>(&ack.body)
+                .unwrap(),
+            subc_protocol::session::ModuleControlResponse::RouteBindAck {}
         ));
         let ping = Frame::build(FrameType::Ping, flags(), 0, 0, 2, vec![]).unwrap();
         write_frame(&mut client, &ping).await.unwrap();

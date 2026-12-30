@@ -119,6 +119,7 @@ impl Daemon {
             management,
             Default::default(),
             serving,
+            crate::personal::Access::default(),
             &signal.scopes.clone(),
             signal,
             false,
@@ -309,11 +310,18 @@ async fn refused_resume_takes_the_restart_row_without_another_attempt() {
 }
 
 /// Turning Settings protection on approves the settings that the module already runs with. The
-/// daemon hints at the approved view, and a view without an answer counts as refused.
+/// daemon hints at the approved view, and a view without an answer counts as refused. What
+/// applies while the module runs is taken from it.
 #[tokio::test]
 async fn a_hint_at_approved_settings_is_answered_and_the_process_goes_on() {
     // Hosts that never came up are no reason to refuse settings that are in use.
-    for (same, ready) in [(true, true), (true, false), (false, true)] {
+    for (same, ready, live) in [
+        (true, true, false),
+        (true, false, false),
+        (false, true, false),
+        (true, true, true),
+        (false, true, true),
+    ] {
         timeout(Duration::from_secs(10), async {
             let mut daemon = Daemon::new();
             daemon
@@ -343,7 +351,10 @@ async fn a_hint_at_approved_settings_is_answered_and_the_process_goes_on() {
                 if !same {
                     settings.carry_containment = !settings.carry_containment;
                 }
-                let settings = serde_json::to_value(settings).unwrap();
+                let mut settings = serde_json::to_value(settings).unwrap();
+                if live {
+                    settings["personal_apps"] = json!({"prof-1": {"guidance": false}});
+                }
                 let mut approved = ConfigView::new(
                     1,
                     settings,
@@ -359,6 +370,9 @@ async fn a_hint_at_approved_settings_is_answered_and_the_process_goes_on() {
                 assert_eq!((report.generation, report.attempt), (1, 3));
                 assert_eq!(report.result.is_ack(), same);
                 assert_eq!(report.reasons.is_empty(), same);
+                // A view that needs a new start is taken by that start as a whole.
+                let guidance = config.personal.guidance("prof-1", None).on;
+                assert_eq!(guidance, !(live && same));
                 let corr = applied.header.corr;
                 send(
                     &mut stream,
@@ -377,6 +391,56 @@ async fn a_hint_at_approved_settings_is_answered_and_the_process_goes_on() {
         .await
         .unwrap();
     }
+}
+
+/// Without Settings protection a view has no attempt and gets no answer, but it counts.
+#[tokio::test]
+async fn a_change_in_the_persons_file_reaches_the_running_module() {
+    let mut daemon = Daemon::new();
+    daemon
+        .ack
+        .subc_capabilities
+        .push(CONFIG_GATE_CAPABILITY.into());
+    let (serving, _) = watch::channel(Serving::Unavailable);
+    let (mut control, mut stream) = daemon.running(Default::default(), serving);
+    let config = LaunchConfig::resolve(Path::new(""), Default::default(), Default::default());
+    let daemon_side = async {
+        let hint = subc_protocol::config::ConfigChanged::new(0, vec![]);
+        send(&mut stream, FrameType::Push, 0, hint).await;
+        let declare = read_frame(&mut stream).await.unwrap().unwrap();
+        let corr = declare.header.corr;
+        send(
+            &mut stream,
+            FrameType::Response,
+            corr,
+            ConfigDeclareReply::new(),
+        )
+        .await;
+        let get = read_frame(&mut stream).await.unwrap().unwrap();
+        let mut settings = serde_json::to_value(&config.settings).unwrap();
+        settings["personal_apps"] = json!({"prof-1": {"background_extensions": ["npm:x"]}});
+        let view = ConfigView::new(
+            0,
+            settings,
+            Default::default(),
+            vec![],
+            ConfigStatus::Unstamped,
+        );
+        let reply = ConfigGetReply::new(Some(view), None);
+        send(&mut stream, FrameType::Response, get.header.corr, reply).await;
+        while config.personal.background_extensions("prof-1").is_empty() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        ping(&mut stream).await;
+    };
+    timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            _ = control.wait(Some((&config, true))) => panic!("the module ended"),
+            () = daemon_side => {}
+        }
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

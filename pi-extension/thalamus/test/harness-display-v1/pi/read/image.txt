@@ -1,0 +1,6 @@
+CALL
+read paint.png
+COLLAPSED
+[Pi result]
+EXPANDED
+[Pi result]

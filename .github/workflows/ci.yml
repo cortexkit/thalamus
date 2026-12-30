@@ -29,8 +29,8 @@ defaults:
 # Jobs are independent so a failure in one does not hide the results of the others.
 # Within each job, !cancelled() lets checks report failures independently once setup
 # has run. Timeouts must leave room for a cold build on a four-core runner.
-# On Windows, code and tests are only compiled here; the release workflow runs the tests
-# there. The tests that drive real OpenCode, Pi or Claude Code run separately.
+# On Windows the release workflow runs the full suite; the personal-app cases also run
+# here with native OpenCode and Pi. Other real-host tests run separately.
 jobs:
   lint:
     name: Rust lint (Ubuntu)
@@ -118,6 +118,40 @@ jobs:
       - name: Ignored unit tests have somewhere to run
         if: ${{ !cancelled() }}
         run: python3 probes/ignored_unit_tests.py
+
+  windows-personal:
+    name: Personal OpenCode and Pi (Windows)
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@1.100.1
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - uses: taiki-e/install-action@nextest
+
+      - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
+        with:
+          save-if: ${{ github.event_name == 'push' && github.ref_name == github.event.repository.default_branch }}
+
+      - name: Windows ownership, process discovery, and store identity
+        run: |
+          cargo test --locked -p thalamus-harness --lib windows_personal_
+          cargo test --locked -p thalamus-harness-module --features test-support --lib personal::
+          cargo test --locked -p thalamus-harness-module --features test-support --lib personal_double_open
+          node --test opencode2-plugin/thalamus/test/own-place.windows.test.ts pi-extension/thalamus/test/own-place.windows.test.ts
+
+      - name: Setup and chat on the pinned Windows apps
+        run: bash probes/opencode-windows/run-personal.sh "$RUNNER_TEMP/thalamus-personal"
 
   holder:
     name: Holder start-gap test (Ubuntu)

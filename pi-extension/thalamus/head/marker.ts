@@ -1,8 +1,7 @@
 import { within } from "../shim/deadline.ts";
-import type { HeadConnection } from "./connect.ts";
 import type { EntryReader } from "./step.ts";
 import type { BoundaryDraft, BoundaryResult, SessionEntry } from "../host.ts";
-import type { WindowState } from "../wire.ts";
+import type { MarkerAnswer, WindowState } from "../wire.ts";
 
 // Pi's own compaction marker at a compaction view's cut (`cortexkit-role-compaction`).
 // Pi is the only writer of its journal, so when the module asks for a marker (the
@@ -12,8 +11,9 @@ import type { WindowState } from "../wire.ts";
 // numbering checkpoint, and names the marker in `details.thalamus_marker`, which is how
 // the module recognises it in the journal. Pi makes no model call for it.
 //
-// Pi's own compactions (the person's `/compact`, or Pi's automatic one) are refused:
-// they would summarise history with Pi's model instead of the provider's view.
+// Pi's own compactions of a managed session (the person's `/compact`, or Pi's automatic
+// one) are refused: they would summarise history with Pi's model instead of the provider's
+// view. A chat in a person's own Pi has the same entry as their result (../own/chat.ts).
 
 const MARKER_DEADLINE_MS = 2000;
 export const MARKER_DETAIL = "thalamus_marker";
@@ -39,12 +39,21 @@ function pathAfter(manager: EntryReader, through: unknown) {
   return path.reverse();
 }
 
+// Where a marker stands on Pi's active path: the entries after its cut, and the first of
+// them that a request carries. Undefined when the cut isn't on the path.
+export function afterMarker(manager: EntryReader, marker: MarkerAnswer) {
+  const after = pathAfter(manager, marker.checkpoint?.through);
+  return after && { after, kept: after.find(counted)?.id };
+}
+
+export const markerDetails = (marker: MarkerAnswer) => ({ cortexkit_checkpoint: marker.checkpoint, [MARKER_DETAIL]: marker.id });
+
 // A turn boundary's event: the entries Pi will append there, which other extensions may
 // have added to already.
 export type BoundaryEvent = { entries?: BoundaryDraft[] } | undefined;
 
 export function createMarker({ connection, deadlineMs = MARKER_DEADLINE_MS, onError = () => {} }: {
-  connection: Pick<HeadConnection, "marker">;
+  connection: { marker(payload: Record<string, never>): Promise<MarkerAnswer> };
   deadlineMs?: number;
   onError?: (error: unknown) => void;
 }) {
@@ -73,13 +82,12 @@ export function createMarker({ connection, deadlineMs = MARKER_DEADLINE_MS, onEr
           pending = null;
           return undefined;
         }
-        const after = pathAfter(manager, marker.checkpoint?.through);
-        if (!after) return undefined;
-        if (after.some((entry) => entry.type === "compaction" && (entry.details as Record<string, unknown> | undefined)?.[MARKER_DETAIL] === id)) {
+        const place = afterMarker(manager, marker);
+        if (!place) return undefined;
+        if (place.after.some((entry) => entry.type === "compaction" && (entry.details as Record<string, unknown> | undefined)?.[MARKER_DETAIL] === id)) {
           pending = null;
           return undefined;
         }
-        const kept = after.find(counted);
         // Pi's compaction entry records the tokens it replaced; the provider's view, not
         // this entry, decides what is sent, so none are counted here.
         // Pi 1.5.0's draft type doesn't list `tokensBefore`; Pi's stored compaction
@@ -87,9 +95,9 @@ export function createMarker({ connection, deadlineMs = MARKER_DEADLINE_MS, onEr
         const draft: Extract<BoundaryDraft, { type: "compaction" }> & { tokensBefore: number } = {
           type: "compaction",
           summary: marker.summary,
-          firstKeptEntryId: kept?.id ?? null,
+          firstKeptEntryId: place.kept ?? null,
           tokensBefore: 0,
-          details: { cortexkit_checkpoint: marker.checkpoint, [MARKER_DETAIL]: id },
+          details: markerDetails(marker),
         };
         pending = null;
         return { entries: [...(event?.entries ?? []), draft] };

@@ -178,38 +178,55 @@ pub enum Change {
 }
 
 type Inbox = Mutex<Vec<(String, Change)>>;
-type Inboxes = Mutex<Vec<(Weak<Inbox>, Arc<tokio::sync::Notify>)>>;
+struct ProducerInbox {
+    store: Weak<cortexkit_store::SqliteStore>,
+    inbox: Weak<Inbox>,
+    wake: Arc<tokio::sync::Notify>,
+}
+type Inboxes = Mutex<Vec<ProducerInbox>>;
 
-/// Every running producer's inbox. Hosts call [`note`] without a handle to the producer;
-/// a producer ignores sessions it doesn't stream.
+/// A producer sees notes only from its own open store, even when other stores use the
+/// same session references.
 fn inboxes() -> &'static Inboxes {
     static INBOXES: OnceLock<Inboxes> = OnceLock::new();
     INBOXES.get_or_init(Default::default)
 }
 
-/// Tell every running producer that `session_ref`'s harness data changed. Cheap and never
-/// blocks: a turn path may call it.
-pub fn note(session_ref: &str, change: Change) {
+impl crate::runner::Runner {
+    /// Queue a change for the backup producer of this runner's store, if one is running.
+    pub fn note_agent_stream_change(&self, session_ref: &str, change: Change) {
+        note(self.db(), session_ref, change);
+    }
+}
+
+fn note(store: &cortexkit_store::SqliteStore, session_ref: &str, change: Change) {
     let mut inboxes = inboxes().lock().unwrap_or_else(|p| p.into_inner());
-    inboxes.retain(|(inbox, _)| inbox.strong_count() > 0);
-    for (inbox, wake) in inboxes.iter() {
-        if let Some(inbox) = inbox.upgrade() {
+    inboxes.retain(|producer| producer.inbox.strong_count() > 0);
+    for producer in inboxes.iter() {
+        if producer.store.as_ptr() != std::ptr::from_ref(store) {
+            continue;
+        }
+        if let Some(inbox) = producer.inbox.upgrade() {
             inbox
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .push((session_ref.to_owned(), change));
-            wake.notify_one();
+            producer.wake.notify_one();
         }
     }
 }
 
-pub(crate) fn subscribe() -> (Arc<Inbox>, Arc<tokio::sync::Notify>) {
+fn subscribe(store: &Arc<cortexkit_store::SqliteStore>) -> (Arc<Inbox>, Arc<tokio::sync::Notify>) {
     let inbox: Arc<Inbox> = Arc::default();
     let wake = Arc::new(tokio::sync::Notify::new());
     inboxes()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .push((Arc::downgrade(&inbox), wake.clone()));
+        .push(ProducerInbox {
+            store: Arc::downgrade(store),
+            inbox: Arc::downgrade(&inbox),
+            wake: wake.clone(),
+        });
     (inbox, wake)
 }
 

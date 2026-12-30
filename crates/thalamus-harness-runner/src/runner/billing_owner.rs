@@ -125,7 +125,10 @@ impl Runner {
         method: &str,
     ) -> Result<(), Refusal> {
         use cortexkit_role_llm_runner::ops;
-        if binding.stamp.is_some() || method == ops::ROLE_DESCRIBE {
+        if self.mode == super::RunnerMode::Personal
+            || binding.stamp.is_some()
+            || method == ops::ROLE_DESCRIBE
+        {
             return Ok(());
         }
         let reference = binding.session_ref()?;
@@ -180,7 +183,7 @@ impl Runner {
     /// Only the session owner's route can supply a replacement stamp. A sender's
     /// route can even name a different project and is never consulted here.
     pub(super) async fn check_billing_route(&self, binding: &Binding) -> Result<(), Refusal> {
-        if binding.stamp.is_none() {
+        if self.mode == super::RunnerMode::Personal || binding.stamp.is_none() {
             return Ok(());
         }
         let reference = binding.session_ref()?;

@@ -34,6 +34,16 @@ pub(super) async fn open_with_client<F>(
 where
     F: std::future::Future<Output = OpenedRoute>,
 {
+    open_mode(false, open).await
+}
+
+pub(super) async fn open_mode<F>(
+    personal: bool,
+    open: impl FnOnce(Arc<SubcProvider>) -> F,
+) -> (OpenedRoute, TcpStream, Value, tempfile::TempDir)
+where
+    F: std::future::Future<Output = OpenedRoute>,
+{
     let dir = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let info = ConnectionInfo {
@@ -103,10 +113,12 @@ where
         write_frame(&mut peer, &response).await.unwrap();
         (peer, body)
     };
-    let (opened, (peer, body)) = tokio::join!(
-        open(SubcProvider::with_upgrade(path, Default::default())),
-        daemon
-    );
+    let provider = if personal {
+        SubcProvider::personal(path, Default::default())
+    } else {
+        SubcProvider::with_upgrade(path, Default::default())
+    };
+    let (opened, (peer, body)) = tokio::join!(open(provider), daemon);
     (opened, peer, body, dir)
 }
 

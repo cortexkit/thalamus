@@ -15,7 +15,7 @@ pub(super) const ROWS_PAGE_BYTES: usize = 4 << 20;
 /// remain. `set` names the rows answered (their ids, digested), and a later page that
 /// names a different set is refused `rows_changed`: the view moved between pages, and the
 /// plugin reads the rows again from the first.
-pub(super) fn rows_page(rows: &[Row], texts: &[impl AsRef<str>], page: &Value) -> Value {
+pub(crate) fn rows_page(rows: &[Row], texts: &[impl AsRef<str>], page: &Value) -> Value {
     use sha2::{Digest, Sha256};
     let mut digest = Sha256::new();
     for row in rows {

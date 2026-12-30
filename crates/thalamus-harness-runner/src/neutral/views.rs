@@ -42,7 +42,7 @@ use std::sync::Arc;
 use crate::neutral::reply_text::PLAN_VERSION;
 use cortexkit_compaction_view::render::{check_carried, plan_view, plan_view_at};
 use cortexkit_compaction_view::rules::Floor;
-use cortexkit_role_compaction::read::Entry;
+use cortexkit_role_compaction::read::{Cursor, Entry};
 use cortexkit_role_compaction::rules::{ProviderRules, SignedParts};
 use cortexkit_role_compaction::view::{AppliedView, Edit, EditOp, InsertAt, View, ViewRefusal};
 use cortexkit_role_compaction::SealedThrough;
@@ -83,6 +83,14 @@ pub struct Views {
     /// The number before the first part of a chat imported from outside Thalamus.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub import_tag_floor: Option<u64>,
+    /// Proof for the first view of a personal fork only. Applying a view makes the two
+    /// chats independent even if a later undo drops that view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub personal_fork: Option<cortexkit_role_compaction::setup::ForkedFrom>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub personal_fork_consumed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub personal_copied_marker: bool,
     /// Set when a harness switch left the chat's closed messages in sealed files: the last
     /// of them. This session's own index starts at the number after it, and its first part
     /// takes the number after its `tag`, which [`Self::import_tag_floor`] repeats so that a
@@ -152,6 +160,25 @@ pub struct Views {
     /// renders the view whole, as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub render_fallback: Option<RenderFallback>,
+    /// Set while the host's requests start with a compaction of its own
+    /// ([`HostCompacted`]). A view applies only when its cut reaches behind that (compaction
+    /// contract M3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_compacted: Option<HostCompacted>,
+    /// Set while the person leaves compaction to the host (compaction contract S8): the
+    /// host sends its own requests, and the provider at most puts messages in front of them.
+    /// `true` when it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_to_host: Option<bool>,
+}
+
+/// A compaction that the host made by itself, without this runner.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HostCompacted {
+    /// The id of the host's message or entry that holds its summary.
+    pub marker: String,
+    /// The newest message that the summary replaces.
+    pub through: Cursor,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -745,6 +772,10 @@ impl Views {
         rules: &ProviderRules,
         floor: Floor<'_>,
     ) -> Result<(), Fit> {
+        match self.left_to_host {
+            Some(head) => only_puts_in_front(view, head).map_err(Fit::Refused)?,
+            None => self.reaches_host_compaction(view, entries, window)?,
+        }
         // `entries` don't hold the border's message, so a cut there is read as the window
         // it is: every message of the session's own.
         let border = cut_through(view)
@@ -758,6 +789,118 @@ impl Views {
             }
             fit => fit,
         }
+    }
+
+    /// Whether `view` reaches behind the host's own compaction. A cut that `entries` don't
+    /// hold is left to the check of the window itself.
+    fn reaches_host_compaction(
+        &self,
+        view: &View,
+        entries: &[Entry],
+        window: Option<&WindowBase>,
+    ) -> Result<(), Fit> {
+        let Some(compacted) = &self.host_compacted else {
+            return Ok(());
+        };
+        let cut = cut_through(view).map(|through| ordinal_of(entries, window, through));
+        match cut {
+            Some(Some(cut)) if cut >= compacted.through.ordinal => Ok(()),
+            Some(None) => Ok(()),
+            _ => Err(Fit::Refused(cut_before_host_compaction(compacted))),
+        }
+    }
+
+    /// The newest message that the host's own compaction replaces, while no view applies
+    /// because of it: what Setup and notices name.
+    pub fn waits_behind(&self) -> Option<&Cursor> {
+        self.host_compacted
+            .as_ref()
+            .filter(|_| self.left_to_host.is_none() && self.rendered().is_none())
+            .map(|compacted| &compacted.through)
+    }
+
+    /// The host's requests start with its own compaction from now on, or don't any more.
+    /// `reached` holds the cuts, among those of the views here, that lie behind it. The views
+    /// that don't are dropped, and their refusals returned for the next notice.
+    pub fn note_host_compaction(
+        &mut self,
+        now: Option<HostCompacted>,
+        reached: &[String],
+    ) -> Vec<(u64, ViewRefusal)> {
+        let before = std::mem::replace(&mut self.host_compacted, now);
+        let Some(compacted) = self.host_compacted.clone() else {
+            if before.is_some_and(|before| self.anchor == Some(before.through.mid)) {
+                self.anchor = None;
+            }
+            return Vec::new();
+        };
+        let mut refused = Vec::new();
+        if self.left_to_host.is_none() {
+            let short = |view: &View| cut_through(view).is_none_or(|cut| !reached.contains(cut));
+            if self.applied.as_ref().is_some_and(short) {
+                let version = self.take_applied().expect("checked above").version;
+                refused.push((version, cut_before_host_compaction(&compacted)));
+            }
+            if self.pending.as_ref().is_some_and(short) {
+                let version = self.pending.take().expect("checked above").version;
+                self.pending_by = None;
+                refused.push((version, cut_before_host_compaction(&compacted)));
+            }
+        }
+        if self.rendered().and_then(cut_through).is_none() {
+            self.base = None;
+            self.anchor = Some(compacted.through.mid);
+        }
+        refused
+    }
+
+    /// The provider answered Setup with who compacts the session from now on. Views made for
+    /// the other way are dropped. The refusal of one that the provider can't know about is
+    /// returned for the next notice.
+    pub fn leave_to_host(&mut self, left: Option<bool>) -> Option<(u64, ViewRefusal)> {
+        if self.left_to_host == left {
+            return None;
+        }
+        self.left_to_host = left;
+        self.pending = None;
+        self.pending_by = None;
+        let through = self
+            .host_compacted
+            .as_ref()
+            .map(|compacted| compacted.through.mid.clone())
+            .or_else(|| {
+                let written = self.marker.as_ref().filter(|marker| marker.written);
+                written.map(|marker| marker.through.clone())
+            });
+        // A view that only puts messages in front goes on where the host never compacted.
+        if left.is_none() && through.is_none() {
+            return None;
+        }
+        let applied = self.take_applied()?;
+        self.anchor = self.anchored(None);
+        self.base = None;
+        through.filter(|_| left.is_none()).map(|compacted_through| {
+            let refusal = ViewRefusal::CutBeforeHostCompaction { compacted_through };
+            (applied.version, refusal)
+        })
+    }
+
+    /// The messages that the provider puts in front of the host's own requests. A view that
+    /// waits applies now: there is no cut to check, and [`Self::accept`] checked its edits.
+    pub fn in_front(&mut self) -> Option<&View> {
+        if self.left_to_host != Some(true) {
+            return None;
+        }
+        if let Some(pending) = self.pending.take() {
+            self.applied = Some(pending);
+            self.consume_personal_fork();
+            self.applied_by = self.pending_by.take();
+            self.plan_version = Some(PLAN_VERSION);
+            self.render_epoch = Some(RENDER_EPOCH);
+            self.signed_parts = None;
+            self.render_fallback = None;
+        }
+        self.applied.as_ref()
     }
 
     /// Whether `view` keeps rule MV7 on a session moved here from another host: its cut
@@ -859,7 +1002,7 @@ impl Views {
         })
     }
 
-    pub(super) fn checkpoint_through(
+    pub(crate) fn checkpoint_through(
         &self,
         entries: &[Entry],
         through: &str,
@@ -1131,6 +1274,7 @@ impl Views {
         match fit {
             Ok(()) => {
                 self.applied = Some(pending);
+                self.consume_personal_fork();
                 self.applied_by = self.pending_by.take();
                 self.plan_version = Some(PLAN_VERSION);
                 self.signed_parts = Some(rules.signed_parts.clone());
@@ -1147,6 +1291,12 @@ impl Views {
                 self.pending_by = None;
                 Some((pending.version, refusal))
             }
+        }
+    }
+
+    fn consume_personal_fork(&mut self) {
+        if self.personal_fork.take().is_some() || self.personal_copied_marker {
+            self.personal_fork_consumed = true;
         }
     }
 }
@@ -1309,6 +1459,35 @@ pub const CUT_BEFORE_MOVE_REFUSAL: fn(&Moved) -> ViewRefusal = |moved| ViewRefus
 pub fn cut_before_border(border: &Border) -> ViewRefusal {
     ViewRefusal::CutBeforeMove {
         moved_through: border.mid.clone(),
+    }
+}
+
+/// The refusal of a view that has no cut, or an earlier one, than the newest message that the
+/// host's own compaction replaces (compaction contract M3, W6.5).
+pub fn cut_before_host_compaction(compacted: &HostCompacted) -> ViewRefusal {
+    ViewRefusal::CutBeforeHostCompaction {
+        compacted_through: compacted.through.mid.clone(),
+    }
+}
+
+/// While the host compacts by itself, a view may only put messages in front, and only when
+/// the provider said that it would (`head`; compaction contract S8).
+fn only_puts_in_front(view: &View, head: bool) -> Result<(), ViewRefusal> {
+    let other = view.edits.iter().position(|edit| {
+        !matches!(
+            edit.op,
+            EditOp::Insert {
+                at: InsertAt::Start,
+                ..
+            }
+        )
+    });
+    match other {
+        Some(index) => Err(ViewRefusal::UnsupportedEdit {
+            index: index as u64,
+        }),
+        None if !head => Err(ViewRefusal::UnsupportedEdit { index: 0 }),
+        None => Ok(()),
     }
 }
 

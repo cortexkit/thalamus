@@ -11,7 +11,8 @@ import type {
   ToolCallEvent,
   ToolResultPart,
 } from "../host.ts";
-import { DELIVERY_KEY, createClient, createThalamus, registryKey, restartTriggersOf, setupWith, toolResult } from "../index.ts";
+import { DELIVERY_KEY, createClient, createThalamus, registryKey, restartTriggersOf, setupWith } from "../index.ts";
+import { toolResult } from "../tools.ts";
 import type { RoutingAccessor } from "../routing.ts";
 import { installRouting } from "../routing.ts";
 import type { Held } from "../stitch.ts";

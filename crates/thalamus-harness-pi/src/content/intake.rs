@@ -143,6 +143,49 @@ impl Journal {
             .unwrap_or_default())
     }
 
+    /// The newest compaction entry on the path. Without one, the first look reads the whole
+    /// path; later ones only what is new.
+    pub fn intake_compaction(&mut self) -> Result<Option<Value>, Error> {
+        Ok(self
+            .intake(|journal, file| {
+                journal.walk(file, &|index| index.compaction.is_some())?;
+                let Some(offset) = journal.index.compaction else {
+                    return Ok(None);
+                };
+                journal.read_entry(file, offset).map(Some)
+            })?
+            .flatten())
+    }
+
+    /// The ids of up to `limit` entries before entry `id` on the path, newest first, without
+    /// the newest `skip` of them. `None` when `id` isn't on the path.
+    pub fn intake_before(
+        &mut self,
+        id: &str,
+        skip: usize,
+        limit: usize,
+    ) -> Result<Option<Vec<String>>, Error> {
+        Ok(self
+            .intake(|journal, file| {
+                journal.walk_until(file, Some(id))?;
+                let Some(&at) = journal.index.on_path.get(id) else {
+                    return Ok(None);
+                };
+                let before =
+                    |index: &Index| index.order.partition_point(|(offset, _)| *offset < at);
+                journal.walk(file, &|index| before(index) >= skip.saturating_add(limit))?;
+                let before = before(&journal.index);
+                let ids = journal.index.order.range(..before).rev();
+                Ok(Some(
+                    ids.skip(skip)
+                        .take(limit)
+                        .map(|(_, id)| id.to_string())
+                        .collect(),
+                ))
+            })?
+            .flatten())
+    }
+
     /// Read an edit target in the same snapshot as the path and its edits.
     pub fn intake_entry(&mut self, id: &str) -> Result<Option<Found>, Error> {
         Ok(self

@@ -54,6 +54,7 @@ pub mod export;
 mod forget_sessions;
 pub mod harness_move;
 pub mod import;
+pub mod person_store;
 pub mod restart_pause;
 pub mod shutdown_tools;
 // Fork answers on hosts that declare the llm-runner `fork_answer` capability.
@@ -2746,8 +2747,21 @@ impl RunRecord {
 
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RunnerMode {
+    Managed,
+    Personal,
+}
+
+mod personal_chat;
+#[cfg(test)]
+mod personal_isolation_tests;
+pub use personal_chat::{PersonalCatalog, PersonalChat, PersonalListing};
+mod personal_request;
+
 pub struct Runner {
     pub(crate) self_ref: std::sync::Weak<Runner>,
+    mode: RunnerMode,
     pub store: Store,
     ledger: crate::management::SharedLedger,
     /// Delivery receipts, read without holding `ledger` or the store's writer: a plain
@@ -3148,11 +3162,15 @@ impl SessionRecord {
         }
     }
 
-    /// The identity the session's tool and command routes bind with, to every module:
-    /// its harness and session id, as its compaction route binds
-    /// ([`crate::native_tools::tool_bind`]).
+    /// The session's default route identity and any names it keeps for individual providers.
     pub fn session_bind(&self) -> crate::native_tools::SessionBind {
-        crate::native_tools::SessionBind::new(&self.harness, &self.session)
+        let mut bind = crate::native_tools::SessionBind::new(&self.harness, &self.session);
+        if self.session.starts_with("own-") {
+            if let Some(providers) = self.frozen.get("provider_binds") {
+                bind.providers = serde_json::from_value(providers.clone()).unwrap_or_default();
+            }
+        }
+        bind
     }
 
     /// Whether this session's model replies are served cleaned of the tag notation the
@@ -3252,6 +3270,7 @@ impl Runner {
         daemon_upgrade: Arc<daemon_upgrade::Upgrade>,
         adapters: &'static dyn store::harness_content::ContentAdapters,
         move_hosts: Box<dyn move_hosts::MoveHosts>,
+        mode: RunnerMode,
     ) -> Result<Arc<Self>, Error> {
         #[cfg(all(feature = "runner-crash-hooks", debug_assertions))]
         crash_hook::arm_handoff();
@@ -3298,6 +3317,7 @@ impl Runner {
         let scopes = daemon_upgrade.scopes.clone();
         let runner = Arc::new_cyclic(|weak| Self {
             self_ref: weak.clone(),
+            mode,
             store: store.with_discovery_runner(weak.clone()),
             ledger,
             receipts,
@@ -3391,7 +3411,10 @@ impl Runner {
             host_parts: std::sync::atomic::AtomicBool::new(HOST_PARTS),
             server_fallback_display: std::sync::atomic::AtomicBool::new(SERVER_FALLBACK_DISPLAY),
             server_fallback_found: Default::default(),
-            resume_after_restart: std::sync::atomic::AtomicBool::new(restart::RESUME_AFTER_RESTART),
+            // A personal app isn't a held host that can resume a turn with the module.
+            resume_after_restart: std::sync::atomic::AtomicBool::new(
+                mode == RunnerMode::Managed && restart::RESUME_AFTER_RESTART,
+            ),
             restart_shutdown: std::sync::atomic::AtomicBool::new(false),
             restarting_with_hosts: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(test, feature = "test-seams"))]

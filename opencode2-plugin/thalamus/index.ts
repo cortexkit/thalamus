@@ -36,10 +36,11 @@ import type { Appended, Head, Held, Prepared, RenderedUnder } from "./stitch.ts"
 import type { Gathered, Recorder } from "./record.ts";
 import { compareWithPlan } from "./number.ts";
 import type { NumbersCompared } from "./number.ts";
-import { carriesRides, leavesOutHostNotes, placePlanNotes, RENDER_EPOCH_SECTION_SIGNS, renderWithPlan, trace, UNRECORDED_RENDER_EPOCH, withoutHostNotes, withoutMessages, withoutParts, withoutUnsignedReasoning, withRides, withRidesByCall } from "./render.ts";
+import { carriesRides, leavesOutHostNotes, newestId, placePlanNotes, renderWithPlan, trace, UNRECORDED_RENDER_EPOCH, withoutHostNotes, withoutMessages, withoutParts, withoutUnsignedReasoning, withRides, withRidesByCall } from "./render.ts";
 import type { Clean, FailedEdit, Message } from "./render.ts";
-import { conversionFor, restoreRow } from "./restore.ts";
-import type { Conversion } from "./restore.ts";
+import { conversionFor, restoreRow, restoredBelow } from "./restore.ts";
+import { createRowsBelow } from "./below.ts";
+import { libraryClean } from "./clean.ts";
 import { installRouting, keptTurnNotes, rememberAccountChoice, rememberCache, rememberTurnNotes, toolCallStarted } from "./routing.ts";
 import { installVaultOnce } from "./vault-accessor/index.ts";
 import { withLimits, withOutputCap } from "./limits.ts";
@@ -51,7 +52,6 @@ import type { ModelChanges } from "./model-change.ts";
 import { createSends } from "./sends.ts";
 import { added, inventory, limitsKey, measure, overLimits, requestBytes, withNotes } from "./media.ts";
 import type { MediaAnswer, MediaLimits, MediaSummary } from "./media.ts";
-import { load } from "./vendor/compaction-view/index.mjs";
 import type {
   ConfirmAnswer,
   ConfirmBody,
@@ -71,15 +71,9 @@ import type {
   SurfaceBody,
   ToolReply,
 } from "./wire.ts";
+import { completedToolResult, deadline, inputSchema, outcomeResult, REPLY_MARGIN_MS, TOOL_OUTCOME_UNKNOWN, TOOL_REQUEST_MS, toolResult } from "./tools.ts";
 
-// Only the module sees provider progress. Let it enforce silence and the
-// two-minute fallback; the plugin guards the longest possible wait (tool-provider §4.4).
-const UNDECLARED_CALL_MS = 24 * 60 * 60_000;
 const FORK_CALL_MS = 10 * 60_000;
-const REPLY_MARGIN_MS = 30_000;
-// Use the module's warning for a lost call outcome (LOST in
-// crates/thalamus-harness-module/src/head_tools/durable.rs).
-const TOOL_OUTCOME_UNKNOWN = "this call may have run; check its effects before repeating it";
 const ROUTE_MS = 10_000;
 const VIEW_ACK_MS = 200;
 // How long the plugin waits out a module outage. The plugin's link is the holder's listener,
@@ -128,10 +122,6 @@ function stateDirOf(env: NodeJS.ProcessEnv) {
   const state = env.XDG_STATE_HOME;
   return typeof state === "string" && isAbsolute(state) ? state : undefined;
 }
-// One tool request's wait. The module answers each `execute` or `wait` within its own
-// slice (under a minute), `pending` while the call still runs, so no request outlives
-// the runtime's own fetch limit (Bun gives up after 360 s) however long a call is held.
-const TOOL_REQUEST_MS = 120_000;
 // How long a model request waits for the module's step answer. The module may first
 // wait on its compaction provider's Setup answer (10 s) and then on a ride's answer
 // (15 s), each bounded by the module, and maps the session's transcript; giving up
@@ -259,11 +249,6 @@ const exchanges = new WeakMap<object, Exchange>();
 // The microseconds since `from`, a `performance.now()` reading.
 const microsSince = (from: number) => Math.round((performance.now() - from) * 1000);
 
-/** `rows`, kept below a summary marker, rebuilt as OpenCode would build them for `model`. */
-function restoredBelow(rows: readonly StoredRow[], model: SessionContext["model"], conversion: Conversion): Message[] {
-  return rows.flatMap((row) => restoreRow(row, model, "restored", conversion));
-}
-
 // The messages a render hands back to OpenCode: OpenCode's own message objects, copies of
 // them with parts replaced, and inserted text messages, all in the shapes OpenCode itself
 // builds. So OpenCode's own message type is asserted here rather than checked.
@@ -271,18 +256,6 @@ function asRequestMessages(messages: readonly Message[]): SessionContext["messag
   return messages as SessionContext["messages"];
 }
 
-// The id of the newest stored message a model request carries: OpenCode gives each message
-// built from a stored row that row's id, except a tool result (which follows its call's
-// message), an instruction update and an effort marker, so it is the last id listed.
-export function newestId(messages: readonly Message[] | undefined): string | undefined {
-  for (let at = (messages?.length ?? 0) - 1; at >= 0; at--) {
-    const id = messages![at]?.id;
-    if (typeof id === "string" && id) return id;
-  }
-  return undefined;
-}
-
-// The text of the hidden prompt the runner posts to restart a cut step (opencode2.rs).
 const RESTART_PROMPT = "[Thalamus resumes the interrupted turn]";
 
 // The ids of the hidden restart prompts a model request carries, oldest first. The runner
@@ -714,79 +687,6 @@ function toolReplyLost(error: unknown) {
   return isOutage(error) || (error instanceof Error && undecodableReplies.has(error));
 }
 
-function deadline(tool: PlanTool, args: unknown) {
-  const reply = tool.reply;
-  if (!reply || !Number.isSafeInteger(reply.max_ms)) return UNDECLARED_CALL_MS + REPLY_MARGIN_MS;
-  const max = reply.max_ms!;
-  const hold = reply.hold_argument;
-  if (!hold) return max + REPLY_MARGIN_MS;
-  const value = (args as Record<string, unknown> | undefined)?.[hold.name];
-  const ms = Number.isSafeInteger(value) && (value as number) >= 1 ? value as number : hold.default_ms;
-  return Math.min(ms + hold.grace_ms, max) + REPLY_MARGIN_MS;
-}
-
-// A tool result as OpenCode 2 takes it from a plugin tool, and one item of its content.
-type HostToolResult = Awaited<ReturnType<ToolContextExecute>>;
-type ToolContextExecute = Parameters<ToolEditor["add"]>[0]["execute"];
-type HostToolContent = Exclude<NonNullable<HostToolResult["content"]>, string>[number];
-
-// A provider's result in OpenCode 2's tool-result shape (`{content}`): text and files in
-// order. OpenCode 2's `output` field means structured output, so text goes in `content`.
-// `result` is whatever the provider answered (`native_tools::Outcome::Completed`), so
-// each shape is checked before it is used.
-// Keep the selection in sync with the runner's `tool_result::Content::of` byte count.
-export function toolResult(result: unknown): HostToolResult {
-  const given = result as { output?: unknown; content?: unknown } | null | undefined;
-  if (typeof result === "string") return { content: result };
-  if (typeof given?.output === "string") return { content: given.output };
-  if (Array.isArray(given?.content)) {
-    const content = (given.content as unknown[]).flatMap((item): HostToolContent[] => {
-      const part = item as { type?: unknown; text?: unknown; data?: unknown; mimeType?: unknown } | null | undefined;
-      if (part?.type === "text" && typeof part.text === "string") return [{ type: "text" as const, text: part.text }];
-      if (part?.type === "image" && typeof part.data === "string" && typeof part.mimeType === "string") {
-        return [{ type: "file" as const, uri: `data:${part.mimeType};base64,${part.data}`, mime: part.mimeType }];
-      }
-      return [];
-    });
-    // OpenCode stores the word `undefined` for an empty list, and the model reads that.
-    // For an empty text it sends its own words, "(no tool output)", to every provider.
-    return { content: content.length > 0 ? content : [{ type: "text", text: "" }] };
-  }
-  return { content: JSON.stringify(result) };
-}
-
-function completedToolResult(result: unknown): HostToolResult {
-  const given = result as { isError?: unknown; error?: unknown } | null | undefined;
-  const answer = toolResult(result);
-  if (given?.isError !== true && !(given?.error != null && typeof given.error === "object" && !Array.isArray(given.error))) return answer;
-  // OpenCode's plugin API marks a tool as failed on rejection. Its failed tool
-  // state has an error message, not the content and file fields of a success.
-  const content = answer.content;
-  throw new Error(typeof content === "string" ? content : content?.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n"));
-}
-
-function inputSchema(tool: PlanTool) {
-  const schema = tool.input_schema ?? { type: "object", properties: {} };
-  // Only catalog tools have a schema digest; leave caller-authored submit_result alone.
-  return typeof tool.schema_digest === "string" && schema.type === "object" && !Object.hasOwn(schema, "properties")
-    ? { ...schema, properties: {} }
-    : schema;
-}
-
-// The view library, loaded once, for cleaning a reply of the model's own tag notation.
-let library: ReturnType<typeof load> | undefined;
-async function libraryClean(): Promise<Clean> {
-  library ??= load();
-  const loaded = await library;
-  // The library's rule goes by plan version: 6 is the first that keeps a reply's own section signs.
-  return (text, epoch) => {
-    const plan_version = epoch >= RENDER_EPOCH_SECTION_SIGNS ? 6 : 5;
-    const answer = loaded.call("clean_reply_for_plan", { plan_version, text }) as { ok?: { text: string } } | undefined;
-    if (!answer?.ok) throw failure("thalamus_clean_failed");
-    return answer.ok.text;
-  };
-}
-
 export type ThalamusOptions = {
   call: ModuleCall;
   clean?: () => Promise<Clean>;
@@ -1034,18 +934,7 @@ export function createThalamus({
           if (session_id !== undefined) toolAnswered(session_id, call_id || undefined, reply);
           if (session_id !== undefined && reply?.run_over === true) runOver.add(session_id);
           if (reply?.accepted === false) throw failure(reply.reason ?? "tool_refused");
-          const outcome = reply?.result;
-          if (outcome?.outcome === "completed") return completedToolResult(outcome.result);
-          if (outcome?.outcome === "cancelled" && !context?.signal?.aborted) {
-            throw Object.assign(new Error("The call was cancelled before it finished, so it may have run partly or fully. Check its effects before repeating it."), outcome);
-          }
-          if (outcome?.outcome === "outcome_unknown" && outcome.code === "provider_route_closed") {
-            throw Object.assign(new Error("The connection to the tool provider closed during the call. Its outcome is unknown; check its effects before repeating it."), outcome);
-          }
-          if (outcome?.outcome === "provider_error" && outcome.code === "call_not_run") {
-            throw Object.assign(new Error(outcome.message), outcome);
-          }
-          throw failure(JSON.stringify(outcome ?? { outcome: "invalid_reply" }));
+          return outcomeResult(reply?.result, context?.signal?.aborted === true);
         } catch (error) {
           if (call_key !== undefined && posted && !settled && !context?.signal?.aborted && toolReplyLost(error)) {
             return toolResult(TOOL_OUTCOME_UNKNOWN);
@@ -1928,67 +1817,7 @@ export function createThalamus({
     return found;
   }
 
-  // The rows view `view` keeps below compaction marker `marker`, oldest first, and
-  // whether they came from this cache. A view keeps the session's history from its cut,
-  // the oldest message it keeps, and the module answers only the rows from that cut up to
-  // the marker. A later view that cuts earlier keeps rows an earlier answer left out, so
-  // the cache holds one answer per marker and view, and a new view reads again. The
-  // module sends each row as the JSON text OpenCode served it, and a row is parsed here
-  // from that text, so its objects keep OpenCode's own key order: a message rebuilt from
-  // it is the same bytes OpenCode built for that row before the marker. Only the sessions
-  // that rendered most lately keep their rows: these can hold large tool outputs, and the
-  // plugin lives as long as the shared server. A session dropped here reads its rows again
-  // at its next request.
-  const kept = new Map<string, { marker: string; view: number | undefined; rows: StoredRow[]; texts: string[] }>();
-  const KEPT_BELOW_SESSIONS = 64;
-  async function keptBelow(sessionID: string, marker: string, view: number | undefined) {
-    const cached = kept.get(sessionID);
-    if (cached?.marker === marker && cached.view === view) {
-      kept.delete(sessionID);
-      kept.set(sessionID, cached);
-      return { rows: cached.rows, texts: cached.texts, cached: true };
-    }
-    const texts = await rowTexts(sessionID, marker);
-    let rows: StoredRow[];
-    try {
-      rows = texts.map((text) => JSON.parse(text) as StoredRow);
-    } catch {
-      throw failure("thalamus_rows_unavailable");
-    }
-    kept.delete(sessionID);
-    kept.set(sessionID, { marker, view, rows, texts });
-    if (kept.size > KEPT_BELOW_SESSIONS) kept.delete(kept.keys().next().value!);
-    return { rows, texts, cached: false };
-  }
-
-  // The texts of the rows kept below `marker`, read a page at a time: one answer holding a
-  // large session's rows could pass what the module's link to OpenCode carries in one
-  // message. A page that answers `rows_changed` means the view moved between pages, so the
-  // rows are read again from the first.
-  async function rowTexts(sessionID: string, marker: string): Promise<string[]> {
-    for (let restart = 0; restart < 3; restart++) {
-      const texts: string[] = [];
-      let set: string | undefined;
-      for (;;) {
-        const page = set === undefined ? { from: texts.length } : { from: texts.length, set };
-        const answer = await call("/oc2/rows", { session_id: sessionID, marker, page });
-        if (answer?.refused === "rows_changed") break;
-        // The session changed while the module read the rows. Reading them again is harmless.
-        if (answer?.reason === "shim_unavailable" && restart < 2) {
-          await new Promise((resolve) => setTimeout(resolve, RETRY_MS));
-          break;
-        }
-        const part = answer?.row_texts;
-        if (!Array.isArray(part) || !part.every((text) => typeof text === "string")) throw failure("thalamus_rows_unavailable");
-        texts.push(...part);
-        set = typeof answer.set === "string" ? answer.set : undefined;
-        if (answer.next === undefined) return texts;
-        // Each page must move on, so a wrong answer can't keep the request waiting.
-        if (part.length === 0 || answer.next !== texts.length || set === undefined) throw failure("thalamus_rows_unavailable");
-      }
-    }
-    throw failure("thalamus_rows_unavailable");
-  }
+  const keptBelow = createRowsBelow((body) => call("/oc2/rows", body));
 
   // OpenCode writes a compaction marker only when the module asks it to (the module
   // places one at a view's cut). The module supplies the marker's text and the numbering

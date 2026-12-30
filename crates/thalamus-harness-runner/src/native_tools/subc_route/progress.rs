@@ -1,10 +1,8 @@
 //! Silence belongs to one request, never to the connection carrying it.
 
-use std::time::Duration;
+use super::SILENCE;
 use subc_client_rs::consumer::CallProgress;
 use tokio::time::{sleep_until, Instant};
-
-const SILENCE: Duration = Duration::from_millis(cortexkit_role_tool_provider::KEEPALIVE_SILENCE_MS);
 
 /// Drain bodies without inspecting or recording them. The client stamps even
 /// a frame that did not fit in the buffer, so consult its clock at expiry.

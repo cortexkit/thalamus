@@ -85,6 +85,7 @@ async fn setup_goes_out_as_the_contracts_op_and_reports_each_outcome() {
         detects_cache_expiry: false,
         detects_account_change: false,
         child_harness: None,
+        host_can_compact: false,
         signed_floor: None,
     };
     let setup_request = request(&session, None, None, 7);

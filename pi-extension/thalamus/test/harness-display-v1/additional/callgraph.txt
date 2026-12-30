@@ -1,0 +1,10 @@
+CALL
+callgraph callers note.ts greet
+COLLAPSED
+3 callers · 1 file group
+EXPANDED
+3 callers · 1 file group
+
+main.ts
+  ↳ main:14, 19
+  ↳ prepare:11 ~

@@ -178,7 +178,7 @@ pub(super) fn decode(
 /// newer catalog. The bind and scope keep the provider route on the head's session.
 #[derive(Clone, Debug)]
 pub struct FrozenCatalog {
-    pub(super) bind: subc_protocol::BindIdentity,
+    pub(super) bind: native_tools::SessionBind,
     pub(super) scope: SessionScope,
     /// Whether the whole text of a result that is cut may be saved.
     saves_outputs: bool,
@@ -256,7 +256,7 @@ impl FrozenCatalog {
             }
         }
         Some(Self {
-            bind: session.session_bind().identity,
+            bind: session.session_bind(),
             scope,
             saves_outputs: native_tools::saved_outputs::may_save(session),
             tools,
@@ -1152,15 +1152,16 @@ impl Runner {
             "name": name, "arguments": arguments, "tool_call_id": tool_call_id,
             "call_key": key, "schema_pin": tool.schema_pin, "fork_id": fork_id,
         });
+        let bind = catalog.bind.for_provider(&tool.provider).clone();
         let saving = catalog
             .saves_outputs
-            .then(|| self.saving_on(&catalog.bind, &key))
+            .then(|| self.saving_on(&bind, &key))
             .flatten();
         let call = Arc::new(Call {
             provider,
             route: CallRoute {
                 provider: tool.provider,
-                bind: catalog.bind.clone(),
+                bind,
                 scope: catalog.scope.clone(),
                 pre_tool: None,
             },

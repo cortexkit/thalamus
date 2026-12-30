@@ -1,0 +1,6 @@
+{
+  "tool": "ast_replace",
+  "args": {"lang":"typescript","pattern":"console.log($X)","rewrite":"log($X)"},
+  "reply": {"text":"Previewed one replacement in note.ts."},
+  "expected": {"details":{"dry_run":true,"total_replacements":1,"total_files":1,"files":[{"file":"note.ts","replacements":1,"diff":"--- note.ts\n+++ note.ts\n@@ -1 +1 @@\n-console.log(a)\n+log(a)"}]}}
+}

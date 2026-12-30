@@ -159,6 +159,9 @@ fn readable_format(name: &str) -> Option<u64> {
     if name == "payer/payer.db" {
         return Some(u64::from(crate::payer::store::schema_number()));
     }
+    if name == "personal/personal.db" {
+        return Some(crate::personal::STORE_NUMBER);
+    }
     if name == thalamus_harness_archive::SESSIONS_FORMAT_NAME {
         return Some(thalamus_harness_archive::SESSIONS_FORMAT);
     }

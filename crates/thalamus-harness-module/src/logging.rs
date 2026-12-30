@@ -354,6 +354,26 @@ impl Drop for StepPhases {
     }
 }
 
+/// One line for each request of a chat in a person's own app: how it went out (`app` as the
+/// app built it, `joined` to the last one, or rendered in `full`), whether the plugin did
+/// without the module's answer (`kept`), and the time it took and waited.
+pub(crate) fn own_step(session: &str, report: &serde_json::Value) {
+    let went = report["went"].as_str().unwrap_or("unknown");
+    let kept = report["kept"] == true;
+    let must = report["asked"]["must"].as_str().unwrap_or("none");
+    let view = Ms(report["view_version"].as_u64());
+    let elapsed = Ms(report["elapsed_ms"].as_f64().map(|ms| ms as u64));
+    let waited = Ms(report["wait_ms"].as_f64().map(|ms| ms as u64));
+    tracing::info!(target: "personal", session, went, kept, must, view = %view,
+        elapsed_ms = %elapsed, wait_ms = %waited, "request sent");
+    if report["differ"].is_object() {
+        tracing::warn!(target: "personal", session,
+            message_id = report["differ"]["mid"].as_str().unwrap_or_default(),
+            part = report["differ"]["part"].as_u64().unwrap_or_default(),
+            "the plugin numbers a part differently");
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     pub(crate) use thalamus_harness_runner::logging::tests::{fields, Lines};

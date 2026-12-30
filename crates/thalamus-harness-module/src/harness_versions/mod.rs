@@ -37,6 +37,25 @@ pub enum Harness {
 }
 
 impl Harness {
+    /// Own apps need the local plugin directory and a compatible personal-store layout.
+    pub(crate) fn personal_version_refusal(self, version: &str) -> Option<&'static str> {
+        let (floor, ceiling) = match self {
+            Self::OpenCode => ("2.6.7", "3.0.0"),
+            Self::Pi => (OLDEST_PI, "2.0.0"),
+            _ => return None,
+        };
+        let number = version.split('+').next()?;
+        let release = number.split('-').next()?;
+        match compare_versions(release, floor)? {
+            std::cmp::Ordering::Less => return Some("too_old"),
+            std::cmp::Ordering::Equal if number.contains('-') => return Some("too_old"),
+            _ => {}
+        }
+        compare_versions(release, ceiling)
+            .filter(|order| !order.is_lt())
+            .map(|_| "too_new")
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::ClaudeCode => "claude-code",

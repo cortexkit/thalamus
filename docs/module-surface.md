@@ -560,6 +560,7 @@ the file itself may be missing. The format-2 file has only these keys:
 | `opencode2.hosts.cache_policy` | Cache policy providers for the server. |
 | `opencode2.hosts.env` | Variables supplied by the deployment, such as auth plugin state folders. |
 | `model_facts.enabled` | Off by default, but always on for an OpenCode without an `opencode2` section. When `true`, use [catalog model facts](model-facts.md) for OpenCode 2 servers and hosted Pi processes. `opencode2.hosts.env.OPENCODE_MODELS_PATH` becomes the base file for rendering OpenCode's list. The [catalog's trust state](model-facts.md#trust) is checked with the switch off too. |
+| `personal_chats.enabled` | Off by default. When `true`, open a separate runner for chats in a person's own OpenCode 2 or Pi. Changing this setting requires a module restart. This setting does not install an extension or launch the person's app. |
 | `closed_history` | Old deployment files may still contain this section. The module ignores it. |
 | `pi.plugins` | Ordered list of absolute sign-in package folders for hosted heads and on-demand Pi. An empty list loads none; an omitted list uses the legacy Anthropic fallback (§3.2). |
 | `pi.hosted_heads.loader`, `pi.hosted_heads.node`, `pi.hosted_heads.pi` | The loader folder, Node binary's folder, and Pi entry point (executable on Unix, npm `cli.js` on Windows) for hosted heads (§3.2). |
@@ -567,6 +568,70 @@ the file itself may be missing. The format-2 file has only these keys:
 | `claude_code.executable`, `claude_code.version` | The Claude Code executable and version. Required in the `claude_code` section, which is optional. |
 | `claude_code.plugin` | Optional absolute path to the Claude Code plugin folder containing `hooks/hooks.json`. The module uses its bundled plugin if this key is omitted. If the named folder does not exist, the module uses the bundled plugin and names the missing folder in health. |
 | `antigravity.executable`, `antigravity.version`, `antigravity.enabled` | The Antigravity executable and version, required in the `antigravity` section, which is optional. `enabled` is off by default here: a section without `"enabled": true` keeps Antigravity off, also when a copy is on this computer. |
+
+The module always declares `scope-personal/v1` (it understands the daemon's personal scope
+stamp) and `peer-confined/v1` (the daemon can supply a direct caller's confinement as `yes`,
+`no` or `unknown`). These declarations do not tell whether personal chats are enabled. A
+route stamped by the daemon with the JSON boolean `personal: true` cannot access a managed
+chat. The first request on it is refused with `personal_chats_off` if the setting is off, or
+`personal_store_unavailable` if the personal store cannot open. Other routes still use the
+managed store unless they are an app connection. A request body cannot change which
+store its route uses.
+
+An unscoped management route with harness `opencode2` or `pi` and session
+`own-app-…` belongs to the app. It cannot call managed operations. The bind must
+say `confined: "no"` before the app can attach; a missing fact is not permission.
+The daemon must advertise `scope-personal/v1`. The installer can call
+`personal.ensure_profile` from a separate unscoped direct management route.
+
+| App operation | Effect |
+|---|---|
+| `personal.attach` | Validate the app's own store and return its profile ID and guidance skip marks. |
+| `personal.open` | Admit the chat, resolve its project when available, and return frozen guidance and any installed providers that did not answer. Reopening on the same connection reuses the result. |
+| `personal.closed` | Close the window's claim on the chat without ending it for another window or interrupting work in progress. |
+| `personal.changed` | Record an undo, or delete the chat's personal rows and saved view. |
+
+On a separate unscoped management route, only Magic Context can call
+`personal.chat_list` to list one OpenCode 2 or Pi chat before its app opens it in
+CortexKit. The list starts part numbering above `tag_floor`; the first app request
+uses the same index and numbers. With `parts_from`, earlier messages name their
+entry and message ID without listing parts. Pi messages also name their kind.
+Read the sealed file with `harness_move.list_page`. Passing the same source version,
+floor, and starting message returns `unchanged`; a fresh list replaces the old one.
+A failed read at the same floor keeps the old list. Changing the floor retires
+the old list when the index is reset, even if making the new list fails.
+The app's store is only read, and a chat can be listed without belonging to a project.
+A missing chat or a chat the app reported as deleted cannot be listed. Listing is
+not opening: the 30-day check for missing opened chats does not count listed-only chats.
+When the app opens a fork of a listed chat, the fork starts above the origin's
+floor unless the fork already has its own floor.
+
+Magic Context can call `personal.chat_list_drop` with up to 1,000 listed session IDs
+to discard their files and indexes. Unknown sessions count as dropped; a session
+already opened in its app is kept and reported as `already_open`.
+
+The module registers and ends personal scopes on its control connection. It syncs the
+open set on reconnect and ends unused scopes after 30 minutes. The app still owns
+its model requests; the personal exchange path is not yet served.
+
+Only `reserved:magic-context` can call the background work operations, on an
+unscoped management route. They use the sign-in of the person's own open OpenCode
+or Pi, not a managed chat's account. The module advertises them at startup and
+refuses them with `personal_chats_off` if personal chats are switched off.
+
+| Background operation | Effect |
+|---|---|
+| `personal.task_model` | Ask Routing which model to use for a personal chat. The app supplies its current inventory, with opaque sign-in IDs in place of credential names. Tasks that need tools are refused. |
+| `personal.task_run` | Queue a text-only question. The same task ID and content return the existing state rather than asking a model again. One question at a time can be pending in a conversation. |
+| `personal.task_result` | Read the state and answer of a task, optionally waiting up to 25 seconds for it to change. |
+| `personal.task_end` | Stop the conversation in the app and remove its results. An unknown conversation is already ended. |
+
+Each question names a chat. A chat's open window takes precedence over other
+windows of its profile; a closed chat can still use an attached window of that
+profile. If the app disconnects after taking a question, the module can recover
+the answer from that same process without re-sending the question. The module
+keeps results for at most a day and never stores the question text. Erasing a chat
+stops its pending work, discards the answer text, and reports `chat_deleted`.
 
 Unknown deployment keys are refused. The OpenCode 2 server runs with a private home,
 configuration and temporary folder, with project configuration and external skills
@@ -653,6 +718,8 @@ The store's folder, which the daemon's storage descriptor names; by default
 | Path | What it holds |
 |---|---|
 | `store.db` | The store, at the path the daemon's descriptor names. |
+| `personal/logs/` | Written by the plugins in a person's own apps, one file each (`opencode2.log`, `pi.log`): when and why CortexKit didn't take part in something. The app itself goes on without CortexKit and mostly shows nothing. No chat text; at most 256 KB each, and one older file. |
+| `personal/personal.db` | The separate personal-chat store. Created only when `personal_chats.enabled` is `true`. It is not in the backup catalogue and the restore commands do not install it. |
 | `store.high-water`, `removals/` | Restore detection and the removals journal; see [data model](data-model.md). |
 | `closed-history/` | The encrypted old messages of chats that changed their harness, copied after `store.db` into every backup, all but its `leases/`, which belong to this computer. `restore` and `restore-install --from-backup` place it together with the store. If `restore.json` names the entry but the folder is missing, `restore` warns on stderr and leaves the local `closed-history/` alone. A backup of an older version doesn't have it: the store is placed alone, and a chat whose sealed part is missing refuses those messages with `sealed_part_unreadable`. The key is in the vault and comes back with the vault's own backup. |
 | `closed-history-arriving/` | The sealed parts of chats that are moving here from another computer, in a folder for each move, until `agent_data.activate` puts them into `closed-history/`. A move that ends or is refused deletes its folder, and a start deletes the ones that no move owns. No backup holds it. |

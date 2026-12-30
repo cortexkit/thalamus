@@ -1,0 +1,10 @@
+CALL
+edit old.txt
+COLLAPSED
+1 shared
+ -2 older
+ +2 newer
+EXPANDED
+1 shared
+ -2 older
+ +2 newer

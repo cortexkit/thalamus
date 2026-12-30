@@ -8,13 +8,25 @@ use subc_protocol::{Flags, Frame, FrameType};
 use subc_transport::{authenticate_server, read_frame, write_frame};
 
 pub(crate) type State = Arc<Mutex<test_wire_fixture::Vault>>;
+pub(crate) type Extension = Arc<dyn Fn(&Frame, &Value) -> Option<Value> + Send + Sync>;
 
 pub(crate) async fn serve(
+    peer: tokio::net::TcpStream,
+    key: Vec<u8>,
+    daemon_id: [u8; 16],
+    version: String,
+    state: State,
+) {
+    serve_with(peer, key, daemon_id, version, state, None).await;
+}
+
+pub(crate) async fn serve_with(
     mut peer: tokio::net::TcpStream,
     key: Vec<u8>,
     daemon_id: [u8; 16],
     version: String,
     state: State,
+    extension: Option<Extension>,
 ) {
     authenticate_server(
         &mut peer,
@@ -30,10 +42,19 @@ pub(crate) async fn serve(
             continue;
         }
         let body: Value = serde_json::from_slice(&request.body).unwrap();
-        let response = if request.header.channel == 0 {
+        let response = if let Some(response) = extension
+            .as_ref()
+            .and_then(|extension| extension(&request, &body))
+        {
+            response
+        } else if request.header.channel == 0 {
             match body["op"].as_str().unwrap_or_default() {
                 "server.describe" => {
-                    json!({"op":"server.describe","protocol_ver":2,"subc_ops":["route.open"],"capabilities":[],"connected_clients":1})
+                    json!({"op":"server.describe","protocol_ver":2,"subc_ops":["route.open","catalog.watch","catalog.list"],"capabilities":[],"connected_clients":1})
+                }
+                "catalog.watch" => json!({"op":"catalog.watch","generation":1}),
+                "catalog.list" => {
+                    json!({"op":"catalog.list","generation":1,"subc_ops":[],"modules":[]})
                 }
                 "route.open" if body["target"]["module_id"] == "claustrum" => {
                     assert!(state.lock().unwrap().control(0, 0, &json!({"op":"route.bind","route_channel":7,"epoch":1,
@@ -54,8 +75,13 @@ pub(crate) async fn serve(
                 .unwrap()
                 .answer(request.header.channel, request.header.epoch, &body)
         };
+        let frame_type = if body["op"] == "catalog.watch" {
+            FrameType::StreamData
+        } else {
+            FrameType::Response
+        };
         let response = Frame::build(
-            FrameType::Response,
+            frame_type,
             Flags(0),
             request.header.channel,
             request.header.epoch,

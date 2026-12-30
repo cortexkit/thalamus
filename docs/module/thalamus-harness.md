@@ -84,6 +84,8 @@ Your own program stays yours. CortexKit's copy has its own settings, chats and s
 
 **Pi.** CortexKit needs the Pi that npm or Pi's own installer puts on your computer, and a Node.js that is new enough for it. The finished program from Pi's download page can't be used. If your Pi can't be used, `ck harness status` says why.
 
+**Chats you run yourself.** On macOS, Linux and Windows, Setup can connect CortexKit to OpenCode 2 or Pi you run outside Alfonso. It places its plugin and checks that the app loads it. CortexKit reads your chats from the app's own store without changing them. On Windows, the app's usual settings and chat folders are under your user profile, just as on macOS and Linux.
+
 ## After you sign in to Claude or Antigravity
 
 Signing in to CortexKit gives it your plan. It doesn't install the program that the plan runs in. So after your first sign-in:
@@ -108,7 +110,7 @@ Then send the message again. The chat goes on where it was.
 
 ## Settings
 
-In the Alfonso app: Settings, then Third-Party Harnesses. Every setting has a default that works, so you don't have to change anything. A change applies when Third-Party Harnesses restarts, which the CortexKit service does after you save it. If your computer asks you to approve changes to settings, the change waits for your approval.
+In the Alfonso app: Settings, then Third-Party Harnesses. Every setting has a default that works, so you don't have to change anything. A change applies when Third-Party Harnesses restarts, which the CortexKit service does after you save it. Changes under `/personal_apps` apply at once, without a restart. If your computer asks you to approve changes to settings, the change waits for your approval.
 
 **If you switch a program off**, an answer it is writing stops, and new messages to its chats are refused until you switch it on again. Your old chats stay. You can still read them, except those of OpenCode: they can be read again once OpenCode is switched on. If you delete a chat while its program is off, CortexKit deletes its own records and the chat's backup at once, and the program's copy of the chat as soon as you switch the program on again.
 
@@ -193,6 +195,34 @@ How many minutes Pi may finish its current work before CortexKit replaces it, fo
 ### `/pi/env`
 
 Extra environment variables for Pi, for example `{"TZ": "UTC"}`. Never put a password or key here; names that look like one are refused. Default: none.
+
+### `/personal_apps`
+
+Choices for CortexKit in your own OpenCode and Pi, outside Alfonso. Each entry stands for one of these apps with one folder of its settings, under the ID that CortexKit gave it. Setup writes the entries when it takes over the settings of the older plugins. Default: none, so every choice below has its own default.
+
+### `/personal_apps/guidance`
+
+Whether the model gets a short text about how to use Magic Context's memory. The tools stay in any case. Default: on.
+
+### `/personal_apps/guidance_skip_marks`
+
+Agents that shouldn't get that text: it's left out for every agent whose own text holds one of these marks. Default: `["<!-- magic-context: skip -->"]`.
+
+### `/personal_apps/background_extensions`
+
+Extensions that Pi loads when it works in the background, for example for summaries. Name the one that signs you in, if your sign-in comes from an extension. Only for Pi. Default: none.
+
+### `/personal_apps/projects`
+
+Other choices for a single project, by its project ID. What isn't set here is taken from the app's entry.
+
+### `/personal_apps/projects/guidance`
+
+The same as `/personal_apps/guidance`, for this project alone.
+
+### `/personal_apps/projects/guidance_skip_marks`
+
+The same as `/personal_apps/guidance_skip_marks`, for this project alone.
 
 ### `/carry_containment`
 

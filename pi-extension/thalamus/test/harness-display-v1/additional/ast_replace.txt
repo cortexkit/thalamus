@@ -1,0 +1,10 @@
+CALL
+ast replace typescript console.log($X) → log($X)
+COLLAPSED
+[dry run] 1 replacement 1 file
+EXPANDED
+[dry run] 1 replacement 1 file
+
+note.ts (1 replacement)
+-1 console.log(a)
++1 log(a)

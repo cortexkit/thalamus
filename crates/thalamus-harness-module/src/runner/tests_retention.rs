@@ -1354,6 +1354,7 @@ async fn the_daemon_runner_obeys_a_session_scoped_retention_clock_only_with_test
         BTreeMap::new(),
         None,
         Arc::default(),
+        crate::runner::RunnerMode::Managed,
     )
     .unwrap();
     let at_ms = crate::now().0;

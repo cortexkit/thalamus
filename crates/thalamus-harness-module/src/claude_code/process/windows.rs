@@ -98,21 +98,41 @@ impl Child {
     }
 
     pub async fn wait(&self) -> io::Result<ExitStatus> {
+        self.wait_inner(true).await
+    }
+
+    pub(crate) async fn wait_for_exit(&self) -> io::Result<ExitStatus> {
+        self.wait_inner(false).await
+    }
+
+    async fn wait_inner(&self, reap: bool) -> io::Result<ExitStatus> {
         loop {
             {
                 let mut child = self.0.lock().await;
                 let owned = child.as_ref().ok_or_else(|| {
-                    io::Error::other("Claude Code's exit status was already collected")
+                    io::Error::other("the host's exit status was already collected")
                 })?;
                 let status = owned.try_wait();
                 if !matches!(status, Ok(None)) {
                     // Closing the job also ends any descendants the leader left behind.
-                    child.take();
+                    if reap {
+                        child.take();
+                    }
                     return status.map(Option::unwrap);
                 }
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    pub(crate) async fn end_job(self) -> io::Result<()> {
+        tokio::task::spawn_blocking(move || {
+            if let Some(mut owned) = self.0.blocking_lock().take() {
+                owned.end_job()?;
+            }
+            Ok(())
+        })
+        .await?
     }
 }
 
@@ -120,7 +140,7 @@ pub(crate) fn spawn(
     executable: &Path,
     args: impl IntoIterator<Item = impl Into<OsString>>,
     working_dir: &Path,
-    environment: BTreeMap<String, String>,
+    environment: impl IntoIterator<Item = (impl Into<OsString>, impl Into<OsString>)>,
     record: impl FnOnce(&identity::ProcessIdentity) -> io::Result<()>,
 ) -> Result<(Child, ChildStdin, ChildStdout), identity::IdentityError> {
     let (stdin_read, stdin_write) = io::pipe()?;

@@ -248,6 +248,7 @@ pub(crate) trait UpgradeAssembly: Sized {
         hosts: BTreeMap<String, Arc<dyn Host>>,
         plans: Option<Arc<dyn crate::native_tools::Provider>>,
         upgrade: Arc<crate::runner::daemon_upgrade::Upgrade>,
+        mode: crate::runner::RunnerMode,
     ) -> Result<Arc<Self>, crate::Error>;
 }
 
@@ -259,6 +260,7 @@ impl UpgradeAssembly for crate::runner::Runner {
         hosts: BTreeMap<String, Arc<dyn Host>>,
         plans: Option<Arc<dyn crate::native_tools::Provider>>,
         upgrade: Arc<crate::runner::daemon_upgrade::Upgrade>,
+        mode: crate::runner::RunnerMode,
     ) -> Result<Arc<Self>, crate::Error> {
         let move_hosts = Box::new(move_hosts::Adapters::from_hosts(&hosts));
         Self::build(
@@ -271,6 +273,7 @@ impl UpgradeAssembly for crate::runner::Runner {
             upgrade,
             &ADAPTERS,
             move_hosts,
+            mode,
         )
     }
 }
@@ -309,6 +312,7 @@ impl RunnerAssembly for crate::runner::Runner {
             Default::default(),
             &ADAPTERS,
             move_hosts,
+            crate::runner::RunnerMode::Managed,
         )?;
         // The module itself starts with `with_upgrade`. Many chats of the tests, which assemble
         // their runner here, have a made-up folder.

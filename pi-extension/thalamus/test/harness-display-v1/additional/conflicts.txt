@@ -1,0 +1,13 @@
+CALL
+conflicts
+COLLAPSED
+1 conflicted file · 1 region
+EXPANDED
+1 conflicted file · 1 region
+
+note.txt:3
+  <<<<<<< HEAD
+  orange
+  =======
+  blue
+  >>>>>>> other

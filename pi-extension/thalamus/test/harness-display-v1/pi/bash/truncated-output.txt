@@ -1,0 +1,12 @@
+CALL
+bash printf hello
+COLLAPSED
+exit 0: … remaining [REDACTED]
+EXPANDED
+… remaining [REDACTED]
+
+ exit 0
+
+ 3ms
+
+ (output truncated)

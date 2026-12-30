@@ -22,4 +22,5 @@ THALAMUS_TEST_ROUTING_FINAL_REFUSALS|Routing final-refusal capability switch
 THALAMUS_TEST_ROUTING_TRACE|Routing account question and answer recorder
 THALAMUS_TEST_BUDGET_TRACE|Budget question and answer recorder
 THALAMUS_TEST_CLAUDE_ROUTING_UPSTREAM|Claude Code loopback transport with fixture vault
+THALAMUS_TEST_PEER_UNCONFINED|Personal app trial on a server where every process looks sandboxed
 THALAMUS_TEST_ANTIGRAVITY_SYNTHETIC_ACCOUNT|Antigravity loopback transport without a sign-in

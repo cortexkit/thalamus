@@ -1,0 +1,6 @@
+{
+  "tool": "callgraph",
+  "args": {"op":"callers","path":"note.ts","symbol":"greet"},
+  "reply": {"text":"Three calls in one file."},
+  "expected": {"details":{"total_callers":3,"callers":[{"file":"main.ts","callers":[{"symbol":"main","line":14},{"symbol":"main","line":19},{"symbol":"prepare","line":11,"resolved_by":"name_match"}]}]}}
+}

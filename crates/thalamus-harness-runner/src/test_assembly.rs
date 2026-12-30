@@ -360,6 +360,7 @@ impl RunnerAssembly for Runner {
             upgrade,
             adapters,
             move_hosts,
+            crate::runner::RunnerMode::Managed,
         )
     }
 }
@@ -384,6 +385,7 @@ pub(crate) fn build_test_runner(
         Default::default(),
         adapters,
         move_hosts.unwrap_or(standard_moves),
+        crate::runner::RunnerMode::Managed,
     )?;
     // Many of the tests' chats have a made-up folder.
     runner.look_for_folders(|_| false);

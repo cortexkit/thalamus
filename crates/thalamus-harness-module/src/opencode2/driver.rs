@@ -1246,12 +1246,12 @@ impl Driver {
         // The session's agent stream, if it has one, follows what this pass handed over:
         // a note never blocks, and the stream is written by its own task.
         if removed || retaken {
-            crate::agent_streams::note(&reference, crate::agent_streams::Change::Removed);
+            runner.note_agent_stream_change(&reference, crate::agent_streams::Change::Removed);
         }
         if removed || retaken || !unchanged {
-            crate::agent_streams::note(&reference, crate::agent_streams::Change::Finished);
+            runner.note_agent_stream_change(&reference, crate::agent_streams::Change::Finished);
             if activity == Activity::Idle {
-                crate::agent_streams::note(&reference, crate::agent_streams::Change::RunEnded);
+                runner.note_agent_stream_change(&reference, crate::agent_streams::Change::RunEnded);
             }
         }
         Ok(Pass::done(
