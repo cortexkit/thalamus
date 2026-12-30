@@ -516,6 +516,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_hosted::tests::real::on_demand_restart::real_pi_plan_pause_resumes_the_request_after_a_tool",
     # After a turn that called a plan tool, the old instance lets its store go at once.
     "thalamus-harness-module pi_hosted::tests::real::on_demand_restart::real_pi_session_tool_turn_survives_module_restart",
+    "thalamus-harness-module pi_hosted::tests::real::on_demand_restart::real_pi_session_survives_a_module_restart_during_a_tool_call",
     "thalamus-harness-module pi_hosted::tests::real::on_demand_restart::real_pi_session_roots_and_payer_rows_survive_reattach",
     "thalamus-harness-module pi_hosted::tests::real::on_demand::real_pi_send_started_call_joins_its_journal_dispatch",
     "thalamus-harness-module pi_hosted::tests::real::on_demand::real_pi_runs_a_tool_with_a_dot_in_its_name",
@@ -1763,7 +1764,6 @@ TEST_SUPPORT_ONLY = {
     # A picture that a tool read, listed under its call on each host.
     "thalamus-harness-module pi_hosted::tests::real::read_tool::real_pi_read_png_tool_media_refs",
     "thalamus-harness-module pi_hosted::tests::real::read_tool::real_pi_hands_on_the_webp_of_a_tool_as_it_is",
-    "thalamus-harness-module pi_hosted::tests::real::on_demand_restart::real_pi_session_survives_a_module_restart_during_a_tool_call",
     "thalamus-harness-module runner::tests_opencode2_real::read_tool::real_opencode2_read_png_tool_media_refs",
     "thalamus-harness-module runner::tests_opencode2_real::read_tool::real_opencode2_hands_on_the_webp_of_a_tool_as_it_is",
     "thalamus-harness-module runner::tests_claude_code_real::read_tool::real_claude_code_read_png_tool_media_refs",
