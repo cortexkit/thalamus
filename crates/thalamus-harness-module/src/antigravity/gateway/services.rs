@@ -119,14 +119,20 @@ pub trait Vault: Send + Sync {
 
 #[async_trait]
 pub trait SpendGate: Send + Sync {
-    /// Check the planner request immediately before sending. On success, return the
-    /// verified admission id for the spend hold, if there is one.
+    /// Check the planner request immediately before sending. A new account takes the
+    /// same request once its credential is loaded.
     async fn check(
         &self,
         session: &Session,
         contents_digest: &str,
         account: &Account,
-    ) -> Result<Option<String>, Refusal>;
+    ) -> Result<SpendClearance, Refusal>;
+}
+
+#[derive(Default)]
+pub struct SpendClearance {
+    pub admission_id: Option<String>,
+    pub account: Option<Account>,
 }
 
 /// The code a request is refused with when the model catalog its run started with is no

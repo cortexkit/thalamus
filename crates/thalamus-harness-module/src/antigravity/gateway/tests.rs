@@ -53,6 +53,7 @@ struct Services {
     vault_reports: Mutex<Vec<(u64, VaultReport)>>,
     spend_checks: Mutex<Vec<(String, String, String)>>,
     spend_refusal: AtomicBool,
+    spend_switch: Mutex<Option<Account>>,
     /// What requests go out on instead of the registered model.
     model: Mutex<Option<StepModel>>,
     /// The error codes that the newly picked model was given up with, or none.
@@ -225,7 +226,7 @@ impl SpendGate for Services {
         session: &Session,
         digest: &str,
         account: &Account,
-    ) -> Result<Option<String>, Refusal> {
+    ) -> Result<super::services::SpendClearance, Refusal> {
         self.spend_checks.lock().unwrap().push((
             session.run.run_id.clone(),
             digest.into(),
@@ -238,7 +239,16 @@ impl SpendGate for Services {
                 "the run is paused at its spending limit",
             ));
         }
-        Ok(Some("verified-spend-admission".into()))
+        if let Some(account) = self.spend_switch.lock().unwrap().take() {
+            return Ok(super::services::SpendClearance {
+                admission_id: Some("admission-new".into()),
+                account: Some(account),
+            });
+        }
+        Ok(super::services::SpendClearance {
+            admission_id: Some("verified-spend-admission".into()),
+            account: None,
+        })
     }
 }
 
@@ -1593,6 +1603,30 @@ async fn render_sees_all_classes_and_a_spend_pause_stops_only_planner_attempts()
     assert!(rows
         .iter()
         .all(|row| row.admission_id.as_deref() == Some("run-spend-admission")));
+}
+
+#[tokio::test]
+async fn spending_key_antigravity_loads_the_new_receipt_and_sends_once() {
+    let fixture = Fixture::new(vec![success()], IdentityRender).await;
+    let next = Account {
+        account_id: "account-new".into(),
+        credential_id: "credential-new".into(),
+        paid_credits: false,
+    };
+    *fixture.services.spend_switch.lock().unwrap() = Some(next.clone());
+    assert_eq!(fixture.generate(planner()).await.0, StatusCode::OK);
+    assert_eq!(fixture.upstream.seen.lock().unwrap().len(), 1);
+    assert_eq!(
+        fixture.services.spend_checks.lock().unwrap()[0].2,
+        "credential-1"
+    );
+    let reads = fixture.services.reads.lock().unwrap();
+    assert_eq!(reads.len(), 2);
+    assert_eq!(reads[1], (next, ReceiptRead::Current));
+    let rows = fixture.services.rows.lock().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].auth_selection, "credential-new");
+    assert_eq!(rows[0].admission_id.as_deref(), Some("admission-new"));
 }
 
 /// A run whose model catalog is withdrawn sends nothing more: not its first request, and

@@ -65,7 +65,7 @@ lists above and to Antigravity's lists below:
 | Additional operation | `session.hold` |
 | Additional capabilities | `wait_for_account`, `session_hold`, `on_spend_limit`, `turn_end_stamp` |
 | Since 0.1.5 | `mid_run_model` with the operation `session.model_change_costs`, `spend_check_wait`, `spending_unsettled`, `follows_folder` |
-| Since 0.1.6 | `selected_turn` |
+| Since 0.1.6 | `selected_turn`, `other_key_at_limit` |
 | Spending groups on Claude Code and Antigravity | `decision_accounts_only` |
 
 Every host's description also carries a `harness_move` member (llm-runner §9.29). It
@@ -1567,6 +1567,23 @@ An older auth plugin that doesn't ask to receive refusals can't stop a request t
 A pay-per-use account can come with a budget hold when the person set a spending limit.
 Routing returns the hold with its chosen account. Thalamus stores the hold on the run
 with the `admission_id` of the routing answer that carried it.
+
+When Thalamus and Routing both support switching keys at a spending limit, a step can
+go on with another paid key from the same provider. This happens only when the first
+key hit its own limit. The new key must pass the spending check for the whole step.
+The model stays the same, finished tools do not run again, and each step is billed to
+the key that sent it. This option is off by default.
+Antigravity uses a Google subscription sign-in, not an API key, so it has no key
+to switch to.
+
+Thalamus does not look for another key if the account was fixed for the run, the run
+must not cost anything extra, or an approval is already open. It does not switch keys
+for side questions or for requests that only keep a cache warm. If there is no key
+with room or a shared limit stops the search, Thalamus makes one more spending check
+on the current key. This last check can ask you for approval. With
+`on_spend_limit: "refuse"` Thalamus ends the run instead. If an answer is lost,
+Thalamus repeats the same question; it does not treat the missing answer as permission
+to spend.
 
 When Thalamus asks for a spending decision, it names the agent and project from
 the session's own scope, where present. A worker names the agent it works for.

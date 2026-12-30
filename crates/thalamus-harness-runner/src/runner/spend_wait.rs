@@ -270,6 +270,21 @@ pub(super) fn jitter(key: &str) -> u64 {
 }
 
 impl Runner {
+    pub(super) fn describe_spending_groups(&self, description: &mut Value) {
+        use cortexkit_role_llm_runner::capabilities;
+        if let Some(groups) = description["capabilities"].as_array_mut() {
+            if self.takes_spending_unsettled() {
+                groups.extend([
+                    capabilities::SPEND_CHECK_WAIT.into(),
+                    capabilities::SPENDING_UNSETTLED.into(),
+                ]);
+            }
+            if self.takes_other_key_at_limit() {
+                groups.push(capabilities::OTHER_KEY_AT_LIMIT.into());
+            }
+        }
+    }
+
     pub(super) async fn budget_before_routing(
         &self,
         relay: &crate::routing::Relay,

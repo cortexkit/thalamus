@@ -150,6 +150,25 @@ impl Question {
         self.unresolved.repeat_after_ms = None;
     }
 
+    /// Record the release obligation before placing a provisional admission. If the
+    /// runner dies before it reads the answer, a later stop still knows what to give back.
+    pub(super) fn remember_before_send(&self) -> Result<bool, crate::Error> {
+        let relay = &self.relay;
+        let _order = relay.order();
+        Ok(relay.outbox.store().with_conn_fenced(|tx| {
+            let Some((false, mut questions)) = read_summary(tx, &self.run, false)? else {
+                return Ok(false);
+            };
+            let question = questions.entry(self.id.clone()).or_default();
+            question.module.clone_from(&self.unresolved.module);
+            question.repeat_after_ms = question
+                .repeat_after_ms
+                .max(self.unresolved.repeat_after_ms);
+            write_questions(tx, &self.run, &questions)?;
+            Ok(true)
+        })?)
+    }
+
     pub(super) async fn finish(mut self, remember: bool, unanswered: bool) {
         let _ = tokio::task::spawn_blocking(move || self.settle(remember, unanswered, false)).await;
     }
@@ -474,6 +493,52 @@ impl Relay {
     }
 }
 
+pub(in crate::routing) fn store_after_budget_release(
+    tx: &Connection,
+    module: &str,
+    run: &str,
+    admission: &str,
+    hold: Option<&super::PlacedHold>,
+    now: u64,
+) -> rusqlite::Result<usize> {
+    let question = Unresolved {
+        module: module.to_owned(),
+        repeat_after_ms: None,
+    };
+    let inserted = insert(tx, run, admission, &question, now, None)?;
+    if let Some(hold) = hold {
+        tx.execute(
+            "UPDATE harness_runner_routing_outbox SET
+                params=json_set(params,'$.after_budget_hold',?2,'$.budget_owner',?3)
+             WHERE event_id=?1",
+            params![format!("{admission}:{KIND}"), hold.hold_id, hold.owner()],
+        )?;
+    }
+    Ok(inserted)
+}
+
+pub(in crate::routing) fn wait_for_budget_verdict(
+    tx: &Connection,
+    admission: &str,
+    until: u64,
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "UPDATE harness_runner_routing_outbox SET
+         params=json_set(params,'$.after_budget_verdict_ms',?2)
+         WHERE event_id=?1",
+        params![format!("{admission}:{KIND}"), until as i64],
+    )?;
+    Ok(())
+}
+
+impl Relay {
+    /// A terminal run queues its provisional release in the run write, outside the
+    /// ordinary outbox push. Let the reader look past its in-memory queue for that row.
+    pub(crate) fn wake_provisional_releases(&self) {
+        let _ = self.outbox.commit_external(|| Ok(((), 1)));
+    }
+}
+
 /// A retired chat erases its runs rather than storing terminal run records. Move
 /// its questions into the outbox before the tombstone fences the run rows.
 pub(crate) struct Retirement {
@@ -641,6 +706,27 @@ pub(super) async fn deliver(
             if let Some(due) = outbox.earlier_reply_retry(&waiting)? {
                 outbox.defer_release(&waiting, due.saturating_add(1), false)?;
                 return Ok(false);
+            }
+            if let Some(until) = waiting.observation.params["after_budget_verdict_ms"].as_u64() {
+                if until > outbox.now_ms() {
+                    outbox.defer_release(&waiting, until, false)?;
+                    return Ok(false);
+                }
+            }
+            if let Some(hold) = waiting.observation.params["after_budget_hold"].as_str() {
+                let owner = waiting.observation.params["budget_owner"].as_str();
+                let owed = outbox.store().with_read(|conn| {
+                    conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM harness_runner_budget_release WHERE
+                          hold_id=?1 AND COALESCE(owner,?3)=?2)",
+                        params![hold, owner, super::LEGACY_BUDGET_OWNER],
+                        |row| row.get::<_, bool>(0),
+                    )
+                })?;
+                if owed {
+                    outbox.defer_release(&waiting, outbox.now_ms().saturating_add(100), false)?;
+                    return Ok(false);
+                }
             }
             Ok(true)
         })

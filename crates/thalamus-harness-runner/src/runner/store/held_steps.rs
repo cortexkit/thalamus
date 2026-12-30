@@ -73,8 +73,15 @@ impl Tx<'_> {
         let admission_id: Option<String> = self
             .tx
             .prepare_cached(
-                "SELECT json_extract(summary, '$.budget_hold.admission_id')
-                 FROM harness_runner_run WHERE session_ref=?1 AND run_id=?2",
+                "WITH next(number) AS (
+                     SELECT 1+COALESCE(MAX(step_number),0) FROM harness_runner_held_step
+                     WHERE session_ref=?1 AND run_id=?2
+                 )
+                 SELECT COALESCE(
+                     (SELECT h.value FROM json_each(json_extract(summary,'$.spend_checks.key_retirements')) h
+                      WHERE CAST(h.key AS INTEGER) > next.number ORDER BY CAST(h.key AS INTEGER) LIMIT 1),
+                     json_extract(summary,'$.budget_hold.admission_id'))
+                 FROM harness_runner_run, next WHERE session_ref=?1 AND run_id=?2",
             )?
             .query_row(params![self.session_ref, step.run_id], |row| row.get(0))
             .optional()?

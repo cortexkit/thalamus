@@ -62,11 +62,6 @@ const GROUPS_NOT_DECLARED: &[(&str, &str, &str)] = &[
         "the host's sign-in plugin can send on its own login without a routing answer",
     ),
     (
-        capabilities::OTHER_KEY_AT_LIMIT,
-        "OPCA",
-        "not built: at one key's own spending limit the run waits, though another key has room",
-    ),
-    (
         "adopt_import",
         "OPCA",
         "harness.host_start gives an imported chat its plan at the end of the import",
@@ -165,6 +160,7 @@ async fn each_part_of_the_contract_is_served_or_has_a_reason() {
         runner.set_plan_waits(true);
         runner.set_mid_run_model(true);
         runner.set_selected_turn(true);
+        runner.set_other_key_at_limit(true);
         runner.set_session_holds(true);
         runner.set_spend_limit_refusals(true);
         runner.set_turn_end_stamps(true);

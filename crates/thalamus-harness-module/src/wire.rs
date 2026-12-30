@@ -805,6 +805,7 @@ pub(crate) fn open_runner(
     runner.set_turn_end_stamps(true);
     runner.set_mid_run_model(true);
     runner.set_selected_turn(true);
+    runner.set_other_key_at_limit(true);
     runner.set_follows_folder(true);
     runner.set_package_source(Arc::new(
         crate::runner::harness_move::package_route::Daemon::new(
@@ -3300,6 +3301,7 @@ async fn serve_control<R: AsyncRead + Unpin>(
                                 stamp: stamp.clone(),
                                 role_versions: None,
                                 neutral_roles: false,
+                                spend_keys_exhausted: false,
                             })
                         });
                         let route = match crate::runner::harness_move::admit(operation, principal, scoped, move_binding.as_ref()) {
@@ -3367,6 +3369,7 @@ async fn serve_control<R: AsyncRead + Unpin>(
                                 stamp: stamp.clone(),
                                 role_versions: None,
                                 neutral_roles: false,
+                                spend_keys_exhausted: false,
                             })
                         });
                         let (runner, egress) = (serving.clone(), tx.clone());
@@ -3585,6 +3588,7 @@ async fn serve_control<R: AsyncRead + Unpin>(
                             stamp: binding.as_ref().and_then(|(_, _, stamp, _)| stamp.clone()),
                             role_versions: reader.and_then(|r| r.role_versions.clone()),
                             neutral_roles: reader.is_some_and(|r| r.neutral_roles),
+                            spend_keys_exhausted: reader.is_some_and(|r| r.spend_keys_exhausted),
                         };
                         let egress = tx.clone();
                         let waited = serving.clone();

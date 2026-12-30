@@ -1882,6 +1882,7 @@ pub fn binding_as(module: &str) -> Binding {
         )),
         role_versions: None,
         neutral_roles: false,
+        spend_keys_exhausted: false,
     };
     binding.set_folder("/tmp/project");
     binding

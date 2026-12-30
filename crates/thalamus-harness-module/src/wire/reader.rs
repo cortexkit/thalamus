@@ -51,6 +51,7 @@ pub(super) struct Reader {
     pub app: bool,
     pub(crate) has_scope: bool,
     pub confined: Option<Confined>,
+    pub spend_keys_exhausted: bool,
 }
 
 impl Reader {
@@ -79,6 +80,13 @@ impl Reader {
             neutral_roles: body["consumer_capabilities"]
                 .as_array()
                 .is_some_and(|names| names.iter().any(|name| name == NEUTRAL_ROLES)),
+            spend_keys_exhausted: body["consumer_capabilities"]
+                .as_array()
+                .is_some_and(|names| {
+                    names
+                        .iter()
+                        .any(|name| name == cortexkit_role_budget::SPEND_KEYS_EXHAUSTED_CONSUMER)
+                }),
         };
         (reader, stamp.ok().flatten())
     }

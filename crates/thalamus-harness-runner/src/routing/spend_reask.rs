@@ -143,9 +143,9 @@ pub(crate) enum Reasked {
 }
 
 pub(crate) struct ReaskedChoice {
-    admitted: Admitted,
-    question: std::cell::Cell<Option<account_release::Question>>,
-    continuation: Option<String>,
+    pub(super) admitted: Admitted,
+    pub(super) question: std::cell::Cell<Option<account_release::Question>>,
+    pub(super) continuation: Option<String>,
     pub(crate) hold: Option<PlacedHold>,
     pub(crate) limits: Option<RoutedLimits>,
 }
@@ -529,6 +529,7 @@ impl Relay {
         session: &str,
         run: &str,
         choice: &ReaskedChoice,
+        retired: Option<&str>,
         commit: impl FnOnce() -> Result<(bool, usize), crate::Error>,
     ) -> Result<bool, crate::Error> {
         let _order = self.order();
@@ -544,6 +545,20 @@ impl Relay {
                 .entry((session.to_owned(), run.to_owned()))
                 .or_default();
             record.held.retain(|held| held.id != admitted.id);
+            if let Some(retired) = retired {
+                record.held.retain(|held| held.id != retired);
+                for id in record
+                    .reusable
+                    .values_mut()
+                    .filter(|id| id.as_str() == retired)
+                {
+                    id.clone_from(&admitted.id);
+                }
+                self.limited
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(retired);
+            }
             record.held.push(admitted.clone());
             record.exhausted = None;
             record.prepaid = None;

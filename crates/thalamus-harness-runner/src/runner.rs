@@ -2067,6 +2067,7 @@ pub struct Binding {
     pub role_versions: Option<BTreeMap<String, String>>,
     /// Only this route's reader has opted in to neutral speaker labels.
     pub neutral_roles: bool,
+    pub spend_keys_exhausted: bool,
 }
 impl Binding {
     /// Whether the caller opened this route as a compaction provider calling the runner
@@ -2941,6 +2942,7 @@ pub struct Runner {
     folder_changes: follows_folder::Changes,
     selected_turn: std::sync::atomic::AtomicBool,
     spending_unsettled: std::sync::atomic::AtomicBool,
+    other_key_at_limit: std::sync::atomic::AtomicBool,
     turn_end_stamps: std::sync::atomic::AtomicBool,
     session_holds: std::sync::atomic::AtomicBool,
     spend_limit_refusals: std::sync::atomic::AtomicBool,
@@ -3436,6 +3438,7 @@ impl Runner {
             folder_changes: Default::default(),
             selected_turn: Default::default(),
             spending_unsettled: Default::default(),
+            other_key_at_limit: Default::default(),
             turn_end_stamps: Default::default(),
             session_holds: Default::default(),
             spend_limit_refusals: Default::default(),
@@ -4027,7 +4030,7 @@ impl Runner {
         answered.map_err(|mut refusal| {
             // The detail can hold the session's head.
             if let Some(detail) = &mut refusal.detail {
-                if self.hide_awaited_account(binding, [detail]).is_err() {
+                if self.filter_route_reply(binding, [detail]).is_err() {
                     refusal.detail = None;
                 }
             }
@@ -4420,7 +4423,7 @@ impl Runner {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, Refusal>> + Send + 'a>>
     {
         let text = |mut value: Value| {
-            self.hide_awaited_account(binding, [&mut value])?;
+            self.filter_route_reply(binding, [&mut value])?;
             Ok(value.to_string())
         };
         if binding.serves_compaction_provider() {
@@ -4448,14 +4451,7 @@ impl Runner {
                         describe_sealed_history(&mut description);
                     }
                     description = self.describe_switched_rules(binding.harness(), description);
-                    if self.takes_spending_unsettled() {
-                        if let Some(capabilities) = description["capabilities"].as_array_mut() {
-                            capabilities.extend([
-                                json!(groups::SPEND_CHECK_WAIT),
-                                json!(groups::SPENDING_UNSETTLED),
-                            ]);
-                        }
-                    }
+                    self.describe_spending_groups(&mut description);
                     self.serves.describe(&params, &mut description);
                     text(description)
                 };

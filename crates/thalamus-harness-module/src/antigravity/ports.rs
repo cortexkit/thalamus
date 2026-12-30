@@ -5,7 +5,8 @@
 use super::gateway::{
     native_forward::{AccessToken, NativeForward, TokenVault},
     services::{
-        Account, AccountReport, AttemptTimes, Receipt, ReceiptRead, VaultReport, CATALOG_WITHDRAWN,
+        Account, AccountReport, AttemptTimes, Receipt, ReceiptRead, SpendClearance, VaultReport,
+        CATALOG_WITHDRAWN,
     },
     CatalogCheck, Compaction, Forward, GatewayDeps, HistoryRender, HistoryStep, PayerSink, Refusal,
     Routing, Session, SpendGate, StepPlan, Vault,
@@ -448,7 +449,7 @@ impl SpendGate for RunnerPort {
         session: &Session,
         contents_digest: &str,
         account: &Account,
-    ) -> Result<Option<String>, Refusal> {
+    ) -> Result<SpendClearance, Refusal> {
         use crate::runner::spend_check::Answer;
         let runner = self
             .0
@@ -463,13 +464,24 @@ impl SpendGate for RunnerPort {
             )
             .await
         {
-            Answer::Forward { .. } => Ok(runner
-                .admitted_run(&session.session_ref)
-                .ok()
-                .flatten()
-                .filter(|run| run.run_id == session.run.run_id)
-                .and_then(|run| run.budget_hold)
-                .map(|hold| hold.admission_id)),
+            Answer::Forward { .. } => Ok(SpendClearance {
+                admission_id: runner
+                    .admitted_run(&session.session_ref)
+                    .ok()
+                    .flatten()
+                    .filter(|run| run.run_id == session.run.run_id)
+                    .and_then(|run| run.budget_hold)
+                    .map(|hold| hold.admission_id),
+                account: None,
+            }),
+            Answer::Switched { selection, .. } => Ok(SpendClearance {
+                admission_id: Some(selection.admission_id),
+                account: Some(Account {
+                    account_id: selection.choice.account_id,
+                    credential_id: selection.choice.credential_id,
+                    paid_credits: selection.choice.paid_credits,
+                }),
+            }),
             Answer::Pause { .. } => Err(Refusal::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 "spend_limit_reached",

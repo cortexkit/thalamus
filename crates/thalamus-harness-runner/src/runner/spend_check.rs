@@ -10,16 +10,21 @@ use serde::Deserializer;
 use std::num::NonZeroU64;
 use tokio::time::Instant;
 
+pub(super) mod other_key;
 mod unheld;
 mod warming;
 
 pub use warming::WarmSpend;
 
-/// Only `Forward` permits forwarding a request that has a lease.
+/// A checked request may go out on its current lease or on the replacement lease.
 #[derive(Debug, PartialEq)]
 pub enum Answer {
     Forward {
         step_token: Option<String>,
+    },
+    Switched {
+        step_token: Option<String>,
+        selection: SwitchedKey,
     },
     Pause {
         spend_limit: SpendLimitReached,
@@ -29,6 +34,12 @@ pub enum Answer {
     /// The provisional model was refused without sending the request.
     ModelChangeFailed,
     Stop,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct SwitchedKey {
+    pub choice: crate::routing::Choice,
+    pub admission_id: String,
 }
 
 /// Kept on the run so a lost reply doesn't price a retry against a new catalog.
@@ -43,6 +54,11 @@ pub struct Checks {
     /// Absent on a run last checked by a build that didn't record it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) hold_start: Option<HoldStart>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) other_key: Option<Box<other_key::Step>>,
+    /// A model reply recorded after a key switch still belongs to the admission that sent it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) key_retirements: BTreeMap<u64, String>,
 }
 
 /// The first step checked under a hold. Routing placed the hold for that step, after
@@ -222,6 +238,7 @@ struct ClaudePlacement {
 #[derive(Default)]
 struct Checked {
     step_token: Option<String>,
+    choice: Option<SwitchedKey>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -588,11 +605,12 @@ impl Runner {
         revision: u64,
         credential_id: Option<&str>,
         plugin_request_id: Option<&str>,
+        candidates: Option<&Value>,
         deadline: Instant,
-        relay: &Relay,
-    ) -> Result<(), Stop> {
+        relay: &Arc<Relay>,
+    ) -> Result<Option<SwitchedKey>, Stop> {
         if self.mode == super::RunnerMode::Personal {
-            return Ok(());
+            return Ok(None);
         }
         let step = plugin_request_id
             .map(str::to_owned)
@@ -612,7 +630,7 @@ impl Runner {
                 )
                 .await?;
             let Some(found) = found else {
-                return Ok(());
+                return Ok(None);
             };
             revision = found;
         }
@@ -624,11 +642,12 @@ impl Runner {
             plugin_request_id,
             step,
             false,
+            candidates,
             deadline,
             Some(relay),
         )
         .await
-        .map(|_| ())
+        .map(|checked| checked.choice)
     }
 
     /// The answer for a step that a gateway is about to send. While nobody can check the
@@ -711,14 +730,25 @@ impl Runner {
                 None,
                 messages_digest.to_owned(),
                 true,
+                None,
                 deadline,
-                relay.as_deref(),
+                relay.as_ref(),
             )
             .await
         }
         .await;
         match checked {
-            Ok(Checked { step_token }) => Answer::Forward { step_token },
+            Ok(Checked {
+                step_token,
+                choice: Some(selection),
+            }) => Answer::Switched {
+                step_token,
+                selection,
+            },
+            Ok(Checked {
+                step_token,
+                choice: None,
+            }) => Answer::Forward { step_token },
             Err(Stop::RunEnded) => Answer::Stop,
             Err(Stop::ModelChangeFailed) => Answer::ModelChangeFailed,
             Err(Stop::Paused(mut refusal)) => {
@@ -746,8 +776,9 @@ impl Runner {
         plugin_request_id: Option<&str>,
         key: String,
         claude: bool,
+        candidates: Option<&Value>,
         deadline: Instant,
-        relay: Option<&Relay>,
+        relay: Option<&Arc<Relay>>,
     ) -> Result<Checked, Stop> {
         let deadline = deadline.min(Instant::now() + VERDICT_WAIT);
         let plan = self
@@ -759,9 +790,32 @@ impl Runner {
                 };
                 let (Some(hold), Some(credential_id)) = (run.budget_hold.as_ref(), credential_id)
                 else {
-                    return Ok(Ok(None));
+                    return Ok(Ok((None, None)));
                 };
                 let state = run.spend_checks.as_ref();
+                if let Some(selection) = state.and_then(|checks| {
+                    checks
+                        .other_key
+                        .as_deref()
+                        .filter(|search| search.ordinal() == checks.ordinal && search.key() == key)
+                        .and_then(|search| search.completed_switch(&run, credential_id))
+                }) {
+                    let step_token = claude.then(|| {
+                        other_key::placement_token(
+                            session,
+                            run_id,
+                            &selection.admission_id,
+                            &selection.choice.credential_id,
+                        )
+                    });
+                    return Ok(Ok((
+                        Some(Checked {
+                            step_token,
+                            choice: Some(selection),
+                        }),
+                        None,
+                    )));
+                }
                 if state
                     .and_then(|state| state.credential_id.as_deref())
                     .is_some_and(|current| current != credential_id)
@@ -775,6 +829,15 @@ impl Runner {
                 }
                 let last = state.map_or(0, |state| state.ordinal);
                 let stored = state.and_then(|state| state.steps.get(&key));
+                if stored.is_none()
+                    && state
+                        .and_then(|state| state.other_key.as_deref())
+                        .is_some_and(|search| search.ordinal() == last && search.open())
+                {
+                    return Ok(Err(Stop::Paused(
+                        json!({"code":PLUGIN_STOP_CODE, "routing_code":spend_wait::UNAVAILABLE}),
+                    )));
+                }
                 let ordinal = match stored {
                     Some(step) if step.ordinal != last => return Ok(Err(Stop::RunEnded)),
                     Some(step) => step.ordinal,
@@ -787,10 +850,16 @@ impl Runner {
                     None
                 };
                 let reminder = run.reminder_open(tx)?;
-                Ok(Ok(Some((run, ordinal, request_id, previous, reminder))))
+                Ok(Ok((
+                    None,
+                    Some((run, ordinal, request_id, previous, reminder)),
+                )))
             })
             .map_err(check_store_error)??;
-        let Some((run, ordinal, request_id, previous, reminder)) = plan else {
+        if let Some(ready) = plan.0 {
+            return Ok(ready);
+        }
+        let Some((run, ordinal, request_id, previous, reminder)) = plan.1 else {
             return Ok(Checked::default());
         };
         let credential_id = credential_id.expect("a planned check has a credential");
@@ -799,13 +868,7 @@ impl Runner {
             .as_ref()
             .expect("a planned check has a hold");
         let step_token = claude.then(|| {
-            crate::routing::request_uuid([
-                "claude_step",
-                session,
-                run_id,
-                &hold.admission_id,
-                credential_id,
-            ])
+            other_key::placement_token(session, run_id, &hold.admission_id, credential_id)
         });
         let record_placement = step_token.as_ref().is_some_and(|token| {
             run.spend_checks
@@ -836,7 +899,10 @@ impl Runner {
                         .is_none_or(|start| start.hold_id == hold.hold_id)
             })
         {
-            return Ok(Checked { step_token });
+            return Ok(Checked {
+                step_token,
+                choice: None,
+            });
         } else {
             let (estimate, unpriced) = if let Some(step) = stored {
                 (step.estimate, step.unpriced)
@@ -918,14 +984,18 @@ impl Runner {
                 .map_err(check_store_error)??
         };
         let Some(question) = question else {
-            return Ok(Checked { step_token });
+            return Ok(Checked {
+                step_token,
+                choice: None,
+            });
         };
         let checked = || {
             self.store
                 .snapshot(session, |tx| {
-                    Ok(self
-                        .spend_current(tx, run_id, revision)?
-                        .map(|_| Checked { step_token }))
+                    Ok(self.spend_current(tx, run_id, revision)?.map(|_| Checked {
+                        step_token: step_token.clone(),
+                        choice: None,
+                    }))
                 })
                 .map_err(check_store_error)?
         };
@@ -936,6 +1006,28 @@ impl Runner {
             .is_some_and(|grant| grant.permits_verdict(&key, ordinal, &question))
         {
             return checked();
+        }
+        if let Some(relay) = relay {
+            if self
+                .start_key_search(
+                    relay, session, &run, revision, &key, ordinal, &question, reminder, candidates,
+                    deadline,
+                )
+                .await?
+            {
+                return self
+                    .finish_key_search_for_step(
+                        relay,
+                        session,
+                        run_id,
+                        ordinal,
+                        revision,
+                        plugin_request_id,
+                        step_token,
+                        deadline,
+                    )
+                    .await;
+            }
         }
         let answer = match relay {
             Some(relay) => {

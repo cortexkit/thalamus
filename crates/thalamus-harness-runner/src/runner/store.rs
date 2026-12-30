@@ -586,6 +586,7 @@ pub struct Tx<'a> {
     /// First transitions to a terminal state, in this transaction's write order.
     new_endings: std::cell::RefCell<Vec<String>>,
     budget_release_added: std::cell::Cell<bool>,
+    routing_release_added: std::cell::Cell<bool>,
     /// The model steps this transaction finished. Once it commits, the relay marks their
     /// admissions used and clears the account wait for runs that got an answer.
     finished_steps: std::cell::RefCell<FinishedSteps>,
@@ -709,6 +710,7 @@ impl<'a> Tx<'a> {
             finished_runs: Default::default(),
             new_endings: Default::default(),
             budget_release_added: Default::default(),
+            routing_release_added: Default::default(),
             finished_steps: Default::default(),
             high_water: None,
             lifetime_changed: Default::default(),
@@ -1954,6 +1956,7 @@ impl Store {
                     finished_runs: Default::default(),
                     new_endings: Default::default(),
                     budget_release_added: Default::default(),
+                    routing_release_added: Default::default(),
                     finished_steps: Default::default(),
                     high_water: None,
                     lifetime_changed: Default::default(),
@@ -2273,6 +2276,7 @@ impl Store {
         let line_changed = std::cell::Cell::new(false);
         let event_anchor = std::cell::Cell::new(false);
         let budget_release_added = std::cell::Cell::new(false);
+        let routing_release_added = std::cell::Cell::new(false);
         let block_order_mismatches = std::cell::RefCell::new(Default::default());
         let timing = WriterTiming::new(session_ref);
         let launch_commits = std::cell::RefCell::new(Vec::new());
@@ -2323,6 +2327,7 @@ impl Store {
                     finished_runs: Default::default(),
                     new_endings: Default::default(),
                     budget_release_added: Default::default(),
+                    routing_release_added: Default::default(),
                     finished_steps: Default::default(),
                     high_water: self.high_water.as_deref(),
                     lifetime_changed: Default::default(),
@@ -2386,6 +2391,7 @@ impl Store {
                 let touched = handle.session_record_changes.take();
                 let payer_observed = handle.payer_observed.take();
                 budget_release_added.set(handle.budget_release_added.get());
+                routing_release_added.set(handle.routing_release_added.get());
                 let appended = handle.flush()?;
                 let session_records = self.session_record_commit(tx, touched)?;
                 // Hold publication until the commit returns, in writer order. Readers
@@ -2492,6 +2498,9 @@ impl Store {
         }
         // The caller releases the guards it carried out of the transaction.
         let value = after_commit(value);
+        if routing_release_added.get() {
+            self.wake_provisional_releases();
+        }
         // The tail: no guard taken in the transaction is held from here on, so this may
         // take the payer store's writer, or this store's again (routing's outbox, when a
         // run ended).
@@ -2545,6 +2554,7 @@ impl Store {
         let line_changed = std::cell::Cell::new(false);
         let event_anchor = std::cell::Cell::new(false);
         let budget_release_added = std::cell::Cell::new(false);
+        let routing_release_added = std::cell::Cell::new(false);
         let timing = WriterTiming::new(session_ref);
         // Within the erase: when the retirement's own work ends, and when the batched
         // writes it left are flushed, so a long erase names which of the three took it.
@@ -2570,6 +2580,7 @@ impl Store {
                     finished_runs: Default::default(),
                     new_endings: Default::default(),
                     budget_release_added: Default::default(),
+                    routing_release_added: Default::default(),
                     finished_steps: Default::default(),
                     high_water: self.high_water.as_deref(),
                     lifetime_changed: Default::default(),
@@ -2613,6 +2624,7 @@ impl Store {
                 let touched = handle.session_record_changes.take();
                 let payer_observed = handle.payer_observed.take();
                 budget_release_added.set(handle.budget_release_added.get());
+                routing_release_added.set(handle.routing_release_added.get());
                 let appended = handle.flush()? || lifetime;
                 flushed.set(Some(std::time::Instant::now()));
                 let session_records = self.session_record_commit(tx, touched)?;
@@ -2660,6 +2672,9 @@ impl Store {
         result?;
         if budget_release_added.get() {
             self.budget_release_wake.notify_one();
+        }
+        if routing_release_added.get() {
+            self.wake_provisional_releases();
         }
         if line_changed.get() {
             self.lines_changed.raise(session_ref);
@@ -2966,6 +2981,7 @@ impl Store {
             finished_runs: Default::default(),
             new_endings: Default::default(),
             budget_release_added: Default::default(),
+            routing_release_added: Default::default(),
             finished_steps: Default::default(),
             high_water: None,
             lifetime_changed: Default::default(),
@@ -2995,6 +3011,17 @@ impl Store {
     pub(super) fn holds_bodies_of(&self, publisher: &crate::session_events::Publisher) -> bool {
         publisher.stores_in(&self.db)
     }
+    fn wake_provisional_releases(&self) {
+        if let Some(relay) = self
+            .routing
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            relay.wake_provisional_releases();
+        }
+    }
+
     fn finish_routing(
         &self,
         session: &str,

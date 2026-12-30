@@ -29,15 +29,16 @@ const WAITS: [&str; 7] = [
 ];
 
 impl Runner {
-    /// Take the account out of the waits in `values`, unless the caller of `binding` may see
-    /// it. The session is read only when there is one to take out.
-    pub(super) fn hide_awaited_account<'v>(
+    /// Omit details that the route cannot read. Look up the session only when an account
+    /// is named in a wait and the reader's access to it must be checked.
+    pub(super) fn filter_route_reply<'v>(
         &self,
         binding: &Binding,
         values: impl IntoIterator<Item = &'v mut Value>,
     ) -> Result<(), Refusal> {
         let mut sees = None;
         for value in values {
+            super::spend_check::other_key::filter_exhausted(binding, value);
             #[cfg(test)]
             tests::name_an_account(value);
             for place in WAITS {

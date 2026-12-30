@@ -87,6 +87,7 @@ fn chat_views(owner_route: &Binding, module_id: &str) -> Binding {
         stamp: None,
         role_versions: None,
         neutral_roles: false,
+        spend_keys_exhausted: false,
     }
 }
 

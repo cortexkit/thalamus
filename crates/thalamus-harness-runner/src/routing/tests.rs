@@ -114,6 +114,7 @@ pub struct Fake {
     /// capabilities lists nothing.
     pub budget_lists: Mutex<BTreeSet<String>>,
     pub verdict_reply: Mutex<Result<Value, CallFailure>>,
+    pub(crate) verdict_script: Mutex<VecDeque<Result<Value, CallFailure>>>,
     pub verdict_gate: Mutex<Option<VerdictGate>>,
     pub budget_release_reply: Mutex<Result<Value, CallFailure>>,
     pub budget_withdraw_reply: Mutex<Result<Value, CallFailure>>,
@@ -157,6 +158,7 @@ impl Fake {
             budget_generation: tokio::sync::watch::channel(0).0,
             budget_lists: Default::default(),
             verdict_reply: Mutex::new(Ok(json!({"decision": "allow"}))),
+            verdict_script: Default::default(),
             verdict_gate: Mutex::new(None),
             budget_release_reply: Mutex::new(Ok(json!({"released": false}))),
             budget_withdraw_reply: Mutex::new(Ok(json!({"withdrawn": true}))),
@@ -399,7 +401,12 @@ impl Provider for Fake {
         } else if method == "budget.withdraw" {
             self.budget_withdraw_reply.lock().unwrap().clone()
         } else if method == "budget.verdict" {
-            let reply = self.verdict_reply.lock().unwrap().clone();
+            let reply = self
+                .verdict_script
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| self.verdict_reply.lock().unwrap().clone());
             let gate = self.verdict_gate.lock().unwrap().take();
             if let Some((entered, release)) = gate {
                 let _ = entered.send(());

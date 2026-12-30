@@ -3689,6 +3689,38 @@ async fn a_step_the_spending_limits_allow_goes_out_with_its_token_on_the_billing
     assert!(rig.sessions.spend_pauses.lock().unwrap().is_empty());
 }
 
+#[tokio::test]
+async fn spending_key_claude_loads_the_new_credential_for_the_held_step() {
+    use crate::claude_code::spend_gate::Answer;
+    use crate::runner::spend_check::SwitchedKey;
+    let rig = rig().await;
+    rig.sessions.answer([chosen("acct-1", ONE)]);
+    rig.sessions
+        .spend_answers
+        .lock()
+        .unwrap()
+        .push_back(Answer::Switched {
+            step_token: Some("checked-on-two".into()),
+            selection: SwitchedKey {
+                choice: login("acct-2", TWO),
+                admission_id: "admission-two".into(),
+            },
+        });
+    assert_eq!(
+        rig.send_captured(&main_requests()[0], |_| {}).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(rig.received(), 1);
+    assert_eq!(
+        rig.sessions.spend_checks.lock().unwrap()[0].2.as_deref(),
+        Some(ONE)
+    );
+    let billed = eventually(|| rig.sessions.billing_reports().pop()).await;
+    assert_eq!(billed["credential_id"], TWO);
+    assert_eq!(billed["step_token"], "checked-on-two");
+    assert!(rig.sessions.after_limit.lock().unwrap().is_empty());
+}
+
 /// A request that lands a queued send starts that send's run while it is rendered. Its
 /// account question and spend check name the run it belongs to, not the one that was
 /// current when it arrived, which has ended.

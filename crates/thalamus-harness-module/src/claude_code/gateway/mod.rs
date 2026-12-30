@@ -1325,7 +1325,7 @@ async fn spend_stop(
         .spend_gate(&hosted.session_ref, step.run_id, step.messages_digest, None)
         .await
     {
-        spend_gate::Answer::Forward { .. } => None,
+        spend_gate::Answer::Forward { .. } | spend_gate::Answer::Switched { .. } => None,
         answer => Some(spend_stopped(state, hosted, &answer)),
     }
 }
@@ -1917,7 +1917,8 @@ async fn step(
     };
     // The last check before the request goes out, on the account that sends it: a step
     // the spending limits pause or whose run already ended is neither sent nor billed.
-    let mut step_token = spend_cleared(state, hosted, main_step, &chosen).await?;
+    let mut step_token =
+        spend_cleared(state, hosted, main_step, &mut chosen, &mut request_id).await?;
     let account = picked_us + Spent::lap(&mut mark);
     spent.log(
         hosted,
@@ -2112,7 +2113,7 @@ async fn step(
         if causes.is_some() {
             outbound = with_account_cap(state, hosted, media_run_id, outbound)?;
         }
-        step_token = spend_cleared(state, hosted, main_step, &chosen).await?;
+        step_token = spend_cleared(state, hosted, main_step, &mut chosen, &mut request_id).await?;
     };
     let limit_reported = limited.is_some();
     // Kept once the provider has answered it, as sent: a fork of the session may be based
@@ -2381,7 +2382,8 @@ async fn spend_cleared(
     state: &State,
     hosted: &HostedSession,
     main: Option<credential::MainStep<'_>>,
-    chosen: &credential::Chosen,
+    chosen: &mut credential::Chosen,
+    request_id: &mut String,
 ) -> Result<Option<String>, Refusal> {
     let Some(step) = main else {
         return Ok(None);
@@ -2397,6 +2399,19 @@ async fn spend_cleared(
         .await
     {
         spend_gate::Answer::Forward { step_token } => Ok(step_token),
+        spend_gate::Answer::Switched {
+            step_token,
+            selection,
+        } => {
+            if chosen.lease.account.credential_id != selection.choice.credential_id {
+                *chosen = match credential::renewed(&state.vault, selection.choice).await {
+                    Ok(chosen) => chosen,
+                    Err(refusal) => return Err(unleased(state, hosted, main, refusal).await),
+                };
+            }
+            *request_id = selection.admission_id;
+            Ok(step_token)
+        }
         answer => Err(spend_stopped(state, hosted, &answer)),
     }
 }

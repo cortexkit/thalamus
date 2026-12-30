@@ -284,7 +284,7 @@ async fn nothing_but_the_account_of_a_wait_is_taken_out() {
         "person": {"on": ACCOUNT}, "awaits": {"party": "runner", "since_ms": 1, "new": true}});
     let mut value = other.clone();
     f.runner
-        .hide_awaited_account(&stranger, [&mut value])
+        .filter_route_reply(&stranger, [&mut value])
         .unwrap();
     assert_eq!(value, other);
 }

@@ -8,9 +8,19 @@ use cortexkit_role_budget::{
 };
 use tokio::time::Instant;
 
+pub(super) fn spend_limit_detail(
+    detail: &Value,
+    module: &str,
+) -> Option<(wire::SpendLimitReached, Vec<Value>)> {
+    let causes = crate::runner::causes::origin_causes(detail, module);
+    let mut detail = detail.clone();
+    detail.as_object_mut()?.remove("causes");
+    Some((serde_json::from_value(detail).ok()?, causes))
+}
+
 pub const VERDICT_WAIT: Duration = Duration::from_millis(300);
 /// How long the answer to a run's question is still taken after the run stopped waiting for it.
-const LATE_VERDICT_WAIT: Duration = Duration::from_secs(60);
+pub(crate) const LATE_VERDICT_WAIT: Duration = Duration::from_secs(60);
 /// Nobody waits for a withdrawal.
 const WITHDRAW_WAIT: Duration = Duration::from_secs(2);
 
@@ -22,6 +32,114 @@ pub(crate) enum BudgetAnswer {
     Wait,
     OwnerChanged,
     Unsettled { retry_pause: Duration },
+}
+
+/// A question whose meaning must survive even a change in the owner's advertised
+/// capabilities. A replay must preserve the attached run id and whether the
+/// owner is allowed to open an approval card.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct BoundVerdict {
+    pub(crate) owner: String,
+    pub(crate) body: Value,
+}
+
+impl Relay {
+    pub(crate) async fn bind_key_verdict(
+        &self,
+        owner: &str,
+        run: &str,
+        question: &Question,
+        no_card: bool,
+        deadline: Instant,
+    ) -> BoundVerdict {
+        let mut body = serde_json::to_value(question).expect("a verdict question serializes");
+        if no_card {
+            crate::runner::spend_limit::no_card(&mut body);
+        }
+        if tokio::time::timeout_at(deadline, self.approves_runs(owner))
+            .await
+            .unwrap_or(false)
+        {
+            body["run_id"] = json!(run);
+        }
+        BoundVerdict {
+            owner: owner.to_owned(),
+            body,
+        }
+    }
+
+    pub(crate) async fn key_verdict(
+        &self,
+        scope: Option<&SessionScope>,
+        (session, run): (&str, &str),
+        question: &Question,
+        bound: &BoundVerdict,
+        deadline: Instant,
+    ) -> BudgetAnswer {
+        let deadline = deadline.min(Instant::now() + VERDICT_WAIT);
+        let number = self
+            .takes_spend_check_waits()
+            .then(|| self.limits_word.ask());
+        let reply = tokio::time::timeout_at(deadline, async {
+            let owner = self.provider.discover_budget().await?;
+            if owner != bound.owner {
+                return Ok(BudgetAnswer::OwnerChanged);
+            }
+            if question.is_unpriced() {
+                let needed = if question.hold_id().is_some() {
+                    BUDGET_UNPRICED_EXTEND_CAPABILITY
+                } else {
+                    BUDGET_UNPRICED_CAPABILITY
+                };
+                if !self.provider.lists_capability(&owner, needed).await? {
+                    return Ok(BudgetAnswer::GoOn);
+                }
+            }
+            let late = LateVerdict {
+                session: session.to_owned(),
+                run_id: run.to_owned(),
+                scope: scope.cloned(),
+                owner: owner.clone(),
+                request_id: question.request_id().to_owned(),
+                extends_hold: question.hold_id().is_some(),
+                places_key_hold: question.hold_id().is_none(),
+            };
+            let mut answer = ask_for_run(
+                self.provider.clone(),
+                self.runner.get().cloned(),
+                bound.body.clone(),
+                late,
+            )
+            .await;
+            let word = answer
+                .as_mut()
+                .ok()
+                .and_then(Value::as_object_mut)
+                .and_then(|object| object.remove(super::limits_word::FIELD));
+            Ok::<_, CallFailure>(
+                match decode_budget_reply(answer, wire::decode_verdict_reply) {
+                    Ok(Verdict::Wait { retry_after_ms, .. }) => BudgetAnswer::Unsettled {
+                        retry_pause: wire::spending_unsettled_retry_pause(retry_after_ms),
+                    },
+                    Ok(verdict) => {
+                        if let Some(number) = number {
+                            let word = matches!(verdict, Verdict::Allow { .. })
+                                .then(|| word.as_ref().and_then(Value::as_str))
+                                .flatten();
+                            self.limits_word.heard(number, word);
+                        }
+                        BudgetAnswer::Verdict(verdict, owner)
+                    }
+                    Err(_) => BudgetAnswer::Wait,
+                },
+            )
+        })
+        .await;
+        match reply {
+            Ok(Ok(answer)) => answer,
+            _ => BudgetAnswer::Wait,
+        }
+    }
 }
 
 /// What the budget owner says about a hold that it placed earlier.
@@ -64,6 +182,7 @@ pub(crate) struct LateVerdict {
     pub(crate) owner: String,
     pub(crate) request_id: String,
     pub(crate) extends_hold: bool,
+    places_key_hold: bool,
 }
 
 /// Ask `question` in a task of its own, so that a caller that stops waiting doesn't lose the
@@ -83,9 +202,42 @@ async fn ask_for_run(
             wire::VERDICT,
             question,
         );
-        let reply = tokio::time::timeout(LATE_VERDICT_WAIT, asked)
+        let mut reply = tokio::time::timeout(LATE_VERDICT_WAIT, asked)
             .await
             .unwrap_or(Err(CallFailure::Unreachable));
+        if late.places_key_hold {
+            if let Some((runner, hold_id)) = runner.as_ref().and_then(std::sync::Weak::upgrade).zip(
+                reply
+                    .as_ref()
+                    .ok()
+                    .filter(|body| body["decision"] == "allow")
+                    .and_then(|body| body["hold_id"].as_str())
+                    .filter(|id| !id.is_empty()),
+            ) {
+                let session = late.session.clone();
+                let run = late.run_id.clone();
+                let scope = late.scope.clone();
+                let request = late.request_id.clone();
+                let hold = PlacedHold {
+                    hold_id: hold_id.to_owned(),
+                    expires_at_ms: reply
+                        .as_ref()
+                        .ok()
+                        .and_then(|body| body["hold_expires_at_ms"].as_u64())
+                        .unwrap_or_else(|| crate::now().0.saturating_add(24 * 60 * 60 * 1000)),
+                    admission_id: request.clone(),
+                    owner: Some(late.owner.clone()),
+                };
+                let stored = tokio::task::spawn_blocking(move || {
+                    runner.record_spending_key_hold(&session, &run, scope.as_ref(), &request, hold)
+                })
+                .await;
+                if !matches!(stored, Ok(Ok(()))) {
+                    tracing::warn!(target: "budget", ?stored, "could not record the spending key's hold");
+                    reply = Err(CallFailure::Unreachable);
+                }
+            }
+        }
         let Err(Ok(answer)) = tell.send(reply) else {
             return;
         };
@@ -303,6 +455,7 @@ impl Relay {
                     owner: module.clone(),
                     request_id: asked.request_id().to_owned(),
                     extends_hold: question.get("hold_id").is_some(),
+                    places_key_hold: false,
                 };
                 ask_for_run(
                     self.provider.clone(),

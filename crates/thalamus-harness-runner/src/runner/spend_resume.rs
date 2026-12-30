@@ -343,16 +343,42 @@ impl Runner {
                     return;
                 }
                 drop(record);
-                drop(check);
-                let result = ask(
-                    &relay,
-                    &session,
-                    &run,
-                    &pause,
-                    selection_id.as_deref(),
-                    &clock,
-                )
-                .await;
+                let result = if let Some((step, plugin)) = key_search(&run, &pause) {
+                    use super::spend_check::other_key::Progress;
+                    match check
+                        .drive_key_search(
+                            &relay,
+                            &session,
+                            &run.run_id,
+                            step.ordinal(),
+                            plugin,
+                            tokio::time::Instant::now() + crate::routing::TIMEOUT,
+                        )
+                        .await
+                    {
+                        Ok(Progress::Ready { question, .. }) => {
+                            Answer::Verdict(*question, step.ordinal(), None)
+                        }
+                        Ok(Progress::Wait(Some(wait))) => Answer::Unsettled(wait, None),
+                        Ok(Progress::Denied(denial)) => {
+                            Answer::Denied(SpendPause::Verdict(*denial))
+                        }
+                        Ok(Progress::End(error)) => Answer::Ended(error),
+                        Ok(Progress::OwnerChanged) => Answer::OwnerChanged,
+                        Ok(Progress::Wait(None) | Progress::Stopped) | Err(_) => Answer::Wait,
+                    }
+                } else {
+                    drop(check);
+                    ask(
+                        &relay,
+                        &session,
+                        &run,
+                        &pause,
+                        selection_id.as_deref(),
+                        &clock,
+                    )
+                    .await
+                };
                 if let Some(runner) = weak.upgrade() {
                     if let Err(error) =
                         runner.apply_spend_reask(&relay, &session, &run, &flight.1, result)
@@ -559,6 +585,7 @@ impl Runner {
             })?,
             Answer::Denied(pause) => self.store.write(session, |tx| {
                 if let Some(mut run) = current(tx)? {
+                    super::spend_check::other_key::clear_denied_search(&mut run, &pause);
                     if run.refuses_limit {
                         let pause = pause.as_ref();
                         return self.end_at_spend_limit_in(
@@ -653,7 +680,7 @@ impl Runner {
                         Ok(())
                     })?;
                 }
-                relay.commit_reasked_choice(session, &asked.run_id, &choice, || {
+                relay.commit_reasked_choice(session, &asked.run_id, &choice, None, || {
                     self.store.write(session, |tx| {
                         if let Some(mut run) = current(tx)? {
                             super::spend_holds::install_selection_hold(
@@ -1082,4 +1109,19 @@ async fn ask(
         },
         None => Answer::None,
     }
+}
+
+fn key_search<'a>(
+    run: &'a RunRecord,
+    pause: &'a SpendPause,
+) -> Option<(&'a super::spend_check::other_key::Step, Option<&'a str>)> {
+    let SpendPause::Unchecked(pause) = pause else {
+        return None;
+    };
+    let UncheckedAsk::Verdict { ordinal, question } = &pause.ask else {
+        return None;
+    };
+    let step = run.spend_checks.as_ref()?.other_key.as_deref()?;
+    (step.ordinal() == *ordinal && step.original() == question.as_ref())
+        .then_some((step, pause.plugin_request_id.as_deref()))
 }

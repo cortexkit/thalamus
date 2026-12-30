@@ -68,6 +68,7 @@ struct OnModel {
     /// The change that brought the model, counted from 1, or 0 for the run's first one.
     change: u32,
     choice: Option<Account>,
+    spend_admission: Option<String>,
     /// The limit that took the run's account away. It stays until a request is served: the
     /// agent can give up on a held request and send it again.
     limit: Option<Limit>,
@@ -123,6 +124,9 @@ impl RunAccount {
 
 impl OnModel {
     fn request_id(&self, run_id: &str) -> String {
+        if let Some(admission) = &self.spend_admission {
+            return admission.clone();
+        }
         let id = match self.change {
             0 => run_id.to_owned(),
             change => format!("{run_id}:model-{change}"),
@@ -417,7 +421,20 @@ async fn exchange(
             refreshed = false;
         }
         let admission_id = if class == RequestClass::Planner {
-            deps.spend.check(session, &digest, &account).await?
+            let cleared = deps.spend.check(session, &digest, &account).await?;
+            if let Some(next) = cleared.account {
+                if account != next {
+                    receipt = self::receipt(state, &next, ReceiptRead::Current)
+                        .await
+                        .map_err(|refusal| end_lost(registration, &mut run, class, refusal))?;
+                    refreshed = false;
+                    reread_receipt = false;
+                    run.on.choice = Some(next.clone());
+                    account = next;
+                }
+                run.on.spend_admission.clone_from(&cleared.admission_id);
+            }
+            cleared.admission_id
         } else {
             None
         };
@@ -969,6 +986,7 @@ async fn choose(
         }
         run.on.choice = None;
     }
+    run.on.spend_admission = None;
     let request_id = run.on.request_id(&session.run.run_id);
     let routing = &state.deps.routing;
     let mut live = registration.live.subscribe();

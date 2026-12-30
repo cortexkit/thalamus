@@ -165,6 +165,7 @@ fn live(connections: Vec<Result<Arc<dyn Connection>, Failure>>) -> (Arc<Live>, A
             names_final_refusals: false,
             spend_check_waits: Default::default(),
             spending_unsettled: Default::default(),
+            other_key_at_limit: Default::default(),
             connector: Box::new(Connector {
                 calls: calls.clone(),
                 connections: Mutex::new(connections.into()),
@@ -1459,6 +1460,33 @@ async fn a_route_names_the_wait_and_final_refusals_only_together_and_to_a_newer_
             assert!(!has(1), "{word}");
         }
     }
+}
+
+#[tokio::test]
+async fn spending_key_exhaustion_word_is_sent_only_on_switched_on_account_questions() {
+    let (fake, live) = found_router(true, &["account_for_card", "account_for_other_key"]).await;
+    let word = cortexkit_role_budget::SPEND_KEYS_EXHAUSTED_CONSUMER;
+    for on in [false, true] {
+        live.set_other_key_at_limit(on);
+        live.call_account(None, "router", json!({}), true)
+            .await
+            .unwrap();
+        live.call("router", "route.report", json!({}))
+            .await
+            .unwrap();
+    }
+    let requests = fake.requests.lock().unwrap();
+    let named: Vec<_> = requests
+        .iter()
+        .map(|request| {
+            request
+                .options
+                .consumer_capabilities()
+                .iter()
+                .any(|name| name == word)
+        })
+        .collect();
+    assert_eq!(named, [false, false, true, false]);
 }
 
 /// A router that never says what it lists gets the question all the same, as an older one.

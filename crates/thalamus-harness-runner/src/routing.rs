@@ -24,7 +24,7 @@ mod admissions;
 mod budget;
 mod card_questions;
 pub use budget::VERDICT_WAIT;
-pub(crate) use budget::{BudgetAnswer, LateVerdict, Placement};
+pub(crate) use budget::{BoundVerdict, BudgetAnswer, LateVerdict, Placement, LATE_VERDICT_WAIT};
 pub(crate) use card_questions::Denied as CardQuestionDenied;
 mod continuation;
 pub(crate) use continuation::Continuation;
@@ -37,6 +37,7 @@ pub use limits_word::BudgetCatalog;
 mod model_retirement;
 mod observations;
 pub(crate) use model_retirement::OPENCODE_GO;
+pub(crate) mod other_key;
 pub(crate) mod outbox;
 mod plan_block;
 pub(crate) mod prepaid;
@@ -250,6 +251,7 @@ pub trait Provider: Send + Sync {
         true
     }
     fn set_spending_unsettled(&self, _enabled: bool) {}
+    fn set_other_key_at_limit(&self, _enabled: bool) {}
     /// Ask about an account on a route that may tell the caller not to spend yet.
     async fn call_account(
         &self,
@@ -954,15 +956,7 @@ impl RoutingSpendDenial {
     }
 }
 
-fn spend_limit_detail(
-    detail: &Value,
-    module: &str,
-) -> Option<(cortexkit_role_budget::SpendLimitReached, Vec<Value>)> {
-    let causes = crate::runner::causes::origin_causes(detail, module);
-    let mut detail = detail.clone();
-    detail.as_object_mut()?.remove("causes");
-    Some((serde_json::from_value(detail).ok()?, causes))
-}
+use budget::spend_limit_detail;
 
 #[derive(Clone, Copy)]
 pub(crate) struct SelectionFence {

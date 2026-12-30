@@ -28,6 +28,7 @@ impl Samples {
             folder,
             binding: Binding {
                 neutral_roles: true,
+                spend_keys_exhausted: false,
                 ..binding.clone()
             },
             watch,

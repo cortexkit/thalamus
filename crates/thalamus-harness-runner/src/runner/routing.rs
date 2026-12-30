@@ -224,6 +224,7 @@ impl Runner {
             self.spending_unsettled
                 .load(std::sync::atomic::Ordering::Relaxed),
         );
+        relay.set_other_key_at_limit(self.takes_other_key_at_limit());
         *routing = Some(relay);
     }
 
@@ -1193,6 +1194,40 @@ impl Runner {
             return Selection::of(Admission::Unavailable("billing_exhausted"));
         }
         let ask = |deadline| async move {
+            let key = match spend_ask {
+                SpendAsk::Main => request_id,
+                SpendAsk::Claude {
+                    messages_digest, ..
+                } => Some(messages_digest),
+                _ => None,
+            };
+            if matches!(spend_ask, SpendAsk::Main | SpendAsk::Claude { .. })
+                && continuation.is_none()
+                && trial.is_none()
+            {
+                if let Some((checks, hold)) =
+                    run.spend_checks.as_ref().zip(run.budget_hold.as_ref())
+                {
+                    if checks.other_key.as_deref().is_some_and(|step| {
+                        step.ordinal() == checks.ordinal && step.holds_route(provider, model, key)
+                    }) {
+                        let selected = checks.credential_id.as_deref().and_then(|credential| {
+                            relay.allowed_choice(
+                                session,
+                                &run.run_id,
+                                &hold.admission_id,
+                                credential,
+                                candidates,
+                            )
+                        });
+                        return selected.unwrap_or_else(|| {
+                            Selection::of(Admission::Unavailable(
+                                "stored spend placement unavailable",
+                            ))
+                        });
+                    }
+                }
+            }
             if let Some(change) = trial {
                 if let Some(answer) = self
                     .account_for_model_request(session, run, change, relay, candidates, deadline)
@@ -1471,6 +1506,7 @@ impl Runner {
                     revision,
                     credential,
                     request_id,
+                    candidates,
                     deadline,
                     relay,
                 )
@@ -1478,7 +1514,7 @@ impl Runner {
             } else {
                 self.store
                     .snapshot(session, |tx| {
-                        Ok(self.spend_current(tx, &run.run_id, revision)?.map(|_| ()))
+                        Ok(self.spend_current(tx, &run.run_id, revision)?.map(|_| None))
                     })
                     .unwrap_or(Err(super::spend_check::Stop::RunEnded))
             };
@@ -1498,6 +1534,10 @@ impl Runner {
                     }
                 }
                 return stopped(stop);
+            }
+            if let Ok(Some(changed)) = valid {
+                selection.admission = Admission::Chosen(changed.choice);
+                selection.admission_id = Some(changed.admission_id);
             }
             if !protected_side && !selection.side_admission {
                 relay.remember_selection(
@@ -2052,7 +2092,7 @@ mod tests {
                     None,
                     None,
                     Some("first"),
-                    false,
+                    harness == host::ANTIGRAVITY,
                     std::future::pending::<()>(),
                 )
                 .await;
@@ -2118,7 +2158,7 @@ mod tests {
                 None,
                 None,
                 Some("live-lease"),
-                false,
+                true,
                 std::future::pending::<()>(),
             )
             .await;
@@ -2144,7 +2184,7 @@ mod tests {
                 None,
                 None,
                 Some("later"),
-                false,
+                true,
                 std::future::pending::<()>(),
             )
             .await;

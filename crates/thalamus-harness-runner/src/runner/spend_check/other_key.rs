@@ -1,0 +1,1087 @@
+use super::*;
+use crate::routing::{
+    other_key::{Grant, Present, Search},
+    BoundVerdict, Choice, PlacedHold,
+};
+use cortexkit_role_budget::SpendLimit;
+use cortexkit_role_llm_runner::run::RunError;
+use std::sync::atomic::Ordering;
+
+#[cfg(test)]
+mod tests;
+
+const MAX_LIMITED_KEYS: usize = 64;
+
+/// A stored run is shared by all its readers. Only protocol detail fields may be
+/// filtered: a transcript or tool result is allowed to contain any JSON member.
+pub(in crate::runner) fn filter_exhausted(binding: &Binding, value: &mut Value) {
+    const DETAILS: &[&str] = &[
+        "",
+        "/error/detail",
+        "/spend_limit",
+        "/last_run_spend_limit",
+        "/last_run_state/error/detail",
+        "/last_run_state/spend_limit",
+        "/event/error/detail",
+        "/event/spend_limit",
+        "/error/detail/spend_limit",
+        "/result/error/detail",
+        "/result/spend_limit",
+        "/head/last_run_state/error/detail",
+        "/head/last_run_state/spend_limit",
+    ];
+    let words = binding
+        .spend_keys_exhausted
+        .then_some(cortexkit_role_budget::SPEND_KEYS_EXHAUSTED_CONSUMER);
+    for path in DETAILS {
+        let Some(detail) = value.pointer_mut(path) else {
+            continue;
+        };
+        if detail.get("keys_exhausted").is_none() {
+            continue;
+        }
+        if let Ok(read) = serde_json::from_value(detail.clone()) {
+            let read = cortexkit_role_llm_runner::errors::spend_limit_detail_for_route(
+                read,
+                words.as_slice(),
+            );
+            if !read.keys_exhausted {
+                detail
+                    .as_object_mut()
+                    .expect("a spending detail is an object")
+                    .remove("keys_exhausted");
+            }
+        }
+    }
+}
+
+pub(in crate::runner) fn clear_denied_search(run: &mut RunRecord, pause: &SpendPause) {
+    let SpendPause::Verdict(verdict) = pause else {
+        return;
+    };
+    if let Some(checks) = &mut run.spend_checks {
+        if checks.other_key.as_deref().is_some_and(|step| {
+            step.ordinal == verdict.ordinal && step.original == verdict.question
+        }) {
+            checks.other_key = None;
+        }
+    }
+}
+
+/// Only this step can advance the saved search. The run's ordinary selection and hold
+/// stay in effect until the candidate verdict and admission start can be committed together.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(in crate::runner) struct Step {
+    ordinal: u64,
+    sequence: u32,
+    key: String,
+    present: Present,
+    original: Question,
+    limited: Vec<String>,
+    first_limit: Option<SpendLimit>,
+    phase: Phase,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "phase", rename_all = "snake_case")]
+enum Phase {
+    First {
+        ask: Question,
+        bound: BoundVerdict,
+    },
+    Route {
+        ask: Value,
+    },
+    Candidate {
+        grant: Box<Grant>,
+        ask: Question,
+        bound: Option<BoundVerdict>,
+    },
+    Returning {
+        grant: Box<Grant>,
+        next: Box<Phase>,
+        hold_returned: bool,
+    },
+    Final {
+        bound: BoundVerdict,
+    },
+    Ready {
+        choice: Option<Choice>,
+        admission: String,
+    },
+    Limit {
+        detail: Box<SpendLimitReached>,
+    },
+    End {
+        error: Box<RunError>,
+    },
+}
+
+pub(in crate::runner) enum Progress {
+    Ready {
+        choice: Option<Choice>,
+        question: Box<Question>,
+        revision: u64,
+    },
+    Wait(Option<spend_wait::Unsettled>),
+    Denied(Box<VerdictPause>),
+    End(Box<RunError>),
+    OwnerChanged,
+    Stopped,
+}
+
+impl Question {
+    fn for_key(mut self, id: String, credential: &str, hold: Option<&str>) -> Self {
+        let (request, target, reservation) = match &mut self {
+            Self::Priced(q) => (&mut q.request_id, &mut q.credential_id, &mut q.hold_id),
+            Self::Unpriced(q) => (&mut q.request_id, &mut q.credential_id, &mut q.hold_id),
+        };
+        *request = id;
+        *target = Some(credential.to_owned());
+        *reservation = hold.map(str::to_owned);
+        self
+    }
+}
+
+impl Step {
+    fn accepts(&self, grant: &Grant) -> bool {
+        self.present.accepts_account(&grant.choice)
+            && !self.limited.contains(&grant.choice.credential_id)
+            && !grant
+                .hold
+                .as_ref()
+                .is_some_and(|hold| hold.same_reservation(&self.present.hold))
+    }
+
+    fn candidate(&self, run: &str, grant: Box<Grant>) -> Phase {
+        let credential = &grant.choice.credential_id;
+        let ask = self.original.clone().for_key(
+            verdict_id(&grant.id, run, self.ordinal, credential),
+            credential,
+            grant.hold.as_ref().map(|hold| hold.hold_id.as_str()),
+        );
+        Phase::Candidate {
+            grant,
+            ask,
+            bound: None,
+        }
+    }
+
+    pub(in crate::runner) fn holds_route(
+        &self,
+        provider: &str,
+        model: &str,
+        key: Option<&str>,
+    ) -> bool {
+        self.present.same_route(provider, model)
+            && (!matches!(self.phase, Phase::Ready { .. }) || key == Some(self.key()))
+    }
+
+    pub(super) fn open(&self) -> bool {
+        !matches!(self.phase, Phase::Ready { .. })
+    }
+
+    pub(in crate::runner) fn holds_candidate(&self) -> bool {
+        matches!(
+            self.phase,
+            Phase::Candidate { .. } | Phase::Returning { .. }
+        )
+    }
+
+    fn next_route(&self, session: &str) -> Phase {
+        let id = uuid::Uuid::new_v4().to_string();
+        Phase::Route {
+            ask: self.present.question(session, &id, &self.limited),
+        }
+    }
+
+    pub(in crate::runner) fn ordinal(&self) -> u64 {
+        self.ordinal
+    }
+
+    pub(in crate::runner) fn original(&self) -> &Question {
+        &self.original
+    }
+
+    pub(in crate::runner) fn key(&self) -> &str {
+        &self.key
+    }
+
+    pub(super) fn completed_switch(&self, run: &RunRecord, asked: &str) -> Option<SwitchedKey> {
+        let Phase::Ready {
+            choice: Some(choice),
+            admission,
+        } = &self.phase
+        else {
+            return None;
+        };
+        (run.budget_hold.as_ref()?.admission_id == *admission
+            && (asked == self.present.choice.credential_id || asked == choice.credential_id))
+            .then(|| SwitchedKey {
+                choice: choice.clone(),
+                admission_id: admission.clone(),
+            })
+    }
+
+    pub(in crate::runner) fn release_candidate(
+        &self,
+        tx: &store::Tx<'_>,
+        run: &str,
+        scope: Option<&crate::management::SessionScope>,
+        now: u64,
+    ) -> rusqlite::Result<usize> {
+        match &self.phase {
+            Phase::Candidate {
+                grant,
+                bound: Some(_),
+                ..
+            } if grant.hold.is_none() => {
+                let queued = self.release(tx, run, scope, grant, now)?;
+                // A verdict that has not answered yet can still place a hold. Give its
+                // detached reader time to put that hold ahead of the admission release.
+                self.present.wait_for_provisional_hold(tx.tx, grant, now)?;
+                Ok(queued)
+            }
+            Phase::Candidate { grant, .. }
+            | Phase::Returning {
+                grant,
+                hold_returned: false,
+                ..
+            } => self.release(tx, run, scope, grant, now),
+            Phase::Returning {
+                grant,
+                hold_returned: true,
+                ..
+            } => {
+                let mut grant = (**grant).clone();
+                grant.hold = None;
+                self.release(tx, run, scope, &grant, now)
+            }
+            _ => Ok(0),
+        }
+    }
+
+    fn release(
+        &self,
+        tx: &store::Tx<'_>,
+        run: &str,
+        scope: Option<&crate::management::SessionScope>,
+        grant: &Grant,
+        now: u64,
+    ) -> rusqlite::Result<usize> {
+        if let Some(hold) = &grant.hold {
+            if !hold.same_reservation(&self.present.hold) {
+                tx.owe_budget_release(hold, scope)?;
+            }
+        }
+        self.present.release_grant(tx.tx, run, grant, now)
+    }
+}
+
+impl Runner {
+    pub(crate) fn record_spending_key_hold(
+        &self,
+        session: &str,
+        run: &str,
+        scope: Option<&crate::management::SessionScope>,
+        request: &str,
+        mut hold: PlacedHold,
+    ) -> Result<(), crate::Error> {
+        self.store.write(session, |tx| {
+            let Some(mut current) = tx.run_state::<RunRecord>(run)? else {
+                return tx.owe_budget_release(&hold, scope);
+            };
+            if current
+                .budget_hold
+                .as_ref()
+                .is_some_and(|present| present.same_reservation(&hold))
+            {
+                return Ok(());
+            }
+            let ended = current.terminal();
+            let step = current
+                .spend_checks
+                .as_mut()
+                .and_then(|checks| checks.other_key.as_deref_mut());
+            if let Some(step) = step {
+                if let Phase::Candidate { grant, ask, .. } = &mut step.phase {
+                    if ask.request_id() != request {
+                        return tx.owe_budget_release(&hold, scope);
+                    }
+                    hold.admission_id.clone_from(&grant.id);
+                    grant.hold = Some(hold);
+                    if ended {
+                        step.release_candidate(tx, run, scope, crate::now().0)?;
+                        return Ok(());
+                    }
+                    // This records a returned reservation, not a change to the saved ask.
+                    return tx.put_run_state(run, &current);
+                }
+            }
+            tx.owe_budget_release(&hold, scope)
+        })
+    }
+
+    /// The relay takes the answer even if the request's task is gone. The grant's
+    /// release obligation must be durable before giving up the unanswered question.
+    pub(crate) fn record_spending_key_grant(
+        &self,
+        relay: &Relay,
+        session: &str,
+        run: &str,
+        scope: Option<&crate::management::SessionScope>,
+        present: &Present,
+        grant: &Grant,
+    ) -> Result<bool, crate::Error> {
+        relay.commit_other_key_effect(|| {
+            self.store.write(session, |tx| {
+                if let Some(mut current) = tx.run_state::<RunRecord>(run)? {
+                    if current.budget_hold.as_ref().is_some_and(|hold| hold.admission_id == grant.id) {
+                        return Ok((true, 0));
+                    }
+                    if !current.terminal() && !current.cancel_requested {
+                        if let Some(step) = current.spend_checks.as_mut().and_then(|checks| checks.other_key.as_deref_mut()) {
+                            if matches!(&step.phase, Phase::Route { ask } if ask["admission_id"] == grant.id) {
+                                if step.accepts(grant) {
+                                    step.phase = step.candidate(run, Box::new(grant.clone()));
+                                    step.sequence += 1;
+                                    tx.put_run_state(run, &current)?;
+                                    return Ok((true, 0));
+                                }
+                                return Ok((false, 0));
+                            }
+                        }
+                        return Ok((true, 0));
+                    }
+                }
+                if let Some(hold) = grant
+                    .hold
+                    .as_ref()
+                    .filter(|hold| !hold.same_reservation(&present.hold))
+                {
+                    tx.owe_budget_release(hold, scope)?;
+                }
+                Ok((true, present.release_grant(tx.tx, run, grant, self.now())?))
+            })
+        })
+    }
+
+    pub fn set_other_key_at_limit(&self, on: bool) {
+        self.other_key_at_limit.store(on, Ordering::Relaxed);
+        if let Some(relay) = self
+            .store
+            .routing
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            relay.set_other_key_at_limit(on);
+        }
+    }
+
+    pub(in crate::runner) fn takes_other_key_at_limit(&self) -> bool {
+        self.other_key_at_limit.load(Ordering::Relaxed)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn finish_key_search_for_step(
+        &self,
+        relay: &Arc<Relay>,
+        session: &str,
+        run_id: &str,
+        ordinal: u64,
+        revision: u64,
+        plugin_request_id: Option<&str>,
+        step_token: Option<String>,
+        deadline: Instant,
+    ) -> Result<Checked, Stop> {
+        let progress = self
+            .drive_key_search(relay, session, run_id, ordinal, plugin_request_id, deadline)
+            .await?;
+        let revision = match &progress {
+            Progress::Ready { revision, .. } => *revision,
+            _ => revision,
+        };
+        self.store
+            .write(session, |tx| {
+                let mut run = match self.spend_current(tx, run_id, revision)? {
+                    Ok(run) => run,
+                    Err(stop) => {
+                        if let Progress::Denied(pause) = progress {
+                            if let Some(asked) = tx.run_state::<RunRecord>(run_id)? {
+                                self.take_back_unused_pause(
+                                    tx,
+                                    &asked,
+                                    &SpendPause::Verdict(*pause),
+                                )?;
+                            }
+                        }
+                        return Ok(Err(stop));
+                    }
+                };
+                let pause = match progress {
+                    Progress::Ready { choice, .. } => {
+                        let selection =
+                            choice.zip(run.budget_hold.as_ref()).map(|(choice, hold)| {
+                                SwitchedKey {
+                                    choice,
+                                    admission_id: hold.admission_id.clone(),
+                                }
+                            });
+                        let step_token = step_token.map(|token| match &selection {
+                            Some(selection) => placement_token(
+                                session,
+                                run_id,
+                                &selection.admission_id,
+                                &selection.choice.credential_id,
+                            ),
+                            None => token,
+                        });
+                        return Ok(Ok(Checked {
+                            step_token,
+                            choice: selection,
+                        }));
+                    }
+                    Progress::Denied(pause) => SpendPause::Verdict(*pause),
+                    Progress::Wait(unsettled) => {
+                        let step = run
+                            .spend_checks
+                            .as_ref()
+                            .and_then(|checks| checks.other_key.as_deref())
+                            .ok_or(rusqlite::Error::InvalidQuery)?;
+                        SpendPause::Unchecked(UncheckedPause {
+                            ask: UncheckedAsk::Verdict {
+                                ordinal,
+                                question: Box::new(step.original.clone()),
+                            },
+                            plugin_request_id: plugin_request_id.map(str::to_owned),
+                            deadline_ms: None,
+                            unsettled,
+                        })
+                    }
+                    Progress::End(error) => {
+                        run.error = Some(json!(error));
+                        super::super::restart::end(tx, &mut run, self.now(), "error", None)?;
+                        return Ok(Err(Stop::RunEnded));
+                    }
+                    Progress::OwnerChanged => {
+                        Self::end_changed_budget_owner_in(tx, &mut run, self.now())?;
+                        return Ok(Err(Stop::RunEnded));
+                    }
+                    Progress::Stopped => return Ok(Err(Stop::RunEnded)),
+                };
+                clear_denied_search(&mut run, &pause);
+                Ok(Err(self.record_spend_denial_in(tx, &mut run, pause)?))
+            })
+            .map_err(check_store_error)?
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn start_key_search(
+        &self,
+        relay: &Relay,
+        session: &str,
+        run: &RunRecord,
+        revision: u64,
+        key: &str,
+        ordinal: u64,
+        question: &Question,
+        reminder: bool,
+        candidates: Option<&Value>,
+        deadline: Instant,
+    ) -> Result<bool, Stop> {
+        if run
+            .spend_checks
+            .as_ref()
+            .and_then(|checks| checks.other_key.as_deref())
+            .is_some_and(|step| step.ordinal == ordinal)
+        {
+            return Ok(true);
+        }
+        if !self.takes_other_key_at_limit()
+            || reminder
+            || run.provisional_model_step().is_some()
+            || run
+                .restart
+                .as_ref()
+                .and_then(|restart| restart.spend_pause())
+                .is_some()
+        {
+            return Ok(false);
+        }
+        let Some(present) = run
+            .budget_hold
+            .as_ref()
+            .zip(question.credential_id())
+            .and_then(|(hold, credential)| {
+                relay.spending_key(
+                    session,
+                    &run.run_id,
+                    hold,
+                    credential,
+                    run.applied_tier.unwrap_or(run.requested_tier),
+                    candidates,
+                )
+            })
+        else {
+            return Ok(false);
+        };
+
+        // The last question is the ordinary one, with its ordinary id. The first
+        // question needs a different id because replay cannot change whether a card is allowed.
+        let ask = question.clone().for_key(
+            crate::routing::request_uuid(["spending-key-strict", question.request_id()]),
+            &present.choice.credential_id,
+            Some(&present.hold.hold_id),
+        );
+        let bound = relay
+            .bind_key_verdict(present.hold.owner(), &run.run_id, &ask, true, deadline)
+            .await;
+        self.store
+            .write(session, |tx| {
+                let mut current = match self.spend_current(tx, &run.run_id, revision)? {
+                    Ok(run) => run,
+                    Err(stop) => return Ok(Err(stop)),
+                };
+                let checks = current
+                    .spend_checks
+                    .as_mut()
+                    .ok_or(rusqlite::Error::InvalidQuery)?;
+                if checks.ordinal != ordinal {
+                    return Ok(Err(Stop::RunEnded));
+                }
+                if checks
+                    .other_key
+                    .as_ref()
+                    .is_none_or(|step| step.ordinal != ordinal)
+                {
+                    checks.other_key = Some(Box::new(Step {
+                        ordinal,
+                        sequence: 0,
+                        key: key.to_owned(),
+                        present,
+                        original: question.clone(),
+                        limited: Vec::new(),
+                        first_limit: None,
+                        phase: Phase::First { ask, bound },
+                    }));
+                    tx.put_run_state(&run.run_id, &current)?;
+                }
+                Ok(Ok(true))
+            })
+            .map_err(check_store_error)?
+    }
+
+    fn search_run(
+        &self,
+        tx: &store::Tx<'_>,
+        run: &str,
+        ordinal: u64,
+    ) -> rusqlite::Result<Option<RunRecord>> {
+        Ok(self.admitted_run_in(tx)?.filter(|current| {
+            current.run_id == run
+                && !current.cancel_requested
+                && !current.is_plan_paused()
+                && current.spend_checks.as_ref().is_some_and(|checks| {
+                    checks.ordinal == ordinal
+                        && checks.other_key.as_ref().is_some_and(|step| {
+                            let admission = match &step.phase {
+                                Phase::Ready { admission, .. } => admission,
+                                _ => &step.present.hold.admission_id,
+                            };
+                            step.ordinal == ordinal
+                                && current
+                                    .budget_hold
+                                    .as_ref()
+                                    .is_some_and(|hold| &hold.admission_id == admission)
+                        })
+                })
+        }))
+    }
+
+    fn save_key_phase(
+        &self,
+        session: &str,
+        run: &RunRecord,
+        mut step: Step,
+        phase: Phase,
+    ) -> Result<(), Stop> {
+        let sequence = step.sequence;
+        step.sequence += 1;
+        step.phase = phase;
+        self.store
+            .write(session, |tx| {
+                let current = self.search_run(tx, &run.run_id, step.ordinal)?;
+                let Some(mut current) = current else {
+                    return Ok(());
+                };
+                let checks = current
+                    .spend_checks
+                    .as_mut()
+                    .expect("an open search has checks");
+                if checks
+                    .other_key
+                    .as_ref()
+                    .is_none_or(|active| active.sequence != sequence)
+                {
+                    return Ok(());
+                }
+                checks.other_key = Some(Box::new(step));
+                tx.put_run_state(&run.run_id, &current)
+            })
+            .map_err(check_store_error)
+    }
+
+    async fn last_key_phase(
+        &self,
+        relay: &Relay,
+        run: &RunRecord,
+        step: &Step,
+        limit: SpendLimit,
+        exhausted: bool,
+        deadline: Instant,
+    ) -> Phase {
+        if run.refuses_limit {
+            let mut detail = SpendLimitReached::new(limit);
+            detail.keys_exhausted = exhausted;
+            Phase::Limit {
+                detail: Box::new(detail),
+            }
+        } else {
+            let bound = relay
+                .bind_key_verdict(
+                    step.present.hold.owner(),
+                    &run.run_id,
+                    &step.original,
+                    false,
+                    deadline,
+                )
+                .await;
+            Phase::Final { bound }
+        }
+    }
+
+    pub(in crate::runner) async fn drive_key_search(
+        &self,
+        relay: &Arc<Relay>,
+        session: &str,
+        run_id: &str,
+        ordinal: u64,
+        plugin_request_id: Option<&str>,
+        deadline: Instant,
+    ) -> Result<Progress, Stop> {
+        loop {
+            let Some(run) = self
+                .store
+                .snapshot(session, |tx| self.search_run(tx, run_id, ordinal))
+                .map_err(check_store_error)?
+            else {
+                return Ok(Progress::Stopped);
+            };
+            let mut step = *run
+                .spend_checks
+                .as_ref()
+                .and_then(|checks| checks.other_key.clone())
+                .expect("a live search has a step");
+            let denial = |detail, owner, budget_verdict| {
+                Progress::Denied(Box::new(VerdictPause {
+                    ordinal,
+                    plugin_request_id: plugin_request_id.map(str::to_owned),
+                    question: step.original.clone(),
+                    spend_limit: detail,
+                    budget_verdict,
+                    owner,
+                }))
+            };
+            match &step.phase {
+                Phase::Ready { choice, .. } => {
+                    return Ok(Progress::Ready {
+                        choice: choice.clone(),
+                        revision: run.spend_revision(),
+                        question: Box::new(match choice {
+                            Some(choice) => {
+                                let hold = run.budget_hold.as_ref().ok_or(Stop::RunEnded)?;
+                                step.original.for_key(
+                                    verdict_id(
+                                        &hold.admission_id,
+                                        run_id,
+                                        ordinal,
+                                        &choice.credential_id,
+                                    ),
+                                    &choice.credential_id,
+                                    Some(&hold.hold_id),
+                                )
+                            }
+                            None => step.original,
+                        }),
+                    })
+                }
+                Phase::Limit { detail } => {
+                    return Ok(denial((**detail).clone(), None, BudgetDenial::Refuse))
+                }
+                Phase::End { error } => return Ok(Progress::End(error.clone())),
+                _ if Instant::now() >= deadline => return Ok(Progress::Wait(None)),
+                _ => {}
+            }
+            let (phase, discarded) = match &step.phase {
+                Phase::Route { ask } => match relay
+                    .ask_other_key(
+                        session,
+                        run_id,
+                        run.scope.as_ref(),
+                        &step.present,
+                        ask,
+                        deadline,
+                    )
+                    .await
+                {
+                    Search::Grant(grant) => {
+                        if !step.accepts(&grant) {
+                            // An unusable grant is not evidence that there are no other keys.
+                            return Ok(Progress::Wait(None));
+                        }
+                        // The relay recorded the grant before handing us its answer. The
+                        // next read also catches a stop that landed while it was on the wire.
+                        continue;
+                    }
+                    Search::NoKey { exhausted } => {
+                        let limit = step
+                            .first_limit
+                            .clone()
+                            .expect("only a refusal starts a search");
+                        (
+                            self.last_key_phase(relay, &run, &step, limit, exhausted, deadline)
+                                .await,
+                            None,
+                        )
+                    }
+                    Search::Wider(detail) => (
+                        self.last_key_phase(relay, &run, &step, detail.limit, false, deadline)
+                            .await,
+                        None,
+                    ),
+                    Search::Ended(error) => (Phase::End { error }, None),
+                    Search::Unsettled(wait) => {
+                        if let Some(repeated) =
+                            wait.repeat(ask.clone()).filter(|repeated| repeated != ask)
+                        {
+                            self.save_key_phase(
+                                session,
+                                &run,
+                                step,
+                                Phase::Route { ask: repeated },
+                            )?;
+                        }
+                        return Ok(Progress::Wait(Some(wait)));
+                    }
+                    Search::Unanswered => return Ok(Progress::Wait(None)),
+                },
+                Phase::Returning {
+                    grant,
+                    next,
+                    hold_returned,
+                } => {
+                    if let Some(hold) = grant.hold.as_ref().filter(|_| !hold_returned) {
+                        if !relay
+                            .release_budget_hold(
+                                run.scope.as_ref(),
+                                hold.owner(),
+                                &hold.hold_id,
+                                None,
+                                deadline.saturating_duration_since(Instant::now()),
+                            )
+                            .await
+                        {
+                            return Ok(Progress::Wait(None));
+                        }
+                        (
+                            Phase::Returning {
+                                grant: grant.clone(),
+                                next: next.clone(),
+                                hold_returned: true,
+                            },
+                            None,
+                        )
+                    } else {
+                        if !relay
+                            .return_spending_admission(&step.present, grant, deadline)
+                            .await
+                        {
+                            return Ok(Progress::Wait(None));
+                        }
+                        (*next.clone(), None)
+                    }
+                }
+                Phase::Candidate {
+                    grant,
+                    ask,
+                    bound: None,
+                } => {
+                    let owner = match &grant.hold {
+                        Some(hold) => hold.owner().to_owned(),
+                        None => {
+                            let Some(owner) = relay.discover_budget_owner(deadline).await else {
+                                return Ok(Progress::Wait(None));
+                            };
+                            owner
+                        }
+                    };
+                    if owner != step.present.hold.owner() {
+                        return Ok(Progress::OwnerChanged);
+                    }
+                    let bound = relay
+                        .bind_key_verdict(&owner, run_id, ask, true, deadline)
+                        .await;
+                    (
+                        Phase::Candidate {
+                            grant: grant.clone(),
+                            ask: ask.clone(),
+                            bound: Some(bound),
+                        },
+                        None,
+                    )
+                }
+                Phase::First { .. }
+                | Phase::Candidate { bound: Some(_), .. }
+                | Phase::Final { .. } => {
+                    let (ask, bound) = match &step.phase {
+                        Phase::Final { bound } => (&step.original, bound),
+                        Phase::First { ask, bound }
+                        | Phase::Candidate {
+                            ask,
+                            bound: Some(bound),
+                            ..
+                        } => (ask, bound),
+                        _ => unreachable!(),
+                    };
+                    let candidate = match &step.phase {
+                        Phase::Candidate { grant, .. } => Some(grant),
+                        _ => None,
+                    };
+                    let final_ask = matches!(step.phase, Phase::Final { .. });
+                    let answer = relay
+                        .key_verdict(run.scope.as_ref(), (session, run_id), ask, bound, deadline)
+                        .await;
+                    match answer {
+                        BudgetAnswer::Verdict(
+                            Verdict::Allow {
+                                hold_id,
+                                hold_expires_at_ms,
+                            },
+                            owner,
+                        ) => {
+                            if let Some(grant) = candidate {
+                                let Some(hold) = grant.hold.clone().or_else(|| {
+                                    hold_id
+                                        .filter(|id| !id.is_empty())
+                                        .map(|hold_id| PlacedHold {
+                                            hold_id,
+                                            expires_at_ms: hold_expires_at_ms.unwrap_or_else(
+                                                super::super::spend_holds::unknown_hold_end,
+                                            ),
+                                            admission_id: grant.id.clone(),
+                                            owner: Some(owner),
+                                        })
+                                }) else {
+                                    return Ok(Progress::Wait(None));
+                                };
+                                self.commit_key_change(
+                                    relay, session, &run, &step, grant, ask, hold,
+                                )?;
+                                continue;
+                            }
+                            (
+                                Phase::Ready {
+                                    choice: None,
+                                    admission: step.present.hold.admission_id.clone(),
+                                },
+                                None,
+                            )
+                        }
+                        BudgetAnswer::GoOn if candidate.is_none() => (
+                            Phase::Ready {
+                                choice: None,
+                                admission: step.present.hold.admission_id.clone(),
+                            },
+                            None,
+                        ),
+                        BudgetAnswer::Verdict(verdict @ Verdict::Refuse { .. }, _) => {
+                            let credential =
+                                ask.credential_id().expect("key verdict has a credential");
+                            let own = verdict.is_own_key_limit(credential);
+                            let Verdict::Refuse { limit } = verdict else {
+                                unreachable!()
+                            };
+                            if *limit.effective_reason()
+                                == cortexkit_role_budget::RefuseReason::TotalsUnsynced
+                            {
+                                return Ok(Progress::Wait(Some(spend_wait::Unsettled::owner(
+                                    cortexkit_role_budget::spending_unsettled_retry_pause(None),
+                                ))));
+                            }
+                            if final_ask {
+                                return Ok(denial(
+                                    SpendLimitReached::new(limit),
+                                    None,
+                                    BudgetDenial::Refuse,
+                                ));
+                            }
+                            if !own {
+                                (
+                                    self.last_key_phase(relay, &run, &step, limit, false, deadline)
+                                        .await,
+                                    candidate.cloned(),
+                                )
+                            } else {
+                                if step.first_limit.is_none() {
+                                    step.first_limit = Some(limit.clone());
+                                }
+                                step.limited.push(credential.to_owned());
+                                let phase = if step.limited.len() >= MAX_LIMITED_KEYS {
+                                    self.last_key_phase(
+                                        relay,
+                                        &run,
+                                        &step,
+                                        step.first_limit.clone().unwrap_or(limit),
+                                        false,
+                                        deadline,
+                                    )
+                                    .await
+                                } else {
+                                    step.next_route(session)
+                                };
+                                (phase, candidate.cloned())
+                            }
+                        }
+                        BudgetAnswer::Verdict(Verdict::Pending { limit, card_id }, owner)
+                            if final_ask =>
+                        {
+                            return Ok(denial(
+                                SpendLimitReached::new(limit).with_card_id(card_id),
+                                Some(owner),
+                                BudgetDenial::Pending,
+                            ));
+                        }
+                        BudgetAnswer::Unsettled { retry_pause } => {
+                            return Ok(Progress::Wait(Some(spend_wait::Unsettled::owner(
+                                retry_pause,
+                            ))))
+                        }
+                        BudgetAnswer::OwnerChanged => return Ok(Progress::OwnerChanged),
+                        BudgetAnswer::GoOn | BudgetAnswer::Verdict(..) | BudgetAnswer::Wait => {
+                            return Ok(Progress::Wait(None))
+                        }
+                    }
+                }
+                Phase::Ready { .. } | Phase::Limit { .. } | Phase::End { .. } => unreachable!(),
+            };
+            let phase = match discarded {
+                Some(grant) => Phase::Returning {
+                    grant,
+                    next: Box::new(phase),
+                    hold_returned: false,
+                },
+                None => phase,
+            };
+            self.save_key_phase(session, &run, step, phase)?;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_key_change(
+        &self,
+        relay: &Relay,
+        session: &str,
+        asked: &RunRecord,
+        step: &Step,
+        grant: &Grant,
+        question: &Question,
+        hold: PlacedHold,
+    ) -> Result<(), Stop> {
+        let run_id = &asked.run_id;
+        let choice = relay.other_key_choice(session, run_id, &step.present, grant, hold.clone());
+        let installed = relay
+            .commit_reasked_choice(
+                session,
+                run_id,
+                &choice,
+                Some(&step.present.hold.admission_id),
+                || {
+                    self.store.write(session, |tx| {
+                        let mut current = self.search_run(tx, run_id, step.ordinal)?;
+                        if let Some(current) = &mut current {
+                            let search = current
+                                .spend_checks
+                                .as_ref()
+                                .and_then(|checks| checks.other_key.as_ref())
+                                .expect("active search");
+                            if search.sequence != step.sequence {
+                                return Ok((false, 0));
+                            }
+                            let now = self.now();
+                            let mut queued = choice.store_start(tx.tx, now)?;
+                            queued += step.present.store_retirement(tx.tx, run_id, now)?;
+                            super::super::spend_holds::install_selection_hold(
+                                tx,
+                                current,
+                                Some(&hold),
+                                &grant.choice.credential_id,
+                            )?;
+                            let checks = current.spend_checks.as_mut().expect("active search");
+                            let search = checks.other_key.as_mut().expect("active search");
+                            search.phase = Phase::Ready {
+                                choice: Some(grant.choice.clone()),
+                                admission: hold.admission_id.clone(),
+                            };
+                            search.sequence += 1;
+                            checks
+                                .key_retirements
+                                .insert(step.ordinal, step.present.hold.admission_id.clone());
+                            checks.hold_start = Some(HoldStart {
+                                hold_id: hold.hold_id.clone(),
+                                ordinal: step.ordinal,
+                            });
+                            let token = placement_token(
+                                session,
+                                run_id,
+                                &hold.admission_id,
+                                &grant.choice.credential_id,
+                            );
+                            checks.claude_placements.insert(
+                                token,
+                                ClaudePlacement {
+                                    admission_id: hold.admission_id.clone(),
+                                    credential_id: grant.choice.credential_id.clone(),
+                                },
+                            );
+                            if let Some(checked) = checks.steps.get_mut(&step.key) {
+                                checked.save(question.clone().on_hold(&hold.hold_id));
+                            }
+                            tx.put_run_state(run_id, current)?;
+                            Ok((true, queued))
+                        } else {
+                            let mut grant = grant.clone();
+                            grant.hold = Some(hold);
+                            let queued =
+                                step.release(tx, run_id, asked.scope.as_ref(), &grant, self.now())?;
+                            Ok((false, queued))
+                        }
+                    })
+                },
+            )
+            .map_err(check_store_error)?;
+        if installed {
+            relay.record_switched_key_report(session, run_id, &grant.id, &grant.choice);
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn placement_token(
+    session: &str,
+    run: &str,
+    admission: &str,
+    credential: &str,
+) -> String {
+    crate::routing::request_uuid(["claude_step", session, run, admission, credential])
+}

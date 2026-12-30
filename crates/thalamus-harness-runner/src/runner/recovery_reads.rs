@@ -50,7 +50,7 @@ impl Runner {
         LOCAL_BODIES
             .scope((), async {
                 let text = |mut value: Value| {
-                    self.hide_awaited_account(binding, [&mut value])?;
+                    self.filter_route_reply(binding, [&mut value])?;
                     Ok(value.to_string())
                 };
                 let result = match method {

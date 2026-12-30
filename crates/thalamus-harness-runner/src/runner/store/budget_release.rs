@@ -22,6 +22,19 @@ impl Tx<'_> {
         run: &Value,
     ) -> rusqlite::Result<()> {
         let parse_error = |error| rusqlite::Error::ToSqlConversionFailure(Box::new(error));
+        if let Some(search) = run["spend_checks"]
+            .get("other_key")
+            .filter(|search| !search.is_null())
+        {
+            let search: super::super::spend_check::other_key::Step =
+                serde_json::from_value(search.clone()).map_err(parse_error)?;
+            let scope: Option<SessionScope> =
+                serde_json::from_value(run["scope"].clone()).map_err(parse_error)?;
+            if search.holds_candidate() {
+                self.routing_release_added.set(true);
+                search.release_candidate(self, run_id, scope.as_ref(), crate::now().0)?;
+            }
+        }
         if let Some(change) = run.get("model_change").filter(|change| !change.is_null()) {
             let change: super::super::model_change::OpenChange =
                 serde_json::from_value(change.clone()).map_err(parse_error)?;

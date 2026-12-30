@@ -374,6 +374,7 @@ pub(super) struct Live {
     names_final_refusals: bool,
     spend_check_waits: AtomicBool,
     spending_unsettled: AtomicBool,
+    other_key_at_limit: AtomicBool,
     connector: Box<dyn Connect>,
     cached: Arc<Mutex<Cached>>,
     connecting: tokio::sync::Mutex<()>,
@@ -418,6 +419,7 @@ impl Live {
             names_final_refusals: true,
             spend_check_waits: Default::default(),
             spending_unsettled: Default::default(),
+            other_key_at_limit: Default::default(),
             scopes: upgrade.scopes.clone(),
             connector: Box::new(DaemonConnector(connection, upgrade)),
             cached: Arc::new(Mutex::new(Cached::default())),
@@ -603,6 +605,10 @@ impl Provider for Live {
 
     fn set_spending_unsettled(&self, enabled: bool) {
         self.spending_unsettled.store(enabled, Ordering::Relaxed);
+    }
+
+    fn set_other_key_at_limit(&self, enabled: bool) {
+        self.other_key_at_limit.store(enabled, Ordering::Relaxed);
     }
 
     async fn lists_capability(&self, module: &str, capability: &str) -> Result<bool, CallFailure> {
@@ -793,6 +799,11 @@ impl Live {
                 cortexkit_role_budget::SPENDING_UNSETTLED_CONSUMER,
             ),
             (words.final_refusals, ENDS_ON_FINAL_REFUSAL),
+            // Routing can report exhausted keys at first admission too; only the reader envelope changes.
+            (
+                method == "route.account_for" && self.other_key_at_limit.load(Ordering::Relaxed),
+                cortexkit_role_budget::SPEND_KEYS_EXHAUSTED_CONSUMER,
+            ),
         ] {
             if named {
                 options = options

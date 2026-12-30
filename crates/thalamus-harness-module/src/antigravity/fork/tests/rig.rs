@@ -303,8 +303,8 @@ impl SpendGate for Services {
         _: &Session,
         _: &str,
         _: &Account,
-    ) -> Result<Option<String>, GatewayRefusal> {
-        Ok(None)
+    ) -> Result<crate::antigravity::gateway::services::SpendClearance, GatewayRefusal> {
+        Ok(Default::default())
     }
 }
 

@@ -78,6 +78,7 @@ pub(super) fn session_ref_for_host(name: &str, host: Host) -> Result<String, Har
         stamp: None,
         role_versions: None,
         neutral_roles: false,
+        spend_keys_exhausted: false,
     };
     binding.session_ref().map_err(|r| error(r.message))
 }
@@ -103,6 +104,7 @@ pub fn session_rows(root: &Path, name: &str) -> Result<Vec<u8>, HarnessError> {
         stamp: None,
         role_versions: None,
         neutral_roles: false,
+        spend_keys_exhausted: false,
     };
     let reference = binding.session_ref().map_err(|r| error(r.message))?;
     let path = root.join("data/cortexkit/thalamus-harness/store.db");
@@ -293,6 +295,7 @@ pub fn import_call(
         stamp: None,
         role_versions: None,
         neutral_roles: false,
+        spend_keys_exhausted: false,
     };
     let conn =
         Connection::open(root.join("data/cortexkit/thalamus-harness/store.db")).map_err(error)?;
@@ -1063,6 +1066,7 @@ pub(super) fn session_reference(name: &str) -> Result<String, HarnessError> {
         stamp: None,
         role_versions: None,
         neutral_roles: false,
+        spend_keys_exhausted: false,
     };
     binding.session_ref().map_err(|r| error(r.message))
 }

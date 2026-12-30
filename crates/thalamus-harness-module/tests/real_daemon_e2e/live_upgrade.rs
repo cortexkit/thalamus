@@ -133,6 +133,7 @@ async fn seed_session(data: &Path, work: &Path) {
         stamp: None,
         role_versions: None,
         neutral_roles: false,
+        spend_keys_exhausted: false,
     };
     let reference = binding.session_ref().unwrap();
     let record = json!({
