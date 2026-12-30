@@ -473,6 +473,8 @@ pub struct PiHeadHost {
     attached: Arc<Mutex<BTreeMap<String, Attached>>>,
     /// The Pis the module started, by launch token, until each is stopped or gone.
     hosted: Mutex<BTreeMap<String, HostedPi>>,
+    /// The Pis that this instance has let go for the next one ([`Self::leave_to_next`]).
+    left_to_next: Mutex<std::collections::BTreeSet<String>>,
     /// Where Pi comes from when `config.json` has no section for it.
     programs: std::sync::OnceLock<Arc<crate::harness_programs::Programs>>,
     #[cfg(any(unix, windows))]
@@ -644,6 +646,7 @@ impl PiHeadHost {
             ledger,
             attached: Arc::default(),
             hosted: Mutex::new(BTreeMap::new()),
+            left_to_next: Mutex::default(),
             programs: Default::default(),
             #[cfg(any(unix, windows))]
             session_supervisor: Mutex::default(),
@@ -1126,6 +1129,18 @@ impl PiHeadHost {
     /// unknown outcome ([`Self::abandon_handed`]).
     pub fn release_pi_hashed(&self, token: &str) {
         self.unbind_pi_hashed(token, true);
+    }
+
+    /// Called before this instance lets go of the Pi whose launch token hashes to `hash`: from
+    /// then on that Pi's requests wait for the next instance. The link to its holder closes a
+    /// little later than its session is unbound here, and a refusal in between would make the
+    /// extension end the Pi's turn.
+    pub(crate) fn leave_to_next(&self, hash: &str) {
+        self.left_to_next.lock().unwrap().insert(hash.to_owned());
+    }
+
+    pub(crate) fn left_to_next(&self, hash: &str) -> bool {
+        self.left_to_next.lock().unwrap().contains(hash)
     }
 
     /// This module instance lets go of the Pi whose launch token hashes to `token`, which

@@ -446,6 +446,32 @@ impl Endpoint {
         headers: &[(String, String)],
         value: Value,
     ) -> (StatusCode, Value) {
+        let waits = || {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"error": crate::pi_head::RECOVERING}),
+            )
+        };
+        if self.host.left_to_next(hash) {
+            return waits();
+        }
+        let answer = self.exchange_loaded(hash, head, path, headers, value).await;
+        // One that was under way when the Pi was let go fails for that reason alone.
+        let refused = !answer.0.is_success() || answer.1["accepted"] == false;
+        if refused && self.host.left_to_next(hash) {
+            return waits();
+        }
+        answer
+    }
+
+    async fn exchange_loaded(
+        &self,
+        hash: &str,
+        head: &str,
+        path: &str,
+        headers: &[(String, String)],
+        value: Value,
+    ) -> (StatusCode, Value) {
         if let Some(loader) = self.loader.get() {
             loader.hear(&format!("pi:{head}"), headers);
         }

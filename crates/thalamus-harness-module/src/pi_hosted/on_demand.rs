@@ -1503,6 +1503,7 @@ impl Supervisor {
             && (generation.is_active()
                 || (generation.reopen.is_some() && state.borrow().phase != Phase::Retired))
         {
+            self.settings.host.leave_to_next(generation.id());
             generation.retire("module_stopping", false);
             self.forget(&generation, false);
             generation.stopped.send_replace(Some(true));

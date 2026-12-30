@@ -10,10 +10,15 @@ pub(super) struct Restarted {
 
 impl Restarted {
     pub(super) async fn new(rig: &SessionRig) -> Self {
+        let held: Vec<_> = rig.supervisor.generations();
+        let held = held.iter().filter(|held| held.is_active());
+        let held: Vec<_> = held.map(|held| held.id().to_owned()).collect();
         rig.halt.send_replace(Halt::Release);
         tokio::time::timeout(WAIT, rig.supervisor.settled())
             .await
             .unwrap();
+        let host = &rig.supervisor.settings.host;
+        assert!(held.iter().all(|held| host.left_to_next(held)));
         let endpoint = open_tests::restarted(&rig.fixture);
         let (runner, host) = open_tests::parts(&endpoint);
         runner.set_carry_containment(true);

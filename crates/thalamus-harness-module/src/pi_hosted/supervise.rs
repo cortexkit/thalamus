@@ -2226,6 +2226,7 @@ async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::
         // A Pi let go runs on for the next instance, and what was handed to it may still
         // land there; from any other end, nothing handed to it lands.
         if matches!(end, RunEnd::Release) {
+            settings.host.leave_to_next(&hash);
             settings.host.let_go_pi_hashed(&hash);
         } else {
             settings.host.release_pi_hashed(&hash);

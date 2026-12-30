@@ -892,6 +892,44 @@ async fn a_held_pi_s_attach_waits_for_adoption_and_is_taken_by_its_launch_hash()
     assert!(attached_to(&endpoint, "pi-one"));
 }
 
+/// The link to a Pi's holder closes a little later than the Pi is let go for the next module
+/// instance. What the Pi asks in between waits for that instance instead of being refused,
+/// also what was asked before and is answered only then.
+#[tokio::test]
+async fn a_pi_that_was_let_go_waits_for_the_next_module_instance() {
+    let f = fixture();
+    open(&f, "pi-one").await;
+    let (runner, host) = parts(&f.endpoint);
+    let hash = crate::pi_head::launch_hash(TEST_LAUNCH);
+    let reference = {
+        let attached = host.attached.lock().unwrap();
+        attached.values().next().unwrap().reference.clone()
+    };
+    let busy = runner.lock(&reference).await;
+    let under_way = f
+        .endpoint
+        .exchange_held(&hash, shim_v4::PI_OPEN, payload("pi-one"));
+    tokio::pin!(under_way);
+    assert!(futures_util::poll!(&mut under_way).is_pending());
+
+    host.leave_to_next(&hash);
+    host.let_go_pi_hashed(&hash);
+    let rendered = json!({"protocol_version": 4, "request_id": uuid::Uuid::new_v4(),
+        "session_id": "pi-one", "phases": {}});
+    for (path, body) in [
+        (shim_v4::PI_OPEN, payload("pi-one")),
+        (shim_v4::PI_STEP_RENDERED, rendered),
+    ] {
+        let (status, reply) = f.endpoint.exchange_held(&hash, path, body).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path} {reply}");
+        assert_eq!(reply["error"], "recovering", "{path}");
+    }
+    drop(busy);
+    let (status, reply) = under_way.await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{reply}");
+    assert_eq!(reply["error"], "recovering");
+}
+
 /// A request that reaches the module through a held Pi's holder speaks for that Pi only:
 /// an attach is checked against the Pi's launch, as any attach is, and any other request
 /// must name a session bound to that Pi. A long poll comes as its query.
