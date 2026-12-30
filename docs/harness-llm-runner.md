@@ -65,6 +65,7 @@ lists above and to Antigravity's lists below:
 | Additional operation | `session.hold` |
 | Additional capabilities | `wait_for_account`, `session_hold`, `on_spend_limit`, `turn_end_stamp` |
 | Since 0.1.5 | `mid_run_model` with the operation `session.model_change_costs`, `spend_check_wait`, `spending_unsettled`, `follows_folder` |
+| Since 0.1.6 | `selected_turn` |
 | Spending groups on Claude Code and Antigravity | `decision_accounts_only` |
 
 Every host's description also carries a `harness_move` member (llm-runner §9.29). It
@@ -2328,6 +2329,19 @@ reply will take. A Pi call is `succeeded` or `failed` once its result is stored,
 never runs those calls. On OpenCode 2 and Pi the list reads the same after a module restart:
 OpenCode 2's call records and Pi's journal are durable, and on Pi the list keeps nothing
 of its own but the paging cursors it hands out.
+
+### A message sent again on a chosen model (`selected_turn`)
+
+An app can send a message again that never reached a model, for example because the plan's
+limit was used up and the person then chose another model: `session.send` with
+`delivery: "selected_turn"`, the `model`, and `replaces: {send_id}` for the old message. The
+runner accepts it only while its own record proves that the old message was never handed to a
+harness (`replaced_send_unproven` otherwise) and while the model, effort and speed are the
+session's present choice (`selection_changed` otherwise). The message waits in line and always
+starts a turn of its own on exactly that model, never on a fallback. When the choice has
+changed again by then, it ends `not_delivered` with the reason `selection_changed`.
+
+After a rollback to 0.1.5, such a waiting message stays unsent.
 
 ### Another model in a running turn (`mid_run_model`)
 

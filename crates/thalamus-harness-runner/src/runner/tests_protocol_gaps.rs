@@ -52,11 +52,6 @@ const GROUPS_NOT_DECLARED: &[(&str, &str, &str)] = &[
         "linked sessions need a verified parent before a saved account or approval can be used",
     ),
     (
-        capabilities::SELECTED_TURN,
-        "OPCA",
-        "the previous public version must leave guarded retries unsent on rollback",
-    ),
-    (
         capabilities::CARD_WITHDRAWAL,
         "OPCA",
         "not declared until all hosts pass; OpenCode 2 does not reliably withdraw the recorded card on interrupt",
@@ -169,6 +164,7 @@ async fn each_part_of_the_contract_is_served_or_has_a_reason() {
         let runner = &fixture.runner;
         runner.set_plan_waits(true);
         runner.set_mid_run_model(true);
+        runner.set_selected_turn(true);
         runner.set_session_holds(true);
         runner.set_spend_limit_refusals(true);
         runner.set_turn_end_stamps(true);

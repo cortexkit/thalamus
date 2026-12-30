@@ -804,6 +804,7 @@ pub(crate) fn open_runner(
     runner.set_spending_unsettled(true);
     runner.set_turn_end_stamps(true);
     runner.set_mid_run_model(true);
+    runner.set_selected_turn(true);
     runner.set_follows_folder(true);
     runner.set_package_source(Arc::new(
         crate::runner::harness_move::package_route::Daemon::new(
