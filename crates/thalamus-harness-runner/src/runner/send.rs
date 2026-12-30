@@ -3634,11 +3634,16 @@ impl Runner {
             }
             self.upload_facts(session_ref, &uploads)?;
         }
+        // A plain queued send is kept on Pi as an order that only starts a run
+        // (`delivery::delivery_order`), and it is as direct there as without one.
+        let only_starts = ordered.as_ref().is_none_or(|order| {
+            order.modes == [cortexkit_role_llm_runner::delivery_order::Mode::IdleStart]
+        });
         let direct_folder_check = first
             || looks.workdir_checked
             || (self.follows_folder()
                 && idle
-                && ordered.is_none()
+                && only_starts
                 && drain.is_none()
                 && !session.history_intake_open
                 && !self.intake_scheduled(session_ref));

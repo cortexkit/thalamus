@@ -575,6 +575,37 @@ async fn follows_folder_same_send_id_replays_a_direct_refusal_after_the_folder_a
     .unwrap();
 }
 
+/// A chat that has run already, and whose folder went away. A message that waited for the
+/// refusal would stand in the chat as sent, and only fail a moment later.
+#[tokio::test]
+async fn follows_folder_a_message_that_would_start_a_turn_is_refused_at_once() {
+    let f = fixture();
+    f.runner.set_follows_folder(true);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("project");
+    std::fs::create_dir(&path).unwrap();
+    let mut route = owner();
+    route.set_folder(&path);
+    let reference = route.session_ref().unwrap();
+    service(&f, &route);
+    f.call(&route, "session.send", send("hello", "first"))
+        .await
+        .unwrap();
+    f.handover_finished(&reference).await;
+    f.host.answer(&f.host.only(), "first answer");
+    f.observe(&reference).await;
+    std::fs::remove_dir(&path).unwrap();
+
+    let offers = f.host.delivery_offers.load(Ordering::SeqCst);
+    for (id, delivery) in [("plain", json!("queue")), ("order", json!(["idle_start"]))] {
+        let params = json!({"prompt":"second", "send_id":id, "delivery":delivery});
+        let refused = f.call(&route, "session.send", params).await.unwrap_err();
+        assert_eq!(refused.code, INVALID_PARAMS, "{id}: {refused:?}");
+        assert_eq!(json!(refused)["detail"]["path"], json!(path), "{id}");
+    }
+    assert_eq!(f.host.delivery_offers.load(Ordering::SeqCst), offers);
+}
+
 /// "Send now" holds the send gate while its look hands the message over. The rule once made that
 /// look wait for the same gate, and the running turn took its next step without the message.
 #[tokio::test]
