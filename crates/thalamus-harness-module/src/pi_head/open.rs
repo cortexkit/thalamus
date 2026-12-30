@@ -1407,9 +1407,6 @@ impl Endpoint {
             .runner
             .session(reference)
             .map_err(|_| "shim_unavailable")?;
-        self.runner
-            .answer_message_exclusions(reference, &mut answer)
-            .map_err(|_| "shim_unavailable")?;
         // The plan generation the request goes out under, which the extension names back
         // when it keeps this request (`held`).
         if let Some(session) = &session_record {
@@ -1442,9 +1439,10 @@ impl Endpoint {
             false,
         ) {
             Ok(held) => held,
-            Err(crate::opencode2::short_answer::Unanswered::Convert) => {
-                return Err("shim_unavailable")
-            }
+            Err(
+                crate::opencode2::short_answer::Unanswered::Convert
+                | crate::opencode2::short_answer::Unanswered::LeftOut,
+            ) => return Err("shim_unavailable"),
             Err(
                 crate::opencode2::short_answer::Unanswered::TurnNotes(error)
                 | crate::opencode2::short_answer::Unanswered::Rides(error),

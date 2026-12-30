@@ -203,6 +203,17 @@ async fn trip(first: &str, second: &str) {
     for (visit, to) in [first, second, first, OPENCODE2].into_iter().enumerate() {
         let edge = format!("{previous}-to-{to}");
         eprintln!("Starting {edge}");
+        for n in 1..=2 {
+            let prompt = format!("visit-{visit}-stopped-{n}");
+            hold(previous, true);
+            Box::pin(stop_before_the_answer(&runner, &source, &prompt, || {
+                let requests = asked(previous);
+                requests.iter().any(|request| request.contains(&prompt))
+            }))
+            .await;
+            hold(previous, false);
+            unanswered.push(prompt);
+        }
         let target = match to {
             CLAUDE => claude_model(),
             ANTIGRAVITY => json!({"provider":"google", "model":agy::MODEL}),
@@ -280,19 +291,6 @@ async fn trip(first: &str, second: &str) {
                     .contains(&reference),
                 "{edge}: the gateway timed out matching a prompt in the translated journal"
             );
-        }
-        for n in 1..=2 {
-            let prompt = format!("visit-{visit}-stopped-{n}");
-            hold(to, true);
-            Box::pin(stop_before_the_answer(
-                &runner,
-                &moved.binding,
-                &prompt,
-                || asked(to).iter().any(|request| request.contains(&prompt)),
-            ))
-            .await;
-            hold(to, false);
-            unanswered.push(prompt);
         }
         previous = to;
         last_closed = border;

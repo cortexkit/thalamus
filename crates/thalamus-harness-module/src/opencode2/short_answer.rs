@@ -144,7 +144,11 @@ pub(crate) fn tail<'a>(
         }
         PlanItem::Insert { .. } => false,
     });
-    if !untouched {
+    let mids = tail.iter().filter_map(|item| match item {
+        PlanItem::Entry { mid, .. } => Some(mid.as_str()),
+        PlanItem::Insert { .. } => None,
+    });
+    if !untouched || appends_left_out(held, surface, mids) {
         return Err(Differs::TailEdited);
     }
     // The numbers of each appended message that has any, as the plan gives them and as
@@ -172,6 +176,27 @@ pub(crate) fn tail<'a>(
         return Err(Differs::NumbersDiffer);
     }
     Ok(tail)
+}
+
+/// Whether the request would append a message that no request carries: a reply that a person
+/// stopped or a restart cut (`excluded_message_ids`). `appended` are the messages after the
+/// kept request. The plugin learns of a new one from this answer, when it has put the appended
+/// messages together already, so it refuses a short answer over one. One that already had text
+/// also shows in the numbers; a reply stopped before its first word has none.
+fn appends_left_out<'a>(
+    held: &Value,
+    surface: &Value,
+    appended: impl Iterator<Item = &'a str>,
+) -> bool {
+    let Some(left_out) = surface["excluded_message_ids"].as_array() else {
+        return false;
+    };
+    let left_out: Vec<&str> = left_out.iter().filter_map(Value::as_str).collect();
+    // OpenCode 2's plan doesn't list such a message, but OpenCode's ids are in time order.
+    let of_opencode = |mid: &str| mid.starts_with("msg_");
+    let through = held["through"].as_str().filter(|mid| of_opencode(mid));
+    let after = |mid: &&str| through.is_some_and(|through| of_opencode(mid) && *mid > through);
+    left_out.iter().any(after) || appended.into_iter().any(|mid| left_out.contains(&mid))
 }
 
 /// Whether the plugin's kept request still leads a request of a session with no
@@ -209,7 +234,9 @@ fn unplanned(held: &Value, surface: &Value) -> Result<Vec<String>, Differs> {
         .as_object()
         .into_iter()
         .flat_map(|drop| drop.keys().map(String::as_str));
-    if dropped.any(|mid| appended.contains(&mid)) {
+    if dropped.any(|mid| appended.contains(&mid))
+        || appends_left_out(held, surface, appended.iter().copied())
+    {
         return Err(Differs::TailEdited);
     }
     let ridden: Vec<String> = rides["items"]
@@ -250,6 +277,8 @@ pub(crate) fn answer(surface: &mut Value, held: Result<Value, Differs>) {
 pub(crate) enum Unanswered {
     /// The plan could not be converted to JSON.
     Convert,
+    /// The messages that no request carries could not be read.
+    LeftOut,
     /// The session's turn notes could not be read.
     TurnNotes(crate::Error),
     /// The sends riding the appended messages' tool results could not be read.
@@ -279,6 +308,9 @@ pub(crate) fn plan_and_notes(
     model: Option<&str>,
     rides_by_call: bool,
 ) -> Result<Option<Result<Value, Differs>>, Unanswered> {
+    runner
+        .answer_message_exclusions(reference, answer)
+        .map_err(|_| Unanswered::LeftOut)?;
     let Some(plan) = plan else {
         let reached = held.map(|held| unplanned(held, answer));
         runner
@@ -387,6 +419,36 @@ mod tests {
             entry("msg_b", &[6, 7]),
             entry("msg_c", &[8, 9]),
         ])
+    }
+
+    /// Pi stores a reply that a person stopped before its first word, and lists it in the plan
+    /// without a number. OpenCode 2's plan doesn't have it at all.
+    #[test]
+    fn a_request_that_would_append_a_stopped_reply_is_answered_in_full() {
+        let pi = plan(vec![
+            entry("a0", &[5]),
+            entry("stopped", &[]),
+            entry("c2", &[8, 9]),
+        ]);
+        let mut of_pi = held();
+        of_pi["through"] = json!("a0");
+        of_pi["tail"] = json!([{"mid": "c2", "tags": [8, 9]}]);
+        assert!(tail(&of_pi, &surface(), Some(&pi)).is_ok());
+        for (held, plan, before, new) in [
+            (of_pi, &pi, "f9", "stopped"),
+            (held(), &three(), "msg_0", "msg_ab"),
+        ] {
+            let mut surface = surface();
+            surface["excluded_message_ids"] = json!([before]);
+            assert!(tail(&held, &surface, Some(plan)).is_ok(), "{before}");
+            surface["excluded_message_ids"] = json!([before, new]);
+            let answered = tail(&held, &surface, Some(plan));
+            assert_eq!(answered, Err(Differs::TailEdited), "{new}");
+        }
+        // Without a compaction plan the plugin lists the ids of what it appends.
+        let mut surface = surface();
+        surface["excluded_message_ids"] = json!(["msg_b"]);
+        assert_eq!(unplanned(&held(), &surface), Err(Differs::TailEdited));
     }
 
     /// A plugin that holds the request through a message is answered the plan's items

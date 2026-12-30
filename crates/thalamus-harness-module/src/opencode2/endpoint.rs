@@ -1373,9 +1373,10 @@ impl Endpoint {
                         true,
                     ) {
                         Ok(held) => held,
-                        Err(super::short_answer::Unanswered::Convert) => {
-                            return Err("shim_unavailable")
-                        }
+                        Err(
+                            super::short_answer::Unanswered::Convert
+                            | super::short_answer::Unanswered::LeftOut,
+                        ) => return Err("shim_unavailable"),
                         Err(super::short_answer::Unanswered::TurnNotes(error)) => {
                             tracing::warn!(target: "opencode2", %session, %error,
                                 "a model step was refused: its turn notes could not be read");
