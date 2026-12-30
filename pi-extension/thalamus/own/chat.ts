@@ -306,8 +306,8 @@ export function createOwnChats({ call, open, saved, helpers, clean = libraryClea
           chat.away = false;
         } catch (error) {
           onError(error);
-          // Later in a chat only a call decides that (`left`): other tools cost a new prompt
-          // cache, and CortexKit is away for a moment at each update, too.
+          // Later in a chat only a call decides that (`left`). Other tools cost a new prompt cache,
+          // and CortexKit also stops for a moment whenever it updates itself.
           if (neverSent(error) || String(codeOf(error)).startsWith("personal_")) chat.away = true;
           chat.guidance ??= (await saved.read(session).catch(() => undefined))?.guidance;
         }

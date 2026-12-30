@@ -109,8 +109,8 @@ export function createOwnChats({ call, saved, clean = libraryClean, limits = asy
       return step;
     } catch (error) {
       onError(error);
-      // Later in a chat only a call decides that (`left`): other tools cost a new prompt cache,
-      // and CortexKit is away for a moment at each update, too.
+      // Later in a chat only a call decides that (`left`). Other tools cost a new prompt cache,
+      // and CortexKit also stops for a moment whenever it updates itself.
       if (first && (neverSent(error) || String(codeOf(error)).startsWith("personal_"))) chat.away = true;
       return undefined;
     }
