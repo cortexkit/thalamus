@@ -107,35 +107,35 @@ settings_object!(Settings {
     // Expert: carrying hosts across restarts is a deployment-level decision.
     carry_containment: bool = true => |value| level(boolean(
         value,
-        "Keep hosts across restarts",
-        "Keep hosts running across a module restart when the daemon supports carrying them.",
+        "Keep chats running during an update",
+        "Answers in OpenCode 2 and Pi go on while Third-Party Harnesses restarts or is updated.",
     ), "expert"),
     // Expert: billing declarations belong to deployment owners. `declare` inherits this level.
     payer: Payer = Payer::default() => |_| level(titled(
         Payer::schema(),
-        "Session billing declarations",
-        "Configure session declarations for the billing feed.",
+        "Counting costs",
+        "How the use of your chat programs is counted.",
     ), "expert"),
     // Simple: the desktop Settings switch shows one toggle per harness.
     opencode2: OpenCode = OpenCode::default() => |_| level(titled(
         OpenCode::schema(),
         "OpenCode 2",
-        "Configure how CortexKit runs OpenCode 2 sessions.",
+        "How CortexKit runs chats in OpenCode 2.",
     ), "simple"),
     pi: Pi = Pi::default() => |_| level(titled(
         Pi::schema(),
         "Pi",
-        "Configure how CortexKit runs Pi sessions.",
+        "How CortexKit runs chats in Pi.",
     ), "simple"),
     claude_code: ClaudeCode = ClaudeCode::default() => |_| level(titled(
         ClaudeCode::schema(),
         "Claude Code",
-        "Configure how CortexKit runs Claude Code sessions.",
+        "How CortexKit runs chats in Claude Code.",
     ), "simple"),
     antigravity: Antigravity = Antigravity::default() => |_| level(titled(
         Antigravity::schema(),
         "Antigravity",
-        "Configure how CortexKit runs Antigravity sessions.",
+        "How CortexKit runs chats in Antigravity.",
     ), "simple"),
     #[serde(deserialize_with = "unique_keys")]
     personal_apps: PersonalApps = PersonalApps::new() => |_| level(personal::schema(), "advanced"),
@@ -168,14 +168,14 @@ settings_object!(Payer {
     declare: Vec<PayerHost> = PayerHost::DEFAULT.to_vec() => |value| titled(json!({
         "type": "array", "uniqueItems": true, "default": value,
         "items": optional(json!({"type": "string", "enum": PayerHost::ALL}), "Host whose sessions are declared."),
-    }), "Declared billing hosts", "Choose which hosts send session declarations to the billing feed."),
+    }), "Programs whose costs are counted", "Third-Party Harnesses tells Spending Tracker about the chats of these programs. This doesn't switch a program on or off."),
 });
 settings_object!(OpenCode {
     enabled: bool = true => |value| level(boolean(value, "Run OpenCode 2", "Run OpenCode 2 when it is installed."), "simple"),
     worker_server: bool = false => |value| level(boolean(
         value,
-        "Separate server for workers",
-        "Use a separate OpenCode 2 server for new worker sessions.",
+        "Separate OpenCode 2 for workers",
+        "New workers run in an OpenCode 2 of their own, so that they don't slow down your Fonsos.",
     ), "expert"),
     fork_tools: bool = true => |value| level(fork_tools(value), "advanced"),
     drain_max_minutes: u32 = crate::config::default_drain_max_minutes() => |value| level(drain(value), "advanced"),
@@ -183,7 +183,7 @@ settings_object!(OpenCode {
     enabled_providers: Option<Vec<String>> = None => |_: &Option<Vec<String>>| level(optional_titled(json!({
         "type": "array", "uniqueItems": true,
         "items": optional(json!({"type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$"}), "OpenCode provider ID."),
-    }), "Enabled providers", "Enable only these OpenCode providers, or omit this setting to use installed logins and launcher defaults."), "advanced"),
+    }), "AI providers in OpenCode 2", "Offer only the models of these providers. Without this setting, OpenCode 2 offers every provider that it can sign in to."), "advanced"),
     #[serde(deserialize_with = "unique_keys")]
     env: Env = Env::new() => |value| level(env(value), "expert"),
 });
@@ -193,13 +193,13 @@ settings_object!(Pi {
     drain_max_minutes: u32 = crate::config::default_drain_max_minutes() => |value| level(drain(value), "advanced"),
     sessions_max: u32 = 6 => |value| level(positive(
         value,
-        "Concurrent Pi sessions",
-        "Allow from 1 to 4,294,967,295 on-demand Pi processes at once.",
+        "Most Pi programs at once",
+        "Each chat in Pi has a Pi of its own. When there are more chats than this, the ones idle the longest are stopped until their next message. At least 1.",
     ), "advanced"),
     idle_stop_minutes: u32 = 2 => |value| level(positive(
         value,
-        "Pi idle timeout",
-        "Stop an on-demand Pi with no active run or waiting message after 1 to 4,294,967,295 idle minutes.",
+        "Stop an idle Pi after (minutes)",
+        "A Pi that has had nothing to do for this long is stopped. It starts again with the next message. At least 1.",
     ), "advanced"),
     #[serde(deserialize_with = "unique_keys")]
     env: Env = Env::new() => |value| level(env(value), "expert"),
@@ -283,16 +283,16 @@ fn boolean(value: &bool, title: &str, description: &str) -> Value {
 fn fork_tools(value: &bool) -> Value {
     boolean(
         value,
-        "Quick-question tools",
-        "Let quick questions that opt in use read-only tools.",
+        "Tools for quick questions",
+        "A quick question may look things up with tools that change nothing, when the app asks for that.",
     )
 }
 
 fn drain(value: &u32) -> Value {
     titled(
         json!({"type": "integer", "minimum": 0, "maximum": 60, "default": value}),
-        "Host drain time",
-        "Wait from 0 to 60 minutes for a host kept across restarts to finish work before replacement; 0 replaces it immediately.",
+        "Longest wait before a restart (minutes)",
+        "When an update has to restart this program, answers that are being written get this long to finish. From 0 to 60; 0 restarts it at once.",
     )
 }
 
@@ -313,7 +313,7 @@ fn env(value: &Env) -> Value {
             },
         }),
         "Environment variables",
-        "Add environment variables for this host; CortexKit's host values take precedence.",
+        "The program starts with these variables. Where CortexKit sets the same one, CortexKit's value counts.",
     )
 }
 

@@ -92,7 +92,7 @@ fn generated_schema_matches_the_committed_schema_and_subc_accepts_it() {
     assert_eq!(from_effective(&defaults).unwrap(), Settings::default());
     assert_eq!(
         subc_config::raw_digest(file).as_str(),
-        "sha256:1b0aca25f536e09759cc7a9ee8361e1782e64b42ee7fe2f6571071966ff94b96"
+        "sha256:a173c3c161d459afe113e84b3c7931829094f757cec484ae9a3b2877e2d827c1"
     );
     assert_eq!(
         managed.digest().unwrap().as_str(),
