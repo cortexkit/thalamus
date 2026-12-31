@@ -761,7 +761,7 @@ async fn a_hold_that_comes_after_its_run_ended_is_given_back_as_unused() {
                 .await
                 .unwrap();
         }
-        let calls = fake.scoped_calls.lock().unwrap();
+        let calls = fake.calls.lock().unwrap();
         let released: Vec<_> = calls
             .iter()
             .filter(|(_, op, _)| op == "budget.release")
