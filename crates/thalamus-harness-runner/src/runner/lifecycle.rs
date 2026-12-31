@@ -64,6 +64,22 @@ enum Parking<'a> {
     ForRemoval(&'a str),
 }
 
+/// The refusal of an operation whose chat's program couldn't be started again now, for the
+/// host's own `reason`. A withdrawn model list is named as on every other host, so that an app
+/// can say what the chat waits for.
+fn not_resumed(reason: &str) -> Refusal {
+    super::catalog_trust::TrustRefusal::from_reason(reason).map_or_else(
+        || {
+            Refusal::new(
+                cortexkit_role_llm_runner::errors::TRANSIENT,
+                "parked host could not be resumed",
+                Some(json!({"host_error": reason})),
+            )
+        },
+        super::catalog_trust::TrustRefusal::refusal,
+    )
+}
+
 impl Runner {
     #[cfg(any(unix, windows))]
     pub fn private_host_launches(
@@ -692,11 +708,7 @@ impl Runner {
                     self.relaunch_failed(reference, &mut current, &failure.reason, None)?;
                     return Ok(Some(current));
                 }
-                return Err(Refusal::new(
-                    cortexkit_role_llm_runner::errors::TRANSIENT,
-                    "parked host could not be resumed",
-                    Some(json!({"host_error": failure.reason})),
-                ));
+                return Err(not_resumed(&failure.reason));
             }
             session.relaunch_failure = None;
             session.parked = false;
@@ -761,11 +773,7 @@ impl Runner {
                     return Ok(Some(session));
                 }
                 self.host_waiting(reference, Some("host_start_failed"))?;
-                return Err(Refusal::new(
-                    cortexkit_role_llm_runner::errors::TRANSIENT,
-                    "parked host could not be resumed",
-                    Some(json!({"host_error": failure.reason})),
-                ));
+                return Err(not_resumed(&failure.reason));
             }
             session.relaunch_failure = None;
             session.parked = false;
