@@ -101,7 +101,7 @@ impl Runner {
                         if !fence.is_some_and(|fence| fence.model_trial) {
                             Self::end_changed_budget_owner_in(tx, &mut current, self.now())?;
                         }
-                        tx.owe_budget_release(losing, scope)?;
+                        tx.owe_unused_budget_release(losing, scope)?;
                         return Ok((None, true));
                     }
                 }
@@ -122,8 +122,13 @@ impl Runner {
                     return Ok((revision, false));
                 }
                 let Some(credential) = credential.filter(|_| live) else {
+                    // The caller refuses the step, so nothing goes out on this hold.
                     if let Some(losing) = next.filter(|hold| !owns(hold)) {
-                        tx.owe_budget_release(losing, scope)?;
+                        if current.is_some() {
+                            tx.owe_unused_budget_release(losing, scope)?;
+                        } else {
+                            tx.owe_budget_release(losing, scope)?;
+                        }
                     }
                     return Ok((None, false));
                 };
@@ -265,6 +270,7 @@ pub(super) async fn release_once(
                 &work.owner,
                 &work.hold_id,
                 work.ended_run_id.as_deref(),
+                work.nothing_sent,
                 remaining,
             )
             .await;
@@ -348,7 +354,11 @@ impl Runner {
             if let Some(hold) =
                 hold.filter(|hold| own.is_none_or(|own| !own.same_reservation(hold)))
             {
-                tx.owe_budget_release(&hold, late.scope.as_ref())?;
+                if run.is_some() {
+                    tx.owe_unused_budget_release(&hold, late.scope.as_ref())?;
+                } else {
+                    tx.owe_budget_release(&hold, late.scope.as_ref())?;
+                }
             }
             Ok(())
         })

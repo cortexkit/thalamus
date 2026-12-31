@@ -268,6 +268,9 @@ fn decode_budget_reply<T: serde::de::DeserializeOwned>(
     }
 }
 
+/// The budget owner takes `nothing_sent` in a release.
+const BUDGET_RELEASE_UNUSED_CAPABILITY: &str = "budget-release-unused/v1";
+
 impl Relay {
     pub(crate) fn takes_spend_check_waits(&self) -> bool {
         self.spend_check_waits.load(Ordering::Relaxed)
@@ -591,14 +594,23 @@ impl Relay {
             .unwrap_or(false)
     }
 
+    async fn takes_unused_releases(&self, module: &str) -> bool {
+        self.provider
+            .lists_capability(module, BUDGET_RELEASE_UNUSED_CAPABILITY)
+            .await
+            .unwrap_or(false)
+    }
+
     /// `ended_run_id` names the run that this was the last hold of and that is over for good.
-    /// An approval of that run ends with it.
+    /// An approval of that run ends with it. With `nothing_sent`, no request went to a provider
+    /// under the hold; an owner that doesn't know the word would refuse the release.
     pub async fn release_budget_hold(
         &self,
         scope: Option<&SessionScope>,
         owner: &str,
         hold_id: &str,
         ended_run_id: Option<&str>,
+        nothing_sent: bool,
         remaining: Duration,
     ) -> bool {
         let reply = tokio::time::timeout(remaining.min(VERDICT_WAIT), async {
@@ -608,14 +620,11 @@ impl Relay {
                     release = release.with_ended_run_id(run_id);
                 }
             }
-            call(
-                self.provider.as_ref(),
-                scope,
-                owner,
-                wire::RELEASE,
-                serde_json::to_value(release).expect("release request serializes"),
-            )
-            .await
+            let mut release = serde_json::to_value(release).expect("release request serializes");
+            if nothing_sent && self.takes_unused_releases(owner).await {
+                release["nothing_sent"] = json!(true);
+            }
+            call(self.provider.as_ref(), scope, owner, wire::RELEASE, release).await
         })
         .await;
         // `released: false` is definitive too: the owner no longer knows the hold.
@@ -818,6 +827,7 @@ mod tests {
                         LEGACY_BUDGET_OWNER,
                         "held",
                         None,
+                        true,
                         Duration::from_millis(remaining_ms)
                     )
                     .await

@@ -10,6 +10,8 @@ pub struct Release {
     pub scope: Option<SessionScope>,
     /// The run that this was the last hold of, once that run is over for good.
     pub ended_run_id: Option<String>,
+    /// No request went to a provider under this hold.
+    pub nothing_sent: bool,
     pub expires_at_ms: u64,
     pub due_ms: u64,
     backoff_ms: u64,
@@ -97,14 +99,47 @@ impl Tx<'_> {
         hold: &PlacedHold,
         scope: Option<&SessionScope>,
     ) -> rusqlite::Result<()> {
+        self.owe_release(hold, scope, false)
+    }
+
+    /// Give back a hold that no step was ever let through on. Its owner otherwise counts it for a
+    /// while longer, because a request under it could still be billed, and a person who stops a
+    /// message and asks again would get too high a number.
+    pub(in crate::runner) fn owe_unused_budget_release(
+        &self,
+        hold: &PlacedHold,
+        scope: Option<&SessionScope>,
+    ) -> rusqlite::Result<()> {
+        self.owe_release(hold, scope, true)
+    }
+
+    fn owe_release(
+        &self,
+        hold: &PlacedHold,
+        scope: Option<&SessionScope>,
+        nothing_sent: bool,
+    ) -> rusqlite::Result<()> {
         let scope = scope.map(encode).transpose()?;
         let inserted = self.tx.execute(
-            "INSERT OR IGNORE INTO harness_runner_budget_release(hold_id, scope, expires_at_ms, owner)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![hold.hold_id, scope, sqlite_ms(hold.expires_at_ms), hold.owner],
+            "INSERT OR IGNORE INTO harness_runner_budget_release(
+                 hold_id, scope, expires_at_ms, owner, nothing_sent)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                hold.hold_id,
+                scope,
+                sqlite_ms(hold.expires_at_ms),
+                hold.owner,
+                nothing_sent.then_some(true)
+            ],
         )?;
         if inserted != 0 {
             self.budget_release_added.set(true);
+        } else if !nothing_sent {
+            // Whoever can't say it knows of a use that the other one didn't see.
+            self.tx.execute(
+                "UPDATE harness_runner_budget_release SET nothing_sent=NULL WHERE hold_id=?1",
+                [&hold.hold_id],
+            )?;
         }
         Ok(())
     }
@@ -114,7 +149,8 @@ impl Store {
     pub fn next_budget_release(&self) -> Result<Option<Release>, Error> {
         Ok(self.db.with_read(|conn| {
             conn.query_row(
-                "SELECT hold_id, scope, expires_at_ms, due_ms, backoff_ms, ended_run_id, COALESCE(owner, ?1)
+                "SELECT hold_id, scope, expires_at_ms, due_ms, backoff_ms, ended_run_id,
+                        COALESCE(owner, ?1), COALESCE(nothing_sent, 0)
                  FROM harness_runner_budget_release ORDER BY due_ms, hold_id LIMIT 1",
                 [LEGACY_BUDGET_OWNER],
                 |row| {
@@ -127,6 +163,7 @@ impl Store {
                         backoff_ms: read_u64(row, 4)?,
                         ended_run_id: row.get(5)?,
                         owner: row.get(6)?,
+                        nothing_sent: row.get(7)?,
                     })
                 },
             )

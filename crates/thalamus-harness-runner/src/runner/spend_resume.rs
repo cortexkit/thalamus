@@ -736,7 +736,11 @@ impl Runner {
                             .as_ref()
                             .filter(|hold| held.is_none_or(|held| !held.same_reservation(hold)))
                         {
-                            tx.owe_budget_release(hold, asked.scope.as_ref())?;
+                            if run.is_some() {
+                                tx.owe_unused_budget_release(hold, asked.scope.as_ref())?;
+                            } else {
+                                tx.owe_budget_release(hold, asked.scope.as_ref())?;
+                            }
                         }
                         let inserted = if choice.is_held(tx.tx)? {
                             0

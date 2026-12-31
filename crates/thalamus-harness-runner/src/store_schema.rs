@@ -135,6 +135,10 @@ const BUDGET_RELEASE_RUN_MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     statements: include_str!("runner/store/budget_release_run.sql"),
 }];
+const BUDGET_RELEASE_UNUSED_MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    statements: include_str!("runner/store/budget_release_unused.sql"),
+}];
 const BUDGET_RELEASE_OWNER_MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     statements: include_str!("runner/store/budget_release_owner.sql"),
@@ -175,7 +179,7 @@ const HEAD_BACKUP_MIGRATIONS: &[Migration] = &[Migration {
     statements: include_str!("agent_streams/backup.sql"),
 }];
 
-pub const CHAINS: [(&str, &[Migration]); 43] = [
+pub const CHAINS: [(&str, &[Migration]); 44] = [
     (
         thalamus_high_water::NAMESPACE,
         thalamus_high_water::MIGRATIONS,
@@ -253,6 +257,10 @@ pub const CHAINS: [(&str, &[Migration]); 43] = [
     // Before the next one: its rule asks whether that one was applied by an earlier start.
     ("thalamus_own_signs", OWN_SIGNS_MIGRATIONS),
     ("thalamus_head_backup", HEAD_BACKUP_MIGRATIONS),
+    (
+        "thalamus_budget_release_unused",
+        BUDGET_RELEASE_UNUSED_MIGRATIONS,
+    ),
 ];
 
 pub fn migrate(store: &SqliteStore) -> Result<(), VerifyError> {
@@ -302,4 +310,19 @@ pub fn migrate_main(store: &SqliteStore) -> Result<(), crate::Error> {
         .into(),
         VerifyError::Other(detail) => detail.into(),
     })
+}
+
+/// A database in memory with the chains that `takes` names, applied without the library that does
+/// it in a real store. The library keeps their versions in a table that one migration reads.
+#[cfg(any(test, feature = "test-seams"))]
+pub fn in_memory(takes: impl Fn(&str) -> bool) -> rusqlite::Connection {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch("CREATE TABLE cortexkit_schema_version (namespace TEXT, version INTEGER)")
+        .unwrap();
+    for (_, chain) in CHAINS.into_iter().filter(|(name, _)| takes(name)) {
+        for migration in chain {
+            db.execute_batch(migration.statements).unwrap();
+        }
+    }
+    db
 }

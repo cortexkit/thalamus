@@ -1674,6 +1674,10 @@ owner answers or the hold expires. The release record survives a module restart.
 The same owner is told in `ended_run_id` that the run is over, so an approval for it ends.
 A hold that is only replaced by another says nothing of the kind, and neither does a
 paused run or a restart.
+A hold that no step was let through on, for example because its account came after the person had
+stopped the run, is given back with `nothing_sent: true` where the owner lists
+`budget-release-unused/v1`: the owner stops counting it at once. When a request may have gone
+out, the runner leaves the word out.
 
 An approval that still waits for the person when the run ends is taken back. The runner
 saves this debt with the write that ends the run, and repeats `budget.withdraw` until the
