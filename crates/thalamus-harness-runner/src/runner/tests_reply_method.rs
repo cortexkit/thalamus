@@ -432,9 +432,9 @@ async fn reply_method_a_turn_under_way_is_checked_for_its_answer_from_the_plan_c
     // What the turn did with the tool before the change, and the replies that count as answers.
     for (before, answers) in [
         (None, Some(json!([]))),
-        (Some(CallState::Done), Some(json!(["reader-text"]))),
-        (Some(CallState::Unknown), None),
-        (Some(CallState::Held), None),
+        (Some("done"), Some(json!(["reader-text"]))),
+        (Some("unknown"), None),
+        (Some("held"), None),
     ] {
         let f = fixture_for(host::CLAUDE_CODE);
         let binding = binding_on(host::CLAUDE_CODE);
@@ -461,7 +461,7 @@ async fn reply_method_a_turn_under_way_is_checked_for_its_answer_from_the_plan_c
                 execution_mode: None,
                 scope: "{}".into(),
                 deadline_at: u64::MAX / 2,
-                state,
+                state: CallState::Dispatched,
                 outcome: None,
                 provider_key: key,
                 dispatches: 1,
@@ -469,6 +469,13 @@ async fn reply_method_a_turn_under_way_is_checked_for_its_answer_from_the_plan_c
                 pre_tool: None,
             };
             assert!(f.runner.record_tool_call(&reference, &call).unwrap());
+            f.runner
+                .store
+                .write(&reference, |tx| {
+                    let set = "UPDATE harness_runner_tool_call SET state=?1";
+                    tx.tx.execute(set, [state])
+                })
+                .unwrap();
         }
         f.provider
             .texts
