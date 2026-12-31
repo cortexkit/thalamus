@@ -546,6 +546,11 @@ impl PreparedPolicy {
         }
     }
 
+    /// Whether the caller sent a delivery list of its own.
+    pub(super) fn names_an_order(&self) -> bool {
+        self.request.delivery_order.is_some()
+    }
+
     pub(super) fn check_current(
         &self,
         binding: &Binding,

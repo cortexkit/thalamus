@@ -3640,7 +3640,7 @@ impl Runner {
         let only_starts = ordered.as_ref().is_none_or(|order| {
             order.modes == [cortexkit_role_llm_runner::delivery_order::Mode::IdleStart]
         });
-        let direct_folder_check = first
+        let mut direct_folder_check = first
             || looks.workdir_checked
             || (self.follows_folder()
                 && idle
@@ -3660,6 +3660,13 @@ impl Runner {
                     base = Some(placed);
                 }
                 Ok(None) => {}
+                // A message that names the queue waits there until somebody knows the folder.
+                Err(refusal)
+                    if refusal.code == errors::TRANSIENT
+                        && policy.is_some_and(|(_, policy)| policy.names_an_order()) =>
+                {
+                    direct_folder_check = false;
+                }
                 Err(refusal) => {
                     return Err(self.keep_folder_refusal(
                         session_ref,
