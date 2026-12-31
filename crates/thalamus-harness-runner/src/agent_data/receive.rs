@@ -1983,8 +1983,8 @@ pub(crate) fn admission(conn: &Connection, key: &str) -> rusqlite::Result<Option
     .optional()
 }
 
-/// A reopened copy still has its previous execution plan. The runner reports that
-/// plan when the controller (Prefrontal) adopts the head, before any plan refresh.
+/// Whether this is the first adoption of a copy that was closed on this computer and is open
+/// again. The copy kept its plan, and a change that was accepted and still waited.
 pub(crate) fn reopen_adoption(
     conn: &Connection,
     key: &str,

@@ -1693,7 +1693,8 @@ impl Tx<'_> {
     }
     pub fn put_adopt<T: Serialize>(&self, send_id: &str, record: &T) -> rusqlite::Result<()> {
         self.tx.execute(
-            "INSERT INTO harness_runner_adopt(session_ref,send_id,record) VALUES (?1,?2,?3)",
+            "INSERT INTO harness_runner_adopt(session_ref,send_id,record) VALUES (?1,?2,?3)
+             ON CONFLICT(session_ref,send_id) DO UPDATE SET record=excluded.record",
             params![self.session_ref, send_id, encode(record)?],
         )?;
         Ok(())

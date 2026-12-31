@@ -13,11 +13,12 @@ tokio::task_local! {
 use super::selected_turn;
 use crate::management::{Bootstrap, OpenModel, SessionScope};
 use cortexkit_role_llm_runner::{
-    adopt::{check_drift, AdoptReply, AdoptRequest},
+    adopt::{AdoptReply, AdoptRequest},
     describe::Retention,
     retract::RetractRequest,
     run::RunCancelRequest,
     send::delivered_as,
+    session_change::check_send_drift,
 };
 use cortexkit_role_tool_provider::catalog::composition_digest;
 pub(super) use identity::{field_digests, reused_field};
@@ -28,6 +29,26 @@ pub(super) fn id_reuse(field: String) -> Refusal {
         "send_id was used for a different send",
         Some(json!({"field": field})),
     )
+}
+
+impl SessionRecord {
+    /// Refuse a request whose plan `sent` is neither the applied one nor the latest accepted
+    /// one, which can still wait for its point.
+    fn check_plan(&self, sent: &str, message: &str) -> Result<(), Refusal> {
+        let accepted = self.change.pending.as_ref();
+        let accepted = accepted.map(|change| change.plan_identity.as_str());
+        check_plan(self.plan_identity.as_deref(), accepted, sent, message)
+    }
+}
+
+fn check_plan(
+    applied: Option<&str>,
+    accepted: Option<&str>,
+    sent: &str,
+    message: &str,
+) -> Result<(), Refusal> {
+    check_send_drift(applied, accepted, sent)
+        .map_err(|detail| Refusal::new(errors::PLAN_DRIFT, message, Some(json!(detail))))
 }
 use looks::Looks;
 use sha2::{Digest, Sha256};
@@ -2964,23 +2985,7 @@ impl Runner {
         if let Some(plan) = object.get("plan").filter(|p| !p.is_null()) {
             let plan = plan.as_object().ok_or_else(|| Refusal::invalid("plan"))?;
             let sent = plan::identity(plan)?;
-            // The caller may name either the applied plan or the latest accepted one.
-            let accepted = session
-                .change
-                .pending
-                .as_ref()
-                .map(|p| p.plan_identity.as_str());
-            if let Err(detail) = cortexkit_role_llm_runner::session_change::check_send_drift(
-                session.plan_identity.as_deref(),
-                accepted,
-                &sent,
-            ) {
-                return Err(Refusal::new(
-                    errors::PLAN_DRIFT,
-                    "the plan differs from the one the session froze",
-                    Some(json!(detail)),
-                ));
-            }
+            session.check_plan(&sent, "the plan differs from the one the session froze")?;
         }
         Ok(())
     }

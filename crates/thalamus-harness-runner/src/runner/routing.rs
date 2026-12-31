@@ -1118,7 +1118,7 @@ impl Runner {
                             )
                             .is_some()
                     });
-                    return (continuation.is_none() && allowed)
+                    let selection = (continuation.is_none() && allowed)
                         .then(|| {
                             relay.answer_check_choice(
                                 session,
@@ -1132,6 +1132,28 @@ impl Runner {
                         .unwrap_or_else(|| {
                             Selection::of(Admission::Unavailable("answer_check_account"))
                         });
+                    // A plugin asks about the spending limits only here. The gateways ask when
+                    // they send the request.
+                    let credential = selection.admission.credential_id();
+                    if spend_ask == SpendAsk::Main && credential.is_some() {
+                        let revision = run.spend_revision();
+                        let checked = self
+                            .check_spend(
+                                session,
+                                &run.run_id,
+                                revision,
+                                credential,
+                                request_id,
+                                candidates,
+                                deadline,
+                                &relay,
+                            )
+                            .await;
+                        if let Err(stop) = checked {
+                            return stopped(stop);
+                        }
+                    }
+                    return selection;
                 }
                 Ok(false) => {}
                 Err(_) => return unreadable(),

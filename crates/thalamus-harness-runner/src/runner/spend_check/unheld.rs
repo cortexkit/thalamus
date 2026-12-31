@@ -217,10 +217,12 @@ impl Runner {
                     Some(hold),
                     credential_id,
                 )?;
+                // The owner has just allowed this step for no amount. It is asked about again only
+                // when its price is known: without one, the second answer would say nothing new.
                 let checks = run.spend_checks.get_or_insert_with(Checks::default);
                 checks.hold_start = Some(HoldStart {
                     hold_id: hold.hold_id.clone(),
-                    ordinal: checks.ordinal,
+                    ordinal: checks.ordinal.saturating_add(1),
                 });
                 let revision = checks.revision;
                 tx.put_run_state(&run.run_id, &run)?;

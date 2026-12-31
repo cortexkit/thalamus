@@ -480,7 +480,15 @@ async fn reads_history_and_ingest_agree_on_each_entrys_id() {
     let display = rig
         .call("session.history", json!({"limit": 50, "form": "display"}))
         .await;
-    assert_eq!(mids(&display), ids, "display rows");
+    // The resumed process filled in an answer that nobody gave. Apps don't show it.
+    let filler = read["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|m| m["message"]["content"][0]["text"] == "No response requested.");
+    let mut shown = ids.clone();
+    shown.remove(filler.expect("the capture has the filler"));
+    assert_eq!(mids(&display), shown, "display rows");
     let roles: Vec<&str> = display["messages"]
         .as_array()
         .unwrap()
@@ -500,7 +508,6 @@ async fn reads_history_and_ingest_agree_on_each_entrys_id() {
             "user",
             "assistant",
             "user",
-            "assistant",
             "user",
             "assistant"
         ]

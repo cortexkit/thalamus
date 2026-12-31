@@ -103,8 +103,8 @@ impl Tx<'_> {
     }
 
     /// Give back a hold that no step was ever let through on. Its owner otherwise counts it for a
-    /// while longer, because a request under it could still be billed, and a person who stops a
-    /// message and asks again would get too high a number.
+    /// while longer, because a request under it could still be billed. A person who stops a
+    /// message and asks again would then have less room under the limit than there is.
     pub(in crate::runner) fn owe_unused_budget_release(
         &self,
         hold: &PlacedHold,
@@ -135,7 +135,8 @@ impl Tx<'_> {
         if inserted != 0 {
             self.budget_release_added.set(true);
         } else if !nothing_sent {
-            // Whoever can't say it knows of a use that the other one didn't see.
+            // This release can't say that nothing was sent, and the one that was already owed may
+            // not have known of the request.
             self.tx.execute(
                 "UPDATE harness_runner_budget_release SET nothing_sent=NULL WHERE hold_id=?1",
                 [&hold.hold_id],
