@@ -121,25 +121,18 @@ async fn a_chat_from_an_earlier_version_gets_its_senders_back() {
         head["history_version"].as_u64().unwrap()
     };
     let before = version().await;
-    // The runner can tie the send again at once: with a last read after the turn's end, or with
-    // its own look for such chats a while after its start.
-    let mut wrong = json!(null);
-    for _ in 0..20 {
-        let left = db.with_conn_fenced(|tx| {
-            tx.execute(
-                "UPDATE harness_delivery
-                 SET receipt=json_set(receipt,'$.host_metadata.message_id','gone')
-                 WHERE id=(SELECT json_extract(record,'$.delivery_id') FROM harness_runner_send
-                     ORDER BY seq LIMIT 1)",
-                [],
-            )
-        });
-        assert_eq!(left.unwrap(), 1);
-        wrong = only_message(&rig).await;
-        if wrong["send_id"] == "notice" {
-            break;
-        }
-    }
+    // The played session dates its messages, and a send is looked for near its landing.
+    let left = db.with_conn_fenced(|tx| {
+        tx.execute(
+            "UPDATE harness_delivery
+             SET receipt=json_set(receipt,'$.host_metadata.message_id','gone','$.updated_at',?1)
+             WHERE id=(SELECT json_extract(record,'$.delivery_id') FROM harness_runner_send
+                 WHERE json_extract(send_id,'$[1]')='typed')",
+            [right["written_at"].as_i64()],
+        )
+    });
+    assert_eq!(left.unwrap(), 1);
+    let wrong = only_message(&rig).await;
     assert_eq!(wrong["send_id"], "notice", "{wrong}");
     assert!(wrong["joined_sends"].is_null(), "{wrong}");
     rig.runner.tie_strayed_sends_for_test().await;
