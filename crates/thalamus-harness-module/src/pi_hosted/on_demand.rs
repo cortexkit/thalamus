@@ -1062,31 +1062,30 @@ impl Supervisor {
         // A released session's journal is read until the runner erases the session, which
         // it does within a minute or so of the reader letting go. Read before the billing
         // lock is taken, so that no store read runs under it.
-        let served = self
+        let served = |folder: &PathBuf, reference: &str| {
+            let session = runner.as_ref().map(|runner| runner.session(reference));
+            // One that can't be looked up now may still be read.
+            let Some(Ok(session)) = session else {
+                return true;
+            };
+            session.is_some_and(|session| {
+                let paths = session.launch.private_host_paths.as_ref();
+                session.expired_at.is_none()
+                    && paths.is_some_and(|paths| &paths.session_dir == folder)
+            })
+        };
+        let unread = self
             .billing
             .done()
             .into_iter()
-            .filter(|(folder, reference)| {
-                runner.as_ref().is_some_and(|runner| {
-                    runner.session(reference).is_ok_and(|session| {
-                        session.is_some_and(|session| {
-                            session.expired_at.is_none()
-                                && session
-                                    .launch
-                                    .private_host_paths
-                                    .as_ref()
-                                    .is_some_and(|paths| &paths.session_dir == folder)
-                        })
-                    })
-                })
-            })
+            .filter(|(folder, reference)| !served(folder, reference))
             .map(|(folder, _)| folder)
             .collect();
         self.billing.maintain(
             self.settings.health.as_deref(),
             now,
             tracker_absent,
-            &served,
+            &unread,
         );
     }
 

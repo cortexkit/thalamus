@@ -193,7 +193,7 @@ fn pi_billing_requires_a_timely_ack_for_the_owner_not_the_native_id() {
             Some(&health),
             AT + OVERDUE_MS + 1,
             false,
-            &Default::default(),
+            &done(&rig.billing),
         );
         assert!(dir(&launch).exists());
         assert_eq!(health.report().2["pi_billing_kept_folders"], 1);
@@ -201,7 +201,7 @@ fn pi_billing_requires_a_timely_ack_for_the_owner_not_the_native_id() {
     }
     rig.write_ack(ACK);
     rig.billing
-        .maintain(Some(&health), AT, false, &Default::default());
+        .maintain(Some(&health), AT, false, &done(&rig.billing));
     assert!(!dir(&launch).exists());
     assert!(health.host_error(HEALTH).is_none());
     assert_eq!(health.report().2["pi_billing_kept_folders"], 0);
@@ -284,7 +284,7 @@ fn pi_billing_sweep_removes_only_unused_orphans_and_refuses_redirects() {
     rig.write_ack(
         br#"{"version":1,"read_through":[{"session":"was-handed","at_ms":1791850000000}]}"#,
     );
-    restarted.maintain(None, AT, false, &Default::default());
+    restarted.maintain(None, AT, false, &done(&restarted));
     assert!(outside.join(PROMPT).exists());
     assert_eq!(rig.file()["roots"], Value::Array(roots));
 }
@@ -317,7 +317,7 @@ fn pi_billing_takes_back_that_a_chat_that_never_started_has_ended() {
     restarted
         .reconcile(&folders.into_iter().collect(), AT)
         .unwrap();
-    restarted.maintain(None, AT, true, &Default::default());
+    restarted.maintain(None, AT, true, &done(&restarted));
     assert!(dir(&waiting).join(JOURNAL).exists());
     assert!(!dir(&ended).exists());
     start(&restarted).unwrap();
@@ -343,14 +343,34 @@ fn pi_billing_keeps_a_served_journal_and_says_when_its_reader_is_done() {
     rig.write_ack(ACK);
     assert!(ready(false));
 
-    let served = [dir(&launch).to_owned()].into();
     assert_eq!(
         rig.billing.done(),
         [(dir(&launch).to_owned(), launch.session_ref.clone())]
     );
-    rig.billing.maintain(None, AT, false, &served);
-    assert!(dir(&launch).join(JOURNAL).exists());
+    // The runner still reads it.
     rig.billing.maintain(None, AT, false, &Default::default());
+    assert!(dir(&launch).join(JOURNAL).exists());
+    rig.billing.maintain(None, AT, false, &done(&rig.billing));
     assert!(!dir(&launch).exists());
     assert!(ready(false), "a deleted journal has no reader left");
+}
+
+/// Every folder of an ended session, as when the runner reads none of them any more.
+fn done(billing: &Billing) -> std::collections::BTreeSet<PathBuf> {
+    let folders = billing.done().into_iter();
+    folders.map(|(folder, _)| folder).collect()
+}
+
+#[test]
+fn a_chat_that_ends_after_the_sweep_looked_keeps_its_folder_until_the_next() {
+    let rig = Rig::new();
+    let launch = rig.launch("still-readable", OWNER);
+    rig.declare(&launch).unwrap();
+    fs::write(dir(&launch).join(JOURNAL), b"journal").unwrap();
+    let looked = done(&rig.billing);
+    rig.billing.finish(&launch, AT).unwrap();
+    rig.billing.maintain(None, AT, true, &looked);
+    assert!(dir(&launch).join(JOURNAL).exists());
+    rig.billing.maintain(None, AT, true, &done(&rig.billing));
+    assert!(!dir(&launch).exists());
 }

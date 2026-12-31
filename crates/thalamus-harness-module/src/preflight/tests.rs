@@ -537,7 +537,11 @@ async fn a_refused_start_opens_no_store_until_a_later_preflight_passes() {
     let mut launched = held(data.path(), "skewed", &["pi-head/99"]);
     let store_files = || {
         let mut found = files(data.path());
-        found.retain(|path, _| !path.starts_with(thalamus_holder::holders_dir(data.path())));
+        // The check itself leaves the checksums of the hosts' files for the next one.
+        let checksums = data.path().join("launch-files.json");
+        found.retain(|path, _| {
+            !path.starts_with(thalamus_holder::holders_dir(data.path())) && *path != checksums
+        });
         found
     };
     let before = store_files();

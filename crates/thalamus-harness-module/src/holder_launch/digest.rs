@@ -88,6 +88,12 @@ pub(crate) fn with_kept_files<T>(root: &Path, measure: impl FnOnce() -> T) -> T 
     measured
 }
 
+/// Use the checksums that the instance serving the data folder `root` left ([`with_kept_files`]),
+/// and leave none.
+pub(crate) fn use_kept_files(root: &Path) {
+    KEPT.take_over(&root.join(KEPT_FILE));
+}
+
 /// `sha256:<hex>` of everything under `path`: each entry's path relative to it, in sorted
 /// order, with each file's content digest. Links are followed, each folder at most once.
 /// A plain file is digested as [`file_digest`].

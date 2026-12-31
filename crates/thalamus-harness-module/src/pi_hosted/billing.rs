@@ -561,15 +561,16 @@ impl Billing {
         )
     }
 
-    /// Sweep past-due folders that no reader still needs, and report the ones kept. The
-    /// folders in `served` stay: the runner still serves their sessions' reads from the
-    /// journals in them, and has each deleted when it erases the session.
+    /// Sweep past-due folders that no reader still needs, and report the ones kept. Only the
+    /// folders in `unread` go: the caller looked, and the runner no longer serves their
+    /// sessions' reads from the journals in them. A chat can end after that look, and its folder
+    /// then stays until the next one.
     pub(super) fn maintain(
         &self,
         health: Option<&crate::health::Health>,
         now: u64,
         tracker_absent: bool,
-        served: &std::collections::BTreeSet<PathBuf>,
+        unread: &std::collections::BTreeSet<PathBuf>,
     ) {
         let acks = (!tracker_absent).then(|| self.acknowledged());
         let mut slot = self.source.lock();
@@ -596,7 +597,7 @@ impl Billing {
                 continue;
             };
             if self.released(root, acks.as_ref()) {
-                if !served.contains(&root.path) {
+                if unread.contains(&root.path) {
                     if let Err(error) = self.remove(current, at) {
                         failures.push(error);
                     }

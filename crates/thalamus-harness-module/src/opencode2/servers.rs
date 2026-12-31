@@ -430,10 +430,11 @@ pub(super) async fn start(
     let start_fresh = match (host.role, live, recorded) {
         (ServerRole::Heads, Ok(_), _) if may_run => {
             reach_on_start(host).await;
-            if host.config.drain_max_minutes == 0 && host.maybe_replace_drained().await {
-                let _ = host.start_server().await;
+            let replaced = host.config.drain_max_minutes == 0 && host.maybe_replace_drained().await;
+            if replaced {
+                runner.host_starting(host.held_host());
             }
-            false
+            replaced
         }
         (ServerRole::Heads, Ok(live), record) => {
             // A new server takes many seconds to start, and only the chats on it need it: they
