@@ -285,17 +285,21 @@ jobs:
           # Node's type stripping on by default; the build server runs Node 24.
           node-version: '24'
 
+      # Tests of the one use a rig of the other, whose types need its packages.
+      - name: Install the packages of both plugins
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund --prefix pi-extension/thalamus
+          npm ci --ignore-scripts --no-audit --no-fund --prefix opencode2-plugin/thalamus
+
       - name: Pi bridge extension type check and unit tests
         if: ${{ !cancelled() }}
         run: |
-          npm ci --ignore-scripts --no-audit --no-fund --prefix pi-extension/thalamus
           npm run --prefix pi-extension/thalamus typecheck
           node --test pi-extension/thalamus/test/*.test.ts probes/pi-step-cost/*.test.mjs probes/harness-llm-runner-conformance/tests/support/*.test.mjs
 
       - name: OpenCode 2 plugin type check and unit tests
         if: ${{ !cancelled() }}
         run: |
-          npm ci --ignore-scripts --no-audit --no-fund --prefix opencode2-plugin/thalamus
           npm run --prefix opencode2-plugin/thalamus typecheck
           node --test opencode2-plugin/thalamus/test/*.test.ts
 
