@@ -223,7 +223,7 @@ def check_windows_member(archive, target, entry):
         if entry.filename in WASM_BINARIES:
             if not data.startswith(b"\0asm\x01\0\0\0"):
                 raise ValueError("expected a WebAssembly module")
-        elif suffix in {".ts", ".mts", ".mjs", ".md", ".json", ".lock"}:
+        elif suffix in {".ts", ".mts", ".js", ".mjs", ".md", ".json", ".lock"} or entry.filename.endswith("LICENSE"):
             data.decode("utf-8")
             if re.search(rb"[\x00-\x08\x0b\x0c\x0e-\x1f]", data):
                 raise ValueError("expected text, not a binary container")
