@@ -733,7 +733,7 @@ async fn a_hold_that_comes_after_its_run_ended_is_given_back_as_unused() {
         f.runner.set_routing(relay.clone());
         if takes_the_word {
             let mut lists = fake.budget_lists.lock().unwrap();
-            lists.insert("budget-release-unused/v1".into());
+            lists.insert(cortexkit_role_budget::BUDGET_RELEASE_UNUSED_CAPABILITY.into());
         }
         let session = start(&f, &stand_in::owner()).await;
         admit_with(&fake, "hold-a");

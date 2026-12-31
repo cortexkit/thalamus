@@ -3,8 +3,8 @@ use crate::runner::run_params::ModelLimits;
 use crate::runner::{spend_check::Question, spend_holds::unknown_hold_end};
 use cortexkit_role_budget::{
     self as wire, Kind, ReleaseReply, ReleaseRequest, ReplyDecodeError, Verdict, VerdictRequest,
-    WithdrawReply, WithdrawRequest, BUDGET_RUN_APPROVAL_CAPABILITY, BUDGET_UNPRICED_CAPABILITY,
-    BUDGET_UNPRICED_EXTEND_CAPABILITY,
+    WithdrawReply, WithdrawRequest, BUDGET_RELEASE_UNUSED_CAPABILITY,
+    BUDGET_RUN_APPROVAL_CAPABILITY, BUDGET_UNPRICED_CAPABILITY, BUDGET_UNPRICED_EXTEND_CAPABILITY,
 };
 use tokio::time::Instant;
 
@@ -267,9 +267,6 @@ fn decode_budget_reply<T: serde::de::DeserializeOwned>(
         ))),
     }
 }
-
-/// The budget owner takes `nothing_sent` in a release.
-const BUDGET_RELEASE_UNUSED_CAPABILITY: &str = "budget-release-unused/v1";
 
 impl Relay {
     pub(crate) fn takes_spend_check_waits(&self) -> bool {
@@ -620,10 +617,10 @@ impl Relay {
                     release = release.with_ended_run_id(run_id);
                 }
             }
-            let mut release = serde_json::to_value(release).expect("release request serializes");
             if nothing_sent && self.takes_unused_releases(owner).await {
-                release["nothing_sent"] = json!(true);
+                release = release.with_nothing_sent();
             }
+            let release = serde_json::to_value(release).expect("release request serializes");
             call(self.provider.as_ref(), scope, owner, wire::RELEASE, release).await
         })
         .await;
