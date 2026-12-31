@@ -1643,7 +1643,9 @@ saved question doesn't have it.
 can put an approval card in the paused run's `spend_limit.card_id`. When the person
 answers no to that card, the refusal's `limit.reason` is `declined`, and the run ends with
 `spend_limit_reached` instead of waiting: raising the limit later sends nothing of it. Before
-hand-over, its message ends `not_delivered`. A stopped step is
+hand-over, its message ends `not_delivered`. When no account was ever chosen for the run, no
+request of it left this computer, and its error says `nothing_ran: true`. The head repeats
+that and the limit in `last_run_error`. A stopped step is
 neither sent nor billed. When no usable answer comes, see
 [When spending can't be checked](#when-spending-cant-be-checked).
 

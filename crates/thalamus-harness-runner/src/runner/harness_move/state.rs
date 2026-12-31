@@ -6,6 +6,7 @@ use super::{Direction, Value, ANTIGRAVITY, CLAUDE_CODE, FREEZE, INSTALL_VIEW, OP
 use crate::runner::store::sealed_moves;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+#[cfg(any(test, feature = "test-seams"))]
 use serde_json::json;
 use std::collections::BTreeMap;
 use uuid::Uuid;

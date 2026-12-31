@@ -1400,6 +1400,11 @@ fn last_run_error(run: &RunMeta) -> Option<cortexkit_role_llm_runner::read::Last
     if let Some(cause) = error.cause {
         head = head.with_cause(cause);
     }
+    head.nothing_ran = error.nothing_ran;
+    head.spend_limit = error
+        .detail
+        .filter(|_| head.provider_code.as_deref() == Some(errors::SPEND_LIMIT_REACHED))
+        .and_then(|detail| serde_json::from_value(detail).ok());
     Some(head)
 }
 

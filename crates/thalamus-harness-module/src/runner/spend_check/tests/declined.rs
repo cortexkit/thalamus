@@ -1,6 +1,6 @@
 //! The person answered no to a spending card. The turn that asked ends: room under the
 //! limit later must not send and bill what they declined.
-use super::resume::{settle, trigger};
+use super::resume::{durable_relay, settle, trigger};
 use super::*;
 
 fn declined() -> Value {
@@ -17,6 +17,21 @@ fn assert_ended(rig: &Rig) {
     assert_eq!(error["provider_code"], "spend_limit_reached");
     assert_eq!(error["message"], "the person didn't allow the cost");
     assert_eq!(error["detail"]["limit"]["reason"], "declined");
+    // A first step went out before.
+    assert_eq!(error.get("nothing_ran"), None);
+}
+
+/// The chat's head says how its last turn ended: that the person said no, and whether anything of
+/// the turn had run.
+async fn assert_head(f: &stand_in::Fixture, owner: &Binding, nothing_ran: bool) {
+    let head = f.call(owner, "session.head", json!({})).await.unwrap();
+    let error = &head["last_run_error"];
+    assert_eq!(error["provider_code"], "spend_limit_reached", "{head}");
+    assert_eq!(error["spend_limit"]["limit"]["reason"], "declined");
+    assert_eq!(
+        error.get("nothing_ran"),
+        nothing_ran.then_some(&json!(true))
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -35,6 +50,7 @@ async fn a_no_ends_the_turn_that_waits_for_the_card() {
     rig.f.runner.schedule_spend_reask(&rig.session).unwrap();
     settle(&rig, || !rig.stored().is_spend_paused()).await;
     assert_ended(&rig);
+    assert_head(&rig.f, &stand_in::owner(), false).await;
 
     // The person raises the limit afterwards: nothing asks again, and the turn stays ended.
     *rig.fake.verdict_reply.lock().unwrap() = Ok(json!({"decision":"allow"}));
@@ -46,6 +62,32 @@ async fn a_no_ends_the_turn_that_waits_for_the_card() {
     trigger(&rig).await;
     assert_ended(&rig);
     assert_eq!(rig.calls("budget.verdict").len(), asked);
+}
+
+/// An app tells "it wasn't sent" from "it stopped here" by whether anything of the turn ran.
+#[tokio::test(start_paused = true)]
+async fn a_no_to_the_first_request_says_that_nothing_ran() {
+    let refused = |limit: Value| {
+        Err(json!({"code":"spend_limit_reached", "detail":{"limit": limit["limit"]}}))
+    };
+    for another_account_came_first in [false, true] {
+        let rig = Rig::start(stand_in::owner(), false, false).await;
+        durable_relay(&rig, false);
+        if another_account_came_first {
+            // Nothing is stored of its request, which may have gone out all the same.
+            assert_eq!(rig.main("one").await["choice"]["credential_id"], "key-a");
+        }
+        *rig.fake.answer.lock().unwrap() = refused(pending());
+        rig.main("two").await;
+        assert!(rig.stored().is_spend_paused());
+
+        *rig.fake.answer.lock().unwrap() = refused(declined());
+        rig.f.clock.fetch_add(30_000, SeqCst);
+        rig.f.runner.schedule_spend_reask(&rig.session).unwrap();
+        settle(&rig, || !rig.stored().is_spend_paused()).await;
+        assert_eq!(rig.stored().state, "error");
+        assert_head(&rig.f, &stand_in::owner(), !another_account_came_first).await;
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -100,6 +142,7 @@ async fn a_no_before_the_hand_over_keeps_the_message_from_the_model() {
         f.call(&owner, "session.send_status", status).await.unwrap(),
         reply
     );
+    assert_head(&f, &owner, true).await;
     assert!(f
         .host
         .sessions
