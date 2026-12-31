@@ -131,7 +131,7 @@ async fn real_antigravity_content_refusal_in_the_stream_ends_the_run_once() {
         )
         .await;
     let status = settle(&module.runner, &binding, &run, 45).await;
-    crate::tests::record_refusal("antigravity", &status);
+    crate::tests::record_refusal("antigravity", &module.runner, &binding, &status).await;
     let error = &status["error"];
     assert_eq!(status["state"], "error", "{status}");
     assert_eq!(error["class"], "permanent", "{error}");

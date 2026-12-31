@@ -3421,6 +3421,11 @@ async fn a_repeated_account_question_has_the_members_of_the_first_one() {
         assert_eq!(asked[1], asked[2]);
         // Another request asks a question of its own, by what the router takes now.
         assert_eq!(asked[3].get("head_turn").is_some(), later.is_some());
+        for body in asked.iter() {
+            let typed: cortexkit_role_routing::account::AccountForRequest =
+                serde_json::from_value(body.clone()).unwrap();
+            assert_eq!(&serde_json::to_value(typed).unwrap(), body);
+        }
         let size = asked[3]["request_input_tokens"].as_u64();
         assert_eq!(size.is_some_and(|size| size > 400), later.is_some());
     }

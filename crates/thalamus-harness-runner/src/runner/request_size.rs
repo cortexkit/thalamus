@@ -23,7 +23,7 @@ pub(crate) struct RequestSize {
 
 impl RequestSize {
     /// Name the size of `run_id`'s next request in `question`, a question about an account for
-    /// it. Only for a router with the group [`crate::routing::ACCOUNT_FIRST_STEP`].
+    /// it. Only for a router with the group [`cortexkit_role_routing::capabilities::ACCOUNT_FIRST_STEP`].
     pub(crate) fn name(self, question: &mut serde_json::Value, run_id: &str) {
         question["request_input_tokens"] = self.tokens.into();
         if let Some(cached) = self.cached {

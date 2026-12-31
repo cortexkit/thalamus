@@ -882,7 +882,7 @@ impl crate::routing::Provider for Router {
             "route.account_release".into(),
         ]);
         if self.prices_requests {
-            listed.insert(crate::routing::ACCOUNT_FIRST_STEP.into());
+            listed.insert(cortexkit_role_routing::capabilities::ACCOUNT_FIRST_STEP.into());
         }
         Some(listed)
     }
@@ -1238,6 +1238,9 @@ async fn another_models_question_counts_the_whole_chat_as_new_input() {
             .iter()
             .find(|(method, body)| method == "route.account_for" && body["model"] == NEW)
             .unwrap();
+        let typed: cortexkit_role_routing::account::AccountForRequest =
+            serde_json::from_value(question.clone()).unwrap();
+        assert_eq!(&serde_json::to_value(typed).unwrap(), question);
         let size = [
             "request_input_tokens",
             "expected_cache_read_tokens",

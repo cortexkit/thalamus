@@ -319,6 +319,41 @@ async fn head_backup_is_absent_during_a_move_and_when_the_chat_is_not_backed_up(
     assert!(head(&f, &binding).await.get("backup").is_none());
 }
 
+/// Work that begins to wait is written down for the next start, but it's no news for a reader:
+/// a later time would have every open app read the chat again.
+#[tokio::test(start_paused = true)]
+async fn head_backup_wait_alone_leaves_the_chats_time() {
+    let (f, binding, _) = idle().await;
+    let door = Arc::new(StandInDoor::uploading());
+    let mut driver = drive(&f, &door);
+    refuse(&door, "lease_held_elsewhere");
+    driver.round().await;
+    let elsewhere = head(&f, &binding).await;
+    assert_eq!(elsewhere["backup"]["state"], "elsewhere");
+    advance(600).await;
+    driver.settle().await;
+    let recovered = head(&f, &binding).await;
+    assert!(recovered.get("backup").is_none(), "{recovered}");
+    assert!(updated(&recovered) > updated(&elsewhere));
+
+    append(&f);
+    advance(30).await;
+    refuse(&door, "unavailable");
+    driver.round().await;
+    let waits: bool = f
+        .store
+        .with_read(|conn| {
+            conn.query_row(
+                "SELECT waiting_since_ms IS NOT NULL FROM harness_runner_head_backup",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .unwrap();
+    assert!(waits);
+    assert_eq!(head(&f, &binding).await, recovered);
+}
+
 #[tokio::test(start_paused = true)]
 async fn head_backup_quiet_rounds_do_not_write() {
     let (f, binding, _) = idle().await;

@@ -119,3 +119,49 @@ async fn a_question_whose_twin_got_its_account_is_not_given_back() {
     }
     assert_eq!(given_back(), [json!({"admission_id": "alone"})]);
 }
+
+/// A search for another key is given up while its question is still on the way. The release is
+/// stored then, so an answer that is lost afterwards must not leave the question with the run:
+/// its end would give it back a second time.
+#[tokio::test(start_paused = true)]
+async fn account_release_an_abandoned_key_question_stays_given_back_when_its_answer_is_lost() {
+    let relay = Relay::new(Fake::new());
+    let run = ("session", "run");
+    let store = relay.outbox.store();
+    store
+        .with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO harness_runner_run(session_ref,run_id,seq,record,summary)
+                 VALUES (?1,?2,1,'{}','{\"state\":\"active\"}')",
+                [run.0, run.1],
+            )
+        })
+        .unwrap();
+    let owed = || {
+        let key = (run.0.to_owned(), run.1.to_owned());
+        let (_, questions) = store
+            .with_read(|conn| read_summary(conn, &key, false))
+            .unwrap()
+            .unwrap();
+        questions.into_keys().collect::<Vec<_>>()
+    };
+    let ask = |id: &str| {
+        let question = Question::for_key(&relay, run, id, "router", Instant::now() + TIMEOUT);
+        assert!(question.remember_before_send().unwrap());
+        question
+    };
+
+    let (given_up, waiting) = (ask("given-up"), ask("waiting"));
+    assert_eq!(owed(), ["given-up", "waiting"]);
+    store
+        .with_conn_fenced(|tx| relay.abandon_key_question(tx, run, "given-up", "router"))
+        .unwrap();
+    assert_eq!(owed(), ["waiting"]);
+    given_up.finish(true, true).await;
+    waiting.finish(true, true).await;
+    assert_eq!(
+        owed(),
+        ["waiting"],
+        "only the search that goes on is still owed"
+    );
+}

@@ -230,8 +230,15 @@ fn source_file(root: &Path, tree: &str, relative: &str) -> io::Result<PathBuf> {
 }
 
 fn git_tree_state(root: &Path) -> Option<bool> {
+    // A plain `git status` rewrites the index of a fresh checkout. This script watches the index,
+    // so Cargo would take it for changed and compile the whole crate again at its next command.
     let output = Command::new("git")
-        .args(["status", "--porcelain", "--untracked-files=no"])
+        .args([
+            "--no-optional-locks",
+            "status",
+            "--porcelain",
+            "--untracked-files=no",
+        ])
         .current_dir(root)
         .output()
         .ok()?;

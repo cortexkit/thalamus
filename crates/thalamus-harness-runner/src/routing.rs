@@ -104,8 +104,6 @@ pub(crate) fn plugin_reply_wait(plugin_deadline_ms: Option<u64>) -> Duration {
         None => TIMEOUT,
     }
 }
-/// The group of a router that prices a placement as the run's whole first step.
-pub(crate) const ACCOUNT_FIRST_STEP: &str = "account_first_step";
 const WARM_HINT_WAIT: Duration = Duration::from_millis(300);
 
 /// Members of an account question that an older router refuses. A question that is asked again
@@ -1860,7 +1858,9 @@ impl Relay {
     pub(crate) fn prices_requests(&self) -> bool {
         self.cause_part()
             .and_then(|module| self.provider.cached_capabilities(&module))
-            .is_some_and(|listed| listed.contains(ACCOUNT_FIRST_STEP))
+            .is_some_and(|listed| {
+                listed.contains(cortexkit_role_routing::capabilities::ACCOUNT_FIRST_STEP)
+            })
     }
 
     pub(crate) fn unanswered_cause_part(&self, session: &str, run: &str) -> Option<String> {
@@ -3010,7 +3010,9 @@ impl Relay {
                 && lists(cortexkit_role_routing::capabilities::ACCOUNT_HEAD_TURN),
             service_tier: !wanted.tier.is_standard() && lists("service_tier"),
             no_card: wanted.refuses_limit && lists(crate::runner::spend_limit::ACCOUNT_FOR_CARD),
-            first_step: wanted.first_step.filter(|_| lists(ACCOUNT_FIRST_STEP)),
+            first_step: wanted
+                .first_step
+                .filter(|_| lists(cortexkit_role_routing::capabilities::ACCOUNT_FIRST_STEP)),
         })
     }
 
