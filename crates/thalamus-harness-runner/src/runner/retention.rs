@@ -17,7 +17,7 @@ use store::tool_call_records::AwaitedCall;
 pub mod apply;
 mod identity;
 #[cfg(test)]
-mod release_expect_tests;
+pub(super) mod release_expect_tests;
 
 const MAX_DAYS: u32 = 365;
 const UNRELEASED_HOLD_MS: u64 = 300_000;

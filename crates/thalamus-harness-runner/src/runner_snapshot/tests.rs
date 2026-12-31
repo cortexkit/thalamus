@@ -10,17 +10,7 @@ use sha2::{Digest, Sha256};
 const NATIVE: &str = "01943ceb-2d00-7c40-a85f-6cec297e80f7";
 
 fn store() -> Connection {
-    let conn = Connection::open_in_memory().unwrap();
-    // The library that applies the chains keeps their versions here, and one migration asks for
-    // another chain's.
-    conn.execute_batch("CREATE TABLE cortexkit_schema_version (namespace TEXT, version INTEGER)")
-        .unwrap();
-    for (_, migrations) in crate::store_schema::CHAINS {
-        for migration in migrations {
-            conn.execute_batch(migration.statements).unwrap();
-        }
-    }
-    let mut conn = conn;
+    let mut conn = crate::store_schema::in_memory(|_| true);
     let tx = conn.transaction().unwrap();
     // As in a store that has erased a session before, like nearly every one in use.
     Tx::detached(&tx, "").install_retention_fences().unwrap();

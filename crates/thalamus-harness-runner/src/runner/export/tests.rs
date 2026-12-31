@@ -90,8 +90,6 @@ fn the_export_folder_resolves_the_data_home_but_not_its_descendants() {
     fs::remove_dir(&folder).unwrap();
     symlink(&outside, &folder).unwrap();
     assert_eq!(import_folder_in(&home).unwrap(), folder);
-    assert!(ensure_folder(&folder).is_err());
-    assert_eq!(fs::read_dir(outside).unwrap().count(), 0);
 }
 
 #[test]

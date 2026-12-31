@@ -95,6 +95,7 @@ fn pi_describe_lists_exactly_the_head_groups() {
         "structured_output",
         "submit_streamed_siblings",
         "live_events",
+        "run_cause",
         "live_ids",
         "message_senders",
         "send_ids",
