@@ -66,8 +66,9 @@ export type OwnOpened = { guidance?: string | null };
 
 // One of CortexKit's tools for this folder. `stands_in` names the kind of OpenCode's own tool
 // whose place it takes; without it the tool is offered beside OpenCode's. `only` keeps it to
-// the chats that a person has, or to those that a chat starts for a part of its work.
-export type OwnTool = PlanTool & { stands_in?: string; only?: "chat" | "subagent" };
+// the chats that a person has, or to those that a chat starts for a part of its work. `pure`
+// says that the tool has no effects.
+export type OwnTool = PlanTool & { stands_in?: string; only?: "chat" | "subagent"; pure?: boolean };
 
 // The tools of this folder. `missing` names the parts of CortexKit that are installed and
 // didn't answer in time, so their tools aren't in the list. `too_old` names those that run here

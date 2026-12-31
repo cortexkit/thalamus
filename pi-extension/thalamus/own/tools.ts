@@ -16,7 +16,7 @@ import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "../host.ts"
 import { failure } from "../shim/deadline.ts";
 import { toolRow } from "./rows/index.ts";
 import { asRecord, DISPLAY } from "./rows/shared.ts";
-import { runCall } from "./running.ts";
+import { lost, NOTHING_CHANGED, runCall } from "./running.ts";
 import type { Answered } from "./running.ts";
 import type { OwnCall, OwnQuestion, OwnTool } from "./wire.ts";
 
@@ -135,7 +135,7 @@ export function createOwnTools({ call, kept, settled = () => {}, away = () => {}
     try {
       const { reply } = await runCall({
         call, key: { session_id: session, call_id: id, call_key: callKey(ctx.sessionManager, session, id) ?? `${session}/${id}` },
-        tool: tool.name, args: params ?? {}, limitMs: deadline(tool, params), signal, now, onError,
+        tool: tool.name, args: params ?? {}, pure: tool.pure === true, limitMs: deadline(tool, params), signal, now, onError,
         ask: (question) => ask(ctx, question, (dialog = new AbortController()).signal),
         withdraw: () => dialog?.abort(),
       });
@@ -144,6 +144,7 @@ export function createOwnTools({ call, kept, settled = () => {}, away = () => {}
         away(session);
         throw Object.assign(new Error(AWAY), { code: "cortexkit_away" });
       }
+      if (tool.pure === true && lost(reply)) throw Object.assign(new Error(NOTHING_CHANGED), { code: "cortexkit_no_answer" });
       if (reply === "unknown") return piResult(TOOL_OUTCOME_UNKNOWN);
       if (reply.accepted === false) throw failure(reply.reason ?? "tool_refused");
       const result = outcomeResult(reply.result, false, undefined);

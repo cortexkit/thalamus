@@ -233,6 +233,10 @@ fn display_tool(row: &Value, only: Option<&str>) -> Value {
             tool.insert(key.into(), value.clone());
         }
     }
+    // The app may run a call of such a tool again after a restart cut it off.
+    if row["execution_mode"] == "pure" {
+        tool.insert("pure".into(), json!(true));
+    }
     let stands_in = row["capabilities"]
         .as_array()
         .into_iter()
@@ -269,13 +273,15 @@ mod tests {
                 (
                     "aft".into(),
                     vec![
-                        json!({"name":"read", "description":"Keep  this text.", "input_schema":{"type":"object","properties":{"path":{"type":"string"}}}, "capabilities":["aft:stands_in.read/v1"],
+                        json!({"name":"read", "description":"Keep  this text.", "input_schema":{"type":"object","properties":{"path":{"type":"string"}}}, "capabilities":["aft:stands_in.read/v1"], "execution_mode":"pure",
                             "_meta":{"cortexkit/harness-display":{"output_schema":{"type":"string"}}}}),
                     ],
                 ),
                 (
                     "magic-context".into(),
-                    vec![json!({"name":"ctx_reduce", "description":"Keep a note."})],
+                    vec![
+                        json!({"name":"ctx_reduce", "description":"Keep a note.", "execution_mode":"mutating"}),
+                    ],
                 ),
             ],
             missing: Vec::new(),
@@ -296,7 +302,7 @@ mod tests {
             actual,
             json!({
                 "tools":[
-                    {"name":"read","description":"Keep  this text.","input_schema":{"type":"object","properties":{"path":{"type":"string"}}},"stands_in":"read","output_schema":{"type":"string"}},
+                    {"name":"read","description":"Keep  this text.","input_schema":{"type":"object","properties":{"path":{"type":"string"}}},"stands_in":"read","pure":true,"output_schema":{"type":"string"}},
                     {"name":"subagent_tool","only":"subagent"},
                     {"name":"ctx_reduce","description":"Keep a note.","only":"chat"},
                 ],

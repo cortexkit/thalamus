@@ -90,6 +90,7 @@ class Module {
   executed: unknown[] = [];
   fails: unknown[] = [];
   takesBack = false;
+  lost = false;
   private waiting: OwnQuestion | undefined;
   private changed: (() => void)[] = [];
   private reply(): OwnToolReply {
@@ -107,6 +108,7 @@ class Module {
     if (path === "/own/tools/cancel") { this.cancels.push((body as { reason?: string }).reason); return {}; }
     if (path === "/own/tools/execute") {
       this.executed.push(body);
+      if (this.lost) return { accepted: true, result: { outcome: "outcome_unknown", code: "result_lost", message: "this call may have run; check its effects before repeating it" } };
       this.advance();
       return this.reply();
     }
@@ -133,14 +135,16 @@ async function setup(version?: string) {
   const settled: (string | undefined)[] = [];
   let kept: OwnTool[] | undefined;
   const errors: unknown[] = [];
+  // Each look at the clock moves it on by `step`.
+  const clock = { at: 0, step: 0 };
   const plugin = () => createOwnTools({
-    call: module.call, questions, settled: (_, waits) => settled.push(waits), onError: (error) => errors.push(error),
+    call: module.call, questions, now: () => (clock.at += clock.step), settled: (_, waits) => settled.push(waits), onError: (error) => errors.push(error),
     kept: { read: async () => kept, write: async (tools) => { kept = structuredClone(tools) as OwnTool[]; } },
   });
   await plugin().start(app as unknown as Parameters<ReturnType<typeof plugin>["start"]>[0]);
   const stop = new AbortController();
   const run = (name = "shell", id = "call_1") => app.tools.get(name)!.execute({ path: "a" }, fake<ToolContext>({ sessionID: CHAT, messageID: "msg_1", id, agent: "build", signal: stop.signal }));
-  return { app, module, questions, settled, errors, plugin, run, stop, kept: () => kept, keep: (tools: OwnTool[] | undefined) => { kept = tools; } };
+  return { app, module, questions, settled, errors, plugin, run, stop, clock, kept: () => kept, keep: (tools: OwnTool[] | undefined) => { kept = tools; } };
 }
 
 test("a tool with a role takes the app's place, name and permission, and the others stand beside", async () => {
@@ -323,14 +327,52 @@ test("a call that ran out of time is cancelled, but not as stopped by the person
   assert.deepEqual([ended, cancelled], [{ reply: "unknown" }, [key]]);
 });
 
+test("a call without effects that a restart cut off runs once more, unless it asked the person", async () => {
+  const cut: OwnToolReply = { accepted: true, result: { outcome: "outcome_unknown", code: "provider_route_closed" } };
+  const late: OwnToolReply = { accepted: true, result: { outcome: "outcome_unknown", code: "deadline_exceeded" } };
+  const done: OwnToolReply = { accepted: true, result: { outcome: "completed", result: "seen" } };
+  const run = async (pure: boolean, replies: (OwnToolReply | "asks")[]) => {
+    const keys: string[] = [];
+    const call = (async (path: string, body: { call_key: string; answer?: OwnAnswer }) => {
+      if (path === "/own/tools/execute") keys.push(body.call_key);
+      if (path === "/own/tools/wait" && body.answer === undefined) return new Promise(() => {});
+      const reply = replies.shift();
+      return reply === "asks" ? { pending: true, question: question() } : reply;
+    }) as OwnCall;
+    const { reply } = await runCall({
+      call, pure, key: { session_id: "s1", call_id: "call_1", call_key: "m1/call_1" }, tool: "bash_watch", args: {}, limitMs: 60_000, signal: undefined,
+      ask: async () => ({ answer: { outcome: "allowed" } }), withdraw: () => {}, now: Date.now, onError: (error) => { throw error; },
+    });
+    return [reply, keys];
+  };
+  assert.deepEqual(await run(true, [cut, done]), [done, ["m1/call_1", "m1/call_1/again"]]);
+  assert.deepEqual(await run(true, [cut, cut, done]), [cut, ["m1/call_1", "m1/call_1/again"]], "only once");
+  assert.deepEqual(await run(false, [cut, done]), [cut, ["m1/call_1"]]);
+  assert.deepEqual(await run(true, [late, done]), [late, ["m1/call_1"]]);
+  assert.deepEqual(await run(true, ["asks", cut, done]), [cut, ["m1/call_1"]]);
+});
+
+test("a lost call says that it changed nothing when its tool has no effects", async () => {
+  const { module, plugin, app, run, keep } = await setup();
+  module.lost = true;
+  await assert.rejects(run("read"), /check its effects/);
+  keep(module.tools.map((tool) => ({ ...tool, pure: tool.name === "read" })));
+  await plugin().start(app as unknown as Parameters<ReturnType<typeof plugin>["start"]>[0]);
+  await assert.rejects(run("read"), /It changed nothing, so you can call it again/);
+});
+
 test("a call survives a restart of the module, and says so when CortexKit isn't there at all", async () => {
-  const { app, module, run } = await setup();
+  const { app, module, run, clock } = await setup();
   module.asks = [question()];
   module.fails = [new Error("connection lost"), null, unsent("away"), unsent("away")];
   const running = run();
   await until(() => app.open.length === 1);
   app.open[0]!.settle();
   assert.deepEqual(await running, { content: [{ type: "text", text: "ran" }] });
+  // A restart takes about 15 seconds.
+  clock.step = 5_000;
+  module.fails = Array.from({ length: 3 }, () => unsent("away"));
+  assert.deepEqual(await run(), { content: [{ type: "text", text: "ran" }] });
   module.fails = Array.from({ length: 50 }, () => unsent("away"));
   await assert.rejects(run(), /CortexKit isn't running, so nothing was done.*OpenCode's own tools/);
 });

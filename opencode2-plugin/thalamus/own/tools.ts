@@ -13,7 +13,7 @@ import type { Context, ToolContext, ToolEditor } from "../host.ts";
 import { deadline, inputSchema, outcomeResult, TOOL_OUTCOME_UNKNOWN, toolResult } from "../tools.ts";
 import { describedHere, namedHere } from "./names.ts";
 import type { QuestionedCall, Questions } from "./questions.ts";
-import { runCall } from "./running.ts";
+import { lost, NOTHING_CHANGED, runCall } from "./running.ts";
 import type { OwnCall, OwnTool } from "./wire.ts";
 
 // OpenCode's own name for each kind of tool that one of ours can stand in for.
@@ -121,7 +121,7 @@ export function createOwnTools({ call, kept, questions, settled = () => {}, away
       const reading = SEARCHES.has(tool.name) ? await questions.reading(place) : undefined;
       const { reply, refused } = await runCall({
         // A model can use a call id again in a later step, so the key names the message too.
-        call, key: { session_id: sessionID, call_id: id, call_key: `${messageID}/${id}` }, tool: tool.name, args: input ?? {}, ...(reading === undefined ? {} : { reading }),
+        call, key: { session_id: sessionID, call_id: id, call_key: `${messageID}/${id}` }, tool: tool.name, args: input ?? {}, pure: tool.pure === true, ...(reading === undefined ? {} : { reading }),
         limitMs: deadline(tool, input), signal: context.signal, now, onError,
         ask: (question) => questions.ask(question, place),
         withdraw: (question) => void questions.withdraw(question, place).catch(onError),
@@ -132,6 +132,7 @@ export function createOwnTools({ call, kept, questions, settled = () => {}, away
         away(sessionID);
         throw failure("cortexkit_away", AWAY);
       }
+      if (tool.pure === true && lost(reply)) throw failure("cortexkit_no_answer", NOTHING_CHANGED);
       if (reply === "unknown") return toolResult(TOOL_OUTCOME_UNKNOWN);
       if (reply.accepted === false) throw failure(reply.reason ?? "tool_refused");
       return outcomeResult(reply.result, false);

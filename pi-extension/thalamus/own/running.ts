@@ -11,10 +11,11 @@ const REQUEST_MS = 120_000;
 // How long a cancel may take, which nobody waits for.
 const CANCEL_MS = 10_000;
 // How long a call goes on asking while the module is away. An update restarts it, and the
-// call's key lets it find the running call again. A call that never left ends much sooner,
-// because then CortexKit is most likely not running.
+// call's key lets it find the running call again. A call that never left ends sooner, but
+// not before a restart is over (about 15 seconds): the app's own tools would take the place of
+// CortexKit's in the next request, and the model would believe that CortexKit's are gone.
 const OUTAGE_MS = 60_000;
-const NOT_RUNNING_MS = 2_000;
+const NOT_RUNNING_MS = 20_000;
 const PAUSE_MS = 250;
 
 // The app's answer to a question and, when it is a no, the error the app gave with it. The
@@ -26,6 +27,8 @@ export type Running = {
   key: { session_id: string; call_id: string; call_key: string };
   tool: string;
   args: unknown;
+  // Whether the tool has no effects, so that running it twice does no harm.
+  pure?: boolean;
   // What OpenCode's rules say about reading files, for a tool that looks through many.
   reading?: ReadRules;
   // How long the call may take, without the time a person takes to decide.
@@ -47,7 +50,26 @@ export const STOPPED = "cancelled";
 const stoppedError = () => Object.assign(new Error(STOPPED), { code: STOPPED });
 
 // Runs the call to its end. It throws `STOPPED` when the person stops it.
-export async function runCall({ call, key, tool, args, limitMs, reading, signal, ask, withdraw, now, onError }: Running): Promise<Ended> {
+//
+// A restart can cut a call off. One without effects then runs once more, with all of its time,
+// so that the model gets its answer and not the riddle whether anything happened. A call that
+// asked the person something doesn't: the person would be asked the same again.
+export async function runCall(running: Running): Promise<Ended> {
+  let asked = false;
+  const ask: Running["ask"] = (question) => { asked = true; return running.ask(question); };
+  const ended = await runOnce({ ...running, ask });
+  if (running.pure !== true || asked || !cutOff(ended.reply)) return ended;
+  return runOnce({ ...running, key: { ...running.key, call_key: `${running.key.call_key}/again` } });
+}
+
+// Whether the call lost its answer for another reason than that it took too long.
+const cutOff = (reply: Ended["reply"]) => typeof reply === "object" && reply.result?.outcome === "outcome_unknown" && reply.result.code !== "deadline_exceeded";
+
+// What the model hears of a call without effects whose answer is lost for good.
+export const NOTHING_CHANGED = "This call ended without an answer. It changed nothing, so you can call it again.";
+export const lost = (reply: Ended["reply"]) => reply === "unknown" || (typeof reply === "object" && reply.result?.outcome === "outcome_unknown");
+
+async function runOnce({ call, key, tool, args, limitMs, reading, signal, ask, withdraw, now, onError }: Running): Promise<Ended> {
   if (signal?.aborted) throw stoppedError();
   const stopped = new Promise<never>((_, reject) => signal?.addEventListener("abort", () => reject(stoppedError()), { once: true }));
   stopped.catch(() => {});

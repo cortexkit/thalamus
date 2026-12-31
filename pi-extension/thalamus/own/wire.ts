@@ -61,8 +61,9 @@ export type OwnOpened = { guidance?: string | null };
 // place it takes; without it the tool is offered beside Pi's.
 // `only` keeps a tool to the chats that a person has, or to those that a chat starts for a
 // part of its work. Pi has none of the second kind.
-// `output_schema` describes `structured` of the tool's answers, for Pi's Code Mode.
-export type OwnTool = PlanTool & { stands_in?: string; only?: "chat" | "subagent"; output_schema?: object };
+// `output_schema` describes `structured` of the tool's answers, for Pi's Code Mode. `pure` says
+// that the tool has no effects.
+export type OwnTool = PlanTool & { stands_in?: string; only?: "chat" | "subagent"; output_schema?: object; pure?: boolean };
 
 // The tools of this folder. `missing` names the parts of CortexKit that are installed and
 // didn't answer in time, so their tools aren't in the list. `too_old` names those that run here
