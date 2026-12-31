@@ -238,6 +238,7 @@ impl Rig {
         let root = crate::tests::module_data_dir();
         let outside = tempfile::tempdir().unwrap();
         let database = own_store(outside.path());
+        with_messages(&database);
         config(root.path(), true);
         let routing = Arc::<Mutex<Routing>>::default();
         let daemon = Self::boot(root.path(), &routing).await;
@@ -733,6 +734,13 @@ async fn routing_uses_the_live_chat_scope_or_a_temporary_personal_scope() {
 #[tokio::test]
 async fn only_a_summary_may_use_the_chats_own_model() {
     let mut rig = Rig::new().await;
+    rusqlite::Connection::open(&rig.database)
+        .unwrap()
+        .execute(
+            "INSERT INTO session_message(id,session_id,type,seq,data) VALUES('message','chat','user',1,?1)",
+            [json!({"text":"Continue","time":{"created":1}}).to_string()],
+        )
+        .unwrap();
     let step = json!({"method":"personal.exchange","params":{"path":"/own/step","body":{
         "session_id":"chat","request":"message","newest":"message","wait_ms":8_000,
         "provider":"anthropic","model":"claude-haiku-5-5",

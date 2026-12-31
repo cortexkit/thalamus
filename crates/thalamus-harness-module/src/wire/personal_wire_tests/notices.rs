@@ -65,24 +65,7 @@ impl Rig {
             )).unwrap();
         } else {
             let path = own_store(app.path());
-            rusqlite::Connection::open(path)
-                .unwrap()
-                .execute_batch(
-                    "ALTER TABLE session_v2 ADD COLUMN directory TEXT NOT NULL DEFAULT '/place';
-                 ALTER TABLE session_v2 ADD COLUMN fork_session_id TEXT;
-                 ALTER TABLE session_v2 ADD COLUMN fork_boundary TEXT;
-                 ALTER TABLE session_v2 ADD COLUMN revert TEXT;
-                 ALTER TABLE session_v2 ADD COLUMN version TEXT NOT NULL DEFAULT '2.7.0';
-                 CREATE TABLE session_message(id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
-                    type TEXT NOT NULL, seq INTEGER NOT NULL, data TEXT NOT NULL,
-                    time_created INTEGER DEFAULT 1, time_updated INTEGER DEFAULT 1,
-                    UNIQUE(session_id,seq));
-                 CREATE INDEX by_row_type ON session_message(session_id,type,seq);
-                 CREATE TABLE session_part(session_id TEXT NOT NULL,message_id TEXT NOT NULL,
-                    ordinal INTEGER NOT NULL,type TEXT NOT NULL,data TEXT NOT NULL);
-                 CREATE INDEX by_message ON session_part(session_id,message_id,ordinal);",
-                )
-                .unwrap();
+            with_messages(&path);
         }
         let daemon =
             Daemon::start_with_sdk(root.path(), &[crate::personal::SCOPE_CAPABILITY], sdk).await;
@@ -372,7 +355,7 @@ async fn personal_notice_to_newest_idle_window_repeats_the_receipt_not_the_hando
     assert_eq!(frame.header.channel, 8);
     assert_eq!(notice["start"], true);
     assert_eq!(notice["text"], "Command finished.\n");
-    assert_eq!(notice["label"], "Notice from Code Tools");
+    assert_eq!(notice["label"], "Notice from Agent Foundational Toolkit");
     assert_eq!(notice["source"], "aft");
     rig.reply(&frame, json!({"state":"in"})).await;
     let expected =

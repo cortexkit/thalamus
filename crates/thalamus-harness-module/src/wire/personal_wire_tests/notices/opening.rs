@@ -28,7 +28,10 @@ impl Catalog {
                     let gate = catalog.0.lock().unwrap().take();
                     if let Some((entered, release)) = gate {
                         let _ = entered.send(());
-                        let _ = release.recv_timeout(Duration::from_secs(8));
+                        // Whatever else this thread had to do goes on meanwhile on another.
+                        tokio::task::block_in_place(|| {
+                            let _ = release.recv_timeout(Duration::from_secs(8));
+                        });
                         return Some(json!({}));
                     }
                     json!({"generation":"fixture","catalog_digest":"fixture","tools":[{
