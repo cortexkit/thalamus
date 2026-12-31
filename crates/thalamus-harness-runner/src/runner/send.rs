@@ -3663,7 +3663,9 @@ impl Runner {
                 // A message that names the queue waits there until somebody knows the folder.
                 Err(refusal)
                     if refusal.code == errors::TRANSIENT
-                        && policy.is_some_and(|(_, policy)| policy.names_an_order()) =>
+                        && policy
+                            .as_ref()
+                            .is_some_and(|(_, policy)| policy.names_an_order()) =>
                 {
                     direct_folder_check = false;
                 }

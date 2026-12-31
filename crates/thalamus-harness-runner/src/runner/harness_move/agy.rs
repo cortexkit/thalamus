@@ -421,7 +421,7 @@ impl<W: Write> Steps<W> {
             }
         }
         // The chat ends with a turn that was stopped during a call. The agent leaves a call
-        // without a result out of its requests, and nothing follows that would have ended it.
+        // without a result out of its requests, and no later message would give it one.
         let at_ms = self.tail.as_ref().map(|tail| &tail.body["createdAt"]);
         let at_ms = at_ms.and_then(Value::as_u64).unwrap_or_default();
         for (step, shares) in self.interrupt_open(at_ms) {
