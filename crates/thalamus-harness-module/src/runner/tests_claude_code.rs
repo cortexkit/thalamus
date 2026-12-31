@@ -3501,11 +3501,19 @@ async fn a_spend_paused_run_does_not_take_the_gateways_refusal_as_its_error() {
 
 #[tokio::test]
 async fn synthetic_rows_are_not_steps_or_final_replies_and_only_api_errors_set_error() {
-    for api_error in [false, true] {
+    for (api_error, words, is_shown) in [
+        (false, "No response requested.", false),
+        (true, "API Error: unavailable", true),
+        (
+            true,
+            "API Error: 400 thalamus gateway: the model step was refused (catalog_withdrawn): …",
+            false,
+        ),
+    ] {
         let user = says("user", "synthetic please");
         let row = json!({"type":"assistant","timestamp":"2026-01-01T00:00:01.000Z","isApiErrorMessage":api_error,
             "requestRef":"synthetic-request", "message":{"id":"synthetic-id","role":"assistant","model":"<synthetic>",
-            "content":[{"type":"text","text":if api_error {"API Error: unavailable"} else {"No response requested."}}],
+            "content":[{"type":"text","text":words}],
             "stop_reason":"end_turn","usage":{"input_tokens":0,"output_tokens":0}}});
         let text = [
             json!({"type":"user","timestamp":"2026-01-01T00:00:00.000Z","message":user})
@@ -3521,10 +3529,11 @@ async fn synthetic_rows_are_not_steps_or_final_replies_and_only_api_errors_set_e
         let read = rig
             .call("session.read", json!({"from_ordinal":1,"limit":50}))
             .await;
-        // Apps show an error that Claude Code reports, but not its filler for an answer.
+        // Apps show a provider's error, but neither Claude Code's filler for an answer nor the
+        // gateway's refusal, whose reason the run's end tells.
         let shown = rig.call("session.history", json!({"form":"display"})).await;
         let shown = shown["messages"].as_array().unwrap().len();
-        assert_eq!(shown, if api_error { 2 } else { 1 });
+        assert_eq!(shown, 1 + usize::from(is_shown), "{words}");
         let run_id = read["messages"][1]["run"]["run_id"].as_str().unwrap();
         let lineage = rig
             .runner

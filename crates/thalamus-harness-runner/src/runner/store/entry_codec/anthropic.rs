@@ -410,11 +410,21 @@ fn source_data(block: &Value, at: &str, out: &mut Vec<Payload>) {
     media::strings(source, &source_at, &|key| key == "data", out);
 }
 
-/// Whether `message` has the words of the answer that Claude Code writes itself when a turn
-/// begins after messages that nobody answered. The model gets it, because the roles must
-/// alternate, but nobody said it.
-pub fn reads_as_filler(message: &Value) -> bool {
+/// Whether `message` has words that Claude Code writes as an answer although nobody said them:
+/// - what it fills in when a turn begins after messages that nobody answered, because the roles
+///   must alternate for the model;
+/// - a refusal by this module's own gateway, which the run's end tells in better words.
+pub fn reads_as_unspoken(message: &Value) -> bool {
+    let Some([block]) = message["content"].as_array().map(Vec::as_slice) else {
+        return false;
+    };
+    let text = block["text"].as_str().filter(|_| block["type"] == "text");
     message["role"] == "assistant"
-        && matches!(message["content"].as_array().map(Vec::as_slice), Some([block])
-            if block["type"] == "text" && block["text"] == "No response requested.")
+        && text.is_some_and(|text| {
+            text == "No response requested."
+                || text.contains("API Error: ") && text.contains(OWN_REFUSAL)
+        })
 }
+
+/// How each message of a refusal by the Claude Code gateway begins.
+pub const OWN_REFUSAL: &str = "thalamus gateway: ";

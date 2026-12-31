@@ -76,6 +76,7 @@ mod warm;
 use crate::runner::lost_login::LostLogin;
 pub use crate::runner::media_limits::MediaNote;
 use crate::runner::routing::LimitedRequest;
+use crate::runner::store::entry_codec::anthropic::OWN_REFUSAL;
 pub use forward::{AuthScheme, GatewayAuth, GatewayUpstream, Upstream};
 #[cfg(all(test, feature = "test-support"))]
 pub(crate) use pass_through::ANSWERED;
@@ -3065,7 +3066,7 @@ impl Refusal {
 
     fn body(&self) -> Bytes {
         let body = json!({"type": "error", "error": {"type": self.kind,
-            "message": format!("thalamus gateway: {}", self.message)}});
+            "message": format!("{OWN_REFUSAL}{}", self.message)}});
         Bytes::from(body.to_string())
     }
 
