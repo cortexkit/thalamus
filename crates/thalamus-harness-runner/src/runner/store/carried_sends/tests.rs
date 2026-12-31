@@ -1,5 +1,8 @@
 use super::*;
-use crate::runner::stand_in::{self, Fixture};
+use crate::runner::{
+    stand_in::{self, Fixture},
+    store::{entry_codec, transcript::NewEntry, window::WindowInput},
+};
 use serde_json::json;
 
 /// A Claude Code chat whose sends `texts` each have a message of their own; the messages' ids.
@@ -63,11 +66,30 @@ fn land(f: &Fixture, key: &str, at: usize) -> String {
 /// Remove `cut` and store `stored` in one write, as a rewrite of the history's end does.
 fn rewrite(f: &Fixture, key: &str, cut: &[&str], stored: &[(&str, &Value)]) {
     let session = f.runner.session(key).unwrap().unwrap();
+    let codec = entry_codec::for_session(&session).unwrap();
+    let raw: Vec<String> = stored.iter().map(|(_, body)| body.to_string()).collect();
+    let inputs: Vec<_> = raw
+        .iter()
+        .map(|raw| WindowInput {
+            entry: NewEntry {
+                raw,
+                written_at: 9,
+                run_id: None,
+                delivered_as: None,
+                tag_rendered: false,
+            },
+            tags: &[],
+        })
+        .collect();
+    let decoded: Vec<_> = stored
+        .iter()
+        .map(|(mid, body)| entry_codec::decode_with_id(codec, body, mid))
+        .collect();
     let store = &f.runner.store;
     store
         .write(key, |tx| {
             tx.cut_sends_of(&session, cut)?;
-            tx.carry_sends(stored)
+            tx.ingest_decoded_window(&session, &inputs, &decoded, None)
         })
         .unwrap();
 }
@@ -133,6 +155,23 @@ async fn a_receipt_stays_when_its_message_does_or_its_words_are_gone() {
     let joined = user(&["yes\n", "more"]);
     rewrite(&f, &key, &[], &[("later", &joined)]);
     assert_eq!(sends_of(&f, &key, gone), ["send-1"]);
+}
+
+/// A prompt that Claude Code stopped before it answered is sent once more, with the same words and
+/// so under the same id. The stopped one stands before it in one message with the word about the
+/// stop, and has no claim to the send.
+#[tokio::test]
+async fn a_prompt_sent_anew_keeps_its_send_behind_the_stopped_one() {
+    let (f, key, mids) = chat(&["the person's words"]).await;
+    let anew = mids[0].as_str();
+    let stopped = user(&["the person's words\n", "[Request interrupted by user]"]);
+    let filler = json!({"role": "assistant", "content": [
+        {"type": "text", "text": "No response requested."}]});
+    let prompt = user(&["the person's words"]);
+    let stored = [("stopped", &stopped), ("filler", &filler), (anew, &prompt)];
+    rewrite(&f, &key, &[anew], &stored);
+    assert_eq!(sends_of(&f, &key, "stopped"), [""; 0]);
+    assert_eq!(sends_of(&f, &key, anew), ["send-0"]);
 }
 
 /// A send whose message is gone: its words, and when it landed.

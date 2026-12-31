@@ -362,6 +362,9 @@ impl Tx<'_> {
                 .to_owned();
             messages.push((mid, entry, input));
         }
+        // The messages are stored one by one, and each takes the sends whose words it holds.
+        let mids: Vec<&str> = messages.iter().map(|(mid, _, _)| mid.as_str()).collect();
+        self.keep_sends_of(&mids);
         for (mid, entry, input) in &messages {
             let mid = mid.as_str();
             // A message the line holds already: a retry, or a host resending its history.

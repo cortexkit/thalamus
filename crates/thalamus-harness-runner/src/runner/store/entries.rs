@@ -1591,6 +1591,9 @@ impl Tx<'_> {
         // change of harness writes can't always say it.
         let mids: Vec<&str> = inputs.iter().map(|input| input.mid).collect();
         self.return_moved_messages(&mids)?;
+        self.keep_sends_of(&mids);
+        let bodies = decoded.iter().map(|entry| entry.value);
+        self.carry_sends(&mids.iter().copied().zip(bodies).collect::<Vec<_>>())?;
         self.return_kept_calls(&mids)?;
         let moved_at = self.moved_times(&mids)?;
         for (offset, input) in inputs.iter().enumerate() {
