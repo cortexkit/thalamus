@@ -10,10 +10,18 @@ pub(super) use cortexkit_role_llm_runner::{
 /// What a send without the member asks for.
 pub(super) const WAIT: &str = "wait";
 const REFUSE: &str = "refuse";
+/// The budget owner's `limit.reason` when the person answered no.
+const DECLINED: &str = "declined";
 pub(crate) const ACCOUNT_FOR_CARD: &str = "account_for_card";
 
 pub(crate) fn no_card(question: &mut Value) {
     question["card"] = json!("never");
+}
+
+/// Whether the person answered no to the card of this very request. Unlike a limit that is
+/// used up, that never changes by itself, so the run ends instead of waiting for room.
+pub(super) fn declined(detail: Option<&SpendLimitReached>) -> bool {
+    detail.is_some_and(|detail| detail.limit.effective_reason().as_str() == DECLINED)
 }
 
 pub(super) fn requested(send: &Map<String, Value>) -> Result<bool, Refusal> {
@@ -24,6 +32,15 @@ pub(super) fn requested(send: &Map<String, Value>) -> Result<bool, Refusal> {
             Some(REFUSE) => Ok(true),
             _ => Err(Refusal::invalid(FIELD)),
         },
+    }
+}
+
+impl RunRecord {
+    /// The detail of the limit the run ended at, when the person had answered no to its card.
+    pub(super) fn declined_cost(&self) -> Option<&Value> {
+        let error = self.error.as_ref()?;
+        (error["provider_code"] == REASON && error["detail"]["limit"]["reason"] == DECLINED)
+            .then(|| &error["detail"])
     }
 }
 
@@ -110,7 +127,12 @@ impl Runner {
         detail: Option<&SpendLimitReached>,
         origin_causes: &[Value],
     ) -> rusqlite::Result<()> {
-        let mut error = RunError::new("permanent", "the spending limit was reached", REASON);
+        let message = if declined(detail) {
+            "the person didn't allow the cost"
+        } else {
+            "the spending limit was reached"
+        };
+        let mut error = RunError::new("permanent", message, REASON);
         error.detail = detail.map(|detail| json!(detail));
         if super::causes::enabled() && !origin_causes.is_empty() {
             error.detail.get_or_insert_with(|| json!({}))["causes"] = json!(origin_causes);

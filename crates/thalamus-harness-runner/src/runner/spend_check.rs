@@ -523,7 +523,7 @@ impl Runner {
                     wait.deadline_ms,
                 ));
             }
-        } else if run.refuses_limit {
+        } else if run.refuses_limit || super::spend_limit::declined(pause.as_ref().limit()) {
             let pause = pause.as_ref();
             self.end_at_spend_limit_in(tx, run, pause.limit(), pause.origin_causes())?;
             return Ok(Stop::RunEnded);

@@ -610,7 +610,7 @@ impl Runner {
             Answer::Denied(pause) => self.store.write(session, |tx| {
                 if let Some(mut run) = current(tx)? {
                     super::spend_check::other_key::clear_denied_search(&mut run, &pause);
-                    if run.refuses_limit {
+                    if run.refuses_limit || super::spend_limit::declined(pause.as_ref().limit()) {
                         let pause = pause.as_ref();
                         return self.end_at_spend_limit_in(
                             tx,

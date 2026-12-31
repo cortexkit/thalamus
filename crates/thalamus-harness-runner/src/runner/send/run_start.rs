@@ -278,7 +278,13 @@ impl Runner {
             }
             self.clear_spend_preflight(session_ref, &run.run_id)?;
         }
-        if run.refuses_limit
+        let declined = super::super::spend_limit::declined(
+            selection
+                .spend_denial
+                .as_ref()
+                .map(|denial| &denial.spend_limit),
+        );
+        if (run.refuses_limit || declined)
             && selection.refused.as_deref() == Some(super::super::spend_limit::REASON)
         {
             self.refuse_spend_before_handover(
