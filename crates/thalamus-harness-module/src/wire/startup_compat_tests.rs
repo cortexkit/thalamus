@@ -101,7 +101,8 @@ async fn one_start(
     let (listener, mut task, control, key, daemon_id, version) = start_control(root).await;
     let mut sdk = tokio::task::JoinSet::new();
     let vault = crate::module_secrets::test_daemon::State::default();
-    // GitHub's Windows computers on Arm can stand still for over ten seconds.
+    // GitHub's Windows computers on Arm and its Intel Macs can stand still for over ten
+    // seconds, so every wait for something that has to come has a minute.
     tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             let changed = probe.changed.notified();
@@ -182,7 +183,7 @@ async fn start_control(
         None,
         tokio::time::Instant::now(),
     ));
-    let (mut control, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+    let (mut control, _) = tokio::time::timeout(Duration::from_secs(60), listener.accept())
         .await
         .unwrap()
         .unwrap();
@@ -340,7 +341,7 @@ fn a_module_start_computes_compatibility_once_and_each_later_start_computes_agai
         1,
         "one module start recomputed its compatibility snapshot"
     );
-    crate::tests::await_lease(&root.path().join("store.db"), Duration::from_secs(5));
+    crate::tests::await_lease(&root.path().join("store.db"), Duration::from_secs(60));
     let second = start();
     assert_eq!(
         registered.probe.computations.load(Ordering::SeqCst),
@@ -367,7 +368,7 @@ fn a_module_start_saves_what_recorded_antigravity_chats_are_read_with() {
             .build()
             .unwrap()
             .block_on(one_start(root.path(), &registered.probe));
-        crate::tests::await_lease(&root.path().join("store.db"), Duration::from_secs(5));
+        crate::tests::await_lease(&root.path().join("store.db"), Duration::from_secs(60));
     };
     start();
     let program = root.path().join("agy");
@@ -394,7 +395,7 @@ fn a_module_start_saves_what_recorded_antigravity_chats_are_read_with() {
     let saved = root
         .path()
         .join(format!("antigravity/step-layouts/{sha256}.json"));
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
     while !saved.is_file() {
         assert!(std::time::Instant::now() < deadline, "no layout was saved");
         std::thread::sleep(Duration::from_millis(20));
@@ -503,7 +504,7 @@ async fn invalid_settings_refuse_runner_requests_after_hello_without_touching_st
             .unwrap()
         };
         // The health check answers from the first moment on, also before the settings are read.
-        let body = tokio::time::timeout(Duration::from_secs(20), async {
+        let body = tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 let body = health(&mut control).await;
                 if body["metrics"]["components"]["settings"]["ready"] == false {
@@ -534,7 +535,7 @@ async fn invalid_settings_refuse_runner_requests_after_hello_without_touching_st
         )
         .await
         .unwrap();
-        let refused = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut control))
+        let refused = tokio::time::timeout(Duration::from_secs(60), read_frame(&mut control))
             .await
             .unwrap()
             .unwrap()
@@ -544,7 +545,7 @@ async fn invalid_settings_refuse_runner_requests_after_hello_without_touching_st
         assert_eq!(refused["code"], "transient");
         assert_eq!(refused["message"], summary);
         drop(control);
-        tokio::time::timeout(Duration::from_secs(5), task)
+        tokio::time::timeout(Duration::from_secs(60), task)
             .await
             .unwrap()
             .unwrap()
@@ -668,7 +669,7 @@ pub(super) async fn refusal(control: &mut TcpStream, words: &str) -> serde_json:
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     };
-    tokio::time::timeout(Duration::from_secs(20), refused)
+    tokio::time::timeout(Duration::from_secs(60), refused)
         .await
         .unwrap_or_else(|_| panic!("no refusal names {words:?}"))
 }
@@ -736,7 +737,7 @@ async fn a_start_goes_on_by_itself_once_the_settings_are_corrected_and_the_vault
     assert_eq!(health(&mut control).await["summary"], waiting);
     assert!(!root.join("store.db").exists());
     let vault = vault(listener, key, daemon_id, version);
-    serves(&mut control, Duration::from_secs(20)).await;
+    serves(&mut control, Duration::from_secs(60)).await;
     // The programs' rows name the switches of the settings this start took.
     let bind = serde_json::json!({
         "op":"route.bind", "route_channel":2, "epoch":0, "principal":subc_protocol::Principal::Direct,
@@ -786,7 +787,7 @@ async fn a_runner_that_did_not_open_is_opened_again_on_the_same_store() {
     };
     let (task, control, vault) = start().await;
     drop(control);
-    tokio::time::timeout(Duration::from_secs(10), task)
+    tokio::time::timeout(Duration::from_secs(60), task)
         .await
         .expect("a held start outlived its connection")
         .unwrap()
