@@ -2,7 +2,8 @@ export const words = {
   title: "CortexKit",
   away: "CortexKit isn't running. This chat works without it.",
   loading: "Checking CortexKit…",
-  notStarted: "This chat hasn't used CortexKit yet.",
+  // A window knows a chat's numbers only once it has sent a request, also for a chat with a long past.
+  notStarted: "CortexKit's numbers for this chat come with your next message.",
   noMemory: "Context and Memory Manager isn't installed or isn't running.",
   noChat: "Open a chat to use CortexKit.",
   noUI: "CortexKit's status and commands need Pi's terminal interface.",
@@ -43,7 +44,7 @@ export const words = {
     no_safe_boundary: "There isn't a safe place to split off older messages.",
     not_ready: "The summarizer isn't ready yet.",
     preview_stale: "The preview changed. Check it again before running the command.",
-    not_started: "This chat hasn't used CortexKit yet.",
+    not_started: "Send a message in this chat first. Then try again.",
     no_memory: "Context and Memory Manager isn't installed or isn't running.",
     no_project: "This folder isn't a project, so it has no nightly work.",
   },
@@ -113,7 +114,7 @@ export function buildStatus(reply: unknown, now: number): StatusView {
   const { status, reason, notices } = object(reply);
   const issues = warnings(notices);
   if (status === null || status === undefined) {
-    const view = simpleStatus(lookup(words.reasons, reason) ?? words.unavailable);
+    const view = simpleStatus(reason === "not_started" ? words.notStarted : lookup(words.reasons, reason) ?? words.unavailable);
     return { ...view, rows: [...view.rows, ...issues], line: issues[0] ?? view.line };
   }
 

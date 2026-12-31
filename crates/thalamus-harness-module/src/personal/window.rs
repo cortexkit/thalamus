@@ -41,7 +41,7 @@ pub(super) async fn answer(
             STATUS => Ok(no_status("not_started")),
             _ => Err(Refusal::new(
                 "not_started",
-                "This chat hasn't used CortexKit yet.",
+                "Send a message in this chat first. Then try again.",
                 None,
             )),
         };

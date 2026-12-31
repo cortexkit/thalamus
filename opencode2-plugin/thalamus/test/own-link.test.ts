@@ -17,14 +17,17 @@ function module(answer: (sent: Sent) => unknown = () => ({}), dialed: (attempt: 
   const routes: { live: boolean; close(): void }[] = [];
   let attempts = 0;
   const said: string[] = [];
+  const pauses: number[] = [];
   let clock = 0;
   const link = createLink({
     dial: async () => {
       dialed(++attempts);
       const id = routes.length + 1;
+      let end = () => {};
       const route: Route & { live: boolean } = {
         live: true,
-        close() { route.live = false; },
+        over: new Promise<void>((resolve) => { end = resolve; }),
+        close() { route.live = false; end(); },
         async request(method, params) {
           const one = { route: id, method, params };
           sent.push(one);
@@ -39,8 +42,13 @@ function module(answer: (sent: Sent) => unknown = () => ({}), dialed: (attempt: 
     chat: (session) => ({ folder: `/work/${session}` }),
     say: (message) => said.push(message),
     now: () => clock,
+    pause: async (ms) => {
+      pauses.push(ms);
+      clock += ms;
+      await new Promise((resolve) => setImmediate(resolve));
+    },
   });
-  return { link, sent, routes, said, attempts: () => attempts, methods: () => sent.map(({ route, method }) => `${route}:${method}`), pass(ms: number) { clock += ms; } };
+  return { link, sent, routes, said, pauses, attempts: () => attempts, methods: () => sent.map(({ route, method }) => `${route}:${method}`), pass(ms: number) { clock += ms; } };
 }
 const step = (session: string) => ({ session_id: session, version: 1 });
 const rows = (link: ReturnType<typeof createLink>, session: string) => link.call("/own/marker", step(session), 5_000);
@@ -61,6 +69,48 @@ test("a new route after a restart of CortexKit gets the introduction and the cha
   routes[0]!.close();
   await rows(link, "a");
   assert.deepEqual(methods(), ["1:personal.attach", "1:personal.open", "1:personal.exchange", "2:personal.attach", "2:personal.open", "2:personal.exchange"]);
+});
+
+const settled = async (done: () => boolean) => {
+  for (let turn = 0; turn < 1_000 && !done(); turn++) await new Promise((resolve) => setImmediate(resolve));
+};
+
+test("a route that ended while the app rests is opened again, with the chats in use", async () => {
+  let away = 0;
+  const { link, sent, routes, pauses } = module(undefined, (attempt) => { if (attempt > 1 && away-- > 0) throw coded("cortexkit_away"); });
+  for (const session of ["a", "b", "c", "a"]) await rows(link, session);
+  await link.closed("c");
+  away = 3;
+  const before = sent.length;
+  routes[0]!.close();
+  await settled(() => sent.length >= before + 3);
+  assert.deepEqual(sent.slice(before).map(({ route, method, params }) => [route, method, (params as { session_id?: string }).session_id]), [
+    [2, "personal.attach", undefined], [2, "personal.open", "b"], [2, "personal.open", "a"],
+  ]);
+  assert.deepEqual(pauses, [2_000, 4_000, 8_000, 16_000]);
+});
+
+test("a window that used very many chats comes back with the last ones", async () => {
+  const { link, sent, routes } = module();
+  for (let chat = 1; chat <= 20; chat++) await rows(link, `chat${chat}`);
+  const before = sent.length;
+  routes[0]!.close();
+  await settled(() => sent.length >= before + 17);
+  await settled(() => false);
+  assert.deepEqual(sent.slice(before + 1).map(({ params }) => (params as { session_id: string }).session_id), Array.from({ length: 16 }, (_, index) => `chat${index + 5}`));
+});
+
+test("nothing comes back after the app stopped, or for an app that the module never serves", async () => {
+  const stopped = module();
+  await rows(stopped.link, "a");
+  await stopped.link.stop();
+  let confined = false;
+  const refused = module(({ method }) => { if (confined && method === "personal.attach") throw coded("personal_app_confined"); return {}; });
+  await rows(refused.link, "a");
+  confined = true;
+  refused.routes[0]!.close();
+  await settled(() => false);
+  assert.deepEqual([stopped.attempts(), refused.attempts(), refused.said.length], [1, 2, 1]);
 });
 
 test("a request that never left goes out again on a new route, one that may have arrived doesn't", async () => {
@@ -168,19 +218,22 @@ function client(answer: (body: { method: string }) => unknown) {
   const opened: unknown[] = [];
   const families = new Map<string, (body: Uint8Array, ctx: { method: string; signal: AbortSignal }) => Promise<Uint8Array>>();
   let closed = 0;
+  let end: (why: { kind: string }) => void = () => {};
+  let push: (push: { op: string }) => void = () => {};
   class ReverseRequestRegistry {
     onRequest(family: string, handler: (body: Uint8Array, ctx: { method: string; signal: AbortSignal }) => Promise<Uint8Array>) { families.set(family, handler); }
   }
   const made: Client = {
     ReverseRequestRegistry,
-    SubcClient: { connect: async ({ connectionFile }) => ({
+    SubcClient: { connect: async ({ connectionFile, onControlPush }) => (push = onControlPush!, {
       routeOpen: async (target, identity) => { opened.push({ connectionFile, target, identity }); return new ReverseRequestRegistry(); },
       request: async (_handle, body) => ({ result: answer(body as { method: string }) }),
+      catalogWatch: () => ({ closed: new Promise(() => {}), ended: new Promise((resolve) => { end = resolve; }) }),
       close() { closed++; },
     }) },
   };
   const dial = serviceDial({ client: async () => made, connectionFile: async () => "/run/subc-connection.json", harness: "opencode2", folder: "/work" });
-  return { dial, opened, families, closed: () => closed };
+  return { dial, opened, families, closed: () => closed, end: (why: { kind: string }) => end(why), push: (op: string) => push({ op }) };
 }
 const nobody: Asked = async () => ({});
 
@@ -196,6 +249,19 @@ test("the service opens the module's route for this folder and hands its questio
   const answer = await families.get("personal_app")!(Buffer.from(JSON.stringify({ method: "personal_app/chat_changed", params: { session_id: "a" } })),
     { method: "personal_app/chat_changed", signal: new AbortController().signal });
   assert.deepEqual([JSON.parse(Buffer.from(answer).toString()), heard], [{ known: true }, [["chat_changed", { session_id: "a" }]]]);
+});
+
+test("the app hears that the service or the module has gone while it asks nothing", async () => {
+  for (const [gone, ends] of [["connection_lost", true], ["error", false], ["route.closing", false], ["route.closed", true]] as const) {
+    const service = client(() => ({}));
+    const route = await service.dial(nobody, 1_000);
+    let over = false;
+    void route.over!.then(() => { over = true; });
+    if (gone.startsWith("route.")) service.push(gone);
+    else service.end({ kind: gone });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual([gone, over, route.live, service.closed()], [gone, ends, !ends, ends ? 1 : 0]);
+  }
 });
 
 for (const [name, error, live, unsent] of [
