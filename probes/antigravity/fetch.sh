@@ -10,7 +10,7 @@ if [[ $# -lt 2 || $# -gt 3 ]]; then
 fi
 platform=$1
 destination=$2
-version=${3:-1.6.1}
+version=${3:-1.6.7}
 case "$version" in
     1.6.7|1.6.1) base="https://github.com/google-antigravity/antigravity-cli/releases/download/$version" ;;
     1.5.32) base="https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.32-6473668667244544/$platform" ;;
