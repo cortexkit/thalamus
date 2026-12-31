@@ -275,12 +275,19 @@ fn compaction_plan(mut plan: Value, preset: &str) -> Option<Map<String, Value>> 
 /// person's own messages, which the person-message fixture sends through.
 const PERSON_SENDER: &str = "conformance-sender-b";
 
-/// Whether `session` belongs to one of the kit's call-yield or notice-yield cases, whose
-/// plans offer the scripted tool as one that can hand back. The kit names each session
-/// `cf-<case label>-<n>`, and those cases' labels are their names. A call-yield case
-/// opens its session before it installs the fixture, so the plan can't wait for that.
+/// Whether `session` belongs to one of the kit's call-yield or notice-yield cases, or to the
+/// case that stops a run after such a yield. Their plans offer the scripted tool as one that
+/// can hand back. The kit names each session `cf-<case label>-<n>`, and those cases' labels
+/// are their names. A call-yield case opens its session before it installs the fixture, so
+/// the plan can't wait for that.
 fn call_yield_case(session: &str) -> bool {
-    session.starts_with("cf-call_yield_") || session.starts_with("cf-notice_yield_")
+    [
+        "cf-call_yield_",
+        "cf-notice_yield_",
+        "cf-run_cancel_withdraw_leaves_background_call-",
+    ]
+    .iter()
+    .any(|label| session.starts_with(label))
 }
 
 /// `plan` with the scripted tool tagged `call.yield/v1`, in the tool item's params the
