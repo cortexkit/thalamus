@@ -154,7 +154,7 @@ impl Kept {
         let lasting = lasting(&before);
         // A path that isn't text can't be written down.
         let name = path.to_str().map(str::to_owned);
-        let keep = |known: &mut Known, digest: &str| {
+        let keep = |known: &mut Known, key: State, digest: &str| {
             known.now.insert(key, digest.to_owned());
             if let Some(name) = &name {
                 let entry = Lasting {
@@ -171,7 +171,7 @@ impl Kept {
                 (left.file == lasting).then(|| left.sha256.clone())
             };
             if let Some(digest) = known.now.get(&key).cloned().or_else(earlier) {
-                keep(&mut known, &digest);
+                keep(&mut known, key, &digest);
                 return Ok((digest, false));
             }
         }
@@ -182,7 +182,7 @@ impl Kept {
             .and_then(|at| now.duration_since(at).ok())
             .is_some_and(|age| age >= SETTLED);
         if settled && state(path, &file.metadata()?)? == key {
-            keep(&mut self.known(), &digest);
+            keep(&mut self.known(), key, &digest);
         }
         Ok((digest, true))
     }
