@@ -441,8 +441,11 @@ impl Relay {
             if refuses_limit {
                 crate::runner::spend_limit::no_card(&mut question);
             }
-            // The contract takes a run only beside the login that pays.
-            if let Some((_, run_id)) = run.filter(|_| question.get("credential_id").is_some()) {
+            // The contract takes a run only beside the login that pays. A question about no
+            // amount is no step of the run, but asks whether a limit applies by now: with the
+            // run named, the person would be asked to allow $0.00.
+            let step = question.get("credential_id").is_some() && question["est_cost_nanos"] != 0;
+            if let Some((_, run_id)) = run.filter(|_| step) {
                 if self.approves_runs(&module).await {
                     question["run_id"] = run_id.into();
                 }
