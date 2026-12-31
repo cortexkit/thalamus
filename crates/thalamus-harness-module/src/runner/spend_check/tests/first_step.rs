@@ -42,7 +42,7 @@ async fn a_first_request_of_about_the_priced_size_is_not_asked_about_again() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_first_request_that_messages_more_than_doubled_is_asked_about_with_its_whole_price() {
+async fn a_first_request_that_messages_more_than_doubled_is_asked_about_with_the_added_part() {
     let (rig, tokens) = priced_first_step(Some(PRICED)).await;
     // The first message and this one also share a token's rounding.
     let added = tokens + 1;
@@ -50,7 +50,8 @@ async fn a_first_request_that_messages_more_than_doubled_is_asked_about_with_its
     assert_eq!(rig.main("one").await["choice"]["credential_id"], "key-a");
     let [verdict] = rig.calls("budget.verdict").try_into().unwrap();
     // The stand-in catalog's input costs two dollars per million tokens.
-    assert_eq!(verdict["est_cost_nanos"], PRICED + added * 2_000);
+    // The hold reserves the priced part already.
+    assert_eq!(verdict["est_cost_nanos"], added * 2_000);
     assert_eq!(verdict["hold_id"], "hold-a");
 
     // The second step is estimated from the first one's own usage, as always.

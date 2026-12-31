@@ -267,14 +267,25 @@ async fn real_claude_code_marks_interrupt_parts_and_rewrites_history_in_place_du
         .contains(&marker),
         "{stopped}"
     );
-    // The message holds the words of both sends, and names each of them.
-    let senders: Vec<_> = stopped["joined_sends"]
-        .as_array()
-        .unwrap_or_else(|| panic!("the joined message names one sender: {stopped}"))
+    // Claude Code joins the next message to the stopped one, or puts an answer of its own
+    // between them. A message that holds the words of both sends names each of them.
+    let sent = |entry: &Value| entry["send_id"].as_str().map(str::to_owned);
+    assert_eq!(sent(stopped).as_deref(), Some("cc-1"), "{stopped}");
+    let next = read
         .iter()
-        .map(|send| send["send_id"].as_str().unwrap())
-        .collect();
-    assert_eq!(senders, ["cc-1", "cc-2"], "{stopped}");
+        .find(|entry| entry["message"].to_string().contains("after the stop"))
+        .unwrap_or_else(|| panic!("no next message: {}", on.0));
+    if next["mid"] == stopped["mid"] {
+        let senders: Vec<_> = stopped["joined_sends"]
+            .as_array()
+            .unwrap_or_else(|| panic!("the joined message names one sender: {stopped}"))
+            .iter()
+            .map(|send| send["send_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(senders, ["cc-1", "cc-2"], "{stopped}");
+    } else {
+        assert_eq!(sent(next).as_deref(), Some("cc-2"), "{next}");
+    }
     let person = read
         .iter()
         .find(|entry| entry["message"]["content"] == "[Request interrupted by user]")

@@ -2073,7 +2073,8 @@ Routing prices the placement by them, also for a model that a running turn chang
 question that is repeated keeps its numbers. Side questions carry none of the three.
 A placement that answers with `first_step_nanos` covers the run's first request, so the budget
 owner isn't asked about it again. The one exception is a request that messages have more than
-doubled since: it is checked like a later step, for the placement's price plus the added input.
+doubled since: it is checked like a later step, for the added input alone, because
+the hold already reserves the placement's price.
 Capabilities are learned by a background `role.describe` on the existing routing
 route, started at module startup and when a routing identity is first discovered.
 A question without a hint never waits for describe. A question with a valid hint

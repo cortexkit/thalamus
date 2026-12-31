@@ -69,11 +69,12 @@ pub(super) fn of_joined_text(message: &Value, deliveries: &[SendFacts]) -> Vec<J
 }
 
 /// Which of `digests`, each of one send's text, stand in `message` beside words that are none of
-/// theirs: a text part counts when it is made up of such texts alone. Empty for a message with a
-/// single text part, which holds no message but its own.
+/// theirs: a text part counts when it is made up of such texts alone. Claude Code's own word that
+/// the turn was stopped counts as such words, because it gives the message a new id as well. Empty
+/// for a message with a single text part, which holds no message but its own.
 pub(super) fn beside_others(message: &Value, digests: Vec<String>) -> Vec<usize> {
     let texts = texts(message);
-    if texts.len() < 2 {
+    if texts.len() < 2 && !holds_a_stop_word(message) {
         return Vec::new();
     }
     let mut left: Vec<Option<String>> = digests.into_iter().map(Some).collect();
@@ -103,6 +104,11 @@ fn texts(message: &Value) -> Vec<(u32, &str)> {
         .filter_map(|(at, block)| Some((u32::try_from(at).ok()?, block["text"].as_str()?)))
         .filter(|(_, text)| !text.is_empty() && !says_stopped(text))
         .collect()
+}
+
+fn holds_a_stop_word(message: &Value) -> bool {
+    let mut blocks = message["content"].as_array().into_iter().flatten();
+    blocks.any(|block| block["text"].as_str().is_some_and(says_stopped))
 }
 
 /// Whether Claude Code wrote `text` itself, to say that the person stopped the turn.

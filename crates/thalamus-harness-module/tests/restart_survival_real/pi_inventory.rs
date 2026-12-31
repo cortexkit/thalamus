@@ -28,6 +28,9 @@ impl ImageFile {
 #[derive(Debug)]
 pub(super) struct PrivateNode {
     image: ImageFile,
+    /// Processes of this user that ran before the file existed and hide their executable, as
+    /// a CI machine's own services can. None of them runs this file.
+    hidden_before: Vec<ProcessIdentity>,
 }
 
 impl PrivateNode {
@@ -39,9 +42,11 @@ impl PrivateNode {
         scratch::create_private_dir_all(&folder).unwrap();
         let destination = folder.join("node");
         assert!(!destination.exists());
+        let hidden_before = processes_with_a_hidden_image();
         let copy_style = copy_node(&source, &destination).unwrap();
         let private = Self {
             image: ImageFile::read(&destination).unwrap(),
+            hidden_before,
         };
         let original = ImageFile::read(&source).unwrap();
         assert!(
@@ -107,7 +112,7 @@ impl PrivateNode {
                 Ok(None) => continue,
                 Err(error) => panic!("cannot prove a complete Pi census: identity {pid}: {error}"),
             };
-            if before.uid != uid {
+            if before.uid != uid || self.hidden_before.contains(&before) {
                 continue;
             }
             let Some(actual) = image_unless_gone(
@@ -200,6 +205,18 @@ fn image_unless_gone(
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+}
+
+fn processes_with_a_hidden_image() -> Vec<ProcessIdentity> {
+    let uid = thalamus_harness::process_identity::current_uid().unwrap();
+    let pids = candidate_pids().expect("enumerate this user's kernel processes");
+    let hidden = |pid: &u32| {
+        executable_image(*pid)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
+    };
+    let identities = pids.into_iter().filter(hidden).map(read_identity);
+    let identities = identities.filter_map(|identity| identity.ok().flatten());
+    identities.filter(|identity| identity.uid == uid).collect()
 }
 
 struct Candidate {

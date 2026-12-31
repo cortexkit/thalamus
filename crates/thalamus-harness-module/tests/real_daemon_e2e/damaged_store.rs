@@ -18,33 +18,47 @@ async fn real_daemon_reports_a_damaged_database_and_leaves_it_alone() {
     assert_eq!(running, startup);
 }
 
-fn damage_session_page(store: &Path) {
+/// Damage the sessions' table and its index: a chat that isn't in the store is looked up in the
+/// index alone.
+fn damage_session_pages(store: &Path) {
+    let checkpoint = |conn: &rusqlite::Connection| {
+        let busy: i64 = conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(busy, 0, "could not checkpoint the test store");
+    };
+    let pages: Vec<i64> = {
+        let conn = rusqlite::Connection::open(store).unwrap();
+        let size: i64 = conn
+            .pragma_query_value(None, "page_size", |row| row.get(0))
+            .unwrap();
+        checkpoint(&conn);
+        let mut roots = conn
+            .prepare(
+                "SELECT (rootpage - 1) * ?1 FROM sqlite_schema
+                 WHERE tbl_name='harness_runner_session' AND type IN ('table', 'index')",
+            )
+            .unwrap();
+        let pages = roots.query_map([size], |row| row.get(0)).unwrap();
+        pages.collect::<rusqlite::Result<_>>().unwrap()
+    };
+    assert_eq!(pages.len(), 2, "the table and the index of its key");
+    {
+        let mut file = std::fs::OpenOptions::new().write(true).open(store).unwrap();
+        for page in pages {
+            file.seek(SeekFrom::Start(u64::try_from(page).unwrap()))
+                .unwrap();
+            file.write_all(&[0]).unwrap();
+        }
+    }
+    // A commit makes the module's connections forget the pages they read before.
     let conn = rusqlite::Connection::open(store).unwrap();
-    let size: i64 = conn
-        .pragma_query_value(None, "page_size", |row| row.get(0))
-        .unwrap();
-    let root: i64 = conn
-        .query_row(
-            "SELECT rootpage FROM sqlite_schema WHERE name='harness_runner_session'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    // Make existing pooled connections reload the schema rather than rely on old pages.
     let schema: i64 = conn
         .pragma_query_value(None, "schema_version", |row| row.get(0))
         .unwrap();
     conn.pragma_update(None, "schema_version", schema + 1)
         .unwrap();
-    let busy: i64 = conn
-        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(busy, 0, "could not checkpoint the test store");
-    drop(conn);
-    let mut file = std::fs::OpenOptions::new().write(true).open(store).unwrap();
-    file.seek(SeekFrom::Start(u64::try_from((root - 1) * size).unwrap()))
-        .unwrap();
-    file.write_all(&[0]).unwrap();
+    checkpoint(&conn);
 }
 
 async fn damaged_database_report(while_running: bool) -> Value {
@@ -161,7 +175,7 @@ async fn damaged_database_report(while_running: bool) -> Value {
                 );
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            damage_session_page(&store);
+            damage_session_pages(&store);
             stored(&folder)
         }
     };

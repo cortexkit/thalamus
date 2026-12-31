@@ -909,22 +909,24 @@ impl Runner {
                 (step.estimate, step.unpriced)
             } else {
                 let placed = hold.first_step.filter(|_| !later_on_hold);
-                let (placed, priced_by) = match (previous, placed) {
-                    (Some(previous), _) => (0, Some(previous)),
-                    (None, Some(priced)) => (
-                        priced.nanos,
-                        self.first_request_outgrew(session, &run, priced)
-                            .zip(run.model.as_ref())
-                            .map(|(added, model)| HeldStepUsage::of_input(model, added)),
-                    ),
+                let priced_by = match (previous, placed) {
+                    (Some(previous), _) => Some(previous),
+                    // The hold already reserves the price of the placement.
+                    (None, Some(priced)) => self
+                        .first_request_outgrew(session, &run, priced)
+                        .zip(run.model.as_ref())
+                        .map(|(added, model)| HeldStepUsage::of_input(model, added)),
                     // The preceding step may not have been stored yet.
-                    (None, None) => (0, None),
+                    (None, None) => None,
                 };
                 let price = match priced_by {
-                    Some(usage) => self
-                        .price_held_step(&usage, deadline.saturating_duration_since(Instant::now()))
+                    Some(usage) => {
+                        self.price_held_step(
+                            &usage,
+                            deadline.saturating_duration_since(Instant::now()),
+                        )
                         .await
-                        .map(|price| price.saturating_add(placed)),
+                    }
                     None => None,
                 };
                 (
