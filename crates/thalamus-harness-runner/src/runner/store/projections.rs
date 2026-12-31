@@ -821,7 +821,7 @@ mod tests {
 
     /// The newest message of a run, and its newest one that a person wrote, are found through
     /// the run index. An observation pass and each page of a read ask this for every run they
-    /// meet, so a walk over the history line makes them grow with the session's length.
+    /// meet, so scanning the session's history makes them grow with its length.
     #[test]
     fn the_newest_messages_of_a_run_are_found_through_the_run_index() {
         use super::super::transcript::{LAST_RUN_ORDINAL, LAST_VISIBLE_RUN_ORDINAL};
