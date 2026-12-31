@@ -7,7 +7,6 @@ use cortexkit_role_agent_data::errors::ErrorBody;
 use cortexkit_role_agent_data::errors::RefusalCode;
 use cortexkit_role_agent_data::request::Request;
 use rusqlite::params;
-use rusqlite::Connection;
 use serde_json::Value;
 use std::fs;
 use std::path::PathBuf;
