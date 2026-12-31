@@ -355,12 +355,22 @@ async fn real_daemon_personal_question_round_trip() {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert!(
-        rows.iter().any(|row| row["consumer_capabilities"]
-            .as_array()
-            .is_some_and(|caps| caps.contains(&json!("asks_person/v1"))
-                && caps.contains(&json!("harness-display/v1")))),
-        "{rows:?}"
+    // Only Pi draws a tool's display data (`harness-display/v1`), and this is OpenCode.
+    let asks = |row: &&Value| {
+        let caps = row["consumer_capabilities"].as_array();
+        caps.is_some_and(|caps| caps.contains(&json!("asks_person/v1")))
+    };
+    let personal = rows.iter().find(asks);
+    let personal = personal.unwrap_or_else(|| panic!("nobody can ask the person: {rows:?}"));
+    assert_eq!(
+        personal["consumer_capabilities"],
+        json!([
+            "asks_person/v1",
+            "call-yield/v1",
+            "elicitation",
+            "held-reply/v1",
+            "tool-result/v1"
+        ])
     );
     let managed = rows.last().unwrap();
     assert_eq!(

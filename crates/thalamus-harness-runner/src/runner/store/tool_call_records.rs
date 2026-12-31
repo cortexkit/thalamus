@@ -755,6 +755,58 @@ impl Tx<'_> {
         Ok(())
     }
 
+    /// The replies of `run` that called `tool`, or `None` when one of those calls is still open
+    /// or nobody knows how it ended. A reply that isn't stored yet counts as the run's.
+    pub(in crate::runner) fn replies_with_calls_of(
+        &self,
+        session: &crate::runner::SessionRecord,
+        run: &crate::runner::RunRecord,
+        tool: &str,
+    ) -> rusqlite::Result<Option<std::collections::BTreeSet<String>>> {
+        let mut query = self.tx.prepare_cached(
+            "SELECT c.call_key, c.tool_call_id, c.state FROM harness_runner_tool_call c
+             WHERE c.session_ref=?1 AND c.tool=?2",
+        )?;
+        let calls = query.query_map(params![self.session_ref, tool], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut replies = std::collections::BTreeSet::new();
+        for call in calls {
+            let (key, call, state) = call?;
+            let Some(reply) = super::super::answer_check::call_reply(&session.harness, &key, &call)
+            else {
+                continue;
+            };
+            if !self.is_reply_of(run, &reply)? {
+                continue;
+            }
+            if !matches!(state.as_str(), "done" | "tombstone") {
+                return Ok(None);
+            }
+            replies.insert(reply);
+        }
+        Ok(Some(replies))
+    }
+
+    /// Whether `reply` belongs to `run`. One that isn't stored yet can.
+    fn is_reply_of(&self, run: &crate::runner::RunRecord, reply: &str) -> rusqlite::Result<bool> {
+        let owner = self
+            .tx
+            .prepare_cached(
+                "SELECT run_id FROM harness_runner_entry
+                  WHERE session_ref=?1 AND lineage=?2 AND mid=?3",
+            )?
+            .query_row((self.session_ref, &run.lineage, reply), |row| {
+                row.get::<_, Option<String>>(0)
+            })
+            .optional()?;
+        Ok(owner.is_none_or(|owner| owner.as_deref() == Some(run.run_id.as_str())))
+    }
+
     /// Check only an indexed set of unresolved dispatches, never the run's replies
     /// or the outcomes of its settled calls.
     pub(in crate::runner) fn has_unsettled_answer_calls(
@@ -769,23 +821,13 @@ impl Tx<'_> {
         let calls = query.query_map([self.session_ref], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?;
-        let mut owner = self.tx.prepare_cached(
-            "SELECT run_id FROM harness_runner_entry
-              WHERE session_ref=?1 AND lineage=?2 AND mid=?3",
-        )?;
         for call in calls {
             let (key, call) = call?;
             let Some(reply) = super::super::answer_check::call_reply(&session.harness, &key, &call)
             else {
                 continue;
             };
-            if owner
-                .query_row((self.session_ref, &run.lineage, &reply), |row| {
-                    row.get::<_, Option<String>>(0)
-                })
-                .optional()?
-                .is_none_or(|owner| owner.as_deref() == Some(run.run_id.as_str()))
-            {
+            if self.is_reply_of(run, &reply)? {
                 return Ok(true);
             }
         }

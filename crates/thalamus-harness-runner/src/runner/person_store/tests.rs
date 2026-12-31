@@ -248,6 +248,8 @@ fn staged_undo_keeps_rows_confirmed_undo_removes_the_boundary_and_fork_reports_s
     assert!(chat.messages(&["cut", "tail"]).unwrap().is_empty());
 }
 
+// Windows doesn't let anybody move a database that a reader has open.
+#[cfg(unix)]
 #[test]
 fn missing_replaced_and_unsupported_stores_are_not_deletions() {
     let f = Fixture::new("2.6.7");

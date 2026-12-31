@@ -34,7 +34,7 @@ enum RetryStop {
     Requested(String),
 }
 
-/// A run knows only answers made by the tool it tracked when it started.
+/// A run knows only answers made by the tool that it is tracked for.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Answered {
     tool: String,
@@ -42,8 +42,12 @@ pub(super) struct Answered {
 }
 
 impl Answered {
+    /// Of a run that starts now. A plan change can take effect with this very start, and the
+    /// run is then marked with the new plan's reply method ([`super::reply_method::for_start`]),
+    /// so it has to be tracked for the new plan's check as well: its plain text counts as an
+    /// answer no longer.
     pub(super) fn starting(session: &SessionRecord) -> Option<Box<Self>> {
-        applicable(session).map(|check| {
+        at_start(session).map(|check| {
             Box::new(Self {
                 tool: check.tool.clone(),
                 replies: BTreeSet::new(),
@@ -52,11 +56,33 @@ impl Answered {
     }
 
     pub(super) fn landed(answered: &mut Option<Box<Self>>, session: &SessionRecord) {
-        if applicable(session).map(|check| check.tool.as_str())
+        if at_start(session).map(|check| check.tool.as_str())
             != answered.as_ref().map(|tracked| tracked.tool.as_str())
         {
             *answered = Self::starting(session);
         }
+    }
+
+    /// Track `run`, which wasn't tracked, from here on: the session's plan has just changed
+    /// under it. What came of its earlier calls of the tool isn't known any more, so each
+    /// counts as an answer, and none may still be open. Returns whether it is tracked now.
+    pub(super) fn from_here(
+        tx: &store::Tx<'_>,
+        session: &SessionRecord,
+        run: &mut RunRecord,
+    ) -> rusqlite::Result<bool> {
+        let Some(check) = applicable(session).filter(|_| run.answered.is_none()) else {
+            return Ok(false);
+        };
+        run.answered = tx
+            .replies_with_calls_of(session, run, &check.tool)?
+            .map(|replies| {
+                Box::new(Self {
+                    tool: check.tool.clone(),
+                    replies,
+                })
+            });
+        Ok(run.answered.is_some())
     }
 }
 
@@ -174,7 +200,19 @@ pub(super) fn declared(harness: &str) -> bool {
 mod tests;
 
 pub(super) fn applicable(session: &SessionRecord) -> Option<&AnswerCheck> {
-    let check = session.answer_check.as_ref()?;
+    usable(session, session.answer_check.as_ref()?)
+}
+
+/// The check of a run that starts now. A change that takes effect with the start leaves the
+/// tools as they are, so the session's registrations hold for it, too.
+fn at_start(session: &SessionRecord) -> Option<&AnswerCheck> {
+    match super::session_change::starts_with_the_run(session) {
+        Some(change) => usable(session, change.answer_check.as_ref()?),
+        None => applicable(session),
+    }
+}
+
+fn usable<'a>(session: &SessionRecord, check: &'a AnswerCheck) -> Option<&'a AnswerCheck> {
     (super::declares_group(&session.harness, ANSWER_CHECK)
         && super::declares_group(&session.harness, groups::CALL_YIELD)
         && !session.launch.no_tools

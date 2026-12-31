@@ -259,7 +259,16 @@ impl Daemon {
         let stopped = tokio::time::timeout(Duration::from_secs(12), self.module).await;
         self.sdk.abort();
         let _ = self.sdk.await;
-        stopped.expect("the module didn't stop").unwrap().unwrap();
+        if let Err(error) = stopped.expect("the module didn't stop").unwrap() {
+            use std::io::ErrorKind::{ConnectionAborted, ConnectionReset};
+            // Windows' word for a connection that closed while something was still on its way.
+            let io = error
+                .source()
+                .and_then(|e| e.downcast_ref::<std::io::Error>());
+            let closed =
+                io.is_some_and(|e| matches!(e.kind(), ConnectionAborted | ConnectionReset));
+            assert!(closed, "{error:?}");
+        }
     }
 }
 
@@ -326,7 +335,11 @@ async fn personal_apps_is_direct_and_does_not_open_the_personal_store() {
     assert_eq!(app["entry"]["key"], "plugins");
     assert_eq!(
         app["entry"]["value"],
-        json!(root.path().join("personal/app/opencode2"))
+        json!(root
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("personal/app/opencode2"))
     );
     assert!(!root.path().join("personal").exists());
     bind_app(&mut daemon, 18, Some("no")).await;
