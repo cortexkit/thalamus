@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# The ACP registry still serves 1.5.32. Fetch 1.6.1 from the publisher's
+# The ACP registry still serves 1.5.32. Fetch 1.6.1 and newer from the publisher's
 # GitHub release instead; its Windows assets are ZIPs, not bare executables.
 # This script only stages verified downloads. Extract and run them offline.
 if [[ $# -lt 2 || $# -gt 3 ]]; then
@@ -12,12 +12,17 @@ platform=$1
 destination=$2
 version=${3:-1.6.1}
 case "$version" in
-    1.6.1) base="https://github.com/google-antigravity/antigravity-cli/releases/download/$version" ;;
+    1.6.7|1.6.1) base="https://github.com/google-antigravity/antigravity-cli/releases/download/$version" ;;
     1.5.32) base="https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.32-6473668667244544/$platform" ;;
     1.5.29) base="https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.29-4984632496750592/$platform" ;;
     *) echo "Unsupported Antigravity version: $version" >&2; exit 2 ;;
 esac
 case "$version/$platform" in
+    1.6.7/linux-x64)   file=agy_cli_linux_x64.tar.gz;   sha=5b977614001ccb9463753b89073c78ad2a38cb1f28f411512f9f1764e8d7f597 ;;
+    1.6.7/linux-arm)   file=agy_cli_linux_arm64.tar.gz; sha=64e6b4a11b351e6b9a7bdd17763671cc0ed1bb49a439c2d0395d6057981b1200 ;;
+    1.6.7/darwin-arm)  file=agy_cli_mac_arm64.tar.gz;   sha=b73ec87ea168deea833c903494dfb0db6b5cbf8c0611f9525ccaabd604d801b8 ;;
+    1.6.7/windows-x64) file=agy_cli_windows_x64.zip;    sha=e2b0df191173af0652a2afe3e7007a5c191b1099f50161a0f724c10c0f40663c ;;
+    1.6.7/windows-arm) file=agy_cli_windows_arm64.zip;  sha=c6fe69d4243dc25aecc8f30b4ad4a12d0eaa64cfde09e01d03ef53a28284c47b ;;
     1.6.1/linux-x64)    file=agy_cli_linux_x64.tar.gz;   sha=773d7e6bdcd48d5d522e09ffa100b56d3247a95d570f41ad72fe4ce4dd2f963b ;;
     1.6.1/linux-arm)    file=agy_cli_linux_arm64.tar.gz; sha=ca5075ade756035c111c4e7a94387e28aa51d07e2eba7f3cdebd44a01ae895aa ;;
     1.6.1/darwin-arm)   file=agy_cli_mac_arm64.tar.gz;   sha=9308bbf606a651a87bce3aa554c29aad4f4e3f7cec3af0c1b1099a7446dfccaf ;;
