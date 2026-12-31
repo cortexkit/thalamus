@@ -741,14 +741,22 @@ async fn only_a_summary_may_use_the_chats_own_model() {
             [json!({"text":"Continue","time":{"created":1}}).to_string()],
         )
         .unwrap();
-    let step = json!({"method":"personal.exchange","params":{"path":"/own/step","body":{
+    let step = |provider: &str, model: &str, effort: &str| {
+        json!({"method":"personal.exchange","params":{"path":"/own/step","body":{
         "session_id":"chat","request":"message","newest":"message","wait_ms":8_000,
-        "provider":"anthropic","model":"claude-haiku-5-5",
-        "context":200_000,"output":64_000}}});
-    let (ty, answer) = rig.daemon.ask(WINDOW, step).await;
+        "provider":provider,"model":model,"variant":effort,
+        "context":200_000,"output":64_000}}})
+    };
+    // Pi's word for no thinking is in no model's list of efforts.
+    let off = step("anthropic", "claude-haiku-5-5", "off");
+    let (ty, answer) = rig.daemon.ask(WINDOW, off).await;
     assert_eq!(ty, FrameType::Response, "{answer}");
     let summary = choose(&rig.session, json!([]));
     let selected = entry(&rig.ask(&summary).await);
+    let low = step("openai", "gpt-6.3-astra", "low");
+    let (ty, answer) = rig.daemon.ask(WINDOW, low).await;
+    assert_eq!(ty, FrameType::Response, "{answer}");
+    entry(&rig.ask(&summary).await);
     let mut nightly = summary;
     nightly["params"]["task"] = json!("magic-context.dream.compress-cues");
     assert_eq!(
@@ -756,9 +764,10 @@ async fn only_a_summary_may_use_the_chats_own_model() {
         json!({"code":"cost_unknown","retryable":false,"message":"No model is chosen for nightly work."})
     );
     let questions = rig.routing.lock().unwrap().questions.clone();
-    assert_eq!(questions.len(), 2);
+    assert_eq!(questions.len(), 3);
     assert_eq!(questions[0]["chat_model"], selected);
-    assert_eq!(questions[1].get("chat_model"), None);
+    assert_eq!(questions[1]["chat_model"]["effort"], "low");
+    assert_eq!(questions[2].get("chat_model"), None);
     rig.daemon.end().await;
 }
 

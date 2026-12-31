@@ -297,15 +297,19 @@ impl Tasks {
             None
         };
         if let Some(selection) = own {
-            if let Some(id) = ids.get(selection.provider.as_str()).filter(|_| {
-                inventory.models.iter().any(|model| {
-                    model.provider == selection.provider && model.model == selection.model
-                })
-            }) {
+            let offered = inventory.models.iter().find(|model| {
+                model.provider == selection.provider && model.model == selection.model
+            });
+            if let Some((model, id)) = offered.zip(ids.get(selection.provider.as_str())) {
+                // Pi names a chat without thinking "off", and lists no such effort for the
+                // model. Routing takes a model only with an effort from its list.
+                let effort = selection
+                    .variant
+                    .filter(|effort| model.efforts.contains(effort));
                 question["chat_model"] = json!(Entry {
                     provider: selection.provider,
                     model: selection.model,
-                    effort: selection.variant,
+                    effort,
                     sign_in: id.clone(),
                 });
             }
