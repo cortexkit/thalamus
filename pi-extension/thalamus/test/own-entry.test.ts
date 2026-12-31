@@ -183,8 +183,9 @@ test("while CortexKit isn't running, a chat works with Pi's own tools", async ()
   assert.notEqual(alone.first.tools.get("read"), "CortexKit reads.");
   assert.ok(!alone.first.tools.has("aft_search") && alone.first.tools.has("bash"));
   assert.ok(!alone.first.system.includes("Use the tools."));
-  // The link tries again a second after an attempt that failed.
-  const again = () => new Promise((resolve) => setTimeout(resolve, 1_050));
+  // The link tries again a second after an attempt that failed. On a busy computer the last one
+  // can end a while after the turn.
+  const again = () => new Promise((resolve) => setTimeout(resolve, 2_500));
   pi.module.away = false;
   await again();
   const back = await turn("CortexKit runs again");

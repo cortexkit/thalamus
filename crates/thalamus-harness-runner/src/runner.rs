@@ -2463,9 +2463,9 @@ pub struct SessionRecord {
     pub(crate) changed_messages: bool,
     /// The message number after which a reply keeps its own section signs ("§ 433 BGB"), in the
     /// chat, for the compaction provider and in requests ([`reply_text::Replies`]). `None`:
-    /// every reply loses them. A chat in a person's own app starts with 0. No other chat gets a
-    /// number yet, but one that a later build set is followed: builds without this member can't
-    /// recognise such a reply, so the public version before the first that sets it reads it.
+    /// every reply loses them. A chat in a person's own app starts with 0, any other one gets
+    /// its number at a step (`Store::begin_own_signs`). Builds without this member can't
+    /// recognise such a reply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) signs_after: Option<u64>,
 }

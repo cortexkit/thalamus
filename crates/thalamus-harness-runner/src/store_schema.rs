@@ -165,12 +165,17 @@ const AGENT_DATA_MIGRATIONS: &[Migration] = &[Migration {
 
 pub const LEGACY_LEDGER: &str = "harness_ledger";
 
+const OWN_SIGNS_MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    statements: include_str!("runner/store/own_signs.sql"),
+}];
+
 const HEAD_BACKUP_MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     statements: include_str!("agent_streams/backup.sql"),
 }];
 
-pub const CHAINS: [(&str, &[Migration]); 42] = [
+pub const CHAINS: [(&str, &[Migration]); 43] = [
     (
         thalamus_high_water::NAMESPACE,
         thalamus_high_water::MIGRATIONS,
@@ -245,6 +250,8 @@ pub const CHAINS: [(&str, &[Migration]); 42] = [
         LATE_DISPATCH_EPOCH_MIGRATIONS,
     ),
     ("thalamus_card_withdrawal", CARD_WITHDRAWAL_MIGRATIONS),
+    // Before the next one: its rule asks whether that one was applied by an earlier start.
+    ("thalamus_own_signs", OWN_SIGNS_MIGRATIONS),
     ("thalamus_head_backup", HEAD_BACKUP_MIGRATIONS),
 ];
 

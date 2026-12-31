@@ -295,6 +295,7 @@ mod native_sessions;
 pub(crate) mod number_fill;
 pub mod number_unknown;
 pub(crate) mod output_refs;
+mod own_signs;
 #[cfg(any(test, feature = "test-seams"))]
 pub mod pause;
 // Payer records waiting for their row or for the payer store (`crate::payer`).
@@ -542,6 +543,8 @@ pub struct Store {
     signals: Arc<Mutex<HashMap<String, watch::Sender<u64>>>>,
     native_sessions: Arc<Mutex<native_sessions::Index>>,
     refusal_health: Arc<Mutex<refusal_health::Index>>,
+    /// What `own_signs.sql` decided for this store, once it was asked.
+    own_signs: Arc<std::sync::OnceLock<bool>>,
     session_facts: Arc<Mutex<session_facts::Cache>>,
     imported: Arc<std::sync::RwLock<std::collections::HashSet<String>>>,
     /// How many times the event log was read, so tests can prove an idle subscription
@@ -2035,6 +2038,7 @@ impl Store {
             signals: Arc::default(),
             native_sessions,
             refusal_health,
+            own_signs: Default::default(),
             session_facts: Default::default(),
             imported: Arc::new(std::sync::RwLock::new(imported.into_iter().collect())),
             routing: Arc::default(),

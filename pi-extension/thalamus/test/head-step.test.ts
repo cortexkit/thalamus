@@ -90,7 +90,7 @@ test("a request renders from the module's plan", async () => {
   const module = connection({ answer: { plan, view_version: 1 } });
   const step = makeStep({ connection: module, helpers: { toMessages }, clean, now: () => 1234 });
   const messages = await step.render({}, manager(entries));
-  assert.deepEqual(module.calls, [{ at_ms: 1234 }]);
+  assert.deepEqual(module.calls, [{ own_signs: true, at_ms: 1234 }]);
   assert.ok(Array.isArray(messages) && messages.length === 3);
   assert.notEqual(JSON.stringify(messages).indexOf("summary of a"), -1);
   assert.equal(JSON.stringify(messages).indexOf("first"), -1, "the summarised message is left out");
@@ -265,12 +265,12 @@ test("a request names its model, and each answer's turn notes are handed on", as
   const pi = [{ role: "user", content: "go" }];
   assert.equal(await step.render({ messages: pi }, manager([]), {}, "claude-opus-5-5"), undefined,
     "a note never changes Pi's messages");
-  assert.deepEqual(module.calls, [{ at_ms: 5, model: "claude-opus-5-5" }]);
+  assert.deepEqual(module.calls, [{ own_signs: true, at_ms: 5, model: "claude-opus-5-5" }]);
   answer = { per_request: true, refused: "compaction_unavailable" };
   await assert.rejects(step.render({ messages: pi }, manager([])));
   answer = { per_request: true };
   await step.render({ messages: pi }, manager([]));
-  assert.deepEqual(module.calls[2], { at_ms: 5 }, "a request whose model Pi doesn't name sends none");
+  assert.deepEqual(module.calls[2], { own_signs: true, at_ms: 5 }, "a request whose model Pi doesn't name sends none");
   assert.deepEqual(handed, [notes, undefined], "a refused request hands nothing on");
 });
 
@@ -618,7 +618,7 @@ test("a request rendered after a wait for the module is byte-identical to one re
     setTimeout(outage.returned, 50);
     const after = await rendering;
     assert.equal(JSON.stringify(after), JSON.stringify(without), `the wait changed the request (${JSON.stringify(answer)})`);
-    assert.deepEqual(outage.module.calls, [{ at_ms: 7, model: "probe" }]);
+    assert.deepEqual(outage.module.calls, [{ own_signs: true, at_ms: 7, model: "probe" }]);
   }
 });
 

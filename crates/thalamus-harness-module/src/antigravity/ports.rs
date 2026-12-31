@@ -751,6 +751,7 @@ impl Compaction for HistoryPort {
                 crate::runner::compaction::RequestFacts {
                     thinking: Some(thinking),
                     account: None,
+                    own_signs: true,
                 },
             )
             .await

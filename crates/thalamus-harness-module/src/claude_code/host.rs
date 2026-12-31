@@ -1533,6 +1533,7 @@ impl ClaudeCodeHost {
                 crate::runner::compaction::RequestFacts {
                     thinking: Some(thinking),
                     account,
+                    own_signs: true,
                 },
             )
             .await

@@ -47,7 +47,8 @@ fn old_rows(conn: &Connection) -> Vec<(String, u32, i64)> {
                                   'thalamus_restored_sessions', 'thalamus_budget_release_run',
                                   'thalamus_routing_paid_credits', 'thalamus_limits_word',
                                   'thalamus_budget_release_owner', 'thalamus_late_dispatch_epoch',
-                                  'thalamus_card_withdrawal', 'thalamus_head_backup')
+                                  'thalamus_card_withdrawal', 'thalamus_head_backup',
+                                  'thalamus_own_signs')
          ORDER BY namespace, version",
     )
     .unwrap()
@@ -133,6 +134,7 @@ fn new_chains() -> BTreeMap<String, u32> {
         ("thalamus_late_dispatch_epoch".into(), 1),
         ("thalamus_card_withdrawal".into(), 1),
         ("thalamus_head_backup".into(), 1),
+        ("thalamus_own_signs".into(), 1),
         ("thalamus_call_recovery".into(), 1),
         ("thalamus_idle_checks".into(), 1),
         ("thalamus_closed_parts".into(), 1),
@@ -773,6 +775,7 @@ fn a_previous_store_upgrades_to_an_indexed_delivery_retirement_lookup() {
     previous.remove("thalamus_late_dispatch_epoch");
     previous.remove("thalamus_card_withdrawal");
     previous.remove("thalamus_head_backup");
+    previous.remove("thalamus_own_signs");
     previous.remove("thalamus_call_recovery");
     previous.remove("thalamus_idle_checks");
     previous.remove("thalamus_closed_parts");
