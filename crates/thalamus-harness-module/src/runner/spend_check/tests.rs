@@ -20,6 +20,8 @@ mod account_release;
 mod claude_gate;
 #[path = "tests/refuse_limit.rs"]
 mod refuse_limit;
+#[path = "tests/reminder.rs"]
+mod reminder;
 #[path = "tests/restart_guards.rs"]
 mod restart_guards;
 #[path = "tests/resume.rs"]
