@@ -92,11 +92,11 @@ fn generated_schema_matches_the_committed_schema_and_subc_accepts_it() {
     assert_eq!(from_effective(&defaults).unwrap(), Settings::default());
     assert_eq!(
         subc_config::raw_digest(file).as_str(),
-        "sha256:bd5f7da73cc2afeb4b0208debbed85d67e1ddb75bcfdfc6423436e8ed857e584"
+        "sha256:215491bf97069d955513019769dd87b1da9cae6e1f031fe4a0175272ed24ed7d"
     );
     assert_eq!(
         managed.digest().unwrap().as_str(),
-        "sha256:c9b61e228248068ab99cbea3686778df91b8d61e2cc82a38fd904acf26d64e64"
+        "sha256:b74c076df3f03691c5261122b019564e14e296860659a93e5e069de0cb71ec53"
     );
 }
 

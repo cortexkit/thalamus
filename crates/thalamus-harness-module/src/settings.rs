@@ -168,7 +168,7 @@ settings_object!(Payer {
     declare: Vec<PayerHost> = PayerHost::DEFAULT.to_vec() => |value| titled(json!({
         "type": "array", "uniqueItems": true, "default": value,
         "items": optional(json!({"type": "string", "enum": PayerHost::ALL}), "Host whose sessions are declared."),
-    }), "Programs whose costs are counted", "Third-Party Harnesses tells Spending Tracker about the chats of these programs. This doesn't switch a program on or off."),
+    }), "Programs that report which account pays", "Spending Tracker waits up to ten minutes to hear which account paid. Costs of other programs count at once."),
 });
 settings_object!(OpenCode {
     enabled: bool = true => |value| level(boolean(value, "Run OpenCode 2", "Run OpenCode 2 when it is installed."), "simple"),

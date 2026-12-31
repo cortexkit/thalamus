@@ -225,7 +225,7 @@
             "opencode",
             "pi"
           ],
-          "description": "Third-Party Harnesses tells Spending Tracker about the chats of these programs. This doesn't switch a program on or off.",
+          "description": "Spending Tracker waits up to ten minutes to hear which account paid. Costs of other programs count at once.",
           "items": {
             "description": "Host whose sessions are declared.",
             "enum": [
@@ -241,7 +241,7 @@
             ],
             "x-ck-required": false
           },
-          "title": "Programs whose costs are counted",
+          "title": "Programs that report which account pays",
           "type": "array",
           "uniqueItems": true,
           "x-ck-apply": "module_restart",
