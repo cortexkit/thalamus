@@ -579,7 +579,59 @@ async fn the_messages_in_use_keep_what_stands_beside_them_there_and_back() {
     }
 }
 
-/// Model Runner counts a result's pictures in its size, which the call's part doesn't say.
+/// Record beside the first call of each message that came along how Model Runner says that it
+/// ended: it counts a result's pictures in its size, which the call's part doesn't say.
+fn count_pictures(chat: &Rig) {
+    let counted = chat.runner.store.write(&chat.key, |tx| {
+        tx.tx.execute(
+            "UPDATE harness_runner_moved_message SET beside=json_set(beside,
+                '$.facts.tool_times[0].output_bytes',931)
+             WHERE session_ref=?1 AND json_type(beside,'$.facts.tool_times[0]')='object'",
+            [&chat.key],
+        )
+    });
+    assert!(counted.unwrap() > 0);
+}
+
+/// How many calls came along with a result's size that counts pictures. A harness can hold two
+/// calls of one message in two of its own.
+fn with_pictures_counted(chat: &Rig) -> i64 {
+    let read = chat.runner.store.read(&chat.key, |tx| {
+        tx.tx.query_row(
+            "SELECT count(*) FROM harness_runner_moved_message, json_each(beside,'$.facts.tool_times')
+             WHERE session_ref=?1 AND value ->> '$.output_bytes'=931",
+            [&chat.key],
+            |row| row.get(0),
+        )
+    });
+    read.unwrap()
+}
+
+#[tokio::test]
+async fn a_call_whose_result_was_counted_with_its_pictures_can_move_while_in_use() {
+    let (system, tools) = surface();
+    for (from, to) in [
+        (Shape::Opencode2, Shape::ClaudeCode),
+        (Shape::ClaudeCode, Shape::Opencode2),
+    ] {
+        let case = format!("{from:?} to {to:?}");
+        let (mut world, mut first) = chat_with_records(from).await;
+        first.runner = world.runner();
+        let moved = move_chat(&mut world, &mut first, "one", to.harness()).await;
+        let mut second = chat_at(&world, &first, to, &moved.intent, &moved.view);
+        second.step(&system, &tools).await;
+        count_pictures(&second);
+        let counted = with_pictures_counted(&second);
+
+        // Nothing closes there, so the same messages go on with what stands beside them.
+        take_turns(&mut second, 1).await;
+        let on = move_chat(&mut world, &mut second, "two", from.harness()).await;
+        assert_eq!(border_of(&on.frozen), border_of(&moved.frozen), "{case}");
+        let third = chat_at(&world, &second, from, &on.intent, &on.view);
+        assert_eq!(with_pictures_counted(&third), counted, "{case}");
+    }
+}
+
 #[tokio::test]
 async fn a_call_whose_result_was_counted_with_its_pictures_can_be_sealed() {
     let (system, tools) = surface();
@@ -594,16 +646,7 @@ async fn a_call_whose_result_was_counted_with_its_pictures_can_be_sealed() {
         let used = border_of(&moved.frozen) + 1;
         let mut second = chat_at(&world, &first, to, &moved.intent, &moved.view);
         second.step(&system, &tools).await;
-        let counted = second.runner.store.write(&second.key, |tx| {
-            tx.tx.execute(
-                "UPDATE harness_runner_moved_message SET beside=json_set(beside,
-                    '$.facts.tool_times[0].output_bytes',931,
-                    '$.facts.tool_times[0].outcome','ok')
-                 WHERE session_ref=?1 AND json_type(beside,'$.facts.tool_times[0]')='object'",
-                [&second.key],
-            )
-        });
-        assert!(counted.unwrap() > 0, "{case}");
+        count_pictures(&second);
 
         take_turns(&mut second, 4).await;
         second.hand_over(4).await;
