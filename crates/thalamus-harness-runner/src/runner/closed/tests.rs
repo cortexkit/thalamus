@@ -1357,7 +1357,7 @@ async fn an_antigravity_call_answered_with_nothing_is_sealed_as_completed() {
 
 /// Antigravity keeps each answer to a reply's calls in a step of its own. An empty one among them
 /// is an answer like the others. Without its place none of the chat's messages after it could be
-/// sealed, and the chat could never change its program.
+/// sealed, and the chat could never go on in another coding program.
 #[tokio::test]
 async fn an_empty_answer_among_others_has_its_place_in_the_sealed_file() {
     let step = |n: usize, role: &str, kind: &str, parts: Value| {

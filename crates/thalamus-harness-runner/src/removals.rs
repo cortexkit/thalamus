@@ -132,7 +132,7 @@ pub(crate) fn plan_once(store: &SqliteStore) -> Result<(), StoreError> {
         Ok(())
     }
     store.set_reader_init(|conn| set(conn))?;
-    store.with_conn(|conn| set(conn))
+    store.with_conn(set)
 }
 
 /// The health or notice reason for a removals-journal error, by name; `None` for an
