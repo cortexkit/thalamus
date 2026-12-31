@@ -17,6 +17,9 @@ const CANCEL_MS = 10_000;
 const OUTAGE_MS = 60_000;
 const NOT_RUNNING_MS = 20_000;
 const PAUSE_MS = 250;
+// How long to wait before a call that met a restart is sent again. A module that is about to
+// stop answers at once, so there is no hurry.
+const RESTART_PAUSE_MS = 1_000;
 
 // The app's answer to a question and, when it is a no, the error the app gave with it. The
 // app may end the model's step on that error, so the tool has to end with the very same.
@@ -53,14 +56,33 @@ const stoppedError = () => Object.assign(new Error(STOPPED), { code: STOPPED });
 //
 // A restart can cut a call off. One without effects then runs once more, with all of its time,
 // so that the model gets its answer and not the riddle whether anything happened. A call that
-// asked the person something doesn't: the person would be asked the same again.
+// came while the module was stopping surely didn't run, so it's sent again whatever its tool
+// does, until the restart is over. A call that asked the person something isn't: the person
+// would be asked the same again.
 export async function runCall(running: Running): Promise<Ended> {
   let asked = false;
   const ask: Running["ask"] = (question) => { asked = true; return running.ask(question); };
-  const ended = await runOnce({ ...running, ask });
-  if (running.pure !== true || asked || !cutOff(ended.reply)) return ended;
-  return runOnce({ ...running, key: { ...running.key, call_key: `${running.key.call_key}/again` } });
+  let repeats = running.pure === true;
+  let since: number | undefined;
+  let key = running.key;
+  for (let again = 1; ; again += 1) {
+    const ended = await runOnce({ ...running, key, ask });
+    if (asked) return ended;
+    if (metRestart(ended.reply)) {
+      since ??= running.now();
+      if (running.now() - since >= OUTAGE_MS) return ended;
+      await new Promise((resolve) => setTimeout(resolve, RESTART_PAUSE_MS));
+    } else if (repeats && cutOff(ended.reply)) repeats = false;
+    else return ended;
+    key = { ...running.key, call_key: `${running.key.call_key}/again${again === 1 ? "" : again}` };
+  }
 }
+
+// Whether the call came too late for a module that was stopping, which didn't send it on.
+const metRestart = (reply: Ended["reply"]) => {
+  const { code, detail } = ((typeof reply === "object" && reply.result) || {}) as { code?: string; detail?: { reason?: unknown } | null };
+  return code === "call_not_run" && detail?.reason === "restart";
+};
 
 // Whether the call lost its answer for another reason than that it took too long.
 const cutOff = (reply: Ended["reply"]) => typeof reply === "object" && reply.result?.outcome === "outcome_unknown" && reply.result.code !== "deadline_exceeded";

@@ -350,6 +350,14 @@ test("a call without effects that a restart cut off runs once more, unless it as
   assert.deepEqual(await run(false, [cut, done]), [cut, ["m1/call_1"]]);
   assert.deepEqual(await run(true, [late, done]), [late, ["m1/call_1"]]);
   assert.deepEqual(await run(true, ["asks", cut, done]), [cut, ["m1/call_1"]]);
+  // A call that reaches a module about to stop isn't sent on, so any tool's is sent again.
+  const early: OwnToolReply = { accepted: true, result: { outcome: "provider_error", code: "call_not_run", message: "", detail: { reason: "restart" } } };
+  const other: OwnToolReply = { accepted: true, result: { outcome: "provider_error", code: "call_not_run", message: "", detail: null } };
+  assert.deepEqual(await run(true, [cut, early, done]), [done, ["m1/call_1", "m1/call_1/again", "m1/call_1/again2"]]);
+  assert.deepEqual(await run(false, [early, done]), [done, ["m1/call_1", "m1/call_1/again"]]);
+  assert.deepEqual(await run(false, [early, cut, done]), [cut, ["m1/call_1", "m1/call_1/again"]]);
+  assert.deepEqual(await run(true, [other, done]), [other, ["m1/call_1"]]);
+  assert.deepEqual(await run(false, ["asks", early, done]), [early, ["m1/call_1"]]);
 });
 
 test("a lost call says that it changed nothing when its tool has no effects", async () => {

@@ -156,7 +156,7 @@ pub struct Facts {
     /// The harness Setup names for the sessions the provider creates for this session's
     /// work (`child_harness`, W5.1), when the session's own host can't create them.
     pub child_harness: Option<String>,
-    /// Whether the session's host compacts by itself, which Setup says (`host_can_compact`).
+    /// Whether the session's host can compact it, which Setup says (`host_can_compact`).
     pub host_can_compact: bool,
     /// Whether every request of the session is planned behind its Setup, one after the other,
     /// as in a person's own app. Then a view that the provider hands over while Setup is open

@@ -52,7 +52,7 @@ pub(super) struct Live {
     pub(super) turn: tokio::sync::Mutex<()>,
     limits: Mutex<HashMap<ModelName, ModelLimits>>,
     /// Whether the app compacts the chat by itself when it gets full, as its last request said.
-    compacts: AtomicBool,
+    compacts: Mutex<Option<bool>>,
     marker: Mutex<Option<Wanted>>,
     #[cfg(test)]
     pub(super) intake_observer: Mutex<Option<IntakeObserver>>,
@@ -101,7 +101,7 @@ impl Live {
             store,
             turn: tokio::sync::Mutex::new(()),
             limits: Mutex::default(),
-            compacts: AtomicBool::new(false),
+            compacts: Mutex::default(),
             marker: Mutex::default(),
             #[cfg(test)]
             intake_observer: Mutex::default(),
@@ -139,11 +139,11 @@ impl Live {
     }
 
     pub(super) fn note_compacts(&self, compacts: bool) {
-        self.compacts.store(compacts, Ordering::Relaxed);
+        *locked(&self.compacts) = Some(compacts);
     }
 
-    pub(super) fn compacts(&self) -> bool {
-        self.compacts.load(Ordering::Relaxed)
+    pub(super) fn compacts(&self) -> Option<bool> {
+        *locked(&self.compacts)
     }
 
     /// Whether the chat's newest compaction has to be looked for.

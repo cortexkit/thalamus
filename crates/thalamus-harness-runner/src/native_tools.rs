@@ -122,7 +122,8 @@ impl Outcome {
         Self::ProviderError {
             code: "call_not_run".into(),
             message: "A restart cut the step that asked for this call before it was sent, so it did not run and is safe to repeat.".into(),
-            detail: Value::Null,
+            // The plugins of a person's own apps repeat such a call by themselves.
+            detail: json!({"reason": "restart"}),
         }
     }
 }

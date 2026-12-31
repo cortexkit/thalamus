@@ -101,3 +101,29 @@ test("OpenCode polls only while the status dialog is open", async (t) => {
   await settled();
   assert.equal(rig.count(), 3);
 });
+
+test("OpenCode's panel follows a summary that is written or tried again, and otherwise only gets older", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+  const service = stubModule();
+  let summaries: Record<string, unknown> = { count: 13, running: true };
+  service.status = () => ({ status: { manages: "context", as_of_ms: Date.now(), summaries } });
+  const rig = build(service);
+  t.after(rig.close);
+  const pass = async (ms: number) => { t.mock.timers.tick(ms); await new Promise(setImmediate); await new Promise(setImmediate); };
+  rig.switchTo("A");
+  await pass(0);
+  assert.match(rig.panel(), /writing…/);
+  summaries = { count: 13, running: false, waiting: { code: "tried_out", text: "It is tried again by itself." } };
+  await pass(10_000);
+  assert.match(rig.panel(), /waits: It is tried again by itself\./);
+  assert.equal(rig.count(), 2);
+  summaries = { count: 14 };
+  await pass(60_000);
+  assert.doesNotMatch(rig.panel(), /writing|waits/);
+  assert.equal(rig.count(), 3);
+  for (const minutes of [1, 2, 3]) {
+    await pass(60_000);
+    assert.match(rig.panel(), new RegExp(`Status age ${minutes}m ago`));
+  }
+  assert.equal(rig.count(), 3, "getting older asks nothing");
+});

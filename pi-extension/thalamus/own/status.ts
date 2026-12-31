@@ -22,7 +22,10 @@ export const words = {
   summaries: "Summaries", wrapProgress: "Wrap-up", memories: "Memories", notes: "Notes", queue: "To remove",
   nightly: "Nightly work", last: "Last run", next: "Next run", running: "Running", failed: "Nightly failed",
   parts: "Prompt parts", queueSection: "Queue", pendingParts: "Parts", pendingTokens: "Tokens",
-  native: "This app shortens the chat by itself", writing: "writing…", waiting: "waits:",
+  native: "This app shortens the chat by itself",
+  // Whoever used the earlier Magic Context plugin has it off.
+  neverShortened: "This app doesn't shorten long chats by itself. That's turned off in its settings. When this one is full, use /compact.",
+  writing: "writing…", waiting: "waits:",
   age: "Status age", ago: "ago", in: "in", recent: "just now", soon: "soon", of: "of",
   threshold: "summaries from", input: "used", window: "window", partsUnit: "parts", tokensUnit: "tokens",
   singularSummary: "summary", pluralSummaries: "summaries", warning: "⚠", warningFallback: "CortexKit reported a problem.",
@@ -111,7 +114,7 @@ export function simpleStatus(message: string, tone: Tone = "muted"): StatusView 
 }
 
 export function buildStatus(reply: unknown, now: number): StatusView {
-  const { status, reason, notices } = object(reply);
+  const { status, reason, notices, app_compacts } = object(reply);
   const issues = warnings(notices);
   if (status === null || status === undefined) {
     const view = simpleStatus(reason === "not_started" ? words.notStarted : lookup(words.reasons, reason) ?? words.unavailable);
@@ -131,6 +134,7 @@ export function buildStatus(reply: unknown, now: number): StatusView {
   const used = number(usage.tokens);
   const window = number(usage.window);
   const off = s.manages === "nothing";
+  if ((off || s.manages === "head") && app_compacts === false) issues.push(warning(words.neverShortened));
   const share = !off && used !== undefined && window ? used / window : undefined;
   rows.push(row(words.title, share === undefined ? "" : percent(share), "accent", share));
   let summaries = "";
@@ -139,7 +143,7 @@ export function buildStatus(reply: unknown, now: number): StatusView {
     const usageLine = used === undefined && limit ? `${limit} ${words.window}` : window === undefined && limit ? `${limit} ${words.input}` : limit;
     const threshold = s.manages === "head" ? "" : tokens(usage.threshold);
     add("", joined(usageLine, threshold && `${words.threshold} ${threshold}`), "muted");
-    if (s.manages === "head") add("", words.native, "muted");
+    if (s.manages === "head") add("", app_compacts === false ? "" : words.native, "muted");
     else {
       const summary = object(s.summaries);
       summaries = count(summary.count);

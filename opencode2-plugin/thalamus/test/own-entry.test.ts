@@ -149,7 +149,7 @@ test("the module hears whose call runs a subagent's chat", async () => {
   const own = await app({ answer: serve, sessions: { ses_child: { parentID: "ses_1" } } });
   for (const session of ["ses_1", "ses_child"]) await own.request(session);
   assert.deepEqual(own.sent.filter(({ method }) => method === "personal.open").map(({ params }) => params),
-    [{ session_id: "ses_1" }, { session_id: "ses_child", parent: "ses_1" }]);
+    [{ session_id: "ses_1", compacts: false, first: true }, { session_id: "ses_child", parent: "ses_1", compacts: false, first: true }]);
   await own.stop!();
 });
 

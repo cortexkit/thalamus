@@ -102,6 +102,11 @@ const GROUPS_NOT_DECLARED: &[(&str, &str, &str)] = &[
         "a head is opened by harness.host_start",
     ),
     (
+        "kept_parts",
+        "OPCA",
+        "the operations for a chat's kept earlier parts aren't built yet",
+    ),
+    (
         "archive_prunes_reasoning",
         "OPCA",
         "each harness keeps its own store, and this runner doesn't rewrite it",

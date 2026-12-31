@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { SessionContext, StoredRow } from "../host.ts";
+import { createPatience } from "../own/patience.ts";
 import { createOwnChats, SUMMARIZED, VIEW_STALE } from "../own/chat.ts";
 import { replaceFile } from "../own/replace.ts";
 import { createSavedViews } from "../own/saved.ts";
@@ -569,6 +570,38 @@ test("the app's compaction shows a sentence, and the model gets the module's sum
 
   module.away = true;
   assert.equal(await compaction(), undefined);
+});
+
+test("the summary of a compaction waits out a restart of the service, and no longer", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let at = 0;
+  let asked = 0;
+  let back = 3;
+  const patience = createPatience({ marker: 2_000 }, () => at);
+  const ask = async () => {
+    if (asked++ < back) throw Object.assign(new Error("the service is away"), { unsent: true });
+    return "ours";
+  };
+  const pass = async () => {
+    await new Promise(setImmediate);
+    at += 500;
+    t.mock.timers.tick(500);
+    await new Promise(setImmediate);
+  };
+  const summary = patience.summary(ask);
+  for (let i = 0; i < 3; i += 1) await pass();
+  assert.deepEqual([await summary, asked], ["ours", 4]);
+
+  [asked, back] = [0, Infinity];
+  const lost = assert.rejects(patience.summary(ask), /away/);
+  for (let i = 0; i < 4; i += 1) await pass();
+  await lost;
+  assert.equal(asked, 4);
+
+  // The service may be at work on this one, and has had all of its time.
+  asked = 0;
+  await assert.rejects(patience.summary(async () => { asked += 1; throw new Error("no answer"); }), /no answer/);
+  assert.equal(asked, 1);
 });
 
 test("a compaction whose messages can't be read still holds the whole summary", async () => {

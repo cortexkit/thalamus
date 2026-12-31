@@ -8,6 +8,10 @@ const STATUS_WAIT = 1_500;
 const COMMAND_WAIT = 10_000;
 const RUN_WAIT = 20_000;
 const AGE = 60_000;
+// The status changes without the person's doing while a model writes a summary, and once more
+// when one that failed is tried again.
+const WRITING_POLL = 10_000;
+const WAITING_POLL = 60_000;
 // The code of an error whose own message is for the person.
 export const STANDS_ASIDE = "stands_aside";
 
@@ -30,6 +34,11 @@ const statusMessage = (error: unknown) => {
 const noticeLine = ({ sentence, lines }: CommandView) =>
   [sentence, ...lines.map(({ label, value }) => `${label}: ${value}`)].join(words.separator);
 
+const changesIn = (reply: unknown) => {
+  const { running, waiting, wrap_up } = ((reply as { status?: { summaries?: unknown } } | null)?.status?.summaries ?? {}) as { running?: unknown; waiting?: unknown; wrap_up?: unknown };
+  return running === true ? WRITING_POLL : waiting || wrap_up ? WAITING_POLL : undefined;
+};
+
 export function createWindowState(request: Link["appRequest"], publish: (view: StatusView | undefined) => void, now = Date.now) {
   let selected: string | undefined;
   let generation = 0;
@@ -37,17 +46,33 @@ export function createWindowState(request: Link["appRequest"], publish: (view: S
   let refreshAgain = false;
   let latest: unknown;
   let ageTimer: ReturnType<typeof setTimeout> | undefined;
+  let nextTimer: ReturnType<typeof setTimeout> | undefined;
   let dialogTimer: ReturnType<typeof setInterval> | undefined;
   let activeCommand = false;
 
+  function quiet() {
+    clearTimeout(ageTimer);
+    clearTimeout(nextTimer);
+  }
+
   function show(reply: unknown, at: number) {
+    quiet();
     latest = reply;
+    draw(reply, at);
+    const next = changesIn(reply);
+    if (next === undefined) return;
+    nextTimer = setTimeout(() => { void refresh(); }, next);
+    nextTimer.unref?.();
+  }
+
+  // Shows the reply with its age, which goes on by itself: a snapshot that gets older on the
+  // screen must not turn into background network polling.
+  function draw(reply: unknown, at: number) {
     const time = now();
     const stamp = (reply as { status?: { as_of_ms?: unknown } } | null)?.status?.as_of_ms;
-    clearTimeout(ageTimer);
-    if (typeof stamp === "number" && Number.isFinite(stamp) && stamp >= 0 && stamp + AGE > time) {
-      // Fading an on-screen snapshot must not turn into background network polling.
-      ageTimer = setTimeout(() => { if (at === generation && latest === reply) publish(buildStatus(reply, now())); }, Math.min(stamp + AGE - time, 2 ** 31 - 1));
+    if (typeof stamp === "number" && Number.isFinite(stamp) && stamp >= 0) {
+      const next = stamp > time ? stamp + AGE - time : AGE - (time - stamp) % AGE;
+      ageTimer = setTimeout(() => { if (at === generation && latest === reply) draw(reply, at); }, Math.min(next, 2 ** 31 - 1));
       ageTimer.unref?.();
     }
     publish(buildStatus(reply, time));
@@ -68,7 +93,7 @@ export function createWindowState(request: Link["appRequest"], publish: (view: S
     } catch (error) {
       if (at !== generation) return;
       latest = undefined;
-      clearTimeout(ageTimer);
+      quiet();
       if (fault(error).code === "personal_app_unsupported") publish(undefined);
       else publish(simpleStatus(statusMessage(error)));
     } finally {
@@ -91,7 +116,7 @@ export function createWindowState(request: Link["appRequest"], publish: (view: S
     selected = session;
     refreshAgain = false;
     latest = undefined;
-    clearTimeout(ageTimer);
+    quiet();
     publish(session ? simpleStatus(words.loading) : undefined);
     void refresh();
   }

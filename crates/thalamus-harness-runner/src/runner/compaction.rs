@@ -404,7 +404,7 @@ impl Runner {
         // clock that can prove the cache expired (`cache_policy`).
         let detects_cache_expiry = self.lists_cache_provider(&session.harness, &model.provider);
         let detects_account_change = self.host_for(session)?.names_request_accounts();
-        let host_can_compact = self.host_for(session)?.compacts_by_itself(&handle.id);
+        let host_can_compact = self.host_for(session)?.can_compact(&handle.id);
         let child_harness = self.child_harness(&session.harness).map(str::to_owned);
         Ok(Some((
             Facts {

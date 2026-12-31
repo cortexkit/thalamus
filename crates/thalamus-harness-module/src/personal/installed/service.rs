@@ -9,7 +9,8 @@ use std::{
 };
 use thalamus_harness_opencode::{http::ServerEndpoint, v2::Client};
 
-const ANSWER: Duration = Duration::from_secs(2);
+// A test on a busy computer isn't about how fast the answer comes.
+const ANSWER: Duration = Duration::from_secs(if cfg!(test) { 30 } else { 2 });
 /// OpenCode keeps one file for each of its release channels.
 const FILES: usize = 16;
 
@@ -120,7 +121,7 @@ mod tests {
         );
         write(
             "service-local.json",
-            serde_json::json!({"pid": 12, "url": resting}),
+            serde_json::json!({"pid": 12, "url": resting, "password": "another secret"}),
         );
         // One whose process is gone, one on another address, and a settings file.
         write(

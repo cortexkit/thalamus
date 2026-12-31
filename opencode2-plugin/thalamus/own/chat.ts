@@ -373,7 +373,9 @@ export function createOwnChats({ call, saved, clean = libraryClean, limits = asy
   // summary that a model writes and the person pays for.
   async function compaction(ctx: Host, event: SessionCompaction): Promise<void> {
     const asked = wanted.delete(event.sessionID);
-    const answer = await patience.ask("marker", (ms) => call("/own/marker", { session_id: event.sessionID, ...(asked ? { asked } : {}) }, ms))
+    const send = (ms: number) => call("/own/marker", { session_id: event.sessionID, ...(asked ? { asked } : {}) }, ms);
+    // OpenCode itself looks after a chat of the history "app", so there is nothing to wait for.
+    const answer = await (chats.get(event.sessionID)?.history === "app" ? patience.ask("marker", send) : patience.summary(send))
       .catch((error) => { onError(error); return undefined; });
     if (typeof answer?.summary !== "string" || answer.summary === "") {
       if (asked) throw failure("cortexkit_marker_not_needed", "CortexKit no longer needs this compaction. The chat is unchanged.");

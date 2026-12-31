@@ -163,3 +163,16 @@ test("an unknown preview reason has a fallback, and new facts don't hide known f
   });
   assert.deepEqual(view, { version: undefined, available: false, sentence: "This isn't possible right now.", lines: [r("New fact", "3"), r("Old fact", "1")] });
 });
+
+test("the panel says when nobody shortens the chat", () => {
+  const line = "This app doesn't shorten long chats by itself. That's turned off in its settings. When this one is full, use /compact.";
+  const shown = (manages: string, app_compacts?: boolean) =>
+    buildStatus({ status: { manages, usage: { tokens: 1, window: 2 } }, notices: [], app_compacts }, NOW).rows.map(({ value }) => value);
+  for (const manages of ["head", "nothing"]) {
+    assert.ok(shown(manages, false).includes(line), manages);
+    assert.ok(!shown(manages, true).includes(line), manages);
+    assert.ok(!shown(manages).includes(line), "not known");
+  }
+  assert.ok(!shown("context", false).includes(line), "Context and Memory Manager shortens it");
+  assert.ok(!shown("head", false).includes("This app shortens the chat by itself"));
+});
