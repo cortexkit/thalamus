@@ -3755,6 +3755,43 @@ async fn pi_cut_reply_after_continuation(intake_before_idle: bool) {
     assert_eq!(result["final_message"]["text"], "cut reply", "{result}");
 }
 
+/// The sign-in plugin sends no request while nobody can say whether a spending limit applies,
+/// and Pi stores that as a failed reply. The run waits, and the step goes out again under it, so
+/// the failed reply is no part of the chat. Left in, it ended the run as soon as the run went on.
+#[tokio::test]
+async fn the_failed_reply_of_a_step_that_waits_for_the_spending_check_is_left_out() {
+    let f = fixture();
+    let handed = handed_send(&f).await;
+    let runner = runner(&f);
+    let reference = &handed.key;
+    f.pi.emit(json!({"type": "agent_start"}));
+    f.pi.until_busy(Some(true)).await;
+    store_entries(&f, reference, &[pi_user("user", 10, "hello")]).await;
+    runner.pause_spend_for_test(reference, &handed.run);
+
+    let mut refused = pi_step("refused", 20, "error", json!([]));
+    refused["message"]["errorMessage"] = json!("spend_check_unavailable");
+    store_entries(&f, reference, &[refused]).await;
+    f.pi.emit(json!({"type": "agent_settled", "aborted": false}));
+    f.pi.until_busy(Some(false)).await;
+    runner.host_reported(reference).await;
+
+    assert!(runner.excluded_host_message(reference, "refused").unwrap());
+    let run = json!({"run_id": handed.run});
+    let status = call_as(&runner, &handed.core, "run.status", run)
+        .await
+        .unwrap();
+    assert_eq!(status["state"], "paused", "{status}");
+    assert_eq!(status["reason"], "spend_check", "{status}");
+    let read = call_as(&runner, &handed.core, "session.read", json!({}))
+        .await
+        .unwrap();
+    assert!(
+        !read.to_string().contains("spend_check_unavailable"),
+        "{read}"
+    );
+}
+
 /// Pi stores the journal `entries`, each as the child of the journal's newest entry,
 /// and the module takes them in from the journal, as it does when a turn ends. A
 /// delivery among them lands before the runner stores them.

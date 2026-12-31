@@ -208,6 +208,16 @@ fn abandoned_reply(entry: &Value) -> bool {
         && entry["message"]["stopReason"] == "aborted"
 }
 
+/// A reply that failed before its first word. A step that a spending limit stops ends so: the
+/// sign-in plugin sends no request, and Pi stores the refusal as the reply.
+fn unsent_reply(entry: &Value) -> bool {
+    let message = &entry["message"];
+    entry["type"] == "message"
+        && message["role"] == "assistant"
+        && message["stopReason"] == "error"
+        && message["content"].as_array().is_none_or(Vec::is_empty)
+}
+
 fn id_of(entry: &Value) -> Option<&str> {
     entry["id"].as_str().filter(|id| !id.is_empty())
 }
@@ -630,6 +640,10 @@ impl Endpoint {
             .runner
             .waits_for_restart(reference)
             .map_err(|_| "shim_unavailable")?;
+        let repeats_step = self
+            .runner
+            .repeats_a_step(reference)
+            .map_err(|_| "shim_unavailable")?;
         let promotion = self
             .runner
             .live_pi_promotion(reference)
@@ -721,10 +735,11 @@ impl Endpoint {
                     prefix -= 1;
                     turn.take(&found.entry, found.last_edit.as_ref());
                 } else {
-                    if restart_enabled
-                        && (resume_marker(&found.entry)
-                            || restart_wait && abandoned_reply(&found.entry))
-                    {
+                    // The stopped step goes out again when the run goes on. Its first attempt
+                    // would end the run then, because it is the run's newest reply.
+                    let repeated = repeats_step && unsent_reply(&found.entry)
+                        || restart_wait && abandoned_reply(&found.entry);
+                    if repeated || restart_enabled && resume_marker(&found.entry) {
                         self.runner
                             .exclude_host_message(reference, id)
                             .await

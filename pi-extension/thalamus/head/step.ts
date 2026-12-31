@@ -583,11 +583,24 @@ function renderOwn(messages: readonly AgentMessage[], manager: EntryReader, ride
   return withRides(stripped, items, contextOwners(stripped, items, manager));
 }
 
+// `plan` for `rows`, which are `all` its rows without what no request carries. The module
+// can name such an entry as the newest one: it had stored the failed reply of a stopped step
+// before the step went out again. The plan then ends at the newest entry before it.
+export function planOfKept(plan: HostPlan, all: readonly Row[], rows: readonly Row[]): HostPlan {
+  if (rows === all || plan.through == null || rows.some((row) => row.id === plan.through)) return plan;
+  const kept = new Set(rows.map((row) => row.id));
+  let at = all.findIndex((row) => row.id === plan.through);
+  if (at < 0) return plan;
+  while (at >= 0 && !kept.has(all[at]!.id)) at -= 1;
+  return { ...plan, through: at < 0 ? null : all[at]!.id };
+}
+
 function renderFull(manager: EntryReader, plan: HostPlan, excluded: ReadonlySet<string>, helpers: PiHelpers,
   clean: Clean, epoch: number, part: (name: string) => void, unfinished?: string) {
-  const rows = withoutLeftBehind(activeRows(manager, plan), excluded);
+  const all = activeRows(manager, plan);
+  const rows = withoutLeftBehind(all, excluded);
   part("rows");
-  const rendered = renderWithPlan(rows, plan, { clean, toMessages: helpers.toMessages, epoch });
+  const rendered = renderWithPlan(rows, planOfKept(plan, all, rows), { clean, toMessages: helpers.toMessages, epoch });
   part("plan");
   // The plan must still find its rows, but a fork leaves out an unfinished final reply.
   const kept = unfinished === undefined ? rendered : {

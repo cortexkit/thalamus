@@ -495,6 +495,31 @@ impl Runner {
         Ok(())
     }
 
+    /// Stop the run before its next step, as when nobody can say whether a limit applies.
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn pause_spend_for_test(&self, session: &str, run_id: &str) {
+        let pause = UncheckedPause {
+            ask: UncheckedAsk::Routing {
+                question: serde_json::json!({"provider":"anthropic","model":"opus"}),
+            },
+            deadline_ms: None,
+            plugin_request_id: None,
+            unsettled: None,
+        };
+        self.store
+            .write(session, |tx| {
+                let mut run = tx
+                    .run_state::<RunRecord>(run_id)?
+                    .expect("the run is stored");
+                self.record_spend_denial_in(
+                    tx,
+                    &mut run,
+                    super::spend_check::SpendPause::Unchecked(pause),
+                )
+            })
+            .unwrap();
+    }
+
     pub(super) fn pause_spend_preflight(
         &self,
         session: &str,

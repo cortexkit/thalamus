@@ -367,6 +367,30 @@ test("what a restart left behind reaches no request, planned or Pi's own", async
   assert.deepEqual(planned.map((m: Observed) => m.role), ["user"]);
 });
 
+// A step stopped at a spending limit or by a plan's limit goes out again later. Its failed
+// reply has no parts, so the plan lists no item for it, but names it as the newest entry.
+// Every such chat then lost its turn with `plan_stale` when a person had said yes.
+test("a plan whose newest entry is left out ends at the one before it", async () => {
+  const entries: TestEntry[] = [
+    message("u", null, "user", "go"),
+    call("a", "u", "toolu_1"),
+    result("r", "a", "toolu_1", "file text"),
+    { type: "message", id: "failed", parentId: "r", message: { role: "assistant", timestamp: 100, stopReason: "error", content: [] } },
+    fake<TestEntry>({ type: "custom_message", id: "t", parentId: "failed", customType: "thalamus_resume", content: "", display: false }),
+  ];
+  const plan = { items: [{ item: "entry", ordinal: 1, mid: "u", parts: [{ id: "0", tag: 1, prefix: true }] },
+    { item: "entry", ordinal: 2, mid: "a", parts: [{ id: "0", tag: 2, prefix: true }, { id: "toolu_1", tag: 3, prefix: true }] }],
+  drop: {}, last_tag: 3 };
+  const render = async (through: string, rows: TestEntry[], more: object = {}) => {
+    const step = makeStep({ connection: connection({ answer: { plan: { ...plan, through }, ...more } }), helpers: { toMessages }, clean });
+    return step.render({}, manager(rows));
+  };
+  const stopped = await render("r", entries.slice(0, 3));
+  assert.deepEqual(await render("failed", entries, { excluded_message_ids: ["failed"] }), stopped);
+  // An entry that Pi doesn't hold at all is refused as before.
+  await assert.rejects(render("gone", entries, { excluded_message_ids: ["gone"] }), { code: "plan_stale" });
+});
+
 test("a planned request carries exactly the rides its plan lists", async () => {
   const entries = [
     message("u", null, "user", "go"),
