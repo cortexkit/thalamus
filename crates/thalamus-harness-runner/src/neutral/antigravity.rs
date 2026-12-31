@@ -171,13 +171,15 @@ pub fn answered_nothing(row: &Value) -> Option<&str> {
     row["toolCallId"].as_str().filter(|id| !id.is_empty())
 }
 
+/// What [`results`] has for a call whose tool [`answered_nothing`].
+pub(crate) static NOTHING: LazyLock<Value> = LazyLock::new(|| json!({"response":{"output":""}}));
+
 /// The `functionResponse` to each call among `rows`, by the step that made the call and the call's id:
 /// null for a call that ended without one, which the agent stores as a tool step without a
 /// result, or without any step when the reply that asked for it broke off. The id alone doesn't name a call: a chat moved here may use one again in a later
 /// step, as OpenCode 2's models do, and each call then has the response that follows it.
 pub(crate) fn results<R: Borrow<Value>>(rows: &[R]) -> HashMap<(&str, &str), &Value> {
     static UNANSWERED: Value = Value::Null;
-    static NOTHING: LazyLock<Value> = LazyLock::new(|| json!({"response":{"output":""}}));
     let mut callers: HashMap<&str, &str> = HashMap::new();
     let mut results = HashMap::new();
     for row in rows {
