@@ -359,7 +359,7 @@ impl super::Store {
                  WHERE json_extract(record,'$.expired_at') IS NULL
                    AND json_extract(record,'$.launch.agent') IS NOT NULL
                    AND json_extract(record,'$.compaction') IS NOT NULL
-                 ORDER BY session_ref",
+                 ORDER BY json_extract(record,'$.last_activity') DESC, session_ref",
             )?;
             let sessions = query
                 .query_map([], |row| row.get::<_, String>(0))?

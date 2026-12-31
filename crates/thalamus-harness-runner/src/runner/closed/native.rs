@@ -37,7 +37,7 @@ mod media;
 const MAX_TOOL_CONTEXT: u64 = 512;
 /// How many messages of a page are read from the harness together. Reading each alone would open
 /// Antigravity's database once per message, which costs far more than the read.
-const TOGETHER: u64 = 16;
+const TOGETHER: u64 = 64;
 
 /// What a message in use has beside its [`ClosedMessage`]. [`super::InUse`] explains it.
 pub(super) struct Beside {

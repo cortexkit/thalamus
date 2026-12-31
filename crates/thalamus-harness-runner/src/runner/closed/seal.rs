@@ -43,8 +43,10 @@ const PAGE: usize = 256;
 /// message again with each write, so a step isn't written in small pieces. Only the active chat's
 /// messages are held, so this bounds the memory that the job takes for all chats.
 const WRITE_BYTES: usize = 64 << 20;
-/// The job works at most this share of the time: one part work, nine parts rest.
-const REST: u32 = 9;
+/// The job works at most this share of the time: one part work, three parts rest. A chat can
+/// change its harness within seconds only when its closed messages are sealed, so after an update
+/// that sealed none of them the job shouldn't take a day.
+const REST: u32 = 3;
 const LONGEST_REST: Duration = Duration::from_secs(10);
 /// How long the job waits before it looks again whether the chat's turn is over.
 const TURN: Duration = Duration::from_secs(2);
@@ -400,7 +402,8 @@ impl Runner {
         files.space_warning()
     }
 
-    /// Queue every chat that can have closed messages: what a start does.
+    /// Queue every chat that can have closed messages, the one used last first: what a start
+    /// does.
     pub(crate) fn start_sealing(&self) {
         if self.closed_files.get().is_none() {
             return;
