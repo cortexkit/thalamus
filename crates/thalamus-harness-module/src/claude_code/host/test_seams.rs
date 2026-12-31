@@ -102,6 +102,14 @@ mod host_helpers {
             }
         }
 
+        /// Whether the prompt `uuid` is on its way to the played process of that session. A
+        /// receipt says so a moment earlier, and a process can't take a prompt before.
+        pub(crate) fn played_got(&self, key: &str, uuid: &str) -> bool {
+            let session = self.session(key).expect("the session is hosted");
+            let state = session.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.prompts.contains_key(uuid)
+        }
+
         /// The played process of the session hosted under `key` exited.
         pub(crate) fn played_exit(&self, key: &str) {
             let session = self.session(key).expect("the session is hosted");
