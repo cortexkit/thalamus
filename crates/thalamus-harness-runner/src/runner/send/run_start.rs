@@ -196,8 +196,25 @@ impl Runner {
             )?;
             return Ok(true);
         }
+        let head_turn = decision.is_none() && session.head_scope;
         // The session lock is released while routing answers (module calls never run
         // under it).
+        let extras = match &recorded {
+            Some(_) => None,
+            None => {
+                let size =
+                    self.request_size(session_ref, (&run.run_id, &run.send_id), &provider, &model);
+                let deadline = tokio::time::Instant::now() + crate::routing::TIMEOUT;
+                let extras = relay.extras_until(
+                    head_turn,
+                    run.requested_tier,
+                    run.refuses_limit,
+                    size,
+                    deadline,
+                );
+                self.session_io(session_ref, guard, extras).await?
+            }
+        };
         let mut selection = self
             .session_io(
                 session_ref,
@@ -212,14 +229,14 @@ impl Runner {
                     None,
                     decision,
                     None,
-                    decision.is_none() && session.head_scope,
+                    head_turn,
                     run.scope.as_ref(),
                     // The spending check needs a run the host has already taken.
                     // This prompt is still pending, but its speed is already known.
                     None,
                     run.requested_tier,
                     run.refuses_limit,
-                    None,
+                    extras,
                     recorded.as_ref().and_then(Option::as_ref),
                     true,
                     tokio::time::Instant::now()

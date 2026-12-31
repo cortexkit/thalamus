@@ -152,6 +152,7 @@ pub(super) fn forget_send_content(send: &mut SendRecord) {
         send_awaits: _,
         wait_for_account: _,
         refuses_limit: _,
+        prompt_bytes: _,
         changed_by: _,
         client_message_id: _,
         route_decision_id: _,

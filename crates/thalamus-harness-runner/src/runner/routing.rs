@@ -1851,14 +1851,24 @@ impl Runner {
             Ok(Some(_)) => (None, None),
             Ok(None) => {
                 let warm = crate::routing::warm_credential(session, warm_credential);
-                let hint = relay.warm_hint_until(warm, deadline).await;
-                let extras = relay.extras_until(
-                    head_scope,
-                    requested_tier,
-                    run.refuses_limit || fence.model_trial,
-                    deadline,
+                // A side question is no step of the run.
+                let first_step = (!fence.side)
+                    .then(|| {
+                        self.request_size(session, (&run.run_id, &run.send_id), provider, model)
+                    })
+                    .flatten();
+                // Each may wait for the router to say what it takes, so they wait together.
+                let (hint, extras) = tokio::join!(
+                    relay.warm_hint_until(warm, deadline),
+                    relay.extras_until(
+                        head_scope,
+                        requested_tier,
+                        run.refuses_limit || fence.model_trial,
+                        first_step,
+                        deadline,
+                    ),
                 );
-                let Some(extras) = extras.await else {
+                let Some(extras) = extras else {
                     // This attempt has not been sent. Do not save a question for replay
                     // until we know whether the router can suppress approval cards.
                     return crate::routing::Selection::of(Admission::Unavailable("routing_away"));

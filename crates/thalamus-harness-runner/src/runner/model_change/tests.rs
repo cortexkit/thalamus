@@ -852,6 +852,7 @@ struct Router {
     refuse_budget: bool,
     holds: std::collections::BTreeMap<&'static str, &'static str>,
     paid_without_hold: bool,
+    prices_requests: bool,
     block_first_pick: bool,
     entered: tokio::sync::Notify,
     resume: tokio::sync::Notify,
@@ -876,13 +877,18 @@ impl crate::routing::Provider for Router {
     }
 
     fn capabilities(&self, _: &str) -> Option<BTreeSet<String>> {
-        Some(
-            [
-                super::super::spend_limit::ACCOUNT_FOR_CARD.to_owned(),
-                "route.account_release".into(),
-            ]
-            .into(),
-        )
+        let mut listed = BTreeSet::from([
+            super::super::spend_limit::ACCOUNT_FOR_CARD.to_owned(),
+            "route.account_release".into(),
+        ]);
+        if self.prices_requests {
+            listed.insert(crate::routing::ACCOUNT_FIRST_STEP.into());
+        }
+        Some(listed)
+    }
+
+    fn cached_capabilities(&self, module: &str) -> Option<BTreeSet<String>> {
+        self.capabilities(module)
     }
 
     async fn call_scoped(
@@ -1206,6 +1212,41 @@ async fn routing_decision_model_change_asks_for_the_new_model_under_the_same_dec
     assert_eq!(questions[0]["decision_id"], "caller-decision");
     assert_eq!(questions[0]["model"], NEW);
     assert_eq!(turn.stored().model.unwrap().model, OLD);
+}
+
+#[tokio::test]
+async fn another_models_question_counts_the_whole_chat_as_new_input() {
+    for priced in [false, true] {
+        let turn = Turn::start(true, true).await;
+        let router = std::sync::Arc::new(Router {
+            prices_requests: priced,
+            ..Default::default()
+        });
+        let relay = crate::routing::Relay::new(router.clone());
+        for _ in 0..100 {
+            if relay.prices_requests() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        turn.runner().set_routing(relay);
+        turn.refresh(1, plan(NEW), Some(NEXT_STEP), Some(&turn.basis()))
+            .await;
+        turn.offer().await;
+        let calls = router.calls.lock().unwrap();
+        let (_, question) = calls
+            .iter()
+            .find(|(method, body)| method == "route.account_for" && body["model"] == NEW)
+            .unwrap();
+        let size = [
+            "request_input_tokens",
+            "expected_cache_read_tokens",
+            "run_id",
+        ]
+        .map(|name| question[name].clone());
+        let named = [json!(7), json!(0), json!(turn.run)];
+        assert_eq!(size, if priced { named } else { Default::default() });
+    }
 }
 
 #[tokio::test]

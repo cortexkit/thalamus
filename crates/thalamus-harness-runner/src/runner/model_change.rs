@@ -697,6 +697,15 @@ impl Runner {
                 if !requested_tier.is_standard() {
                     question["service_tier"] = json!(requested_tier);
                 }
+                // The new model reads the whole chat anew, which can cost far more than a step
+                // of the turn did so far.
+                if relay.as_ref().is_some_and(|relay| relay.prices_requests()) {
+                    let of = (run.run_id.as_str(), run.send_id.as_str());
+                    let provider = super::provider_names::fleet_provider(&head.provider);
+                    if let Some(size) = self.request_size(reference, of, provider, &head.model) {
+                        size.name(&mut question, &run.run_id);
+                    }
+                }
                 Box::new(OpenChange {
                     generation: moment.generation,
                     offer: RunModelOffer {

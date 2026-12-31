@@ -3729,6 +3729,7 @@ impl Runner {
             host_wait: None,
             send_awaits: None,
             prompt: Some(prompt.text.clone()),
+            prompt_bytes: u64::try_from(prompt.text.len()).ok(),
             changed_by: prompt.changed_by.clone(),
             client_message_id,
             route_decision_id: route_decision_id.clone(),

@@ -130,6 +130,7 @@ pub fn recovery_refusal_is_permanent(reply: &serde_json::Value) -> bool {
 }
 pub mod recovery_reads;
 pub mod request_rides;
+pub(crate) mod request_size;
 pub mod restored;
 pub mod retention;
 pub(crate) mod returning;
@@ -2512,6 +2513,10 @@ pub struct SendRecord {
     /// between this record and the handoff can still hand it over.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
+    /// How many bytes the prompt has. It stays when the prompt goes, for the size of the run's
+    /// first request ([`request_size`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_bytes: Option<u64>,
     /// The modules that the user allowed to replace text of the message and that did, in that
     /// order (llm-runner `changed_by`): served with the message this send wrote. The runner
     /// keeps nothing of the text from before.

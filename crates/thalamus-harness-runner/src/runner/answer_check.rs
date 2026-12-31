@@ -245,6 +245,7 @@ fn make_send(
         refuses_limit: true,
         send_awaits: None,
         prompt: Some(check.text.clone()),
+        prompt_bytes: None,
         changed_by: Vec::new(),
         client_message_id: None,
         route_decision_id: run.route_decision_id.clone(),

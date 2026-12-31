@@ -2057,6 +2057,13 @@ The hint names the credential the session is already warm on: switching accounts
 can miss the provider's prompt cache and rewrite the whole conversation. The module
 forwards it on `route.account_for` only for the run's own model and only when routing
 advertises `account_warm_credential`. Routing alone decides whether it matters.
+When routing advertises `account_first_step`, the question also says how large the run's
+next model request is (`request_input_tokens`): what the provider measured for the chat's last
+request plus the new message, or the plan's text, its tools and the message in a chat without
+an answer. `expected_cache_read_tokens` says how much of it the provider still has in its
+cache, and stays out when nothing told the runner how long that lasts. `run_id` names the run.
+Routing prices the placement by them, also for a model that a running turn changes to. A
+question that is repeated keeps its numbers. Side questions carry none of the three.
 Capabilities are learned by a background `role.describe` on the existing routing
 route, started at module startup and when a routing identity is first discovered.
 A question without a hint never waits for describe. A question with a valid hint

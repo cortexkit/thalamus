@@ -4,6 +4,7 @@
 //! can't answer never does, since an account the host picked itself would bypass
 //! routing's decision and routing would never hear of it.
 use crate::management::SessionScope;
+use crate::runner::request_size::RequestSize;
 use async_trait::async_trait;
 use cortexkit_role_routing::refusals::{retry_class, RetryClass};
 use serde::{Deserialize, Serialize};
@@ -103,6 +104,8 @@ pub(crate) fn plugin_reply_wait(plugin_deadline_ms: Option<u64>) -> Duration {
         None => TIMEOUT,
     }
 }
+/// The group of a router that prices a placement as the run's whole first step.
+pub(crate) const ACCOUNT_FIRST_STEP: &str = "account_first_step";
 const WARM_HINT_WAIT: Duration = Duration::from_millis(300);
 
 /// Members of an account question that an older router refuses. A question that is asked again
@@ -113,7 +116,29 @@ pub(crate) struct Extras {
     service_tier: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     no_card: bool,
+    /// The run's first request, for a router that prices the placement by it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    first_step: Option<RequestSize>,
 }
+
+/// What a run would have an account question name beside the rest. A router that doesn't know
+/// one of these isn't told it ([`Extras`]).
+struct Wanted {
+    head_scope: bool,
+    tier: cortexkit_role_llm_runner::service_tier::ServiceTier,
+    refuses_limit: bool,
+    first_step: Option<RequestSize>,
+}
+
+impl Wanted {
+    fn nothing(&self) -> bool {
+        !self.head_scope
+            && self.tier.is_standard()
+            && !self.refuses_limit
+            && self.first_step.is_none()
+    }
+}
+
 const PRIOR_OBSERVATION_WAIT: Duration = Duration::from_millis(200);
 
 /// How many of the outbox's oldest observations the relay holds in memory
@@ -1827,6 +1852,13 @@ impl Relay {
             .clone()
     }
 
+    /// Whether the router said that it prices a placement by the size of the run's request.
+    pub(crate) fn prices_requests(&self) -> bool {
+        self.cause_part()
+            .and_then(|module| self.provider.cached_capabilities(&module))
+            .is_some_and(|listed| listed.contains(ACCOUNT_FIRST_STEP))
+    }
+
     pub(crate) fn unanswered_cause_part(&self, session: &str, run: &str) -> Option<String> {
         self.account_events
             .lock()
@@ -2923,24 +2955,21 @@ impl Relay {
         head_scope: bool,
         requested_tier: cortexkit_role_llm_runner::service_tier::ServiceTier,
         refuses_limit: bool,
+        first_step: Option<RequestSize>,
         deadline: tokio::time::Instant,
     ) -> Option<Extras> {
-        if !head_scope && requested_tier.is_standard() && !refuses_limit {
+        let wanted = Wanted {
+            head_scope,
+            tier: requested_tier,
+            refuses_limit,
+            first_step,
+        };
+        if wanted.nothing() {
             return Some(Extras::default());
         }
         let bound = deadline.min(tokio::time::Instant::now() + WARM_HINT_WAIT);
         match tokio::time::timeout_at(bound, self.provider.target()).await {
-            Ok(Ok((module, listed))) => {
-                self.extras(
-                    &module,
-                    listed,
-                    head_scope,
-                    requested_tier,
-                    refuses_limit,
-                    bound,
-                )
-                .await
-            }
+            Ok(Ok((module, listed))) => self.extras(&module, listed, wanted, bound).await,
             _ => (!refuses_limit).then(Extras::default),
         }
     }
@@ -2949,15 +2978,13 @@ impl Relay {
         &self,
         module: &str,
         mut listed: Option<BTreeSet<String>>,
-        head_scope: bool,
-        requested_tier: cortexkit_role_llm_runner::service_tier::ServiceTier,
-        refuses_limit: bool,
+        wanted: Wanted,
         bound: tokio::time::Instant,
     ) -> Option<Extras> {
-        if !head_scope && requested_tier.is_standard() && !refuses_limit {
+        if wanted.nothing() {
             return Some(Extras::default());
         }
-        if refuses_limit {
+        if wanted.refuses_limit {
             listed = tokio::time::timeout_at(bound, self.provider.card_capabilities(module))
                 .await
                 .ok()
@@ -2970,14 +2997,16 @@ impl Relay {
         }
         // A missing hint is harmless, but omitting the card policy could open an
         // approval. Only an actual declaration can identify an older router.
-        if refuses_limit && listed.is_none() {
+        if wanted.refuses_limit && listed.is_none() {
             return None;
         }
         let lists = |name: &str| listed.as_ref().is_some_and(|names| names.contains(name));
         Some(Extras {
-            head_turn: head_scope && lists(cortexkit_role_routing::capabilities::ACCOUNT_HEAD_TURN),
-            service_tier: !requested_tier.is_standard() && lists("service_tier"),
-            no_card: refuses_limit && lists(crate::runner::spend_limit::ACCOUNT_FOR_CARD),
+            head_turn: wanted.head_scope
+                && lists(cortexkit_role_routing::capabilities::ACCOUNT_HEAD_TURN),
+            service_tier: !wanted.tier.is_standard() && lists("service_tier"),
+            no_card: wanted.refuses_limit && lists(crate::runner::spend_limit::ACCOUNT_FOR_CARD),
+            first_step: wanted.first_step.filter(|_| lists(ACCOUNT_FIRST_STEP)),
         })
     }
 
@@ -3056,16 +3085,15 @@ impl Relay {
                 None if recorded.is_some() => Extras::default(),
                 None => {
                     let bound = deadline.min(tokio::time::Instant::now() + WARM_HINT_WAIT);
-                    self.extras(
-                        &module,
-                        capabilities,
+                    let wanted = Wanted {
                         head_scope,
-                        requested_tier,
+                        tier: requested_tier,
                         refuses_limit,
-                        bound,
-                    )
-                    .await
-                    .ok_or(AccountForError::Unavailable)?
+                        first_step: None,
+                    };
+                    self.extras(&module, capabilities, wanted, bound)
+                        .await
+                        .ok_or(AccountForError::Unavailable)?
                 }
             };
             if extras.head_turn {
@@ -3077,6 +3105,9 @@ impl Relay {
             if extras.service_tier {
                 params["service_tier"] = json!(requested_tier);
                 tier_sent = true;
+            }
+            if let Some(size) = extras.first_step {
+                size.name(&mut params, run);
             }
             // How long routing may hold this conversation on a blocked account. The auth
             // plugin computes it (its own wait setting, capped by when the account's
