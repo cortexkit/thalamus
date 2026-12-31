@@ -277,3 +277,15 @@ impl Opened {
         }).await;
     }
 }
+
+/// The answer of a read that ran away from the async tasks. A stop of the module cancels one
+/// that hasn't begun, which is `cancelled` and no fault.
+fn finished<T, E>(
+    joined: Result<Result<T, E>, tokio::task::JoinError>,
+    cancelled: impl FnOnce(String) -> E,
+) -> Result<T, E> {
+    joined.unwrap_or_else(|error| match error.try_into_panic() {
+        Ok(panic) => std::panic::resume_unwind(panic),
+        Err(error) => Err(cancelled(error.to_string())),
+    })
+}

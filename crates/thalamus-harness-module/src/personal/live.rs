@@ -86,9 +86,13 @@ pub(super) async fn blocking<T: Send + 'static>(
     read: impl FnOnce(&OpenCodeChat) -> Result<T, Error> + Send + 'static,
 ) -> Result<T, Error> {
     let chat = chat.clone();
-    tokio::task::spawn_blocking(move || read(&chat))
-        .await
-        .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))
+    super::finished(
+        tokio::task::spawn_blocking(move || read(&chat)).await,
+        |detail| Error {
+            code: "module_stopping",
+            detail,
+        },
+    )
 }
 
 impl Live {
