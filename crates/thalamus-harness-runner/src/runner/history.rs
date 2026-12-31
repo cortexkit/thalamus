@@ -1215,14 +1215,17 @@ impl Runner {
                     display && store::entry_codec::pi_delivery::empty_abort(&message["message"]);
                 let filler = display
                     && session.harness == super::host::CLAUDE_CODE
-                    && store::entry_codec::anthropic::filler_answer(&message["message"]);
+                    && store::entry_codec::anthropic::reads_as_filler(&message["message"]);
                 let message: ReadMessage = serde_json::from_value(message)
                     .map_err(|_| Refusal::transient("history entry unavailable"))?;
                 if message.ordinal >= to {
                     return Ok((out, blocked));
                 }
                 next = message.ordinal + 1;
-                if filler {
+                // A model can say the same words. Only Claude Code's own rows name no real model.
+                if filler
+                    && self.claude_display_facts(reference, &message.mid)?.model == "<synthetic>"
+                {
                     continue;
                 }
                 if submit_abort {
