@@ -145,5 +145,21 @@ async fn the_published_samples_are_what_a_retry_on_another_model_looks_like() {
     f.observe(&reference()).await;
     record.look(&f, "11-choice-changed", "next").await;
 
+    // Later versions declare more. What the published one lists must stay in it.
+    let name = "01-describe.json";
+    if std::env::var_os("THALAMUS_SELECTED_TURN_SAMPLES").is_none() {
+        let published = std::fs::read_to_string(format!("{VECTORS}/{name}")).unwrap();
+        let listed = |sample: &str| -> Vec<Value> {
+            let sample: Value = serde_json::from_str(sample).unwrap();
+            sample["reply"]["capabilities"].as_array().unwrap().clone()
+        };
+        let now = listed(&record.samples[name]);
+        let missing: Vec<_> = listed(&published)
+            .into_iter()
+            .filter(|capability| !now.contains(capability))
+            .collect();
+        assert!(missing.is_empty(), "{missing:?}");
+        record.samples.insert(name.into(), published);
+    }
     super::super::check_samples(VECTORS, "THALAMUS_SELECTED_TURN_SAMPLES", record.samples);
 }
