@@ -390,9 +390,15 @@ fn ineligible_defaults_do_not_fall_back_or_disable_another_harness() {
         ("platform", DefaultRefusal::UnsupportedPlatform),
     ] {
         let mut value = json_fixture();
-        let cc = &mut value["harnesses"]["claude-code"]["versions"][0];
+        let versions = &mut value["harnesses"]["claude-code"]["versions"];
+        if omit == "level" {
+            for version in versions.as_array_mut().unwrap() {
+                version["min_level"] = json!(9_007_199_254_740_991_u64);
+            }
+        }
+        let cc = &mut versions[0];
         match omit {
-            "level" => cc["min_level"] = json!(9_007_199_254_740_991_u64),
+            "level" => {}
             "artifacts" => {
                 cc.as_object_mut().unwrap().remove("artifacts");
             }
