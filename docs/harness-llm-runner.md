@@ -617,6 +617,10 @@ Reader samples: [`thalamus-tag-read-history-v1`](../crates/thalamus-harness-modu
   reply, and an identical start sent while the first is still under way waits for it
   and replays its reply too: starts and sends of one session are taken one at a time.
   Claude Code heads start the same way. Listed Pi heads do not (their Pi attaches itself).
+  Both operations take the applied plan or, while an accepted change still waits, that change's
+  plan, and answer with the identity of the plan in the request; the change goes on waiting. Any
+  other plan is `plan_drift`, with one exception: while the head's program is at rest, as after an
+  archive, `harness.host_start` checks another plan like a refresh and accepts it as a change.
   An imported Pi head follows the [imported-head flow](module-surface.md#importing-a-chat):
   prefrontal calls `harness.host_start` after saving its view.
 - **Refused starts.** A refused start records nothing. When the refusal comes after the

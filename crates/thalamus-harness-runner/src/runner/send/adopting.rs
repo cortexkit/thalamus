@@ -11,7 +11,8 @@ impl Runner {
     /// `session.adopt` then confirms the same plan. An exact repeat replays the first
     /// reply; the same `send_id` with another request is refused `send_id_reuse`; a new
     /// `send_id` after the head started answers `plan_drift` unless its plan is the one
-    /// already applied.
+    /// already applied, or a change to it that was accepted and still waits. While the head's
+    /// program is at rest, another plan becomes such a change.
     pub(in crate::runner) async fn host_start(
         &self,
         binding: &Binding,
@@ -91,26 +92,44 @@ impl Runner {
             if !record.owner.admits(binding) {
                 return Err(Refusal::not_owner(Some(&record.owner)));
             }
+            let in_force = record.check_plan(&sent, "the head already started with another plan");
+            // A chat whose program is at rest, as after an archive, can come back with another
+            // plan: the owner composes it from the tools that this computer has now.
+            let at_rest = record.parked
+                || record.host.is_none()
+                || self.store.read(&session_ref, |tx| {
+                    crate::agent_data::receive::reopen_adoption(tx.tx, &session_ref, binding)
+                })?;
             let earlier: Option<Started> = self.store.read(&session_ref, |tx| tx.adopt(&key))?;
-            if let Some(earlier) = earlier {
-                return if earlier.request == request {
-                    Ok(earlier.reply)
-                } else {
-                    Err(Refusal::new(
+            match earlier {
+                Some(earlier) if earlier.request != request => {
+                    return Err(Refusal::new(
                         errors::SEND_ID_REUSE,
                         "send_id was used to start this head with another request",
                         Some(json!({"field": "plan"})),
-                    ))
-                };
+                    ));
+                }
+                // The plan of an earlier start can have been replaced since.
+                Some(earlier) if in_force.is_ok() || !at_rest => return Ok(earlier.reply),
+                _ => {}
             }
-            check_drift(record.plan_identity.as_deref(), &sent).map_err(|detail| {
-                Refusal::new(
-                    errors::PLAN_DRIFT,
-                    "the head already started with another plan",
-                    Some(json!(detail)),
-                )
-            })?;
-            return Ok(json!({"started": true, "applied_plan_digest": sent}));
+            let reply = json!({"started": true, "applied_plan_digest": sent});
+            if in_force.is_err() && at_rest {
+                let generation = record.baseline.accepted_generation.saturating_add(1);
+                drop(guard);
+                let change = json!({"plan": plan, "generation": generation,
+                    "policy": cortexkit_role_llm_runner::rungs::IMMEDIATELY});
+                Box::pin(self.refresh(binding, &change)).await?;
+                let started = Started {
+                    request,
+                    reply: reply.clone(),
+                };
+                self.store
+                    .write(&session_ref, |tx| tx.put_adopt(&key, &started))?;
+                return Ok(reply);
+            }
+            in_force?;
+            return Ok(reply);
         }
         self.check_program(&session_ref, &mut guard, binding.harness(), None)
             .await?;
@@ -209,6 +228,14 @@ impl Runner {
         let earlier: Option<Adoption> = self
             .store
             .read(&session_ref, |tx| tx.adopt(&request.send_id))?;
+        let sent = plan::identity(&request.plan)?;
+        // Versions up to 0.1.6 confirmed a reopened chat's applied plan to an owner that had named
+        // another one. The owner takes that for a failure and repeats the same request, so such
+        // an answer is not given again.
+        let earlier = earlier.filter(|earlier| {
+            request.reused_field(&earlier.request).is_some()
+                || earlier.reply.applied_plan_digest == sent
+        });
         if let Some(earlier) = earlier {
             return match request.reused_field(&earlier.request) {
                 None => Ok(serde_json::to_value(earlier.reply).expect("adopt reply is JSON")),
@@ -219,25 +246,22 @@ impl Runner {
                 )),
             };
         }
-        let sent = plan::identity(&request.plan)?;
         let applied = record.as_ref().and_then(|r| r.plan_identity.clone());
         let reopened = applied.is_some()
             && self.store.read(&session_ref, |tx| {
                 crate::agent_data::receive::reopen_adoption(tx.tx, &session_ref, binding)
             })?;
-        if !reopened {
-            check_drift(applied.as_deref(), &sent).map_err(|detail| {
-                Refusal::new(
-                    errors::PLAN_DRIFT,
-                    "the plan differs from the one applied at host start",
-                    Some(json!(detail)),
-                )
-            })?;
+        // A change can still wait for its point when a chat is archived, and the owner brings
+        // the chat back with the plan that it was last told was accepted.
+        const DRIFT: &str = "the plan is neither the applied one nor the latest accepted one";
+        match &record {
+            Some(record) => record.check_plan(&sent, DRIFT)?,
+            None => check_plan(None, None, &sent, DRIFT)?,
         }
         let mut record = record.expect("a plan was applied, so the session exists");
         record.check_released()?;
         let before = billing::declared_part(&record);
-        let mut reply = AdoptReply::new(applied.as_deref().unwrap_or(&sent));
+        let mut reply = AdoptReply::new(&sent);
         let catalog = self
             .store
             .read(&session_ref, |tx| tx.entry_catalog(&record.lineage))?;

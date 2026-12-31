@@ -15,10 +15,144 @@ async fn idle_session() -> (Fixture, String) {
     let mut params = send("hello", "first");
     params["plan"] = worker_plan();
     f.call(&owner(), "session.send", params).await.unwrap();
-    f.host.answer(&f.host.only(), "answer");
     let reference = owner().session_ref().unwrap();
+    f.handover_finished(&reference).await;
+    f.observe(&reference).await;
+    f.host.answer(&f.host.only(), "answer");
     f.observe(&reference).await;
     (f, reference)
+}
+
+/// The worker plan with another role, and what its provider then answers.
+fn another_role(f: &Fixture, role: &str) -> Value {
+    f.provider
+        .texts
+        .lock()
+        .unwrap()
+        .insert("prefrontal-core".into(), format!("You are a {role}."));
+    let mut plan = worker_plan();
+    plan["system_text_items"][0]["params"]["role"] = json!(role);
+    plan
+}
+
+/// A chat can be archived while an accepted change waits for its point. Its owner brings it back
+/// with the plan that it was last told was accepted.
+#[tokio::test]
+async fn an_adoption_may_name_the_accepted_plan_that_still_waits() {
+    let (f, reference) = idle_session().await;
+    let applied = worker_plan();
+    let accepted = another_role(&f, "reviewer");
+    f.runner
+        .refresh(
+            &owner(),
+            &json!({"plan": accepted, "generation": 1, "policy": "on_prefix_rebuild"}),
+        )
+        .await
+        .unwrap();
+    let id = |plan: &Value| plan::identity(plan.as_object().unwrap()).unwrap();
+    let waits = || {
+        let session = f.runner.session(&reference).unwrap().unwrap();
+        let pending = session.change.pending.expect("the change still waits");
+        assert_eq!(pending.plan_identity, id(&accepted));
+        assert_eq!(session.plan_identity, Some(id(&applied)));
+    };
+    waits();
+    let adopt = async |plan: &Value| {
+        let params = json!({"send_id": format!("adopt:{}", id(plan)), "plan": plan});
+        f.call(&owner(), "session.adopt", params).await
+    };
+    for plan in [&accepted, &applied] {
+        assert_eq!(
+            adopt(plan).await.unwrap()["applied_plan_digest"],
+            id(plan).as_str()
+        );
+        waits();
+    }
+    let mut other = applied.clone();
+    other["senders"] = json!([{"module": "peer", "idle_start": true}]);
+    let refused = adopt(&other).await.unwrap_err();
+    assert_eq!(refused.code, errors::PLAN_DRIFT);
+    assert_eq!(
+        refused.detail,
+        Some(json!({"frozen": id(&accepted), "sent": id(&other)}))
+    );
+
+    // A start of the chat's program compares the plans in the same way.
+    for (plan, taken) in [(&accepted, true), (&other, false)] {
+        let started = f
+            .call(
+                &owner(),
+                "harness.host_start",
+                json!({"send_id": format!("start:{}", id(plan)), "plan": plan,
+                    "model": {"provider": "anthropic", "model": "claude-opus-5-5"}}),
+            )
+            .await;
+        match started {
+            Ok(reply) if taken => assert_eq!(reply["applied_plan_digest"], id(plan).as_str()),
+            Err(refused) if !taken => assert_eq!(refused.code, errors::PLAN_DRIFT),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    // What versions up to 0.1.6 saved for such an adoption: success under the applied plan.
+    // The owner repeats the request that this failed for, and it is decided anew.
+    let key = format!("adopt:{}", id(&accepted));
+    f.runner
+        .store
+        .write(&reference, |tx| {
+            let mut saved: Value = tx.adopt(&key)?.unwrap();
+            saved["reply"]["applied_plan_digest"] = json!(id(&applied));
+            tx.put_adopt(&key, &saved)
+        })
+        .unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            adopt(&accepted).await.unwrap()["applied_plan_digest"],
+            id(&accepted).as_str()
+        );
+    }
+}
+
+/// A chat comes back from the archive after its tools changed, and its owner starts it with a plan
+/// that it never had.
+#[tokio::test]
+async fn a_start_of_a_chat_at_rest_brings_another_plan() {
+    let (f, reference) = idle_session().await;
+    let id = |plan: &Value| plan::identity(plan.as_object().unwrap()).unwrap();
+    let other = another_role(&f, "reviewer");
+    let start = async || {
+        let params = json!({"send_id": format!("start:{}", id(&other)), "plan": other,
+            "model": {"provider": "anthropic", "model": "claude-opus-5-5"}});
+        f.call(&owner(), "harness.host_start", params).await
+    };
+    let running = start().await.unwrap_err();
+    assert_eq!(running.code, errors::PLAN_DRIFT);
+
+    let now = f.runner.now();
+    let mut session = f.runner.session(&reference).unwrap().unwrap();
+    session.parked = true;
+    f.runner
+        .store
+        .write(&reference, |tx| tx.put_session(&session, now))
+        .unwrap();
+    let started = start().await.unwrap();
+    assert_eq!(started["applied_plan_digest"], id(&other).as_str());
+    assert_eq!(start().await.unwrap(), started, "a repeat gets its answer");
+    let kept = f.runner.session(&reference).unwrap().unwrap();
+    assert_eq!(kept.baseline.accepted_generation, 1);
+    assert_eq!(kept.change.pending.unwrap().plan_identity, id(&other));
+
+    let adopt = json!({"send_id": format!("adopt:{}", id(&other)), "plan": other});
+    let adopted = f.call(&owner(), "session.adopt", adopt).await.unwrap();
+    assert_eq!(adopted["applied_plan_digest"], id(&other).as_str());
+    let mut next = send("go on", "next");
+    next["plan"] = other.clone();
+    f.call(&owner(), "session.send", next).await.unwrap();
+    f.handover_finished(&reference).await;
+    f.observe(&reference).await;
+    let running = f.runner.session(&reference).unwrap().unwrap();
+    assert_eq!(running.plan_identity, Some(id(&other)));
+    assert!(running.change.pending.is_none());
 }
 
 #[tokio::test]
