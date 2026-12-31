@@ -583,9 +583,9 @@ function renderOwn(messages: readonly AgentMessage[], manager: EntryReader, ride
   return withRides(stripped, items, contextOwners(stripped, items, manager));
 }
 
-// `plan` for `rows`, which are `all` its rows without what no request carries. The module
-// can name such an entry as the newest one: it had stored the failed reply of a stopped step
-// before the step went out again. The plan then ends at the newest entry before it.
+// `plan` for `rows`, which are `all` its rows without what no request carries. When a turn goes
+// on after a wait or a restart, the module reads Pi's file up to the hidden message that starts
+// it, so the plan names that one as the newest entry. It then ends at the newest entry before it.
 export function planOfKept(plan: HostPlan, all: readonly Row[], rows: readonly Row[]): HostPlan {
   if (rows === all || plan.through == null || rows.some((row) => row.id === plan.through)) return plan;
   const kept = new Set(rows.map((row) => row.id));

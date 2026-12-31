@@ -367,9 +367,9 @@ test("what a restart left behind reaches no request, planned or Pi's own", async
   assert.deepEqual(planned.map((m: Observed) => m.role), ["user"]);
 });
 
-// A step stopped at a spending limit or by a plan's limit goes out again later. Its failed
-// reply has no parts, so the plan lists no item for it, but names it as the newest entry.
-// Every such chat then lost its turn with `plan_stale` when a person had said yes.
+// A step stopped at a spending limit goes out again once a person says yes. The plan then names
+// the hidden message that starts it, or the failed reply before that, as the newest entry, with
+// no item of its own. Every such turn in a chat with a view ended with `plan_stale`.
 test("a plan whose newest entry is left out ends at the one before it", async () => {
   const entries: TestEntry[] = [
     message("u", null, "user", "go"),
@@ -387,6 +387,8 @@ test("a plan whose newest entry is left out ends at the one before it", async ()
   };
   const stopped = await render("r", entries.slice(0, 3));
   assert.deepEqual(await render("failed", entries, { excluded_message_ids: ["failed"] }), stopped);
+  assert.deepEqual(await render("t", entries, { excluded_message_ids: ["failed", "t"] }), stopped);
+  assert.deepEqual(await render("t", entries.toSpliced(3, 1, { ...entries[4]!, parentId: "r" }).slice(0, 4)), stopped);
   // An entry that Pi doesn't hold at all is refused as before.
   await assert.rejects(render("gone", entries, { excluded_message_ids: ["gone"] }), { code: "plan_stale" });
 });
