@@ -95,6 +95,9 @@ export function createLink({ dial, asked, attach, chat, say = () => {}, now = ()
   const said = new Set<string>();
   // The chats that this window uses, the last one at the end.
   const used = new Set<string>();
+  // The chats that this process has opened. At the first opening the module asks every part of
+  // CortexKit again for the chat's tools and texts, because this process takes them up anew.
+  const known = new Set<string>();
   let stopped = false, unclear = false, returning = false;
 
   function tellPerson(error: Error) {
@@ -176,7 +179,8 @@ export function createLink({ dial, asked, attach, chat, say = () => {}, now = ()
   function introduce(current: Line, session: string): Promise<unknown> {
     let opened = current.chats.get(session);
     if (opened === undefined) {
-      opened = (async () => current.route.request("personal.open", { session_id: session, ...(await chat(session) as object) }, INTRODUCE_MS))().catch((error) => {
+      opened = (async () => current.route.request("personal.open", { session_id: session, ...(await chat(session) as object), ...(known.has(session) ? {} : { first: true }) }, INTRODUCE_MS))()
+        .then((answer) => { known.add(session); return answer; }).catch((error) => {
         current.chats.delete(session);
         const marked = before(error);
         if (codeOf(marked) === CHAT_REFUSED) {

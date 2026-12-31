@@ -59,16 +59,18 @@ test("a route is introduced once, and each chat once on it", async () => {
   await rows(link, "a");
   assert.deepEqual(methods().toSorted(), ["1:personal.attach", "1:personal.exchange", "1:personal.exchange", "1:personal.exchange", "1:personal.exchange", "1:personal.open", "1:personal.open"]);
   assert.deepEqual(sent[0], { route: 1, method: "personal.attach", params: { app: "opencode2" } });
-  assert.deepEqual(sent.find(({ method }) => method === "personal.open")?.params, { session_id: "a", folder: "/work/a" });
+  assert.deepEqual(sent.find(({ method }) => method === "personal.open")?.params, { session_id: "a", folder: "/work/a", first: true });
   assert.deepEqual(sent.findLast(({ method }) => method === "personal.exchange")?.params, { path: "/own/marker", body: step("a") });
 });
 
 test("a new route after a restart of CortexKit gets the introduction and the chat again", async () => {
-  const { link, routes, methods } = module();
+  const { link, sent, routes, methods } = module();
   await rows(link, "a");
   routes[0]!.close();
   await rows(link, "a");
   assert.deepEqual(methods(), ["1:personal.attach", "1:personal.open", "1:personal.exchange", "2:personal.attach", "2:personal.open", "2:personal.exchange"]);
+  // The app keeps its tools over the restart, so the chat keeps its own, too.
+  assert.deepEqual(sent.filter(({ method }) => method === "personal.open").map(({ params }) => (params as { first?: boolean }).first), [true, undefined]);
 });
 
 const settled = async (done: () => boolean) => {

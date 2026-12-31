@@ -100,6 +100,7 @@ async fn personal_tool_recovery_and_cancel_reuse_the_providers_persisted_name() 
             scope: scope.clone(),
             plan: json!({"tool_items":[],"system_text_items":[]}),
             provider_order: &[],
+            renew: false,
         })
         .await
         .unwrap();

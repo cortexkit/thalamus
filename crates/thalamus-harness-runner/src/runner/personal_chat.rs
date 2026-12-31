@@ -40,6 +40,9 @@ pub struct PersonalChat<'a> {
     pub scope: SessionScope,
     pub plan: Value,
     pub provider_order: &'a [String],
+    /// Whether the app was started since it had the chat open. Then it takes up the tools anew,
+    /// so what a part changed since can take effect here, too.
+    pub renew: bool,
 }
 
 pub struct PersonalAdmission {
@@ -88,7 +91,7 @@ impl Runner {
         plan["system_text_items"] = json!([]);
         let bind = personal_bind(harness, &scope.scope_ref, &scope.scope_ref);
         catalogs
-            .fill(&plan, providers, provider, &bind, scope)
+            .fill(&plan, providers, provider, &bind, scope, true)
             .await;
         let missing = catalogs.left_out().into_iter().map(str::to_owned).collect();
         let frozen = catalogs.freeze(&mut plan, providers);
@@ -208,10 +211,18 @@ impl Runner {
         let fetched = if let Some(provider) = self
             .plans
             .as_ref()
-            .filter(|_| first || !catalogs.complete())
+            .filter(|_| first || chat.renew || !catalogs.complete())
         {
+            let known = !chat.renew;
             catalogs
-                .fill(&plan, chat.provider_order, provider, &bind, &chat.scope)
+                .fill(
+                    &plan,
+                    chat.provider_order,
+                    provider,
+                    &bind,
+                    &chat.scope,
+                    known,
+                )
                 .await
         } else {
             false
