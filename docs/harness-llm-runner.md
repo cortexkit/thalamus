@@ -2081,14 +2081,18 @@ advertises `account_warm_credential`. Routing alone decides whether it matters.
 When routing advertises `account_first_step`, the question also says how large the run's
 next model request is (`request_input_tokens`): what the provider measured for the chat's last
 request plus the run's new messages, or the plan's text, its tools and those messages in a chat
-without an answer. `expected_cache_read_tokens` says how much of it the provider still has in its
+without an answer. A chat that changed its program, or was imported or restored, has no measured
+request here at first: then its history counts by the bytes that the next request will hold of it,
+four to a token. `expected_cache_read_tokens` says how much of it the provider still has in its
 cache, and stays out when nothing told the runner how long that lasts. `run_id` names the run.
 Routing prices the placement by them, also for a model that a running turn changes to. A
 question that is repeated keeps its numbers. Side questions carry none of the three.
 A placement that answers with `first_step_nanos` covers the run's first request, so the budget
 owner isn't asked about it again. There are two exceptions:
 - Messages have more than doubled the request since. It is checked like a later step, for the
-  added input alone, because the hold already reserves the placement's price.
+  added input alone, because the hold already reserves the placement's price. When the added input
+  can't be priced in time, it is asked about as of unknown price. An approval that answers a
+  repeated question keeps the size that was priced, too.
 - The request goes to another sign-in after a failed attempt, on the same hold. It is checked for
   all its input, because the price was made for the first sign-in.
 Capabilities are learned by a background `role.describe` on the existing routing

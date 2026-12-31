@@ -124,6 +124,8 @@ pub struct Recovery {
     /// The pending sessions that can't go on before one of those is there. They take up no
     /// place of a pass meanwhile, so the sessions of every other host go ahead of them.
     awaits_start: BTreeSet<String>,
+    /// Those of them that somebody waits for. They go first once the start is over.
+    asked_for: Vec<String>,
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -359,6 +361,8 @@ impl Runner {
         state.starting.retain(|starting| starting != host);
         // A session of another host that still starts puts itself back.
         state.awaits_start.clear();
+        let asked_for = std::mem::take(&mut state.asked_for);
+        state.priority.extend(asked_for);
         drop(state);
         self.recovery_changed.notify_waiters();
         self.recovery_priority.notify_one();
@@ -979,6 +983,9 @@ impl Runner {
             })
         })
         .flatten();
+        if starting.is_none() {
+            self.note_start_hold(session_ref, &session, &runs, &sends, state);
+        }
         // A host that stages steers takes the steers reserved for that run before the
         // owner's input starts it. A host that takes steers as deliveries runs a steer
         // handed to an idle session as a turn of its own, and parks the owner's input behind

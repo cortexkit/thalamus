@@ -89,24 +89,26 @@ impl Runner {
                 let Some(session_ref) = next else {
                     break;
                 };
-                {
+                let asked_for = {
                     let mut state = self.recovery.lock().unwrap_or_else(|p| p.into_inner());
                     let Recovery {
                         priority, pending, ..
                     } = &mut *state;
+                    let asked_for = priority.contains(&session_ref);
                     priority.retain(|key| key != &session_ref && pending.contains(key));
                     state.active.insert(session_ref.clone());
-                }
+                    asked_for
+                };
                 tried = true;
                 jobs.push(async move {
                     let result = self.recover_session(&session_ref).await;
-                    (session_ref, result)
+                    (session_ref, asked_for, result)
                 });
             }
             if jobs.is_empty() && queue_deadline.is_none() {
                 break;
             }
-            let (session_ref, result) = tokio::select! {
+            let (session_ref, asked_for, result) = tokio::select! {
                 result = jobs.next(), if !jobs.is_empty() => result.expect("recovery jobs checked nonempty"),
                 _ = self.recovery_priority.notified() => continue,
                 _ = queues_changed => continue,
@@ -120,6 +122,15 @@ impl Runner {
             if let Err(error) = result {
                 if failed_for(&error, HOST_STARTING) {
                     // It stays pending without a retry of its own: `host_started` makes it due.
+                    if asked_for {
+                        let mut state = self.recovery.lock().unwrap_or_else(|p| p.into_inner());
+                        // The start can be over already.
+                        if state.awaits_start.contains(&session_ref) {
+                            state.asked_for.push(session_ref);
+                        } else {
+                            state.priority.push_back(session_ref);
+                        }
+                    }
                     continue;
                 }
                 self.defer_recovery(&session_ref, &error);

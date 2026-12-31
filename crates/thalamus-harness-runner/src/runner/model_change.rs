@@ -702,7 +702,8 @@ impl Runner {
                 if relay.as_ref().is_some_and(|relay| relay.prices_requests()) {
                     let of = (run.run_id.as_str(), run.send_id.as_str());
                     let provider = super::provider_names::fleet_provider(&head.provider);
-                    if let Some(size) = self.request_size(reference, of, provider, &head.model) {
+                    let size = self.request_size(reference, of, provider, &head.model);
+                    if let Some(size) = Box::pin(size).await {
                         size.name(&mut question, &run.run_id);
                     }
                 }

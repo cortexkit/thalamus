@@ -72,7 +72,8 @@ impl Tx<'_> {
         let hold: PlacedHold = serde_json::from_value(hold.clone()).map_err(parse_error)?;
         let scope: Option<SessionScope> =
             serde_json::from_value(run["scope"].clone()).map_err(parse_error)?;
-        self.owe_ended_budget_release(&hold, scope.as_ref(), run_id)
+        let nothing_sent = run["spend_checks"]["unsent_on"] == hold.hold_id;
+        self.owe_last_release(&hold, scope.as_ref(), run_id, nothing_sent)
     }
 
     /// Give back the last hold of a run that is over for good, and say so: an approval that
@@ -84,7 +85,17 @@ impl Tx<'_> {
         scope: Option<&SessionScope>,
         run_id: &str,
     ) -> rusqlite::Result<()> {
-        self.owe_budget_release(hold, scope)?;
+        self.owe_last_release(hold, scope, run_id, false)
+    }
+
+    fn owe_last_release(
+        &self,
+        hold: &PlacedHold,
+        scope: Option<&SessionScope>,
+        run_id: &str,
+        nothing_sent: bool,
+    ) -> rusqlite::Result<()> {
+        self.owe_release(hold, scope, nothing_sent)?;
         self.tx.execute(
             "UPDATE harness_runner_budget_release SET ended_run_id=?2
              WHERE hold_id=?1 AND COALESCE(owner, ?4)=?3",

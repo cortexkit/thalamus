@@ -1860,9 +1860,14 @@ impl Runner {
     ) -> (Option<String>, Option<crate::routing::Extras>) {
         let warm = crate::routing::warm_credential(session, warm_credential);
         // A side question is no step of the run.
-        let first_step = (!fence.side)
-            .then(|| self.request_size(session, (&run.run_id, &run.send_id), provider, model))
-            .flatten();
+        let first_step = if fence.side {
+            None
+        } else {
+            let of = (run.run_id.as_str(), run.send_id.as_str());
+            let size = Box::pin(self.request_size(session, of, provider, model));
+            // A router that isn't told the size prices the step by itself.
+            tokio::time::timeout_at(deadline, size).await.ok().flatten()
+        };
         // Each may wait for the router to say what it takes, so they wait together.
         tokio::join!(
             relay.warm_hint_until(warm, deadline),

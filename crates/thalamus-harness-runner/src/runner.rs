@@ -156,6 +156,7 @@ mod joined_sends;
 pub mod serves;
 mod session_lock;
 pub mod signed_floor;
+mod start_holds;
 mod steer_rows;
 pub mod step_asks;
 pub mod step_events;
@@ -2854,6 +2855,7 @@ pub struct Runner {
     media_backfill_done: std::sync::atomic::AtomicBool,
     recovery_priority: tokio::sync::Notify,
     idle_processes: Mutex<idle_processes::IdleProcesses>,
+    history_sizes: request_size::HistorySizes,
     upload_copies: Mutex<attachments::harness_copy::Copies>,
     relaunch_slots: tokio::sync::Semaphore,
     command_tasks: user_commands::Tasks,
@@ -2957,6 +2959,7 @@ pub struct Runner {
     carry_containment: std::sync::atomic::AtomicBool,
     deferred_drains: Mutex<std::collections::BTreeSet<String>>,
     route_preflights: Mutex<std::collections::BTreeSet<(String, String)>>,
+    start_holds: start_holds::StartHolds,
     /// When the chats that wait for their plan's reset are looked at next.
     plan_looks: plan_wait::Looks,
     /// Whether a send may ask for that wait. Off until the contract names the member: a runner
@@ -3409,6 +3412,7 @@ impl Runner {
             media_backfill_done: Default::default(),
             recovery_priority: tokio::sync::Notify::new(),
             idle_processes: Default::default(),
+            history_sizes: Default::default(),
             upload_copies: Default::default(),
             relaunch_slots: tokio::sync::Semaphore::new(events::RECOVERY_CONCURRENCY),
             command_tasks: user_commands::Tasks::new(weak.clone(), commands_started),
@@ -3472,6 +3476,7 @@ impl Runner {
             carry_containment: std::sync::atomic::AtomicBool::new(false),
             deferred_drains: Mutex::new(std::collections::BTreeSet::new()),
             route_preflights: Mutex::new(std::collections::BTreeSet::new()),
+            start_holds: Default::default(),
             plan_looks: Default::default(),
             plan_waits: Default::default(),
             mid_run_model: Default::default(),

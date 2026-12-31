@@ -148,4 +148,48 @@ mod tests {
             rig.runner.recovery_ready(key).unwrap();
         }
     }
+
+    /// Somebody asks for a chat while its server starts. The chat goes ahead of the others as
+    /// soon as the server is there, although nobody asks again.
+    #[tokio::test]
+    async fn a_chat_asked_for_during_its_hosts_start_goes_first_after_it() {
+        use crate::runner::{held_ends::HeldHost, host};
+        use tokio::time::Instant;
+        let rig = stand_in::fixture_for(host::OPENCODE2);
+        for key in ["background", "requested"] {
+            let session = serde_json::json!({"harness": host::OPENCODE2, "session": key,
+                "project_root": "/synthetic", "lineage": "line", "lineage_no": 1,
+                "owner": {"principal": {"kind": "reserved", "module_id": "prefrontal-core"}},
+                "key": key, "launch": {"session_ref": key, "project_root": "/synthetic",
+                    "open_id": uuid::Uuid::nil()},
+                "baseline": {"items": [], "tool_names": [], "accepted_generation": 0,
+                    "applied_generation": 0, "rungs": {"tools": [], "system_text": []}},
+                "host": {"id": key, "native_id": key,
+                    "host": {"id": host::OPENCODE2, "harness": host::OPENCODE2}},
+                "admission_send_id": "", "last_activity": 10});
+            let store = &rig.runner.store;
+            store.write(key, |tx| tx.put_session(&session, 10)).unwrap();
+        }
+        {
+            let mut state = rig.runner.recovery.lock().unwrap();
+            state.scan = crate::runner::events::RecoveryScan::Complete;
+            state.pending = ["background".into(), "requested".into()].into();
+        }
+        let server = HeldHost::Opencode2;
+        rig.runner.host_starting(server.clone());
+        let runner = rig.runner.clone();
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
+        let asked =
+            tokio::spawn(async move { runner.wait_for_recovery("requested", deadline).await });
+        while rig.runner.recovery.lock().unwrap().priority.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        rig.runner.recover_pending().await.unwrap();
+        assert!(!asked.is_finished());
+        rig.runner.host_started(&server);
+        let state = rig.runner.recovery.lock().unwrap();
+        let next = state.next_candidate(&BTreeSet::new(), None, Instant::now());
+        asked.abort();
+        assert_eq!(next, Some(("requested".into(), true)));
+    }
 }

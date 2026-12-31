@@ -2,6 +2,7 @@
 //! about that request again only when messages that came afterwards more than double it.
 use super::*;
 use crate::routing::PricedRequest;
+use cortexkit_role_budget::BUDGET_UNPRICED_EXTEND_CAPABILITY;
 use cortexkit_role_routing::capabilities::ACCOUNT_FIRST_STEP;
 
 const PRICED: u64 = 1_000;
@@ -125,4 +126,85 @@ async fn a_router_that_priced_no_first_request_leaves_the_first_step_unasked() {
     join(&rig, tokens + 10_000).await;
     assert_eq!(rig.main("one").await["choice"]["credential_id"], "key-a");
     assert!(rig.calls("budget.verdict").is_empty());
+}
+
+/// Nobody can say what the added part costs. The hold was still made for less than half of it.
+#[tokio::test(start_paused = true)]
+async fn an_outgrown_first_request_is_asked_about_also_when_no_price_comes_in_time() {
+    let (rig, tokens) = priced_first_step(Some(PRICED)).await;
+    join(&rig, tokens + 1).await;
+    rig.fake
+        .budget_lists
+        .lock()
+        .unwrap()
+        .insert(BUDGET_UNPRICED_EXTEND_CAPABILITY.into());
+    let (entered, pricing_started) = oneshot::channel();
+    let (_release, stalled) = oneshot::channel();
+    *rig.pricing.stall_next_get.lock().unwrap() = Some((entered, stalled));
+    *rig.fake.verdict_reply.lock().unwrap() = Ok(pending());
+    let reply = rig.main("one").await;
+    pricing_started.await.unwrap();
+    assert_eq!(reply["refused"]["routing_code"], "spend_limit", "{reply}");
+    let [question] = rig.calls("budget.verdict").try_into().unwrap();
+    assert!(question.get("est_cost_nanos").is_none(), "{question}");
+    // The same request again asks the same.
+    assert_eq!(
+        rig.main("one").await["refused"]["routing_code"],
+        "spend_limit"
+    );
+}
+
+/// The person approves the price of the request that the card was opened for.
+#[tokio::test(start_paused = true)]
+async fn a_hold_from_an_approved_card_keeps_the_size_that_was_priced() {
+    let rig = Rig::start_on(stand_in::owner(), false, false, |fake| {
+        *fake.capabilities.lock().unwrap() = Some([ACCOUNT_FIRST_STEP.into()].into());
+        *fake.answer.lock().unwrap() = Err(json!({
+            "code": "spend_limit_reached",
+            "detail": {"limit": pending()["limit"], "card_id": "card-a"}
+        }));
+    })
+    .await;
+    let refused = rig.main("original").await;
+    assert_eq!(refused["refused"]["routing_code"], "spend_limit");
+    let sent = rig.fake.account_requests()[0].clone();
+    let tokens = sent["request_input_tokens"].as_u64().unwrap();
+    select(&rig.fake, "a", Some("hold-a"));
+    rig.fake.answer.lock().unwrap().as_mut().unwrap()["budget_hold"]["first_step_nanos"] =
+        json!(PRICED);
+    rig.f.clock.fetch_add(30_000, SeqCst);
+    rig.f.runner.schedule_spend_reask(&rig.session).unwrap();
+    super::resume::settle(&rig, || !rig.stored().is_spend_paused()).await;
+    assert_eq!(rig.fake.account_requests(), [sent.clone(), sent]);
+    let priced = PricedRequest {
+        tokens,
+        nanos: PRICED,
+    };
+    assert_eq!(rig.stored().budget_hold.unwrap().first_step, Some(priced));
+}
+
+/// The person stops the message at its first card, so its hold is given back as unused. After
+/// a yes the request may have gone out.
+#[tokio::test(start_paused = true)]
+async fn a_hold_whose_first_request_never_passed_is_given_back_as_unused() {
+    for passes in [false, true] {
+        let (rig, tokens) = priced_first_step(Some(PRICED)).await;
+        join(&rig, tokens + 1).await;
+        if !passes {
+            *rig.fake.verdict_reply.lock().unwrap() = Ok(pending());
+        }
+        let reply = rig.main("one").await;
+        assert_eq!(reply["choice"].is_null(), !passes, "{reply}");
+        let stop = json!({"run_id": rig.run});
+        rig.f.call(&rig.owner, "run.cancel", stop).await.unwrap();
+        if passes {
+            rig.f.host.stop_turn(&rig.f.host.only());
+            rig.f.observe(&rig.session).await;
+        }
+        let owed = rig.f.runner.store.next_budget_release().unwrap().unwrap();
+        assert_eq!(
+            (owed.hold_id.as_str(), owed.nothing_sent),
+            ("hold-a", !passes)
+        );
+    }
 }
