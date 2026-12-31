@@ -536,7 +536,7 @@ impl Runner {
                 Some(unsettled) => ReaskSchedule::unsettled(self, now, unsettled),
                 None => ReaskSchedule::unchecked(self, now, tx.session_ref),
             },
-            _ => ReaskSchedule::new(self, now),
+            _ => ReaskSchedule::of_limit(self, now, pause.as_ref()),
         };
         let mut restart = super::restart::Restart::for_spend(tx, run, now, pause)?;
         restart.reask = Some(Box::new(schedule));

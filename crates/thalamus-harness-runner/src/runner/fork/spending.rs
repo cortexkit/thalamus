@@ -1,7 +1,7 @@
 use super::*;
 use crate::management::SessionScope;
 use crate::routing::{BudgetAnswer, PlacedHold, VERDICT_WAIT};
-use crate::runner::{spend_check, spend_wait, store::HeldStepUsage};
+use crate::runner::{spend_check, spend_holds::unknown_hold_end, spend_wait, store::HeldStepUsage};
 use cortexkit_role_budget::{
     Kind, SpendLimitReached, Verdict, VerdictRequest, SPEND_LIMIT_REACHED,
 };
@@ -227,14 +227,14 @@ impl Runner {
             if let BudgetAnswer::Verdict(
                 Verdict::Allow {
                     hold_id: Some(hold_id),
-                    hold_expires_at_ms: Some(expires_at_ms),
+                    hold_expires_at_ms,
                 },
                 owner,
             ) = answer
             {
                 let hold = PlacedHold {
                     hold_id,
-                    expires_at_ms,
+                    expires_at_ms: hold_expires_at_ms.unwrap_or_else(unknown_hold_end),
                     admission_id: admitted.admission_id.clone(),
                     owner: Some(owner),
                     first_step: None,

@@ -146,6 +146,17 @@ async fn a_limit_set_in_the_middle_of_a_run_holds_from_its_next_step() {
     assert_samples(&calls[1..]);
 }
 
+/// The owner doesn't have to say how long it keeps a hold. The run takes it all the same.
+#[tokio::test(start_paused = true)]
+async fn a_hold_whose_owner_names_no_end_is_taken() {
+    let rig = paid(stand_in::owner()).await;
+    answers(&rig, json!({"decision":"allow","hold_id":"hold-open"}));
+    assert_eq!(rig.main("one").await["choice"]["credential_id"], "key-a");
+    let hold = rig.stored().budget_hold.expect("the run took the hold");
+    assert_eq!(hold.hold_id, "hold-open");
+    assert!(hold.expires_at_ms > crate::now().0);
+}
+
 /// The three questions of a run that gets its hold in the middle, as Astrocyte reads them:
 /// `test-vectors/thalamus-budget-bodies-v2`.
 fn assert_samples(calls: &[Value]) {

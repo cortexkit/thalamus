@@ -101,7 +101,8 @@ async fn one_start(
     let (listener, mut task, control, key, daemon_id, version) = start_control(root).await;
     let mut sdk = tokio::task::JoinSet::new();
     let vault = crate::module_secrets::test_daemon::State::default();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    // GitHub's Windows computers on Arm can stand still for over ten seconds.
+    tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             let changed = probe.changed.notified();
             if probe.consumers.lock().unwrap().iter().any(|(name, _)| *name == "pi") {
@@ -133,7 +134,7 @@ async fn one_start(
     );
     drop(control);
     drop(listener);
-    tokio::time::timeout(Duration::from_secs(10), task)
+    tokio::time::timeout(Duration::from_secs(60), task)
         .await
         .expect("the module did not finish after control EOF")
         .unwrap()

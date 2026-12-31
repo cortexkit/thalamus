@@ -7,6 +7,7 @@
 
 use super::*;
 use crate::routing::PlacedHold;
+use crate::runner::spend_holds::unknown_hold_end;
 
 impl Runner {
     /// Find out whether a limit applies to the run by now. Answers the revision to check the
@@ -73,13 +74,13 @@ impl Runner {
             BudgetAnswer::Verdict(
                 Verdict::Allow {
                     hold_id: Some(hold_id),
-                    hold_expires_at_ms: Some(expires_at_ms),
+                    hold_expires_at_ms,
                 },
                 owner,
             ) => {
                 let hold = PlacedHold {
                     hold_id,
-                    expires_at_ms,
+                    expires_at_ms: hold_expires_at_ms.unwrap_or_else(unknown_hold_end),
                     admission_id,
                     owner: Some(owner),
                     first_step: None,

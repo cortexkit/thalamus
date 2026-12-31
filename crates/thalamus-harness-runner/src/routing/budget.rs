@@ -1,6 +1,6 @@
 use super::*;
 use crate::runner::run_params::ModelLimits;
-use crate::runner::spend_check::Question;
+use crate::runner::{spend_check::Question, spend_holds::unknown_hold_end};
 use cortexkit_role_budget::{
     self as wire, Kind, ReleaseReply, ReleaseRequest, ReplyDecodeError, Verdict, VerdictRequest,
     WithdrawReply, WithdrawRequest, BUDGET_RUN_APPROVAL_CAPABILITY, BUDGET_UNPRICED_CAPABILITY,
@@ -224,7 +224,7 @@ async fn ask_for_run(
                         .as_ref()
                         .ok()
                         .and_then(|body| body["hold_expires_at_ms"].as_u64())
-                        .unwrap_or_else(|| crate::now().0.saturating_add(24 * 60 * 60 * 1000)),
+                        .unwrap_or_else(unknown_hold_end),
                     admission_id: request.clone(),
                     owner: Some(late.owner.clone()),
                     first_step: None,
@@ -566,12 +566,12 @@ impl Relay {
             BudgetAnswer::Verdict(
                 Verdict::Allow {
                     hold_id: Some(hold_id),
-                    hold_expires_at_ms: Some(expires_at_ms),
+                    hold_expires_at_ms,
                 },
                 owner,
             ) => Placement::Kept(PlacedHold {
                 hold_id,
-                expires_at_ms,
+                expires_at_ms: hold_expires_at_ms.unwrap_or_else(unknown_hold_end),
                 admission_id: admission_id.to_owned(),
                 owner: Some(owner),
                 first_step: None,

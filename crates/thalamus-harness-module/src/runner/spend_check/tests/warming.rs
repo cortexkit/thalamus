@@ -104,6 +104,10 @@ async fn a_used_up_limit_refuses_a_warm_and_silence_is_told_apart() {
     }
     *rig.fake.verdict_reply.lock().unwrap() = Ok(json!({"decision":"allow"}));
     assert_eq!(ask(&rig, "apikey", Some(40_000)).await, WarmSpend::Go(None));
+    // Its owner doesn't have to say how long it keeps a hold.
+    *rig.fake.verdict_reply.lock().unwrap() = Ok(json!({"decision":"allow","hold_id":"open"}));
+    let open = ask(&rig, "apikey", Some(40_000)).await;
+    assert!(matches!(open, WarmSpend::Go(Some(hold)) if hold.hold_id == "open"));
     let _stalled = rig.stall_owner();
     assert_eq!(ask(&rig, "apikey", Some(40_000)).await, WarmSpend::Unknown);
 }

@@ -316,7 +316,8 @@ async fn spend_reask_changed_denial_fires_each_past_reset_once() {
         tokio::task::yield_now().await;
     }
     assert_eq!(rig.calls("budget.verdict").len(), 3);
-    assert_eq!(wake(&rig), Some(1_030_000));
+    // The card is open, so the next question comes within seconds.
+    assert_eq!(wake(&rig), Some(1_003_000));
 }
 
 #[tokio::test(start_paused = true)]
