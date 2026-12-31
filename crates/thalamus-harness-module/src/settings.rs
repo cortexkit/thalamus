@@ -194,7 +194,7 @@ settings_object!(Pi {
     sessions_max: u32 = 6 => |value| level(positive(
         value,
         "Most Pi programs at once",
-        "Each chat in Pi has a Pi of its own. When there are more chats than this, the ones idle the longest are stopped until their next message. At least 1.",
+        "How many Pi chats keep a running Pi. Above this, the one idle the longest stops until its next message. At least 1.",
     ), "advanced"),
     idle_stop_minutes: u32 = 2 => |value| level(positive(
         value,
@@ -292,7 +292,7 @@ fn drain(value: &u32) -> Value {
     titled(
         json!({"type": "integer", "minimum": 0, "maximum": 60, "default": value}),
         "Longest wait before a restart (minutes)",
-        "When an update has to restart this program, answers that are being written get this long to finish. From 0 to 60; 0 restarts it at once.",
+        "How long an update waits for answers that are being written. From 0 to 60; 0 restarts at once.",
     )
 }
 

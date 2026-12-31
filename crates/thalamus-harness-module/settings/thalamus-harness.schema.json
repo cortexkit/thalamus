@@ -96,7 +96,7 @@
       "properties": {
         "drain_max_minutes": {
           "default": 10,
-          "description": "When an update has to restart this program, answers that are being written get this long to finish. From 0 to 60; 0 restarts it at once.",
+          "description": "How long an update waits for answers that are being written. From 0 to 60; 0 restarts at once.",
           "maximum": 60,
           "minimum": 0,
           "title": "Longest wait before a restart (minutes)",
@@ -405,7 +405,7 @@
       "properties": {
         "drain_max_minutes": {
           "default": 10,
-          "description": "When an update has to restart this program, answers that are being written get this long to finish. From 0 to 60; 0 restarts it at once.",
+          "description": "How long an update waits for answers that are being written. From 0 to 60; 0 restarts at once.",
           "maximum": 60,
           "minimum": 0,
           "title": "Longest wait before a restart (minutes)",
@@ -492,7 +492,7 @@
         },
         "sessions_max": {
           "default": 6,
-          "description": "Each chat in Pi has a Pi of its own. When there are more chats than this, the ones idle the longest are stopped until their next message. At least 1.",
+          "description": "How many Pi chats keep a running Pi. Above this, the one idle the longest stops until its next message. At least 1.",
           "maximum": 4294967295,
           "minimum": 1,
           "title": "Most Pi programs at once",
