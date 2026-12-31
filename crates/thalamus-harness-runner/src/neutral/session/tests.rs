@@ -137,6 +137,27 @@ fn facts() -> Facts {
     }
 }
 
+/// A host knows a part by its number only, so the message number up to which replies lose their
+/// section signs becomes the last part number of that very message.
+#[test]
+fn the_signs_begin_after_the_last_part_of_the_last_earlier_message() {
+    let entries = entries();
+    let above = |signs_after| {
+        let facts = Facts {
+            signs_after,
+            ..facts()
+        };
+        facts.signs_above(&entries)
+    };
+    let tags: Vec<_> = entries.iter().map(|entry| entry.parts[0].tag).collect();
+    assert_eq!(tags, [Some(1), Some(2), Some(3)]);
+    assert_eq!(above(Some(2)), Some(2));
+    assert_eq!(above(Some(9)), Some(3));
+    // A new chat keeps them in every reply; an old one in none.
+    assert_eq!(above(Some(0)), Some(0));
+    assert_eq!(above(None), None);
+}
+
 /// A warm request that fits: no ride.
 fn warm(model: &ModelRef) -> Before<'_> {
     Before {

@@ -118,13 +118,24 @@ async fn a_receipt_stays_when_its_message_does_or_its_words_are_gone() {
     assert_eq!(sends_of(&f, &key, gone), ["send-1"]);
 }
 
+/// A send whose message is gone: its words, and when it landed.
+struct Strayed {
+    words: String,
+    landed: i64,
+}
+
+/// A stored message: its id, when it was written, and its body.
+type Stored = (String, i64, Value);
+
+/// The first message of every [`upgraded`] chat, whose send still has it.
+fn seed(written: i64) -> Stored {
+    ("message-0".into(), written, user(&["seed the chat"]))
+}
+
 /// Put landed receipts and a chronological history on disk as an earlier writer left them.
-async fn upgrade_chat(groups: usize, rows: usize, tools: usize) -> (Fixture, String, String) {
-    let (f, key, mids) = chat(&["seed the chat"]).await;
+async fn upgraded(sends: &[Strayed], messages: &[Stored]) -> (Fixture, String, String) {
+    let (f, key, _) = chat(&["seed the chat"]).await;
     let lineage = f.runner.session(&key).unwrap().unwrap().lineage;
-    let tool = json!({"role":"user","content":[{"type":"tool_result","content":"not a prompt"}]})
-        .to_string();
-    let reply = json!({"role":"assistant","content":"an earlier reply"}).to_string();
     f.store
         .with_conn_fenced(|tx| {
             tx.execute(
@@ -143,54 +154,66 @@ async fn upgrade_chat(groups: usize, rows: usize, tools: usize) -> (Fixture, Str
                         origin,host_semantic_digest,entry_digest,tag_rendered,raw_bytes,raw)
              VALUES(?1,?2,?3,?4,?5,?6,'host','fixture',?4,0,length(CAST(?7 AS BLOB)),?7)",
             )?;
-            for group in 0..groups {
-                let landed = 100_000 + 40_000 * group as i64;
-                let id = format!("strayed-{group}");
-                let words = format!("the person's words {group}");
+            for (at, strayed) in sends.iter().enumerate() {
+                let id = format!("strayed-{at}");
                 delivery.execute(params![
                     id,
                     key,
                     json!({"state":{"state":"landed"},
-                "host_metadata":{"message_id":format!("gone-{group}")}, "updated_at":landed,
-                "request":{"text_sha256":delivery_text_sha256(&words)}})
+                "host_metadata":{"message_id":format!("gone-{at}")}, "updated_at":strayed.landed,
+                "request":{"text_sha256":delivery_text_sha256(&strayed.words)}})
                     .to_string()
                 ])?;
                 send.execute(params![
                     key,
                     id,
-                    group as i64 + 2,
+                    at as i64 + 2,
                     json!({"delivery_id":id}).to_string()
                 ])?;
-                let joined = user(&[&format!("{words}\n"), "a notice"]).to_string();
-                for row in 0..rows {
-                    let ordinal = 1 + group * rows + row;
-                    let (mid, written, role, body) = if row == rows - 1 {
-                        (format!("joined-{group}"), landed + 20_000, "user", &joined)
-                    } else if row >= rows - 1 - tools {
-                        (format!("row-{ordinal}"), landed - 100, "user", &tool)
-                    } else {
-                        let mid = if ordinal == 1 {
-                            mids[0].clone()
-                        } else {
-                            format!("row-{ordinal}")
-                        };
-                        (mid, landed - 20_000, "assistant", &reply)
-                    };
-                    entry.execute(params![
-                        key,
-                        lineage,
-                        ordinal as i64,
-                        mid,
-                        written,
-                        role,
-                        body
-                    ])?;
-                }
+            }
+            for (at, (mid, written, body)) in messages.iter().enumerate() {
+                let role = body["role"].as_str();
+                entry.execute(params![
+                    key,
+                    lineage,
+                    at as i64 + 1,
+                    mid,
+                    written,
+                    role,
+                    body.to_string()
+                ])?;
             }
             Ok(())
         })
         .unwrap();
     (f, key, lineage)
+}
+
+/// `groups` turns of `rows` messages each, whose last message joins the words of a send and a
+/// notice after `tools` tool results.
+async fn upgrade_chat(groups: usize, rows: usize, tools: usize) -> (Fixture, String, String) {
+    let tool = json!({"role":"user","content":[{"type":"tool_result","content":"not a prompt"}]});
+    let reply = json!({"role":"assistant","content":"an earlier reply"});
+    let (mut sends, mut messages) = (Vec::new(), Vec::new());
+    for group in 0..groups {
+        let landed = 100_000 + 40_000 * group as i64;
+        let words = format!("the person's words {group}");
+        let joined = user(&[&format!("{words}\n"), "a notice"]);
+        sends.push(Strayed { words, landed });
+        for row in 0..rows {
+            let name = format!("row-{}", messages.len() + 1);
+            messages.push(if messages.is_empty() {
+                seed(landed - 20_000)
+            } else if row == rows - 1 {
+                (format!("joined-{group}"), landed + 20_000, joined.clone())
+            } else if row >= rows - 1 - tools {
+                (name, landed - 100, tool.clone())
+            } else {
+                (name, landed - 20_000, reply.clone())
+            });
+        }
+    }
+    upgraded(&sends, &messages).await
 }
 
 fn strayed_destination(f: &Fixture, group: usize) -> String {
@@ -210,6 +233,48 @@ async fn strayed_sends_find_joined_words_after_three_or_many_tool_results() {
             "{tools} results"
         );
         assert_eq!(strayed_destination(&f, 0), "joined-0");
+    }
+}
+
+/// Two sends said the same. The one that was handed over first belongs to the first message
+/// that holds the words, although its receipt was changed last.
+#[tokio::test]
+async fn equal_words_go_to_their_messages_in_the_order_they_were_sent() {
+    let strayed = |landed| Strayed {
+        words: "go on".into(),
+        landed,
+    };
+    let joined = |at: i64| {
+        let body = user(&["go on\n", &format!("notice {at}")]);
+        (format!("joined-{at}"), 106_000 + 4_000 * at, body)
+    };
+    let messages = [seed(1_000), joined(0), joined(1)];
+    let (f, key, lineage) = upgraded(&[strayed(105_000), strayed(104_000)], &messages).await;
+    let tied = f.runner.tie_strayed_sends_of(&key, &lineage).await;
+    assert_eq!(tied.unwrap(), 2);
+    assert_eq!(strayed_destination(&f, 0), "joined-0");
+    assert_eq!(strayed_destination(&f, 1), "joined-1");
+}
+
+/// The words of a send can only have joined the next message. Once a later one stands without
+/// them, the same words further on were said anew.
+#[tokio::test]
+async fn words_said_again_after_another_message_are_not_an_earlier_sends() {
+    let strayed = [Strayed {
+        words: "go on".into(),
+        landed: 100_000,
+    }];
+    let again = user(&["go on\n", "a notice"]);
+    let other = user(&["another question"]);
+    for (between, tied) in [(None, 1), (Some(120_000), 0)] {
+        let mut messages = vec![seed(1_000)];
+        messages.extend(between.map(|at| ("between".to_owned(), at, other.clone())));
+        messages.push(("again".into(), 130_000, again.clone()));
+        let (f, key, lineage) = upgraded(&strayed, &messages).await;
+        let found = f.runner.tie_strayed_sends_of(&key, &lineage).await;
+        assert_eq!(found.unwrap(), tied, "{between:?}");
+        let holds = if tied == 1 { "again" } else { "gone-0" };
+        assert_eq!(strayed_destination(&f, 0), holds);
     }
 }
 

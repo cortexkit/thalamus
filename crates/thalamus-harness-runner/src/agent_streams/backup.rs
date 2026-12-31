@@ -306,4 +306,21 @@ mod tests {
             .unwrap();
         assert_eq!(again.since_ms, 1_901_000);
     }
+
+    /// Bytes that Engram took just before the module stopped are progress, although the time
+    /// kept with the older end wasn't cleared any more.
+    #[test]
+    fn a_wait_goes_on_over_a_restart_only_if_engram_took_nothing_since() {
+        let kept = Wait {
+            since_ms: 1_000_000,
+            end: 12,
+        };
+        for (end, since_ms) in [(12, 1_000_000), (20, 1_500_000)] {
+            let mut progress = Progress::default();
+            progress.seed(end, Some(kept));
+            assert!(!progress.observe(true, end, 1_500_000));
+            let wait = progress.waiting().unwrap();
+            assert_eq!((wait.end, wait.since_ms), (end, since_ms));
+        }
+    }
 }
