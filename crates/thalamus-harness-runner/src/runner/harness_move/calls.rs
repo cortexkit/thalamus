@@ -588,10 +588,9 @@ impl Runner {
         let parts = match self.sealed_for_move(reference).await? {
             // The last turn moved the border on.
             ForMove::Behind { .. } => return self.not_idle(reference, &session),
-            ForMove::LowSpace { free } => return Err(not_enough_space(free)),
-            ForMove::Unable(reason) => {
-                // The chat may have become unsealable after we took its hold. Undo only
-                // this move and let messages through again before reporting the refusal.
+            refused @ (ForMove::LowSpace { .. } | ForMove::Unable(_)) => {
+                // The chat may have become unsealable after we took its hold, or the disk full.
+                // Undo only this move and let messages through again before reporting the refusal.
                 let _source = self.send_gate(reference).await;
                 let found = self
                     .store
@@ -599,7 +598,11 @@ impl Runner {
                 if let Some(found) = found.filter(|found| found.move_id == request.move_id) {
                     self.undo_move(&found, true).await?;
                 }
-                return Err(cannot_seal(reason));
+                return Err(match refused {
+                    ForMove::LowSpace { free } => not_enough_space(free),
+                    ForMove::Unable(reason) => cannot_seal(reason),
+                    _ => unreachable!("only a refusal is matched here"),
+                });
             }
             ForMove::Nothing => Vec::new(),
             ForMove::Sealed(border) => self.parts_through(reference, &border)?,

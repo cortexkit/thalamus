@@ -152,6 +152,10 @@ fn map_with_rides(
             ordinal: Some(i as u64 + 1),
         };
         let suffixes = rides.remove(&source.mid).unwrap_or_default();
+        let suffixes = suffixes
+            .into_iter()
+            .map(|(call, text)| (call, vec![(0, text)]))
+            .collect();
         for mapped in mapping
             .push(source, row, suffixes, transcript.spool())
             .unwrap()

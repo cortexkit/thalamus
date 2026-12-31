@@ -2,12 +2,13 @@
 
 use super::result_cuts::{MappedCut, SourceCuts};
 use super::sealed_list::{BlockPart, Blocks};
+use crate::runner::request_rides::ResultRides;
 use crate::runner::store::entry_codec::opencode2::inline_media;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use cortexkit_role_llm_runner::content_digest::sha256_hex;
 use serde_json::{json, Value};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::ops::Range;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -147,7 +148,7 @@ impl Mapping {
         &mut self,
         source: Source,
         row: &Value,
-        rides: BTreeMap<String, String>,
+        rides: ResultRides,
         spool: &super::spool::Spool,
     ) -> Result<Vec<Row>, String> {
         self.push_counted(source, row, rides, &SourceCuts::new(), spool)
@@ -161,7 +162,7 @@ impl Mapping {
         &mut self,
         source: Source,
         row: &Value,
-        mut rides: BTreeMap<String, String>,
+        mut rides: ResultRides,
         cuts: &SourceCuts,
         spool: &super::spool::Spool,
     ) -> Result<Vec<Row>, String> {
@@ -421,7 +422,7 @@ type Mapped = (Vec<Value>, Vec<Value>, Vec<MappedCut>, Vec<BlockPart>);
 fn assistant(
     row: &Value,
     mid: &str,
-    rides: &mut BTreeMap<String, String>,
+    rides: &mut ResultRides,
     cuts: &SourceCuts,
 ) -> Result<Mapped, String> {
     let anthropic = row["model"]["providerID"] == "anthropic";
@@ -430,7 +431,8 @@ fn assistant(
     let mut counted = Vec::new();
     let mut parts = Vec::new();
     let mut ids = CallIds::default();
-    for (index, part) in array(&row["content"]).iter().enumerate() {
+    let content = array(&row["content"]);
+    for (index, part) in content.iter().enumerate() {
         let mapped = BlockPart::new(blocks.len(), index.to_string());
         match part["type"].as_str() {
             Some("text") => {
@@ -454,7 +456,9 @@ fn assistant(
             }
             Some("tool") => {
                 let call_id = part["id"].as_str().ok_or("tool call has no id")?;
-                let ride = rides.remove(&format!("{mid}/{call_id}"));
+                let same = |other: &&Value| other["type"] == "tool" && other["id"] == call_id;
+                let later = content[index + 1..].iter().filter(same).count();
+                let ride = ride_on(rides, &format!("{mid}/{call_id}"), index, later == 0);
                 let id = ids.id(mid, &mapped.part, call_id);
                 let (call, result) = tool(part, &id, ride.as_deref())?;
                 parts.push(BlockPart {
@@ -480,6 +484,22 @@ fn assistant(
         ));
     }
     Ok((blocks, results, counted, parts))
+}
+
+/// Take what rode on the result of the call `key` at `index` of its message out of `rides`, in
+/// the order it was delivered. Two calls of a message can have the same key: each then gets what
+/// was delivered on it, and the `last` one what names no call of the message.
+fn ride_on(rides: &mut ResultRides, key: &str, index: usize, last: bool) -> Option<String> {
+    let on = rides.get_mut(key)?;
+    let (taken, left): (Vec<_>, Vec<_>) = std::mem::take(on)
+        .into_iter()
+        .partition(|(part, _)| last || usize::try_from(*part) == Ok(index));
+    *on = left;
+    if on.is_empty() {
+        rides.remove(key);
+    }
+    let text: String = taken.into_iter().map(|(_, text)| text).collect();
+    (!text.is_empty()).then_some(text)
 }
 
 /// The attachments of a finished call that its mapped `result` carries as files: each one's

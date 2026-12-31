@@ -461,7 +461,7 @@ impl<'a> Rows<'a> {
             return Ok((message, None));
         }
         let media = media::collect(runner, reference, self.session, &entry, raw, &results).await?;
-        let cuts = result_cuts(runner, reference, self.session, raw, &entry, self.purpose)?;
+        let cuts = result_cuts(runner, reference, self.session, raw, &entry)?;
         let beside = if self.purpose == Purpose::InUse {
             Some(Beside {
                 native: row.raw.clone(),
@@ -1377,7 +1377,6 @@ fn result_cuts(
     session: &SessionRecord,
     raw: &Value,
     entry: &Entry,
-    purpose: Purpose,
 ) -> Result<HashMap<String, ResultCut>, Refusal> {
     let calls: Vec<_> = entry
         .parts
@@ -1420,40 +1419,20 @@ fn result_cuts(
         };
         let uses = super::super::harness_move::result_cuts::key_uses(keyed.iter().flatten())?;
         let mut cuts = HashMap::new();
-        let mut shared = HashSet::new();
         for ((part, tool), keyed) in calls.iter().zip(&keyed) {
             let Some(keyed) = keyed else { continue };
-            // Only a sealed reply assigns a shared count to the first call under its key.
-            let first = if purpose == Purpose::Sealed {
-                let mut first = Vec::new();
-                keyed.recorded::<()>(|key| {
-                    if uses[key] > 1 && shared.insert(key.to_owned()) {
-                        first.push(key.to_owned());
-                    }
-                    Ok(None)
-                })?;
-                first
-            } else {
-                Vec::new()
-            };
             if tool.provider_executed || tool.status == ToolStatus::Running {
                 continue;
             }
             // A shared key doesn't say which result was cut. A count under the call's
             // own key can still name it if two calls arrived with the same original key.
-            let mut cut = keyed.recorded(|key| {
+            let cut = keyed.recorded(|key| {
                 if uses[key] == 1 {
                     tx.result_cut(key)
                 } else {
                     Ok(None)
                 }
             })?;
-            for key in first {
-                if cut.is_some() {
-                    break;
-                }
-                cut = tx.result_cut(&key)?;
-            }
             if let Some(cut) = cut {
                 cuts.insert((*part).to_owned(), cut);
             }

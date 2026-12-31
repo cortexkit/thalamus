@@ -172,6 +172,23 @@ async fn at_rest() -> (World, Rig) {
     (world, rig)
 }
 
+/// Versions that moved a chat by copying it kept such an answer without its sealed part.
+#[tokio::test]
+async fn a_kept_answer_of_a_move_by_copy_is_not_given_again() {
+    let (_world, rig) = at_rest().await;
+    ask(&rig, "freeze").await;
+    let copied = "UPDATE harness_runner_sealed_reply
+        SET reply=json_remove(reply,'$.result.sealed') WHERE request_key='freeze'";
+    let changed = rig
+        .runner
+        .store
+        .write(&rig.key, |tx| tx.tx.execute(copied, []));
+    assert_eq!(changed.unwrap(), 1);
+    let request = freeze_request("one", "freeze", CLAUDE_CODE, None);
+    let refused = call(&rig.runner, &owner_of(&rig), FREEZE, request).await;
+    assert_eq!(refused.unwrap_err().code, "sealed_history_required");
+}
+
 #[tokio::test]
 async fn a_waiting_note_stays_behind_and_ends_when_its_chat_leaves() {
     let (mut world, mut rig) = at_rest().await;

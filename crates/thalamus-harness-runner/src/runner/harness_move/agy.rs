@@ -93,7 +93,7 @@ impl<W: Write> Steps<W> {
         &mut self,
         source: Source,
         body: Option<&Value>,
-        rides: BTreeMap<String, String>,
+        rides: crate::runner::request_rides::ResultRides,
         cuts: &SourceCuts,
     ) -> Result<(), String> {
         if let Some(mapping) = self.mapping.as_mut() {

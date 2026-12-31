@@ -314,7 +314,7 @@ impl<'a, W: Write> Destination<'a, W> {
         &mut self,
         source: mapping::Source,
         body: Option<&Value>,
-        rides: BTreeMap<String, String>,
+        rides: super::request_rides::ResultRides,
         cuts: result_cuts::SourceCuts,
     ) -> Result<(), Refusal> {
         match self {

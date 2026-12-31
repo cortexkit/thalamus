@@ -784,12 +784,15 @@ fn assert_equal_call_ids_moved(reading: &Reading, key: &str, case: &str) -> Stri
             pictures,
             "{case}: {part}"
         );
-        if case != ANTIGRAVITY {
-            assert!(
-                part["cut"].is_null(),
-                "{case}: a shared key doesn't name a counted result: {part}"
-            );
-        }
+        assert!(
+            part["cut"].is_null(),
+            "{case}: a shared key doesn't name a counted result: {part}"
+        );
+        assert_eq!(
+            part.to_string().contains("Look again."),
+            words == "second",
+            "{case}: the note rode on the second result: {part}"
+        );
     }
     let note = reading
         .rows
@@ -844,8 +847,8 @@ async fn replies_with_equal_call_ids_move_with_both_results_and_their_facts() {
             .iter()
             .filter(|form| form.cut.is_some())
             .collect();
-        assert_eq!(counted.len(), 1);
-        assert_eq!(counted[0].part, archived.entry.parts[0].id);
+        // The count is kept under the key that both results share, so nobody knows whose it is.
+        assert_eq!(counted.len(), 0);
         let mut second = match to {
             CLAUDE_CODE => chat_at(
                 &world,
