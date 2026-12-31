@@ -169,6 +169,10 @@ impl ClaudeCodeHost {
                 .deliver_plan_note(reference, Some(&route), form)
                 .await?;
         }
+        // A change can bring the reminder for a forgotten answer into effect with this very
+        // request, and the reminder needs to know what the request carries.
+        let (_, answer_check) = runner.gateway_run_limits(reference)?;
+        session.mark(|state| state.answer_check = answer_check);
         runner.record_request_first(reference, first).await?;
         tracing::info!(target: "claude_code", session = %reference, landed_us,
             plan_us = begun.elapsed().as_micros() - landed_us, "gateway run start");
