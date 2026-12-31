@@ -98,7 +98,7 @@ async fn only_a_persons_stop_is_recorded_as_one() {
         assert_eq!(ended.stopped_by_person, person, "{name}");
         // The message that interrupted waits behind it, and has no calls yet.
         assert_eq!(
-            f.runner.is_stopped_by_person(&reference).unwrap(),
+            f.runner.is_stopped_by_person(&reference, None).unwrap(),
             person,
             "{name}"
         );
@@ -141,11 +141,47 @@ async fn the_stop_counts_for_the_stopped_run_alone() {
     let (f, reference, run) = running().await;
     let stop = json!({"run_id": run, "reason": "person_stopped"});
     f.call(&owner(), "run.cancel", stop).await.unwrap();
-    assert!(f.runner.is_stopped_by_person(&reference).unwrap());
+    assert!(f.runner.is_stopped_by_person(&reference, None).unwrap());
     f.call(&owner(), "session.send", send("Go on", "next"))
         .await
         .unwrap();
     f.handover_finished(&reference).await;
     f.observe(&reference).await;
-    assert!(!f.runner.is_stopped_by_person(&reference).unwrap());
+    assert!(!f.runner.is_stopped_by_person(&reference, None).unwrap());
+}
+
+/// A host can say late that it no longer waits for a call. The run that made the call counts,
+/// not the one that goes on meanwhile.
+#[tokio::test]
+async fn a_late_cancel_gets_the_reason_of_the_calls_own_run() {
+    let (f, reference, run) = running().await;
+    let record = cortexkit_role_llm_runner::tool_calls::RunToolCall::new(
+        "call",
+        "read",
+        json!({}),
+        "running",
+        0,
+    )
+    .with_position(0);
+    f.runner
+        .store
+        .write(&reference, |tx| {
+            let owner: RunRecord = tx.run_state(&run)?.unwrap();
+            tx.upsert_call(&owner.run_id, "msg_old", &record)
+                .map(|_| ())
+        })
+        .unwrap();
+    let stop = json!({"run_id": run, "reason": "person_stopped"});
+    f.call(&owner(), "run.cancel", stop).await.unwrap();
+    f.call(&owner(), "session.send", send("Go on", "next"))
+        .await
+        .unwrap();
+    f.handover_finished(&reference).await;
+    f.observe(&reference).await;
+    let stopped = |key| f.runner.is_stopped_by_person(&reference, key).unwrap();
+    assert!(stopped(Some("msg_old/call")));
+    assert!(
+        !stopped(Some("msg_new/call")),
+        "nobody stopped the run that goes on"
+    );
 }

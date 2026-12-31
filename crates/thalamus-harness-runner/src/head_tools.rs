@@ -398,7 +398,7 @@ impl HeadTools {
         }
         Stop::by_person(
             self.runner
-                .is_stopped_by_person(reference)
+                .is_stopped_by_person(reference, value["call_key"].as_str())
                 .unwrap_or_else(|error| {
                     tracing::warn!(target: "head_tools", session = %reference, %error,
                     "couldn't read who stopped the run");

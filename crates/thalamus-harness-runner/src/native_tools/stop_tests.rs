@@ -114,6 +114,16 @@ async fn a_program_that_ends_a_call_cuts_its_request_without_a_reason() {
     assert_eq!(heard(&rig.yielding), ["closed"]);
 }
 
+/// A chat that expires or gets another plan closes its lane.
+#[tokio::test(start_paused = true)]
+async fn a_lane_that_closes_says_of_no_call_that_a_person_stopped_it() {
+    let rig = rig(Yielding::new(Answer::NotYieldable)).await;
+    let call = rig.start("key").await;
+    rig.lane.close().await;
+    assert_eq!(call.await.unwrap(), Outcome::Cancelled);
+    assert_eq!(heard(&rig.yielding), ["closed"]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_held_call_is_withdrawn_with_the_reason_only_for_a_persons_stop() {
     for (stop, withdrawals) in [

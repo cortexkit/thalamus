@@ -298,7 +298,14 @@ impl Runner {
 impl Runner {
     /// Whether a person stopped the run that the session's host was last given. The tools that
     /// its host now cancels hear of that.
-    pub(crate) fn is_stopped_by_person(&self, session_ref: &str) -> Result<bool, Error> {
+    ///
+    /// `call_key` names one call. A host can send its cancel late, when another run has begun,
+    /// so the run that made the call counts as soon as the call's message is known.
+    pub(crate) fn is_stopped_by_person(
+        &self,
+        session_ref: &str,
+        call_key: Option<&str>,
+    ) -> Result<bool, Error> {
         #[derive(serde::Deserialize)]
         struct Stopped {
             state: String,
@@ -316,6 +323,18 @@ impl Runner {
             else {
                 return Ok(false);
             };
+            let message = call_key
+                .and_then(|key| key.rsplit_once('/'))
+                .map(|(mid, _)| mid);
+            if let Some(run) = message
+                .map(|mid| tx.run_of_call_message(mid))
+                .transpose()?
+                .flatten()
+            {
+                if let Some(run) = tx.run_summary::<Stopped>(&run)? {
+                    return Ok(run.stopped_by_person);
+                }
+            }
             let mut before = None;
             while let Some((seq, run)) = tx.newest_run_summary::<Stopped>(&lineage, before)? {
                 // A run that only waits for its turn has no calls.

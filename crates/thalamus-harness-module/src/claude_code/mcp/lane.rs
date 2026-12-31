@@ -216,7 +216,8 @@ impl ModuleLane {
                         "an earlier instance's call couldn't be marked as possibly run");
                 }
                 let (tools, reference) = (self.tools.clone(), reference.to_owned());
-                let stop = tools.who_stops(&reference, &serde_json::Value::Null);
+                let named = serde_json::json!({"call_key": record.call_key});
+                let stop = tools.who_stops(&reference, &named);
                 tokio::spawn(async move {
                     tools
                         .withdraw_inherited_call(&reference, record, stop)
