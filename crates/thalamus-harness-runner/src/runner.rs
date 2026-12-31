@@ -141,7 +141,7 @@ mod scenario_copy;
 mod selected_turn;
 pub mod send;
 pub mod spend_check;
-mod spend_holds;
+pub(crate) mod spend_holds;
 pub(crate) mod spend_limit;
 pub mod spend_resume;
 pub(crate) mod spend_wait;

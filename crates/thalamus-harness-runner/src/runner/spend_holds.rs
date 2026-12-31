@@ -295,7 +295,7 @@ pub(super) async fn withdraw_once(
 }
 
 /// When to stop giving back a hold whose owner didn't say how long it keeps it.
-pub(super) fn unknown_hold_end() -> u64 {
+pub(crate) fn unknown_hold_end() -> u64 {
     crate::now().0.saturating_add(24 * 60 * 60 * 1000)
 }
 
