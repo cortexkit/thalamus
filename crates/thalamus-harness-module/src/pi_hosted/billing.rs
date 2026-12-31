@@ -442,6 +442,29 @@ impl Billing {
         Ok(false)
     }
 
+    /// Take back that the chats in `folders` have ended. They wait for their first start, and
+    /// before 0.1.6 the start of this module took one whose first start had failed for ended:
+    /// it couldn't start again, and its folder was deleted later.
+    pub(super) fn reopen(&self, folders: &[PathBuf]) -> Result<(), String> {
+        let folders: Vec<_> = folders.iter().map(|path| self.current_dir(path)).collect();
+        let mut slot = self.source.lock();
+        let current = self.loaded(&mut slot)?;
+        let mut next = current.clone();
+        let mut ended: Vec<_> = next
+            .roots
+            .iter_mut()
+            .filter(|root| root.state == State::Done && folders.contains(&root.path))
+            .collect();
+        if ended.is_empty() {
+            return Ok(());
+        }
+        for root in &mut ended {
+            root.state = State::Active;
+            root.done_at_ms = None;
+        }
+        self.replace(current, next)
+    }
+
     /// Paths are compared to the stored launches and holder records, not regenerated
     /// from current launch inputs. Unreadable holder inventories must skip reconciliation.
     pub(super) fn reconcile(

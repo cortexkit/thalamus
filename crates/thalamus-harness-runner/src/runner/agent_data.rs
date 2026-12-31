@@ -238,20 +238,25 @@ impl Runner {
         })
     }
 
+    /// The session folders of the Pi chats that came here and wait for their first start: those
+    /// moved from another computer, and those that a person imported.
     #[cfg(any(unix, windows))]
-    pub fn pending_pi_move_folders(
+    pub fn unstarted_pi_folders(
         &self,
         journal_directory: impl Fn(&str) -> Result<std::path::PathBuf, crate::Error>,
     ) -> Result<Vec<std::path::PathBuf>, crate::Error> {
-        let keys = self.store.cuts.db.with_read(|conn| {
-            conn.prepare(
-                "SELECT move.session_ref, json_extract(move.metadata, '$.pi_paths.session_dir') FROM runner_move_receive move
-                 JOIN harness_runner_pending_import pending USING (session_ref)
-                 WHERE json_extract(move.metadata, '$.kind') = 'pi'",
+        let keys =
+            self.store.cuts.db.with_read(|conn| {
+                conn.prepare(
+                "SELECT pending.session_ref, json_extract(move.metadata, '$.pi_paths.session_dir')
+                 FROM harness_runner_pending_import pending
+                 LEFT JOIN runner_move_receive move USING (session_ref)
+                 WHERE json_extract(move.metadata, '$.kind') = 'pi'
+                    OR json_extract(CAST(pending.snapshot AS TEXT), '$.session.harness') = 'pi'",
             )?
             .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()
-        })?;
+            })?;
         keys.into_iter()
             .map(|(key, retained)| {
                 if let Some(path) = retained {

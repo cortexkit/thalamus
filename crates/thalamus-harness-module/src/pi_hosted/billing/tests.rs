@@ -295,6 +295,42 @@ fn pi_billing_sweep_removes_only_unused_orphans_and_refuses_redirects() {
     assert_eq!(rig.file()["roots"], Value::Array(roots));
 }
 
+/// Before 0.1.6, a start of the module took an imported chat whose first start had failed for
+/// ended, and an hour later its folder went.
+#[test]
+fn pi_billing_takes_back_that_a_chat_that_never_started_has_ended() {
+    let rig = Rig::new();
+    let [waiting, ended] = ["waiting", "ended"].map(|name| {
+        let mut launch = rig.launch(name, name);
+        launch.native_id = Some(serde_json::from_value(json!(name)).unwrap());
+        let journal = dir(&launch).join(JOURNAL);
+        private_dir(dir(&launch).parent().unwrap()).unwrap();
+        private_dir(dir(&launch)).unwrap();
+        let header = json!({"type":"session","version":3,"id":name,"cwd":"/"});
+        fs::write(journal, format!("{header}\n")).unwrap();
+        let paths = launch.private_host_paths.as_ref().unwrap();
+        rig.billing.declare_imported(paths, &launch, None).unwrap();
+        launch
+    });
+    rig.billing.reconcile(&Default::default(), AT).unwrap();
+    let paths = waiting.private_host_paths.as_ref().unwrap();
+    let start = |billing: &Billing| billing.declare_imported(paths, &waiting, None);
+    assert!(matches!(start(&rig.billing), Err(DeclareError::Taken)));
+
+    let restarted = Billing::new(&rig.billing.data);
+    let folders = [dir(&waiting).to_owned()];
+    restarted.reopen(&folders).unwrap();
+    restarted
+        .reconcile(&folders.into_iter().collect(), AT)
+        .unwrap();
+    restarted.maintain(None, AT + DELETE_AFTER_MS, true, &Default::default());
+    assert!(dir(&waiting).join(JOURNAL).exists());
+    assert!(!dir(&ended).exists());
+    start(&restarted).unwrap();
+    assert_eq!(rig.file()["roots"][0]["state"], "active");
+    assert_eq!(rig.file()["roots"][0]["done_at_ms"], Value::Null);
+}
+
 /// A released chat's journal is read by the chat's readers until the runner erases the
 /// chat. So the sweep leaves it alone however long ago Astrocyte let go of it, and the
 /// runner learns that Astrocyte did by asking.

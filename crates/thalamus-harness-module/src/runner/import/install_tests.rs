@@ -908,6 +908,25 @@ pub(crate) fn pi_ordinal_rows() -> [Value; 6] {
     ]
 }
 
+/// The module's start keeps the folder of a chat that waits for its first start. Nothing else
+/// says so: such a chat has no record of a session yet.
+#[tokio::test]
+async fn an_imported_pi_chat_waits_until_its_first_start() {
+    let mut rig = Rig::for_harness("pi");
+    rig.pi_source(&pi_ordinal_rows());
+    let call = || request("pi", PI_ID, "waits-for-its-start");
+    let reply = rig.serve(call()).await.unwrap();
+    let waiting = |rig: &Rig| {
+        let folder = |key: &str| Ok(Path::new("/chats").join(key));
+        rig.f.runner.unstarted_pi_folders(folder).unwrap()
+    };
+    let reference = rig.imported_binding(&reply).session_ref().unwrap();
+    assert_eq!(waiting(&rig), [Path::new("/chats").join(&reference)]);
+    rig.start_imported(&call(), &reply, "waits-for-its-start")
+        .await;
+    assert_eq!(waiting(&rig), Vec::<PathBuf>::new());
+}
+
 async fn pi_ordinal_parts(mid: &str) -> Value {
     let mut rig = Rig::for_harness("pi");
     rig.pi_source(&pi_ordinal_rows());
