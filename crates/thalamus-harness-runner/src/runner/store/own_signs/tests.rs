@@ -26,7 +26,9 @@ fn a_store_takes_the_newer_rule_only_when_an_undo_finds_a_version_that_knows_it(
     const CHAT: &str = "INSERT INTO harness_runner_session VALUES ('chat');";
     const OF_018: &str = "INSERT INTO cortexkit_schema_version VALUES ('thalamus_head_backup',1);";
     assert!(applied_to(""), "a new installation");
-    assert!(!applied_to(CHAT), "chats of a version before 0.1.8");
+    const OF_017: &str = "INSERT INTO cortexkit_schema_version VALUES ('thalamus_runner',9);";
+    let older = format!("{CHAT}{OF_017}");
+    assert!(!applied_to(&older), "chats of a version before 0.1.8");
     assert!(applied_to(&format!("{CHAT}{OF_018}")), "chats of 0.1.8");
 }
 
@@ -59,11 +61,18 @@ async fn a_chat_keeps_its_older_replies_and_changes_with_the_next_one() {
         None
     );
     assert_eq!(record().signs_after, None);
+    store
+        .content
+        .remember_replies(&reference, record().replies());
     assert_eq!(
         store.begin_own_signs(&reference, &lineage).unwrap(),
         Some(newest)
     );
     assert_eq!(record().signs_after, Some(newest));
+    assert!(
+        store.content.replies(&reference).is_none(),
+        "the next read asks the record for the new rule"
+    );
 
     f.call(
         &binding,
