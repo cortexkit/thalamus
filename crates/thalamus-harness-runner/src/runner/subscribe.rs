@@ -616,6 +616,8 @@ impl Runner {
             subscription.invalidated = true;
             return Err(Box::new(ReadRevoked(held.into())));
         }
+        // Whatever the snapshot below misses raises the signal again ([`Self::events_follow`]).
+        subscription.changes.borrow_and_update();
         // Check the lineage and fetch its page in one snapshot so a concurrent prune
         // cannot remove events from a page that still sees the previous lineage.
         let page = self.store.snapshot(&subscription.session_ref, |tx| {
@@ -686,6 +688,20 @@ impl Runner {
         Ok(())
     }
 
+    /// Whether an event was stored after the page was read that the subscriber doesn't have
+    /// yet. The harness can take a while to hand over the calls of a page, and a run can start
+    /// and speak meanwhile. Its words then wait for the next page, which has its start.
+    fn events_follow(&self, subscription: &Subscription) -> Result<bool, Error> {
+        if !subscription.changes.has_changed().unwrap_or(false) {
+            return Ok(false);
+        }
+        let rows = self.store.snapshot(&subscription.session_ref, |tx| {
+            self.store
+                .event_rows_after(tx, subscription.after.as_ref(), 1)
+        })?;
+        Ok(!rows.is_empty())
+    }
+
     /// One page's frames from its events and the calls of its tool events (`tools`, read
     /// in one call to the harness rather than one per event: a replay from the start
     /// walks every call the session ever made), advancing the durable position.
@@ -712,6 +728,9 @@ impl Runner {
                 .as_ref()
                 .is_none_or(|after| after < through)
         });
+        // The page stops before an event that waits for live frames: the end of a message for
+        // its last words, or a call for its place among them.
+        let mut awaits_words = false;
         for (cursor, mut event) in events {
             if replaying
                 && subscription
@@ -724,6 +743,7 @@ impl Runner {
             if subscription.block_order && event["event"]["type"] == "message_finished" {
                 if let Some(mid) = event["event"]["mid"].as_str() {
                     if self.finish_waits(&subscription.session_ref, mid)? {
+                        awaits_words = true;
                         break;
                     }
                 }
@@ -989,6 +1009,7 @@ impl Runner {
                         // Keep the durable cursor before the call until its order is known.
                         None => {
                             subscription.after = before;
+                            awaits_words = true;
                             break;
                         }
                         // Its order can no longer be known: the reader must reattach.
@@ -1047,6 +1068,7 @@ impl Runner {
         let mut block_frames = BTreeMap::new();
         let mut block_seals = BTreeMap::new();
         let mut attached_now = false;
+        let events_first = replay_done && !awaits_words && self.events_follow(subscription)?;
         // The control page may have been read before a stamp change committed. Check
         // under the same lock as the drain so new words cannot slip past that control.
         let states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
@@ -1059,7 +1081,7 @@ impl Runner {
                     .as_ref()
                     .is_some_and(|after| after >= fence)
             });
-        if replay_done && !subscription.invalidated && stamp_seen {
+        if replay_done && !subscription.invalidated && stamp_seen && !events_first {
             if std::mem::take(&mut subscription.restart_gap) {
                 displays.push((
                     0,

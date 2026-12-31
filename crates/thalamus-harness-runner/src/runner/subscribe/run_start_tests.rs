@@ -86,6 +86,61 @@ async fn words_wait_for_the_page_with_their_runs_start() {
     assert!(at("run_started") < at("text_delta"), "{frames:#?}");
 }
 
+/// The same on every host, and for each event: a reader learns where an answer belongs from
+/// the stored events before it.
+#[tokio::test]
+async fn words_wait_for_every_event_that_was_stored_before_them() {
+    let (f, owner, run) = pending().await;
+    let reference = owner.session_ref().unwrap();
+    let last = f.runner.store.last_cursor(&reference).unwrap().unwrap();
+    let mut sub = f
+        .runner
+        .subscribe(&owner, &json!({"from": last.to_head()}))
+        .await
+        .unwrap();
+    let words = async || {
+        f.runner
+            .ingest_events(
+                &reference,
+                EventBatch {
+                    gap: false,
+                    batch: vec![json!({"kind": "display", "event": {"type": "text_delta",
+                        "mid": "step-1", "part": "0", "delta": "word"}})],
+                },
+            )
+            .await
+            .unwrap();
+    };
+    let stale = f
+        .runner
+        .poll_across_write_for_test(&mut sub, async {
+            f.runner
+                .store
+                .write(&reference, |tx| set_state(tx, &run, "active"))
+                .unwrap();
+            words().await;
+        })
+        .await;
+    assert!(
+        stale.is_empty(),
+        "words before an event stored earlier: {stale:?}"
+    );
+    let frames = f.runner.poll(&mut sub).unwrap();
+    let kinds: Vec<_> = frames.iter().map(|f| &f["event"]["type"]).collect();
+    assert_eq!(kinds, ["run_started", "text_delta"]);
+
+    // A write that stored no event holds nothing back.
+    let live = f
+        .runner
+        .poll_across_write_for_test(&mut sub, async {
+            f.runner.store.window_changed(&reference);
+            words().await;
+        })
+        .await;
+    assert_eq!(live.len(), 1, "{live:?}");
+    assert_eq!(live[0]["event"]["type"], "text_delta");
+}
+
 /// A reader ties a run's words to the message that began it by the send that `run_started`
 /// names. A turn that a person began in the program itself has none.
 #[tokio::test]
