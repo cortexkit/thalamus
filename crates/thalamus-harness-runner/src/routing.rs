@@ -1005,6 +1005,16 @@ pub struct PlacedHold {
     pub admission_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
+    /// The run's first request as routing priced it. The hold covers that request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_step: Option<PricedRequest>,
+}
+
+/// A request that the budget owner was asked about, and the amount it was asked about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PricedRequest {
+    pub tokens: u64,
+    pub nanos: u64,
 }
 
 pub(crate) const LEGACY_BUDGET_OWNER: &str = "astrocyte";
@@ -1018,7 +1028,13 @@ impl PlacedHold {
         self.hold_id == other.hold_id && self.owner() == other.owner()
     }
 
-    fn from_answer(answer: &Value, admission_id: &str) -> Result<Option<Self>, ()> {
+    /// The hold in routing's `answer`. `asked` is how many tokens the question named for the
+    /// run's first request.
+    fn from_answer(
+        answer: &Value,
+        admission_id: &str,
+        asked: Option<u64>,
+    ) -> Result<Option<Self>, ()> {
         let Some(hold) = answer.get("budget_hold").filter(|hold| !hold.is_null()) else {
             return Ok(None);
         };
@@ -1032,6 +1048,9 @@ impl PlacedHold {
             expires_at_ms: hold.expires_at_ms,
             admission_id: admission_id.into(),
             owner: hold.owner,
+            first_step: asked
+                .zip(hold.first_step_nanos)
+                .map(|(tokens, nanos)| PricedRequest { tokens, nanos }),
         }))
     }
 }
@@ -3135,6 +3154,7 @@ impl Relay {
                 tier_sent = params.get("service_tier").is_some();
             }
             let head_turn = params["head_turn"] == true;
+            let asked = RequestSize::tokens_named_in(&params);
             if may_release {
                 question = account_release::Question::sent(
                     self,
@@ -3200,7 +3220,7 @@ impl Relay {
                 }
             }
             let answer = answer?;
-            Ok::<_, AccountForError>((module, answer, head_turn))
+            Ok::<_, AccountForError>((module, answer, (head_turn, asked)))
         })
         .await;
         self.routing_outage.observe(
@@ -3319,7 +3339,7 @@ impl Relay {
                     Admission::Unavailable("expired"),
                 )
             }
-            Ok(Ok((module, answer, head_turn))) => {
+            Ok(Ok((module, answer, (head_turn, asked)))) => {
                 let account = &answer["account"];
                 match (
                     account["account_id"].as_str(),
@@ -3344,7 +3364,7 @@ impl Relay {
                                 Some(ServiceTier::Standard)
                             };
                         }
-                        let Ok(budget_hold) = PlacedHold::from_answer(&answer, &id) else {
+                        let Ok(budget_hold) = PlacedHold::from_answer(&answer, &id, asked) else {
                             counters.malformed.fetch_add(1, Ordering::Relaxed);
                             return Selection::of(Admission::Unavailable("malformed"));
                         };

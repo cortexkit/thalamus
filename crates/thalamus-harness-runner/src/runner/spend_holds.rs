@@ -319,6 +319,7 @@ impl Runner {
                     .unwrap_or_else(unknown_hold_end),
                 admission_id: late.request_id.clone(),
                 owner: Some(late.owner.clone()),
+                first_step: None,
             });
         if !asks && hold.is_none() {
             return Ok(());

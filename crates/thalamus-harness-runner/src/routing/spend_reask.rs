@@ -492,7 +492,7 @@ impl Relay {
                 answer["reason"]["decision_id"].as_str().map(str::to_owned),
             )
         };
-        let hold = PlacedHold::from_answer(&answer, id).ok()?;
+        let hold = PlacedHold::from_answer(&answer, id, None).ok()?;
         Some(Reasked::Chosen(Box::new(ReaskedChoice {
             question: std::cell::Cell::new(pending),
             admitted: Admitted {

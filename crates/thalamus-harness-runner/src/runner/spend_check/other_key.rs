@@ -1026,6 +1026,7 @@ impl Runner {
                                             ),
                                             admission_id: grant.id.clone(),
                                             owner: Some(owner),
+                                            first_step: None,
                                         })
                                 });
                                 if let Some(hold) = hold {

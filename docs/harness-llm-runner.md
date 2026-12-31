@@ -2066,11 +2066,14 @@ forwards it on `route.account_for` only for the run's own model and only when ro
 advertises `account_warm_credential`. Routing alone decides whether it matters.
 When routing advertises `account_first_step`, the question also says how large the run's
 next model request is (`request_input_tokens`): what the provider measured for the chat's last
-request plus the new message, or the plan's text, its tools and the message in a chat without
-an answer. `expected_cache_read_tokens` says how much of it the provider still has in its
+request plus the run's new messages, or the plan's text, its tools and those messages in a chat
+without an answer. `expected_cache_read_tokens` says how much of it the provider still has in its
 cache, and stays out when nothing told the runner how long that lasts. `run_id` names the run.
 Routing prices the placement by them, also for a model that a running turn changes to. A
 question that is repeated keeps its numbers. Side questions carry none of the three.
+A placement that answers with `first_step_nanos` covers the run's first request, so the budget
+owner isn't asked about it again. The one exception is a request that messages have more than
+doubled since: it is checked like a later step, for the placement's price plus the added input.
 Capabilities are learned by a background `role.describe` on the existing routing
 route, started at module startup and when a routing identity is first discovered.
 A question without a hint never waits for describe. A question with a valid hint

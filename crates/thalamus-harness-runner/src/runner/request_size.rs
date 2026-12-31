@@ -2,7 +2,9 @@
 //! out. The router prices the run's first step by it, so a long chat isn't let through near a
 //! spending limit as if it were a new one.
 
-use super::{read::RunMeta, session_change::HOST_TOOLS, store, Runner, SessionRecord};
+use super::{read::RunMeta, session_change::HOST_TOOLS, store, RunRecord, Runner, SessionRecord};
+use crate::routing::PricedRequest;
+use crate::sqlite_integer::read_u64;
 use rusqlite::params;
 use thalamus_harness::ledger::RunModel;
 
@@ -30,6 +32,11 @@ impl RequestSize {
             question["expected_cache_read_tokens"] = cached.into();
         }
         question["run_id"] = run_id.into();
+    }
+
+    /// The tokens that [`Self::name`] wrote into `question`.
+    pub(crate) fn tokens_named_in(question: &serde_json::Value) -> Option<u64> {
+        question["request_input_tokens"].as_u64()
     }
 }
 
@@ -78,13 +85,26 @@ impl store::Tx<'_> {
         }
         Ok(None)
     }
+
+    /// The bytes of the messages that `run_id` holds beside `send_id`, which started it.
+    fn joined_bytes(&self, run_id: &str, send_id: &str) -> rusqlite::Result<u64> {
+        self.tx
+            .prepare_cached(
+                "SELECT COALESCE(SUM(json_extract(record,'$.prompt_bytes')),0)
+                 FROM harness_runner_send
+                 WHERE session_ref=?1 AND json_extract(record,'$.run_id')=?2 AND send_id<>?3",
+            )?
+            .query_row(params![self.session_ref, run_id, send_id], |row| {
+                read_u64(row, 0)
+            })
+    }
 }
 
 impl Runner {
     /// The size of the next request that `run_id`, started by `send_id`, makes to `provider`'s
-    /// `model`: what the provider measured for the chat's last request, plus the message when
-    /// that request didn't have it yet. In a chat without an answer it is the plan's text, its
-    /// tools and the message. `None` when the store can't tell.
+    /// `model`: what the provider measured for the chat's last request, plus the run's messages
+    /// when that request didn't have them yet. In a chat without an answer it is the plan's text,
+    /// its tools and those messages. `None` when the store can't tell.
     pub(super) fn request_size(
         &self,
         session_ref: &str,
@@ -102,7 +122,8 @@ impl Runner {
                 return Ok(None);
             };
             let said = tx.send::<Said>(send_id)?;
-            let said = said.map_or(0, |send| send.prompt_bytes / BYTES_PER_TOKEN);
+            let said = said.map_or(0, |send| send.prompt_bytes);
+            let said = (said + tx.joined_bytes(run_id, send_id)?) / BYTES_PER_TOKEN;
             if let Some(measured) = tx.newest_measured_request(&lineage)? {
                 return Ok(Some((said, Some(measured), 0)));
             }
@@ -150,6 +171,22 @@ impl Runner {
                 Some(None) => None,
             },
         })
+    }
+
+    /// The tokens that `run`'s first request gained since routing `priced` it, when messages
+    /// that came afterwards more than doubled it. The hold wasn't meant for such a request, so
+    /// the budget owner is asked about it as about a later step.
+    pub(super) fn first_request_outgrew(
+        &self,
+        session_ref: &str,
+        run: &RunRecord,
+        priced: PricedRequest,
+    ) -> Option<u64> {
+        let model = run.model.as_ref()?;
+        let of = (run.run_id.as_str(), run.send_id.as_str());
+        let size = self.request_size(session_ref, of, &model.provider, &model.model)?;
+        let added = size.tokens.saturating_sub(priced.tokens);
+        (added > priced.tokens).then_some(added)
     }
 
     /// Whether the provider still has the chat's last request to `model` in its cache. `None`

@@ -951,6 +951,7 @@ async fn ask_owner(
                     expires_at_ms: hold_expires_at_ms.unwrap_or_else(unknown_hold_end),
                     admission_id: question.request_id().to_owned(),
                     owner: Some(owner),
+                    first_step: None,
                 });
             Answer::Verdict(question, ordinal, placed.or(other))
         }

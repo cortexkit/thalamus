@@ -4510,6 +4510,7 @@ async fn fork_admission_keeps_its_budget_hold_and_rejects_a_malformed_hold() {
             expires_at_ms: 1234,
             admission_id: "fork:a".into(),
             owner: None,
+            first_step: None,
         }),
     );
 

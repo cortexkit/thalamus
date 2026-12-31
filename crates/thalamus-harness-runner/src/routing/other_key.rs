@@ -236,7 +236,7 @@ fn grant(body: &Value, request: &Value) -> Option<Grant> {
             method: account["method"].as_str().map(str::to_owned),
             provider: account["provider"].as_str().map(str::to_owned),
         },
-        hold: PlacedHold::from_answer(body, id).ok()?,
+        hold: PlacedHold::from_answer(body, id, None).ok()?,
         decision_lease_until_ms: body["pin"]["lease_valid_until_ms"].as_u64(),
     })
 }

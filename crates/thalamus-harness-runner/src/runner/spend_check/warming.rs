@@ -115,6 +115,7 @@ impl Runner {
                     expires_at_ms,
                     admission_id: request_id,
                     owner: Some(owner),
+                    first_step: None,
                 }))
             }
             BudgetAnswer::Verdict(Verdict::Refuse { .. } | Verdict::Pending { .. }, _) => {

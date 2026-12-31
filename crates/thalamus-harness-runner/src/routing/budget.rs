@@ -227,6 +227,7 @@ async fn ask_for_run(
                         .unwrap_or_else(|| crate::now().0.saturating_add(24 * 60 * 60 * 1000)),
                     admission_id: request.clone(),
                     owner: Some(late.owner.clone()),
+                    first_step: None,
                 };
                 let stored = tokio::task::spawn_blocking(move || {
                     runner.record_spending_key_hold(&session, &run, scope.as_ref(), &request, hold)
@@ -573,6 +574,7 @@ impl Relay {
                 expires_at_ms,
                 admission_id: admission_id.to_owned(),
                 owner: Some(owner),
+                first_step: None,
             }),
             BudgetAnswer::Verdict(..) | BudgetAnswer::GoOn => Placement::NotKept,
             BudgetAnswer::OwnerChanged => Placement::OwnerChanged,

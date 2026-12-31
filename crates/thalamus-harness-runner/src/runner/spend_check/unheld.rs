@@ -82,6 +82,7 @@ impl Runner {
                     expires_at_ms,
                     admission_id,
                     owner: Some(owner),
+                    first_step: None,
                 };
                 return self
                     .take_hold(session, &run, revision, &hold, credential_id)

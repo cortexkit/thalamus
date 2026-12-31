@@ -18,6 +18,8 @@ use tokio::time::Instant;
 mod account_release;
 #[path = "tests/claude_gate.rs"]
 mod claude_gate;
+#[path = "tests/first_step.rs"]
+mod first_step;
 #[path = "tests/refuse_limit.rs"]
 mod refuse_limit;
 #[path = "tests/restart_guards.rs"]
