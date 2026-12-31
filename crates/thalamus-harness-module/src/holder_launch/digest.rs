@@ -60,12 +60,32 @@ pub fn launch_digest(facts: &serde_json::Value) -> String {
     format!("sha256:{}", hex(&Sha256::digest(bytes)))
 }
 
-/// `sha256:<hex>` of the file at `path`'s content, following links. A file is read once per
-/// process while it stays unchanged ([`kept`]).
+static KEPT: std::sync::LazyLock<kept::Kept> = std::sync::LazyLock::new(Default::default);
+
+/// The file in the module's data folder that spares the next start the reading of unchanged
+/// program files ([`kept`]).
+const KEPT_FILE: &str = "launch-files.json";
+
+/// `sha256:<hex>` of the file at `path`'s content, following links. A file is read again only
+/// after it changed ([`kept`]). This tells an update from no update; it's no proof of where
+/// a file comes from.
 pub fn file_digest(path: &Path) -> io::Result<String> {
-    static KEPT: std::sync::LazyLock<kept::Kept> = std::sync::LazyLock::new(Default::default);
     KEPT.digest(path, std::time::SystemTime::now())
         .map(|(digest, _)| digest)
+}
+
+/// Run `measure`, which asks for the checksums of the files that hosts are launched from, for
+/// the instance that serves the data folder `root`: it takes over what the start before read
+/// and leaves its own for the next one.
+pub(crate) fn with_kept_files<T>(root: &Path, measure: impl FnOnce() -> T) -> T {
+    let file = root.join(KEPT_FILE);
+    KEPT.take_over(&file);
+    let measured = measure();
+    if let Err(error) = KEPT.leave(&file) {
+        tracing::warn!(target: "lifecycle", %error, path = %file.display(),
+            "the checksums of the launch files weren't kept; the next start reads the files again");
+    }
+    measured
 }
 
 /// `sha256:<hex>` of everything under `path`: each entry's path relative to it, in sorted

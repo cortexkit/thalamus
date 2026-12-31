@@ -1080,7 +1080,10 @@ fn held_compat(
     silent: &crate::holder_launch::compat::SilentHolders,
     config: Arc<crate::config::LaunchConfig>,
 ) -> crate::holder_launch::compat::Compat {
-    let mut compat = start_compat(root, config);
+    let phase_started = tokio::time::Instant::now();
+    let mut compat =
+        crate::holder_launch::digest::with_kept_files(root, || start_compat(root, config));
+    log_startup_phase("launch_files", phase_started);
     compat.silent = silent.clone();
     // This process serves the folder, so what it sees of a withdrawal is kept for its next
     // start.
