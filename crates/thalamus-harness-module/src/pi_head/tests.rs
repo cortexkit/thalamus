@@ -1083,6 +1083,14 @@ async fn a_runs_model_is_switched_to_before_its_delivery_goes_out() {
             ],
         ),
         ("same", "pi-model", Some("high"), vec![]),
+        // The model lists call it `none`.
+        (
+            "without",
+            "pi-model",
+            Some("none"),
+            vec![level("off"), json!({"type": "get_state"})],
+        ),
+        ("still without", "pi-model", Some("none"), vec![]),
         (
             "default",
             "pi-model",
@@ -1112,7 +1120,11 @@ async fn a_runs_model_is_switched_to_before_its_delivery_goes_out() {
         assert_eq!(switched, expected, "{id}");
         assert_eq!(
             f.pi.state.lock().unwrap().level,
-            variant.unwrap_or("medium"),
+            match variant {
+                None => "medium",
+                Some("none") => "off",
+                Some(level) => level,
+            },
             "{id}"
         );
         // Pi stores it before the next one may switch.

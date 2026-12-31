@@ -41,17 +41,17 @@ impl PiHeadHost {
         let provider = rpc
             .native_provider(&selection.provider, &selection.model)
             .await;
-        let Some(level) = selection.variant.as_deref() else {
+        let Some(variant) = selection.variant.as_deref() else {
             return rpc
                 .reset_level(provider, &selection.model, true)
                 .await
                 .map_err(failed);
         };
-        if !THINKING_LEVELS.contains(&level) {
+        let Some(level) = thinking_level(variant) else {
             return Err(refused(format!(
-                "{level} isn't one of Pi's thinking levels"
+                "{variant} isn't one of Pi's thinking levels"
             )));
-        }
+        };
         rpc.set_model(provider, &selection.model)
             .await
             .map_err(failed)?;

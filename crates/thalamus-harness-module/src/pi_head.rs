@@ -10,7 +10,7 @@ use crate::bridge::shim_v4::WatchState;
 use crate::StoreAssembly;
 use crate::{
     management::{OpenModel, SharedLedger},
-    pi_hosted::rpc::{Level, ModelRoster, PiRpc, RpcError, THINKING_LEVELS},
+    pi_hosted::rpc::{thinking_level, Level, ModelRoster, PiRpc, RpcError, THINKING_LEVELS},
     runner::{
         export::ExportFile,
         host::{
@@ -2470,7 +2470,21 @@ impl PiHeadHost {
                 .await
                 .map_err(|_| DeliverError::TransportUnavailable)?;
         }
-        let level = model.variant.as_deref();
+        let level = match model
+            .variant
+            .as_deref()
+            .map(|name| (name, thinking_level(name)))
+        {
+            None => None,
+            Some((_, Some(level))) => Some(level),
+            Some((name, None)) => {
+                let error = format!(
+                    "{name} isn't one of Pi's thinking levels ({})",
+                    THINKING_LEVELS.join(", ")
+                );
+                return self.refuse_model(key, reference, request, error);
+            }
+        };
         let provider = rpc.native_provider(&model.provider, &model.model).await;
         let switch = !rpc
             .model()
@@ -2482,13 +2496,6 @@ impl PiHeadHost {
                 _ => false,
             };
         if !ready {
-            if let Some(level) = level.filter(|level| !THINKING_LEVELS.contains(level)) {
-                let error = format!(
-                    "{level} isn't one of Pi's thinking levels ({})",
-                    THINKING_LEVELS.join(", ")
-                );
-                return self.refuse_model(key, reference, request, error);
-            }
             if !self.quiet(key, &rpc) {
                 return Ok(ModelStep::Wait);
             }
@@ -3614,6 +3621,11 @@ impl Host for PiHeadHost {
 
     async fn model_login(&self, model: &OpenModel) -> crate::runner::host::ModelLogin {
         self.sign_in(model).await
+    }
+
+    /// A variant is Pi's thinking level.
+    fn selects_variant(&self, _model: &OpenModel, variant: &str) -> bool {
+        thinking_level(variant).is_some()
     }
 
     /// Each Pi learns models of its own, and the published list is one Pi's.

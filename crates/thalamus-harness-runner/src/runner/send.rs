@@ -569,6 +569,9 @@ pub(super) fn launch_refusal(reply: Value, offered: &[(String, Vec<String>)]) ->
             Some(json!({"field": "model"})),
         ),
         "unsupported_model" => super::head_selection::start_model_refusal(),
+        "unsupported_variant" => {
+            super::head_selection::variant_refusal("the start's model variant")
+        }
         "models_unknown" => super::head_selection::models_unknown(host::ModelsUnknown::Unavailable),
         code if OPERATOR_FAULTS.contains(&code) => Refusal::new(
             errors::HOST_UNAVAILABLE,

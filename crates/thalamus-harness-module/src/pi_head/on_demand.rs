@@ -321,10 +321,10 @@ impl PiHeadHost {
                     .reset_level(provider, &model.id, switch)
                     .await
                     .map_err(Some),
-                Some(level) => {
-                    if !crate::pi_hosted::rpc::THINKING_LEVELS.contains(&level) {
+                Some(variant) => {
+                    let Some(level) = crate::pi_hosted::rpc::thinking_level(variant) else {
                         return Err(None);
-                    }
+                    };
                     if switch {
                         ready
                             .rpc
@@ -350,6 +350,9 @@ impl PiHeadHost {
             ) && self.surely_lacks(&ready.rpc, model).await;
             let reason = if lacks_it {
                 "unsupported_model"
+            } else if error.is_none() {
+                // Pi has no such thinking level, or doesn't have it for this model.
+                "unsupported_variant"
             } else {
                 "pi_model_failed"
             };
