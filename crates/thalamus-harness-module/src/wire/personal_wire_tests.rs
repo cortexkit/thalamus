@@ -259,12 +259,15 @@ impl Daemon {
         let stopped = tokio::time::timeout(Duration::from_secs(12), self.module).await;
         self.sdk.abort();
         let _ = self.sdk.await;
-        use std::io::ErrorKind::{ConnectionAborted, ConnectionReset};
-        match stopped.expect("the module didn't stop").unwrap() {
+        if let Err(error) = stopped.expect("the module didn't stop").unwrap() {
+            use std::io::ErrorKind::{ConnectionAborted, ConnectionReset};
             // Windows' word for a connection that closed while something was still on its way.
-            Err(crate::Error::Io(error))
-                if matches!(error.kind(), ConnectionAborted | ConnectionReset) => {}
-            ended => ended.unwrap(),
+            let io = error
+                .source()
+                .and_then(|e| e.downcast_ref::<std::io::Error>());
+            let closed =
+                io.is_some_and(|e| matches!(e.kind(), ConnectionAborted | ConnectionReset));
+            assert!(closed, "{error:?}");
         }
     }
 }
