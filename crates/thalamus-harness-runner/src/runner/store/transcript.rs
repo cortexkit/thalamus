@@ -42,6 +42,18 @@ pub(crate) struct FullSnapshot {
     pub lineage: String,
 }
 
+/// The newest entry of run `?3`. Without the hint, SQLite walks back from the chat's newest
+/// entry until it meets the run, which reads a long chat once for each of its old runs.
+pub(super) const LAST_RUN_ORDINAL: &str =
+    "SELECT ordinal FROM harness_runner_entry INDEXED BY harness_runner_entry_run
+     WHERE session_ref=?1 AND lineage=?2 AND run_id=?3 ORDER BY ordinal DESC LIMIT 1";
+
+/// [`LAST_RUN_ORDINAL`], passing over the messages named in the JSON list `?4`.
+pub(super) const LAST_VISIBLE_RUN_ORDINAL: &str =
+    "SELECT ordinal FROM harness_runner_entry INDEXED BY harness_runner_entry_run
+     WHERE session_ref=?1 AND lineage=?2 AND run_id=?3
+       AND mid NOT IN (SELECT value FROM json_each(?4)) ORDER BY ordinal DESC LIMIT 1";
+
 impl Tx<'_> {
     pub(crate) fn native_part_position(
         &self,
@@ -57,7 +69,10 @@ impl Tx<'_> {
         lineage: &str,
         run: &str,
     ) -> rusqlite::Result<Option<u64>> {
-        self.tx.prepare_cached("SELECT ordinal FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND run_id=?3 ORDER BY ordinal DESC LIMIT 1")?.query_row(params![self.session_ref,lineage,run], |r| read_u64(r, 0)).optional()
+        self.tx
+            .prepare_cached(LAST_RUN_ORDINAL)?
+            .query_row(params![self.session_ref, lineage, run], |r| read_u64(r, 0))
+            .optional()
     }
 
     pub(crate) fn last_visible_run_ordinal(
@@ -70,7 +85,12 @@ impl Tx<'_> {
             return self.last_run_ordinal(lineage, run);
         }
         let excluded = json!(excluded).to_string();
-        self.tx.prepare_cached("SELECT ordinal FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND run_id=?3 AND mid NOT IN (SELECT value FROM json_each(?4)) ORDER BY ordinal DESC LIMIT 1")?.query_row(params![self.session_ref,lineage,run,excluded], |r| read_u64(r, 0)).optional()
+        self.tx
+            .prepare_cached(LAST_VISIBLE_RUN_ORDINAL)?
+            .query_row(params![self.session_ref, lineage, run, excluded], |r| {
+                read_u64(r, 0)
+            })
+            .optional()
     }
 
     /// An append writes only the new entries. A replacement moves the session to a new
