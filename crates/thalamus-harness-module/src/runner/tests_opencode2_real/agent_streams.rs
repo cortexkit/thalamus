@@ -761,34 +761,26 @@ async fn opencode_move_with_backup(
             payload_reads,
             "an equal cut was downloaded"
         );
-        let applied = source
-            .runner
-            .session(&reference)
-            .unwrap()
-            .unwrap()
-            .plan_identity
-            .unwrap();
+        // The tools of this computer changed while the chat was away. Its program is at rest, so
+        // it comes back with the new plan.
         let mut changed_plan = surface.clone();
         changed_plan["senders"] = json!([]);
-        assert_ne!(
-            super::super::plan::identity(changed_plan.as_object().unwrap()).unwrap(),
-            applied
-        );
-        let adopted = source
-            .call(
-                &from,
+        let changed = super::super::plan::identity(changed_plan.as_object().unwrap()).unwrap();
+        let session = source.runner.session(&reference).unwrap().unwrap();
+        assert_ne!(session.plan_identity.as_ref(), Some(&changed));
+        for (method, params) in [
+            (
+                "harness.host_start",
+                json!({"send_id":"start-reopened","plan":changed_plan,"model":model()}),
+            ),
+            (
                 "session.adopt",
                 json!({"send_id":"adopt-reopened","plan":changed_plan}),
-            )
-            .await;
-        assert_eq!(adopted["applied_plan_digest"], applied);
-        source
-            .call(
-                &from,
-                "session.refresh",
-                json!({"plan":changed_plan,"policy":"immediately","generation":1}),
-            )
-            .await;
+            ),
+        ] {
+            let reply = source.call(&from, method, params).await;
+            assert_eq!(reply["applied_plan_digest"], changed, "{method}: {reply}");
+        }
     }
     let next = "What comes after the move?";
     let turn = || json!({"prompt":next, "send_id":"after-move"});
