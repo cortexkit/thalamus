@@ -1289,9 +1289,9 @@ async fn a_page_reads_its_messages_together() {
         json!({"id":format!("step-{n}"),"kind":"prompt","role":"user","status":3,
             "parts":[{"text":format!("prompt {n}")}]})
     };
-    let chat = Chat::new(ANTIGRAVITY, (0..40).map(prompt).collect()).await;
+    let chat = Chat::new(ANTIGRAVITY, (0..150).map(prompt).collect()).await;
     let history = chat.runner.closed_history(&chat.reference).await.unwrap();
-    for (limit, reads) in [(40, 3), (3, 1), (1, 1)] {
+    for (limit, reads) in [(150, 3), (40, 1), (1, 1)] {
         chat.reads.store(0, Ordering::Relaxed);
         let page = chat
             .runner
