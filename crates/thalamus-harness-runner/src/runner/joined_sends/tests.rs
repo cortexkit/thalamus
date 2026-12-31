@@ -85,6 +85,60 @@ fn sends_beside_a_picture_are_found_in_their_own_parts() {
     assert_eq!(parts, [1, 2, 2]);
 }
 
+/// Claude Code ends a text with a line feed when another one follows it, and says between them
+/// that the person stopped the first message's turn.
+#[test]
+fn unanswered_sends_are_found_in_the_message_they_were_joined_into() {
+    let block = |text: &str| json!({"type": "text", "text": text});
+    let sends = [sent("a", "first\nmessage"), sent("b", "ends in a line\n")];
+    for between in [
+        vec![],
+        vec!["[Request interrupted by user]\n"],
+        vec!["[Request interrupted by user for tool use]\n"],
+    ] {
+        let mut blocks = vec![block("first\nmessage\n")];
+        blocks.extend(between.iter().map(|text| block(text)));
+        blocks.push(block("ends in a line\n"));
+        let message = json!({"role": "user", "content": blocks});
+        assert_eq!(
+            words(&message, &sends),
+            pairs(&[("a", "first\nmessage"), ("b", "ends in a line\n")]),
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn a_removed_send_is_found_beside_words_that_are_not_its_own() {
+    let digests = |texts: &[&str]| {
+        texts
+            .iter()
+            .map(|text| delivery_text_sha256(text))
+            .collect()
+    };
+    let blocks = |texts: &[&str]| {
+        let block = |text: &&str| json!({"type": "text", "text": text});
+        json!({"role": "user", "content": texts.iter().map(block).collect::<Vec<_>>()})
+    };
+    let joined = blocks(&["one\ntwo\n", "new words"]);
+    assert_eq!(
+        beside_others(&joined, digests(&["other", "one", "two"])),
+        [1, 2]
+    );
+    // Part of a text is no message.
+    assert_eq!(beside_others(&joined, digests(&["one"])), [0; 0]);
+    // A text alone is a message of its own: the same words typed again.
+    assert_eq!(beside_others(&blocks(&["one"]), digests(&["one"])), [0; 0]);
+    // The word of a stop beside it makes it a message that was written anew.
+    for stopped in [
+        "[Request interrupted by user]",
+        "[Request interrupted by user]\n",
+    ] {
+        let alone = blocks(&["one\n", stopped]);
+        assert_eq!(beside_others(&alone, digests(&["two", "one"])), [1]);
+    }
+}
+
 #[test]
 fn a_text_that_the_sends_do_not_make_up_names_none_of_them() {
     let message = json!({"role": "user", "content": "one\ntwo"});

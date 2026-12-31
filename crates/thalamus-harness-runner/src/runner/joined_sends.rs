@@ -64,7 +64,31 @@ pub(super) fn of_joined_text(message: &Value, deliveries: &[SendFacts]) -> Vec<J
     sends.collect::<Option<_>>().unwrap_or_default()
 }
 
-/// The message's text parts that hold anything, with their positions among its parts.
+/// Which of `digests`, each of one send's text, stand in `message` beside words that are none of
+/// theirs: a text part counts when it is made up of such texts alone. Claude Code's own word that
+/// the turn was stopped counts as such words, because it gives the message a new id as well. Empty
+/// for a message with a single text part, which holds no message but its own.
+pub(super) fn beside_others(message: &Value, digests: Vec<String>) -> Vec<usize> {
+    let texts = texts(message);
+    if texts.len() < 2 && !holds_a_stop_word(message) {
+        return Vec::new();
+    }
+    let mut left: Vec<Option<String>> = digests.into_iter().map(Some).collect();
+    for text in texts.chunks(1) {
+        let mut search = Search {
+            texts: text,
+            left,
+            found: Vec::new(),
+            every_send: false,
+        };
+        search.from(0, 0);
+        left = search.left;
+    }
+    let found = left.iter().enumerate().filter(|(_, left)| left.is_none());
+    found.map(|(at, _)| at).collect()
+}
+
+/// The message's text parts that hold words of a send, with their positions among its parts.
 fn texts(message: &Value) -> Vec<(u32, &str)> {
     if let Some(text) = message["content"].as_str() {
         return vec![(0, text)];
@@ -76,6 +100,21 @@ fn texts(message: &Value) -> Vec<(u32, &str)> {
         .filter_map(|(at, block)| Some((u32::try_from(at).ok()?, block["text"].as_str()?)))
         .filter(|(_, text)| !text.is_empty())
         .collect()
+}
+
+fn holds_a_stop_word(message: &Value) -> bool {
+    let mut blocks = message["content"].as_array().into_iter().flatten();
+    blocks.any(|block| block["text"].as_str().is_some_and(says_stopped))
+}
+
+/// Whether Claude Code wrote `text` itself, to say that the person stopped the turn.
+fn says_stopped(text: &str) -> bool {
+    [
+        host_codes::INTERRUPTED_TEXT,
+        host_codes::INTERRUPTED_FOR_TOOL_USE_TEXT,
+    ]
+    .iter()
+    .any(|marker| text == *marker || Some(text) == marker.strip_suffix(SEPARATOR))
 }
 
 impl Runner {

@@ -101,6 +101,23 @@ async fn a_receipt_follows_the_words_into_the_message_that_joins_them() {
     }
 }
 
+/// Claude Code writes a stopped message anew with its own word about the stop. The next message
+/// can join it later, or stand behind an answer that Claude Code puts between.
+#[tokio::test]
+async fn a_receipt_follows_a_stopped_message_that_stands_alone_and_then_joins_another() {
+    let (f, key, mids) = chat(&["the person's words", "the next message"]).await;
+    let stopped = user(&["the person's words\n", "[Request interrupted by user]"]);
+    rewrite(&f, &key, &[&mids[0]], &[("stopped", &stopped)]);
+    assert_eq!(sends_of(&f, &key, "stopped"), ["send-0"]);
+    let joined = user(&[
+        "the person's words\n",
+        "[Request interrupted by user]\n",
+        "the next message",
+    ]);
+    rewrite(&f, &key, &["stopped", &mids[1]], &[("joined", &joined)]);
+    assert_eq!(sends_of(&f, &key, "joined"), ["send-0", "send-1"]);
+}
+
 #[tokio::test]
 async fn a_receipt_stays_when_its_message_does_or_its_words_are_gone() {
     let (f, key, mids) = chat(&["kept", "yes"]).await;
