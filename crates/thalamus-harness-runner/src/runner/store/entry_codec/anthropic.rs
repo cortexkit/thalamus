@@ -409,3 +409,13 @@ fn source_data(block: &Value, at: &str, out: &mut Vec<Payload>) {
     }
     media::strings(source, &source_at, &|key| key == "data", out);
 }
+
+/// Whether `message` is the answer that Claude Code writes itself when a turn begins after
+/// messages that nobody answered. The model gets it, because the roles must alternate, but
+/// nobody said it. `message` is one of Claude Code's own rows, whose model no provider has.
+pub fn filler_answer(message: &Value) -> bool {
+    message["role"] == "assistant"
+        && message["model"] == "<synthetic>"
+        && matches!(message["content"].as_array().map(Vec::as_slice), Some([block])
+            if block["type"] == "text" && block["text"] == "No response requested.")
+}
