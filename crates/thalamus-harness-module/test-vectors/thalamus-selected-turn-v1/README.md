@@ -2,7 +2,7 @@
 
 What an app sends and what the runner answers for `session.send` with
 `delivery: "selected_turn"` (llm-runner contract, section 9.39). Third-Party Harnesses declares
-the group from 0.1.6 on. Each file holds one `request` and its `reply` or `error`. Every sent
+the group from 0.1.7 on. Each file holds one `request` and its `reply` or `error`. Every sent
 message and every model is made up, and run ids are numbered in the order in which they appear.
 
 The first ten steps are one chat, in the order of their numbers:
