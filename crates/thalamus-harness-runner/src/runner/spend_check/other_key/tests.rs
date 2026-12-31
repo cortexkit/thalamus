@@ -96,6 +96,28 @@ fn questions(fake: &Fake, method: &str) -> Vec<Value> {
         .collect()
 }
 
+/// The admissions that Routing was told are over, each with its run. Waits for the first one.
+async fn ended_admissions(fake: &Fake) -> Vec<(String, String)> {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let ended: Vec<_> = questions(fake, "route.account_observe")
+                .into_iter()
+                .filter(|told| told["kind"] == "run_finished")
+                .map(|told| {
+                    let name = |member: &str| told[member].as_str().unwrap().to_owned();
+                    (name("admission_id"), name("run_id"))
+                })
+                .collect();
+            if !ended.is_empty() {
+                return ended;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("Routing hears that the first admission is over")
+}
+
 fn searches(fake: &Fake) -> Vec<Value> {
     questions(fake, "route.account_for")
         .into_iter()
@@ -103,7 +125,7 @@ fn searches(fake: &Fake) -> Vec<Value> {
         .collect()
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn spending_key_group_is_not_advertised_until_enabled() {
     let f = stand_in::fixture();
     let owner = stand_in::owner();
@@ -121,7 +143,7 @@ async fn spending_key_group_is_not_advertised_until_enabled() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn spending_key_switches_plugin_steps_and_keeps_each_question_separate() {
     for (spare_refuses, no_hold) in [(false, false), (true, false), (false, true)] {
         let host = if no_hold { host::PI } else { host::OPENCODE2 };
@@ -213,10 +235,13 @@ async fn spending_key_switches_plugin_steps_and_keeps_each_question_separate() {
             .unwrap()
             .ended_run_id
             .is_none());
+        // The turn goes on, but it is over for the first key's account.
+        let ended = ended_admissions(&fake).await;
+        assert_eq!(ended, [(a.admission_id.clone(), run.clone())]);
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn spending_key_bare_allow_returns_the_candidate_and_keeps_searching() {
     let f = stand_in::fixture();
     let owner = stand_in::owner();
@@ -282,7 +307,59 @@ async fn spending_key_bare_allow_returns_the_candidate_and_keeps_searching() {
     assert!(returned < tried_next);
 }
 
-#[tokio::test]
+/// Routing leaves out the keys that the question names as used up. If it grants one of them
+/// anyway, the step waits and asks again: that key's limit has already said no.
+#[tokio::test(start_paused = true)]
+async fn spending_key_never_tries_a_refused_key_again() {
+    let f = stand_in::fixture();
+    let owner = stand_in::owner();
+    let fake = fake();
+    attach(&f, &fake, true);
+    let (session, _) = start(&f, &owner, false).await;
+    step(&f, &session, "one").await;
+    {
+        let mut routes = fake.account_script.lock().unwrap();
+        for _ in 0..2 {
+            routes.push_back(Box::new(|| Ok(grant("b", Some("apikey"), true, false))));
+        }
+        routes.push_back(Box::new(|| Ok(grant("c", Some("apikey"), true, false))));
+    }
+    fake.verdict_script.lock().unwrap().extend([
+        Ok(refusal("sign_in", "a")),
+        Ok(refusal("sign_in", "b")),
+        Ok(json!({"decision":"allow"})),
+    ]);
+
+    let waiting = step(&f, &session, "two").await;
+    assert_eq!(
+        waiting["refused"]["routing_code"],
+        spend_wait::UNAVAILABLE,
+        "{waiting}"
+    );
+    let asked = |fake: &Fake| {
+        questions(fake, "budget.verdict")
+            .iter()
+            .map(|ask| ask["credential_id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(asked(&fake), ["a", "b"]);
+
+    f.clock.fetch_add(10_000, Ordering::SeqCst);
+    f.runner.schedule_spend_reask(&session).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while asked(&fake).len() < 3 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the waiting step asks again");
+    assert_eq!(asked(&fake), ["a", "b", "c"]);
+    let search = searches(&fake);
+    assert_eq!(search[1]["other_key"]["limited_keys"], json!(["a", "b"]));
+    assert_eq!(search[2], search[1]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn spending_key_wider_limit_or_no_key_asks_the_present_key_once() {
     for reason in [
         "no_other_key",
@@ -345,7 +422,7 @@ async fn spending_key_wider_limit_or_no_key_asks_the_present_key_once() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn spending_key_refuse_ends_without_a_card_and_only_announces_known_exhaustion() {
     for (reader, exhausted, wider) in [
         (true, true, false),
@@ -405,7 +482,7 @@ async fn spending_key_refuse_ends_without_a_card_and_only_announces_known_exhaus
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn spending_key_leaves_other_accounts_and_routers_byte_equal() {
     for (method, hold, credits, groups) in [
         (Some("oauth"), true, true, [true, true]), // A no-extra-cost admission may only grant a plan.
@@ -769,7 +846,7 @@ async fn spending_key_abandoned_search_returns_a_late_hold_while_the_final_check
     assert_eq!(questions(&fake, "budget.verdict")[2], final_asked[1]);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn spending_key_incompatible_router_retires_a_candidate_or_a_return_that_cannot_finish() {
     for returning in [false, true] {
         let f = stand_in::fixture();
@@ -848,7 +925,7 @@ async fn spending_key_incompatible_router_retires_a_candidate_or_a_return_that_c
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn spending_key_stop_returns_a_grant_that_answers_after_the_host_stops_waiting() {
     let f = stand_in::fixture();
     let owner = stand_in::owner();
@@ -922,7 +999,7 @@ async fn spending_key_stop_returns_a_grant_that_answers_after_the_host_stops_wai
         .any(|(_, op, body)| op == "budget.verdict" && body["credential_id"] == "b"));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn spending_key_stop_drops_each_saved_wait_without_using_a_provisional_admission() {
     for phase in ["first", "candidate", "final"] {
         let f = stand_in::fixture();
@@ -1008,7 +1085,7 @@ async fn spending_key_stop_drops_each_saved_wait_without_using_a_provisional_adm
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn spending_key_late_old_bill_keeps_the_old_admission() {
     let f = stand_in::fixture();
     let owner = stand_in::owner();
@@ -1066,7 +1143,7 @@ async fn spending_key_late_old_bill_keeps_the_old_admission() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn spending_key_gateway_answer_names_the_new_choice_and_step_token() {
     let f = stand_in::fixture_for(host::CLAUDE_CODE);
     let mut owner = stand_in::owner();
@@ -1126,7 +1203,7 @@ async fn spending_key_gateway_answer_names_the_new_choice_and_step_token() {
     assert_eq!(questions(&fake, "budget.verdict").len(), 2);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn spending_key_leaves_side_questions_and_warms_unchanged() {
     let f = stand_in::fixture();
     let owner = stand_in::owner();
@@ -1181,7 +1258,7 @@ async fn spending_key_leaves_side_questions_and_warms_unchanged() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn spending_key_unrelated_routing_refusal_is_terminal_without_a_final_question() {
     let f = stand_in::fixture();
     let owner = stand_in::owner();
