@@ -4481,6 +4481,7 @@ fn advertised_host(host: Host) -> BTreeSet<Capability> {
         Capability::SpendCheckWait,
         Capability::SpendingUnsettled,
         Capability::FollowsFolder,
+        Capability::OtherKeyAtLimit,
     ]);
     // The kit selects cases before startup. The gateway and the configured
     // loopback providers add both cache groups to the live role description.
