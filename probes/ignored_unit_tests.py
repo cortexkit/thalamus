@@ -71,7 +71,6 @@ LOCAL_RESTORE_TRIALS = {
 LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_claude_code_real::through_a_proxy::real_claude_code_a_chat_goes_through_the_computers_proxy",
     "thalamus-harness-module antigravity::host::tests_real::through_a_proxy::real_antigravity_a_chat_goes_through_the_computers_proxy",
-    "thalamus-harness-module person_store_real::real_person_store_matches_http_before_and_after_shutdown",
     "thalamus-harness-module runner::tests_opencode2_real::through_a_proxy::real_opencode2_a_chat_goes_through_the_computers_proxy",
     "thalamus-harness-module runner::tests_opencode2_real::through_a_proxy::real_opencode2_a_proxy_that_refuses_ends_the_run_with_its_code",
     "thalamus-harness-module pi_hosted::tests::real::through_a_proxy::real_pi_a_chat_goes_through_the_computers_proxy",
@@ -1781,6 +1780,8 @@ LOCAL_STRESS = {
 # Ignored tests that compile only with the module's `test-support` feature, because they
 # use its test-only helpers. The real-host suites, run with that feature, run them.
 TEST_SUPPORT_ONLY = {
+    # A person's OpenCode, with its database read beside its answers.
+    "thalamus-harness-module person_store_real::real_person_store_matches_http_before_and_after_shutdown",
     # A picture that a tool read, listed under its call on each host.
     "thalamus-harness-module pi_hosted::tests::real::read_tool::real_pi_read_png_tool_media_refs",
     "thalamus-harness-module pi_hosted::tests::real::read_tool::real_pi_hands_on_the_webp_of_a_tool_as_it_is",

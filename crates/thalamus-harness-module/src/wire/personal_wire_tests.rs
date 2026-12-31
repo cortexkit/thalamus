@@ -326,7 +326,11 @@ async fn personal_apps_is_direct_and_does_not_open_the_personal_store() {
     assert_eq!(app["entry"]["key"], "plugins");
     assert_eq!(
         app["entry"]["value"],
-        json!(root.path().join("personal/app/opencode2"))
+        json!(root
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("personal/app/opencode2"))
     );
     assert!(!root.path().join("personal").exists());
     bind_app(&mut daemon, 18, Some("no")).await;
