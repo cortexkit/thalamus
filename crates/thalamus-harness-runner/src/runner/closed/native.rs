@@ -95,8 +95,20 @@ pub(super) struct Rows<'a> {
     /// The last message that the page can hold.
     last: u64,
     purpose: Purpose,
+    /// Whether the compaction provider reads whom a message speaks for, once it is asked.
+    speaks_for: Option<bool>,
+    /// The messages that belong to a call or a result of a later message, by its number, until
+    /// its turn comes.
+    contexts: HashMap<u64, ToolContext>,
+    /// What the runner knows of the messages up to the one with this number, and of those that
+    /// belong to their calls and results.
+    known: Option<(u64, crate::neutral::Known)>,
     pub(super) work: ClosedWork,
 }
+
+/// A message with those that hold the calls of its results and the results of its calls: their
+/// ids by number, and the messages in that order.
+type ToolContext = (BTreeMap<u64, String>, Vec<Value>);
 
 impl<'a> Rows<'a> {
     pub(super) fn new(
@@ -116,6 +128,9 @@ impl<'a> Rows<'a> {
             given,
             last,
             purpose,
+            speaks_for: None,
+            contexts: HashMap::new(),
+            known: None,
             work: ClosedWork::default(),
         }
     }
@@ -301,20 +316,22 @@ impl<'a> Rows<'a> {
         let reference = &self.history.reference;
         let harness = self.session.harness.as_str();
         let refuse = |why: &str| message_refusal(ordinal, mid, why);
-        let (order, ordered) = self.tool_context(ordinal, mid, raw).await?;
+        let (order, ordered) = match self.contexts.remove(&ordinal) {
+            Some(context) => context,
+            None => self.tool_context(ordinal, mid, raw).await?,
+        };
         let results = before::Results::of(harness, &order, &ordered);
         // Only the entry itself needs what the runner knows of its message. Looking up the view
         // under which a reply was written can store that view, and a chat about to move refuses
         // every write.
-        let known = match self.purpose {
-            Purpose::Facts => crate::neutral::Known::default(),
-            _ => self
-                .runner
-                .compaction_known(reference, self.session, &ordered)
+        if self.purpose != Purpose::Facts {
+            self.know(ordinal, &order, &ordered)
                 .await
-                .map_err(|error| refuse(&error.message))?,
-        };
-        let entry = before::map_one(harness, raw, ordinal, &known, &results)
+                .map_err(|error| refuse(&error.message))?;
+        }
+        let unasked = crate::neutral::Known::default();
+        let known = self.known.as_ref().map_or(&unasked, |(_, known)| known);
+        let entry = before::map_one(harness, raw, ordinal, known, &results)
             .map_err(refuse)?
             .ok_or_else(|| refuse("the index names a message that is not a neutral entry"))?;
         // A sealed message is all that is left once the harness's copy is gone, so it can't lack
@@ -356,10 +373,18 @@ impl<'a> Rows<'a> {
         let runner = self.runner;
         let compaction = runner.compaction();
         let mut entry = match compaction.filter(|_| self.purpose != Purpose::Facts) {
-            Some(compaction) => compaction
-                .sessions
-                .full_read_entry(reference, &entry, self.history.model.as_ref())
-                .map_err(|why| refuse(&why))?,
+            Some(compaction) => {
+                let sessions = &compaction.sessions;
+                let speaks_for = match self.speaks_for {
+                    Some(known) => known,
+                    None => *self.speaks_for.insert(
+                        sessions
+                            .reads_speaks_for(reference)
+                            .map_err(|why| refuse(&why))?,
+                    ),
+                };
+                sessions.full_read_entry(reference, &entry, self.history.model.as_ref(), speaks_for)
+            }
             None => entry,
         };
         let tag_base = match row.numbers {
@@ -453,12 +478,57 @@ impl<'a> Rows<'a> {
         Ok((message, beside))
     }
 
+    /// Look up what the runner knows of message `ordinal`, and with it of those that the page
+    /// needs next: the lookups take longer than to use what they find.
+    async fn know(
+        &mut self,
+        ordinal: u64,
+        order: &BTreeMap<u64, String>,
+        ordered: &[Value],
+    ) -> Result<(), Refusal> {
+        if self.known.as_ref().is_some_and(|(at, _)| ordinal <= *at) {
+            return Ok(());
+        }
+        let mut through = ordinal;
+        for at in ordinal + 1..=self.last.min(ordinal + TOGETHER - 1) {
+            // Whatever is wrong with a later message shows when its turn comes.
+            let Ok(row) = self.get(at, false).await else {
+                break;
+            };
+            let mid = row.raw["id"].as_str().expect("checked native id");
+            let Ok(context) = self.tool_context(at, mid, &row.raw).await else {
+                break;
+            };
+            self.contexts.insert(at, context);
+            through = at;
+        }
+        let (runner, reference) = (self.runner, &self.history.reference);
+        let mut rows: BTreeMap<u64, &Value> = order.keys().copied().zip(ordered).collect();
+        for (order, ordered) in self.contexts.values() {
+            rows.extend(order.keys().copied().zip(ordered));
+        }
+        let rows: Vec<&Value> = rows.into_values().collect();
+        let known = match runner
+            .compaction_known(reference, self.session, &rows)
+            .await
+        {
+            Ok(known) => (through, known),
+            Err(_) if through > ordinal => {
+                let alone = runner.compaction_known(reference, self.session, ordered);
+                (ordinal, alone.await?)
+            }
+            Err(why) => return Err(why),
+        };
+        self.known = Some(known);
+        Ok(())
+    }
+
     async fn tool_context(
         &mut self,
         ordinal: u64,
         mid: &str,
         raw: &Value,
-    ) -> Result<(BTreeMap<u64, String>, Vec<Value>), Refusal> {
+    ) -> Result<ToolContext, Refusal> {
         let harness = self.session.harness.as_str();
         let refuse = |why| message_refusal(ordinal, mid, why);
         assert_unique_calls(harness, ordinal, raw)?;
