@@ -9,6 +9,8 @@ pub(super) enum Withdrawing {
     Unknown,
     /// It refuses a member that it doesn't know.
     Strict,
+    /// It refuses every one, for a reason of its own.
+    Refuses,
     /// It never answers one.
     Silent,
     /// It ends the call that it withdraws, too.
@@ -46,6 +48,11 @@ pub(super) async fn withdraw(provider: &Yielding, body: &Value) -> Result<Value,
             })
         }
         Withdrawing::Strict => Ok(json!({"answer": "withdrawn"})),
+        Withdrawing::Refuses => Err(Outcome::ProviderError {
+            code: "invalid_request".into(),
+            message: "malformed key".into(),
+            detail: json!({"field": "arguments.call_key", "reason": "malformed"}),
+        }),
         Withdrawing::Silent => std::future::pending().await,
         Withdrawing::Ends => {
             provider.end.send_replace(Some(false));
@@ -80,6 +87,8 @@ async fn a_provider_hears_of_a_persons_stop_before_its_request_is_cut() {
         (Withdrawing::Unknown, vec![TOLD, "closed"]),
         // An older provider that refuses the reason still hears the withdrawal.
         (Withdrawing::Strict, vec![TOLD, "withdraw key -", "closed"]),
+        // Nothing is asked again when it's not the reason that it refuses.
+        (Withdrawing::Refuses, vec![TOLD, "closed"]),
         (Withdrawing::Silent, vec![TOLD, "closed"]),
         (Withdrawing::Ends, vec![TOLD, "closed"]),
     ] {
