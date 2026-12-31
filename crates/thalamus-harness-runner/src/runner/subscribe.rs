@@ -662,6 +662,7 @@ impl Runner {
             subscription.history_version = session.history_version;
         }
         Ok(Ok(EventPage {
+            full: rows.len() >= SUBSCRIBE_BATCH,
             events: store::decode_event_rows(rows)?,
             harness: session_harness.unwrap_or_default(),
             keys,
@@ -690,7 +691,8 @@ impl Runner {
 
     /// Whether an event was stored after the page was read that the subscriber doesn't have
     /// yet. The harness can take a while to hand over the calls of a page, and a run can start
-    /// and speak meanwhile. Its words then wait for the next page, which has its start.
+    /// and speak meanwhile. Its words then wait for the next page, which has its start. The same
+    /// goes for a full page ([`EventPage::full`]).
     fn events_follow(&self, subscription: &Subscription) -> Result<bool, Error> {
         if !subscription.changes.has_changed().unwrap_or(false) {
             return Ok(false);
@@ -712,6 +714,7 @@ impl Runner {
         tools: ToolSources,
     ) -> Result<Vec<Value>, Error> {
         let EventPage {
+            full,
             events,
             harness,
             keys,
@@ -1068,7 +1071,8 @@ impl Runner {
         let mut block_frames = BTreeMap::new();
         let mut block_seals = BTreeMap::new();
         let mut attached_now = false;
-        let events_first = replay_done && !awaits_words && self.events_follow(subscription)?;
+        let events_first =
+            replay_done && !awaits_words && (full || self.events_follow(subscription)?);
         // The control page may have been read before a stamp change committed. Check
         // under the same lock as the drain so new words cannot slip past that control.
         let states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
@@ -2050,6 +2054,8 @@ struct EventPage {
     keys: super::call_identity::CallKeys,
     changed_messages: bool,
     names: super::model_names::ModelNames,
+    /// As many events as a page holds, so there can be more already.
+    full: bool,
 }
 
 /// The first half of reading the calls of the tool events in `events` ([`tool_sources`]),

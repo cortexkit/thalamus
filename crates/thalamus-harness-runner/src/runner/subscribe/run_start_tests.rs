@@ -219,3 +219,41 @@ async fn a_message_is_announced_after_its_runs_start() {
         assert_eq!(store.read(&reference, held).unwrap(), starts);
     }
 }
+
+/// More events are stored than one page holds, and the last of them starts the run.
+#[tokio::test]
+async fn words_wait_for_a_start_that_the_full_page_before_them_has_no_room_for() {
+    let (f, owner, run) = pending().await;
+    let reference = owner.session_ref().unwrap();
+    let last = f.runner.store.last_cursor(&reference).unwrap().unwrap();
+    let from = json!({"from": last.to_head()});
+    let mut subscription = f.runner.subscribe(&owner, &from).await.unwrap();
+    f.runner
+        .store
+        .write(&reference, |tx| {
+            for _ in 0..SUBSCRIBE_BATCH {
+                tx.event(json!({"event": "resume"}));
+            }
+            set_state(tx, &run, "active")
+        })
+        .unwrap();
+    let word = json!({"type": "text_delta", "mid": "step-1", "part": "0", "delta": "word"});
+    let batch = EventBatch {
+        gap: false,
+        batch: vec![json!({"kind": "display", "event": word})],
+    };
+    f.runner.ingest_events(&reference, batch).await.unwrap();
+    let mut kinds = Vec::new();
+    for page in 0..2 {
+        for frame in f.runner.poll(&mut subscription).unwrap() {
+            let kind = frame["event"]["type"].as_str().unwrap_or_default();
+            if ["text_delta", "run_started"].contains(&kind) {
+                kinds.push((page, kind.to_owned()));
+            }
+        }
+    }
+    assert_eq!(
+        kinds,
+        [(1, "run_started".to_owned()), (1, "text_delta".to_owned())]
+    );
+}
