@@ -1,6 +1,6 @@
 [package]
 name = "thalamus-harness-pi"
-version = "0.1.7"
+version = "0.1.6"
 edition = "2021"
 license.workspace = true
 publish = false
