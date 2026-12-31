@@ -9,7 +9,12 @@
 //! can be committed, [`compare`] maps the staged messages once more, from the bytes the
 //! destination will read, and holds them against the list.
 
-use super::{beside, mapping::Source, spool::Spool, unavailable, Refusal, CLAUDE_CODE};
+use super::{
+    beside,
+    mapping::{CallIds, Source},
+    spool::Spool,
+    unavailable, Refusal, CLAUDE_CODE,
+};
 use crate::neutral::reply_text::Cleaning;
 use crate::neutral::{self, mapping::map_numbered_rows, Known};
 use crate::runner::closed::Bodies;
@@ -148,7 +153,11 @@ struct OriginPart {
 enum Kind {
     Text,
     Reasoning,
-    Tool { call: String, finished: bool },
+    Tool {
+        call: String,
+        renamed: Option<String>,
+        finished: bool,
+    },
     Other,
 }
 
@@ -161,6 +170,7 @@ fn words(text: &str) -> Option<String> {
 
 impl Origin {
     fn new(ordinal: u64, entry: &Entry) -> Self {
+        let mut ids = CallIds::default();
         let parts = entry
             .parts
             .iter()
@@ -176,10 +186,13 @@ impl Origin {
                         (Kind::Reasoning, text.as_deref().and_then(words), Vec::new())
                     }
                     PartBody::Tool(tool) => (
-                        Kind::Tool {
-                            call: tool.call_id.clone(),
-                            finished: finished(&tool.status),
-                        },
+                        origin_call(
+                            &mut ids,
+                            &entry.mid,
+                            &part.id,
+                            &tool.call_id,
+                            finished(&tool.status),
+                        ),
                         // A failed call stored without an error reads as `null`.
                         tool.output
                             .as_deref()
@@ -212,6 +225,7 @@ impl Origin {
     /// it out. Reasoning that stood only beside the message isn't: the source's
     /// `session.entries` has no such part, and only apps may learn of it.
     fn packaged(entry: &package::Entry) -> Self {
+        let mut ids = CallIds::default();
         let parts = entry
             .parts
             .iter()
@@ -228,10 +242,13 @@ impl Origin {
                         reasoning.omitted,
                     ),
                     package::Part::Tool(tool) => (
-                        Kind::Tool {
-                            call: tool.call_id.clone(),
-                            finished: tool.status != package::ToolStatus::Running,
-                        },
+                        origin_call(
+                            &mut ids,
+                            &entry.source_mid,
+                            part.id(),
+                            &tool.call_id,
+                            tool.status != package::ToolStatus::Running,
+                        ),
                         packaged_output(tool).and_then(words),
                         tool.attachments
                             .iter()
@@ -263,6 +280,24 @@ impl Origin {
 
     fn listed(&self, parts: Vec<SourcePart>) -> SourceEntry {
         SourceEntry::new(EntryRef::new(self.ordinal, self.mid.clone()), parts)
+    }
+}
+
+fn origin_call<'a>(
+    ids: &mut CallIds<'a>,
+    mid: &str,
+    part: &str,
+    call: &'a str,
+    finished: bool,
+) -> Kind {
+    let renamed = match ids.id(mid, part, call) {
+        std::borrow::Cow::Owned(id) => Some(id),
+        std::borrow::Cow::Borrowed(_) => None,
+    };
+    Kind::Tool {
+        call: call.to_owned(),
+        renamed,
+        finished,
     }
 }
 
@@ -1054,6 +1089,7 @@ impl OriginPart {
             (
                 Kind::Tool {
                     call,
+                    renamed,
                     finished: done,
                 },
                 PartBody::Tool(tool),
@@ -1076,7 +1112,7 @@ impl OriginPart {
                         .iter()
                         .all(|id| attachments.contains(id.as_str())),
                 };
-                tool.call_id == *call
+                (tool.call_id == *call || renamed.as_ref() == Some(&tool.call_id))
                     && named
                     && (!done
                         || finished(&tool.status)

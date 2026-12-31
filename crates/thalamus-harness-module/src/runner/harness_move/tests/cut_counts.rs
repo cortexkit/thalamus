@@ -90,13 +90,13 @@ fn forward_rows() -> (Vec<Value>, BTreeMap<String, SourceCuts>) {
         (
             "oc-2".to_owned(),
             SourceCuts::from([
-                ("call_a".into(), bound("call_a", 1, 2)),
-                ("call_err".into(), bound("call_err", 3, 4)),
+                ("0".into(), bound("call_a", 1, 2)),
+                ("2".into(), bound("call_err", 3, 4)),
             ]),
         ),
         (
             "oc-5".to_owned(),
-            SourceCuts::from([("call_a".into(), bound("call_a", 5, 6))]),
+            SourceCuts::from([("0".into(), bound("call_a", 5, 6))]),
         ),
     ]);
     (rows, cuts)
@@ -182,8 +182,8 @@ fn harness_move_forward_names_each_counted_result_where_claude_code_binds_it() {
     assert!(finished.list.messages.carried_cuts().is_empty());
 }
 
-#[test]
-fn harness_move_forward_refuses_counts_on_a_result_it_cannot_name() {
+#[tokio::test]
+async fn harness_move_names_the_count_on_the_second_call_with_one_id() {
     let rows = vec![
         user("question"),
         assistant(
@@ -197,12 +197,110 @@ fn harness_move_forward_refuses_counts_on_a_result_it_cannot_name() {
     ];
     let cuts = BTreeMap::from([(
         "oc-2".to_owned(),
-        SourceCuts::from([("call_dup".into(), bound("call_dup", 1, 1))]),
+        SourceCuts::from([("1".into(), bound("call_dup", 1, 2))]),
     )]);
-    let error = map_counted(&rows, cuts).err().unwrap();
-    assert!(error.contains("can't be named exactly"), "{error}");
-    // The same rows without counts still move.
-    map_counted(&rows, BTreeMap::new()).unwrap();
+    let (finished, bytes) = map_counted(&rows, cuts.clone()).unwrap();
+    let (mids, bodies) = journal_entries(&bytes);
+    let calls = &bodies[&mids[1]]["message"]["content"];
+    let second = calls[1]["id"].as_str().unwrap();
+    assert_eq!(calls[0]["id"], "call_dup");
+    assert_ne!(second, "call_dup");
+    let results = &bodies[&mids[2]]["message"]["content"];
+    assert_eq!(results[0]["tool_use_id"], "call_dup");
+    assert_eq!(results[1]["tool_use_id"], second);
+    assert_eq!(
+        finished.list.messages.carried_cuts(),
+        [(
+            format!("{}/{second}", mids[1]),
+            Some(mids[2].clone()),
+            Some("1".into()),
+            1,
+            2
+        )]
+    );
+
+    let mut pi_bytes = Vec::new();
+    let mut pi = crate::runner::harness_move::pi::Transcript::new(
+        &mut pi_bytes,
+        crate::runner::harness_move::pi::Session {
+            source_ref: "sample",
+            native: Uuid::nil().to_string(),
+            name: "sample".into(),
+            folder: "/synthetic".into(),
+            created: 1,
+            provider: "anthropic",
+        },
+        MoveList::new(42, spool::Spool::memory()),
+        true,
+        hosts(),
+    );
+    for (at, row) in rows.iter().enumerate() {
+        let mid = format!("oc-{}", at + 1);
+        pi.push(
+            Source {
+                mid: mid.clone(),
+                ordinal: Some(at as u64 + 1),
+            },
+            Some(row),
+            BTreeMap::new(),
+            &cuts.get(&mid).cloned().unwrap_or_default(),
+        )
+        .unwrap();
+    }
+    let written = pi.finish(None).unwrap();
+    let carried = written.list.messages.carried_cuts();
+    let [(key, None, None, 1, 2)] = carried.as_slice() else {
+        panic!("{carried:?}")
+    };
+    let (reply, call) = key.split_once('/').unwrap();
+    assert!(!reply.is_empty());
+    assert_eq!(call, second);
+
+    let (f, _, request) = source(false).await;
+    let previous = f.runner.session(&request.session_ref).unwrap().unwrap();
+    let mut oc_bytes = Vec::new();
+    let mut oc = reverse::Transcript::new(
+        &mut oc_bytes,
+        &request.session_ref,
+        Uuid::nil(),
+        &previous,
+        &request.model,
+        MoveList::new(42, spool::Spool::memory()),
+        hosts(),
+    )
+    .unwrap();
+    for (at, mid) in mids.iter().enumerate() {
+        let cut = if at == 2 {
+            SourceCuts::from([(
+                "1".into(),
+                Bound {
+                    call_key: format!("{}/{second}", mids[1]),
+                    cut: ResultCut::new(1, 2),
+                },
+            )])
+        } else {
+            SourceCuts::new()
+        };
+        oc.push_counted(
+            Source {
+                mid: mid.clone(),
+                ordinal: Some(at as u64 + 1),
+            },
+            Some(&bodies[mid]),
+            &cut,
+        )
+        .unwrap();
+    }
+    let written = oc.finish(None).unwrap();
+    let imported: Value = serde_json::from_slice(&oc_bytes).unwrap();
+    let reply = &imported["messages"][1];
+    assert_eq!(reply["content"][0]["id"], "call_dup");
+    assert_eq!(reply["content"][1]["id"], second);
+    let mid = reply["id"].as_str().unwrap();
+    assert_eq!(
+        written.list.messages.carried_cuts(),
+        [(format!("{mid}/{second}"), None, None, 1, 2)]
+    );
 }
 
 fn tool_record(key: &str, call: &str) -> ToolCallRecord {

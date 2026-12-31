@@ -17,6 +17,7 @@ use crate::runner::{
     host::{ANTIGRAVITY, CLAUDE_CODE, OPENCODE2, PI},
     store::{
         entries::Entry as Indexed, harness_content::served_if_unchanged, message_numbers::Numbers,
+        moved_messages::MovedMessage,
     },
     thinking,
 };
@@ -390,17 +391,29 @@ impl<'a> Rows<'a> {
             add_unreported_brought_calls(runner, reference, mid, &mut facts)
                 .map_err(|error| refuse(&error.message))?;
             if harness == CLAUDE_CODE {
-                add_unreported_calls(runner, reference, mid, &mut facts)
-                    .map_err(|error| refuse(&error.message))?;
+                add_unreported_calls(
+                    runner,
+                    reference,
+                    mid,
+                    &mut facts,
+                    self.purpose == Purpose::Sealed,
+                )
+                .map_err(|error| refuse(&error.message))?;
             }
         }
+        let places = result_places(harness, ordinal, &entry, &order, &ordered, &results)?;
         if self.purpose == Purpose::Sealed && row.indexed.is_some() {
             leave_to_the_parts(&mut facts);
             name_carriers(&entry, &mut facts);
-            name_carried_notes(runner, reference, &order, &mut entry, &facts)
+            let context = SealContext {
+                harness,
+                order: &order,
+                rows: &ordered,
+                places: &places,
+            };
+            seal_call_facts(runner, reference, &context, &mut entry, &mut facts)
                 .map_err(|error| refuse(&error.message))?;
         }
-        let places = result_places(harness, ordinal, &entry, &order, &ordered, &results)?;
         if self.purpose == Purpose::Facts {
             // The entry keeps exactly the parts that the harness has, because the other readers
             // of these facts count them. So the reasoning stays a fact here.
@@ -422,7 +435,7 @@ impl<'a> Rows<'a> {
             return Ok((message, None));
         }
         let media = media::collect(runner, reference, self.session, &entry, raw, &results).await?;
-        let cuts = result_cuts(runner, reference, self.session, raw, &entry)?;
+        let cuts = result_cuts(runner, reference, self.session, raw, &entry, self.purpose)?;
         let beside = if self.purpose == Purpose::InUse {
             Some(Beside {
                 native: row.raw.clone(),
@@ -631,29 +644,51 @@ fn stand_in_place(message: &mut ClosedMessage, reasoning: Vec<DisplayReasoning>,
     }
 }
 
+struct SealContext<'a> {
+    harness: &'a str,
+    order: &'a BTreeMap<u64, String>,
+    rows: &'a [Value],
+    places: &'a [ResultPlace],
+}
+
+fn seal_call_facts(
+    runner: &Runner,
+    reference: &str,
+    context: &SealContext<'_>,
+    entry: &mut Entry,
+    facts: &mut Map<String, Value>,
+) -> Result<(), Refusal> {
+    let mids: Vec<&str> = context.order.values().map(String::as_str).collect();
+    let moved = runner
+        .store
+        .read(reference, |tx| tx.moved_messages(&mids))?;
+    name_carried_notes(context, &moved, entry, facts);
+    name_repeated_keys(context, &moved, entry, facts);
+    Ok(())
+}
+
 /// List the notes on the calls of a message that a change of harness brought here. The change
 /// wrote each note into the result's own text, so while the message is in use its entry must not
 /// name it: a request adds every note that an entry names, and the model would see it twice. The
 /// sealed form always names the notices beside a result on its call, and no request is made from
 /// it.
 fn name_carried_notes(
-    runner: &Runner,
-    reference: &str,
-    order: &BTreeMap<u64, String>,
+    context: &SealContext<'_>,
+    moved: &HashMap<String, MovedMessage>,
     entry: &mut Entry,
     facts: &Map<String, Value>,
-) -> Result<(), Refusal> {
-    let mids: Vec<&str> = order.values().map(String::as_str).collect();
-    let moved = runner
-        .store
-        .read(reference, |tx| tx.moved_messages(&mids))?;
-    let beside = moved.values().filter_map(|message| message.beside.as_ref());
-    let notices: Vec<_> = beside.flat_map(|beside| &beside.facts.notices).collect();
+) {
+    let notices: Vec<_> = moved
+        .iter()
+        .filter_map(|(mid, message)| Some((mid, message.beside.as_ref()?)))
+        .flat_map(|(mid, beside)| beside.facts.notices.iter().map(move |notice| (mid, notice)))
+        .collect();
     if notices.is_empty() {
-        return Ok(());
+        return;
     }
     let calls = facts.get("tool_calls").and_then(Value::as_array);
     let mut calls: Vec<&Value> = calls.into_iter().flatten().collect();
+    let owners = calls.clone();
     for part in &mut entry.parts {
         let PartBody::Tool(tool) = &mut part.body else {
             continue;
@@ -665,17 +700,204 @@ fn name_carried_notes(
             continue;
         };
         let call = calls.remove(at);
-        let own = notices
+        let repeated = owners
             .iter()
-            .filter(|notice| call["call_key"] == notice.call_key);
+            .filter(|other| {
+                other["call_key"] == call["call_key"]
+                    && other["call_carrier"] == call["call_carrier"]
+            })
+            .nth(1)
+            .is_some();
+        let belongs = |mid: &str, position: usize| {
+            if context.harness == OPENCODE2 {
+                return mid == entry.mid && part.id.parse::<usize>().ok() == Some(position);
+            }
+            context
+                .rows
+                .iter()
+                .find(|row| row["id"] == mid)
+                .is_some_and(|row| {
+                    result_blocks(context.harness, row)
+                        .into_iter()
+                        .any(|(at, id, _)| at == position && id == tool.call_id)
+                })
+        };
+        let own = notices.iter().filter(|(mid, notice)| {
+            call["call_key"] == notice.call_key && (!repeated || belongs(mid, notice.part as usize))
+        });
         let own: Vec<_> = own
-            .map(|notice| Delivered::new(&notice.sender, notice.text.as_str()))
+            .map(|(_, notice)| Delivered::new(&notice.sender, notice.text.as_str()))
             .collect();
         if tool.delivered().is_none() && !own.is_empty() {
             tool.set_delivered(own);
         }
     }
-    Ok(())
+}
+
+/// A key names one call in the archive. OpenCode can give two calls of a reply one id
+/// and therefore one key. Number its later uses in reply order so a reread gives the
+/// same keys, without changing how the live runner names those calls.
+fn archive_keys<'a>(
+    calls: impl Iterator<Item = Option<(&'a str, &'a str)>>,
+) -> Vec<Option<String>> {
+    let mut seen = HashMap::new();
+    calls
+        .map(|call| {
+            let (carrier, key) = call?;
+            let count = seen.entry((carrier, key)).or_insert(0);
+            *count += 1;
+            (*count > 1).then(|| format!("{key}~{count}"))
+        })
+        .collect()
+}
+
+fn call_name(call: &Value) -> Option<(&str, &str)> {
+    Some((
+        call["call_carrier"]
+            .as_str()
+            .unwrap_or(thalamus_harness_archive::HARNESSES),
+        call["call_key"].as_str()?,
+    ))
+}
+
+fn name_repeated_keys(
+    context: &SealContext<'_>,
+    moved: &HashMap<String, MovedMessage>,
+    entry: &mut Entry,
+    facts: &mut Map<String, Value>,
+) {
+    let calls = facts
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let keys = archive_keys(calls.iter().map(call_name));
+    let mut inline = HashMap::new();
+    if keys.iter().any(Option::is_some) {
+        if context.harness == OPENCODE2 {
+            let mut names: Vec<_> = calls.iter().zip(&keys).collect();
+            for part in &entry.parts {
+                let PartBody::Tool(tool) = &part.body else {
+                    continue;
+                };
+                if let Some(place) = names
+                    .iter()
+                    .position(|(call, _)| call["tool_call_id"] == tool.call_id)
+                {
+                    let name = names.remove(place);
+                    if let Ok(part) = part.id.parse::<usize>() {
+                        inline.insert(part, name);
+                    }
+                }
+            }
+        }
+        let mut names: Vec<_> = calls.iter().zip(&keys).collect();
+        for time in facts
+            .get_mut("tool_times")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            let at = names.iter().position(|(call, _)| {
+                call["tool_call_id"] == time["tool_call_id"] && call_name(call) == call_name(time)
+            });
+            if let Some(at) = at {
+                let (_, key) = names.remove(at);
+                if let Some(key) = key {
+                    time["call_key"] = json!(key);
+                }
+            }
+        }
+        if let Some(facts) = facts.get_mut("tool_calls").and_then(Value::as_array_mut) {
+            for (call, key) in facts.iter_mut().zip(&keys) {
+                if let Some(key) = key {
+                    call["call_key"] = json!(key);
+                }
+            }
+        }
+    }
+
+    let result_key = |place: &ResultPlace, fact: &Value| {
+        // A separate result can carry a moved call's original key, which the reply's
+        // sealed form may have numbered. Find the call by its own id in that reply.
+        let caller = context.order.get(&place.call)?;
+        let calls = &moved.get(caller)?.beside.as_ref()?.facts.tool_calls;
+        let names = calls.iter().map(|call| {
+            Some((
+                call.call_carrier
+                    .as_deref()
+                    .unwrap_or(thalamus_harness_archive::HARNESSES),
+                call.call_key.as_deref()?,
+            ))
+        });
+        let keys = archive_keys(names.clone());
+        calls
+            .iter()
+            .zip(names)
+            .zip(keys)
+            .find_map(|((call, name), key)| {
+                (call.tool_call_id == place.call_id && name == call_name(fact))
+                    .then_some(key)
+                    .flatten()
+            })
+    };
+    if let Some(notices) = facts.get_mut("notices").and_then(Value::as_array_mut) {
+        for notice in &mut *notices {
+            let Some(at) = notice["part"].as_u64() else {
+                continue;
+            };
+            let at = at as usize;
+            let inline_key = inline.get(&at).and_then(|(call, key)| {
+                (call_name(call) == call_name(notice))
+                    .then_some(key.as_deref())
+                    .flatten()
+            });
+            let key = inline_key.map(str::to_owned).or_else(|| {
+                let place = context.places.iter().find(|place| place.index == at)?;
+                result_key(place, notice)
+            });
+            if let Some(key) = key {
+                notice["call_key"] = json!(key);
+            }
+        }
+        if !inline.is_empty() {
+            let named: HashMap<_, _> = notices
+                .iter()
+                .filter_map(|notice| {
+                    Some((
+                        notice["send_id"].as_str()?,
+                        notice["part"].as_u64()? as usize,
+                    ))
+                })
+                .collect();
+            for part in &mut entry.parts {
+                let (Ok(at), PartBody::Tool(tool)) = (part.id.parse::<usize>(), &mut part.body)
+                else {
+                    continue;
+                };
+                if let Some(delivered) = tool.delivered() {
+                    let own: Vec<_> = delivered
+                        .iter()
+                        .filter(|send| {
+                            send.send_id
+                                .as_deref()
+                                .and_then(|id| named.get(id))
+                                .is_none_or(|part| *part == at)
+                        })
+                        .cloned()
+                        .collect();
+                    if own.len() != delivered.len() {
+                        tool.set_delivered(own);
+                    }
+                }
+            }
+        }
+    }
+    if let ([place], Some(fact)) = (context.places, facts.get_mut("delivered_as")) {
+        if let Some(key) = result_key(place, fact) {
+            fact["call_key"] = json!(key);
+        }
+    }
 }
 
 /// Add the calls of a Claude Code message whose start Claude Code never reported. `session.read`
@@ -687,6 +909,7 @@ fn add_unreported_calls(
     reference: &str,
     mid: &str,
     facts: &mut Map<String, Value>,
+    sealing: bool,
 ) -> Result<(), Refusal> {
     let run = facts.get("run").and_then(|run| run["run_id"].as_str());
     let run = run.map(str::to_owned);
@@ -694,25 +917,32 @@ fn add_unreported_calls(
     let times = facts.get("tool_times").and_then(Value::as_array);
     let mut times = times.cloned().unwrap_or_default();
     let reported = times.len();
+    let mut seen = HashSet::new();
     for call in calls.into_iter().flatten() {
         let (Some(id), Some(key)) = (call["tool_call_id"].as_str(), call["call_key"].as_str())
         else {
             continue;
         };
+        let repeated = sealing
+            && !seen.insert(
+                call_name(&call).map(|(carrier, key)| (carrier.to_owned(), key.to_owned())),
+            );
         if times.iter().any(|time| time["tool_call_id"] == id) {
             continue;
         }
         // A call that came from another session is recorded under this session's own key, too.
-        let pin = match runner.claude_call_pin(reference, key)? {
-            None => runner.claude_call_pin(reference, &format!("{mid}/{id}"))?,
+        let own = format!("{mid}/{id}");
+        let lookup = if repeated { &own } else { key };
+        let pin = match runner.claude_call_pin(reference, lookup)? {
+            None if lookup != own => runner.claude_call_pin(reference, &own)?,
             pin => pin,
         };
         let (recorded, stopped) = runner.store.read(reference, |tx| {
             let stopped = match run.as_deref() {
-                Some(run) => unanswered_by_stop(tx, key, Some(run))?,
+                Some(run) => unanswered_by_stop(tx, lookup, Some(run))?,
                 None => false,
             };
-            Ok((tx.call_times(key)?, stopped))
+            Ok((tx.call_times(lookup)?, stopped))
         })?;
         let mut time = Map::new();
         let mut add = |name: &str, value: Option<Value>| {
@@ -1044,14 +1274,14 @@ fn result_forms(entry: &Entry, cuts: &HashMap<String, ResultCut>) -> Vec<ResultF
     forms.collect()
 }
 
-/// What the runner recorded that its cut left out of the results of `entry`'s calls. Two
-/// calls of one message under one key can't be told apart, so neither gets counts.
+/// The recorded counts of lines and bytes the runner omitted from the results of `entry`'s calls.
 fn result_cuts(
     runner: &Runner,
     reference: &str,
     session: &SessionRecord,
     raw: &Value,
     entry: &Entry,
+    purpose: Purpose,
 ) -> Result<HashMap<String, ResultCut>, Refusal> {
     let calls: Vec<_> = entry
         .parts
@@ -1092,20 +1322,43 @@ fn result_cuts(
                 served.into_iter().map(|(_, keyed)| keyed).collect()
             }
         };
-        let mut uses = HashMap::new();
-        for keyed in keyed.iter().flatten() {
-            *uses.entry(keyed.key.as_str()).or_insert(0) += 1;
-        }
+        let uses = super::super::harness_move::result_cuts::key_uses(keyed.iter().flatten())?;
         let mut cuts = HashMap::new();
+        let mut shared = HashSet::new();
         for ((part, tool), keyed) in calls.iter().zip(&keyed) {
-            let Some(keyed) = keyed.as_ref().filter(|keyed| {
-                uses[keyed.key.as_str()] == 1
-                    && !tool.provider_executed
-                    && tool.status != ToolStatus::Running
-            }) else {
-                continue;
+            let Some(keyed) = keyed else { continue };
+            // Only a sealed reply assigns a shared count to the first call under its key.
+            let first = if purpose == Purpose::Sealed {
+                let mut first = Vec::new();
+                keyed.recorded::<()>(|key| {
+                    if uses[key] > 1 && shared.insert(key.to_owned()) {
+                        first.push(key.to_owned());
+                    }
+                    Ok(None)
+                })?;
+                first
+            } else {
+                Vec::new()
             };
-            if let Some(cut) = keyed.recorded(|key| tx.result_cut(key))? {
+            if tool.provider_executed || tool.status == ToolStatus::Running {
+                continue;
+            }
+            // A shared key doesn't say which result was cut. A count under the call's
+            // own key can still name it if two calls arrived with the same original key.
+            let mut cut = keyed.recorded(|key| {
+                if uses[key] == 1 {
+                    tx.result_cut(key)
+                } else {
+                    Ok(None)
+                }
+            })?;
+            for key in first {
+                if cut.is_some() {
+                    break;
+                }
+                cut = tx.result_cut(&key)?;
+            }
+            if let Some(cut) = cut {
                 cuts.insert((*part).to_owned(), cut);
             }
         }

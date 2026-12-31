@@ -461,11 +461,9 @@ async fn harness_move_without_a_border_keeps_the_first_runner_of_a_call() {
     }
 }
 
-/// OpenCode 2 can store one call id twice in a reply, with distinct times. Claude Code,
-/// Pi and Antigravity name tool parts by call id, so this gives two parts the same name;
-/// Anthropic also refuses two equal `tool_use` ids. Do not publish an invalid staged chat.
+/// A staged Claude Code move gives both calls their own part without changing the source.
 #[tokio::test]
-async fn sealed_import_refuses_duplicate_call_ids_without_losing_the_sources_facts() {
+async fn sealed_import_stages_duplicate_call_ids_without_changing_the_sources_facts() {
     let shape = Shape::Opencode2;
     let mut rows = shape.prompt(0, 1_000);
     rows.extend(reply(shape, 1, 1_010, &["call_twin", "call_twin"]));
@@ -501,15 +499,29 @@ async fn sealed_import_refuses_duplicate_call_ids_without_losing_the_sources_fac
     };
     let (head, intent, _, _) = record_sealed(&rig.runner, Direction::ToClaude, &request).unwrap();
     let files = Files::new(root.path(), &intent, hosts());
-    let refused = rig
-        .runner
+    rig.runner
         .stage_translation(&files, &head, &rig.key, &intent)
         .await
-        .err()
         .unwrap();
-    assert_eq!(refused.code, "harness_move_numbering_differs");
-    assert!(!files.staged_file.exists() && !files.staged_list.exists() && !files.spool.exists());
-    assert!(!files.file.unwrap().exists() && !files.list.exists());
+    let bytes = std::fs::read(&files.staged_file).unwrap();
+    let rows = journal_rows(&bytes);
+    let blocks = || {
+        rows.iter()
+            .flat_map(|row| row["message"]["content"].as_array().into_iter().flatten())
+    };
+    let ids: Vec<_> = blocks()
+        .filter(|block| block["type"] == "tool_use")
+        .map(|block| &block["id"])
+        .collect();
+    assert_eq!(ids.len(), 2);
+    assert_eq!(ids[0], "call_twin");
+    assert_ne!(ids[1], ids[0]);
+    let answers: Vec<_> = blocks()
+        .filter(|block| block["type"] == "tool_result")
+        .map(|block| &block["tool_use_id"])
+        .collect();
+    assert_eq!(answers, ids);
+    assert!(!files.file.as_ref().unwrap().exists() && !files.list.exists());
     assert_eq!(
         rig.runner
             .abort_translation(Abort {
@@ -519,6 +531,7 @@ async fn sealed_import_refuses_duplicate_call_ids_without_losing_the_sources_fac
             .unwrap(),
         json!({"aborted":true})
     );
+    assert!(!files.staged_file.exists() && !files.staged_list.exists() && !files.spool.exists());
     assert_eq!(brought(calls(&rig).await), before);
     read(
         &rig,

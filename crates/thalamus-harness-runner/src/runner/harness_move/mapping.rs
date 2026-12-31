@@ -4,8 +4,10 @@ use super::result_cuts::{MappedCut, SourceCuts};
 use super::sealed_list::{BlockPart, Blocks};
 use crate::runner::store::entry_codec::opencode2::inline_media;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use cortexkit_role_llm_runner::content_digest::sha256_hex;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -13,6 +15,24 @@ pub struct Source {
     pub mid: String,
     /// The compaction entry ordinal, absent for rows written only to the runner index.
     pub ordinal: Option<u64>,
+}
+
+/// A destination pairs results with calls by id within a reply.
+#[derive(Default)]
+pub(super) struct CallIds<'a>(HashSet<&'a str>);
+
+impl<'a> CallIds<'a> {
+    pub fn id(&mut self, mid: &str, part: &str, id: &'a str) -> Cow<'a, str> {
+        if self.0.insert(id) {
+            return Cow::Borrowed(id);
+        }
+        let mut origin = Vec::with_capacity(mid.len() + 1 + part.len());
+        origin.extend_from_slice(mid.as_bytes());
+        // This byte cannot occur in either UTF-8 identifier.
+        origin.push(0xff);
+        origin.extend_from_slice(part.as_bytes());
+        Cow::Owned(format!("call_{}", &sha256_hex(&origin)[..24]))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -134,7 +154,7 @@ impl Mapping {
     }
 
     /// [`Self::push`] for a source row whose finished tool results have recorded cut
-    /// counts, by call id ([`super::result_cuts::opencode_cuts`]). Each count goes with
+    /// counts, by source part ([`super::result_cuts::opencode_cuts`]). Each count goes with
     /// the one `tool_result` block the mapper writes for its call, and only with one the
     /// mapper actually writes.
     pub fn push_counted(
@@ -409,6 +429,7 @@ fn assistant(
     let mut results = Vec::new();
     let mut counted = Vec::new();
     let mut parts = Vec::new();
+    let mut ids = CallIds::default();
     for (index, part) in array(&row["content"]).iter().enumerate() {
         let mapped = BlockPart::new(blocks.len(), index.to_string());
         match part["type"].as_str() {
@@ -434,15 +455,16 @@ fn assistant(
             Some("tool") => {
                 let call_id = part["id"].as_str().ok_or("tool call has no id")?;
                 let ride = rides.remove(&format!("{mid}/{call_id}"));
-                let (call, result) = tool(part, ride.as_deref())?;
+                let id = ids.id(mid, &mapped.part, call_id);
+                let (call, result) = tool(part, &id, ride.as_deref())?;
                 parts.push(BlockPart {
                     attachments: carried_files(&part["state"], result.as_ref()),
                     ..mapped
                 });
                 blocks.push(call);
-                if let (Some(_), Some(bound)) = (&result, cuts.get(call_id)) {
+                if let (Some(_), Some(bound)) = (&result, cuts.get(&index.to_string())) {
                     counted.push(MappedCut {
-                        call_id: call_id.to_owned(),
+                        call_id: id.into_owned(),
                         block: results.len(),
                         cut: bound.cut,
                     });
@@ -495,8 +517,7 @@ fn carried_files(state: &Value, result: Option<&Value>) -> Vec<(String, usize)> 
     files
 }
 
-fn tool(part: &Value, ride: Option<&str>) -> Result<(Value, Option<Value>), String> {
-    let id = part["id"].as_str().ok_or("tool call has no id")?;
+fn tool(part: &Value, id: &str, ride: Option<&str>) -> Result<(Value, Option<Value>), String> {
     let name = part["name"].as_str().ok_or("tool call has no name")?;
     let state = &part["state"];
     let input = match &state["input"] {

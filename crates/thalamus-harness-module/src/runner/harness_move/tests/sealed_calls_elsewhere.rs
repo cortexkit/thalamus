@@ -63,6 +63,8 @@ async fn a_final_tool_result_needs_a_complete_exchange() {
                 let mut other = tool;
                 other["id"] = json!("other");
                 other["result_index"] = json!(1);
+                other["output"] = json!("Checked again.");
+                other["output_bytes"] = json!(14);
                 reply["parts"].as_array_mut().unwrap().push(other);
             }
             "unpaired" => reply["parts"][1]["result_entry"] = json!(border + 4),
@@ -76,7 +78,7 @@ async fn a_final_tool_result_needs_a_complete_exchange() {
         let request = serve_theirs(&world, package, case, OPENCODE2);
         let route = import_route(&rig, case, OPENCODE2);
         let answer = call(&rig.runner, &route, IMPORT, request).await;
-        if case != "finished" {
+        if !matches!(case, "finished" | "duplicate") {
             // The coordinator knows the contract's codes, and no others end the import for it.
             let refusal = answer.unwrap_err();
             assert_eq!(
@@ -101,6 +103,10 @@ async fn a_final_tool_result_needs_a_complete_exchange() {
         let messages: String = rows.iter().map(|row| row["message"].to_string()).collect();
         for text in ["Check this.", "Checking.", "Checked."] {
             assert_eq!(messages.matches(text).count(), 1, "{rows:?}");
+        }
+        if case == "duplicate" {
+            assert_eq!(messages.matches("Checked again.").count(), 1, "{rows:?}");
+            assert_eq!(messages.matches("\"check-1\"").count(), 1, "{rows:?}");
         }
     }
 }

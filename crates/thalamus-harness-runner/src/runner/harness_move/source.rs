@@ -13,7 +13,7 @@ use super::{
     agy::{INTERRUPTED, MERGE_LIMIT},
     beside,
     border::Border,
-    mapping::{attachment, Mapping, Reply, Row, Source},
+    mapping::{attachment, CallIds, Mapping, Reply, Row, Source},
     package::{
         self,
         facts::{Slot, Thought, Told},
@@ -141,6 +141,48 @@ struct Message {
     slots: Vec<OriginalSlot>,
     /// In base64, by digest.
     media: HashMap<String, String>,
+    /// Only calls that need a new id, by source part.
+    renamed: HashMap<String, String>,
+}
+
+impl Message {
+    fn call_id<'a>(&'a self, tool: &'a ToolPart) -> &'a str {
+        self.renamed.get(&tool.id).unwrap_or(&tool.call_id)
+    }
+
+    /// Where a notice went out with an inline result. A reader that looks up deliveries by
+    /// the original key can report the same delivery on both calls that share that key.
+    fn notice_parts(&self) -> HashMap<&str, &str> {
+        if self.renamed.is_empty() {
+            return HashMap::new();
+        }
+        self.entry
+            .facts
+            .iter()
+            .flat_map(|facts| &facts.notices)
+            .filter_map(|notice| {
+                let OriginalSlot::Part(at) = self.slots.get(notice.part as usize)? else {
+                    return None;
+                };
+                Some((notice.send_id.as_str(), self.entry.parts[*at].id()))
+            })
+            .collect()
+    }
+}
+
+fn renamed_calls(entry: &Entry) -> HashMap<String, String> {
+    let mut ids = CallIds::default();
+    entry
+        .parts
+        .iter()
+        .filter_map(|part| {
+            let Part::Tool(tool) = part else { return None };
+            match ids.id(&entry.source_mid, &tool.id, &tool.call_id) {
+                std::borrow::Cow::Owned(id) => Some((tool.id.clone(), id)),
+                std::borrow::Cow::Borrowed(_) => None,
+            }
+        })
+        .collect()
 }
 
 /// Reads a package in bounded pages. It holds one page at a time.
@@ -192,6 +234,7 @@ impl Reader {
             let (media, size) = self.media(&found.entry)?;
             bytes += size;
             page.push(Message {
+                renamed: renamed_calls(&found.entry),
                 entry: found.entry,
                 slots: found.slots,
                 media,
@@ -379,6 +422,7 @@ impl Rows {
         let mut parts = Vec::new();
         let mut answers: Vec<Answer> = Vec::new();
         let mut written_by: Option<Model> = None;
+        let notices = message.notice_parts();
         for part in &message.entry.parts {
             let mapped = BlockPart::new(blocks.len(), part.id());
             match part {
@@ -401,7 +445,8 @@ impl Rows {
                     }
                 }
                 Part::Tool(tool) if !tool.omitted => {
-                    let answer = answer(tool, &message.media, answers.len());
+                    let id = message.call_id(tool);
+                    let answer = answer(tool, &message.media, id, &notices);
                     parts.push(BlockPart {
                         attachments: answer
                             .as_ref()
@@ -409,7 +454,7 @@ impl Rows {
                             .unwrap_or_default(),
                         ..mapped
                     });
-                    blocks.push(call(tool));
+                    blocks.push(call(tool, id));
                     answers.extend(answer);
                 }
                 _ => {}
@@ -441,36 +486,17 @@ impl Rows {
                 .collect();
         }
         let inline = answers.iter().filter(|a| a.stored.is_none()).count();
-        // A destination answers the calls of a reply by id. Two that share one are answered in
-        // the order of the calls, so their results must stand in it.
-        let mut places: HashMap<&str, Vec<usize>> = HashMap::new();
-        for (at, answer) in answers.iter().enumerate() {
-            places.entry(&answer.call_id).or_default().push(at);
-        }
-        let mut order: Vec<usize> = (0..answers.len()).collect();
-        for places in places.values() {
-            let mut calls = places.clone();
-            calls.sort_by_key(|at| answers[*at].call);
-            for (place, from) in places.iter().zip(calls) {
-                order[*place] = from;
-            }
-        }
         let mut results = Vec::with_capacity(answers.len());
         let mut cuts = Vec::new();
-        for (block, from) in order.into_iter().enumerate() {
-            let answer = &answers[from];
-            // Nobody can tell which of two calls with one id a count belongs to.
-            if let Some(cut) = answer
-                .cut
-                .filter(|_| places[answer.call_id.as_str()].len() == 1)
-            {
+        for (block, answer) in answers.into_iter().enumerate() {
+            if let Some(cut) = answer.cut {
                 cuts.push(MappedCut {
-                    call_id: answer.call_id.clone(),
+                    call_id: answer.call_id,
                     block,
                     cut,
                 });
             }
-            results.push(answer.block.clone());
+            results.push(answer.block);
         }
         (results, cuts, inline)
     }
@@ -494,8 +520,6 @@ impl Rows {
 
 /// The result of a call.
 struct Answer {
-    /// The call's position among the reply's finished calls, and its id.
-    call: usize,
     call_id: String,
     /// The later message that stores the result, and the place there.
     stored: Option<(u64, u64)>,
@@ -546,19 +570,24 @@ fn user_blocks(message: &Message) -> (Vec<Value>, Vec<BlockPart>) {
 
 /// The names in these rows are Claude Code's, as [`Mapping`] writes them too. Every destination
 /// takes the prefix off or puts its own in its place.
-fn call(tool: &ToolPart) -> Value {
+fn call(tool: &ToolPart, id: &str) -> Value {
     let input = match &tool.input {
         Value::String(raw) => serde_json::from_str::<Value>(raw).ok(),
         value => Some(value.clone()),
     }
     .filter(Value::is_object)
     .unwrap_or_else(|| json!({}));
-    json!({"type":"tool_use","id":tool.call_id,"name":format!("mcp__thalamus__{}", tool.name),
+    json!({"type":"tool_use","id":id,"name":format!("mcp__thalamus__{}", tool.name),
         "input":input})
 }
 
 /// The result of `tool`, `None` for a call that never got one.
-fn answer(tool: &ToolPart, media: &HashMap<String, String>, call: usize) -> Option<Answer> {
+fn answer(
+    tool: &ToolPart,
+    media: &HashMap<String, String>,
+    id: &str,
+    notices: &HashMap<&str, &str>,
+) -> Option<Answer> {
     if tool.status == ToolStatus::Running {
         return None;
     }
@@ -598,6 +627,14 @@ fn answer(tool: &ToolPart, media: &HashMap<String, String>, call: usize) -> Opti
     }
     // The model read each message that was delivered with a result at the end of it.
     for delivered in &tool.delivered {
+        if delivered
+            .send_id
+            .as_deref()
+            .and_then(|id| notices.get(id))
+            .is_some_and(|part| *part != tool.id)
+        {
+            continue;
+        }
         let words = format!("{BEFORE_DELIVERED}{}", delivered.text);
         match content.last_mut().filter(|last| last["type"] == "text") {
             Some(last) => {
@@ -607,13 +644,12 @@ fn answer(tool: &ToolPart, media: &HashMap<String, String>, call: usize) -> Opti
             None => content.push(json!({"type":"text","text":words})),
         }
     }
-    let mut block = json!({"type":"tool_result","tool_use_id":tool.call_id,"content":content});
+    let mut block = json!({"type":"tool_result","tool_use_id":id,"content":content});
     if failed {
         block["is_error"] = json!(true);
     }
     Some(Answer {
-        call,
-        call_id: tool.call_id.clone(),
+        call_id: id.to_owned(),
         stored: tool.result_entry.zip(tool.result_index),
         block,
         attachments,
@@ -671,7 +707,7 @@ impl Runner {
                     detail.message(&message.entry, &message.slots);
                     detail.moved.push(message.entry.source_mid.clone());
                     if let Some(told) = &mut told {
-                        let source = told.source(&message.entry, &message.slots);
+                        let source = told.source(message);
                         detail.told.insert(message.entry.source_entry, source);
                     }
                 }
@@ -705,11 +741,11 @@ impl Runner {
 /// A closing exchange must identify each call and its result unambiguously.
 /// Earlier turns can be followed by another answer; the last one has no such proof.
 fn closed_calls(parts: &[Part], answers: usize) -> bool {
-    let mut ids = std::collections::BTreeSet::new();
+    let mut calls = 0;
     let mut places = std::collections::BTreeSet::new();
     for part in parts {
         if let Part::Tool(tool) = part {
-            if !ids.insert(&tool.call_id) || tool.omitted || tool.status == ToolStatus::Running {
+            if tool.omitted || tool.status == ToolStatus::Running {
                 return false;
             }
             match (tool.result_entry, tool.result_index) {
@@ -717,9 +753,10 @@ fn closed_calls(parts: &[Part], answers: usize) -> bool {
                 (None, None) => {}
                 _ => return false,
             }
+            calls += 1;
         }
     }
-    ids.len() == answers
+    calls == answers
 }
 
 /// Who sent each message of another module's chat, its times, its run and its other display
@@ -741,9 +778,10 @@ impl FromPackage {
         }
     }
 
-    fn source(&mut self, entry: &Entry, slots: &[OriginalSlot]) -> beside::Source {
+    fn source(&mut self, message: &Message) -> beside::Source {
+        let entry = &message.entry;
         let own = entry.parts.iter().filter_map(|part| match part {
-            Part::Tool(tool) => Some((tool.id.clone(), tool.call_id.clone())),
+            Part::Tool(tool) => Some((tool.id.clone(), message.call_id(tool).to_owned())),
             _ => None,
         });
         let own: Vec<(String, String)> = own.collect();
@@ -766,7 +804,7 @@ impl FromPackage {
                 if entry.role != Role::Assistant {
                     facts.turn_end_word = None;
                 }
-                let slots = slots.iter().map(|slot| match slot {
+                let slots = message.slots.iter().map(|slot| match slot {
                     OriginalSlot::Part(at) => Slot::Part(entry.parts[*at].id().to_owned()),
                     OriginalSlot::Result(call) => {
                         let at = (call.source_entry, call.part_id.clone());
