@@ -117,6 +117,7 @@ export function buildStatus(reply: unknown, now: number): StatusView {
   const { status, reason, notices, app_compacts } = object(reply);
   const issues = warnings(notices);
   if (status === null || status === undefined) {
+    if (reason === "no_memory" && app_compacts === false) issues.push(warning(words.neverShortened));
     const view = simpleStatus(reason === "not_started" ? words.notStarted : lookup(words.reasons, reason) ?? words.unavailable);
     return { ...view, rows: [...view.rows, ...issues], line: issues[0] ?? view.line };
   }

@@ -159,6 +159,7 @@ export async function setupOwn(ctx: Host, { dial, env = process.env, log = () =>
     else if ("undone_to" in change) chats.changed(session);
     // Only requests open a chat with the module, and one without any has nothing to tell.
     else if (!chats.knows(session)) return;
+    else void chats.turnEnded(ctx, session).catch(onError);
     await link.request("personal.changed", { session_id: session, ...change }, 10_000);
   }, onError);
 

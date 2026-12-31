@@ -46,7 +46,7 @@ function build(service: ReturnType<typeof stubModule>, env = {}, argv: string[] 
     watch: (fn) => { watched = fn; fn(); }, update: (next) => { view = next; }, panel: () => undefined, dialog: () => undefined,
   }, { dial: () => service.dial, env, argv });
   return {
-    switchTo(session: string) { selected = session; watched(); }, finished: () => emit("session.idle"), answering: () => emit("session.step.started"),
+    switchTo(session: string) { selected = session; watched(); }, finished: () => emit("session.execution.succeeded"), answering: () => emit("session.step.started"),
     panel: () => view?.rows.map(({ label, value }) => [label, value].filter(Boolean).join(" ")).join("\n") ?? "",
     previews, notices, answer: (go: boolean) => result(go), count: poll,
     run: async (name: string, args = "") => { await keymap?.commands?.find(({ slash }) => slash?.name === name)?.run(args); },
@@ -126,4 +126,32 @@ test("OpenCode's panel follows a summary that is written or tried again, and oth
     assert.match(rig.panel(), new RegExp(`Status age ${minutes}m ago`));
   }
   assert.equal(rig.count(), 3, "getting older asks nothing");
+});
+
+test("OpenCode's panel comes back by itself when CortexKit restarts while a summary is written", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+  const service = stubModule();
+  let answer = (): unknown => ({ status: { manages: "context", as_of_ms: Date.now(), summaries: { count: 13, running: true } } });
+  service.status = () => answer() as never;
+  const rig = build(service);
+  t.after(rig.close);
+  const pass = async (ms: number) => { t.mock.timers.tick(ms); await new Promise(setImmediate); await new Promise(setImmediate); };
+  rig.switchTo("A");
+  await pass(0);
+  const writing = answer;
+  answer = () => { throw new Error("connection lost"); };
+  await pass(10_000);
+  assert.doesNotMatch(rig.panel(), /writing/);
+  answer = () => ({ status: null, notices: [] });
+  await pass(10_000);
+  answer = writing;
+  await pass(10_000);
+  assert.match(rig.panel(), /writing…/);
+  assert.equal(rig.count(), 4);
+
+  // A refusal that stands is no reason to go on asking.
+  answer = () => { throw Object.assign(new Error("off"), { code: "personal_chats_off" }); };
+  await pass(10_000);
+  await pass(120_000);
+  assert.equal(rig.count(), 5);
 });

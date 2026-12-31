@@ -104,7 +104,12 @@ async fn personal_tool_recovery_and_cancel_reuse_the_providers_persisted_name() 
         })
         .await
         .unwrap();
-    for (key, provider_key) in [("late", "provider-late"), ("stop", "provider-stop")] {
+    for (key, provider_key) in [
+        ("late", "provider-late"),
+        ("stop", "provider-stop"),
+        ("write", "provider-write"),
+    ] {
+        let mode = if key == "write" { "mutating" } else { "pure" };
         let record = ToolCallRecord {
             call_key: key.into(),
             tool_call_id: key.into(),
@@ -114,7 +119,7 @@ async fn personal_tool_recovery_and_cancel_reuse_the_providers_persisted_name() 
             schema_pin: "previous".into(),
             args_digest: "args".into(),
             args: None,
-            execution_mode: Some("pure".into()),
+            execution_mode: Some(mode.into()),
             scope: serde_json::to_string(&scope).unwrap(),
             deadline_at: crate::now().0 + 60_000,
             state: CallState::Dispatched,
@@ -148,6 +153,23 @@ async fn personal_tool_recovery_and_cancel_reuse_the_providers_persisted_name() 
     let transport = Arc::new(Transport::default());
     transport.set_ingest(runner.clone());
     let tools = HeadTools::new(runner.clone(), transport, ledger, None);
+
+    // The app hears of a lost call whether the tool that ran had effects.
+    let marked = |key, outcome| {
+        let mut reply = json!({"result": {"outcome": outcome}});
+        super::mark_harmless(&runner, &reference, key, &mut reply);
+        reply["pure"] == true
+    };
+    assert!(marked("late", "outcome_unknown"));
+    assert!(!marked("late", "completed"));
+    assert!(!marked("write", "outcome_unknown"));
+    assert!(!marked("nobody's", "outcome_unknown"));
+
+    // Only the app knows that the person stopped the turn.
+    use crate::native_tools::Stop;
+    let stop = |value| tools.who_stops(&reference, &value);
+    assert_eq!(stop(json!({"reason": "person_stopped"})), Stop::Person);
+    assert_eq!(stop(json!({})), Stop::Other);
 
     let key = |id| json!({"call_id":id,"call_key":id});
     assert_eq!(

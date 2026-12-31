@@ -405,7 +405,12 @@ fn personal_windows_running_leaves_out_the_modules_process_tree_and_non_pi_nodes
 
 #[cfg(unix)]
 fn exe(pid: u32) -> Option<PathBuf> {
-    fs::read_link(format!("/proc/{pid}/exe")).ok()
+    let file = fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    // Linux's mark for a program whose file was removed or replaced while it runs.
+    let path = file
+        .to_str()
+        .and_then(|file| file.strip_suffix(" (deleted)"));
+    Some(path.map(PathBuf::from).unwrap_or(file))
 }
 
 #[cfg(unix)]

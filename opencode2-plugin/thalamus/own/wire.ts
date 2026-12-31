@@ -66,9 +66,8 @@ export type OwnOpened = { guidance?: string | null };
 
 // One of CortexKit's tools for this folder. `stands_in` names the kind of OpenCode's own tool
 // whose place it takes; without it the tool is offered beside OpenCode's. `only` keeps it to
-// the chats that a person has, or to those that a chat starts for a part of its work. `pure`
-// says that the tool has no effects.
-export type OwnTool = PlanTool & { stands_in?: string; only?: "chat" | "subagent"; pure?: boolean };
+// the chats that a person has, or to those that a chat starts for a part of its work.
+export type OwnTool = PlanTool & { stands_in?: string; only?: "chat" | "subagent" };
 
 // The tools of this folder. `missing` names the parts of CortexKit that are installed and
 // didn't answer in time, so their tools aren't in the list. `too_old` names those that run here
@@ -96,8 +95,9 @@ export type OwnAnswer = {
   outcome: "allowed" | "denied_by_rule" | "rejected" | "cancelled" | "unavailable";
 };
 // While a call is pending, `question` is the one it waits on now. A reply without it says that
-// no question is open any more.
-export type OwnToolReply = Pick<ToolReply, "pending" | "held" | "accepted" | "reason" | "result" | "step_asks"> & { question?: OwnQuestion };
+// no question is open any more. `pure` comes with a lost outcome when the tool that ran has no
+// effects.
+export type OwnToolReply = Pick<ToolReply, "pending" | "held" | "accepted" | "reason" | "result" | "step_asks"> & { question?: OwnQuestion; pure?: true };
 
 export type OwnRoutes = {
   "/own/step": { body: OwnStepBody; answer: OwnStep };
@@ -117,3 +117,6 @@ export type OwnRoutes = {
 export type OwnCall = <Path extends keyof OwnRoutes>(path: Path, body: OwnRoutes[Path]["body"], ms: number) => Promise<OwnRoutes[Path]["answer"]>;
 export const unsent = (message: string) => Object.assign(new Error(message), { code: "cortexkit_away", unsent: true });
 export const neverSent = (error: unknown) => (error as { unsent?: unknown } | null | undefined)?.unsent === true;
+// The connection ended under the request, so it may have arrived and has no answer. Only a
+// request that changes nothing may be sent again.
+export const cutShort = (error: unknown) => (error as { cut?: unknown } | null | undefined)?.cut === true;

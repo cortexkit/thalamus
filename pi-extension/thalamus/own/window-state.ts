@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { refusedHere } from "./link.ts";
 import type { Link } from "./link.ts";
 import { buildOutcome, buildPreview, buildStatus, reasonSentence, simpleStatus, words } from "./status.ts";
 import type { Command, CommandView, PreviewView, StatusView } from "./status.ts";
@@ -45,6 +46,8 @@ export function createWindowState(request: Link["appRequest"], publish: (view: S
   let pending: number | undefined;
   let refreshAgain = false;
   let latest: unknown;
+  // How long until the status is looked at again, while something changes by itself.
+  let pace: number | undefined;
   let ageTimer: ReturnType<typeof setTimeout> | undefined;
   let nextTimer: ReturnType<typeof setTimeout> | undefined;
   let dialogTimer: ReturnType<typeof setInterval> | undefined;
@@ -59,9 +62,16 @@ export function createWindowState(request: Link["appRequest"], publish: (view: S
     quiet();
     latest = reply;
     draw(reply, at);
-    const next = changesIn(reply);
-    if (next === undefined) return;
-    nextTimer = setTimeout(() => { void refresh(); }, next);
+    const { status, reason } = (reply ?? {}) as { status?: unknown; reason?: unknown };
+    // Without a status Magic Context may only be starting.
+    if (status || reason === "not_started" || reason === "no_memory") pace = changesIn(reply);
+    else pace ??= WAITING_POLL;
+    follow();
+  }
+
+  function follow() {
+    if (pace === undefined) return;
+    nextTimer = setTimeout(() => { void refresh(); }, pace);
     nextTimer.unref?.();
   }
 
@@ -95,7 +105,13 @@ export function createWindowState(request: Link["appRequest"], publish: (view: S
       latest = undefined;
       quiet();
       if (fault(error).code === "personal_app_unsupported") publish(undefined);
-      else publish(simpleStatus(statusMessage(error)));
+      else {
+        publish(simpleStatus(statusMessage(error)));
+        // Nobody tells the panel when CortexKit is back.
+        if (refusedHere(error)) pace = undefined;
+        else pace ??= WAITING_POLL;
+        follow();
+      }
     } finally {
       if (pending === at) pending = undefined;
       if (at === generation && refreshAgain) {
@@ -116,6 +132,7 @@ export function createWindowState(request: Link["appRequest"], publish: (view: S
     selected = session;
     refreshAgain = false;
     latest = undefined;
+    pace = undefined;
     quiet();
     publish(session ? simpleStatus(words.loading) : undefined);
     void refresh();

@@ -30,8 +30,6 @@ export type Running = {
   key: { session_id: string; call_id: string; call_key: string };
   tool: string;
   args: unknown;
-  // Whether the tool has no effects, so that running it twice does no harm.
-  pure?: boolean;
   // What OpenCode's rules say about reading files, for a tool that looks through many.
   reading?: ReadRules;
   // How long the call may take, without the time a person takes to decide.
@@ -55,14 +53,15 @@ const stoppedError = () => Object.assign(new Error(STOPPED), { code: STOPPED });
 // Runs the call to its end. It throws `STOPPED` when the person stops it.
 //
 // A restart can cut a call off. One without effects then runs once more, with all of its time,
-// so that the model gets its answer and not the riddle whether anything happened. A call that
-// came while the module was stopping surely didn't run, so it's sent again whatever its tool
-// does, until the restart is over. A call that asked the person something isn't: the person
-// would be asked the same again.
+// so that the model gets its answer and not the riddle whether anything happened. The module
+// says whether it had none, because this app's own list of tools can be older than the tool that
+// ran. A call that came while the module was stopping surely didn't run, so it's sent again
+// whatever its tool does, until the restart is over. A call that asked the person something
+// isn't: the person would be asked the same again.
 export async function runCall(running: Running): Promise<Ended> {
   let asked = false;
   const ask: Running["ask"] = (question) => { asked = true; return running.ask(question); };
-  let repeats = running.pure === true;
+  let repeats = true;
   let since: number | undefined;
   let key = running.key;
   for (let again = 1; ; again += 1) {
@@ -72,7 +71,7 @@ export async function runCall(running: Running): Promise<Ended> {
       since ??= running.now();
       if (running.now() - since >= OUTAGE_MS) return ended;
       await new Promise((resolve) => setTimeout(resolve, RESTART_PAUSE_MS));
-    } else if (repeats && cutOff(ended.reply)) repeats = false;
+    } else if (repeats && harmless(ended.reply) && cutOff(ended.reply)) repeats = false;
     else return ended;
     key = { ...running.key, call_key: `${running.key.call_key}/again${again === 1 ? "" : again}` };
   }
@@ -84,12 +83,14 @@ const metRestart = (reply: Ended["reply"]) => {
   return code === "call_not_run" && detail?.reason === "restart";
 };
 
+// Whether the module says that the call it lost the answer of had no effects.
+export const harmless = (reply: Ended["reply"]) => typeof reply === "object" && reply.pure === true;
+
 // Whether the call lost its answer for another reason than that it took too long.
 const cutOff = (reply: Ended["reply"]) => typeof reply === "object" && reply.result?.outcome === "outcome_unknown" && reply.result.code !== "deadline_exceeded";
 
 // What the model hears of a call without effects whose answer is lost for good.
 export const NOTHING_CHANGED = "This call ended without an answer. It changed nothing, so you can call it again.";
-export const lost = (reply: Ended["reply"]) => reply === "unknown" || (typeof reply === "object" && reply.result?.outcome === "outcome_unknown");
 
 async function runOnce({ call, key, tool, args, limitMs, reading, signal, ask, withdraw, now, onError }: Running): Promise<Ended> {
   if (signal?.aborted) throw stoppedError();

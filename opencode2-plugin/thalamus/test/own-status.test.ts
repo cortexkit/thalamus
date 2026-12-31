@@ -174,5 +174,8 @@ test("the panel says when nobody shortens the chat", () => {
     assert.ok(!shown(manages).includes(line), "not known");
   }
   assert.ok(!shown("context", false).includes(line), "Context and Memory Manager shortens it");
+  const without = (reason: string) => buildStatus({ status: null, reason, notices: [], app_compacts: false }, NOW).rows.map(({ value }) => value);
+  assert.ok(without("no_memory").includes(line), "Context and Memory Manager isn't installed");
+  assert.ok(!without("not_started").includes(line), "it isn't known yet who shortens the chat");
   assert.ok(!shown("head", false).includes("This app shortens the chat by itself"));
 });

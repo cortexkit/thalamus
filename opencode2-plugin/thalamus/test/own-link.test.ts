@@ -6,7 +6,7 @@ import { createLink } from "../own/link.ts";
 import type { Asked, Route } from "../own/link.ts";
 import { serviceDial } from "../own/service.ts";
 import type { Client } from "../own/service.ts";
-import { neverSent } from "../own/wire.ts";
+import { cutShort, neverSent } from "../own/wire.ts";
 
 type Sent = { route: number; method: string; params: unknown };
 const coded = (code: string, extra: object = {}) => Object.assign(new Error(`message of ${code}`), { code, ...extra });
@@ -102,6 +102,25 @@ test("a window that used very many chats comes back with the last ones", async (
   assert.deepEqual(sent.slice(before + 1).map(({ params }) => (params as { session_id: string }).session_id), Array.from({ length: 16 }, (_, index) => `chat${index + 5}`));
 });
 
+test("a chat that a starting CortexKit refuses is opened again, and one refused every time isn't forever", async () => {
+  for (const [refusals, times] of [[1, 2], [Infinity, 6]] as const) {
+    let left = 0;
+    const { link, sent, routes, pauses } = module(({ route, method, params }) => {
+      if (route === 2 && method === "personal.open" && (params as { session_id: string }).session_id === "a" && left-- > 0) throw coded("personal_chat_unavailable");
+      return {};
+    });
+    await link.open("a", 5_000);
+    await link.open("b", 5_000);
+    left = refusals;
+    routes[0]!.close();
+    const opened = (chat: string) => sent.filter(({ route, method, params }) => route === 2 && method === "personal.open" && (params as { session_id: string }).session_id === chat).length;
+    await settled(() => opened("a") === times);
+    for (let more = 0; more < 5; more += 1) await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual([opened("a"), opened("b"), pauses.length], [times, 1, times]);
+    await link.stop();
+  }
+});
+
 test("nothing comes back after the app stopped, or for an app that the module never serves", async () => {
   const stopped = module();
   await rows(stopped.link, "a");
@@ -129,7 +148,8 @@ test("a request that never left goes out again on a new route, one that may have
   await rows(link, "a");
   assert.equal(methods().filter((name) => name.endsWith("exchange")).length, 3);
   ended = "route_closed";
-  await assert.rejects(rows(link, "a"), (error) => !neverSent(error));
+  // Only a caller that just reads may ask once more.
+  await assert.rejects(rows(link, "a"), (error) => !neverSent(error) && cutShort(error));
   assert.equal(methods().filter((name) => name.endsWith("exchange")).length, 4);
 });
 

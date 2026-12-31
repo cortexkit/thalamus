@@ -16,7 +16,7 @@ import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "../host.ts"
 import { failure } from "../shim/deadline.ts";
 import { toolRow } from "./rows/index.ts";
 import { asRecord, DISPLAY } from "./rows/shared.ts";
-import { lost, NOTHING_CHANGED, runCall } from "./running.ts";
+import { harmless, NOTHING_CHANGED, runCall } from "./running.ts";
 import type { Answered } from "./running.ts";
 import type { OwnCall, OwnQuestion, OwnTool } from "./wire.ts";
 
@@ -80,16 +80,25 @@ export function createOwnTools({ call, kept, settled = () => {}, away = () => {}
     pi.setActiveTools(active.filter((name) => !hidden.includes(name)));
   }
 
-  // Offers the tools and answers their names. Pi waits for this before it takes a prompt.
-  async function start(pi: Pick<ExtensionAPI, "registerTool">): Promise<string[]> {
+  type Pi = Pick<ExtensionAPI, "registerTool" | "getActiveTools" | "setActiveTools">;
+
+  // Offers the tools and returns their names. Pi waits for this before it takes a prompt, so it
+  // starts with the tools that the folder had last time. When the module then names others, those
+  // take their place, so that they fit what the model reads about them: a part of CortexKit can
+  // have been updated or switched off since.
+  async function start(pi: Pi): Promise<string[]> {
     const known = await kept.read().catch((error) => { onError(error); return undefined; });
     const lacking = () => { if (known === undefined) incomplete(); };
+    let whole = false;
     const asked = call("/own/tools", {}, TOOLS_MS).then(({ tools, missing = [], too_old = [] }) => {
       if (!Array.isArray(tools)) throw failure("cortexkit_tools_unknown");
       if (too_old.length > 0) outdated(too_old);
       // An incomplete set would cost the person those tools at the next start, too.
       if (missing.length > 0) lacking();
-      else if (JSON.stringify(tools) !== JSON.stringify(known)) void kept.write(tools).catch(onError);
+      else {
+        whole = true;
+        if (JSON.stringify(tools) !== JSON.stringify(known)) void kept.write(tools).catch(onError);
+      }
       return tools;
     });
     if (known !== undefined) asked.catch(onError);
@@ -99,6 +108,26 @@ export function createOwnTools({ call, kept, settled = () => {}, away = () => {}
       if (!String(error?.code).startsWith("personal_")) lacking();
       return [];
     });
+    const names = await register(pi, tools);
+    if (known !== undefined) void asked.then(async (now) => {
+      if (whole && JSON.stringify(now) !== JSON.stringify(known)) await replace(pi, now);
+    }, () => {}).catch(onError);
+    return names;
+  }
+
+  async function replace(pi: Pi, tools: readonly OwnTool[]): Promise<void> {
+    const before = ours.splice(0).map(({ name }) => name);
+    running = true;
+    const names = await register(pi, tools);
+    const own = pis();
+    const gone = before.filter((name) => !names.includes(name));
+    for (const name of gone) if (own[name] !== undefined) pi.registerTool(own[name]);
+    const active = pi.getActiveTools().filter((name) => !gone.includes(name) || own[name] !== undefined);
+    // A tool that the person switched off stays off.
+    pi.setActiveTools([...new Set([...active, ...names.filter((name) => !before.includes(name))])]);
+  }
+
+  async function register(pi: Pi, tools: readonly OwnTool[]): Promise<string[]> {
     if (tools.length === 0) return [];
     // Pi corrects a call's arguments to fit the schema before it runs a tool, which can change
     // what the model asked for. The check refuses such a call instead (../head/arguments.ts).
@@ -135,7 +164,7 @@ export function createOwnTools({ call, kept, settled = () => {}, away = () => {}
     try {
       const { reply } = await runCall({
         call, key: { session_id: session, call_id: id, call_key: callKey(ctx.sessionManager, session, id) ?? `${session}/${id}` },
-        tool: tool.name, args: params ?? {}, pure: tool.pure === true, limitMs: deadline(tool, params), signal, now, onError,
+        tool: tool.name, args: params ?? {}, limitMs: deadline(tool, params), signal, now, onError,
         ask: (question) => ask(ctx, question, (dialog = new AbortController()).signal),
         withdraw: () => dialog?.abort(),
       });
@@ -144,7 +173,7 @@ export function createOwnTools({ call, kept, settled = () => {}, away = () => {}
         away(session);
         throw Object.assign(new Error(AWAY), { code: "cortexkit_away" });
       }
-      if (tool.pure === true && lost(reply)) throw Object.assign(new Error(NOTHING_CHANGED), { code: "cortexkit_no_answer" });
+      if (harmless(reply)) throw Object.assign(new Error(NOTHING_CHANGED), { code: "cortexkit_no_answer" });
       if (reply === "unknown") return piResult(TOOL_OUTCOME_UNKNOWN);
       if (reply.accepted === false) throw failure(reply.reason ?? "tool_refused");
       const result = outcomeResult(reply.result, false, undefined);
