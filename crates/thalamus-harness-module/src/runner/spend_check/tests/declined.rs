@@ -173,7 +173,10 @@ async fn the_published_samples_are_what_a_declined_cost_answers() {
         let fake = Fake::new();
         *fake.answer.lock().unwrap() = by_routing();
         f.runner.set_routing(Relay::new(fake));
-        let reply = f.call(&owner, "session.send", send("first")).await.unwrap();
+        let mut first = send("first");
+        first["route_decision_id"] = json!("decision");
+        let reply = f.call(&owner, "session.send", first).await.unwrap();
+        assert_eq!(reply["state"], "not_delivered", "{reply}");
         (f, reply["run_id"].clone())
     };
     let first = {
@@ -211,16 +214,15 @@ async fn the_published_samples_are_what_a_declined_cost_answers() {
         }
         let from = json!({"from": "start"});
         let mut live = f.runner.subscribe(&owner, &from).await.unwrap();
-        let frames = f.runner.poll_later(&mut live).await.unwrap();
-        let types: Vec<_> = frames
-            .iter()
-            .map(|frame| frame["event"]["type"].clone())
-            .collect();
-        let end = frames
-            .into_iter()
-            .find(|frame| frame["event"]["type"] == "run_finished")
-            .unwrap_or_else(|| panic!("{name}: no turn's end among {types:?}"));
-        add("run-finished.frame", end);
+        let mut frames = Vec::new();
+        while frames.last().map(|frame: &Value| &frame["event"]["type"])
+            != Some(&json!("run_finished"))
+        {
+            let more = f.runner.poll_later(&mut live).await.unwrap();
+            assert!(!more.is_empty(), "{name}: no turn's end among {frames:?}");
+            frames.extend(more);
+        }
+        add("run-finished.frame", frames.pop().unwrap());
     }
     crate::runner::tests::check_samples(VECTORS, "THALAMUS_DECLINED_COST_SAMPLES", samples);
 }

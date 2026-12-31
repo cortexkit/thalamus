@@ -1663,15 +1663,12 @@ async fn import_install_pi_gives_a_chat_with_a_name_of_its_own_a_uuid() {
     fs::write(&journal, text.replace(PI_ID, "p1")).unwrap();
     let call = || request("pi", "p1", "named");
     let reply = rig.serve(call()).await.unwrap();
-    let native = reply["installed"]["native_session"].as_str().unwrap();
-    let id = uuid::Uuid::parse_str(native).unwrap();
-    assert_eq!(
-        reply["installed"]["session_id_new"],
-        format!("ses_{}", id.simple())
-    );
+    assert_eq!(reply["installed"]["native_session"], "p1", "the source's");
+    let route = reply["installed"]["session_id_new"].as_str().unwrap();
+    let id = uuid::Uuid::parse_str(route.strip_prefix("ses_").unwrap()).unwrap();
     let placed = fs::read_to_string(rig.pi_destination(&call())).unwrap();
     let header: Value = serde_json::from_str(placed.lines().next().unwrap()).unwrap();
-    assert_eq!(header["id"], native);
+    assert_eq!(header["id"], id.to_string());
     let before = fs::read_to_string(&journal).unwrap();
     assert_eq!(placed.lines().nth(1), before.lines().nth(1));
     assert_eq!(rig.serve(call()).await.unwrap(), reply);
