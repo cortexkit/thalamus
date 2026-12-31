@@ -1,6 +1,6 @@
 use super::*;
 
-fn send(id: &str) -> Value {
+pub(super) fn send(id: &str) -> Value {
     json!({"send_id":id, "prompt":id, "model":{"provider":"anthropic","model":"opus"}})
 }
 

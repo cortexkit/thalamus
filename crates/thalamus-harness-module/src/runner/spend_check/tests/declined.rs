@@ -1,5 +1,6 @@
 //! The person answered no to a spending card. The turn that asked ends: room under the
 //! limit later must not send and bill what they declined.
+use super::refuse_limit::send;
 use super::resume::{durable_relay, settle, trigger};
 use super::*;
 
@@ -150,4 +151,72 @@ async fn a_no_before_the_hand_over_keeps_the_message_from_the_model() {
         .unwrap()
         .values()
         .all(|host| host.rows.is_empty()));
+}
+
+const VECTORS: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/test-vectors/thalamus-declined-cost-v1"
+);
+
+/// What readers see of a message whose cost the person declined, compared with the published set,
+/// or written into the folder that `THALAMUS_DECLINED_COST_SAMPLES` names.
+#[tokio::test(start_paused = true)]
+async fn the_published_samples_are_what_a_declined_cost_answers() {
+    let owner = stand_in::owner();
+    let mut samples = std::collections::BTreeMap::new();
+    let by_routing = || {
+        Err(json!({"code":"spend_limit_reached",
+            "detail":{"limit": declined()["limit"]}}))
+    };
+    let before = {
+        let f = stand_in::fixture();
+        let fake = Fake::new();
+        *fake.answer.lock().unwrap() = by_routing();
+        f.runner.set_routing(Relay::new(fake));
+        let reply = f.call(&owner, "session.send", send("first")).await.unwrap();
+        (f, reply["run_id"].clone())
+    };
+    let first = {
+        let rig = Rig::start(owner.clone(), false, false).await;
+        durable_relay(&rig, false);
+        *rig.fake.answer.lock().unwrap() = by_routing();
+        rig.main("one").await;
+        (rig.f, json!(rig.run))
+    };
+    let later = {
+        let rig = Rig::start(owner.clone(), false, true).await;
+        rig.first_step().await;
+        *rig.fake.verdict_reply.lock().unwrap() = Ok(declined());
+        assert_eq!(rig.main("two").await, ended());
+        (rig.f, json!(rig.run))
+    };
+    for (name, (f, run_id)) in [
+        ("before-the-start", before),
+        ("first-request", first),
+        ("later-request", later),
+    ] {
+        let mut add = |of: &str, body: Value| {
+            let text = serde_json::to_string_pretty(&body).unwrap() + "\n";
+            samples.insert(format!("{name}.{of}.json"), text);
+        };
+        let run = json!({"run_id": run_id});
+        for (method, params) in [
+            ("run.status", run.clone()),
+            ("run.result", run),
+            ("session.head", json!({})),
+            ("session.send_status", json!({"send_id": "first"})),
+        ] {
+            let reply = f.call(&owner, method, params).await.unwrap();
+            add(&format!("{}.reply", method.replace('.', "-")), reply);
+        }
+        let from = json!({"from": "start"});
+        let mut live = f.runner.subscribe(&owner, &from).await.unwrap();
+        let frames = f.runner.poll_later(&mut live).await.unwrap();
+        let end = frames
+            .into_iter()
+            .find(|frame| frame["event"]["type"] == "run_finished")
+            .expect("the turn's end");
+        add("run-finished.frame", end);
+    }
+    crate::runner::tests::check_samples(VECTORS, "THALAMUS_DECLINED_COST_SAMPLES", samples);
 }
