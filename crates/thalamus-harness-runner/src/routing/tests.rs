@@ -15,9 +15,11 @@ async fn a_finished_run_releases_its_no_choice_log_key() {
     }
     relay.release("s", "finished", None);
     {
-        let logs = relay.no_choice_logged.lock().unwrap();
-        assert_eq!(logs.len(), 1);
-        assert!(logs[&("s".into(), "live".into())].load(Ordering::Relaxed));
+        let runs = relay.unrouted.lock().unwrap();
+        assert_eq!(runs.len(), 1);
+        assert!(runs[&("s".into(), "live".into())]
+            .logged
+            .load(Ordering::Relaxed));
     }
 
     *fake.module.lock().unwrap() = Some("router".into());
@@ -28,10 +30,25 @@ async fn a_finished_run_releases_its_no_choice_log_key() {
     relay.release("s", "asking", None);
     assert_eq!(ask.await, Value::Null);
     assert_eq!(
-        relay.no_choice_logged.lock().unwrap().len(),
+        relay.unrouted.lock().unwrap().len(),
         1,
         "a late answer must not add a finished run back to the map"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reminder_goes_out_as_its_turn_did_where_nobody_chooses_accounts() {
+    let fake = Fake::new();
+    *fake.module.lock().unwrap() = None;
+    let relay = Relay::new(fake.clone());
+    let reminder = || relay.answer_check_choice("s", "run", "anthropic", "opus", None);
+    assert!(reminder().is_none(), "the turn has sent nothing yet");
+    relay
+        .account_for("s", "run", "anthropic", "opus", None, || 100)
+        .await;
+    assert_eq!(reminder().unwrap().admission, Admission::NoRouter);
+    relay.release("s", "run", None);
+    assert!(reminder().is_none(), "the turn is over");
 }
 use std::collections::VecDeque;
 
