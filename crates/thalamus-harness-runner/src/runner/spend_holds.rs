@@ -1,5 +1,5 @@
 use super::*;
-use crate::routing::{PlacedHold, Relay, SelectionFence};
+use crate::routing::{PlacedHold, PricedRequest, Relay, SelectionFence};
 use std::time::Duration;
 
 #[cfg(test)]
@@ -221,6 +221,17 @@ pub(super) fn install_selection_hold(
     let checks = run.spend_checks.get_or_insert_with(Default::default);
     if keep && checks.credential_id.as_deref() == Some(credential) {
         return Ok(learned_owner);
+    }
+    // The router priced the first request for the sign-in it had chosen then. For another one the
+    // hold covers nothing of it.
+    if keep && checks.credential_id.is_some() {
+        if let Some(priced) = run
+            .budget_hold
+            .as_mut()
+            .and_then(|hold| hold.first_step.as_mut())
+        {
+            *priced = PricedRequest::NOTHING;
+        }
     }
     checks.revision = checks
         .revision

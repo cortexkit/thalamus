@@ -1017,6 +1017,14 @@ pub struct PricedRequest {
     pub nanos: u64,
 }
 
+impl PricedRequest {
+    /// No part of the request is priced, so all of it is still to be asked about.
+    pub(crate) const NOTHING: Self = Self {
+        tokens: 0,
+        nanos: 0,
+    };
+}
+
 pub(crate) const LEGACY_BUDGET_OWNER: &str = "astrocyte";
 
 impl PlacedHold {

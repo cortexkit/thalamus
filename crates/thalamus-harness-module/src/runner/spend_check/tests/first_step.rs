@@ -87,6 +87,24 @@ async fn a_first_request_that_messages_more_than_doubled_is_asked_about_with_the
     assert_eq!(verdicts[1]["est_cost_nanos"], 86_000);
 }
 
+/// The hold's amount was priced for the first sign-in, so on another one it covers nothing.
+#[tokio::test(start_paused = true)]
+async fn a_first_request_that_goes_to_another_sign_in_is_asked_about_whole() {
+    let (rig, tokens) = priced_first_step(Some(PRICED)).await;
+    assert_eq!(rig.main("one").await["choice"]["credential_id"], "key-a");
+    // The same request again on the same sign-in is covered.
+    assert_eq!(rig.main("one").await["choice"]["credential_id"], "key-a");
+    assert!(rig.calls("budget.verdict").is_empty());
+
+    let moved = rig.continuation_of("one").await;
+    assert_eq!(moved["choice"]["credential_id"], "key-b", "{moved}");
+    assert_eq!(rig.main("one").await["choice"]["credential_id"], "key-b");
+    let [verdict] = rig.calls("budget.verdict").try_into().unwrap();
+    assert_eq!(verdict["credential_id"], "key-b");
+    assert_eq!(verdict["est_cost_nanos"], tokens * 2_000);
+    assert_eq!(verdict["hold_id"], "hold-a");
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_outgrown_first_request_pauses_at_the_limit_before_it_goes_out() {
     let (rig, tokens) = priced_first_step(Some(PRICED)).await;

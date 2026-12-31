@@ -2073,9 +2073,11 @@ cache, and stays out when nothing told the runner how long that lasts. `run_id` 
 Routing prices the placement by them, also for a model that a running turn changes to. A
 question that is repeated keeps its numbers. Side questions carry none of the three.
 A placement that answers with `first_step_nanos` covers the run's first request, so the budget
-owner isn't asked about it again. The one exception is a request that messages have more than
-doubled since: it is checked like a later step, for the added input alone, because
-the hold already reserves the placement's price.
+owner isn't asked about it again. There are two exceptions:
+- Messages have more than doubled the request since. It is checked like a later step, for the
+  added input alone, because the hold already reserves the placement's price.
+- The request goes to another sign-in after a failed attempt, on the same hold. It is checked for
+  all its input, because the price was made for the first sign-in.
 Capabilities are learned by a background `role.describe` on the existing routing
 route, started at module startup and when a routing identity is first discovered.
 A question without a hint never waits for describe. A question with a valid hint

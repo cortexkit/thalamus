@@ -2,7 +2,7 @@ use super::spend_wait::{self, UncheckedAsk, UncheckedPause};
 use super::store::HeldStepUsage;
 use super::*;
 use crate::routing::BudgetAnswer;
-use crate::routing::{Relay, RoutingSpendDenial, VERDICT_WAIT};
+use crate::routing::{PricedRequest, Relay, RoutingSpendDenial, VERDICT_WAIT};
 use cortexkit_role_budget::{
     decode_verdict_ask, Kind, SpendLimitReached, UnpricedVerdictRequest, Verdict, VerdictAsk,
     VerdictRequest, MAX_NANOS,
@@ -884,12 +884,18 @@ impl Runner {
             .spend_checks
             .as_ref()
             .is_some_and(|checks| checks.is_later_on(&hold.hold_id, ordinal));
+        // An earlier attempt of the run's first request can have gone out on the sign-in that its
+        // price was made for. On another one, the whole request is still to be asked about.
+        let first_unpriced = hold.first_step == Some(PricedRequest::NOTHING)
+            && !later_on_hold
+            && stored.is_none_or(|step| step.estimate.is_none());
         let (revision, question) = if let Some(question) = stored
             .and_then(|step| step.question(&request_id))
             .filter(|_| !record_placement)
         {
             (revision, Some(question))
         } else if !record_placement
+            && !first_unpriced
             && stored
                 .is_some_and(|step| step.estimate.is_none() && !(step.unpriced && later_on_hold))
             && run.spend_checks.as_ref().is_some_and(|checks| {
@@ -905,7 +911,7 @@ impl Runner {
                 choice: None,
             });
         } else {
-            let (estimate, unpriced) = if let Some(step) = stored {
+            let (estimate, unpriced) = if let Some(step) = stored.filter(|_| !first_unpriced) {
                 (step.estimate, step.unpriced)
             } else {
                 let placed = hold.first_step.filter(|_| !later_on_hold);
@@ -985,6 +991,9 @@ impl Runner {
                         unpriced_questions: BTreeMap::new(),
                         reminder,
                     });
+                    if first_unpriced {
+                        step.estimate = estimate;
+                    }
                     if let Some(question) = &question {
                         step.save(question.clone());
                     }
