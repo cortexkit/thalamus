@@ -16,7 +16,10 @@ use std::sync::atomic::Ordering;
 mod tests;
 
 const FIRST_MS: u64 = 30_000;
-const MAX_MS: u64 = 300_000;
+const MAX_MS: u64 = 60_000;
+/// While a card is open. The owner takes a question about it every two seconds.
+const CARD_FIRST_MS: u64 = 3_000;
+const CARD_MAX_MS: u64 = 15_000;
 
 pub(super) struct Reasks {
     pub(super) process: String,
@@ -56,6 +59,20 @@ impl ReaskSchedule {
             delay_ms: FIRST_MS,
             resets_seen: BTreeSet::new(),
             selection_id: None,
+        }
+    }
+
+    /// For a run stopped by `pause`, a limit. Nobody tells the runner that a person answered the
+    /// card, so it asks about an open one at a pace of seconds.
+    pub(super) fn of_limit(runner: &Runner, now: u64, pause: SpendPauseRef<'_>) -> Self {
+        let first = match pause.approval_owner() {
+            Some(_) => CARD_FIRST_MS,
+            None => FIRST_MS,
+        };
+        Self {
+            tick_ms: now.saturating_add(first),
+            delay_ms: first,
+            ..Self::new(runner, now)
         }
     }
 
@@ -102,13 +119,19 @@ impl ReaskSchedule {
         }
     }
 
-    fn claim(&mut self, process: &str, now: u64, reset: Option<u64>) {
+    /// `card`: a person can answer a card about this limit now.
+    fn claim(&mut self, process: &str, now: u64, reset: Option<u64>, card: bool) {
         self.process = process.to_owned();
         if let Some(reset) = self.unfired_reset(reset).filter(|at| *at <= now) {
             self.resets_seen.insert(reset);
         }
         if self.tick_ms <= now {
-            self.delay_ms = self.delay_ms.saturating_mul(2).min(MAX_MS);
+            self.delay_ms = if card {
+                // A person who answers at once looks on; one who comes back later waits a little.
+                (self.delay_ms + self.delay_ms / 20).min(CARD_MAX_MS)
+            } else {
+                self.delay_ms.saturating_mul(2).min(MAX_MS)
+            };
             self.tick_ms = now.saturating_add(self.delay_ms);
         }
     }
@@ -311,7 +334,8 @@ impl Runner {
                     schedule.claim_unchecked(process, now, session);
                 }
             } else {
-                schedule.claim(process, now, reset);
+                let card = pause.as_ref().approval_owner().is_some();
+                schedule.claim(process, now, reset, card);
             }
             let selection_id = match &pause {
                 SpendPause::Routing(pause) if pause.denial.question["mode"] == "continue" => Some(
@@ -600,8 +624,11 @@ impl Runner {
                     let previous = restart.spend_pause().expect("current pause");
                     if previous.refusal() != pause.as_ref().refusal() {
                         let detail = pause.as_ref().limit().cloned();
-                        if previous.limit().is_none() {
-                            restart.reask = Some(Box::new(ReaskSchedule::new(self, now)));
+                        let card = pause.as_ref().approval_owner().is_some();
+                        if previous.limit().is_none() || card && previous.approval_owner().is_none()
+                        {
+                            let schedule = ReaskSchedule::of_limit(self, now, pause.as_ref());
+                            restart.reask = Some(Box::new(schedule));
                         }
                         restart.update_spend_pause(pause);
                         self.publish_spend_pause_in(tx, &run, detail)?;

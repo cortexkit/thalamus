@@ -159,20 +159,43 @@ fn spend_reask_schedule_coalesces_resets_without_restarting_backoff() {
         selection_id: None,
     };
     assert_eq!(schedule.due("boot", 0, Some(10_000)), 10_000);
-    schedule.claim("boot", 10_000, Some(10_000));
+    schedule.claim("boot", 10_000, Some(10_000), false);
     assert_eq!(schedule.due("boot", 10_000, Some(10_000)), 30_000);
     let mut now = 0;
-    for delay in [30_000, 60_000, 120_000, 240_000, 300_000, 300_000] {
+    for delay in [30_000, 60_000, 60_000] {
         let next = now + delay;
         assert_eq!(schedule.due("boot", now, Some(10_000)), next);
-        schedule.claim("boot", next, Some(next));
+        schedule.claim("boot", next, Some(next), false);
         assert!(schedule.resets_seen.contains(&next));
         now = next;
     }
     assert!(schedule.due("boot", now, Some(1)) < now);
-    schedule.claim("boot", now, Some(1));
+    schedule.claim("boot", now, Some(1), false);
     assert_eq!(schedule.due("boot", now, Some(1)), now + MAX_MS);
     assert_eq!(schedule.due("next boot", now, Some(1)), now);
+}
+
+/// Once the pace was the same for every limit, and a chat went on up to four minutes after a yes.
+#[test]
+fn an_open_card_is_asked_about_within_seconds_of_the_answer() {
+    let mut schedule = ReaskSchedule {
+        id: "pause".into(),
+        process: "boot".into(),
+        tick_ms: CARD_FIRST_MS,
+        delay_ms: CARD_FIRST_MS,
+        resets_seen: BTreeSet::new(),
+        selection_id: None,
+    };
+    let (mut now, mut asked) = (0, 0);
+    while now < 3_600_000 {
+        let next = schedule.due("boot", now, None);
+        assert!(next - now >= 2_000, "the owner takes no earlier question");
+        assert!(next - now <= (CARD_FIRST_MS + now / 10).min(CARD_MAX_MS));
+        schedule.claim("boot", next, None, true);
+        now = next;
+        asked += 1;
+    }
+    assert!(asked < 300, "{asked}");
 }
 
 #[tokio::test]
