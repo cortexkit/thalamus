@@ -298,7 +298,7 @@ stand-in model. Each needs its pinned version:
   to the path to `libfaketime.so.1` to move only the Tracker's wall clock for both cases,
   or select the locked case alone 50–120 seconds before a full UTC hour.
 
-- **Antigravity 1.6.1:** `probes/antigravity-linux/fetch.sh <folder>` or
+- **Antigravity 1.6.7:** `probes/antigravity-linux/fetch.sh <folder>` or
   `probes/antigravity-windows/fetch.sh <folder>`, then unpack the archive in that folder.
   Set `THALAMUS_ANTIGRAVITY_BIN` to the unpacked program and `THALAMUS_TEST_HOLDER_IMAGE`
   as described below. The tests need `python3`, on Windows `python`.

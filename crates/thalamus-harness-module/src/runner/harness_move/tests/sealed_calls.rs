@@ -1790,8 +1790,8 @@ async fn sealed_freeze_refuses_low_archive_space_before_holding_the_chat() {
     assert!(sealed["reason"].as_str().unwrap().contains("5 GiB"));
     assert_eq!(
         sealed["chats"],
-        json!({"total": 1, "waiting": 1, "refused": 0}),
-        "the job waits for room with this chat"
+        json!({"total": 0, "waiting": 0, "refused": 0}),
+        "the move was refused before the job heard of the chat"
     );
 
     world.available_archive_bytes = Some(FLOOR);
@@ -1802,6 +1802,11 @@ async fn sealed_freeze_refuses_low_archive_space_before_holding_the_chat() {
     assert_eq!(answer["idle"], true);
     let parts = sealed_parts(&answer);
     assert!(!parts.is_empty());
+    let health = crate::health::Health::default();
+    health.runner(&rig.runner);
+    let (_, _, metrics) = health.report();
+    let chats = &metrics["components"]["sealed_history"]["chats"];
+    assert_eq!((&chats["total"], &chats["refused"]), (&json!(1), &json!(0)));
     call(
         &rig.runner,
         &owner,

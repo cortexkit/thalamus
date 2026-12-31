@@ -212,10 +212,14 @@ async fn the_published_samples_are_what_a_declined_cost_answers() {
         let from = json!({"from": "start"});
         let mut live = f.runner.subscribe(&owner, &from).await.unwrap();
         let frames = f.runner.poll_later(&mut live).await.unwrap();
+        let types: Vec<_> = frames
+            .iter()
+            .map(|frame| frame["event"]["type"].clone())
+            .collect();
         let end = frames
             .into_iter()
             .find(|frame| frame["event"]["type"] == "run_finished")
-            .expect("the turn's end");
+            .unwrap_or_else(|| panic!("{name}: no turn's end among {types:?}"));
         add("run-finished.frame", end);
     }
     crate::runner::tests::check_samples(VECTORS, "THALAMUS_DECLINED_COST_SAMPLES", samples);

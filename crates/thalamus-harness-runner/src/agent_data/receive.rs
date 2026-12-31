@@ -2092,7 +2092,7 @@ async fn import_key(
 
 /// The Antigravity releases this build knows the steps of, oldest first. A chat brings the
 /// layout its steps are read with, so one of an older release that isn't here can't go on.
-pub const ANTIGRAVITY_MOVE_VERSIONS: &[&str] = &["1.5.29", "1.5.32", "1.6.1"];
+pub const ANTIGRAVITY_MOVE_VERSIONS: &[&str] = &["1.5.29", "1.5.32", "1.6.1", "1.6.7"];
 
 /// Releases of Pi and Claude Code that have been out before this build. Only [`read_formats`]
 /// needs their names, because it can't say "every older one".
@@ -2258,6 +2258,7 @@ fn a_chat_moves_to_the_same_release_or_a_newer_one_also_beyond_this_build() {
     );
     assert_eq!(taken(Kind::Pi, "1.9.1", "1.10.0"), (true, true));
     assert_eq!(taken(Kind::Antigravity, "1.5.32", "1.6.1"), (true, true));
+    assert_eq!(taken(Kind::Antigravity, "1.6.1", "1.6.7"), (true, true));
     assert_eq!(taken(Kind::OpenCode, "2.6.6", "2.6.7"), (false, false));
     let other_frame = format!("pi/1.9.1/{}", FRAME_VERSION + 1);
     check_format(Kind::Pi, &other_frame, "1.10.0").unwrap_err();

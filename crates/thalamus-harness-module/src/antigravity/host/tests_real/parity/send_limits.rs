@@ -250,7 +250,9 @@ async fn real_antigravity_no_reply_may_be_longer_than_the_send_allows() {
     assert_eq!(output_limits(&turns_from(&rig, 0)), [300, 300, 300]);
     let titles: Vec<_> = rig.requests().into_iter().filter(is_title).collect();
     assert!(!titles.is_empty(), "the agent asked for no title");
-    assert!(output_limits(&titles).iter().all(Value::is_null));
+    // Newer versions of the agent limit a title themselves.
+    let limits = output_limits(&titles);
+    assert!(limits.iter().all(|limit| *limit != 300), "{limits:?}");
 
     let mut generous = rig.binding();
     generous.identity = BindIdentity::new(HARNESS, "antigravity-generous");

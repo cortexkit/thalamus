@@ -16,8 +16,9 @@ pub(super) const STEP: &str = ".gemini_coder.Step";
 pub(super) fn pinned_linux_image(version: &str) -> Option<&'static str> {
     match version {
         super::PINNED_VERSION => {
-            Some("93a2c733b736b700109b4efe9455e553fd97727d69f3dd3974cda0229b899a57")
+            Some("aecc6f5f38c7b8176a3b8ce4e5bf43f400a07a23d81cd892cb24cfcf73ab2eb6")
         }
+        "1.6.1" => Some("93a2c733b736b700109b4efe9455e553fd97727d69f3dd3974cda0229b899a57"),
         "1.5.32" => Some("810cd92324540c2299b72c291ff4fb10c2f688aa7cfbd4291be5ec030aec41a0"),
         "1.5.29" => Some("1cb441ddb6f4dd38e8c3a1e1bf1e11b9509da7a2deac5d1e9bba9de27111a608"),
         _ => None,

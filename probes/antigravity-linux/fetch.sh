@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-version=${3:-1.6.1}
+version=${3:-1.6.7}
 destination=${1:-target/antigravity-linux-$version}
 case "${2:-$(uname -m)}" in
     x64|x86_64) platform=linux-x64 ;;
