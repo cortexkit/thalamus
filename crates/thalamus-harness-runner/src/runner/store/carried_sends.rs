@@ -126,13 +126,21 @@ impl Tx<'_> {
         Ok(())
     }
 
+    /// Of the removed messages, those that this write stores again under their own ids still have
+    /// their sends. Say so before the first of `mids` is stored: Claude Code can write the same
+    /// words twice, a stopped prompt in a joined message and the prompt that was sent anew after
+    /// it, and the first of the two would take the send of the second.
+    pub(super) fn keep_sends_of(&self, mids: &[&str]) {
+        self.cut_sends
+            .borrow_mut()
+            .retain(|send| !mids.contains(&send.mid.as_str()));
+    }
+
     /// Let the receipts of the removed messages name the message of `stored`, `(id, body)`, that
     /// now holds their words beside those of another. Answers how many did.
     pub(super) fn carry_sends(&self, stored: &[(&str, &Value)]) -> rusqlite::Result<usize> {
         let mut carried = 0;
         let mut cut = self.cut_sends.borrow_mut();
-        // A message stored again under its own id still has its sends.
-        cut.retain(|send| stored.iter().all(|(mid, _)| *mid != send.mid));
         for (mid, message) in stored {
             if cut.is_empty() {
                 break;

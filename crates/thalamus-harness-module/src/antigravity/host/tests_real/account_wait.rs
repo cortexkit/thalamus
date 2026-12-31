@@ -180,9 +180,11 @@ async fn real_antigravity_waits_for_an_account_before_and_in_the_middle_of_a_tur
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
 async fn real_antigravity_a_stop_ends_the_wait_for_an_account_at_once() {
+    // Long enough that a slow computer stops the run before the wait is over.
+    const WAIT: Duration = Duration::from_secs(10);
     for middle in [false, true] {
         let rig = Rig::new();
-        let mut script = vec![at_limit(4_000)];
+        let mut script = vec![at_limit(WAIT.as_millis() as u64)];
         if middle {
             script.insert(0, account("own"));
         }
@@ -210,7 +212,7 @@ async fn real_antigravity_a_stop_ends_the_wait_for_an_account_at_once() {
             stopped.elapsed() < Duration::from_secs(3),
             "middle: {middle}"
         );
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        tokio::time::sleep(WAIT + Duration::from_secs(1)).await;
         assert_eq!(rig.requests().len(), sent, "middle: {middle}");
         assert_eq!(
             routes.account_requests().len(),

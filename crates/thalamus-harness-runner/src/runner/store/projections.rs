@@ -819,28 +819,37 @@ mod tests {
             .unwrap();
     }
 
-    /// Finding a run's newest user message reads only that run's entries, through the run
-    /// index: an observation pass asks it for every active run, so a read of every user
-    /// message in the history line makes each pass grow with the session's length.
+    /// The newest message of a run, and its newest one that a person wrote, are found through
+    /// the run index. An observation pass and each page of a read ask this for every run they
+    /// meet, so a walk over the history line makes them grow with the session's length.
     #[test]
-    fn the_newest_user_of_a_run_is_found_through_the_run_index() {
+    fn the_newest_messages_of_a_run_are_found_through_the_run_index() {
+        use super::super::transcript::{LAST_RUN_ORDINAL, LAST_VISIBLE_RUN_ORDINAL};
         let dir = tempfile::tempdir().unwrap();
         let (store, _) = crate::tests::open(&dir.path().join("store.db"));
-        let plan: Vec<String> = store
-            .with_read(|conn| {
-                let mut statement =
-                    conn.prepare(&format!("EXPLAIN QUERY PLAN {}", super::LATEST_NATIVE_USER))?;
-                let rows = statement.query_map(rusqlite::params!["s", "l", "r"], |row| {
-                    row.get::<_, String>(3)
-                })?;
-                rows.collect()
-            })
-            .unwrap();
-        let plan = plan.join(" | ");
-        assert!(
-            plan.contains("harness_runner_entry_run (session_ref=? AND lineage=? AND run_id=?)"),
-            "{plan}"
-        );
+        for (sql, mids) in [
+            (super::LATEST_NATIVE_USER, None),
+            (LAST_RUN_ORDINAL, None),
+            (LAST_VISIBLE_RUN_ORDINAL, Some("[]")),
+        ] {
+            let plan: Vec<String> = store
+                .with_read(|conn| {
+                    let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+                    let given = ["s", "l", "r"].into_iter().chain(mids);
+                    let rows = statement.query_map(rusqlite::params_from_iter(given), |row| {
+                        row.get::<_, String>(3)
+                    })?;
+                    rows.collect()
+                })
+                .unwrap();
+            let plan = plan.join(" | ");
+            assert!(
+                plan.contains(
+                    "harness_runner_entry_run (session_ref=? AND lineage=? AND run_id=?)"
+                ),
+                "{sql}: {plan}"
+            );
+        }
     }
 
     /// The per-turn reads of a run's entries and of a receipt's unattributed entries go
