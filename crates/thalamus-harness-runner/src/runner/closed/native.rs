@@ -10,6 +10,7 @@ use super::{
     ClosedMessage, ClosedWork, LaterResult, NeutralMessage, Refusal, ResultForm, ResultPlace,
     Runner, SessionRecord, Value,
 };
+use crate::neutral::antigravity;
 use crate::runner::{
     call_identity::{index_of, CallKeys},
     call_records::unanswered_by_stop,
@@ -1296,6 +1297,24 @@ fn later_results(
         }
         let blocks = result_blocks(harness, row);
         if blocks.is_empty() {
+            // The step in which Antigravity stored an empty answer holds nothing, not even the
+            // answer. It is the answer's place all the same.
+            let id = (harness == ANTIGRAVITY)
+                .then(|| antigravity::answered_nothing(row))
+                .flatten();
+            let answered = id.filter(|id| {
+                let answer = results.block(&entry.mid, id);
+                answer.is_some_and(|answer| std::ptr::eq(answer, &*antigravity::NOTHING))
+            });
+            if let Some((id, call)) = answered.and_then(|id| Some((id, call_of(entry, id)?))) {
+                later.push(LaterResult {
+                    part: call.id.clone(),
+                    call_id: id.to_owned(),
+                    ordinal: at,
+                    index: 0,
+                    slot: 0,
+                });
+            }
             continue;
         }
         let mid = row["id"].as_str().unwrap_or_default();
@@ -1312,11 +1331,7 @@ fn later_results(
             let answers = results
                 .block(&entry.mid, id)
                 .is_some_and(|answer| std::ptr::eq(answer, block));
-            let call = entry
-                .parts
-                .iter()
-                .find(|part| matches!(&part.body, PartBody::Tool(tool) if tool.call_id == id));
-            let Some(call) = call.filter(|_| answers) else {
+            let Some(call) = call_of(entry, id).filter(|_| answers) else {
                 continue;
             };
             later.push(LaterResult {
@@ -1329,6 +1344,12 @@ fn later_results(
         }
     }
     Ok(later)
+}
+
+/// The part of `entry` that made the call `id`.
+fn call_of<'a>(entry: &'a Entry, id: &str) -> Option<&'a Part> {
+    let made = |part: &&Part| matches!(&part.body, PartBody::Tool(tool) if tool.call_id == id);
+    entry.parts.iter().find(made)
 }
 
 /// `cuts` as the shared message has them, in the order of the calls. The runner stores a result as
