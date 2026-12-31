@@ -23,6 +23,7 @@ mod media;
 #[cfg(unix)]
 mod not_delivered;
 mod notices;
+mod reminder_evidence;
 mod retention;
 mod sealed_idle;
 mod step_cost;

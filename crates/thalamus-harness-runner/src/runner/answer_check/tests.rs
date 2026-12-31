@@ -998,6 +998,20 @@ async fn answer_check_sends_the_exact_text_once_in_the_same_run() {
                     .any(|part| part["host_code"] == "answer_check"),
                 "{row}"
             );
+            // The rows that apps show.
+            let shown = f
+                .call(&binding, "session.history", json!({"form": "display"}))
+                .await
+                .unwrap();
+            let row = shown["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["row"]["text"] == REMINDER)
+                .expect("the reminder has a row");
+            let part = &row["row"]["parts"][0];
+            assert_eq!(part["host"], true, "{row}");
+            assert_eq!(part["host_code"], "answer_check", "{row}");
         })
         .await;
 }
