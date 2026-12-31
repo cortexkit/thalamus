@@ -9,7 +9,7 @@ use thalamus_harness::contract::{
 use thalamus_harness_module::{
     management::{SessionScope, SharedLedger},
     native_tools::{
-        Lane, NoticeSender, NoticeTarget, Outcome, ProviderNotice, Selection, SessionBind,
+        Lane, NoticeSender, NoticeTarget, Outcome, ProviderNotice, Selection, SessionBind, Stop,
         SubcProvider,
     },
 };
