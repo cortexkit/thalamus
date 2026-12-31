@@ -14,7 +14,7 @@ use thalamus_harness::ledger::ReceiptState;
 impl Rig {
     /// Send `body` (`prompt` set), and answer the stdin uuid its delivery went under, once
     /// the runner handed it to the host (an ordered steer goes at a later pass).
-    async fn handed(&self, body: Value) -> String {
+    pub(super) async fn handed(&self, body: Value) -> String {
         let text = body["prompt"].as_str().unwrap().to_owned();
         let reply = self.call("session.send", body).await;
         assert!(reply.get("code").is_none(), "{reply}");
@@ -58,7 +58,7 @@ impl Rig {
     }
 
     /// `send_status` of `send_id`, once it names a run and holds a final delivery result.
-    async fn settled_send(&self, send_id: &str) -> Value {
+    pub(super) async fn settled_send(&self, send_id: &str) -> Value {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
         loop {
             self.catch_up().await;
@@ -78,7 +78,7 @@ impl Rig {
     }
 
     /// `run.status` of `run`, once it ended.
-    async fn ended_run(&self, run: &Value) -> Value {
+    pub(super) async fn ended_run(&self, run: &Value) -> Value {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
         loop {
             self.catch_up().await;
@@ -105,7 +105,7 @@ impl Rig {
 
 /// The played process stopped its running turn (Claude Code's interrupt). The marker row
 /// Claude Code leaves for the stop is left out: what follows doesn't depend on it.
-fn stopped(rig: &Rig) {
+pub(super) fn stopped(rig: &Rig) {
     rig.stdout(
         json!({"type": "result", "subtype": "error_during_execution",
         "is_error": true, "terminal_reason": "aborted_streaming"}),

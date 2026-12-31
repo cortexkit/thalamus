@@ -436,6 +436,7 @@ impl Tx<'_> {
         }
         let mids: Vec<&str> = removed.iter().map(|entry| entry.mid.as_str()).collect();
         self.cut_moved_messages(&mids)?;
+        self.cut_sends_of(&session, &mids)?;
         self.cut_kept_calls(&mids)?;
         let listed = serde_json::to_string(&mids)
             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;

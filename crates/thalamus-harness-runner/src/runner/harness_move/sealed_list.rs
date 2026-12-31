@@ -418,7 +418,10 @@ impl Detail {
                 .enumerate()
             {
                 if let Some(text) = block["text"].as_str().filter(|_| block["type"] == "text") {
-                    texts.insert(index.to_string(), vec![delivery_text_sha256(text)]);
+                    // Claude Code ends a text with a line feed when another one follows it.
+                    let sent = [Some(text), text.strip_suffix('\n')];
+                    let digests = sent.iter().flatten().copied().map(delivery_text_sha256);
+                    texts.insert(index.to_string(), digests.collect());
                 }
             }
             if texts.len() > 1 {

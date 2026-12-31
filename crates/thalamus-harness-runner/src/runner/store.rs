@@ -260,6 +260,7 @@ mod budget_release;
 pub(crate) mod call_identity;
 pub(crate) mod call_times;
 mod card_withdrawal;
+mod carried_sends;
 pub mod claude_paths;
 pub(crate) mod client_messages;
 pub(crate) mod closed_parts;
@@ -602,6 +603,9 @@ pub struct Tx<'a> {
     /// Rows of messages from another harness that this transaction removed with their
     /// messages, for one it stores again.
     cut_moved: moved_messages::CutMoved,
+    /// The deliveries whose messages this transaction removed, for a message it stores that
+    /// holds their words.
+    cut_sends: carried_sends::CutSends,
     /// The calls kept for such messages, removed and stored again in the same way.
     cut_calls: kept_calls::CutCalls,
     block_order_mismatches: std::cell::RefCell<std::collections::BTreeMap<String, &'static str>>,
@@ -723,6 +727,7 @@ impl<'a> Tx<'a> {
             content: None,
             fresh: Default::default(),
             cut_moved: Default::default(),
+            cut_sends: Default::default(),
             cut_calls: Default::default(),
             block_order_mismatches: Default::default(),
             transport: Default::default(),
@@ -1997,6 +2002,7 @@ impl Store {
                     content: Some(&content),
                     fresh: Default::default(),
                     cut_moved: Default::default(),
+                    cut_sends: Default::default(),
                     cut_calls: Default::default(),
                     block_order_mismatches: Default::default(),
                     transport: Default::default(),
@@ -2368,6 +2374,7 @@ impl Store {
                     content: Some(&self.content),
                     fresh: Default::default(),
                     cut_moved: Default::default(),
+                    cut_sends: Default::default(),
                     cut_calls: Default::default(),
                     block_order_mismatches: Default::default(),
                     transport: Default::default(),
@@ -2621,6 +2628,7 @@ impl Store {
                     content: Some(&self.content),
                     fresh: Default::default(),
                     cut_moved: Default::default(),
+                    cut_sends: Default::default(),
                     cut_calls: Default::default(),
                     block_order_mismatches: Default::default(),
                     transport: Default::default(),
@@ -3026,6 +3034,7 @@ impl Store {
             content: Some(&self.content),
             fresh: Default::default(),
             cut_moved: Default::default(),
+            cut_sends: Default::default(),
             cut_calls: Default::default(),
             block_order_mismatches: Default::default(),
             transport: Default::default(),

@@ -2,18 +2,21 @@
 //!
 //! Claude Code can write several sent messages into one of its own. During a turn each stands
 //! in a text part of its own, framed by the host's words ([`super::steer_rows`]). What waits when
-//! a turn ends it takes together, and joins the texts into one. The message's own members can
+//! a turn ends it takes together, and joins the texts into one. A message that got no answer it
+//! writes together with the next one, each in its own text parts. The message's own members can
 //! name only one of the sends, so readers get this list beside them (llm-runner
 //! `joined_sends`), and can show each message as its sender's own.
 
 use super::store::records::SendFacts;
 use super::{host, Refusal, Runner, SessionRecord};
+use cortexkit_role_llm_runner::display::host_codes;
 use cortexkit_role_llm_runner::read::JoinedSend;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::ops::Range;
 
-/// What Claude Code puts between the texts that it joins.
+/// What Claude Code puts between the texts that it joins, and behind a text that another text
+/// part follows.
 const SEPARATOR: &str = "\n";
 /// The most sends of one message that are told apart. Claude Code takes what waits, which is a
 /// few messages; more than this are left unnamed rather than searched for at length.
@@ -53,6 +56,7 @@ pub(super) fn of_joined_text(message: &Value, deliveries: &[SendFacts]) -> Vec<J
         texts: &texts,
         left: digests.into_iter().map(Some).collect(),
         found: Vec::new(),
+        every_send: true,
     };
     if !search.from(0, 0) {
         return Vec::new();
@@ -98,7 +102,7 @@ fn texts(message: &Value) -> Vec<(u32, &str)> {
         .enumerate()
         .filter(|(_, block)| block["type"] == "text")
         .filter_map(|(at, block)| Some((u32::try_from(at).ok()?, block["text"].as_str()?)))
-        .filter(|(_, text)| !text.is_empty())
+        .filter(|(_, text)| !text.is_empty() && !says_stopped(text))
         .collect()
 }
 
@@ -150,13 +154,15 @@ struct Search<'a> {
     left: Vec<Option<String>>,
     /// The text, the words in it, and the send.
     found: Vec<(usize, Range<usize>, usize)>,
+    /// Whether the texts must hold all the sends, not only some of them.
+    every_send: bool,
 }
 
 impl Search<'_> {
     /// Whether the sends left make up everything from byte `start` of text `text` on.
     fn from(&mut self, text: usize, start: usize) -> bool {
         let Some(&(_, whole)) = self.texts.get(text) else {
-            return self.left.iter().all(Option::is_none);
+            return !self.every_send || self.left.iter().all(Option::is_none);
         };
         let rest = &whole[start..];
         // A message can have line breaks of its own, so its end is any of them, or the end.
@@ -178,7 +184,7 @@ impl Search<'_> {
             };
             self.left[send] = None;
             self.found.push((text, start..start + end, send));
-            let goes_on = if end == rest.len() {
+            let goes_on = if end == rest.len() || &rest[end..] == SEPARATOR {
                 self.from(text + 1, 0)
             } else {
                 self.from(text, start + end + SEPARATOR.len())

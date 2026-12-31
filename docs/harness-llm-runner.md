@@ -2257,14 +2257,19 @@ anything is stored, as `invalid_params` naming `send_id` from the session's owne
 non-owner sends). So no `submission_id` ever stands in for a send's `send_id`.
 
 Claude Code can write several sent messages into one stored message: each in a text part
-of its own during a turn, or joined by line feeds when they waited for the turn to end.
-Then `joined_sends` on that entry and on its display row names every send with the exact
-place of its words, and the entry's own members name the first one. The runner finds the
-places from the digests that it kept of the sends. If they don't account for the whole
-text, the list is left out and the message reads as its first sender's. A Pi reply streams
-before Pi gives it an id; its entry and its display row name the provisional id as
-`live_id`, also after a restart. Sealed files and move packages carry neither
-`joined_sends` nor `live_id`.
+of its own during a turn, or joined by line feeds when they waited for the turn to end. A
+message whose turn ended without an answer becomes one with the next message, too, each in
+its own text parts; the runner then ties the first send to the joined message, in the same
+write that replaces the first message. So a notice that follows a person's unanswered
+words doesn't take them over. Then `joined_sends` on that entry and on its display row
+names every send with the exact place of its words, and the entry's own members name the
+first one. The runner finds the places from the digests that it kept of the sends. If they
+don't account for the whole text, or there are more than 16 sends, the list is left out
+and the message reads as its first sender's. Versions up to 0.1.5 named the last sender
+alone for such a message; when this module starts, it corrects the chats that they left
+so, and raises their history version. A Pi reply streams before Pi gives it an id; its entry
+and its display row name the provisional id as `live_id`, also after a restart. Sealed
+files and move packages carry neither `joined_sends` nor `live_id`.
 
 An assistant entry names the model that wrote it as `reply_model: {provider, model}`, on
 `session.read` with `include_display_facts`. OpenCode 2, Pi and Claude Code store it with the

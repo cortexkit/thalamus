@@ -647,6 +647,7 @@ impl Runner {
             }
             runner.delete_changed_lines().await;
             runner.start_event_prune().await;
+            runner.tie_strayed_sends().await;
             runner.check_message_counts().await;
         }
     }
