@@ -3350,7 +3350,7 @@ dependencies = [
 
 [[package]]
 name = "thalamus-harness"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "cortexkit-role-agent-data",
  "cortexkit-role-llm-runner 0.10.113",
@@ -3369,7 +3369,7 @@ dependencies = [
 
 [[package]]
 name = "thalamus-harness-archive"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "base64 0.22.1",
  "broca-neutral",
@@ -3392,7 +3392,7 @@ dependencies = [
 
 [[package]]
 name = "thalamus-harness-module"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "async-nats",
  "async-trait",
@@ -3476,7 +3476,7 @@ dependencies = [
 
 [[package]]
 name = "thalamus-harness-opencode"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "base64 0.22.1",
  "broca-owner-only",
@@ -3496,7 +3496,7 @@ dependencies = [
 
 [[package]]
 name = "thalamus-harness-pi"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "broca-owner-only",
  "rand 0.8.7",
@@ -3509,7 +3509,7 @@ dependencies = [
 
 [[package]]
 name = "thalamus-harness-runner"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "async-nats",
  "async-trait",
@@ -3565,7 +3565,7 @@ dependencies = [
 
 [[package]]
 name = "thalamus-harness-support"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "broca-owner-only",
  "libc",
@@ -3581,7 +3581,7 @@ dependencies = [
 
 [[package]]
 name = "thalamus-high-water"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "broca-owner-only",
  "cortexkit-cli-output",
@@ -3599,7 +3599,7 @@ dependencies = [
 
 [[package]]
 name = "thalamus-holder"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3626,7 +3626,7 @@ dependencies = [
 
 [[package]]
 name = "thalamus-host-supervisor"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "libc",
 ]
