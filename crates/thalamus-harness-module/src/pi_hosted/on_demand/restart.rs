@@ -71,10 +71,10 @@ impl Supervisor {
         let (held, unreadable) = supervise::session_records(&dir);
         let (heads, unreadable_heads) = supervise::held_pi_records(&dir);
         if unreadable.is_empty() && unreadable_heads.is_empty() {
-            // A crash after billing declaration but before the first send commits can
-            // leave the imported journal on disk without a runner session record. Keep
-            // its billing declaration until the import can finish. The same goes for a chat that
-            // moved here from another harness and waits for its start.
+            // A crash after billing declaration but before the first send commits, or a first
+            // start that failed, can leave the imported journal on disk without a runner session
+            // record. Keep its billing declaration until the import can finish. The same goes for
+            // a chat that moved here from another harness and waits for its start.
             let folder = |key: &str| {
                 let paths = crate::pi_hosted::sessions::plan_paths(self.data(), key)?;
                 Ok(paths
@@ -83,14 +83,12 @@ impl Supervisor {
                     .expect("Pi journal directory")
                     .to_owned())
             };
-            let pending = match runner
-                .pending_pi_move_folders(folder)
-                .and_then(|mut folders| {
-                    for key in runner.staged_pi_moves()? {
-                        folders.push(folder(&key)?);
-                    }
-                    Ok(folders)
-                }) {
+            let pending = match runner.unstarted_pi_folders(folder).and_then(|mut folders| {
+                for key in runner.staged_pi_moves()? {
+                    folders.push(folder(&key)?);
+                }
+                Ok(folders)
+            }) {
                 Ok(folders) => folders,
                 Err(error) => {
                     supervise::unknown(
@@ -119,7 +117,7 @@ impl Supervisor {
             let keep = launches
                 .values()
                 .filter_map(|launch| Some(launch.private_host_paths.as_ref()?.session_dir.clone()))
-                .chain(pending)
+                .chain(pending.iter().cloned())
                 .chain(unknown.map(|(folder, _)| folder))
                 .chain(
                     held.iter()
@@ -130,7 +128,11 @@ impl Supervisor {
                         }),
                 )
                 .collect();
-            if let Err(error) = self.billing.reconcile(&keep, runner.now()) {
+            let reconciled = self
+                .billing
+                .reopen(&pending)
+                .and_then(|()| self.billing.reconcile(&keep, runner.now()));
+            if let Err(error) = reconciled {
                 self.settings.health.as_deref().inspect(|health| {
                     health.host_for(
                         crate::pi_hosted::billing::HEALTH,

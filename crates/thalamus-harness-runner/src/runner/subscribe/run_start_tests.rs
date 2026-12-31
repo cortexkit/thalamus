@@ -86,6 +86,45 @@ async fn words_wait_for_the_page_with_their_runs_start() {
     assert!(at("run_started") < at("text_delta"), "{frames:#?}");
 }
 
+/// A reader ties a run's words to the message that began it by the send that `run_started`
+/// names. A turn that a person began in the program itself has none.
+#[tokio::test]
+async fn a_runs_start_names_the_send_that_began_it() {
+    let (f, owner, run) = pending().await;
+    let reference = owner.session_ref().unwrap();
+    f.runner
+        .store
+        .write(&reference, |tx| {
+            set_state(tx, &run, "active")?;
+            let mut typed = tx.run_state::<RunRecord>(&run)?.unwrap();
+            typed.run_id = "run_typed".into();
+            typed.send_id = String::new();
+            tx.put_run_state(&typed.run_id, &typed)?;
+            tx.event(typed.started_event());
+            Ok(())
+        })
+        .unwrap();
+    // The first look and a later replay say the same.
+    for _ in 0..2 {
+        let mut sub = f
+            .runner
+            .subscribe(&owner, &json!({"from": "start"}))
+            .await
+            .unwrap();
+        let frames = f.runner.poll(&mut sub).unwrap();
+        let sends: Vec<_> = frames
+            .iter()
+            .filter(|frame| frame["event"]["type"] == "run_started")
+            .map(|frame| (&frame["event"]["run_id"], frame["event"].get("send_id")))
+            .collect();
+        let expected = [
+            (&json!(run), Some(&json!("first"))),
+            (&json!("run_typed"), None),
+        ];
+        assert_eq!(sends, expected, "{frames:#?}");
+    }
+}
+
 /// The prompt's step is stored before its run starts. Its announcement waits for the start,
 /// and is forgotten when the run ends without one.
 #[tokio::test]

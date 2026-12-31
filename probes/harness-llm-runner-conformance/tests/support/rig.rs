@@ -1345,12 +1345,7 @@ impl Subject {
                 daemon_config["modules"]["conformance-routing"]["env"]
                     ["CONFORMANCE_MID_RUN_MODEL"] = json!("1");
             }
-            if self
-                .current_case
-                .lock()
-                .unwrap()
-                .starts_with("card_withdrawal_")
-            {
+            if routing_fixture::kit_owns_the_budget(&self.current_case.lock().unwrap()) {
                 daemon_config["modules"]["conformance-routing"]["env"]
                     ["CONFORMANCE_CARD_WITHDRAWAL"] = json!("1");
             }

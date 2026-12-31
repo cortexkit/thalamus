@@ -290,7 +290,8 @@ async fn a_plan_that_is_admitted_is_judged_first_and_keeps_its_own_refusal() {
 
 /// A program that isn't running can't say which models it has. A missing sign-in is named all
 /// the same, because asking again wouldn't help. A model that the published list lacks stays
-/// open: the chat's own program may know it.
+/// open: the chat's own program may know it, so the chat's start asks it. That a message comes
+/// back later wouldn't help, because no program runs until the chat starts.
 #[tokio::test]
 async fn a_missing_sign_in_is_named_while_the_program_cannot_be_asked() {
     let ended = ModelUnavailable::SignInEnded { on: None };
@@ -303,17 +304,55 @@ async fn a_missing_sign_in_is_named_while_the_program_cannot_be_asked() {
         let rig = stand_in::fixture();
         rig.host.cold_models.store(true, SeqCst);
         set(&rig, "openai", "gone", why);
-        let mut first = tests::send("first", "first");
+        let mut first = plain("first");
         first["plan"] = tests::worker_plan();
         first["plan"]["model"] = json!({"provider": "openai", "model": "gone"});
-        let refused = say(&rig, first).await.unwrap_err();
         if named {
+            let refused = say(&rig, first).await.unwrap_err();
             assert_eq!(code_and_detail(&refused), plan_refusal());
-        } else {
-            assert_eq!(refused.code, errors::TRANSIENT, "{refused:?}");
+            assert!(rig.runner.session(&reference()).unwrap().is_none());
+            continue;
         }
+        // Only the ordinary speed needs nothing from the program's own list.
+        let mut fast = first.clone();
+        fast["plan"]["model"]["service_tier"] = json!("fast");
+        let refused = say(&rig, fast).await.unwrap_err();
+        assert_eq!(refused.code, errors::TRANSIENT, "{refused:?}");
+        assert!(rig.host.launches.lock().unwrap().is_empty());
+
+        let refusal = json!({"ok": false, "error": "unsupported_model"});
+        *rig.host.refuse.lock().unwrap() = Some(refusal);
+        let refused = say(&rig, first.clone()).await.unwrap_err();
+        assert_eq!(code_and_detail(&refused), plan_refusal());
         assert!(rig.runner.session(&reference()).unwrap().is_none());
+        assert!(say(&rig, first).await.unwrap()["run_id"].is_string());
     }
+}
+
+/// A chat whose program has stopped takes a message and a choice on a model that only that
+/// program may know.
+#[tokio::test]
+async fn a_stopped_chat_takes_a_model_that_only_its_own_program_may_know() {
+    let rig = answered().await;
+    rig.host.cold_models.store(true, SeqCst);
+    let reference = reference();
+    rig.clock.fetch_add(10 * 60_000, SeqCst);
+    let mut guard = Some(rig.runner.lock(&reference).await);
+    rig.runner
+        .park_if_idle(&reference, &mut guard)
+        .await
+        .unwrap();
+    drop(guard);
+    assert!(rig.runner.session(&reference).unwrap().unwrap().parked);
+    let plan = |model: &str| {
+        let mut plan = tests::worker_plan();
+        plan["model"] = json!({"provider": "openai", "model": model});
+        plan
+    };
+    let change = json!({"plan": plan("chosen"), "policy": "immediately", "generation": 1});
+    ask(&rig, "session.refresh", change).await.unwrap();
+    let later = say(&rig, on("later", "openai", "own")).await.unwrap();
+    assert!(later["run_id"].is_string(), "{later}");
 }
 
 /// The host has no such provider or model, by its own list or at the launch.

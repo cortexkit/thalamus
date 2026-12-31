@@ -386,6 +386,7 @@ pub const GROUPS: &[&str] = &[
     groups::RETRACT,
     groups::STREAMING,
     groups::LIVE_EVENTS,
+    groups::RUN_CAUSE,
     groups::PLANS,
     // A preset-less `system_text` item is forwarded unchanged when its provider declares
     // `system-text-default/v1` in the daemon catalog, and refused by name otherwise.
@@ -550,6 +551,7 @@ pub const GROUPS_PI: &[&str] = &[
     // Pi names a message only when it stores it, so a reply's live text goes out under a
     // `live_id` until then, to subscribers that ask for it.
     groups::LIVE_EVENTS,
+    groups::RUN_CAUSE,
     groups::LIVE_IDS,
     // A sent user message's row names its sender from its `message_started` on: the
     // runner holds that start until Pi has stored the message and the extension has
@@ -865,6 +867,7 @@ pub const GROUPS_OPENCODE2: &[&str] = &[
     // sent once it's stored.
     groups::STREAMING,
     groups::LIVE_EVENTS,
+    groups::RUN_CAUSE,
     // A user message stored from a module's send names that module on its display row.
     // The module lands each delivery before handing its message to the runner, and a
     // stored message's start goes out only once it is stored, so the row is readable
@@ -1147,6 +1150,7 @@ pub const GROUPS_CLAUDE_CODE: &[&str] = &[
     // retried, say) has its words withdrawn by a display reset.
     groups::STREAMING,
     groups::LIVE_EVENTS,
+    groups::RUN_CAUSE,
     // A user message stored from a module's send names that module on its display row:
     // the host lands each delivery before handing its message to the runner, so the row
     // is readable with its sender when `message_started` arrives.
@@ -1423,6 +1427,7 @@ pub const GROUPS_ANTIGRAVITY: &[&str] = &[
     // its sender when `message_started` arrives.
     groups::STREAMING,
     groups::LIVE_EVENTS,
+    groups::RUN_CAUSE,
     groups::MESSAGE_SENDERS,
     // A run's calls are rebuilt at each read from the agent's stored steps, joined to the
     // tool server's records (`runner::tool_calls`).

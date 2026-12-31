@@ -756,6 +756,17 @@ impl Runner {
                 let typed = match legacy.as_str().unwrap_or("") {
                     "run_started" => {
                         let mut started = json!({"type":"run_started","run_id":event["run_id"]});
+                        // The runs that a person started in the program itself have no send.
+                        let run: Option<super::read::RunMeta> = match event["run_id"].as_str() {
+                            Some(run_id) => self
+                                .store
+                                .snapshot(&subscription.session_ref, |tx| tx.run_summary(run_id))?,
+                            None => None,
+                        };
+                        if let Some(run) = run.filter(|run| !run.send_id.is_empty()) {
+                            started["send_id"] =
+                                json!(super::notices::caller_send_id(&run.send_id));
+                        }
                         if let Some(stamp) = event.get("rich_ui").filter(|stamp| !stamp.is_null()) {
                             started["rich_ui"] = stamp.clone();
                         }

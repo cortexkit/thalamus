@@ -1661,6 +1661,15 @@ struct Queued {
 /// runs.
 type DrainDeadline = Option<tokio::time::Instant>;
 
+/// What a run's account questions had for an answer when routing chose no account.
+#[derive(Default)]
+struct Unrouted {
+    /// The log has said so.
+    logged: AtomicBool,
+    /// Nobody chooses accounts here, so the host used its own for the run's requests.
+    host_chooses: AtomicBool,
+}
+
 pub struct Relay {
     provider: Arc<dyn Provider>,
     cause_part: Arc<Mutex<Option<String>>>,
@@ -1704,9 +1713,10 @@ pub struct Relay {
     /// The stop's drain deadline, which the sending task reads.
     stopping: tokio::sync::watch::Sender<DrainDeadline>,
     counters: Arc<Counters>,
-    /// Give each active run one log flag. In-flight questions keep the flag after run
-    /// end without putting the run back into the map when their replies arrive.
-    no_choice_logged: Mutex<BTreeMap<(String, String), Arc<AtomicBool>>>,
+    /// What each active run's account questions had for an answer. In-flight questions keep
+    /// theirs after the run's end without putting the run back into the map when their
+    /// replies arrive.
+    unrouted: Mutex<BTreeMap<(String, String), Arc<Unrouted>>>,
     legacy_spend_warned: Mutex<BTreeSet<String>>,
     hint_wait_warned: Mutex<BTreeSet<String>>,
     /// The held admissions routing has been told of as `account_limit_exhausted`, by
@@ -1845,7 +1855,7 @@ impl Relay {
             worker: Mutex::new(Some(worker)),
             stopping,
             counters,
-            no_choice_logged: Mutex::new(BTreeMap::new()),
+            unrouted: Mutex::new(BTreeMap::new()),
             legacy_spend_warned: Mutex::new(BTreeSet::new()),
             hint_wait_warned: Mutex::new(BTreeSet::new()),
             limited: Mutex::new(open.limited),
@@ -3060,8 +3070,8 @@ impl Relay {
     ) -> Selection {
         let counters = &self.counters.account_for;
         let run_key = (session.to_owned(), run.to_owned());
-        let no_choice_logged = self
-            .no_choice_logged
+        let unrouted = self
+            .unrouted
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .entry(run_key.clone())
@@ -3448,17 +3458,14 @@ impl Relay {
                         let mut admissions =
                             self.admissions.lock().unwrap_or_else(|p| p.into_inner());
                         let list = &mut admissions.entry(run_key.clone()).or_default().held;
-                        let runs = self
-                            .no_choice_logged
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner());
+                        let runs = self.unrouted.lock().unwrap_or_else(|p| p.into_inner());
                         // An answer still in flight when its run ends or its session
                         // retires cannot install a new fork-account pin.
                         if !model_offer
                             && !admitted.side
                             && runs
                                 .get(&run_key)
-                                .is_some_and(|flag| Arc::ptr_eq(flag, &no_choice_logged))
+                                .is_some_and(|found| Arc::ptr_eq(found, &unrouted))
                         {
                             self.latest
                                 .lock()
@@ -3608,7 +3615,10 @@ impl Relay {
             outcome, account_id, credential_id, warm_hint_present = warm_credential.is_some(), routing_code = refused.as_deref(),
             admission_id = %id,
             "account request answered");
-        if admission.choice().is_null() && !no_choice_logged.swap(true, Ordering::Relaxed) {
+        if matches!(admission, Admission::NoRouter) && !fence.is_some_and(|fence| fence.side) {
+            unrouted.host_chooses.store(true, Ordering::Relaxed);
+        }
+        if admission.choice().is_null() && !unrouted.logged.swap(true, Ordering::Relaxed) {
             tracing::info!(target: "routing", session_ref = session, run_id = run, outcome, "account selection returned no choice");
         }
         Selection {
@@ -4645,7 +4655,7 @@ impl Relay {
         self.stop_card_questions(session, run);
         let _order = self.order();
         let run_key = (session.to_owned(), run.to_owned());
-        self.no_choice_logged
+        self.unrouted
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(&run_key);
@@ -4748,10 +4758,7 @@ impl Relay {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .remove(session);
-            let mut runs = relay
-                .no_choice_logged
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
+            let mut runs = relay.unrouted.lock().unwrap_or_else(|p| p.into_inner());
             runs.retain(|(found, _), _| found != session);
             relay
                 .latest
