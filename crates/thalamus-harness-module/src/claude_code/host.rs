@@ -1139,8 +1139,7 @@ impl ClaudeCodeHost {
     fn retire_and_delete(&self, key: &str, id: uuid::Uuid, now: u64) -> bool {
         let result = (|| -> Result<super::billing::Deletion, String> {
             self.ensure_retired(key, id, now)?;
-            self.billing
-                .delete_when_ready(id, now, self.tracker_absent())
+            self.billing.delete_when_ready(id, self.tracker_absent())
         })();
         match result {
             Ok(super::billing::Deletion::Deleted) => true,
@@ -3966,9 +3965,7 @@ impl Host for ClaudeCodeHost {
         let now = self.now_ms();
         self.ensure_retired(key, id, now)?;
         self.report_billing();
-        Ok(self
-            .billing
-            .reader_ready(id, now, runner.tracker_absent())?)
+        Ok(self.billing.reader_ready(id, runner.tracker_absent())?)
     }
 
     /// Undo a launch the runner refused to record: the session is no longer hosted here,

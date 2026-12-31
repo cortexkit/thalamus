@@ -2739,8 +2739,8 @@ outlive the release if the host can't be reached.
 On Pi, the end of a chat depends on who made its files:
 
 - **A chat a send started.** Once it is idle, its Pi is stopped through its holder. The
-  chat stays readable for an hour after that, and longer while Astrocyte, if installed,
-  hasn't acknowledged reading the journal. Then the runner erases its records and uploads,
+  chat stays readable until Astrocyte, if installed, has acknowledged reading the journal,
+  usually within a minute. Then the runner erases its records and uploads,
   and Pi's folder for it under `<data>/pi-sessions/`: the journal and the saved fork bases.
   A module restart in between changes nothing. The next send starts a new incarnation.
 - **A listed head.** Its journal belongs to the person who listed it and stays, byte for

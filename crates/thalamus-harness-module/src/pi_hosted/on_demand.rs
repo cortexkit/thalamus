@@ -1028,12 +1028,9 @@ impl Supervisor {
         }
     }
 
-    /// Let the reader of every finished session's journal be done with it: Astrocyte
-    /// acknowledges reading it, and the grace time is over. Answers how many there are.
+    /// Let Astrocyte acknowledge every finished session's journal. Answers how many there are.
     #[cfg(all(test, unix))]
     pub(crate) fn readers_done_for_test(&self) -> usize {
-        self.billing
-            .backdate_done(crate::billing_roots::DELETE_AFTER_MS);
         let roots: Value =
             serde_json::from_slice(&std::fs::read(self.data().join("pi/roots.json")).unwrap())
                 .unwrap();
@@ -1158,7 +1155,7 @@ impl Supervisor {
             return Err("the holder and its Pi are not proven gone".into());
         }
         self.billing.finish(launch, now)?;
-        self.billing.reader_ready(launch, now, tracker_absent)
+        self.billing.reader_ready(launch, tracker_absent)
     }
 
     pub(crate) async fn delete_recorded(&self, key: &str, launch: &Launch) -> bool {
