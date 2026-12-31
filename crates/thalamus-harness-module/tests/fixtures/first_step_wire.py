@@ -50,7 +50,7 @@ class Exchanges(relay.Exchanges):
         params = body["params"]
         ask = fields(params, "mode provider model service_tier admission_id request_input_tokens "
                      "expected_cache_read_tokens run_id run kind request_id est_cost_nanos "
-                     "hold_id strict_placement card est_covers ended_run_id")
+                     "hold_id strict_placement card est_covers ended_run_id nothing_sent")
         if "credential_id" in params:
             ask["key"] = ("initial" if params["credential_id"] == "apikey:anthropic:thalamus-fixture-initial"
                           else "unexpected")

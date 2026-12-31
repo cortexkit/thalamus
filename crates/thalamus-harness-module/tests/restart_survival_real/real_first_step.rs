@@ -1,4 +1,4 @@
-//! Real first-step pricing with private Routing and Tracker trial builds.
+//! Real first-step pricing with the public Routing and Spending Tracker 0.1.8.
 use super::real_approval::{released, Trial};
 use super::routing_rig::{self, lines, plan, write_json, MODEL};
 use super::*;
@@ -381,19 +381,19 @@ async fn run_approval(label: &str, restart: bool) {
 }
 
 #[tokio::test]
-#[ignore = "needs the private Routing and Tracker 0.1.7 bundles, pinned daemon and Claude Code"]
+#[ignore = "needs Routing and Spending Tracker 0.1.8, pinned daemon and Claude Code"]
 async fn one_cached_first_step_card_covers_ten_more_steps_and_retires() {
     run_approval("first-step-one-card", false).await;
 }
 
 #[tokio::test]
-#[ignore = "needs the private Routing and Tracker 0.1.7 bundles, pinned daemon and Claude Code"]
+#[ignore = "needs Routing and Spending Tracker 0.1.8, pinned daemon and Claude Code"]
 async fn routing_restart_keeps_the_same_first_step_card_and_price() {
     run_approval("first-step-restart", true).await;
 }
 
 #[tokio::test]
-#[ignore = "needs the private Routing and Tracker 0.1.7 bundles, pinned daemon and Claude Code"]
+#[ignore = "needs Routing and Spending Tracker 0.1.8, pinned daemon and Claude Code"]
 async fn cancelling_an_approved_unsent_first_step_returns_its_hold_and_next_run_asks() {
     let case = Case::warmed("first-step-stop", 0).await;
     let run = case
@@ -423,6 +423,13 @@ async fn cancelling_an_approved_unsent_first_step_returns_its_hold_and_next_run_
         .wait_status(&run, "cancelled", |status| status["usage"]["steps"] == 0)
         .await;
     case.terminal_hold(&placement, Some(&card), false).await;
+    let hold = &placement["answer"]["budget_hold"]["hold_id"];
+    let release = case
+        .wait_wire("the release of the unused hold", |event| {
+            event["method"] == "budget.release" && event["ask"]["hold_id"] == *hold
+        })
+        .await;
+    assert_eq!(release["ask"]["nothing_sent"], true, "{release}");
     assert!(
         case.model_ordinals().is_empty(),
         "the stopped run reached the model"
@@ -441,10 +448,26 @@ async fn cancelling_an_approved_unsent_first_step_returns_its_hold_and_next_run_
         "a new run reused the stopped run's card"
     );
     assert_eq!(case.trial.rows().cards.len(), 2);
+    // What the stopped run would have cost doesn't count against the next one.
+    let spent = |card: &Value| {
+        let card = card["card_id"].clone();
+        let case = &case;
+        async move {
+            let priced = case
+                .wait_wire("the verdict that filed a card", |event| {
+                    event["method"] == "budget.verdict" && event["answer"]["card_id"] == card
+                })
+                .await;
+            let spent = priced["answer"]["limit"]["spent_nanos"].clone();
+            assert!(spent.is_u64(), "{priced}");
+            spent
+        }
+    };
+    assert_eq!(spent(&fresh).await, spent(&card).await);
 }
 
 #[tokio::test]
-#[ignore = "needs the private Routing and Tracker 0.1.7 bundles, pinned daemon and Claude Code"]
+#[ignore = "needs Routing and Spending Tracker 0.1.8, pinned daemon and Claude Code"]
 async fn a_placement_card_offers_one_yes_up_to_an_amount_for_the_run() {
     let case = Case::warmed("first-step-choices", 1).await;
     let run = case
@@ -584,13 +607,13 @@ async fn outgrows(asks: bool) {
 }
 
 #[tokio::test]
-#[ignore = "needs the private Routing and Tracker 0.1.7 bundles, pinned daemon and Claude Code"]
+#[ignore = "needs Routing and Spending Tracker 0.1.8, pinned daemon and Claude Code"]
 async fn a_join_that_more_than_doubles_first_input_and_fits_extends_the_same_hold_without_a_card() {
     outgrows(false).await;
 }
 
 #[tokio::test]
-#[ignore = "needs the private Routing and Tracker 0.1.7 bundles, pinned daemon and Claude Code"]
+#[ignore = "needs Routing and Spending Tracker 0.1.8, pinned daemon and Claude Code"]
 async fn a_join_that_more_than_doubles_first_input_at_the_limit_asks_only_for_the_added_part() {
     outgrows(true).await;
 }

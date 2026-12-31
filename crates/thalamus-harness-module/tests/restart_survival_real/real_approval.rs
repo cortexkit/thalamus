@@ -25,6 +25,7 @@ fn check_tracker_bundle(tracker: &Path, manifest: &Value) {
         let (version, build) = match schema.as_u64() {
             Some(124) => ("0.1.3", "bb27d186"),
             Some(126) => ("0.1.7", "f518b1c0"),
+            Some(130) => ("0.1.8", "1c6f223c"),
             _ => panic!("unsupported public Tracker release schema: {schema}"),
         };
         assert_eq!(manifest["module_version"], version);
@@ -179,7 +180,8 @@ impl Trial {
         check_tracker_bundle(&tracker, &manifest);
         let first_step = matches!(mode, Mode::FirstStep { .. });
         if first_step {
-            assert_eq!(manifest["module_version"], "0.1.7");
+            // The first Spending Tracker that no longer counts a hold given back as unused.
+            assert_eq!(manifest["module_version"], "0.1.8");
             std::fs::write(root.join("first-step-trial"), "").unwrap();
             scratch::create_private_dir_all(&root.join("day-change-budget")).unwrap();
         }
