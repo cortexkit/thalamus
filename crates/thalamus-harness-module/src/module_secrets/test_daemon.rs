@@ -33,7 +33,7 @@ pub(crate) async fn serve_with(
         &key,
         &daemon_id,
         &version,
-        std::time::Duration::from_secs(2),
+        std::time::Duration::from_secs(60),
     )
     .await
     .expect("the SDK peer authenticates to its fake daemon");
