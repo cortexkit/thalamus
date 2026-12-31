@@ -174,6 +174,10 @@ impl super::Runner {
     /// whether it can select that model in `directory`. Answers the model to record, or
     /// `None` when the plan names none (or the harness takes no selection). Refuses
     /// before anything is accepted or written.
+    ///
+    /// Sometimes only the chat's own program knows whether it has the model, and it runs only
+    /// once the chat has something to do. The model is taken then, and the start of the program
+    /// refuses one that it lacks. Asking the caller to come back later would never end.
     pub(super) async fn check_plan_model(
         &self,
         session_ref: &str,
@@ -216,6 +220,13 @@ impl super::Runner {
                     });
                 let route = match route {
                     _ if unavailable => None,
+                    // Only the speed is read from the route, so one that isn't the ordinary
+                    // speed has to wait until somebody can name it.
+                    Err(ModelsUnknown::Unavailable)
+                        if host.checks_launch_model(session_ref) && !names_a_speed(plan) =>
+                    {
+                        Some(String::new())
+                    }
                     route => route.map_err(models_unknown)?,
                 };
                 // Neither can a variant the host can't run the model in.
@@ -355,10 +366,12 @@ impl super::Runner {
                 guard,
                 host.model_route(&model, &session.launch.project_root),
             )
-            .await?
-            .map_err(models_unknown)?;
-        if route.is_none() {
-            return Err(ModelUnavailable::Unknown.send_refusal(&model));
+            .await?;
+        match route {
+            Ok(Some(_)) => {}
+            Ok(None) => return Err(ModelUnavailable::Unknown.send_refusal(&model)),
+            Err(ModelsUnknown::Unavailable) if host.checks_launch_model(session_ref) => {}
+            Err(error) => return Err(models_unknown(error)),
         }
         if let Some(variant) = variant.as_deref() {
             check_variant(&**host, &model, variant)?;
@@ -369,6 +382,12 @@ impl super::Runner {
             variant,
         }))
     }
+}
+
+/// Whether `plan` asks for another speed than the ordinary one.
+fn names_a_speed(plan: &Value) -> bool {
+    let speed = &plan["model"]["service_tier"];
+    !speed.is_null() && speed != ServiceTier::Standard.as_str()
 }
 
 /// Give the session's new choice to the messages that wait for their turn: it governs every run
