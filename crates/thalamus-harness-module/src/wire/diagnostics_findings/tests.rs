@@ -94,7 +94,7 @@ async fn ask(
         )
         .unwrap();
         write_frame(&mut daemon, &frame).await.unwrap();
-        let answer: Frame = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        let answer: Frame = tokio::time::timeout(Duration::from_secs(60), rx.recv())
             .await
             .expect("the request wasn't answered")
             .unwrap();

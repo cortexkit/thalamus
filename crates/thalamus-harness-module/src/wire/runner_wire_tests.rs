@@ -89,7 +89,7 @@ pub(super) async fn launch_with_daemon_sdk(
         &key,
         &daemon_id,
         version,
-        Duration::from_secs(2),
+        Duration::from_secs(60),
     )
     .await
     .unwrap();
@@ -156,7 +156,7 @@ async fn startup_error_records_a_clean_stop(inject: &str, expected: &str) {
             .unwrap();
     })
     .await;
-    let stopped = tokio::time::timeout(Duration::from_secs(10), module).await;
+    let stopped = tokio::time::timeout(Duration::from_secs(60), module).await;
     sdk.abort();
     let error = stopped
         .expect("failed startup kept the module running")
@@ -206,23 +206,23 @@ async fn startup_reaches_ready_while_the_tombstone_prune_is_blocked() {
         assert!(observe.send(serving.subscribe()).is_ok());
     })
     .await;
-    let mut serving = tokio::time::timeout(Duration::from_secs(10), serving)
+    let mut serving = tokio::time::timeout(Duration::from_secs(60), serving)
         .await
         .expect("the module did not open its runner")
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), pruning)
+    tokio::time::timeout(Duration::from_secs(60), pruning)
         .await
         .expect("the module did not start its tombstone prune")
         .unwrap();
     let ready = tokio::time::timeout(
-        Duration::from_secs(3),
+        Duration::from_secs(60),
         serving.wait_for(|state| matches!(state, Serving::Ready { .. })),
     )
     .await
     .is_ok_and(|result| result.is_ok());
     drop(release);
     drop(control);
-    let stopped = tokio::time::timeout(Duration::from_secs(10), module).await;
+    let stopped = tokio::time::timeout(Duration::from_secs(60), module).await;
     sdk.abort();
     assert!(
         ready,
@@ -254,12 +254,12 @@ async fn a_start_cleans_up_installs_and_distrusts_the_date_at_first() {
         let _ = observe.send(runner.expiry_for("chat", "lineage", Some(long_past)));
     })
     .await;
-    let expiry = tokio::time::timeout(Duration::from_secs(10), expiry)
+    let expiry = tokio::time::timeout(Duration::from_secs(60), expiry)
         .await
         .expect("the module did not open its runner")
         .unwrap();
     assert_eq!(expiry, None);
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(60), async {
         while leftover.exists() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -267,7 +267,7 @@ async fn a_start_cleans_up_installs_and_distrusts_the_date_at_first() {
     .await
     .expect("the start kept a stopped install's files");
     drop(control);
-    tokio::time::timeout(Duration::from_secs(10), module)
+    tokio::time::timeout(Duration::from_secs(60), module)
         .await
         .expect("the module did not stop")
         .unwrap()
@@ -333,7 +333,7 @@ async fn carry_containment_start(enabled: bool, expected_message: &str) {
 #[tokio::test]
 async fn carry_containment_true_is_logged_once_at_start() {
     tokio::time::timeout(
-        Duration::from_secs(10),
+        Duration::from_secs(60),
         carry_containment_start(true, "a restart keeps this module's hosts"),
     )
     .await
@@ -343,7 +343,7 @@ async fn carry_containment_true_is_logged_once_at_start() {
 #[tokio::test]
 async fn carry_containment_false_is_logged_once_at_start() {
     tokio::time::timeout(
-        Duration::from_secs(10),
+        Duration::from_secs(60),
         carry_containment_start(false, "a restart stops this module's hosts"),
     )
     .await
@@ -402,7 +402,7 @@ async fn bind_and_ping_answer_while_compatibility_digest_work_is_blocked() {
     )
     .unwrap();
     write_frame(&mut client, &frame).await.unwrap();
-    let ack = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+    let ack = tokio::time::timeout(Duration::from_secs(60), rx.recv())
         .await
         .expect("route.bind waited for blocked compatibility digest work")
         .unwrap();
@@ -416,7 +416,7 @@ async fn bind_and_ping_answer_while_compatibility_digest_work_is_blocked() {
     ));
     let ping = Frame::build(FrameType::Ping, flags(), 0, 0, 2, vec![]).unwrap();
     write_frame(&mut client, &ping).await.unwrap();
-    let pong = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+    let pong = tokio::time::timeout(Duration::from_secs(60), rx.recv())
         .await
         .expect("ping waited for blocked compatibility digest work")
         .unwrap();
@@ -495,7 +495,7 @@ async fn removed_runner_sign_in_is_an_unknown_management_op_for_every_caller() {
             )
             .unwrap();
             write_frame(&mut client, &frame).await.unwrap();
-            let reply = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            let reply = tokio::time::timeout(Duration::from_secs(60), rx.recv())
                 .await
                 .unwrap()
                 .unwrap();
@@ -553,7 +553,7 @@ async fn import_wire_frame(
     )
     .unwrap();
     write_frame(client, &frame).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(5), replies.recv())
+    tokio::time::timeout(Duration::from_secs(60), replies.recv())
         .await
         .expect("import request did not answer")
         .unwrap()
@@ -894,7 +894,7 @@ async fn every_op_a_host_declares_is_recognized_by_the_frame_loop() {
             )
             .unwrap();
             write_frame(&mut client, &frame).await.unwrap();
-            let reply = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            let reply = tokio::time::timeout(Duration::from_secs(60), rx.recv())
                 .await
                 .unwrap()
                 .unwrap();

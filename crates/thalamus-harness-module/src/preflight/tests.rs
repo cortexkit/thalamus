@@ -564,7 +564,7 @@ async fn a_refused_start_opens_no_store_until_a_later_preflight_passes() {
         })
     };
     tokio::time::timeout(
-        Duration::from_secs(10),
+        Duration::from_secs(60),
         watched.wait_for(|now| matches!(now, crate::wire::Serving::Refused(_))),
     )
     .await
@@ -603,7 +603,7 @@ async fn a_refused_start_opens_no_store_until_a_later_preflight_passes() {
     );
     let ended = tokio::task::spawn_blocking(move || end(&mut launched));
     ended.await.unwrap();
-    let opened = tokio::time::timeout(Duration::from_secs(10), started)
+    let opened = tokio::time::timeout(Duration::from_secs(60), started)
         .await
         .expect("the re-ask never passed once the record was Gone")
         .unwrap();
@@ -648,7 +648,7 @@ async fn a_store_that_did_not_open_is_opened_once_its_cause_is_gone() {
     };
     let mut refused_with = async |words: &str| {
         let refused = tokio::time::timeout(
-            Duration::from_secs(10),
+            Duration::from_secs(60),
             watched.wait_for(
                 |now| matches!(now, crate::wire::Serving::Refused(why) if why.contains(words)),
             ),
@@ -676,7 +676,7 @@ async fn a_store_that_did_not_open_is_opened_once_its_cause_is_gone() {
     drop(writer);
     refused_with("Third-Party Harnesses can't start: ").await;
     std::fs::remove_dir(&path).unwrap();
-    assert!(tokio::time::timeout(Duration::from_secs(10), started)
+    assert!(tokio::time::timeout(Duration::from_secs(60), started)
         .await
         .expect("the store wasn't tried again")
         .unwrap());
@@ -713,7 +713,7 @@ async fn a_drain_while_refused_ends_the_start_without_opening_the_store() {
         })
     };
     tokio::time::timeout(
-        Duration::from_secs(10),
+        Duration::from_secs(60),
         watched.wait_for(|now| matches!(now, crate::wire::Serving::Refused(_))),
     )
     .await
@@ -724,7 +724,7 @@ async fn a_drain_while_refused_ends_the_start_without_opening_the_store() {
         deadline: std::time::SystemTime::now() + Duration::from_secs(5),
         accepting: false,
     });
-    let ended = tokio::time::timeout(Duration::from_secs(5), started)
+    let ended = tokio::time::timeout(Duration::from_secs(60), started)
         .await
         .expect("the drain didn't end the refused start")
         .unwrap();

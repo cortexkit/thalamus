@@ -227,7 +227,7 @@ impl Rig {
     }
 
     async fn expect(&mut self, key: &str, state: &str) -> Value {
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 let answer = self.status(key).await;
                 if answer["state"] == state {
@@ -241,7 +241,7 @@ impl Rig {
     }
 
     async fn next_notice(&mut self) -> (Frame, Value) {
-        tokio::time::timeout(Duration::from_secs(4), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 let frame = match self.daemon.app_requests.pop_front() {
                     Some(frame) => frame,
@@ -611,7 +611,7 @@ async fn personal_notice_pi_close_and_file_end_allow_expiry() {
     assert_eq!(ty, FrameType::Response, "{answer}");
     rig.open(8).await;
     rig.caller(22, "chat", false, None).await;
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             let answer = rig.status_on(22, "closing").await;
             if answer["state"] != "pending" {

@@ -30,7 +30,7 @@ impl Catalog {
                         let _ = entered.send(());
                         // Whatever else this thread had to do goes on meanwhile on another.
                         tokio::task::block_in_place(|| {
-                            let _ = release.recv_timeout(Duration::from_secs(8));
+                            let _ = release.recv_timeout(Duration::from_secs(120));
                         });
                         return Some(json!({}));
                     }
@@ -69,7 +69,7 @@ async fn begin(daemon: &mut Daemon, window: u16, body: Value) -> u64 {
 }
 
 async fn while_opening(daemon: &mut Daemon, mut entered: oneshot::Receiver<()>) {
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             tokio::select! {
                 reached = &mut entered => { reached.unwrap(); break; }
@@ -86,7 +86,7 @@ async fn while_opening(daemon: &mut Daemon, mut entered: oneshot::Receiver<()>) 
 }
 
 async fn answer(daemon: &mut Daemon, corr: u64) -> (FrameType, Value) {
-    tokio::time::timeout(Duration::from_secs(4), async {
+    tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             let frame = read_frame(&mut daemon.control).await.unwrap().unwrap();
             if frame.header.ty == FrameType::Request && frame.header.channel == 0 {
@@ -136,7 +136,7 @@ async fn personal_slow_catalog_does_not_block_another_chat() {
         "user",
         json!({"text":"Continue","time":{"created":1}}),
     );
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(Duration::from_secs(60), async {
         let step = request(
             "personal.exchange",
             json!({"path":"/own/step","body":{

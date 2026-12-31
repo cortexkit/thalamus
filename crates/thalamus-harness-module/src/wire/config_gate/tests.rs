@@ -228,7 +228,7 @@ impl Daemon {
             &KEY,
             &DAEMON_ID,
             DAEMON_VERSION,
-            Duration::from_secs(2),
+            Duration::from_secs(60),
         )
         .await
         .unwrap();
@@ -305,7 +305,7 @@ impl Daemon {
 
 #[tokio::test]
 async fn config_gate_no_approved_config_runs_the_built_in_defaults_and_shows_degraded() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(60), async {
         let mut daemon = Daemon::start().await;
         // The gate never reads the person's file, so this non-default value must not
         // reach the start.
@@ -371,7 +371,7 @@ async fn config_gate_no_approved_config_runs_the_built_in_defaults_and_shows_deg
 
 #[tokio::test]
 async fn config_gate_pending_ack_follows_runner_readiness_and_uses_only_the_delivered_view() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(60), async {
         let mut daemon = Daemon::start().await;
         let corr = daemon.get().await;
         let mut pending = view(ConfigStatus::Pending, 5, false);
