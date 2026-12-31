@@ -1658,8 +1658,11 @@ its database is damaged. The fixed entries in `metrics.components`, in component
 `lease`, `settings`, `migration`, `preflight`, `restore_retention`, `engram_catalog`,
 `scan_cache`, `high_water`, `control`, `daemon_features`, `bus`, `host_readiness`, `bridge_handshake`,
 `observation_quality`, `routing_outbox`, `vault_relay`, `held_settings`,
-`opencode_billing`, `held_runs`, `refusing_steps`, `opencode_sign_in`, `moved_rows`.
-Most report `{ready, reason}`.
+`opencode_billing`, `held_runs`, `refusing_steps`, `opencode_sign_in`, `moved_rows`,
+`sealed_history`.
+Most report `{ready, reason}`. `sealed_history` also says in `chats: {total, waiting, refused}` how
+many chats the module has looked at since its start to seal their closed messages, how many of
+them are still to be done, and how many can't be sealed.
 The aggregate detail uses a separate priority: a settings error comes first, and
 step refusals come last. An unavailable vault relay is reported with
 `components.vault_relay.ready: false` but does not by itself degrade health.

@@ -71,8 +71,20 @@ pub struct Seals {
     writing: tokio::sync::Mutex<()>,
 }
 
+/// How far the job is, in chats.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Progress {
+    /// The chats it was asked for since the start.
+    pub chats: usize,
+    /// Those with messages it still has to seal, or to look at.
+    pub waiting: usize,
+    /// Those it gave up on until the next start.
+    pub refused: usize,
+}
+
 #[derive(Default)]
 struct Queue {
+    seen: HashSet<String>,
     waiting: VecDeque<String>,
     active: Option<String>,
     /// The active chat was asked for again: it runs once more.
@@ -103,6 +115,7 @@ impl Seals {
         if queue.refused.contains_key(reference) {
             return false;
         }
+        queue.seen.insert(reference.to_owned());
         if hurried {
             queue.hurried.insert(reference.to_owned());
             self.asked.notify_waiters();
@@ -154,6 +167,15 @@ impl Seals {
 
     fn hurried(&self, reference: &str) -> bool {
         self.queue().hurried.contains(reference)
+    }
+
+    fn so_far(&self) -> Progress {
+        let queue = self.queue();
+        Progress {
+            chats: queue.seen.len(),
+            waiting: queue.waiting.len() + usize::from(queue.active.is_some()),
+            refused: queue.refused.len(),
+        }
     }
 
     /// Whether another chat's change of harness waits for the job.
@@ -391,6 +413,11 @@ impl Runner {
 
     pub(crate) fn closed_files(&self) -> Option<&ClosedFiles> {
         self.closed_files.get()
+    }
+
+    /// How far the job is. `None` when no messages are sealed here.
+    pub fn sealing_so_far(&self) -> Option<Progress> {
+        self.closed_files().map(|_| self.seals.so_far())
     }
 
     pub fn sealed_history_space_warning(&self) -> Option<&'static str> {

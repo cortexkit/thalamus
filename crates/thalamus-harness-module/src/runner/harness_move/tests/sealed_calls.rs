@@ -1788,6 +1788,11 @@ async fn sealed_freeze_refuses_low_archive_space_before_holding_the_chat() {
     let sealed = &metrics["components"]["sealed_history"];
     assert_eq!(sealed["ready"], false);
     assert!(sealed["reason"].as_str().unwrap().contains("5 GiB"));
+    assert_eq!(
+        sealed["chats"],
+        json!({"total": 1, "waiting": 1, "refused": 0}),
+        "the job waits for room with this chat"
+    );
 
     world.available_archive_bytes = Some(FLOOR);
     rig.runner = world.runner();
