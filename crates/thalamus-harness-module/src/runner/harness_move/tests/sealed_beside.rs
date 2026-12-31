@@ -579,6 +579,40 @@ async fn the_messages_in_use_keep_what_stands_beside_them_there_and_back() {
     }
 }
 
+/// Model Runner counts a result's pictures in its size, which the call's part doesn't say.
+#[tokio::test]
+async fn a_call_whose_result_was_counted_with_its_pictures_can_be_sealed() {
+    let (system, tools) = surface();
+    for (from, to) in [
+        (Shape::Opencode2, Shape::ClaudeCode),
+        (Shape::ClaudeCode, Shape::Opencode2),
+    ] {
+        let case = format!("{from:?} to {to:?}");
+        let (mut world, mut first) = chat_with_records(from).await;
+        first.runner = world.runner();
+        let moved = move_chat(&mut world, &mut first, "one", to.harness()).await;
+        let used = border_of(&moved.frozen) + 1;
+        let mut second = chat_at(&world, &first, to, &moved.intent, &moved.view);
+        second.step(&system, &tools).await;
+        let counted = second.runner.store.write(&second.key, |tx| {
+            tx.tx.execute(
+                "UPDATE harness_runner_moved_message SET beside=json_set(beside,
+                    '$.facts.tool_times[0].output_bytes',931,
+                    '$.facts.tool_times[0].outcome','ok')
+                 WHERE session_ref=?1 AND json_type(beside,'$.facts.tool_times[0]')='object'",
+                [&second.key],
+            )
+        });
+        assert!(counted.unwrap() > 0, "{case}");
+
+        take_turns(&mut second, 4).await;
+        second.hand_over(4).await;
+        second.step(&system, &tools).await;
+        let on = move_chat(&mut world, &mut second, "two", from.harness()).await;
+        assert!(border_of(&on.frozen) > used, "{case}");
+    }
+}
+
 /// The rows are the staged session's: nothing of them is left after an abort, and an undo takes
 /// the rows of the messages it removes.
 #[tokio::test]
