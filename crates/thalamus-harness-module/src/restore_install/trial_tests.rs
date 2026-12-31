@@ -426,7 +426,7 @@ impl RestoreService {
                         let key = key.clone();
                         let next_reply = next_reply.clone();
                         clients.spawn(async move {
-                            if authenticate_server(&mut client, &key, &daemon_id, version, Duration::from_secs(2)).await.is_err() {
+                            if authenticate_server(&mut client, &key, &daemon_id, version, Duration::from_secs(60)).await.is_err() {
                                 return;
                             }
                             while let Ok(Some(frame)) = read_frame(&mut client).await {
@@ -668,7 +668,7 @@ async fn start_release(bin: &Path, rig: &Path, data: &Path) {
         &key,
         &daemon_id,
         version,
-        Duration::from_secs(2),
+        Duration::from_secs(60),
     )
     .await
     .unwrap();

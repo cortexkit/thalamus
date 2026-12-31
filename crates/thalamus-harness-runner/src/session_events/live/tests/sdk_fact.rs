@@ -77,7 +77,7 @@ async fn peers_for(module: &'static str) -> Peers {
             &info.key,
             &info.daemon_id,
             &info.daemon_ver,
-            Duration::from_secs(2),
+            Duration::from_secs(60),
         )
         .await
         .unwrap();

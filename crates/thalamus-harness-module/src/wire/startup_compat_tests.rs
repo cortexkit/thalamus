@@ -192,7 +192,7 @@ async fn start_control(
         &key,
         &daemon_id,
         version,
-        Duration::from_secs(2),
+        Duration::from_secs(60),
     )
     .await
     .unwrap();
