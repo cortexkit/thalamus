@@ -21,12 +21,17 @@ fn check_tracker_bundle(tracker: &Path, manifest: &Value) {
         let release: Value =
             serde_json::from_slice(&std::fs::read(bundle.join("release-manifest.json")).unwrap())
                 .unwrap();
-        assert_eq!(release["stores"]["store.db"], 124);
-        assert_eq!(manifest["module_version"], "0.1.3");
+        let schema = &release["stores"]["store.db"];
+        let (version, build) = match schema.as_u64() {
+            Some(124) => ("0.1.3", "bb27d186"),
+            Some(126) => ("0.1.7", "f518b1c0"),
+            _ => panic!("unsupported public Tracker release schema: {schema}"),
+        };
+        assert_eq!(manifest["module_version"], version);
         assert!(
             manifest["provenance"]["build_git_sha"]
                 .as_str()
-                .is_some_and(|revision| revision.starts_with("bb27d186")),
+                .is_some_and(|revision| revision.starts_with(build)),
             "wrong public Tracker build: {manifest}"
         );
     } else {
@@ -63,6 +68,10 @@ enum Mode {
     DayChange {
         tracker_clock: Value,
         zone: String,
+    },
+    FirstStep {
+        prior_nanos: i64,
+        tool_steps: u32,
     },
 }
 
@@ -115,6 +124,18 @@ impl Trial {
         .await
     }
 
+    pub(super) async fn start_first_step(label: &str, prior_nanos: i64, tool_steps: u32) -> Self {
+        Self::start_trial(
+            label,
+            json!(["initial"]),
+            Mode::FirstStep {
+                prior_nanos,
+                tool_steps,
+            },
+        )
+        .await
+    }
+
     async fn start_trial(label: &str, keys: Value, mode: Mode) -> Self {
         let tracker = staged_tracker();
         if matches!(mode, Mode::DayChange { .. }) {
@@ -156,6 +177,12 @@ impl Trial {
         );
         let manifest: Value = serde_json::from_slice(&output.stdout).unwrap();
         check_tracker_bundle(&tracker, &manifest);
+        let first_step = matches!(mode, Mode::FirstStep { .. });
+        if first_step {
+            assert_eq!(manifest["module_version"], "0.1.7");
+            std::fs::write(root.join("first-step-trial"), "").unwrap();
+            scratch::create_private_dir_all(&root.join("day-change-budget")).unwrap();
+        }
         assert_eq!(manifest["module_id"], "astrocyte");
         assert_eq!(manifest["registration_channel"], true);
         for cap in [
@@ -199,6 +226,7 @@ impl Trial {
                 priced_steps: false,
             } => LIMIT,
             Mode::Outage { .. } | Mode::DayChange { .. } => 1,
+            Mode::FirstStep { prior_nanos, .. } => prior_nanos,
         };
         let price_steps = !matches!(
             mode,
@@ -210,10 +238,11 @@ impl Trial {
             std::fs::write(root.join("stated-rates"), "").unwrap();
         }
         let tool_steps = match mode {
-            Mode::Approval { .. } => "2",
-            Mode::Outage { .. } | Mode::DayChange { .. } => "1",
+            Mode::Approval { .. } => 2,
+            Mode::Outage { .. } | Mode::DayChange { .. } => 1,
+            Mode::FirstStep { tool_steps, .. } => tool_steps,
         };
-        std::fs::write(root.join("tool-steps"), tool_steps).unwrap();
+        std::fs::write(root.join("tool-steps"), tool_steps.to_string()).unwrap();
         std::fs::write(root.join("isolated-test"), "").unwrap();
         let store = root.join("data/cortexkit/config-store");
         let mut relays = Vec::new();
@@ -224,6 +253,10 @@ impl Trial {
                 relays.push(routing_rig::start_route_relay(&root, "striatum"));
             }
         }
+        if first_step {
+            relays.push(routing_rig::start_route_relay(&root, "runner"));
+            relays.push(routing_rig::start_route_relay(&root, "striatum"));
+        }
         let (rig, model) = routing_rig::start(&root, Some(&store), |modules, fixture| {
             modules[MODULE_ID]["env"]["THALAMUS_TEST_BUDGET_TRACE"] = json!(root.join("budget.jsonl"));
             modules["astrocyte"] = json!({"program":tracker,"reserved":true,"registration_channel":true,"env":private_env});
@@ -233,6 +266,10 @@ impl Trial {
             }
             if price_steps {
                 modules["aft"]["env"]["FIXTURE_APPROVAL_TOOL_GATE"] = json!(root);
+            }
+            if first_step {
+                routing_rig::relay_module(&root, modules, MODULE_ID, "runner");
+                routing_rig::relay_module(&root, modules, "striatum", "striatum");
             }
             if let Mode::Outage { final_refusals, lost_grant } = mode {
                 routing_rig::relay_module(&root, modules, MODULE_ID, "runner");
@@ -535,7 +572,7 @@ impl Trial {
         );
     }
 
-    async fn filed_card(&self, run: &Value) -> (Rows, Value) {
+    pub(super) async fn filed_card(&self, run: &Value) -> (Rows, Value) {
         let status = self
             .wait_status(run, "paused", |s| s["spend_limit"]["card_id"].is_string())
             .await;
@@ -621,6 +658,24 @@ impl Trial {
             assert_eq!(options.len(), 2, "{filed}");
             options[1]["id"].as_str().unwrap()
         };
+        self.answer_card(card, choice);
+    }
+
+    pub(super) fn answer_card(&self, card: &Value, choice: &str) {
+        let id = card["elicitation_id"].as_str().unwrap();
+        let filed = self
+            .consent()
+            .into_iter()
+            .find(|item| {
+                item["request"]["method"] == "consent.request"
+                    && item["response"]["result"]["elicitation_id"] == id
+            })
+            .expect("the real Tracker requested consent for the card");
+        let options = filed["request"]["params"]["options"].as_array().unwrap();
+        assert!(
+            options.iter().any(|option| option["id"] == choice),
+            "Tracker did not offer {choice}: {filed}"
+        );
         eprintln!("synthetic consent choice {choice}: {filed}");
         let answer = self.rig.root.join(id);
         let temporary = answer.with_extension("pending");
