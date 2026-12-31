@@ -3824,20 +3824,18 @@ fn log_refused_send(
         .attested()
         .map(|principal| format!("{principal:?}"))
         .unwrap_or_default();
-    let field = refusal
-        .detail
-        .as_ref()
-        .and_then(|detail| detail["field"].as_str())
-        .unwrap_or("-");
+    let named = |name: &str| {
+        let detail = refusal.detail.as_ref();
+        detail
+            .and_then(|detail| detail[name].as_str())
+            .unwrap_or("-")
+    };
     // Some refusals of one field have several causes (a scope with no folder, or a
-    // folder that isn't there); only the detail names which one.
-    let problem = refusal
-        .detail
-        .as_ref()
-        .and_then(|detail| detail["problem"].as_str())
-        .unwrap_or("-");
+    // folder that isn't there); only the detail names which one. The same goes for the
+    // host's own code: many of them become one code of the contract.
     tracing::info!(target: "runner", method, caller = %caller, harness = %binding.identity.harness,
-        session = %binding.identity.session, code = %refusal.code, field, problem,
+        session = %binding.identity.session, code = %refusal.code, field = named("field"),
+        problem = named("problem"), host_error = named("host_error"),
         "a send or session start was refused");
 }
 
