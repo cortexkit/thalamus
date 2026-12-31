@@ -1,0 +1,12 @@
+{
+  "reply": {
+    "state": "pending",
+    "submission_id": "[\"prefrontal-core\",\"next\"]"
+  },
+  "request": {
+    "method": "session.send_status",
+    "params": {
+      "send_id": "next"
+    }
+  }
+}

@@ -1,0 +1,85 @@
+{
+  "reply": {
+    "baseline": {
+      "accepted_generation": 2,
+      "applied_generation": 0,
+      "composition_digest": "ae5f5d0a9238f443ea4676e31000c9233381a4c07ee962bd941c3d51fe933fb4",
+      "items": [
+        {
+          "item": "tools",
+          "item_digest": "catalog-aft",
+          "provider": "aft"
+        },
+        {
+          "item": "tools",
+          "item_digest": "catalog-prefrontal-core",
+          "provider": "prefrontal-core"
+        },
+        {
+          "item": "system_text",
+          "item_digest": "b10ff12aad5df1fcba4037abfeba1fb500687b643c276ca52b6047b376cec3b1",
+          "preflight_digest": "preflight-prefrontal-core",
+          "provider": "prefrontal-core"
+        },
+        {
+          "item": "system_text",
+          "item_digest": "5d1d13f1e34242905e0795099840b130de7fc6d8c2cd7378fe68d6dcdad9627a",
+          "preflight_digest": "preflight-aft",
+          "provider": "aft"
+        }
+      ],
+      "pending": {
+        "generation": 2,
+        "policy": "immediately"
+      },
+      "rungs": {
+        "system_text": [
+          "on_prefix_rebuild",
+          "on_system_rebuild",
+          "on_history_rebuild",
+          "on_next_view",
+          "immediately"
+        ],
+        "tools": [
+          "on_prefix_rebuild",
+          "on_system_rebuild",
+          "on_history_rebuild",
+          "on_next_view",
+          "immediately"
+        ]
+      },
+      "tool_names": [
+        "bash",
+        "edit",
+        "read",
+        "ask",
+        "browser_use",
+        "computer_use",
+        "knowhow",
+        "sidekick"
+      ]
+    },
+    "causes": [
+      {
+        "code": "message_not_delivered",
+        "group": "other",
+        "module": "llm-runner",
+        "started": "no",
+        "values": {
+          "program": {
+            "id": "opencode2"
+          }
+        }
+      }
+    ],
+    "reason": "handover_failed",
+    "run_id": "run_000000000000000000000001",
+    "state": "not_delivered"
+  },
+  "request": {
+    "method": "session.send_status",
+    "params": {
+      "send_id": "old"
+    }
+  }
+}

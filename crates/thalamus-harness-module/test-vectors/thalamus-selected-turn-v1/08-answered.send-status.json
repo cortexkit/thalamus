@@ -1,0 +1,16 @@
+{
+  "reply": {
+    "delivered": {
+      "as": "turn",
+      "ref": "run_000000000000000000000003"
+    },
+    "run_id": "run_000000000000000000000003",
+    "state": "finished"
+  },
+  "request": {
+    "method": "session.send_status",
+    "params": {
+      "send_id": "next"
+    }
+  }
+}

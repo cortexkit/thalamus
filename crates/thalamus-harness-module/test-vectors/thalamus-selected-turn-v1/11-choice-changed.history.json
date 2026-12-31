@@ -1,0 +1,48 @@
+{
+  "reply": {
+    "history_version": 0,
+    "incarnation": "inc_27789e79e69b4880997f1b3f255d593d",
+    "messages": [
+      {
+        "mid": "m0003",
+        "ordinal": 1,
+        "row": {
+          "parts": [
+            {
+              "part": "0",
+              "text": "Keep this turn running",
+              "type": "text"
+            }
+          ],
+          "role": "user",
+          "sender": "prefrontal-core",
+          "text": "Keep this turn running"
+        },
+        "written_at": 3
+      },
+      {
+        "mid": "m0004",
+        "ordinal": 2,
+        "row": {
+          "parts": [
+            {
+              "part": "0",
+              "text": "finished",
+              "type": "text"
+            }
+          ],
+          "role": "assistant",
+          "text": "finished"
+        },
+        "written_at": 4
+      }
+    ]
+  },
+  "request": {
+    "method": "session.history",
+    "params": {
+      "form": "display",
+      "limit": 20
+    }
+  }
+}

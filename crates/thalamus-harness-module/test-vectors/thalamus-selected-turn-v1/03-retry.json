@@ -1,0 +1,23 @@
+{
+  "reply": {
+    "state": "pending",
+    "submission_id": "[\"prefrontal-core\",\"next\"]"
+  },
+  "request": {
+    "method": "session.send",
+    "params": {
+      "client_message_id": "message",
+      "delivery": "selected_turn",
+      "model": {
+        "model": "chosen",
+        "provider": "anthropic",
+        "variant": "high"
+      },
+      "prompt": "Try these words again",
+      "replaces": {
+        "send_id": "old"
+      },
+      "send_id": "next"
+    }
+  }
+}
