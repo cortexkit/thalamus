@@ -367,7 +367,7 @@ test("what a restart left behind reaches no request, planned or Pi's own", async
   assert.deepEqual(planned.map((m: Observed) => m.role), ["user"]);
 });
 
-// A step stopped at a spending limit goes out again once a person says yes. The plan then names
+// A step stopped at a spending limit goes out again once a person allows the cost. The plan names
 // the hidden message that starts it, or the failed reply before that, as the newest entry, with
 // no item of its own. Every such turn in a chat with a view ended with `plan_stale`.
 test("a plan whose newest entry is left out ends at the one before it", async () => {

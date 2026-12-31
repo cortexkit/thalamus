@@ -175,7 +175,8 @@ fn spend_reask_schedule_coalesces_resets_without_restarting_backoff() {
     assert_eq!(schedule.due("next boot", now, Some(1)), now);
 }
 
-/// Once the pace was the same for every limit, and a chat went on up to four minutes after a yes.
+/// A person who allows the cost on the card waits for the chat to go on. With the slower pace of a
+/// limit without a card, that took up to four minutes.
 #[test]
 fn an_open_card_is_asked_about_within_seconds_of_the_answer() {
     let mut schedule = ReaskSchedule {
