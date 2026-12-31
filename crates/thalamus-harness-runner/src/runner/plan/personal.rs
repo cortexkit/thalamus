@@ -1,5 +1,5 @@
 //! A personal chat composes its plan from catalogs under its own scope.
-use super::{ADMISSION_DEADLINE, SYSTEM_JOIN};
+use super::SYSTEM_JOIN;
 use crate::{
     management::SessionScope,
     native_tools::{self, OpenSessionError, Provider, SessionBind},
@@ -14,6 +14,11 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
+
+/// The app waits ten seconds for its chat to open, and then its request goes out without
+/// CortexKit. A part that isn't ready by now is left out instead, and asked again at the chat's
+/// next opening.
+const CATALOG_WAIT: std::time::Duration = std::time::Duration::from_secs(4);
 
 #[derive(Clone, Deserialize, Serialize)]
 pub(in crate::runner) struct Catalog {
@@ -110,19 +115,6 @@ impl Snapshot {
         bind: &SessionBind,
         scope: &SessionScope,
     ) -> bool {
-        self.fill_for(plan, expected, provider, bind, scope, ADMISSION_DEADLINE)
-            .await
-    }
-
-    pub(in crate::runner) async fn fill_for(
-        &mut self,
-        plan: &Value,
-        expected: &[String],
-        provider: &Arc<dyn Provider>,
-        bind: &SessionBind,
-        scope: &SessionScope,
-        limit: std::time::Duration,
-    ) -> bool {
         let empty = Vec::new();
         let tools = plan["tool_items"].as_array().unwrap_or(&empty);
         let texts = plan["system_text_items"].as_array().unwrap_or(&empty);
@@ -130,7 +122,7 @@ impl Snapshot {
             .iter()
             .filter(|id| !self.answered.contains_key(*id))
             .collect();
-        let deadline = tokio::time::Instant::now() + limit;
+        let deadline = tokio::time::Instant::now() + CATALOG_WAIT;
         let outcomes = futures_util::future::join_all(pending.into_iter().map(|id| async move {
             let Some(tool) = tools.iter().find(|item| item["provider"] == id.as_str()) else {
                 return (id, Err("not_installed"));
@@ -387,6 +379,41 @@ mod tests {
             targets.as_slice(),
             ["aft", "magic-context", "magic-context"]
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn personal_plan_leaves_out_a_part_that_stays_silent_before_the_app_gives_up() {
+        struct Silent;
+        #[async_trait::async_trait]
+        impl Provider for Silent {
+            async fn modules(&self) -> Result<Vec<String>, native_tools::Outcome> {
+                Ok(vec!["aft".into()])
+            }
+            async fn open(
+                &self,
+                _module: &str,
+                _bind: Option<&subc_protocol::BindIdentity>,
+                _scope: Option<&SessionScope>,
+            ) -> Result<native_tools::OpenedRoute, native_tools::Outcome> {
+                std::future::pending().await
+            }
+        }
+        let provider: Arc<dyn Provider> = Arc::new(Silent);
+        let mut snapshot = Snapshot::default();
+        let began = tokio::time::Instant::now();
+        assert!(
+            !snapshot
+                .fill(
+                    &json!({"tool_items":[{"provider":"aft","preset":"head"}]}),
+                    &["aft".into()],
+                    &provider,
+                    &SessionBind::new("opencode2", "own-shop-chat"),
+                    &crate::native_tools::tests::scope(),
+                )
+                .await
+        );
+        assert_eq!(snapshot.left_out(), ["aft"]);
+        assert!(began.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]

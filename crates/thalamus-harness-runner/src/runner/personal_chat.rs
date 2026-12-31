@@ -88,14 +88,7 @@ impl Runner {
         plan["system_text_items"] = json!([]);
         let bind = personal_bind(harness, &scope.scope_ref, &scope.scope_ref);
         catalogs
-            .fill_for(
-                &plan,
-                providers,
-                provider,
-                &bind,
-                scope,
-                std::time::Duration::from_secs(4),
-            )
+            .fill(&plan, providers, provider, &bind, scope)
             .await;
         let missing = catalogs.left_out().into_iter().map(str::to_owned).collect();
         let frozen = catalogs.freeze(&mut plan, providers);
