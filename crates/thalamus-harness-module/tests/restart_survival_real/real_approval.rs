@@ -634,15 +634,7 @@ impl Trial {
     }
 
     fn choose(&self, card: &Value, allow: bool) {
-        let id = card["elicitation_id"].as_str().unwrap();
-        let filed = self
-            .consent()
-            .into_iter()
-            .find(|item| {
-                item["request"]["method"] == "consent.request"
-                    && item["response"]["result"]["elicitation_id"] == id
-            })
-            .unwrap();
+        let filed = self.filed_consent(card);
         let request = &filed["request"]["params"];
         assert_eq!(request["require_presence"], true, "{filed}");
         let options = request["options"].as_array().unwrap();
@@ -661,16 +653,20 @@ impl Trial {
         self.answer_card(card, choice);
     }
 
-    pub(super) fn answer_card(&self, card: &Value, choice: &str) {
-        let id = card["elicitation_id"].as_str().unwrap();
-        let filed = self
-            .consent()
+    /// What the Tracker asked Approvals to show for `card`.
+    pub(super) fn filed_consent(&self, card: &Value) -> Value {
+        self.consent()
             .into_iter()
             .find(|item| {
                 item["request"]["method"] == "consent.request"
-                    && item["response"]["result"]["elicitation_id"] == id
+                    && item["response"]["result"]["elicitation_id"] == card["elicitation_id"]
             })
-            .expect("the real Tracker requested consent for the card");
+            .expect("the real Tracker requested consent for the card")
+    }
+
+    pub(super) fn answer_card(&self, card: &Value, choice: &str) {
+        let id = card["elicitation_id"].as_str().unwrap();
+        let filed = self.filed_consent(card);
         let options = filed["request"]["params"]["options"].as_array().unwrap();
         assert!(
             options.iter().any(|option| option["id"] == choice),

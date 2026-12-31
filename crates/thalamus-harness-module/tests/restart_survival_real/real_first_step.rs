@@ -310,27 +310,15 @@ impl Case {
         eprintln!("first-step terminal: {rows:?}");
     }
 
-    async fn event_cards(&self, expected: &[&Value]) {
+    /// The Tracker's feed has one row for each limit and period, when it was first reached. A card
+    /// isn't in it: Approvals lists the cards.
+    async fn limit_reached_once(&self) {
         let reply = self.management("spend.limits.events", json!({})).await;
-        let events = reply["result"]["rows"]
+        let rows = reply["result"]["rows"]
             .as_array()
             .expect("Tracker must return its spend-limit events");
-        let cards: std::collections::BTreeSet<_> = events
-            .iter()
-            .filter_map(|event| {
-                event["card_id"]
-                    .as_str()
-                    .or_else(|| event["card"]["card_id"].as_str())
-            })
-            .collect();
-        let ids = expected
-            .iter()
-            .map(|card| card["card_id"].as_str().unwrap())
-            .collect();
-        assert_eq!(
-            cards, ids,
-            "unexpected distinct card IDs in spend.limits.events: {reply}"
-        );
+        assert_eq!(rows.len(), 1, "{reply}");
+        assert_eq!(rows[0]["request_id"], "measure-room", "{reply}");
     }
 }
 
@@ -374,9 +362,22 @@ async fn run_approval(label: &str, restart: bool) {
         (0..=10).map(|ordinal| json!(ordinal)).collect::<Vec<_>>()
     );
     case.no_first_step_reask(&run, &placement);
+    let later: Vec<Value> = case
+        .wire()
+        .into_iter()
+        .filter(|event| {
+            event["from"] == "runner"
+                && event["method"] == "budget.verdict"
+                && event["ask"]["run_id"] == run
+        })
+        .collect();
+    assert!(!later.is_empty());
+    for step in &later {
+        assert_eq!(step["ask"]["est_cost_nanos"], LATER_STEP_NANOS, "{step}");
+    }
     case.terminal_hold(&placement, Some(&card), true).await;
     assert_eq!(case.trial.rows().cards.len(), 1);
-    case.event_cards(&[&card]).await;
+    case.limit_reached_once().await;
 }
 
 #[tokio::test]
@@ -444,47 +445,35 @@ async fn cancelling_an_approved_unsent_first_step_returns_its_hold_and_next_run_
 
 #[tokio::test]
 #[ignore = "needs the private Routing and Tracker 0.1.7 bundles, pinned daemon and Claude Code"]
-async fn allowing_once_on_placement_asks_for_the_second_steps_own_price() {
-    let case = Case::warmed("first-step-once", 1).await;
+async fn a_placement_card_offers_one_yes_up_to_an_amount_for_the_run() {
+    let case = Case::warmed("first-step-choices", 1).await;
     let run = case
         .send(
             "case",
-            "routing-case-prompt allow the first step only".into(),
+            "routing-case-prompt what the card offers".into(),
             true,
         )
         .await;
-    let first = case.open_card(&run).await;
-    case.trial.answer_card(&first, "allow_once");
-    let placement = case
-        .wait_wire("Routing's placement after Allow once", |event| {
-            event["method"] == "route.account_for"
-                && event["ask"]["admission_id"] == first["request_id"]
-                && event["answer"]["budget_hold"]["hold_id"].is_string()
+    let card = case.open_card(&run).await;
+    let filed = case.trial.filed_consent(&card);
+    let offered: Vec<&str> = filed["request"]["params"]["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|option| option["id"].as_str().unwrap())
+        .collect();
+    // "Allow once" is only for a card whose run can't be allowed: without a price, or at
+    // several limits at once.
+    assert_eq!(offered, ["allow_run", "deny"], "{filed}");
+    case.trial.answer_card(&card, "deny");
+    case.trial
+        .wait_rows("the refused card", |rows| {
+            rows.cards
+                .iter()
+                .any(|row| row["card_id"] == card["card_id"] && row["state"] != "pending")
         })
         .await;
-    case.trial.release_tool(&run, false, 1).await;
-    let second = case.open_card(&run).await;
-    assert_ne!(first["card_id"], second["card_id"]);
-    assert_eq!(second["estimated_nanos"], LATER_STEP_NANOS);
-    let verdict = case
-        .wait_wire("pending verdict for the second model step", |event| {
-            event["from"] == "runner"
-                && event["method"] == "budget.verdict"
-                && event["answer"]["card_id"] == second["card_id"]
-        })
-        .await;
-    assert_eq!(
-        verdict["ask"]["hold_id"],
-        placement["answer"]["budget_hold"]["hold_id"]
-    );
-    assert_eq!(verdict["ask"]["est_cost_nanos"], LATER_STEP_NANOS);
-    assert_eq!(case.model_ordinals(), [json!(0)]);
-    case.no_first_step_reask(&run, &placement);
-    assert_eq!(case.trial.rows().cards.len(), 2);
-    assert_eq!(
-        placement["answer"]["budget_hold"]["first_step_nanos"], first["estimated_nanos"],
-        "the once-only approval must start with the priced placement"
-    );
+    assert!(case.model_ordinals().is_empty());
 }
 
 async fn outgrows(asks: bool) {
