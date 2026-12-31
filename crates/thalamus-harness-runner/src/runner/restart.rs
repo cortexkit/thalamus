@@ -1733,6 +1733,33 @@ pub(super) fn fences_new_call(
         .is_some_and(|excluded| excluded.contains(step)))
 }
 
+/// `run` as it is stored when it ended with its host: with the tool calls named whose outcome
+/// nobody knows. `None` when it leaves none, or they are named already.
+pub(super) fn with_open_calls(
+    tx: &store::Tx<'_>,
+    run: &RunRecord,
+    now: u64,
+) -> rusqlite::Result<Option<RunRecord>> {
+    let ended = run.state == "interrupted" && run.reason.as_deref() == Some(super::HOST_EXITED);
+    let named = |restart: &Restart| !restart.indeterminate_tool_calls.is_empty();
+    if !ended || run.restart.as_ref().is_some_and(named) {
+        return Ok(None);
+    }
+    // `run` comes from a pass that reads its runs without their calls.
+    let Some(stored) = tx.run::<RunRecord>(&run.run_id)? else {
+        return Ok(None);
+    };
+    let calls = indeterminate_calls(tx, &stored, now, false)?;
+    if calls.is_empty() {
+        return Ok(None);
+    }
+    let mut run = run.clone();
+    let mut restart = Restart::cut(run.restart.as_ref(), None, now);
+    restart.indeterminate_tool_calls = calls;
+    run.restart = Some(restart);
+    Ok(Some(run))
+}
+
 fn indeterminate_calls(
     tx: &store::Tx<'_>,
     run: &RunRecord,
@@ -2183,6 +2210,51 @@ mod tests {
         let debts = f.runner.waiting_notices().unwrap();
         assert_eq!(debts.len(), 1);
         assert_eq!(debts[0].call_key, held.call_key);
+    }
+
+    /// Antigravity's agent can answer its prompt before it goes, so an ordinary pass sees the
+    /// ended host first, and not the code that seals a cut.
+    #[tokio::test]
+    async fn a_run_that_ends_with_its_host_names_the_call_that_it_leaves_open() {
+        use store::tool_call_records::{CallState, ToolCallRecord};
+        let f = fixture();
+        let (binding, reference, run) = started(&f).await;
+        let call = ToolCallRecord {
+            call_key: "step/call-open".into(),
+            tool_call_id: "call-open".into(),
+            incarnation: "this-module".into(),
+            provider: "aft".into(),
+            tool_route: None,
+            tool: "bash".into(),
+            schema_pin: "test-pin".into(),
+            args_digest: "args".into(),
+            args: Some(json!({})),
+            execution_mode: Some("mutating".into()),
+            scope: "{}".into(),
+            deadline_at: f.runner.now() + 100_000,
+            state: CallState::Dispatched,
+            outcome: None,
+            provider_key: "step/call-open".into(),
+            dispatches: 1,
+            withdrawal: None,
+            pre_tool: None,
+        };
+        assert!(f.runner.record_tool_call(&reference, &call).unwrap());
+        for session in f.host.sessions.lock().unwrap().values_mut() {
+            session.ended = true;
+        }
+        f.observe(&reference).await;
+        let status = f
+            .call(&binding, "run.status", json!({"run_id": run}))
+            .await
+            .unwrap();
+        assert_eq!(status["state"], "interrupted", "{status}");
+        assert_eq!(status["reason"], "host_exited", "{status}");
+        assert_eq!(
+            status["indeterminate_tool_calls"],
+            json!(["call-open"]),
+            "{status}"
+        );
     }
 
     /// A host finds in its own history that the cut step made a call it holds no result

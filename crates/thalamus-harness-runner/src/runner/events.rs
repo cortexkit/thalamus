@@ -4005,7 +4005,8 @@ impl Runner {
                     tx.copy_send_uploads(from, to)?;
                 }
                 for run in runs.iter().filter(|r| changed_runs.contains(&r.run_id)) {
-                    tx.put_run_state(&run.run_id, run)?;
+                    let named = super::restart::with_open_calls(tx, run, now)?;
+                    tx.put_run_state(&run.run_id, named.as_ref().unwrap_or(run))?;
                     if let Some(error) = host_errors.get(&run.run_id) {
                         tx.end_for_routing(&run.run_id, error.clone());
                     }

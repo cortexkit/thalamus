@@ -1363,7 +1363,7 @@ async fn an_antigravity_call_answered_with_nothing_is_sealed_as_completed() {
     };
     assert_eq!(
         (place.part.as_str(), place.call_id.as_str()),
-        ("0", "quiet")
+        ("quiet", "quiet")
     );
     assert_eq!((place.ordinal, place.index, place.slot), (3, 0, 0));
 }
