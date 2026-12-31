@@ -2,7 +2,7 @@
 //! other, but it files no card and never makes the turn wait.
 use super::*;
 
-/// The run's reminder is out, and nothing came after it yet.
+/// The run's reminder has been sent, and its step has not asked for an account yet.
 fn reminded(rig: &Rig) {
     rig.f
         .runner
