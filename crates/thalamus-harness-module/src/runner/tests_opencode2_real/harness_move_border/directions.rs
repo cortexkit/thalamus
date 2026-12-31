@@ -66,6 +66,11 @@ async fn stop_before_the_answer(
 /// Send `prompt` and stop its turn while the call that the model makes for it runs.
 async fn stop_during_the_call(rig: &Rig, runner: &Runner, binding: &Binding, prompt: &str) {
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    // The gate holds only a call whose answer is scripted.
+    rig.provider.tool_replies.lock().unwrap().insert(
+        ("prefrontal-core".into(), "knowhow".into()),
+        json!({"content": [{"type": "text", "text": "Too late."}]}),
+    );
     *rig.provider.tool_gate.lock().unwrap() = Some(gate.clone());
     let before = rig.provider.requests.lock().unwrap().len();
     let words = format!("[[script:stopped-call]] STOPPED_CALL {prompt}");

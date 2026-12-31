@@ -165,31 +165,31 @@ use crate::agent_streams::round_trip::RestoreStory;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_restored_open_copy_allows_the_move_back() {
-    opencode_move_with_backup(
+    Box::pin(opencode_move_with_backup(
         Some(RebuildReader::Absent),
         false,
         Some(RestoreStory::WasOpen),
         false,
-    )
+    ))
     .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_restored_closed_copy_opens_with_its_new_history() {
-    opencode_move_with_backup(
+    Box::pin(opencode_move_with_backup(
         Some(RebuildReader::Absent),
         false,
         Some(RestoreStory::WasClosed),
         false,
-    )
+    ))
     .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_follows_folder_then_moves_to_another_computer() {
-    opencode_move_with_backup(None, false, None, true).await;
+    Box::pin(opencode_move_with_backup(None, false, None, true)).await;
 }
 
 async fn opencode_move_with_backup(
@@ -335,9 +335,9 @@ async fn opencode_move_with_backup(
         from.stamp.as_mut().unwrap().scope_epoch += 1;
         source.runner.set_follows_folder(true);
         let prompt = "The project moved on this computer.";
-        let done = source
-            .turn(&from, json!({"prompt": prompt, "send_id": "renamed"}))
-            .await;
+        // The send first moves the chat to the new folder, which makes its future the widest.
+        let renamed = json!({"prompt": prompt, "send_id": "renamed"});
+        let done = Box::pin(source.turn(&from, renamed)).await;
         assert_eq!(done["state"], "completed", "{done}");
         let current = native(&source, &reference);
         let client = source_host.running_client().await.unwrap();
