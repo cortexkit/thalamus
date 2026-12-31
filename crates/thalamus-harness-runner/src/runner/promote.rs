@@ -398,6 +398,7 @@ impl Runner {
             run.started_at = Some(now);
             run.rich_ui = super::rich_ui::for_start(session);
             run.reply_method = super::reply_method::for_start(session);
+            super::answer_check::Answered::landed(&mut run.answered, session);
             run.turn_end_stamp = super::turn_end_stamp::Recorded::for_start(session);
             run.cache = super::cache_policy::of_frozen(&session.frozen);
             run.hook_generation = session.hook_generation();

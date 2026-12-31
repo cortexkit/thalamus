@@ -322,7 +322,7 @@ pub struct PendingPlan {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_method: Option<super::reply_method::ReplyMethod>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    answer_check: Option<cortexkit_role_llm_runner::answer_check::AnswerCheck>,
+    pub answer_check: Option<cortexkit_role_llm_runner::answer_check::AnswerCheck>,
     /// The new plan's step-transform items.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub step_items: Vec<super::step_transform::StepItem>,
@@ -2519,7 +2519,9 @@ impl Runner {
                         .get_or_insert_with(Default::default)
                         .change(after_ordinal, word.clone());
                 }
-                if model_confirmed || rich_ui_changed || method_changed || stamp_changed {
+                let tracked = super::answer_check::Answered::from_here(tx, &session, &mut run)?;
+                if model_confirmed || rich_ui_changed || method_changed || stamp_changed || tracked
+                {
                     tx.put_run_state(&run.run_id, &run)?;
                 }
                 if let Some(order) = order {

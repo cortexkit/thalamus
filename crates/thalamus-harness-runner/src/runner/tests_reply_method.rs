@@ -424,6 +424,80 @@ fn assert_read_stamps(reply: &Value, messages: &str, display: bool) {
 }
 
 #[tokio::test]
+async fn reply_method_a_turn_under_way_is_checked_for_its_answer_from_the_plan_change_on() {
+    use crate::runner::store::tool_call_records::{CallState, ToolCallRecord};
+    use cortexkit_role_llm_runner::answer_check::{AnswerCheck, PLAN_ANSWER_CHECK};
+    use session_change::Riding;
+
+    // What the turn did with the tool before the change, and the replies that count as answers.
+    for (before, answers) in [
+        (None, Some(json!([]))),
+        (Some(CallState::Done), Some(json!(["reader-text"]))),
+        (Some(CallState::Unknown), None),
+        (Some(CallState::Held), None),
+    ] {
+        let f = fixture_for(host::CLAUDE_CODE);
+        let binding = binding_on(host::CLAUDE_CODE);
+        let reference = binding.session_ref().unwrap();
+        f.host.in_place.store(true, Ordering::SeqCst);
+        f.host.mid_run_apply.store(true, Ordering::SeqCst);
+        let mut params = send("first prompt", "synthetic-admission");
+        params["plan"] = method_plan(worker_plan(), None);
+        f.call(&binding, "session.send", params).await.unwrap();
+        f.handover_finished(&reference).await;
+        seed_reader_rows(&f, &binding);
+        if let Some(state) = before {
+            let key = "reader-text/called".to_owned();
+            let call = ToolCallRecord {
+                call_key: key.clone(),
+                tool_call_id: "called".into(),
+                incarnation: "test".into(),
+                provider: "aft".into(),
+                tool_route: None,
+                tool: "bash".into(),
+                schema_pin: "test".into(),
+                args_digest: "test".into(),
+                args: None,
+                execution_mode: None,
+                scope: "{}".into(),
+                deadline_at: u64::MAX / 2,
+                state,
+                outcome: None,
+                provider_key: key,
+                dispatches: 1,
+                withdrawal: None,
+                pre_tool: None,
+            };
+            assert!(f.runner.record_tool_call(&reference, &call).unwrap());
+        }
+        f.provider
+            .texts
+            .lock()
+            .unwrap()
+            .insert("prefrontal-core".into(), "System revision 1".into());
+        let mut plan = method_plan(worker_plan(), Some("say"));
+        plan[PLAN_ANSWER_CHECK] = json!(AnswerCheck::new("bash", "Please answer.").unwrap());
+        let refresh = json!({"plan": plan, "generation": 1,
+            "policy": cortexkit_role_llm_runner::rungs::ON_HISTORY_REBUILD});
+        reply(&f, &binding, "session.refresh", refresh).await;
+        f.runner
+            .apply_mid_run(&reference, "text-run", "reader-text", Riding::History)
+            .await
+            .unwrap()
+            .unwrap();
+        let run = f
+            .runner
+            .store
+            .snapshot(&reference, |tx| tx.run_state::<RunRecord>("text-run"))
+            .unwrap()
+            .unwrap();
+        let run = json!(run);
+        assert_eq!(run["reply_method_steps"][0]["reply_method"], "say", "{run}");
+        assert_eq!(run["answered"].get("replies"), answers.as_ref(), "{run}");
+    }
+}
+
+#[tokio::test]
 async fn reply_method_claude_code_mid_run_capture() {
     use crate::bridge::shim_v4::{EventBatch, WindowIngest};
     use session_change::Riding;

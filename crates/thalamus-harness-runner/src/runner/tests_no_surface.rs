@@ -452,6 +452,44 @@ async fn no_surface_applies_at_next_run_without_note_floor_or_request_changes() 
     }
 }
 
+/// The run that brings a plan change into effect is marked with the new plan's reply method, so
+/// its plain text is no answer. It has to get the new plan's reminder, too: nobody would see that
+/// the person got no answer.
+#[tokio::test]
+async fn no_surface_a_run_that_brings_the_change_into_effect_is_checked_for_its_answer() {
+    use cortexkit_role_llm_runner::answer_check::{AnswerCheck, PLAN_ANSWER_CHECK};
+
+    let (f, reference) = idle().await;
+    f.runner
+        .store
+        .write(&reference, |tx| {
+            let mut session = tx.session::<SessionRecord>()?.unwrap();
+            session.registrations = serde_json::from_value(json!([
+                {"module_id": "aft", "preset": null, "names": ["bash"], "dropped": []}
+            ]))
+            .unwrap();
+            tx.put_session(&session, 0)
+        })
+        .unwrap();
+    let mut plan = worker_plan();
+    plan["reply_method"] = json!("say");
+    plan[PLAN_ANSWER_CHECK] = json!(AnswerCheck::new("bash", "Please answer.").unwrap());
+    let policy = cortexkit_role_llm_runner::rungs::ON_HISTORY_REBUILD;
+    let reply = refresh(&f, plan, policy, 1).await;
+    assert_eq!(reply["applies_from_next_run"], true, "{reply}");
+    start(&f, &reference, "second").await;
+    let started = f
+        .runner
+        .store
+        .snapshot(&reference, |tx| tx.live_runs::<RunRecord>())
+        .unwrap()
+        .pop()
+        .unwrap();
+    let started = json!(started);
+    assert_eq!(started["reply_method"], "say", "{started}");
+    assert_eq!(started["answered"]["tool"], "bash", "{started}");
+}
+
 fn without_bash() -> Value {
     let mut plan = worker_plan();
     for provider in plan["composition"]["providers"].as_array_mut().unwrap() {
