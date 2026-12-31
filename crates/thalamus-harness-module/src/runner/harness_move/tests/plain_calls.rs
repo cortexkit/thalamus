@@ -137,8 +137,9 @@ fn made(row: &Value) -> Vec<(String, bool)> {
 }
 
 /// A chat holding `rows`, whose calls the runner dispatched, each under a definition of its own.
-/// The failed one never went out. Claude Code reported the start of every call but [`OPEN`].
-async fn source_with(shape: Shape, rows: Vec<Value>) -> Rig {
+/// The failed one never went out. `report_open` says whether Claude Code's journal reports
+/// the start of the still-unanswered call.
+async fn source_with(shape: Shape, rows: Vec<Value>, report_open: bool) -> Rig {
     let rig = uncut_source_of(shape, rows.clone()).await;
     let mut reported = HashMap::new();
     for (row, at) in rows.iter().zip((10_000..).step_by(100)) {
@@ -147,7 +148,7 @@ async fn source_with(shape: Shape, rows: Vec<Value>) -> Rig {
             let facts: &mut StepFacts = reported.entry(id.to_owned()).or_default();
             facts.tool_calls.push(ToolCallFacts {
                 call_id: call.clone(),
-                started_at_ms: (call != OPEN).then_some(at),
+                started_at_ms: (call != OPEN || report_open).then_some(at),
                 finished_at_ms: None,
                 permission_decision: None,
             });
@@ -183,7 +184,7 @@ async fn source_with(shape: Shape, rows: Vec<Value>) -> Rig {
 }
 
 async fn source(shape: Shape) -> Rig {
-    source_with(shape, rows(shape)).await
+    source_with(shape, rows(shape), true).await
 }
 
 /// Put on the stage what a move publishes for its destination.
@@ -259,7 +260,23 @@ async fn at_antigravity(moved: &Output) -> Rig {
             tx.put_session(&session, 1_000_000)?;
             tx.create_lineage(&session.lineage)?;
             let source = SourceCheckpoint::default();
-            tx.append_entries_as(profile, &session.lineage, &inputs, source)
+            tx.append_entries_as(profile, &session.lineage, &inputs, source)?;
+            for message in moved.finished.list.messages.beside().unwrap() {
+                // This rig stands in for an already-started Antigravity conversation.
+                tx.tx.execute(
+                    "INSERT INTO harness_runner_moved_message
+                    (session_ref,mid,written_at,beside) VALUES (?1,?2,?3,?4)",
+                    rusqlite::params![
+                        rig.key,
+                        message.mid,
+                        i64::try_from(message.written_at).unwrap(),
+                        message
+                            .beside
+                            .map(|facts| serde_json::to_string(&facts).unwrap())
+                    ],
+                )?;
+            }
+            Ok(())
         })
         .unwrap();
     publish(&rig, moved);
@@ -360,31 +377,6 @@ const BETWEEN: [(Shape, Direction, Shape); 2] = [
     (Shape::ClaudeCode, Direction::ToOpenCode, Shape::Opencode2),
 ];
 
-#[tokio::test]
-async fn turn_end_stamp_no_border_spool_writes_only_when_enabled() {
-    for stamps in [false, true] {
-        let rig = source(Shape::Opencode2).await;
-        rig.runner.set_turn_end_stamps(stamps);
-        rig.runner.store.write(&rig.key, |tx| {
-            tx.tx.execute("INSERT INTO harness_runner_imported_display VALUES (?1,'turn_end_word',?2,'null')", rusqlite::params![rig.key, mid(1)])?;
-            Ok(())
-        }).unwrap();
-        let moved = moved(&rig, Direction::ToClaude, None).await.unwrap();
-        let target = there(Shape::ClaudeCode, &moved).await;
-        let stored: (i64, Option<String>) = target.runner.store.read(&target.key, |tx| {
-            tx.tx.query_row("SELECT count(*),min(facts) FROM harness_runner_imported_display WHERE session_ref=?1 AND kind='turn_end_word'", [&target.key], |row| Ok((row.get(0)?, row.get(1)?)))
-        }).unwrap();
-        assert_eq!(
-            stored,
-            if stamps {
-                (1, Some("null".into()))
-            } else {
-                (0, None)
-            }
-        );
-    }
-}
-
 /// Every place serves a call after the change exactly as before it, and again on the way back.
 #[tokio::test]
 async fn harness_move_without_a_border_keeps_what_every_call_says_there_and_back() {
@@ -469,19 +461,72 @@ async fn harness_move_without_a_border_keeps_the_first_runner_of_a_call() {
     }
 }
 
-/// OpenCode 2 can store one call id twice in a reply. Each call keeps its own times.
+/// OpenCode 2 can store one call id twice in a reply, with distinct times. Claude Code,
+/// Pi and Antigravity name tool parts by call id, so this gives two parts the same name;
+/// Anthropic also refuses two equal `tool_use` ids. Do not publish an invalid staged chat.
 #[tokio::test]
-async fn harness_move_without_a_border_tells_two_calls_with_one_id_apart_by_their_place() {
+async fn sealed_import_refuses_duplicate_call_ids_without_losing_the_sources_facts() {
     let shape = Shape::Opencode2;
     let mut rows = shape.prompt(0, 1_000);
     rows.extend(reply(shape, 1, 1_010, &["call_twin", "call_twin"]));
     rows.push(answer(shape, 2, 1_020));
-    let rig = source_with(shape, rows).await;
+    let rig = source_with(shape, rows, true).await;
     let before = brought(calls(&rig).await);
     let times = &before[0]["tool_times"];
     assert_ne!(times[0]["started_at"], times[1]["started_at"], "{times}");
-    let went = moved(&rig, Direction::ToClaude, None).await.unwrap();
-    assert_eq!(calls(&there(Shape::ClaudeCode, &went).await).await, before);
+    rig.runner
+        .store
+        .write(&rig.key, |tx| {
+            tx.tx.execute(
+                "DELETE FROM harness_runner_run WHERE session_ref=?1",
+                [&rig.key],
+            )?;
+            tx.tx.execute(
+                "DELETE FROM harness_runner_send WHERE session_ref=?1",
+                [&rig.key],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let root = crate::tests::module_data_dir();
+    rig.rewrite(|session| session.project_root = root.path().to_str().unwrap().to_owned());
+    rig.runner.set_harness_move_root(root.path().to_owned());
+    let request = MoveFixture {
+        session_ref: rig.key.clone(),
+        to: HARNESS.into(),
+        model: target_model(),
+        session_name: Some("duplicate-calls".into()),
+        through_mid: None,
+        border: None,
+    };
+    let (head, intent, _, _) = record_sealed(&rig.runner, Direction::ToClaude, &request).unwrap();
+    let files = Files::new(root.path(), &intent, hosts());
+    let refused = rig
+        .runner
+        .stage_translation(&files, &head, &rig.key, &intent)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(refused.code, "harness_move_numbering_differs");
+    assert!(!files.staged_file.exists() && !files.staged_list.exists() && !files.spool.exists());
+    assert!(!files.file.unwrap().exists() && !files.list.exists());
+    assert_eq!(
+        rig.runner
+            .abort_translation(Abort {
+                session_ref: rig.key.clone()
+            })
+            .await
+            .unwrap(),
+        json!({"aborted":true})
+    );
+    assert_eq!(brought(calls(&rig).await), before);
+    read(
+        &rig,
+        "session.send",
+        json!({"send_id":"after-abort","prompt":"Continue here"}),
+    )
+    .await
+    .unwrap();
 }
 
 /// The facts of the calls go along when the chat then moves to another computer.
@@ -679,8 +724,9 @@ async fn a_chat_that_moved_before_calls_were_kept_reads_as_it_did() {
         .write(&next.key, |tx| {
             tx.tx
                 .execute(
-                    "DELETE FROM harness_runner_imported_display WHERE kind='calls'",
-                    [],
+                    "DELETE FROM harness_runner_moved_message
+                     WHERE session_ref=?1 AND json_array_length(beside,'$.facts.tool_calls') > 0",
+                    [&next.key],
                 )
                 .map(|rows| assert_eq!(rows, 3, "one row for each reply with calls"))
         })
@@ -709,7 +755,7 @@ async fn a_chat_that_moved_before_calls_were_kept_reads_as_it_did() {
 /// chat has moved in between.
 #[tokio::test]
 async fn sealing_a_moved_chat_keeps_the_record_of_a_call_its_harness_never_reported() {
-    let rig = source(Shape::ClaudeCode).await;
+    let rig = source_with(Shape::ClaudeCode, rows(Shape::ClaudeCode), false).await;
     let before = brought(calls(&rig).await);
     let open = before[2]["entries"][0].clone();
     assert_eq!(before[2]["tool_times"], json!([]));

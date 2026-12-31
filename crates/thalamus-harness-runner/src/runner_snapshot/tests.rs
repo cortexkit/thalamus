@@ -145,44 +145,31 @@ fn seed(tx: &Transaction<'_>, harness: &str) -> String {
     reference
 }
 
-/// A move that leaves older messages behind looks each message's sends up on their own. It must
-/// find what the visit of the whole chat finds, at the source and in a chat that was moved
-/// before.
 #[test]
-fn the_sends_of_the_moved_messages_are_those_of_the_whole_visit() {
-    let compare = |tx: &Connection, reference: &str| {
-        let mut whole = BTreeMap::<String, Vec<(String, bool)>>::new();
-        display::visit_translation(
-            tx,
-            reference,
-            true,
-            false,
-            |kind, id, value, replace, element| {
-                if kind == "message" {
-                    let kept = whole.entry(id.to_owned()).or_default();
-                    if replace {
-                        kept.clear();
-                    }
-                    kept.push((value, element));
-                }
-                Ok(())
-            },
-        )
-        .unwrap();
+fn a_move_collects_only_the_sends_of_its_selected_messages() {
+    let assert_sends = |tx: &Connection, reference: &str| {
         let moved = |mids: &[&str]| {
-            let mut found = BTreeMap::<String, Vec<(String, bool)>>::new();
+            let mut found = BTreeMap::<String, Vec<Value>>::new();
             display::visit_moved(tx, reference, mids.iter().copied(), |id, value, element| {
-                found
-                    .entry(id.to_owned())
-                    .or_default()
-                    .push((value, element));
+                let mut value: Value = serde_json::from_str(&value).unwrap();
+                let sends = found.entry(id.to_owned()).or_default();
+                if element {
+                    sends.push(value);
+                } else {
+                    sends.append(value.as_array_mut().unwrap());
+                }
                 Ok(())
             })
             .unwrap();
             found
         };
-        assert!(!whole.is_empty());
-        assert_eq!(moved(&["before-cut", "reply", "user"]), whole);
+        let sends = moved(&["before-cut", "reply", "user"]);
+        assert_eq!(sends.keys().collect::<Vec<_>>(), &["user"]);
+        let [send] = sends["user"].as_slice() else {
+            panic!("expected one send: {sends:?}")
+        };
+        assert_eq!(send["send_id"], "send-1");
+        assert_eq!(send["sender"], "agent-a");
         assert_eq!(moved(&["reply"]), BTreeMap::new(), "nothing of another");
     };
     let mut source = store();
@@ -194,7 +181,7 @@ fn the_sends_of_the_moved_messages_are_those_of_the_whole_visit() {
     ] {
         source.execute(sql, [&reference]).unwrap();
     }
-    compare(&source, &reference);
+    assert_sends(&source, &reference);
     let bytes = snapshot(&source, &reference).unwrap();
 
     let mut receiver = store();
@@ -210,7 +197,7 @@ fn the_sends_of_the_moved_messages_are_those_of_the_whole_visit() {
             [&reference],
         )
         .unwrap();
-    compare(&target, &reference);
+    assert_sends(&target, &reference);
 }
 
 #[test]

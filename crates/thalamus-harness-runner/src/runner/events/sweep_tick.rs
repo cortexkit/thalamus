@@ -257,7 +257,7 @@ impl Runner {
             (session, visit)
         };
         if starts_pass {
-            self.expire_harness_move_previews();
+            self.expire_harness_move_packages();
             let mut refs = self.store.session_refs().ok()?;
             refs.extend(self.store.held_deletions().ok()?);
             if let Err(error) = self.store.prune_deleted_calls(self.now()) {

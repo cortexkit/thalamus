@@ -119,7 +119,8 @@ in `queued`.
 
 A send that lists `idle_start` holds the chat while it is queued. So does one whose handover
 to the harness has begun, until its outcome is known, and one that a `session.promote`
-moved into a turn. A freeze without a `move_id` waits for every queued send.
+moved into a turn. A freeze must name a move and request sealed history. If the messages
+can't be sealed, the freeze names the reason and does not keep the chat held.
 
 After a restore from a backup, the coordinator can repeat the end of a switch. It uses
 `sealed_history.leave` when the destination exists. The source can then be left even if
@@ -3167,8 +3168,8 @@ The observations below that explicitly name 2.1.318 were made on that earlier re
   back the step-key switch omits the member on writes as well as restoring the old key.
   An entry for a session received by `agent-data/v1` may also carry the new optional
   `imported_through_bytes`, the byte length of the copied journal. Billing skips lines
-  starting before that offset. A journal translated from OpenCode 2 by `harness_move`
-  does not copy model usage, so that translation needs no billing cutoff.
+  starting before that offset. A journal staged by a harness import does not copy model
+  usage, so the import needs no billing cutoff.
 - **An answer of reasoning alone.** Claude Code leaves it out of its next request and asks
   the model again (`[Your previous response had no visible output. …]`); the model's
   answer to that is the run's final message. The module leaves Claude Code's retry alone,

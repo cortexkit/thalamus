@@ -854,11 +854,16 @@ impl Runner {
                     .as_str()
                     .unwrap_or_default()
                     .to_owned();
+                let own = event["event"]["call_key"].as_str().map(str::to_owned);
                 // A harness that takes in the history of a changed chat can report its calls.
                 let kept = self.store.snapshot(&subscription.session_ref, |tx| {
+                    if let Some(key) = &own {
+                        if tx.call_dispatch(key)?.is_some() {
+                            return Ok(None);
+                        }
+                    }
                     Ok(tx.kept_calls(&mid)?.take(&call))
                 })?;
-                let own = event["event"]["call_key"].as_str().map(str::to_owned);
                 // The key the call is served under, replays included: a call a moved
                 // session imported keeps its old runner's key and names that runner.
                 let served = self.store.snapshot(&subscription.session_ref, |tx| {

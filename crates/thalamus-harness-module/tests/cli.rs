@@ -1192,7 +1192,8 @@ fn help_census_covers_every_command_path() {
         vec!["pi-head".into(), "--bogus".into()],
         vec!["pi-head".into(), "list".into(), "--bogus".into()],
         vec!["harness-move".into(), "--bogus".into()],
-        vec!["harness-move".into(), "translate".into(), "--bogus".into()],
+        vec!["harness-move".into(), "abort".into(), "--bogus".into()],
+        vec!["harness-move".into(), "translate".into()],
         vec!["move-sessions".into(), "--json".into()],
     ];
     for args in cases {

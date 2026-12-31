@@ -2,18 +2,16 @@
 //! this module: `freeze`, `export`, `import` and `abort` with a `move_id`, `release_package`,
 //! `sealed_history.leave` and `sealed_history.release_part`.
 //!
-//! They drive the same move as the calls without `move_id`: the same hold on the source, the
-//! same recorded intent, staging, publishing and start. What they add is the list of sealed
-//! parts that stays behind, and an answer that is kept under its `request_key`, so that a
-//! coordinator can repeat any call, also after a restart of this module.
+//! The sealed parts stay behind, and answers are kept under their `request_key` so that a
+//! coordinator can repeat calls after a restart of this module.
 //!
 //! All of it is served only while the deployment keeps sealed history
-//! ([`Runner::closed_files`]). Without it each of these requests gets the answer it always got.
+//! ([`Runner::closed_files`]). Canceling a move does not require reading sealed parts.
 
 use super::{
     app::admit_session_route, border, files, first_view, invalid, moving, package, source, state,
-    unavailable, waiting::Waiting, Direction, Refusal, Runner, Translate, ABORT, ANTIGRAVITY,
-    CLAUDE_CODE, FREEZE, OPENCODE2,
+    unavailable, waiting::Waiting, Direction, Refusal, Runner, ABORT, ANTIGRAVITY, CLAUDE_CODE,
+    FREEZE, OPENCODE2,
 };
 use crate::private_fs;
 use crate::runner::{
@@ -291,20 +289,18 @@ fn ends_call(refusal: &Refusal) -> bool {
         && !errors::is_retryable_with_detail(&refusal.code, refusal.detail.as_ref())
 }
 
-/// The new form of `freeze` and `abort`, told apart by its `move_id`. `None` for the old one.
+/// Route a sealed freeze or abort. An abort without a move ID can still cancel an older move.
 pub(super) async fn with_move_id(
     runner: &Runner,
     binding: &Binding,
     method: &str,
     params: &Value,
 ) -> Option<Result<Value, Refusal>> {
-    if !runner.serves_sealed_history() || params.get("move_id").is_none() {
-        return None;
-    }
+    params.get("move_id")?;
     let params = params.clone();
     Some(match method {
         FREEZE => runner.freeze_for_move(binding, params).await,
-        ABORT => runner.abort_move(binding, params).await,
+        ABORT if runner.serves_sealed_history() => runner.abort_move(binding, params).await,
         _ => return None,
     })
 }
@@ -441,13 +437,22 @@ impl Runner {
     }
 
     async fn freeze_for_move(&self, binding: &Binding, params: Value) -> Result<Value, Refusal> {
+        if params.get("sealed").is_none_or(Value::is_null) {
+            return Err(required());
+        }
         let request: FreezeRequest = strict(params)?;
         length("move_id", &request.move_id, 128)?;
         let reference = binding.session_ref()?;
         self.check_left(&reference, FREEZE)?;
         let asked = Asked::new(&reference, FREEZE, &request.request_key, &request)?;
         if let Some(answer) = self.replay(&asked)? {
-            return Ok(answer);
+            // A setup from before sealed history was required may still have a cached
+            // answer for a copy. The coordinator must cancel that move, not resume it.
+            return if answer["sealed"].is_object() {
+                Ok(answer)
+            } else {
+                Err(required())
+            };
         }
         let outcome = self
             .freeze_move(binding, &reference, &request, &asked)
@@ -455,6 +460,8 @@ impl Runner {
         match &outcome {
             // The coordinator asks again under the same key until the session is idle.
             Ok(answer) if !answer.idle => {}
+            // The archive can become readable again without a new move or request key.
+            Err(refusal) if refusal.code == errors::SEALED_HISTORY_UNAVAILABLE => {}
             _ => {
                 return self.conclude(
                     &asked,
@@ -530,33 +537,21 @@ impl Runner {
         asked: &Asked,
     ) -> Result<FreezeAnswer, Refusal> {
         self.move_root()?;
+        let sealed = request.sealed.as_ref().ok_or_else(required)?;
         let session = self.movable(binding, reference)?;
         let packaged = leaves_in_package(&session.harness);
-        let known = match session.harness.as_str() {
-            OPENCODE2 | CLAUDE_CODE => true,
-            _ => packaged && request.sealed.is_some(),
-        };
-        if !known {
+        if !matches!(session.harness.as_str(), OPENCODE2 | CLAUDE_CODE) && !packaged {
             return Err(unsupported(&session.harness));
         }
-        let depends = self.depends_on_sealed(reference)?;
-        match &request.sealed {
-            None if depends => return Err(required()),
-            None => {}
-            Some(sealed) => {
-                // It can be another runner's harness. The export then names its reader.
-                let to = &sealed.to.harness;
-                if !valid_harness_name(to) || *to == session.harness {
-                    return Err(unsupported(to));
-                }
-            }
+        // It can be another runner's harness. The export then names its reader.
+        let to = &sealed.to.harness;
+        if !valid_harness_name(to) || *to == session.harness {
+            return Err(unsupported(to));
         }
         // Also while the move holds the session: the summary may be made after a first freeze.
-        if request.sealed.is_some() {
-            self.catch_up_with_provider(reference, &session, &request.move_id)
-                .await?;
-        }
-        if !self.held_by_move(reference, &request.move_id)? && request.sealed.is_some() {
+        self.catch_up_with_provider(reference, &session, &request.move_id)
+            .await?;
+        if !self.held_by_move(reference, &request.move_id)? {
             match self.sealed_for_move(reference).await? {
                 ForMove::Behind { done, total } => {
                     let mut answer = FreezeAnswer::new(false, self.queued(reference, &session)?);
@@ -564,8 +559,8 @@ impl Runner {
                     return Ok(answer);
                 }
                 ForMove::LowSpace { free } => return Err(not_enough_space(free)),
-                ForMove::Unable(_) if !depends => self.check_copy_space()?,
-                _ => {}
+                ForMove::Unable(reason) => return Err(cannot_seal(reason)),
+                ForMove::Nothing | ForMove::Sealed(_) => {}
             }
         }
         let blocker = self
@@ -590,38 +585,37 @@ impl Runner {
         if blocker.is_some() {
             return self.not_idle(reference, &session);
         }
-        let sealed = match &request.sealed {
-            None => None,
-            Some(sealed) => match self.sealed_for_move(reference).await? {
-                // The last turn moved the border on.
-                ForMove::Behind { .. } => return self.not_idle(reference, &session),
-                ForMove::LowSpace { free } => return Err(not_enough_space(free)),
-                ForMove::Unable(reason) if depends => return Err(cannot_seal(reason)),
-                ForMove::Unable(_) => {
-                    self.check_copy_space()?;
-                    None
+        let parts = match self.sealed_for_move(reference).await? {
+            // The last turn moved the border on.
+            ForMove::Behind { .. } => return self.not_idle(reference, &session),
+            ForMove::LowSpace { free } => return Err(not_enough_space(free)),
+            ForMove::Unable(reason) => {
+                // The chat may have become unsealable after we took its hold. Undo only
+                // this move and let messages through again before reporting the refusal.
+                let _source = self.send_gate(reference).await;
+                let found = self
+                    .store
+                    .read(reference, |tx| sealed_moves::at_source(tx.tx, reference))?;
+                if let Some(found) = found.filter(|found| found.move_id == request.move_id) {
+                    self.undo_move(&found, true).await?;
                 }
-                ForMove::Nothing => Some((Vec::new(), sealed.input_limit)),
-                ForMove::Sealed(border) => {
-                    Some((self.parts_through(reference, &border)?, sealed.input_limit))
-                }
-            },
-        };
-        let sealed = match sealed {
-            None => None,
-            Some((parts, limit)) => {
-                let size = self.last_request_size(reference).await?;
-                let fits = size.zip(limit).is_some_and(|(size, limit)| size <= limit);
-                let mut answer = FreezeSealedAnswer::new(parts, fits);
-                if let Some(tokens) = size {
-                    answer = answer.with_size(tokens);
-                }
-                let formats = self.sealed_formats(reference).await.ok_or_else(|| {
-                    Refusal::transient("the chat's sealed messages can't be read right now")
-                })?;
-                Some(answer.with_formats(formats))
+                return Err(cannot_seal(reason));
             }
+            ForMove::Nothing => Vec::new(),
+            ForMove::Sealed(border) => self.parts_through(reference, &border)?,
         };
+        let size = self.last_request_size(reference).await?;
+        let fits = size
+            .zip(sealed.input_limit)
+            .is_some_and(|(size, limit)| size <= limit);
+        let mut sealed_answer = FreezeSealedAnswer::new(parts, fits);
+        if let Some(tokens) = size {
+            sealed_answer = sealed_answer.with_size(tokens);
+        }
+        let formats = self.sealed_formats(reference).await.ok_or_else(|| {
+            Refusal::transient("the chat's sealed messages can't be read right now")
+        })?;
+        let sealed = Some(sealed_answer.with_formats(formats));
         let mut answer = FreezeAnswer::new(true, 0);
         answer.through = self.newest(reference).await?;
         answer.sealed.clone_from(&sealed);
@@ -670,15 +664,6 @@ impl Runner {
             Some(false) => self.not_idle(reference, &session),
             None => Err(moving()),
         }
-    }
-
-    fn check_copy_space(&self) -> Result<(), Refusal> {
-        if let Some(files) = self.closed_files() {
-            if let Some(free) = files.lacks_space(true).map_err(unavailable)? {
-                return Err(not_enough_space(free));
-            }
-        }
-        Ok(())
     }
 
     fn not_idle(&self, reference: &str, session: &SessionRecord) -> Result<FreezeAnswer, Refusal> {
@@ -1014,7 +999,7 @@ impl Runner {
         request: &ExportRequest,
     ) -> Result<package::ListTold, Refusal> {
         let told = package::ListTold {
-            tag_floor: self.move_floor(reference, session, Some(border))?,
+            tag_floor: self.move_floor(reference, session, border)?,
             compaction: self.told_compaction(reference, session)?,
         };
         let cuts = told
@@ -1271,23 +1256,21 @@ impl Runner {
         });
         let staged = self
             .translate_from(
-                Translate {
-                    session_ref: found.source,
-                    to: request.to.clone(),
-                    model: super::move_in::Model {
+                &found.source,
+                &through.mid,
+                (
+                    direction,
+                    name,
+                    &super::move_in::Model {
                         provider: request.model.provider.clone(),
                         model: request.model.model.clone(),
                     },
-                    session_name: Some(name.clone()),
-                    through_mid: Some(through.mid),
-                    dry_run: false,
-                    border: Some(border::after_parts(&sealed.parts)),
-                },
-                true,
-                Some(&super::Import {
+                ),
+                &border::after_parts(&sealed.parts),
+                &super::Import {
                     list,
                     package: entries,
-                }),
+                },
             )
             .await?;
         staged_list(staged)
@@ -1613,7 +1596,7 @@ mod tests {
 
     #[test]
     fn the_calls_without_a_move_id_are_not_new() {
-        for method in [FREEZE, ABORT, super::super::TRANSLATE, "session.send"] {
+        for method in [FREEZE, ABORT, "session.send"] {
             let body = json!({"method": method, "params": {}}).to_string();
             assert_eq!(operation(body.as_bytes()), None, "{method}");
         }

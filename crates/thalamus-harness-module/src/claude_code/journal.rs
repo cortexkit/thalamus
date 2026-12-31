@@ -3353,11 +3353,6 @@ impl Journal {
         Ok(format!("{{{}}}", out.join(",")).into_bytes())
     }
 
-    #[cfg(test)]
-    pub(crate) fn marker_body_reads(&self) -> u64 {
-        self.wire_reads.load(std::sync::atomic::Ordering::Relaxed) as u64
-    }
-
     /// The line at `span`, as the file holds it.
     fn read_text(file: &mut File, span: Span) -> Result<String, JournalError> {
         file.seek(SeekFrom::Start(span.offset))

@@ -2990,6 +2990,23 @@ impl Runner {
         run_id: Option<&str>,
         options: ReadOptions,
     ) -> Result<Beside, Refusal> {
+        if options.display_facts {
+            if let Some(moved) = self
+                .store
+                .snapshot(session_ref, |tx| tx.moved_beside(mid))?
+            {
+                let mut facts = Beside::default();
+                for time in moved::tool_times(&moved, moved.facts.tool_times.clone()) {
+                    if let Some(reason) = time.reason {
+                        facts
+                            .cut_calls
+                            .insert(time.time.tool_call_id.clone(), reason);
+                    }
+                    facts.tool_times.push(time.time);
+                }
+                return Ok(facts);
+            }
+        }
         let mut beside = self.own_beside(
             session_ref,
             session,

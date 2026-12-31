@@ -3520,6 +3520,10 @@ async fn synthetic_rows_are_not_steps_or_final_replies_and_only_api_errors_set_e
         let read = rig
             .call("session.read", json!({"from_ordinal":1,"limit":50}))
             .await;
+        // Apps show an error that Claude Code reports, but not its filler for an answer.
+        let shown = rig.call("session.history", json!({"form":"display"})).await;
+        let shown = shown["messages"].as_array().unwrap().len();
+        assert_eq!(shown, if api_error { 2 } else { 1 });
         let run_id = read["messages"][1]["run"]["run_id"].as_str().unwrap();
         let lineage = rig
             .runner

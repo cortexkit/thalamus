@@ -1,7 +1,7 @@
 use super::{
     invalid, source_ref, state, unavailable, waiting::Waiting, Body, Files, Intent, Phase, Ready,
     Refusal, Runner, SessionRecord, Value, ABORT, CLAUDE_CODE, FREEZE, INSTALL_VIEW, LIST_PAGE,
-    OPENCODE2, RESET_DESTINATION, TRANSLATE,
+    OPENCODE2, RESET_DESTINATION,
 };
 use crate::{
     moved_view,
@@ -53,7 +53,7 @@ pub fn admit(
             "provider_mismatch",
         ));
     }
-    if matches!(method, TRANSLATE | ABORT | RESET_DESTINATION) {
+    if matches!(method, ABORT | RESET_DESTINATION) {
         return crate::agent_streams::admit_operator(method, principal, scoped)
             .map(|()| Route::Operator)
             .map_err(|(code, message)| Refusal::new(code, &message, None));
@@ -122,7 +122,7 @@ pub async fn serve_route(runner: &Runner, route: Route, bytes: &[u8]) -> Result<
         }
     };
     let reference = binding.session_ref()?;
-    let Body { method, mut params } = serde_json::from_slice(bytes).map_err(invalid)?;
+    let Body { method, params } = serde_json::from_slice(bytes).map_err(invalid)?;
     runner.check_held_elsewhere(&reference, &method)?;
     if let Some(answer) = super::calls::with_move_id(runner, &binding, &method, &params).await {
         return answer;
@@ -137,34 +137,13 @@ pub async fn serve_route(runner: &Runner, route: Route, bytes: &[u8]) -> Result<
     }
     runner.check_left(&reference, &method)?;
     match method.as_str() {
-        FREEZE | ABORT => {
+        FREEZE => Err(super::border::required()),
+        ABORT => {
             let _: Empty = serde_json::from_value(params).map_err(invalid)?;
-            if method == FREEZE {
-                runner.freeze_harness_source(&reference, &binding).await
-            } else {
-                runner
-                    .abort_translation(super::Abort {
-                        session_ref: reference,
-                    })
-                    .await
-            }
-        }
-        TRANSLATE => {
-            let params = params
-                .as_object_mut()
-                .ok_or_else(|| Refusal::invalid("params"))?;
-            if params.contains_key("session_ref") || params.contains_key("dry_run") {
-                return Err(invalid(
-                    "session_ref and dry_run are not accepted on the old chat's route",
-                ));
-            }
-            params.insert("session_ref".into(), json!(reference));
             runner
-                .translate_for(
-                    serde_json::from_value(Value::Object(std::mem::take(params)))
-                        .map_err(invalid)?,
-                    true,
-                )
+                .abort_translation(super::Abort {
+                    session_ref: reference,
+                })
                 .await
         }
         LIST_PAGE => {
@@ -186,14 +165,6 @@ pub async fn serve_route(runner: &Runner, route: Route, bytes: &[u8]) -> Result<
         }
         _ => Err(invalid("unknown harness_move method")),
     }
-}
-
-fn freeze_reply(blocker: Option<Value>) -> Value {
-    let mut answer = json!({"frozen": true, "busy": blocker.is_some()});
-    if let Some(blocker) = blocker {
-        answer["blocker"] = blocker;
-    }
-    answer
 }
 
 /// A status notice can ride only a future tool result. Once intake closes on
@@ -311,14 +282,16 @@ fn withdraw_unused_status(
 }
 
 impl Runner {
-    async fn freeze_harness_source(
-        &self,
-        reference: &str,
-        binding: &Binding,
-    ) -> Result<Value, Refusal> {
-        self.hold_harness_source(reference, binding, Waiting::Holds, false, |_, _, _| Ok(()))
-            .await
-            .map(freeze_reply)
+    #[cfg(any(test, feature = "test-seams"))]
+    pub async fn test_hold_move_source(&self, binding: &Binding) -> Result<Option<Value>, Refusal> {
+        self.hold_harness_source(
+            &binding.session_ref()?,
+            binding,
+            Waiting::Holds,
+            false,
+            |_, _, _| Ok(()),
+        )
+        .await
     }
 
     /// Close the source to new messages, and answer what still keeps it from being idle.
@@ -534,6 +507,8 @@ impl Runner {
         .map_err(unavailable)?
     }
 
+    /// Finish switches begun by version 0.1.6 or older; remove this route once no supported
+    /// version makes those switches.
     async fn install_harness_move_view(
         &self,
         reference: &str,

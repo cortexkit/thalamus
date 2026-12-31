@@ -1,9 +1,8 @@
 //! Durable switch state on the existing agent-move cut and reply tables.
 
-use super::{
-    Direction, Files, Translate, Value, ANTIGRAVITY, CLAUDE_CODE, FREEZE, INSTALL_VIEW, OPENCODE2,
-    PI, TRANSLATE,
-};
+#[cfg(any(test, feature = "test-seams"))]
+use super::Files;
+use super::{Direction, Value, ANTIGRAVITY, CLAUDE_CODE, FREEZE, INSTALL_VIEW, OPENCODE2, PI};
 use crate::runner::store::sealed_moves;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -11,7 +10,8 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
-// Older builds look up only forward moves and assume their output is a Claude Code journal.
+// These on-disk keys identify both old copies and sealed imports through upgrades and rollbacks.
+const FORWARD: &str = "harness_move.translate";
 const REVERSE: &str = "harness_move.translate.opencode2";
 // Builds before Antigravity moves don't look up these; abort an open one before rolling back.
 const TO_ANTIGRAVITY: &str = "harness_move.translate.antigravity";
@@ -22,7 +22,7 @@ pub fn owns_cut(tx: &Connection, cut_id: &str) -> rusqlite::Result<bool> {
     tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM runner_move_reply WHERE cut_id=?1 AND op IN (?2,?3,?4,?5,?6))
              OR EXISTS(SELECT 1 FROM harness_runner_sealed_move WHERE cut_id=?1)",
-        params![cut_id, TRANSLATE, REVERSE, FREEZE, TO_ANTIGRAVITY, TO_PI],
+        params![cut_id, FORWARD, REVERSE, FREEZE, TO_ANTIGRAVITY, TO_PI],
         |row| row.get(0),
     )
 }
@@ -48,8 +48,8 @@ pub(super) fn hold(
     refs: &cortexkit_role_agent_data::refs::Refs,
     source: &str,
 ) -> rusqlite::Result<()> {
-    // The full write fence would prevent an accepted turn from finishing. Record
-    // only intake closure until translate can take an idle cut.
+    // The full write fence would prevent an accepted turn from finishing. Close only
+    // intake here so an already accepted message can finish before the move proceeds.
     tx.execute(
         "INSERT INTO runner_move_cut VALUES (?1,?2,'none')",
         params![cut, encode(refs)?],
@@ -78,7 +78,7 @@ pub(super) fn has_staging(tx: &Connection, id: Uuid) -> rusqlite::Result<bool> {
         "SELECT reply FROM runner_move_reply WHERE cut_id=?1 AND op IN (?2,?3,?4,?5)",
         params![
             id.simple().to_string(),
-            TRANSLATE,
+            FORWARD,
             REVERSE,
             TO_ANTIGRAVITY,
             TO_PI
@@ -211,14 +211,6 @@ impl Intent {
         self.session_name.clone().unwrap_or_else(|| self.native())
     }
 
-    pub(super) fn name_mismatch(&self, requested: Option<&str>) -> Option<super::Refusal> {
-        requested
-            .filter(|name| *name != self.route_name())
-            .map(|_| {
-                super::invalid_session_name("retry the translation with the recorded session_name")
-            })
-    }
-
     fn op(&self) -> &'static str {
         op(self.direction())
     }
@@ -231,6 +223,7 @@ impl Intent {
         self.setup.check(plan, launch)
     }
 
+    #[cfg(any(test, feature = "test-seams"))]
     pub fn answer(&self, files: &Files) -> Value {
         let mut answer = json!({"session_ref_new": self.destination, "session_id_new": self.route_name(), "move_list": files.list});
         if self.direction() == Direction::ToClaude {
@@ -244,7 +237,7 @@ impl Intent {
 /// The name a move in this direction is recorded under.
 fn op(direction: Direction) -> &'static str {
     match direction {
-        Direction::ToClaude => TRANSLATE,
+        Direction::ToClaude => FORWARD,
         Direction::ToOpenCode => REVERSE,
         Direction::ToAntigravity => TO_ANTIGRAVITY,
         Direction::ToPi => TO_PI,
@@ -308,7 +301,7 @@ pub fn at_source(
     tx.query_row(
         "SELECT r.reply FROM runner_move_freeze f JOIN runner_move_reply r USING(cut_id)
          WHERE f.session_ref=?1 AND r.op IN (?2,?3,?4,?5)",
-        params![source, TRANSLATE, REVERSE, TO_ANTIGRAVITY, TO_PI],
+        params![source, FORWARD, REVERSE, TO_ANTIGRAVITY, TO_PI],
         |row| {
             let data: Recorded = decode(row)?;
             Ok((data.intent, data.phase, data.ready))
@@ -495,7 +488,19 @@ pub fn seed_with_floor(
     .map(Option::flatten)
 }
 
-pub fn begin(tx: &Connection, intent: &Intent, request: &Translate) -> rusqlite::Result<()> {
+/// Keep the same field names and order as older builds, which compare the stored request
+/// to the serialized retry as text. The border is already recorded in `Intent`.
+#[derive(Serialize)]
+pub(super) struct ImportKey<'a> {
+    pub session_ref: &'a str,
+    pub to: &'a str,
+    pub model: &'a super::move_in::Model,
+    pub session_name: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub through_mid: Option<&'a str>,
+}
+
+pub fn begin(tx: &Connection, intent: &Intent, request: &impl Serialize) -> rusqlite::Result<()> {
     tx.execute(
         "INSERT INTO runner_move_reply(cut_id,op,request,reply) VALUES (?1,?2,?3,?4)",
         params![
@@ -515,7 +520,7 @@ pub fn begin(tx: &Connection, intent: &Intent, request: &Translate) -> rusqlite:
 pub(super) fn same_request(
     tx: &Connection,
     intent: &Intent,
-    request: &Translate,
+    request: &ImportKey<'_>,
 ) -> rusqlite::Result<bool> {
     tx.query_row(
         "SELECT request=?3 FROM runner_move_reply WHERE cut_id=?1 AND op=?2",
@@ -537,7 +542,7 @@ pub(super) fn at_destination(tx: &Connection, reference: &str) -> rusqlite::Resu
     tx.query_row(
         "SELECT reply, json_extract(request,'$.session_ref') FROM runner_move_reply
          WHERE op IN (?1,?2,?3,?4) AND json_extract(reply,'$.intent.destination')=?5",
-        params![TRANSLATE, REVERSE, TO_ANTIGRAVITY, TO_PI, reference],
+        params![FORWARD, REVERSE, TO_ANTIGRAVITY, TO_PI, reference],
         |row| {
             let data: Recorded = decode(row)?;
             Ok(Staged {
@@ -561,7 +566,7 @@ pub(super) fn started_from_elsewhere(
              AND json_type(reply,'$.intent.elsewhere')='object'",
         )?
         .query_map(
-            params![TRANSLATE, REVERSE, TO_ANTIGRAVITY, TO_PI],
+            params![FORWARD, REVERSE, TO_ANTIGRAVITY, TO_PI],
             decode::<Recorded>,
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;

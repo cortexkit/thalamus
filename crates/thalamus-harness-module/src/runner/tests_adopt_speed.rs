@@ -1426,8 +1426,6 @@ async fn deleting_a_chat_ends_its_background_history_intake() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn freezing_a_chat_ends_its_background_history_intake() {
-    use crate::runner::harness_move::{app, FREEZE};
-
     let rig = Rig::new();
     rig.runner.set_harness_move_root(rig._dir.path().to_owned());
     let mut binding = owner();
@@ -1454,15 +1452,17 @@ async fn freezing_a_chat_ends_its_background_history_intake() {
     .await;
     assert_eq!(rig.host.active_reads.load(Ordering::SeqCst), 1);
 
-    let request = json!({"method": FREEZE, "params": {}}).to_string();
-    let route = app::Route::Session(Box::new(binding.clone()));
     let frozen = within(
         "freeze",
-        Box::pin(app::serve_route(&rig.runner, route, request.as_bytes())),
+        Box::pin(rig.runner.test_hold_move_source(&binding)),
     )
     .await
     .unwrap();
-    assert_eq!(frozen["frozen"], true, "{frozen}");
+    assert_eq!(frozen, None);
+    assert!(rig
+        .runner
+        .check_move_intake(&binding.session_ref().unwrap())
+        .is_err());
     within("the unfinished intake to drop", async {
         while rig.host.active_reads.load(Ordering::SeqCst) != 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;

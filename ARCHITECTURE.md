@@ -88,8 +88,8 @@ wiring are in `crates/thalamus-harness-module/`. `src/` paths below are in one o
   it. The host answers what those rows mean (`src/agent_streams/journal.rs`).
   `agent_streams.restore` remains the operator-only operation for rebuilding missing
   harness data. See [agent moves](docs/module-surface.md#agent-moves). Separately,
-  `harness_move` (`src/runner/harness_move/`) switches an idle OpenCode 2 or Claude Code
-  head to another harness on the same computer.
+  a chat can switch harnesses on the same computer. The source freezes, closed messages
+  stay in sealed history, and the destination imports only the messages still in use.
 - **Compaction** (`src/neutral/`, `src/runner/compaction.rs`): the runner's side of the
   compaction contract.
 - **Tool lane** (`src/head_tools.rs`, `src/native_tools.rs`): runs plan tool calls

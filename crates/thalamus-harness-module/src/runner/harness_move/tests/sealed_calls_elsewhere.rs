@@ -1124,7 +1124,7 @@ async fn a_session_is_left_for_another_runner_only_after_its_export() {
         .clock
         .fetch_add(25 * 60 * 60 * 1_000, Ordering::SeqCst);
     rig.runner = world.runner();
-    rig.runner.expire_harness_move_previews();
+    rig.runner.expire_harness_move_packages();
     assert!(find(&world.root(), "package.jsonl").is_empty());
     // A chat in which a tool call still runs isn't left: its result would be lost.
     let live = |sql: &str| {

@@ -355,10 +355,7 @@ async fn harness_move_publishes_opencode_counts_to_claude_code_results_and_abort
     request.through_mid = Some("msg_done".into());
     let root = f._dir.path();
     f.runner.set_harness_move_root(root.to_path_buf());
-    let (head, intent, _, _) = f
-        .runner
-        .freeze_translation(Direction::ToClaude, &request)
-        .unwrap();
+    let (head, intent, _, _) = record_sealed(&f.runner, Direction::ToClaude, &request).unwrap();
     let files = Files::new(root, &intent, hosts());
     let ready = f
         .runner
@@ -386,21 +383,29 @@ async fn harness_move_publishes_opencode_counts_to_claude_code_results_and_abort
         .unwrap();
     let list: Value = serde_json::from_slice(&std::fs::read(&files.staged_list).unwrap()).unwrap();
     let messages = list["messages"].as_array().unwrap();
-    let moved = |source: &str| -> String {
-        let at = messages
+    let at = |source: &str| {
+        messages
             .iter()
-            .position(|row| row["source_mid"] == source)
-            .unwrap();
-        messages[at]["mid"].as_str().unwrap().to_owned()
+            .position(|row| {
+                row["source"]
+                    .as_array()
+                    .is_some_and(|origins| origins.iter().any(|entry| entry["mid"] == source))
+                    && row["entry"]["role"] == "assistant"
+            })
+            .unwrap()
+    };
+    let moved = |source: &str| {
+        messages[at(source)]["entry"]["mid"]
+            .as_str()
+            .unwrap()
+            .to_owned()
     };
     // Each answer's results entry is the added entry right after it.
     let results_of = |source: &str| -> String {
-        let at = messages
-            .iter()
-            .position(|row| row["source_mid"] == source)
-            .unwrap();
-        assert_eq!(messages[at + 1]["added"], true, "{list}");
-        messages[at + 1]["mid"].as_str().unwrap().to_owned()
+        let next = &messages[at(source) + 1];
+        assert_eq!(next["entry"]["role"], "user", "{list}");
+        assert_eq!(next["entry"]["parts"], json!([]), "{list}");
+        next["entry"]["mid"].as_str().unwrap().to_owned()
     };
     let (tools, later) = (moved("msg_tools"), moved("msg_later"));
     let (tools_results, later_results) = (results_of("msg_tools"), results_of("msg_later"));

@@ -691,7 +691,7 @@ impl Runner {
         for row in rows.finish() {
             destination.row(row)?;
         }
-        let translated = super::whole(destination.finish(None)?)?;
+        let translated = super::whole(destination.finish()?)?;
         let complete = chat.head.is_none()
             && rows.closed_exchange
             && translated.tail_has_tools

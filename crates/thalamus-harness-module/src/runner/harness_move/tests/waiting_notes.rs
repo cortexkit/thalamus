@@ -296,10 +296,13 @@ async fn a_message_that_can_start_a_turn_holds_the_chat() {
     turn(&world, &rig, false);
     let answer = ask(&rig, "freeze").await;
     assert_eq!(answer, json!({"idle": false, "queued": 1}));
-    let old = call(&rig.runner, &owner_of(&rig), FREEZE, json!({}))
+    let blocker = rig
+        .runner
+        .test_hold_move_source(&owner_of(&rig))
         .await
+        .unwrap()
         .unwrap();
-    assert_eq!(old["blocker"]["code"], "send_queued");
+    assert_eq!(blocker["code"], "send_queued");
 }
 
 /// A note that was given to the harness's plugin, or whose outcome is awaited, holds the chat,
@@ -375,25 +378,16 @@ async fn a_note_that_the_harness_may_have_holds_the_chat() {
 }
 
 #[tokio::test]
-async fn a_freeze_without_a_move_id_still_waits_for_a_note() {
+async fn a_freeze_without_sealed_history_refuses_without_holding_a_note() {
     let (_world, rig) = at_rest().await;
     note(&rig, "note").await;
     let owner = owner_of(&rig);
-    let busy = json!({"frozen": true, "busy": true, "blocker": {
-        "code": "send_queued", "text": "a send is waiting to be delivered"}});
-    let ask_old = async || call(&rig.runner, &owner, FREEZE, json!({})).await.unwrap();
-    assert_eq!(ask_old().await, busy);
-    let translate = json!({"to": CLAUDE_CODE, "model": model(CLAUDE_CODE),
-        "session_name": "chat-old", "through_mid": mids(&rig).last().unwrap()});
-    let refused = call(&rig.runner, &owner, TRANSLATE, translate)
-        .await
-        .unwrap_err();
-    assert_eq!(refused.code, "session_busy");
-    call(&rig.runner, &owner, ABORT, json!({})).await.unwrap();
-
-    // Also while a move that does let the note stay holds the chat.
+    for params in [json!({}), json!({"move_id":"old", "request_key":"old"})] {
+        let refused = call(&rig.runner, &owner, FREEZE, params).await.unwrap_err();
+        assert_eq!(refused.code, "sealed_history_required");
+        rig.runner.check_move_intake(&rig.key).unwrap();
+    }
     assert_eq!(ask(&rig, "freeze").await["idle"], true);
-    assert_eq!(ask_old().await, busy);
 }
 
 #[tokio::test]

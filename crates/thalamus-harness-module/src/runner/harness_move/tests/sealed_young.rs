@@ -423,6 +423,56 @@ async fn a_young_chat_is_staged_on_every_other_harness() {
     }
 }
 
+#[tokio::test]
+async fn sealed_packages_carry_turn_end_stamps_only_when_enabled() {
+    for stamps in [false, true] {
+        let (world, mut rig) = young(Shape::Opencode2, false).await;
+        let mid = &mids(&rig)[1];
+        rig.runner.set_turn_end_stamps(stamps);
+        rig.runner.store.write(&rig.key, |tx| {
+            // The rig indexes a transcript without roles. A stored stamp belongs to a reply.
+            tx.tx.execute("UPDATE harness_runner_entry SET role='assistant' WHERE session_ref=?1 AND mid=?2", rusqlite::params![rig.key, mid])?;
+            tx.tx.execute("INSERT INTO harness_runner_imported_display VALUES (?1,'turn_end_word',?2,'null')", rusqlite::params![rig.key, mid])?;
+            Ok(())
+        }).unwrap();
+        // Move through another runner so the import reads the exported bytes instead of the
+        // local transcript. The exported package is where the feature gate applies.
+        let (_, package) = go_there(&world, &mut rig, "one").await;
+        let request = serve_theirs(&world, theirs(&package, |_| {}), "two", CLAUDE_CODE);
+        let route = import_route(&rig, "two", CLAUDE_CODE);
+        let imported = call(&rig.runner, &route, IMPORT, request).await.unwrap();
+        let reference = imported["session_ref_new"].as_str().unwrap();
+        let stored: Vec<u8> = rig
+            .runner
+            .store
+            .read(reference, |tx| {
+                tx.tx.query_row(
+                    "SELECT snapshot FROM harness_runner_pending_import WHERE session_ref=?1",
+                    [reference],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        let value: Value = serde_json::from_slice(&stored).unwrap();
+        let messages = &value["tables"]["harness_runner_moved_message"];
+        let beside = messages["columns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|column| column == "beside")
+            .unwrap();
+        let words: Vec<Value> = messages["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|row| row[beside].as_str())
+            .map(|facts| serde_json::from_str::<Value>(facts).unwrap())
+            .filter_map(|facts| facts.get("turn_end_word").cloned())
+            .collect();
+        assert_eq!(words, if stamps { vec![Value::Null] } else { vec![] });
+    }
+}
+
 /// A view that cuts before any message can stay behind leaves the chat without a border, and
 /// so does a chat whose parts are known but whose border isn't. Neither may move as if nothing
 /// had been closed.
@@ -433,11 +483,21 @@ async fn only_a_chat_that_never_closed_anything_has_an_empty_list() {
     let rows = mids(&rig).len();
     rig.hand_over(rows - 1).await;
     rig.step(&system, &tools).await;
-    let frozen = freeze(&rig.runner, &owner_of(&rig), "one", CLAUDE_CODE)
+    let owner = owner_of(&rig);
+    let refused = freeze(&rig.runner, &owner, "one", CLAUDE_CODE)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "sealed_history_unavailable");
+    assert_eq!(refused.detail, Some(json!({"reason":"unsupported"})));
+    rig.runner.check_move_intake(&rig.key).unwrap();
+
+    rig.hand_over(per_turn(Shape::Opencode2)).await;
+    rig.step(&system, &tools).await;
+    let frozen = freeze(&rig.runner, &owner, "one", CLAUDE_CODE)
         .await
         .unwrap();
     assert_eq!(frozen["idle"], true);
-    assert!(frozen.get("sealed").is_none(), "{frozen}");
+    assert!(!sealed_parts(&frozen).is_empty());
 
     let (sealed, source) = usual(Shape::Opencode2).await;
     let frozen = freeze(&source.runner, &owner_of(&source), "one", CLAUDE_CODE)

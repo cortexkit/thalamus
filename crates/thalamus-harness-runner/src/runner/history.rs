@@ -1210,12 +1210,18 @@ impl Runner {
             for message in messages {
                 let submit_abort =
                     display && store::entry_codec::pi_delivery::empty_abort(&message["message"]);
+                let filler = display
+                    && session.harness == super::host::CLAUDE_CODE
+                    && store::entry_codec::anthropic::filler_answer(&message["message"]);
                 let message: ReadMessage = serde_json::from_value(message)
                     .map_err(|_| Refusal::transient("history entry unavailable"))?;
                 if message.ordinal >= to {
                     return Ok((out, blocked));
                 }
                 next = message.ordinal + 1;
+                if filler {
+                    continue;
+                }
                 if submit_abort {
                     if let Some(run) = &message.run {
                         if self.store.snapshot(reference, |tx| {

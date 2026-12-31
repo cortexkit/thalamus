@@ -1,5 +1,4 @@
 use super::*;
-use crate::runner::harness_move::Translate;
 use crate::runner::host::OPENCODE2;
 use crate::runner::store::message_numbers::Stored;
 use crate::runner::Refusal;
@@ -21,7 +20,7 @@ struct ResetRig {
     f: Fixture,
     destination: Binding,
     reference: String,
-    request: Translate,
+    request: MoveFixture,
     plan: Value,
 }
 
@@ -90,7 +89,7 @@ impl ResetRig {
     }
 
     async fn translate(&self) -> Result<Value, Refusal> {
-        self.move_call(TRANSLATE, json!(self.request)).await
+        stage_sealed(&self.f.runner, Direction::ToClaude, &self.request).await
     }
 
     async fn reset(&self) -> Result<Value, Refusal> {
@@ -102,6 +101,22 @@ impl ResetRig {
     }
 
     async fn adopt(&self) {
+        if self.f.runner.test_staged_at(&self.reference).is_some() {
+            let path = moved_view_dir(self.f._dir.path())
+                .join(format!("{}.json", self.destination.identity.session));
+            let receipt: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            let method = "session.install_view";
+            let request = json!({"method":method, "params":{"view":receipt["view"]}}).to_string();
+            Box::pin(calls::serve(
+                &self.f.runner,
+                method,
+                self.destination.principal.as_ref(),
+                Some(&self.destination),
+                request.as_bytes(),
+            ))
+            .await
+            .unwrap();
+        }
         self.f
             .call(
                 &self.destination,
@@ -166,12 +181,12 @@ fn write_waiting_view(root: &Path, name: &str, list: &Value) -> PathBuf {
         .as_array()
         .unwrap()
         .iter()
-        .find(|row| row["entry"] == through)
+        .find(|row| row["entry"]["ordinal"] == through)
         .unwrap();
     write_waiting_view_through(
         root,
         name,
-        cut["mid"].as_str().unwrap(),
+        cut["entry"]["mid"].as_str().unwrap(),
         list["tag_floor"].as_u64().unwrap(),
     )
 }
@@ -295,9 +310,17 @@ async fn assert_move_window(
         receipt_list["tag_floor"] = json!(reply_floor);
         write_waiting_view(rig.f._dir.path(), name, &receipt_list);
     } else {
-        // This tail is only signed thinking. Cutting through it lets the summary
-        // install without asking Claude to retain thinking under a different prefix.
-        write_waiting_view_through(rig.f._dir.path(), name, tail, reply_floor);
+        // A sealed move cannot remove the last turn. Leave the unnumbered tail in use.
+        let dir = moved_view_dir(rig.f._dir.path());
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(format!("{name}.json")),
+            json!({
+                "view": View::seal(1, Vec::new()), "tag_checkpoint": reply_floor,
+            })
+            .to_string(),
+        )
+        .unwrap();
     }
     rig.adopt().await;
     let step = runner
@@ -313,10 +336,14 @@ async fn assert_move_window(
         .sessions
         .views(&rig.reference)
         .unwrap();
-    let base = views.base.as_ref().unwrap();
+    let base = views.base.as_ref();
     let session = runner.session(&rig.reference).unwrap().unwrap();
     let mut rows = runner
-        .host_rows(&rig.reference, &session, Some(&base.through))
+        .host_rows(
+            &rig.reference,
+            &session,
+            base.map(|base| base.through.as_str()),
+        )
         .await
         .unwrap()
         .unwrap();
@@ -327,7 +354,7 @@ async fn assert_move_window(
         Some(3000),
     )));
     let entries = runner
-        .map_rows(&rig.reference, &session, &rows, Some(base))
+        .map_rows(&rig.reference, &session, &rows, base)
         .await
         .unwrap();
     if let Some(tag) = kept_tag {
@@ -337,9 +364,17 @@ async fn assert_move_window(
     }
     let next = entries.last().unwrap();
     assert_eq!(next.mid, "first-after-move");
-    assert_eq!(next.parts[0].tag, Some(kept_tag.unwrap_or(checkpoint) + 1));
-    assert_eq!(base.checkpoint, checkpoint);
-    assert_eq!(views.moved.as_ref().unwrap().checkpoint, checkpoint);
+    assert_eq!(
+        next.parts[0].tag,
+        Some(source_floor + 1),
+        "sealed moves never reuse a number"
+    );
+    assert_eq!(views.move_in_tag_floor, Some(source_floor));
+    if kept_tag.is_some() {
+        assert_eq!(base.unwrap().checkpoint, checkpoint);
+    } else {
+        assert!(base.is_none());
+    }
 }
 
 #[tokio::test]
@@ -376,7 +411,10 @@ async fn harness_move_reset_reopens_an_aborted_destination_and_installs_its_firs
             .reason,
         "compaction_unavailable"
     );
-    assert_eq!(rig.translate().await.unwrap_err().code, "held");
+    assert_eq!(
+        rig.translate().await.unwrap_err().code,
+        "harness_move_destination_not_fresh"
+    );
 
     let route = admit(
         RESET_DESTINATION,
@@ -478,7 +516,8 @@ async fn harness_move_reset_reopens_an_aborted_destination_and_installs_its_firs
     assert_eq!(step.view_version, Some(1));
     assert!(step.managed);
     assert!(json!(step.plan).to_string().contains("translated summary"));
-    assert!(!view.exists());
+    // The sealed import uses its own installed receipt; the old waiting file was not consumed.
+    assert_eq!(fs::read(view).unwrap(), waiting);
     assert_eq!(
         rig.reset().await.unwrap_err().detail.unwrap()["condition"],
         "translation_not_consumed"
@@ -720,5 +759,8 @@ async fn harness_move_reset_refuses_unproven_or_used_destinations() {
     assert_condition(rig.reset().await, "no_forwarded_request").await;
     assert!(folder.join("keep").exists());
     assert!(runner.session(&rig.reference).unwrap().is_some());
-    assert_eq!(rig.translate().await.unwrap_err().code, "held");
+    assert_eq!(
+        rig.translate().await.unwrap_err().code,
+        "harness_move_destination_not_fresh"
+    );
 }

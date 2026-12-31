@@ -171,17 +171,9 @@ fn operator_confirmation_never_declares_installs_and_removals_as_routine() {
     let advertised = json!(manifest(None));
     assert_eq!(
         advertised["confirm_operations"],
-        json!([
-            "harness_move.translate",
-            "scenario.copy",
-            "harness.install",
-            "harness.remove"
-        ])
+        json!(["scenario.copy", "harness.install", "harness.remove"])
     );
-    assert_eq!(
-        advertised["routine_operations"],
-        json!(["harness_move.translate", "scenario.copy"])
-    );
+    assert_eq!(advertised["routine_operations"], json!(["scenario.copy"]));
 }
 
 /// Four different operations may wait for the person, each once. One more is refused at once
@@ -369,17 +361,43 @@ async fn prefrontal_session_bound_move_requests_never_ask_for_operator_confirmat
         daemon.reply(FrameType::Response).await,
         json!({"result":{"aborted":false}})
     );
-    daemon
-        .call(
-            "harness_move.translate",
-            json!({"to":"claude-code","model":{"provider":"anthropic","model":"test"}}),
-        )
-        .await;
-    assert_eq!(
-        daemon.reply(FrameType::Error).await["message"],
-        "Claude Code moves require session_name"
-    );
     daemon.disconnect().await;
+}
+
+#[tokio::test]
+async fn retired_harness_move_translate_is_an_invalid_method_on_management_routes() {
+    let rig = stand_in::fixture();
+    let serving = Serving::Ready {
+        runner: rig.runner.clone(),
+        events: None,
+        restorer: None,
+        #[cfg(feature = "test-support")]
+        opencode2: None,
+    };
+    for (principal, session) in [
+        (stand_in::owner().principal.unwrap(), "s1"),
+        (Principal::Direct, ""),
+    ] {
+        let mut daemon = Daemon::connect(serving.clone(), principal, session).await;
+        let mut params = json!({"to":"claude-code", "session_name":"next",
+            "model":{"provider":"anthropic","model":"test"}, "through_mid":"last"});
+        if session.is_empty() {
+            params["session_ref"] = json!("opencode2:s1");
+        }
+        for body in [
+            json!({"method":"harness_move.translate", "params":params}),
+            json!({"method":"harness_move.translate"}),
+            json!({"method":"harness_move.translate", "params":42}),
+        ] {
+            daemon
+                .send(FrameType::Request, CHANNEL, EPOCH, CALL, body)
+                .await;
+            let refused = daemon.reply(FrameType::Error).await;
+            assert_eq!(refused["code"], "invalid_params", "{refused}");
+            assert_eq!(refused["detail"]["field"], "method", "{refused}");
+        }
+        daemon.disconnect().await;
+    }
 }
 
 #[tokio::test]
@@ -494,14 +512,6 @@ async fn operator_writes_require_confirmation_on_the_callers_route() {
             FrameType::Response,
             "/result/sessions/0/outcome",
             json!("applied"),
-        ),
-        (
-            "harness_move.translate",
-            json!({"session_ref":reference,"to":"claude-code","model":{"provider":"anthropic","model":"test"}}),
-            reference.as_str(),
-            FrameType::Error,
-            "/message",
-            json!("Claude Code moves require session_name"),
         ),
         (
             "harness_move.abort",
