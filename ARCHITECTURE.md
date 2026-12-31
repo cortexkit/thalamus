@@ -477,7 +477,9 @@ the [data model](docs/data-model.md) and [deploy and roll back](docs/deploy-and-
   installed hosts: the Pi attach endpoint, after registering every hosted Pi head an
   earlier instance left under its holder as recovering (its attach waits, `503 recovering`,
   until its holder is adopted), then OpenCode 2, whose server is adopted from its holder
-  when one was left, then Claude Code's MCP server and gateway. An OpenCode 2 server
+  when one was left, then Claude Code's MCP server and gateway. An OpenCode 2 server that
+  has to be started anew starts in the background: only its own chats wait for it, and they
+  take up none of the places for recovering chats meanwhile. An OpenCode 2 server
   found ended (a stop that ended the hosts, a crash, a lost holder) has its end recorded
   beside its holder record first (`holders/opencode2.ending` for heads or
   `holders/opencode2-workers.ending` for workers, since the next server's holder

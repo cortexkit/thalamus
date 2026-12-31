@@ -61,7 +61,7 @@ pub enum HeldExit {
 }
 
 /// Which sessions run on one held host.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HeldHost {
     /// All OpenCode 2 sessions, when disabling the harness rather than one server.
     Opencode2,

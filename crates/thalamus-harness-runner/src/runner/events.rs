@@ -118,6 +118,11 @@ pub struct Recovery {
     active: BTreeSet<String>,
     priority: std::collections::VecDeque<String>,
     retries: BTreeMap<String, RecoveryRetry>,
+    /// The hosts whose process is being started ([`Runner::host_starting`]).
+    starting: Vec<super::held_ends::HeldHost>,
+    /// The pending sessions that can't go on before one of those is there. They take up no
+    /// place of a pass meanwhile, so the sessions of every other host go ahead of them.
+    awaits_start: BTreeSet<String>,
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -337,6 +342,26 @@ impl Runner {
         }
         drop(state);
         self.recovery_changed.notify_waiters();
+    }
+
+    /// The process of `host` is being started, which can take many seconds. The recovery of its
+    /// sessions waits for [`Self::host_started`], and so does whoever asks for one of them.
+    pub fn host_starting(&self, host: super::held_ends::HeldHost) {
+        let mut state = self.recovery.lock().unwrap_or_else(|p| p.into_inner());
+        state.starting.push(host);
+    }
+
+    /// The start of `host` is over, also if it failed: its sessions are recovered now, and
+    /// each finds out for itself how its host is.
+    pub fn host_started(&self, host: &super::held_ends::HeldHost) {
+        let mut state = self.recovery.lock().unwrap_or_else(|p| p.into_inner());
+        state.starting.retain(|starting| starting != host);
+        // A session of another host that still starts puts itself back.
+        state.awaits_start.clear();
+        drop(state);
+        self.recovery_changed.notify_waiters();
+        self.recovery_priority.notify_one();
+        self.wake.notify_one();
     }
 
     /// A memory-only snapshot: health does no store or host I/O for recovery status.

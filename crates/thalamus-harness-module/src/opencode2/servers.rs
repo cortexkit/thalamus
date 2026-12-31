@@ -422,18 +422,28 @@ pub(super) async fn start(
         runner.expect_recovery();
     }
     let recorded = host.holder_record();
+    // Whether a process of an earlier instance can still be there. Only then is there one to
+    // adopt, or an end to find out about, before anybody else may act.
+    let may_run = !matches!(&recorded, Ok(record) if record.as_ref().is_none_or(|record| {
+        record::absence(record) == record::Absence::Gone
+    }));
     let start_fresh = match (host.role, live, recorded) {
-        (ServerRole::Heads, Ok(live), record) if live || !matches!(record, Ok(None)) => {
+        (ServerRole::Heads, Ok(_), _) if may_run => {
             reach_on_start(host).await;
             if host.config.drain_max_minutes == 0 && host.maybe_replace_drained().await {
                 let _ = host.start_server().await;
             }
             false
         }
-        (ServerRole::Heads, Ok(_), _) => {
-            // Routing needs the heads catalog to place the first session, but callers
-            // can read describe while a fresh server starts.
-            host.mark_known();
+        (ServerRole::Heads, Ok(live), record) => {
+            // A new server takes many seconds to start, and only the chats on it need it: they
+            // wait for it, and every other chat goes on. Routing needs the heads catalog to
+            // place the first session, but callers can read describe meanwhile.
+            if live || !matches!(record, Ok(None)) {
+                runner.host_starting(host.held_host());
+            } else {
+                host.mark_known();
+            }
             true
         }
         (_, Err(error), _) => {
@@ -451,9 +461,16 @@ pub(super) async fn start(
         }
     };
     let watch_host = Arc::downgrade(host);
+    let waiting = Arc::downgrade(runner);
     let watcher = Watcher(tokio::spawn(async move {
         if let Some(host) = watch_host.upgrade().filter(|_| start_fresh) {
+            let started = tokio::time::Instant::now();
+            // It also ends the runs of the server before, which the sessions wait for.
             reach_on_start(&host).await;
+            if let Some(runner) = waiting.upgrade() {
+                runner.host_started(&host.held_host());
+            }
+            crate::wire::log_startup_phase("opencode_server", started);
         }
         watch(watch_host).await;
     }));
