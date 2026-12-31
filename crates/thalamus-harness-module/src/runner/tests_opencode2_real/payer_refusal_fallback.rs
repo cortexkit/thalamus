@@ -35,7 +35,7 @@ async fn real_opencode2_content_refusal_keeps_the_security_subject() {
         "prompt":"Observe a provider refusal.", "send_id":"content-refusal", "model":model(),
         "plan":plan(&["prefrontal-core"]),
     })).await;
-    crate::tests::record_refusal("opencode2", &status);
+    crate::tests::record_refusal("opencode2", &rig.runner, &binding, &status).await;
     let error = &status["error"];
     assert_eq!(status["state"], "error", "{status}");
     assert_eq!(error["class"], "permanent", "{status}");
