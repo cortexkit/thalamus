@@ -507,7 +507,7 @@ impl Runner {
         .map_err(unavailable)?
     }
 
-    /// Finish switches begun by version 0.1.7 or older; remove this route once no supported
+    /// Finish switches begun by version 0.1.8 or older; remove this route once no supported
     /// version makes those switches.
     async fn install_harness_move_view(
         &self,

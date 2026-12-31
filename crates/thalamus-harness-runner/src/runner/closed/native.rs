@@ -1221,17 +1221,22 @@ fn result_blocks<'a>(harness: &str, row: &'a Value) -> Vec<(usize, &'a str, &'a 
             .filter(|(_, block)| block["type"] == "tool_result")
             .filter_map(|(at, block)| Some((at, block["tool_use_id"].as_str()?, block)))
             .collect(),
-        ANTIGRAVITY => row["parts"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .enumerate()
-            .filter_map(|(at, block)| {
-                let result = block.get("functionResponse")?;
-                result.get("response")?;
-                Some((at, result["id"].as_str()?, result))
-            })
-            .collect(),
+        // The step in which Antigravity stored an empty answer holds nothing, not even the answer.
+        // It is the answer's place all the same: a call has its result somewhere.
+        ANTIGRAVITY => match antigravity::answered_nothing(row) {
+            Some(id) => vec![(0, id, &*antigravity::NOTHING)],
+            None => row["parts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .filter_map(|(at, block)| {
+                    let result = block.get("functionResponse")?;
+                    result.get("response")?;
+                    Some((at, result["id"].as_str()?, result))
+                })
+                .collect(),
+        },
         _ => Vec::new(),
     }
 }

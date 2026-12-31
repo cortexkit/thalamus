@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { SessionContext, StoredRow } from "../host.ts";
-import { createOwnChats, VIEW_STALE } from "../own/chat.ts";
+import { createOwnChats, SUMMARIZED, VIEW_STALE } from "../own/chat.ts";
 import { replaceFile } from "../own/replace.ts";
 import { createSavedViews } from "../own/saved.ts";
 import type { SavedViews } from "../own/saved.ts";
@@ -132,7 +132,7 @@ class Module {
       const at = this.app.rows.findIndex((row) => row.id === marker);
       return { row_texts: this.app.rows.slice(cut + 1, at).filter((row) => row.type !== "compaction").map((row) => JSON.stringify(row)) };
     }
-    if (path === "/own/marker") return { summary: `Summary ${this.version}`, keep: "msg_kept", checkpoint: { through: this.cut } };
+    if (path === "/own/marker") return { summary: `Summary ${this.version}`, keep: this.app.rows[this.app.rows.findIndex((row) => row.id === this.cut) + 1]?.id, checkpoint: { through: this.cut } };
     assert.equal(path, "/own/step");
     const asked = body as OwnStepBody;
     this.asked.push(asked);
@@ -547,16 +547,38 @@ test("a marker that the module waits for is written once, after the turn", async
   assert.deepEqual(app.compacted, [{ sessionID: CHAT, id: "msg_marker1", delivery: "queue" }]);
 });
 
-test("the app's compaction gets the module's summary, and stays the app's own without one", async () => {
-  const { module, chats } = await setup();
-  const event = fake<Parameters<typeof chats.compaction>[0]>({ sessionID: CHAT });
-  await chats.compaction(event);
-  assert.equal(event.result!.summary, "Summary 1");
-  assert.equal(event.result!.metadata!.keepID, "msg_kept");
+test("the app's compaction shows a sentence, and the model gets the module's summary with what follows it", async () => {
+  const { app, module, chats } = await setup();
+  talked(app, module);
+  const compaction = async () => {
+    const event = fake<Parameters<typeof chats.compaction>[1]>({ sessionID: CHAT });
+    await chats.compaction({ session: app.session }, event);
+    return event.result;
+  };
+  const first = (await compaction())!;
+  assert.equal(first.summary, SUMMARIZED);
+  assert.equal(first.metadata!.keepID, null);
+  const recent = first.metadata!.recent as string;
+  assert.equal(recent, "Summary 1\n\n[User]: question\n\n[Assistant]: looking\n[Assistant tool call]: read({\"path\":\"a\"})\n[Tool result]: content of a");
+
+  // Messages that the next summary keeps can stand before the marker that OpenCode loads from.
+  app.marker(first.summary);
+  app.prompt("later");
+  const again = (await compaction())!.metadata!.recent as string;
+  assert.equal(again, `${recent}\n\n[User]: later`);
+
   module.away = true;
-  const alone = fake<Parameters<typeof chats.compaction>[0]>({ sessionID: CHAT });
-  await chats.compaction(alone);
-  assert.equal(alone.result, undefined);
+  assert.equal(await compaction(), undefined);
+});
+
+test("a compaction whose messages can't be read still holds the whole summary", async () => {
+  const { app, module, chats, errors } = await setup();
+  talked(app, module);
+  const event = fake<Parameters<typeof chats.compaction>[1]>({ sessionID: CHAT });
+  await chats.compaction({ session: { ...app.session, context: async () => [] } }, event);
+  assert.equal(event.result!.summary, "Summary 1");
+  assert.equal(event.result!.metadata!.keepID, app.rows[2]!.id);
+  assert.equal(errors.length, 1);
 });
 
 test("a compaction that only the module wanted never becomes a summary that a model writes", async () => {
@@ -564,11 +586,11 @@ test("a compaction that only the module wanted never becomes a summary that a mo
   talked(app, module);
   module.wants = "msg_marker1";
   await send(chats, app);
-  const compaction = () => fake<Parameters<typeof chats.compaction>[0]>({ sessionID: CHAT });
+  const compaction = () => fake<Parameters<typeof chats.compaction>[1]>({ sessionID: CHAT });
   module.away = true;
-  await assert.rejects(chats.compaction(compaction()), { code: "cortexkit_marker_not_needed" });
+  await assert.rejects(chats.compaction({ session: app.session }, compaction()), { code: "cortexkit_marker_not_needed" });
   // The next compaction is left to OpenCode again.
-  await chats.compaction(compaction());
+  await chats.compaction({ session: app.session }, compaction());
 });
 
 test("the module hears the model's limits and that the app compacts by itself", async () => {

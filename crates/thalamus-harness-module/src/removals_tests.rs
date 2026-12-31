@@ -63,17 +63,21 @@ fn prepared_again(conn: &rusqlite::Connection) -> rusqlite::Result<i32> {
 
 #[test]
 fn a_cached_statement_is_prepared_once() {
-    let plain = rusqlite::Connection::open_in_memory().unwrap();
-    plain
-        .execute_batch(
-            "CREATE TABLE harness_runner_session(session_ref TEXT PRIMARY KEY, record TEXT)",
-        )
-        .unwrap();
-    assert_eq!(
-        prepared_again(&plain).unwrap(),
-        2,
-        "SQLite no longer needs the setting"
-    );
+    // Without the setting. SQLite prepares this statement again on macOS, but not on Linux.
+    #[cfg(target_os = "macos")]
+    {
+        let plain = rusqlite::Connection::open_in_memory().unwrap();
+        plain
+            .execute_batch(
+                "CREATE TABLE harness_runner_session(session_ref TEXT PRIMARY KEY, record TEXT)",
+            )
+            .unwrap();
+        assert_eq!(
+            prepared_again(&plain).unwrap(),
+            2,
+            "SQLite no longer needs the setting"
+        );
+    }
 
     let store = start(&scratch("removals-plan-once").join("store.db"));
     assert_eq!(store.with_read(prepared_again).unwrap(), 0);

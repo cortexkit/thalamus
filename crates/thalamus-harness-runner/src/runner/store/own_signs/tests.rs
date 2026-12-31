@@ -24,10 +24,10 @@ fn applied_to(made: &str) -> bool {
 #[test]
 fn a_store_takes_the_newer_rule_only_when_an_undo_finds_a_version_that_knows_it() {
     const CHAT: &str = "INSERT INTO harness_runner_session VALUES ('chat');";
-    const OF_017: &str = "INSERT INTO cortexkit_schema_version VALUES ('thalamus_head_backup',1);";
+    const OF_018: &str = "INSERT INTO cortexkit_schema_version VALUES ('thalamus_head_backup',1);";
     assert!(applied_to(""), "a new installation");
-    assert!(!applied_to(CHAT), "chats of a version before 0.1.7");
-    assert!(applied_to(&format!("{CHAT}{OF_017}")), "chats of 0.1.7");
+    assert!(!applied_to(CHAT), "chats of a version before 0.1.8");
+    assert!(applied_to(&format!("{CHAT}{OF_018}")), "chats of 0.1.8");
 }
 
 #[tokio::test]

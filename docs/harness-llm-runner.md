@@ -77,7 +77,7 @@ lists above and to Antigravity's lists below:
 | Additional operation | `session.hold` |
 | Additional capabilities | `wait_for_account`, `session_hold`, `on_spend_limit`, `turn_end_stamp` |
 | Since 0.1.5 | `mid_run_model` with the operation `session.model_change_costs`, `spend_check_wait`, `spending_unsettled`, `follows_folder` |
-| Since 0.1.7 | `selected_turn`, `other_key_at_limit` |
+| Since 0.1.8 | `selected_turn`, `other_key_at_limit` |
 | Spending groups on Claude Code and Antigravity | `decision_accounts_only` |
 
 Every host's description also carries a `harness_move` member (llm-runner §9.29). It

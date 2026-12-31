@@ -1289,9 +1289,9 @@ async fn a_page_reads_its_messages_together() {
         json!({"id":format!("step-{n}"),"kind":"prompt","role":"user","status":3,
             "parts":[{"text":format!("prompt {n}")}]})
     };
-    let chat = Chat::new(ANTIGRAVITY, (0..40).map(prompt).collect()).await;
+    let chat = Chat::new(ANTIGRAVITY, (0..150).map(prompt).collect()).await;
     let history = chat.runner.closed_history(&chat.reference).await.unwrap();
-    for (limit, reads) in [(40, 3), (3, 1), (1, 1)] {
+    for (limit, reads) in [(150, 3), (40, 1), (1, 1)] {
         chat.reads.store(0, Ordering::Relaxed);
         let page = chat
             .runner
@@ -1366,4 +1366,65 @@ async fn an_antigravity_call_answered_with_nothing_is_sealed_as_completed() {
         ("0", "quiet")
     );
     assert_eq!((place.ordinal, place.index, place.slot), (3, 0, 0));
+}
+
+/// Antigravity keeps each answer to a reply's calls in a step of its own. An empty one among them
+/// is an answer like the others. Without its place none of the chat's messages after it could be
+/// sealed, and the chat could never change its program.
+#[tokio::test]
+async fn an_empty_answer_among_others_has_its_place_in_the_sealed_file() {
+    let step = |n: usize, role: &str, kind: &str, parts: Value| {
+        json!({"id":format!("step-{n}"),"kind":kind,"role":role,"status":3,
+            "stepDigest":format!("fixture-{n}"),"parts":parts})
+    };
+    let calls = ["first", "quiet", "last"];
+    let called =
+        calls.map(|id| json!({"functionCall":{"id":id,"name":"mcp_thalamus_echo","args":{}}}));
+    let answered = |n: usize, id: &str, parts: Value| {
+        let mut row = step(n, "user", "tool", parts);
+        row["toolCallId"] = json!(id);
+        row["toolName"] = json!("mcp_thalamus_echo");
+        row
+    };
+    let answer = |id: &str| {
+        json!([{"functionResponse":{"id":id,"name":"mcp_thalamus_echo",
+            "response":{"output":format!("{id} answer")}}}])
+    };
+    let rows = vec![
+        step(0, "user", "prompt", json!([{"text":"go"}])),
+        step(1, "model", "model", json!(called)),
+        answered(2, "first", answer("first")),
+        answered(3, "quiet", json!([])),
+        answered(4, "last", answer("last")),
+        step(5, "user", "prompt", json!([{"text":"go on"}])),
+    ];
+    let chat = Chat::new(ANTIGRAVITY, rows).await;
+    let history = chat.runner.closed_history(&chat.reference).await.unwrap();
+    let page = chat.runner.closed_page(&history, 1, 512, 1 << 20, None);
+    let messages = page.await.unwrap().messages;
+    let places: Vec<_> = messages
+        .iter()
+        .map(|message| {
+            let places = message.results.iter();
+            let places = places.map(|place| (place.call, place.call_id.as_str(), place.index));
+            places.collect::<Vec<_>>()
+        })
+        .collect();
+    let at = |id| vec![(2, id, 0)];
+    assert_eq!(
+        places,
+        [vec![], vec![], at("first"), at("quiet"), at("last"), vec![]]
+    );
+    let outputs = messages[1].entry.parts.iter().map(|part| match &part.body {
+        PartBody::Tool(tool) => tool
+            .output
+            .as_ref()
+            .map(|output| output.as_str().to_owned()),
+        _ => panic!("expected a tool part"),
+    });
+    let outputs: Vec<_> = outputs.map(Option::unwrap).collect();
+    assert_eq!(outputs, ["first answer", "", "last answer"]);
+    let data = tempfile::tempdir().unwrap();
+    let part = samples::seal(data.path(), ANTIGRAVITY, &messages).await;
+    assert_eq!(part.through.ordinal, 6);
 }

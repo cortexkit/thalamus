@@ -200,6 +200,37 @@ async fn pi_intake_forgets_the_abort_when_a_branch_leaves_its_reply_behind() {
     assert_eq!(ending(), None, "the old branch's reply still ended a turn");
 }
 
+/// A turn whose Pi died in the middle of a reply goes on in the next Pi, which writes a marker
+/// first. While the new reply is being written, the broken-off one must not end the run.
+#[tokio::test]
+async fn pi_intake_forgets_the_abort_when_the_turn_goes_on_after_it() {
+    use crate::runner::host::{Host, TurnEnding};
+
+    let f = fixture();
+    let native = "abort-before-restart";
+    let (key, _) = head(&f, native).await;
+    f.pi.until_busy(Some(false)).await;
+    let record = runner(&f).session(&key).unwrap().unwrap();
+    let session = SessionId(native.to_owned());
+    let ending = || {
+        f.endpoint
+            .host
+            .local_turn_ending(&record.key, &session, &[], Some("u1"))
+    };
+    let mut abort = pi_aborted("a1", 0);
+    abort["parentId"] = json!("u1");
+    pi_writes(&f, &key, &[user("u1", None, "prompt"), abort]);
+    f.endpoint.take_in(&key, false).await.unwrap();
+    assert_eq!(ending(), Some(TurnEnding::Interrupted));
+
+    let marker = json!({"type":"custom_message", "customType":"thalamus_resume", "content":"",
+        "display":false, "details":{"trigger":"restart"}, "id":"goes-on", "parentId":"a1",
+        "timestamp":"2026-11-07T10:00:09.000Z"});
+    pi_writes(&f, &key, &[marker]);
+    f.endpoint.take_in(&key, false).await.unwrap();
+    assert_eq!(ending(), None, "the broken-off reply still ended the turn");
+}
+
 /// The session's line id, its history version, and its entries' ids in order.
 fn line(f: &Fixture, key: &str) -> (String, u64, Vec<String>) {
     let record = f.endpoint.runner.session(key).unwrap().unwrap();

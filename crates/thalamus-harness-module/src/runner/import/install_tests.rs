@@ -1653,6 +1653,30 @@ async fn import_install_pi_refusals_match_classification_and_survive_restart() {
     );
 }
 
+/// Pi keeps a name that the person chose apart only within one project folder, so the chat gets a
+/// UUID of its own here. The same name always gets the same one.
+#[tokio::test]
+async fn import_install_pi_gives_a_chat_with_a_name_of_its_own_a_uuid() {
+    let mut rig = Rig::new();
+    let journal = rig.pi_source(&[pi_row("first", None)]);
+    let text = fs::read_to_string(&journal).unwrap();
+    fs::write(&journal, text.replace(PI_ID, "p1")).unwrap();
+    let call = || request("pi", "p1", "named");
+    let reply = rig.serve(call()).await.unwrap();
+    let native = reply["installed"]["native_session"].as_str().unwrap();
+    let id = uuid::Uuid::parse_str(native).unwrap();
+    assert_eq!(
+        reply["installed"]["session_id_new"],
+        format!("ses_{}", id.simple())
+    );
+    let placed = fs::read_to_string(rig.pi_destination(&call())).unwrap();
+    let header: Value = serde_json::from_str(placed.lines().next().unwrap()).unwrap();
+    assert_eq!(header["id"], native);
+    let before = fs::read_to_string(&journal).unwrap();
+    assert_eq!(placed.lines().nth(1), before.lines().nth(1));
+    assert_eq!(rig.serve(call()).await.unwrap(), reply);
+}
+
 fn opencode_db(path: &Path) -> Connection {
     let conn = Connection::open(path).unwrap();
     conn.execute_batch("PRAGMA journal_mode=WAL;

@@ -711,6 +711,12 @@ impl Endpoint {
                 if !counted(&found.entry) {
                     continue;
                 }
+                if resume_marker(&found.entry) {
+                    // The turn goes on after its Pi died in the middle of a reply. How that
+                    // reply ended no longer says how the turn does.
+                    turn.stop_reason = None;
+                    *reader.turn.lock().unwrap() = turn.clone();
+                }
                 let id = id_of(&found.entry).ok_or("invalid_message")?;
                 if self
                     .runner

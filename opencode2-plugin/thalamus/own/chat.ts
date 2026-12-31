@@ -36,6 +36,7 @@ import type { Prepared, RenderedUnder } from "../stitch.ts";
 import { namedHere } from "./names.ts";
 import { createPatience } from "./patience.ts";
 import type { Waits } from "./patience.ts";
+import { recentText } from "./recent.ts";
 import type { SavedView, SavedViews } from "./saved.ts";
 import type { PlanInsert } from "../wire.ts";
 import { neverSent } from "./wire.ts";
@@ -54,6 +55,9 @@ export const VIEW_STALE = "cortexkit_view_stale";
 const failure = (code: string, message = code) => Object.assign(new Error(message), { code });
 const stale = () => failure(VIEW_STALE, "CortexKit can't match this chat's summaries to its messages right now, "
   + "and sending the whole chat could cost a lot. Start CortexKit and send your message again.");
+// All that a person sees of our summary in the chat. A model that reads the chat after this
+// plugin was removed gets the sentence, too, with the whole summary behind it.
+export const SUMMARIZED = "CortexKit summarized the messages above for the model. You can still read all of them here.";
 const codeOf = (error: unknown) => (error as { code?: unknown } | null | undefined)?.code;
 const markerOf = (rows: readonly StoredRow[]) => (rows[0]?.type === "compaction" ? rows[0].id : null);
 
@@ -359,14 +363,15 @@ export function createOwnChats({ call, saved, clean = libraryClean, limits = asy
   }
 
   // OpenCode is about to compact the chat. When Magic Context looks after its history, the
-  // module answers the view's whole summary, and no model call is made. `keepID` has
-  // OpenCode put its own text copy of everything after the view's cut beside it. So what
-  // OpenCode builds from the marker is a complete request of its own, for the time when the
-  // view can't be used and for a person who removes this plugin; every other request leaves
-  // the marker's text out. Without an answer OpenCode compacts by itself, which keeps the
+  // module answers the view's whole summary, and no model call is made. OpenCode draws a
+  // compaction's `summary` in the chat, so the person gets one sentence there, and the
+  // summary goes into the part that only the model gets (./recent.ts), with a text copy of
+  // everything after the view's cut behind it. So what OpenCode builds from the marker is a
+  // complete request of its own, for the time when the view can't be used and for a person
+  // who removes this plugin; every other request leaves the marker's text out. Without an answer OpenCode compacts by itself, which keeps the
   // chat usable. A compaction that only the module wanted fails instead: nobody asked for a
   // summary that a model writes and the person pays for.
-  async function compaction(event: SessionCompaction): Promise<void> {
+  async function compaction(ctx: Host, event: SessionCompaction): Promise<void> {
     const asked = wanted.delete(event.sessionID);
     const answer = await patience.ask("marker", (ms) => call("/own/marker", { session_id: event.sessionID, ...(asked ? { asked } : {}) }, ms))
       .catch((error) => { onError(error); return undefined; });
@@ -374,10 +379,29 @@ export function createOwnChats({ call, saved, clean = libraryClean, limits = asy
       if (asked) throw failure("cortexkit_marker_not_needed", "CortexKit no longer needs this compaction. The chat is unchanged.");
       return;
     }
-    event.result = { summary: answer.summary, metadata: {
-      ...(typeof answer.keep === "string" ? { keepID: answer.keep } : {}),
-      ...(answer.checkpoint === undefined ? {} : { cortexkit_checkpoint: answer.checkpoint }),
-    } };
+    const recent = await keptFrom(ctx, event.sessionID, answer.keep).catch((error) => { onError(error); return undefined; });
+    event.result = {
+      // Without its messages the summary is drawn in the chat, which is ugly but complete.
+      ...(recent === undefined ? { summary: answer.summary } : { summary: SUMMARIZED }),
+      metadata: {
+        // No `keepID` means OpenCode's own choice, and one that names no message leaves `recent` alone.
+        ...(recent === undefined ? (typeof answer.keep === "string" ? { keepID: answer.keep } : {})
+          : { keepID: null, recent: [answer.summary, recent].filter(Boolean).join("\n\n") }),
+        ...(answer.checkpoint === undefined ? {} : { cortexkit_checkpoint: answer.checkpoint }),
+      },
+    };
+  }
+
+  // The text of the chat's messages from `keep` on. Some can stand before OpenCode's last
+  // marker, which it no longer loads.
+  async function keptFrom(ctx: Host, session: string, keep: string | undefined): Promise<string> {
+    if (typeof keep !== "string") return "";
+    const rows = await ctx.session.context({ sessionID: session });
+    const marker = markerOf(rows);
+    const all = [...(marker === null ? [] : (await rowsBelow(session, marker, undefined)).rows), ...rows];
+    const from = all.findIndex((row) => row.id === keep);
+    if (from < 0) throw failure("cortexkit_marker_messages", `the message ${keep} isn't among the chat's messages`);
+    return recentText(all.slice(from));
   }
 
   // A fault of this plugin must not cost the person their request. It goes out as OpenCode
