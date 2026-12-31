@@ -99,7 +99,9 @@ async fn a_first_request_that_goes_to_another_sign_in_is_asked_about_whole() {
     let moved = rig.continuation_of("one").await;
     assert_eq!(moved["choice"]["credential_id"], "key-b", "{moved}");
     assert_eq!(rig.main("one").await["choice"]["credential_id"], "key-b");
-    let [verdict] = rig.calls("budget.verdict").try_into().unwrap();
+    // The repeat puts the same question, as with any step.
+    let [verdict, repeated] = rig.calls("budget.verdict").try_into().unwrap();
+    assert_eq!(repeated, verdict);
     assert_eq!(verdict["credential_id"], "key-b");
     assert_eq!(verdict["est_cost_nanos"], tokens * 2_000);
     assert_eq!(verdict["hold_id"], "hold-a");
