@@ -18,21 +18,25 @@ fn reminded(rig: &Rig) {
 
 #[tokio::test(start_paused = true)]
 async fn a_plugins_reminder_step_is_checked_and_never_waits() {
-    let rig = Rig::start(stand_in::owner(), false, true).await;
-    rig.first_step().await;
-    reminded(&rig);
-    let asked = rig.fake.account_requests().len();
-    assert_eq!(rig.main("two").await["choice"]["credential_id"], "key-a");
-    let [allowed] = rig.calls("budget.verdict").try_into().unwrap();
-    assert_eq!(allowed["card"], "never");
-    assert_eq!(allowed["est_cost_nanos"], 86_000);
-
-    *rig.fake.verdict_reply.lock().unwrap() = Ok(refused());
-    assert_eq!(rig.main("three").await, ended());
-    let calls = rig.calls("budget.verdict");
-    assert_eq!(calls.len(), 2);
-    assert_eq!(calls[1]["card"], "never");
-    assert!(!rig.stored().is_spend_paused());
-    // The reminder stays with its turn's account.
-    assert_eq!(rig.fake.account_requests().len(), asked);
+    for allows in [true, false] {
+        let rig = Rig::start(stand_in::owner(), false, true).await;
+        rig.first_step().await;
+        reminded(&rig);
+        if !allows {
+            *rig.fake.verdict_reply.lock().unwrap() = Ok(refused());
+        }
+        let asked = rig.fake.account_requests().len();
+        let answer = rig.main("two").await;
+        if allows {
+            assert_eq!(answer["choice"]["credential_id"], "key-a", "{answer}");
+        } else {
+            assert_eq!(answer, ended());
+        }
+        let [verdict] = rig.calls("budget.verdict").try_into().unwrap();
+        assert_eq!(verdict["card"], "never");
+        assert_eq!(verdict["est_cost_nanos"], 86_000);
+        assert!(!rig.stored().is_spend_paused());
+        // The reminder stays with its turn's account.
+        assert_eq!(rig.fake.account_requests().len(), asked);
+    }
 }
