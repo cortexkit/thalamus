@@ -3721,19 +3721,23 @@ impl Compaction {
         session_ref: &str,
         entry: &Entry,
         model: Option<&ModelRef>,
-    ) -> Result<Entry, String> {
-        let stored = self.load(session_ref)?;
+        speaks_for: bool,
+    ) -> Entry {
         let counting = model.map(|model| self.counts.counting(model));
-        Ok(
-            self.with_read_entries(session_ref, std::slice::from_ref(entry), |entries| {
-                super::read::form(
-                    &entries[0],
-                    &cortexkit_role_compaction::read::Detail::Full,
-                    counting.as_ref(),
-                    stored.setup.entry_speaks_for,
-                )
-            }),
-        )
+        self.with_read_entries(session_ref, std::slice::from_ref(entry), |entries| {
+            super::read::form(
+                &entries[0],
+                &cortexkit_role_compaction::read::Detail::Full,
+                counting.as_ref(),
+                speaks_for,
+            )
+        })
+    }
+
+    /// Whether the session's provider reads whom an entry speaks for. It takes the session's
+    /// record, so whoever reads many entries asks once.
+    pub(crate) fn reads_speaks_for(&self, session_ref: &str) -> Result<bool, String> {
+        Ok(self.load(session_ref)?.setup.entry_speaks_for)
     }
 }
 

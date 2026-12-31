@@ -43,7 +43,9 @@ pub(crate) mod spool;
 pub mod stage;
 
 #[cfg(any(test, feature = "test-seams"))]
-pub use folder::tests::{root as test_root, Inventory as TestInventory};
+pub use folder::tests::{
+    root as test_root, Inventory as TestInventory, WithoutFolders as TestWithoutFolders,
+};
 pub(crate) use folder::Registry;
 pub use host::Host;
 pub use host::{Connected, Server};
@@ -100,6 +102,8 @@ impl Kind {
 
 pub struct Receiver {
     root: PathBuf,
+    /// This module's data folder.
+    data: PathBuf,
     door: Door<dyn Transport>,
     registry: Arc<dyn Registry>,
     opencode: Option<Arc<dyn Host>>,
@@ -170,6 +174,7 @@ impl Receiver {
     ) -> Self {
         Self {
             root: staging_root(root),
+            data: root.to_owned(),
             door: Door::new(door),
             registry,
             opencode,
@@ -213,7 +218,7 @@ impl Receiver {
         agent: &str,
         former: &Path,
     ) -> Result<folder::Folder, ErrorBody> {
-        folder::find(self.registry.as_ref(), agent, Some(former)).await
+        folder::find(self.registry.as_ref(), agent, Some(former), &self.data).await
     }
 
     pub(crate) async fn project_folder(
@@ -235,7 +240,7 @@ impl Receiver {
     ) -> Result<bool, ErrorBody> {
         folder::project_folders(self.registry.as_ref(), project, Some(chosen))
             .await
-            .map(|folders| !folders.is_empty())
+            .map(|known| !known.folders.is_empty())
     }
 
     pub(crate) fn pi_paths(
@@ -445,6 +450,7 @@ impl Receiver {
                     self.registry.as_ref(),
                     &loaded.source.agent_id,
                     former_folder.as_deref().map(Path::new),
+                    &self.data,
                 )
                 .await?;
                 let pi_header = if kind == Kind::Pi {

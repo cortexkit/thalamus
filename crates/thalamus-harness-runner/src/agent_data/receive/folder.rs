@@ -1,7 +1,10 @@
-use super::{failed, ErrorBody};
-use crate::agent_streams::{door::DoorError, live::SubcDoor};
+use super::{failed, stage, ErrorBody};
+use crate::{
+    agent_streams::{door::DoorError, live::SubcDoor},
+    module_identity::PREFRONTAL_IDS,
+};
 use serde_json::{json, Value};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[async_trait::async_trait]
 pub trait Registry: Send + Sync {
@@ -21,10 +24,13 @@ pub struct Folder {
     pub path: String,
 }
 
+/// The folder of `agent` in its project ([`of_project`]). In a project without folders the
+/// agent works in the one that Prefrontal keeps for it, beside this module's data folder `data`.
 pub(super) async fn find(
     registry: &dyn Registry,
     agent: &str,
     former: Option<&Path>,
+    data: &Path,
 ) -> Result<Folder, ErrorBody> {
     let project = agent_project(registry, agent).await?.ok_or_else(|| {
         failed(
@@ -32,7 +38,55 @@ pub(super) async fn find(
             format!("agent {agent} has no project on the receiver"),
         )
     })?;
-    of_project(registry, &project, former).await
+    let known = project_folders(registry, &project, None).await?;
+    if known.folders.is_empty() && known.without_folders {
+        let own = own_folder(data, agent)?;
+        return Ok(Folder {
+            project,
+            path: stage::blocking(move || provide(own)).await?,
+        });
+    }
+    pick(project, known.folders, former)
+}
+
+/// Where Prefrontal keeps the files of `agent`: three levels in its data folder, which stands
+/// beside this module's. It spells the path the same way when it starts the chat.
+fn own_folder(data: &Path, agent: &str) -> Result<[PathBuf; 4], ErrorBody> {
+    let plain = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-');
+    let beside = data
+        .parent()
+        .filter(|_| !agent.is_empty() && agent.bytes().all(plain));
+    let module = beside.map(|beside| beside.join(PREFRONTAL_IDS[0]));
+    let module = module.ok_or_else(|| {
+        failed(
+            "receiver_folder_missing",
+            format!("agent {agent} has no folder of its own on the receiver"),
+        )
+    })?;
+    let agents = module.join("agents");
+    let own = agents.join(agent);
+    let workspace = own.join("workspace");
+    Ok([module, agents, own, workspace])
+}
+
+/// Prefrontal makes the folder when it starts the chat, or when the agent's files arrive, and
+/// that can be later than this. An empty one doesn't stand in its way.
+fn provide(levels: [PathBuf; 4]) -> Result<String, ErrorBody> {
+    for level in &levels {
+        stage::mkdir(level)?;
+    }
+    let [.., workspace] = levels;
+    workspace
+        .into_os_string()
+        .into_string()
+        .map_err(|_| malformed_path())
+}
+
+fn malformed_path() -> ErrorBody {
+    failed(
+        "receiver_folder_missing",
+        "the agent's own folder on the receiver can't be written as text".to_owned(),
+    )
 }
 
 pub(super) async fn agent_project(
@@ -62,13 +116,17 @@ pub(super) async fn agent_project(
     }
 }
 
-/// Prefer the former path, then a unique matching name, then the registry's first folder.
 pub(super) async fn of_project(
     registry: &dyn Registry,
     project: &str,
     former: Option<&Path>,
 ) -> Result<Folder, ErrorBody> {
-    let roots = project_folders(registry, project, None).await?;
+    let known = project_folders(registry, project, None).await?;
+    pick(project.to_owned(), known.folders, former)
+}
+
+/// Prefer the former path, then a unique matching name, then the registry's first folder.
+fn pick(project: String, roots: Vec<String>, former: Option<&Path>) -> Result<Folder, ErrorBody> {
     let path = former
         .and_then(|former| {
             roots
@@ -90,22 +148,32 @@ pub(super) async fn of_project(
             )
         })?;
     Ok(Folder {
-        project: project.to_owned(),
         path: path.clone(),
+        project,
     })
+}
+
+/// A project as the registry knows it on this computer.
+#[derive(Default)]
+pub(super) struct Known {
+    /// Its approved folders that are there.
+    pub folders: Vec<String>,
+    /// It was made without folders. A project whose folders are only missing here wasn't.
+    without_folders: bool,
 }
 
 pub(super) async fn project_folders(
     registry: &dyn Registry,
     project: &str,
     chosen: Option<&Path>,
-) -> Result<Vec<String>, ErrorBody> {
+) -> Result<Known, ErrorBody> {
     let inventory = query(registry, "enumerate", json!({})).await?;
     let projects = inventory["projects"]
         .as_array()
         .ok_or_else(|| malformed("enumerate"))?;
-    let mut found = Vec::new();
+    let mut known = Known::default();
     for row in projects.iter().filter(|row| row["projectId"] == project) {
+        known.without_folders |= row["rootless"] == true;
         let roots = row["rootRecords"]
             .as_array()
             .ok_or_else(|| malformed("enumerate"))?;
@@ -127,10 +195,10 @@ pub(super) async fn project_folders(
             {
                 continue;
             }
-            found.push(path.to_owned());
+            known.folders.push(path.to_owned());
         }
     }
-    Ok(found)
+    Ok(known)
 }
 
 pub(super) fn is_directory(path: &Path) -> Result<bool, ErrorBody> {
@@ -170,6 +238,22 @@ pub mod tests {
         pub resolves: &'static str,
     }
 
+    /// The registry of a computer where the agent's project was made without folders.
+    pub struct WithoutFolders;
+
+    #[async_trait::async_trait]
+    impl Registry for WithoutFolders {
+        async fn call(&self, method: &str, params: Value) -> Result<Value, DoorError> {
+            let roots = Vec::new();
+            let resolves = "";
+            let mut answer = Inventory { roots, resolves }.call(method, params).await?;
+            if method == "enumerate" {
+                answer["projects"][1]["rootless"] = json!(true);
+            }
+            Ok(answer)
+        }
+    }
+
     #[async_trait::async_trait]
     impl Registry for Inventory {
         async fn call(&self, method: &str, params: Value) -> Result<Value, DoorError> {
@@ -201,7 +285,8 @@ pub mod tests {
     }
 
     async fn result(roots: Vec<Value>, resolves: &'static str) -> Result<Folder, String> {
-        find(&Inventory { roots, resolves }, "agent-1", None)
+        let data = Path::new("/no/data/thalamus-harness");
+        find(&Inventory { roots, resolves }, "agent-1", None, data)
             .await
             .map_err(|error| error.detail.unwrap()["reason"].as_str().unwrap().to_owned())
     }
@@ -214,6 +299,52 @@ pub mod tests {
             .unwrap();
         assert_eq!(result.path, dir.path().to_str().unwrap());
         assert_eq!(result.project, "the-project");
+    }
+
+    /// Prefrontal keeps a folder for an agent whose project was made without any. It is made when
+    /// it isn't there yet, and what lies in it stays as it is.
+    #[tokio::test]
+    async fn an_agent_whose_project_has_no_folders_gets_its_own() {
+        let home = tempfile::tempdir().unwrap();
+        let data = home.path().join("thalamus-harness");
+        let own = home.path().join("prefrontal/agents/agent-1/workspace");
+        let former = Path::new("/another/computer/prefrontal/agents/agent-1/workspace");
+        for _ in 0..2 {
+            let found = find(&WithoutFolders, "agent-1", Some(former), &data).await;
+            let found = found.unwrap();
+            assert_eq!(Path::new(&found.path), own);
+            assert_eq!(found.project, "the-project");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = own.metadata().unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o700);
+            }
+            std::fs::write(own.join("notes.md"), "kept").unwrap();
+        }
+        let kept = std::fs::read_to_string(own.join("notes.md")).unwrap();
+        assert_eq!(kept, "kept");
+    }
+
+    /// Nothing is made behind a link that somebody put in the way.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_agents_own_folder_is_never_a_link() {
+        let home = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join("prefrontal")).unwrap();
+        let agents = home.path().join("prefrontal/agents");
+        std::os::unix::fs::symlink(elsewhere.path(), &agents).unwrap();
+        let data = home.path().join("thalamus-harness");
+        assert!(find(&WithoutFolders, "agent-1", None, &data).await.is_err());
+        assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn an_agent_id_that_is_no_plain_name_has_no_folder() {
+        for agent in ["", "..", "a/b", "agent 1"] {
+            assert!(own_folder(Path::new("/data/thalamus-harness"), agent).is_err());
+        }
     }
 
     #[tokio::test]
@@ -245,7 +376,8 @@ pub mod tests {
             (Some(Path::new("/old/checkout")), &first),
             (None, &first),
         ] {
-            let chosen = find(&registry, "agent-1", former).await.unwrap();
+            let chosen = find(&registry, "agent-1", former, home.path());
+            let chosen = chosen.await.unwrap();
             assert_eq!(Path::new(&chosen.path), expected);
         }
     }
