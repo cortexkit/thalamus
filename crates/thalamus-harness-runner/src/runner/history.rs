@@ -722,8 +722,11 @@ impl Runner {
             row.changed_by = facts.changed_by;
             // The parts the host wrote, the same facts an opted-in read lists as
             // `host_parts` (none while the switch is off), named by the row's own part keys.
-            let host =
-                self.host_parts_of(reference, session, &entry.mid, role, &entry.message, sent)?;
+            let host = if facts.reminder {
+                super::answer_check::host_parts(session, &entry.message)?
+            } else {
+                self.host_parts_of(reference, session, &entry.mid, role, &entry.message, sent)?
+            };
             super::host_parts::mark_row(&mut row, &host);
         }
         if super::declares_group(&session.harness, groups::LIVE_IDS) {
