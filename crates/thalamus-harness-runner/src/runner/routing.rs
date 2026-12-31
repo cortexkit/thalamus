@@ -1363,9 +1363,16 @@ impl Runner {
                     .await
                 }
                 (None, None) => {
-                    let hint = relay
-                        .warm_hint_until(
-                            crate::routing::warm_credential(session, warm_credential),
+                    let (hint, extras) = self
+                        .question_extras(
+                            relay,
+                            session,
+                            run,
+                            (provider, model),
+                            warm_credential,
+                            head_scope,
+                            fence,
+                            requested_tier,
                             deadline,
                         )
                         .await;
@@ -1385,7 +1392,7 @@ impl Runner {
                             Some(fence),
                             requested_tier,
                             run.refuses_limit || trial.is_some(),
-                            None,
+                            extras,
                             deadline,
                             || self.now(),
                         )
@@ -1813,6 +1820,40 @@ impl Runner {
         refuse()
     }
 
+    /// What an account question of `run` names beside the model, as far as the router takes it:
+    /// the account whose cache is warm, and the members of [`crate::routing::Extras`]. `None` for
+    /// those when nobody could say whether the router leaves out an approval card.
+    #[allow(clippy::too_many_arguments)]
+    async fn question_extras(
+        &self,
+        relay: &Arc<crate::routing::Relay>,
+        session: &str,
+        run: &RunRecord,
+        (provider, model): (&str, &str),
+        warm_credential: Option<&Value>,
+        head_scope: bool,
+        fence: SelectionFence,
+        requested_tier: super::service_tier::ServiceTier,
+        deadline: tokio::time::Instant,
+    ) -> (Option<String>, Option<crate::routing::Extras>) {
+        let warm = crate::routing::warm_credential(session, warm_credential);
+        // A side question is no step of the run.
+        let first_step = (!fence.side)
+            .then(|| self.request_size(session, (&run.run_id, &run.send_id), provider, model))
+            .flatten();
+        // Each may wait for the router to say what it takes, so they wait together.
+        tokio::join!(
+            relay.warm_hint_until(warm, deadline),
+            relay.extras_until(
+                head_scope,
+                requested_tier,
+                run.refuses_limit || fence.model_trial,
+                first_step,
+                deadline,
+            ),
+        )
+    }
+
     /// Routing's answer for plugin request `request_id`, asked under the admission id
     /// derived from it ([`crate::routing::admission_id`]): first under the request's attempt
     /// kept so far, then, when routing answers that admission expired unstarted, once more
@@ -1850,24 +1891,19 @@ impl Runner {
         let (hint, extras) = match kept {
             Ok(Some(_)) => (None, None),
             Ok(None) => {
-                let warm = crate::routing::warm_credential(session, warm_credential);
-                // A side question is no step of the run.
-                let first_step = (!fence.side)
-                    .then(|| {
-                        self.request_size(session, (&run.run_id, &run.send_id), provider, model)
-                    })
-                    .flatten();
-                // Each may wait for the router to say what it takes, so they wait together.
-                let (hint, extras) = tokio::join!(
-                    relay.warm_hint_until(warm, deadline),
-                    relay.extras_until(
+                let (hint, extras) = self
+                    .question_extras(
+                        relay,
+                        session,
+                        run,
+                        (provider, model),
+                        warm_credential,
                         head_scope,
+                        fence,
                         requested_tier,
-                        run.refuses_limit || fence.model_trial,
-                        first_step,
                         deadline,
-                    ),
-                );
+                    )
+                    .await;
                 let Some(extras) = extras else {
                     // This attempt has not been sent. Do not save a question for replay
                     // until we know whether the router can suppress approval cards.

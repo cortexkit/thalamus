@@ -26,6 +26,31 @@ async fn priced_first_step(nanos: Option<u64>) -> (Rig, u64) {
     (rig, tokens)
 }
 
+/// The gateways of Claude Code and Antigravity ask for the account at the request itself, and
+/// give no id that a repeat of the question would bring again.
+#[tokio::test(start_paused = true)]
+async fn a_gateway_tells_the_router_how_large_the_first_request_is() {
+    let mut owner = stand_in::owner();
+    owner.identity.harness = crate::runner::host::CLAUDE_CODE.into();
+    let rig = Rig::start_on(owner, false, true, |fake| {
+        *fake.capabilities.lock().unwrap() = Some([ACCOUNT_FIRST_STEP.into()].into());
+        let mut answer = fake.answer.lock().unwrap();
+        answer.as_mut().unwrap()["budget_hold"]["first_step_nanos"] = json!(PRICED);
+    })
+    .await;
+    rig.claude_admit(&super::claude_gate::digest("first"), false)
+        .await;
+    let [question] = rig.fake.account_requests().try_into().unwrap();
+    assert_eq!(question["run_id"], rig.run, "{question}");
+    let tokens = question["request_input_tokens"].as_u64();
+    let priced = tokens.map(|tokens| PricedRequest {
+        tokens,
+        nanos: PRICED,
+    });
+    assert!(priced.is_some(), "{question}");
+    assert_eq!(rig.stored().budget_hold.unwrap().first_step, priced);
+}
+
 async fn join(rig: &Rig, tokens: u64) {
     let prompt = "a".repeat(usize::try_from(tokens * 4).unwrap());
     let steer = json!({"send_id": "more", "prompt": prompt, "delivery": "steer"});
