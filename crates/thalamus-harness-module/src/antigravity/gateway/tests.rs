@@ -566,6 +566,49 @@ async fn a_request_held_for_a_message_counts_nowhere() {
     assert_eq!(counted(), (1, 1, 1, 1, 1, 1));
 }
 
+/// A restart that begins after a request has passed the first look for one.
+#[derive(Default)]
+struct RestartsMeanwhile {
+    looks: Arc<std::sync::atomic::AtomicUsize>,
+    held: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl Render for RestartsMeanwhile {
+    async fn render(
+        &self,
+        request: ModelRequest,
+        _class: RequestClass,
+        _session: &Session,
+    ) -> Result<ModelRequest, Refusal> {
+        Ok(request)
+    }
+
+    async fn hold_before_restart(&self, _session: &Session) {
+        if self.looks.fetch_add(1, Ordering::SeqCst) > 0 {
+            self.held.notify_one();
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// A request can wait for its account while a restart begins, and the restart doesn't wait for
+/// it. It must not go out afterwards.
+#[tokio::test]
+async fn a_request_that_waited_into_a_restart_never_goes_out() {
+    let render = RestartsMeanwhile::default();
+    let held = render.held.clone();
+    let fixture = Fixture::new(vec![success()], render).await;
+    tokio::select! {
+        _ = fixture.generate(planner()) => panic!("the request went out"),
+        () = held.notified() => {}
+    }
+    let services = &fixture.services;
+    assert_eq!(services.spend_checks.lock().unwrap().len(), 1);
+    assert_eq!(fixture.upstream.seen.lock().unwrap().len(), 0);
+    assert_eq!(services.rows.lock().unwrap().len(), 0, "nothing to bill");
+}
+
 /// Knows one trigger, and keeps what each hook and the upstream get to see.
 #[derive(Default)]
 struct Resumed {

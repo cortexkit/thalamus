@@ -35,6 +35,9 @@ const NOBODY_ASKS_AGAIN_MS: u64 = 60 * 60 * 1000;
 /// The rest after each chat whose old answers are deleted.
 const PAUSE: std::time::Duration = std::time::Duration::from_millis(5);
 
+pub(super) const PLAN_CHECK_ROUTE: &str = "applied-plan/answer-check";
+pub(super) const PLAN_CHECK_ID: &str = "current";
+
 /// The route `caller`'s `session.promote` answers are kept under. Plugin routes are plain
 /// names, so a JSON array never collides with one.
 fn promote_route(caller: &str) -> String {
@@ -42,6 +45,41 @@ fn promote_route(caller: &str) -> String {
 }
 
 impl Tx<'_> {
+    /// Keep the check beside the session, since older writers drop unknown record members.
+    /// Keep only the applied generation so that reapplying a plan cannot revive an old check.
+    pub(super) fn keep_plan_check(
+        &self,
+        old: &Value,
+        next: &Value,
+        now: u64,
+    ) -> rusqlite::Result<()> {
+        let generation = |record: &Value| {
+            record["baseline"]["applied_generation"]
+                .as_u64()
+                .unwrap_or(0)
+        };
+        if old["plan_identity"] == next["plan_identity"] && generation(old) == generation(next) {
+            return Ok(());
+        }
+        if let Some(plan) = next["plan_identity"]
+            .as_str()
+            .filter(|_| !next["answer_check"].is_null())
+        {
+            self.keep_request_answer(
+                PLAN_CHECK_ROUTE,
+                PLAN_CHECK_ID,
+                &serde_json::json!({"generation": generation(next), "check": next["answer_check"]}),
+                None,
+                Some(plan),
+                now,
+            )
+        } else if old["plan_identity"].is_string() {
+            self.forget_request_answer(PLAN_CHECK_ROUTE, PLAN_CHECK_ID)
+        } else {
+            Ok(())
+        }
+    }
+
     #[cfg(any(unix, windows))]
     pub(crate) fn holds_pi_step_answer(&self) -> rusqlite::Result<bool> {
         self.tx.query_row(

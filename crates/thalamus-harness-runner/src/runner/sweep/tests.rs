@@ -67,7 +67,7 @@ async fn projected_sweep_facts_match_the_full_large_record() {
     assert_eq!(view.parked(), full.parked);
     assert_eq!(view.head(), full.head);
     assert_eq!(view.ended_reason, full.ended_reason);
-    assert_eq!(view.cleans_replies(), full.cleans_replies());
+    assert_eq!(view.replies(), full.replies());
     assert_eq!(
         view.pending_policy.as_deref(),
         full.change.pending.as_ref().map(|p| p.policy.as_str())

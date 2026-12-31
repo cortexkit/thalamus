@@ -104,6 +104,8 @@ enum Phase {
     },
     Final {
         bound: BoundVerdict,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        abandoned: Option<String>,
     },
     Ready {
         choice: Option<Choice>,
@@ -276,6 +278,55 @@ impl Step {
         }
         self.present.release_grant(tx.tx, run, grant, now)
     }
+
+    fn search_id(&self) -> Option<&str> {
+        match &self.phase {
+            Phase::Route { ask } => ask["admission_id"].as_str(),
+            Phase::Candidate { grant, .. } | Phase::Returning { grant, .. } => Some(&grant.id),
+            _ => None,
+        }
+    }
+
+    fn abandon(
+        &self,
+        relay: &Relay,
+        tx: &store::Tx<'_>,
+        run: &RunRecord,
+        id: &str,
+        now: u64,
+    ) -> rusqlite::Result<usize> {
+        let queued =
+            self.present
+                .abandon_question(relay, tx.tx, tx.session_ref, &run.run_id, id)?;
+        let (mut grant, hold_returned, unanswered_verdict) = match &self.phase {
+            Phase::Candidate { grant, ask, bound } => (
+                (**grant).clone(),
+                false,
+                (bound.is_some() && grant.hold.is_none()).then(|| ask.request_id()),
+            ),
+            Phase::Returning {
+                grant,
+                hold_returned,
+                ..
+            } => ((**grant).clone(), *hold_returned, None),
+            _ => return Ok(queued),
+        };
+        if hold_returned
+            || grant
+                .hold
+                .as_ref()
+                .is_some_and(|hold| hold.same_reservation(&self.present.hold))
+        {
+            grant.hold = None;
+        }
+        if let Some(hold) = &grant.hold {
+            tx.owe_budget_release(hold, run.scope.as_ref())?;
+        }
+        Ok(queued
+            + self
+                .present
+                .abandon_grant(tx.tx, &run.run_id, &grant, now, unanswered_verdict)?)
+    }
 }
 
 impl Runner {
@@ -289,6 +340,7 @@ impl Runner {
     ) -> Result<(), crate::Error> {
         self.store.write(session, |tx| {
             let Some(mut current) = tx.run_state::<RunRecord>(run)? else {
+                crate::routing::account_release::returned_abandoned_hold(tx.tx, request, &hold)?;
                 return tx.owe_budget_release(&hold, scope);
             };
             if current
@@ -306,6 +358,9 @@ impl Runner {
             if let Some(step) = step {
                 if let Phase::Candidate { grant, ask, .. } = &mut step.phase {
                     if ask.request_id() != request {
+                        crate::routing::account_release::returned_abandoned_hold(
+                            tx.tx, request, &hold,
+                        )?;
                         return tx.owe_budget_release(&hold, scope);
                     }
                     hold.admission_id.clone_from(&grant.id);
@@ -318,6 +373,7 @@ impl Runner {
                     return tx.put_run_state(run, &current);
                 }
             }
+            crate::routing::account_release::returned_abandoned_hold(tx.tx, request, &hold)?;
             tx.owe_budget_release(&hold, scope)
         })
     }
@@ -351,7 +407,9 @@ impl Runner {
                                 return Ok((false, 0));
                             }
                         }
-                        return Ok((true, 0));
+                        if !crate::routing::account_release::abandoned_key(tx.tx, &grant.id)? {
+                            return Ok((true, 0));
+                        }
                     }
                 }
                 if let Some(hold) = grant
@@ -605,31 +663,45 @@ impl Runner {
         run: &RunRecord,
         mut step: Step,
         phase: Phase,
+        abandon: Option<&Relay>,
     ) -> Result<(), Stop> {
         let sequence = step.sequence;
+        let question = abandon.and_then(|_| step.search_id().map(str::to_owned));
         step.sequence += 1;
         step.phase = phase;
-        self.store
-            .write(session, |tx| {
+        let save = || {
+            self.store.write(session, |tx| {
                 let current = self.search_run(tx, &run.run_id, step.ordinal)?;
                 let Some(mut current) = current else {
-                    return Ok(());
+                    return Ok(((), 0));
                 };
                 let checks = current
                     .spend_checks
                     .as_mut()
                     .expect("an open search has checks");
-                if checks
-                    .other_key
-                    .as_ref()
-                    .is_none_or(|active| active.sequence != sequence)
-                {
-                    return Ok(());
-                }
+                let Some(active) = checks.other_key.as_deref().filter(|active| {
+                    active.sequence == sequence
+                        && question
+                            .as_deref()
+                            .is_none_or(|id| active.search_id() == Some(id))
+                }) else {
+                    return Ok(((), 0));
+                };
+                let releases = if let Some((relay, id)) = abandon.zip(question.as_deref()) {
+                    active.abandon(relay, tx, run, id, self.now())?
+                } else {
+                    0
+                };
                 checks.other_key = Some(Box::new(step));
-                tx.put_run_state(&run.run_id, &current)
+                tx.put_run_state(&run.run_id, &current)?;
+                Ok(((), releases))
             })
-            .map_err(check_store_error)
+        };
+        match abandon {
+            Some(relay) => relay.commit_other_key_effect(save),
+            None => save().map(|((), _)| ()),
+        }
+        .map_err(check_store_error)
     }
 
     async fn last_key_phase(
@@ -657,8 +729,54 @@ impl Runner {
                     deadline,
                 )
                 .await;
-            Phase::Final { bound }
+            Phase::Final {
+                bound,
+                abandoned: None,
+            }
         }
+    }
+
+    async fn after_unusable_key(
+        &self,
+        relay: &Relay,
+        session: &str,
+        run: &RunRecord,
+        step: &Step,
+        deadline: Instant,
+    ) -> Phase {
+        if step.limited.len() >= MAX_LIMITED_KEYS {
+            let limit = step
+                .first_limit
+                .clone()
+                .expect("only a refusal starts a search");
+            self.last_key_phase(relay, run, step, limit, false, deadline)
+                .await
+        } else {
+            step.next_route(session)
+        }
+    }
+
+    async fn abandon_key_search(
+        &self,
+        relay: &Relay,
+        session: &str,
+        run: &RunRecord,
+        step: Step,
+        deadline: Instant,
+    ) -> Result<(), Stop> {
+        let limit = step
+            .first_limit
+            .clone()
+            .expect("only a refusal starts a search");
+        let mut phase = self
+            .last_key_phase(relay, run, &step, limit, false, deadline)
+            .await;
+        if let Phase::Final { abandoned, .. } = &mut phase {
+            *abandoned = step.search_id().map(str::to_owned);
+        }
+        // Retire the bound question in the same write as the final phase. An answer
+        // recorded in the meantime changes the phase and wins over this snapshot.
+        self.save_key_phase(session, run, step, phase, Some(relay))
     }
 
     pub(in crate::runner) async fn drive_key_search(
@@ -761,6 +879,11 @@ impl Runner {
                         None,
                     ),
                     Search::Ended(error) => (Phase::End { error }, None),
+                    Search::Incompatible => {
+                        self.abandon_key_search(relay, session, &run, step, deadline)
+                            .await?;
+                        continue;
+                    }
                     Search::Unsettled(wait) => {
                         if let Some(repeated) =
                             wait.repeat(ask.clone()).filter(|repeated| repeated != ask)
@@ -770,6 +893,7 @@ impl Runner {
                                 &run,
                                 step,
                                 Phase::Route { ask: repeated },
+                                None,
                             )?;
                         }
                         return Ok(Progress::Wait(Some(wait)));
@@ -781,6 +905,11 @@ impl Runner {
                     next,
                     hold_returned,
                 } => {
+                    if relay.key_router_changed(&step.present, deadline).await {
+                        self.abandon_key_search(relay, session, &run, step, deadline)
+                            .await?;
+                        continue;
+                    }
                     if let Some(hold) = grant.hold.as_ref().filter(|_| !hold_returned) {
                         if !relay
                             .release_budget_hold(
@@ -818,17 +947,19 @@ impl Runner {
                     bound: None,
                 } => {
                     let owner = match &grant.hold {
-                        Some(hold) => hold.owner().to_owned(),
-                        None => {
-                            let Some(owner) = relay.discover_budget_owner(deadline).await else {
-                                return Ok(Progress::Wait(None));
-                            };
-                            owner
-                        }
+                        Some(hold) => Some(hold.owner().to_owned()),
+                        None => relay.discover_budget_owner(deadline).await,
                     };
-                    if owner != step.present.hold.owner() {
-                        return Ok(Progress::OwnerChanged);
-                    }
+                    let owner = match owner {
+                        Some(owner) if owner == step.present.hold.owner() => owner,
+                        _ if relay.key_router_changed(&step.present, deadline).await => {
+                            self.abandon_key_search(relay, session, &run, step, deadline)
+                                .await?;
+                            continue;
+                        }
+                        Some(_) => return Ok(Progress::OwnerChanged),
+                        None => return Ok(Progress::Wait(None)),
+                    };
                     let bound = relay
                         .bind_key_verdict(&owner, run_id, ask, true, deadline)
                         .await;
@@ -845,7 +976,7 @@ impl Runner {
                 | Phase::Candidate { bound: Some(_), .. }
                 | Phase::Final { .. } => {
                     let (ask, bound) = match &step.phase {
-                        Phase::Final { bound } => (&step.original, bound),
+                        Phase::Final { bound, .. } => (&step.original, bound),
                         Phase::First { ask, bound }
                         | Phase::Candidate {
                             ask,
@@ -859,9 +990,23 @@ impl Runner {
                         _ => None,
                     };
                     let final_ask = matches!(step.phase, Phase::Final { .. });
+                    let abandoned = matches!(
+                        step.phase,
+                        Phase::Final {
+                            abandoned: Some(_),
+                            ..
+                        }
+                    );
                     let answer = relay
                         .key_verdict(run.scope.as_ref(), (session, run_id), ask, bound, deadline)
                         .await;
+                    if candidate.is_some_and(|grant| {
+                        !matches!(&answer, BudgetAnswer::Verdict(Verdict::Allow { hold_id, .. }, _)
+                            if grant.hold.is_some() || hold_id.as_ref().is_some_and(|id| !id.is_empty()))
+                    }) && relay.key_router_changed(&step.present, deadline).await {
+                        self.abandon_key_search(relay, session, &run, step, deadline).await?;
+                        continue;
+                    }
                     match answer {
                         BudgetAnswer::Verdict(
                             Verdict::Allow {
@@ -871,7 +1016,7 @@ impl Runner {
                             owner,
                         ) => {
                             if let Some(grant) = candidate {
-                                let Some(hold) = grant.hold.clone().or_else(|| {
+                                let hold = grant.hold.clone().or_else(|| {
                                     hold_id
                                         .filter(|id| !id.is_empty())
                                         .map(|hold_id| PlacedHold {
@@ -882,21 +1027,43 @@ impl Runner {
                                             admission_id: grant.id.clone(),
                                             owner: Some(owner),
                                         })
-                                }) else {
-                                    return Ok(Progress::Wait(None));
-                                };
-                                self.commit_key_change(
-                                    relay, session, &run, &step, grant, ask, hold,
-                                )?;
-                                continue;
+                                });
+                                if let Some(hold) = hold {
+                                    self.commit_key_change(
+                                        relay, session, &run, &step, grant, ask, hold,
+                                    )?;
+                                    continue;
+                                }
+                                // An allow without a reservation cannot move the run to
+                                // this key. Give back its admission before trying another.
+                                step.limited.push(grant.choice.credential_id.clone());
+                                (
+                                    self.after_unusable_key(relay, session, &run, &step, deadline)
+                                        .await,
+                                    candidate.cloned(),
+                                )
+                            } else {
+                                (
+                                    Phase::Ready {
+                                        choice: None,
+                                        admission: step.present.hold.admission_id.clone(),
+                                    },
+                                    None,
+                                )
                             }
-                            (
-                                Phase::Ready {
-                                    choice: None,
-                                    admission: step.present.hold.admission_id.clone(),
-                                },
-                                None,
-                            )
+                        }
+                        BudgetAnswer::OwnerChanged | BudgetAnswer::GoOn if abandoned => {
+                            let limit = step
+                                .first_limit
+                                .clone()
+                                .expect("only a refusal starts a search");
+                            let mut error = RunError::new(
+                                "permanent",
+                                "the spending limit was reached",
+                                super::super::spend_limit::REASON,
+                            );
+                            error.detail = Some(json!(SpendLimitReached::new(limit)));
+                            return Ok(Progress::End(Box::new(error)));
                         }
                         BudgetAnswer::GoOn if candidate.is_none() => (
                             Phase::Ready {
@@ -934,22 +1101,12 @@ impl Runner {
                                 )
                             } else {
                                 if step.first_limit.is_none() {
-                                    step.first_limit = Some(limit.clone());
+                                    step.first_limit = Some(limit);
                                 }
                                 step.limited.push(credential.to_owned());
-                                let phase = if step.limited.len() >= MAX_LIMITED_KEYS {
-                                    self.last_key_phase(
-                                        relay,
-                                        &run,
-                                        &step,
-                                        step.first_limit.clone().unwrap_or(limit),
-                                        false,
-                                        deadline,
-                                    )
-                                    .await
-                                } else {
-                                    step.next_route(session)
-                                };
+                                let phase = self
+                                    .after_unusable_key(relay, session, &run, &step, deadline)
+                                    .await;
                                 (phase, candidate.cloned())
                             }
                         }
@@ -983,7 +1140,7 @@ impl Runner {
                 },
                 None => phase,
             };
-            self.save_key_phase(session, &run, step, phase)?;
+            self.save_key_phase(session, &run, step, phase, None)?;
         }
     }
 

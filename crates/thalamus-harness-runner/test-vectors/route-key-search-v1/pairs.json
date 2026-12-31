@@ -1578,6 +1578,36 @@
                 "result": {
                   "decision": "refuse",
                   "limit": {
+                    "id": "credential-1",
+                    "limit_nanos": 100,
+                    "period": "day",
+                    "resets_at_ms": 1800000060000,
+                    "scope": "sign_in",
+                    "spent_nanos": 100
+                  }
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "card": "never",
+                "credential_id": "credential-1",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "serial-search-run",
+                "strict_placement": true
+              }
+            }
+          },
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "refuse",
+                  "limit": {
                     "id": "credential-2",
                     "limit_nanos": 100,
                     "period": "day",
@@ -1746,6 +1776,36 @@
           }
         },
         "tracker": [
+          {
+            "answer": {
+              "body": {
+                "result": {
+                  "decision": "refuse",
+                  "limit": {
+                    "id": "credential-1",
+                    "limit_nanos": 100,
+                    "period": "day",
+                    "resets_at_ms": 1800000060000,
+                    "scope": "sign_in",
+                    "spent_nanos": 100
+                  }
+                }
+              },
+              "type": "response"
+            },
+            "question": {
+              "method": "budget.verdict",
+              "params": {
+                "card": "never",
+                "credential_id": "credential-1",
+                "decision_id": "dec_000000000000",
+                "est_cost_nanos": 130048000,
+                "kind": "model",
+                "request_id": "serial-search-run",
+                "strict_placement": true
+              }
+            }
+          },
           {
             "answer": {
               "body": {

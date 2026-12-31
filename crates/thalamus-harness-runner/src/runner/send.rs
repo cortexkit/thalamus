@@ -2731,6 +2731,7 @@ impl Runner {
             // Set by the store when it writes a new record (`Tx::put_session`).
             serves_server_fallback: false,
             changed_messages: false,
+            signs_after: None,
         };
         if head.is_some() {
             // Until the record is written, a refusal undoes the launch, so a refused start
@@ -3874,6 +3875,7 @@ impl Runner {
                         first_reply: None,
                         steers: vec![],
                         cancel_requested: false,
+                        stopped_by_person: false,
                         started_at: None,
                         ended_at: Some(now),
                         structured_output: None,
@@ -3932,6 +3934,7 @@ impl Runner {
                         first_reply: None,
                         steers: vec![],
                         cancel_requested: false,
+                        stopped_by_person: false,
                         started_at: None,
                         ended_at: None,
                         structured_output: None,
@@ -3968,6 +3971,11 @@ impl Runner {
                 let mut current = active.clone().expect("interrupt has an active run");
                 if !self.cancel_spend_pause_in(tx, &mut current)? {
                     current.cancel_requested = true;
+                    current.stopped_by_person |= super::answer_check::is_from_person(
+                        session,
+                        send.sender.as_deref(),
+                        &send.marks,
+                    );
                     tx.put_run(&current.run_id, &current)?;
                 }
             } else if delivery == "interrupt" {

@@ -9,7 +9,8 @@
 //! message after the fact that the model never sees, left out of the served form so
 //! the harness's own bookkeeping can't change a message's served bytes.
 use super::super::promote::{PromotionEvidence, SteerReply};
-use crate::neutral::{antigravity::StepNames, reply_text};
+use crate::neutral::antigravity::StepNames;
+use crate::neutral::reply_text::{self, Cleaning, Replies};
 use serde::{Deserialize, Serialize};
 #[cfg(any(test, feature = "test-seams"))]
 use serde_json::json;
@@ -520,18 +521,14 @@ pub fn rows_after<R: Clone + std::borrow::Borrow<Value>>(
 
 /// A message's served form: the stored message under `profile`'s strip list (the
 /// contract's `served_bytes::served_body`), without the members the harness adds after
-/// the fact for its own bookkeeping, and, when `cleans_replies`, with each text part of
-/// a model reply cleaned of the tag notation the model echoed (`clean_reply`, the rule
+/// the fact for its own bookkeeping, and with each text part of a model reply cleaned by
+/// `cleaning` of the tag notation the model echoed (`clean_reply`, the rule
 /// the compaction view library maps replies with). The harness stores a reply exactly
 /// as the model wrote it, `§32§ ` prefix included, and keeps it; every read serves it
 /// cleaned. A person's text, a tool's output and every other message are served as
 /// stored. A profile the contract doesn't name is refused, so a session is never
 /// rebuilt by the wrong rule.
-pub fn served_message(
-    profile: &str,
-    cleans_replies: bool,
-    message: &Value,
-) -> Result<Value, String> {
+pub fn served_message(profile: &str, cleaning: Cleaning, message: &Value) -> Result<Value, String> {
     let mut served = if profile == crate::compaction::GEMINI_SERIALIZER_PROFILE {
         // The native reader already omits provider bookkeeping. Its raw step seal
         // stays in the body so even a change outside the visible parts is detected.
@@ -543,8 +540,8 @@ pub fn served_message(
     if profile == crate::compaction::PI_SERIALIZER_PROFILE {
         omit_pi_tool_display(&mut served);
     }
-    if cleans_replies {
-        clean_reply_text(profile, &mut served, reply_text::PLAN_VERSION);
+    if cleaning != Cleaning::AsWritten {
+        clean_reply_text(profile, &mut served, |text| cleaning.clean(text));
     }
     Ok(served)
 }
@@ -573,9 +570,8 @@ pub fn omit_pi_tool_display(entry: &mut Value) {
 /// rule carry the digest of that form ([`served_with_seal`]).
 const EARLIER_CLEANING_PLAN: u32 = 3;
 
-/// Clean each text part of a model reply in place, in `profile`'s message shape, as the view
-/// library's plan version `version` cleans it.
-fn clean_reply_text(profile: &str, message: &mut Value, version: u32) {
+/// Clean each text part of a model reply in place, in `profile`'s message shape.
+fn clean_reply_text(profile: &str, message: &mut Value, clean: impl Fn(&str) -> String) {
     let parts = match profile {
         // An OpenCode 2 row: `{"type": "assistant", "content": [{"type": "text", ...}]}`.
         crate::compaction::OPENCODE2_SERIALIZER_PROFILE if message["type"] == "assistant" => {
@@ -600,8 +596,7 @@ fn clean_reply_text(profile: &str, message: &mut Value, version: u32) {
             continue;
         }
         if let Some(text) = part.get("text").and_then(Value::as_str) {
-            let cleaned = reply_text::clean_for(version, text);
-            part["text"] = Value::String(cleaned);
+            part["text"] = Value::String(clean(text));
         }
     }
 }
@@ -609,13 +604,10 @@ fn clean_reply_text(profile: &str, message: &mut Value, version: u32) {
 /// A model reply's served form as the earlier cleaning rule gave it
 /// ([`EARLIER_CLEANING_PLAN`]). Never served: it exists to recognise a stored digest.
 pub(crate) fn served_cleaned_before(profile: &str, message: &Value) -> Result<Value, String> {
-    served_cleaned_for(EARLIER_CLEANING_PLAN, profile, message)
-}
-
-/// A model reply's served form as the view library's plan version `version` cleans it.
-fn served_cleaned_for(version: u32, profile: &str, message: &Value) -> Result<Value, String> {
-    let mut served = served_message(profile, false, message)?;
-    clean_reply_text(profile, &mut served, version);
+    let mut served = served_message(profile, Cleaning::AsWritten, message)?;
+    clean_reply_text(profile, &mut served, |text| {
+        reply_text::clean_for(EARLIER_CLEANING_PLAN, text)
+    });
     Ok(served)
 }
 
@@ -663,17 +655,17 @@ pub(crate) enum Sealed {
 /// serves that.
 pub(crate) fn served_with_seal(
     profile: &str,
-    cleans_replies: bool,
+    cleaning: Cleaning,
     host: &Value,
     digest: &str,
 ) -> Result<Option<(Value, Sealed)>, String> {
-    let full = match_seal(profile, cleans_replies, host, digest)?;
+    let full = match_seal(profile, cleaning, host, digest)?;
     if full.is_none() {
         if let Some(named) = with_direct_callers(profile, host) {
             // The form is served as it is now: readers never showed the member.
-            if match_seal(profile, cleans_replies, &named, digest)?.is_some() {
+            if match_seal(profile, cleaning, &named, digest)?.is_some() {
                 return Ok(Some((
-                    served_message(profile, cleans_replies, host)?,
+                    served_message(profile, cleaning, host)?,
                     Sealed::Earlier { retexted: false },
                 )));
             }
@@ -689,7 +681,7 @@ pub(crate) fn served_with_seal(
     // The seal, not the current server version, says which form the reader was served.
     let mut without_retry = host.clone();
     omit_opencode2_retry(&mut without_retry);
-    match_seal(profile, cleans_replies, &without_retry, digest)
+    match_seal(profile, cleaning, &without_retry, digest)
 }
 
 /// A Messages API answer with calls as builds up to 0.1.0 served it until the answer was sent
@@ -712,28 +704,36 @@ fn with_direct_callers(profile: &str, host: &Value) -> Option<Value> {
 
 fn match_seal(
     profile: &str,
-    cleans_replies: bool,
+    cleaning: Cleaning,
     host: &Value,
     digest: &str,
 ) -> Result<Option<(Value, Sealed)>, String> {
-    let served = served_message(profile, cleans_replies, host)?;
-    if is_digest_of(&served, digest) {
+    // The digest says which rule the reply was stored by. A session changes its rule at one
+    // message, so a reply can have either, and keeps the text that its readers have.
+    let by_rule = |rule| -> Result<_, String> {
+        let served = served_message(profile, rule, host)?;
+        let same = is_digest_of(&served, digest);
+        Ok((served, same))
+    };
+    let (mut served, same) = by_rule(cleaning)?;
+    if same {
         return Ok(Some((served, Sealed::Current)));
     }
-    if !cleans_replies {
-        return Ok(None);
+    let other = match cleaning {
+        Cleaning::AsWritten => return Ok(None),
+        Cleaning::EverySign => Cleaning::CopiedNumbers,
+        Cleaning::CopiedNumbers => Cleaning::EverySign,
+    };
+    let (by_other, same) = by_rule(other)?;
+    if same {
+        return Ok(Some((by_other, Sealed::Current)));
+    }
+    if other == Cleaning::EverySign {
+        // The forms before this rule are all older than a session's own section signs.
+        served = by_other;
     }
     let before = served_cleaned_before(profile, host)?;
-    let earlier = is_digest_of(&before, digest);
-    if !earlier {
-        // The module's next version stores a reply with its own section signs. After an undo such
-        // a reply is still the same message, and keeps the text that its readers have.
-        let next = served_cleaned_for(reply_text::KEEPS_SECTION_SIGNS, profile, host)?;
-        if is_digest_of(&next, digest) {
-            return Ok(Some((next, Sealed::Current)));
-        }
-    }
-    if earlier || is_digest_of(&served_message(profile, false, host)?, digest) {
+    if is_digest_of(&before, digest) || by_rule(Cleaning::AsWritten)?.1 {
         let retexted = before != served;
         let shown = if retexted { before } else { served };
         return Ok(Some((shown, Sealed::Earlier { retexted })));
@@ -744,11 +744,11 @@ fn match_seal(
 /// [`served_with_seal`] for a caller that only needs the message.
 pub fn served_if_unchanged(
     profile: &str,
-    cleans_replies: bool,
+    cleaning: Cleaning,
     host: &Value,
     digest: &str,
 ) -> Result<Option<Value>, String> {
-    Ok(served_with_seal(profile, cleans_replies, host, digest)?.map(|(served, _)| served))
+    Ok(served_with_seal(profile, cleaning, host, digest)?.map(|(served, _)| served))
 }
 
 /// The digest an entry is stored under: the contract's content digest of its served
@@ -770,7 +770,7 @@ pub(crate) fn is_digest_of(served: &Value, digest: &str) -> bool {
 
 /// Whether `message` carries a member `profile`'s strip list leaves out.
 pub(crate) fn carries_stripped(profile: &str, message: &Value) -> Result<bool, String> {
-    Ok(served_message(profile, false, message)? != *message)
+    Ok(served_message(profile, Cleaning::AsWritten, message)? != *message)
 }
 
 /// Replies that reads found on the digest of an earlier served form whose text the
@@ -824,9 +824,9 @@ pub struct ContentSources {
     pub number_fill_pages: Arc<NumberFillPages>,
     /// Replies whose stored digest names an earlier served form ([`EarlierSeals`]).
     pub(crate) earlier: Arc<EarlierSeals>,
-    /// Whether each session's model replies are served cleaned
-    /// ([`crate::runner::SessionRecord::cleans_replies`]), fixed for the session's life.
-    cleans: Mutex<HashMap<String, bool>>,
+    /// How each session's model replies are served
+    /// ([`crate::runner::SessionRecord::replies`]).
+    replies: Mutex<HashMap<String, Replies>>,
     /// Bodies read lately that reads ask for again and again ([`BodyCache`]).
     pub(crate) bodies: Arc<BodyCache>,
     /// The part of a running turn's summary each session's last rewrite folded.
@@ -840,7 +840,7 @@ impl ContentSources {
             open: Default::default(),
             number_fill_pages: Default::default(),
             earlier: Default::default(),
-            cleans: Default::default(),
+            replies: Default::default(),
             bodies: Default::default(),
             folds: Default::default(),
         }
@@ -924,35 +924,32 @@ impl ContentSources {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(session_ref);
-        self.cleans
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(session_ref);
+        self.forget_replies(session_ref);
         self.bodies.forget(session_ref);
         self.folds.forget(session_ref);
         self.earlier.take(session_ref);
     }
 
-    /// Whether `session_ref` serves its replies cleaned, once known.
-    pub(crate) fn cleans(&self, session_ref: &str) -> Option<bool> {
-        self.cleans
+    /// How `session_ref` serves its replies, once known.
+    pub(crate) fn replies(&self, session_ref: &str) -> Option<Replies> {
+        self.replies
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get(session_ref)
             .copied()
     }
 
-    pub(crate) fn remember_cleans(&self, session_ref: &str, cleans: bool) {
-        self.cleans
+    pub(crate) fn remember_replies(&self, session_ref: &str, replies: Replies) {
+        self.replies
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .insert(session_ref.to_owned(), cleans);
+            .insert(session_ref.to_owned(), replies);
     }
 
-    /// Forget whether `session_ref` serves its replies cleaned, after an applied plan
-    /// change gave it a compaction item: its requests render tag numbers from then on.
-    pub(crate) fn forget_cleans(&self, session_ref: &str) {
-        self.cleans
+    /// Forget how `session_ref` serves its replies, after its record changed it: an applied
+    /// plan change gave it a compaction item, so its requests show numbers from then on.
+    pub(crate) fn forget_replies(&self, session_ref: &str) {
+        self.replies
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(session_ref);
@@ -975,13 +972,13 @@ const CACHED_BODIES: usize = 32;
 const CACHED_BODY_BYTES: usize = 256 * 1024;
 
 /// One cached body's key: the session, the message, the digest the read that served the
-/// body checked it against, and whether that read served replies cleaned.
+/// body checked it against, and how that read served replies.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BodyKey {
     pub session_ref: String,
     pub mid: String,
     pub digest: String,
-    pub cleans: bool,
+    pub cleaning: Cleaning,
 }
 
 /// Served bodies of messages that reads ask for again and again: a session's newest
@@ -1351,16 +1348,24 @@ mod tests {
             shown["message"]["details"]["cortexkit/harness-display"] =
                 json!({"diff":"display only"});
             let sealed = entry_digest(&plain);
-            assert_eq!(served_message("pi", true, &plain).unwrap(), plain);
-            assert_eq!(served_message("pi", true, &shown).unwrap(), plain);
             assert_eq!(
-                served_if_unchanged("pi", true, &shown, &sealed).unwrap(),
+                served_message("pi", Cleaning::EverySign, &plain).unwrap(),
+                plain
+            );
+            assert_eq!(
+                served_message("pi", Cleaning::EverySign, &shown).unwrap(),
+                plain
+            );
+            assert_eq!(
+                served_if_unchanged("pi", Cleaning::EverySign, &shown, &sealed).unwrap(),
                 Some(plain)
             );
             shown["message"]["content"][0]["text"] = json!("changed text");
-            assert!(served_if_unchanged("pi", true, &shown, &sealed)
-                .unwrap()
-                .is_none());
+            assert!(
+                served_if_unchanged("pi", Cleaning::EverySign, &shown, &sealed)
+                    .unwrap()
+                    .is_none()
+            );
         }
     }
 
@@ -1368,7 +1373,7 @@ mod tests {
     fn the_opencode_strip_list_leaves_out_only_a_user_messages_summary() {
         let user =
             json!({"info": {"id": "m1", "role": "user", "summary": {"diffs": []}}, "parts": []});
-        let served = served_message("opencode-aisdk", false, &user).unwrap();
+        let served = served_message("opencode-aisdk", Cleaning::AsWritten, &user).unwrap();
         assert_eq!(
             served,
             json!({"info": {"id": "m1", "role": "user"}, "parts": []})
@@ -1378,13 +1383,16 @@ mod tests {
         let assistant =
             json!({"info": {"id": "m2", "role": "assistant", "summary": true}, "parts": []});
         assert_eq!(
-            served_message("opencode-aisdk", false, &assistant).unwrap(),
+            served_message("opencode-aisdk", Cleaning::AsWritten, &assistant).unwrap(),
             assistant
         );
         assert!(!carries_stripped("opencode-aisdk", &assistant).unwrap());
         // Other profiles strip nothing, and a profile the contract doesn't name is refused.
-        assert_eq!(served_message("pi", false, &user).unwrap(), user);
-        assert!(served_message("unknown-profile", false, &user).is_err());
+        assert_eq!(
+            served_message("pi", Cleaning::AsWritten, &user).unwrap(),
+            user
+        );
+        assert!(served_message("unknown-profile", Cleaning::AsWritten, &user).is_err());
     }
 
     #[test]
@@ -1398,8 +1406,9 @@ mod tests {
             "error": {"type": "provider.invalid-output", "message": "stream ended"}});
         let new_seal = entry_digest(&body);
         let legacy_seal = entry_digest(&with_retry);
-        let read =
-            |row: &Value, seal: &str| served_if_unchanged("opencode-v2", false, row, seal).unwrap();
+        let read = |row: &Value, seal: &str| {
+            served_if_unchanged("opencode-v2", Cleaning::AsWritten, row, seal).unwrap()
+        };
 
         assert_eq!(read(&with_retry, &new_seal), Some(body.clone()));
         assert_eq!(read(&body, &new_seal), Some(body.clone()));
@@ -1423,37 +1432,51 @@ mod tests {
         let echoed = format!("{sign}35{sign} ok");
         let reply = json!({"id": "a1", "type": "assistant", "time": {"created": 1},
             "content": [{"type": "text", "text": echoed}, {"type": "reasoning", "text": echoed}]});
-        let served = served_message("opencode-v2", true, &reply).unwrap();
+        let served = served_message("opencode-v2", Cleaning::EverySign, &reply).unwrap();
         assert_eq!(served["content"][0]["text"], "ok");
         assert_eq!(
             served["content"][1]["text"], echoed,
             "reasoning is shown as written"
         );
-        assert_eq!(served_message("opencode-v2", false, &reply).unwrap(), reply);
+        assert_eq!(
+            served_message("opencode-v2", Cleaning::AsWritten, &reply).unwrap(),
+            reply
+        );
         let typed = json!({"id": "u1", "type": "user", "text": format!("{sign}1{sign} is it")});
-        assert_eq!(served_message("opencode-v2", true, &typed).unwrap(), typed);
+        assert_eq!(
+            served_message("opencode-v2", Cleaning::EverySign, &typed).unwrap(),
+            typed
+        );
         let pi = json!({"type": "message", "id": "e1", "message": {"role": "assistant",
             "content": [{"type": "text", "text": echoed}]}});
         assert_eq!(
-            served_message("pi", true, &pi).unwrap()["message"]["content"][0]["text"],
+            served_message("pi", Cleaning::EverySign, &pi).unwrap()["message"]["content"][0]
+                ["text"],
             "ok"
         );
         let result = json!({"type": "message", "id": "e2", "message": {"role": "toolResult",
             "content": [{"type": "text", "text": echoed}]}});
-        assert_eq!(served_message("pi", true, &result).unwrap(), result);
+        assert_eq!(
+            served_message("pi", Cleaning::EverySign, &result).unwrap(),
+            result
+        );
         // A digest taken before cleaning, over the strip list's form, still matches.
         let legacy = super::super::transcript::digest(&reply);
         assert_eq!(
-            served_if_unchanged("opencode-v2", true, &reply, &legacy).unwrap(),
+            served_if_unchanged("opencode-v2", Cleaning::EverySign, &reply, &legacy).unwrap(),
             Some(served.clone())
         );
         let current = super::super::transcript::digest(&served);
-        assert!(served_if_unchanged("opencode-v2", true, &reply, &current)
-            .unwrap()
-            .is_some());
-        assert!(served_if_unchanged("opencode-v2", true, &reply, "other")
-            .unwrap()
-            .is_none());
+        assert!(
+            served_if_unchanged("opencode-v2", Cleaning::EverySign, &reply, &current)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            served_if_unchanged("opencode-v2", Cleaning::EverySign, &reply, "other")
+                .unwrap()
+                .is_none()
+        );
     }
 
     /// On every host, a reply whose digest was taken under the earlier cleaning rule is
@@ -1488,29 +1511,38 @@ mod tests {
         ];
         for (profile, reply, at) in replies {
             let before = served_cleaned_before(profile, &reply).unwrap();
-            let now = served_message(profile, true, &reply).unwrap();
+            let now = served_message(profile, Cleaning::EverySign, &reply).unwrap();
             assert_eq!(before.pointer(at).unwrap(), "Done . The file  holds it");
             assert_eq!(now.pointer(at).unwrap(), "Done. The file holds it");
             assert_eq!(
-                served_with_seal(profile, true, &reply, &entry_digest(&before)).unwrap(),
+                served_with_seal(profile, Cleaning::EverySign, &reply, &entry_digest(&before))
+                    .unwrap(),
                 Some((before.clone(), Sealed::Earlier { retexted: true })),
                 "{profile}"
             );
             assert_eq!(
-                served_with_seal(profile, true, &reply, &entry_digest(&now)).unwrap(),
+                served_with_seal(profile, Cleaning::EverySign, &reply, &entry_digest(&now))
+                    .unwrap(),
                 Some((now.clone(), Sealed::Current)),
                 "{profile}"
             );
             // Taken in before replies were cleaned at all: an earlier form too. Readers
             // were shown the earlier rule's text for it, so that stays the text served.
-            let uncleaned = served_message(profile, false, &reply).unwrap();
+            let uncleaned = served_message(profile, Cleaning::AsWritten, &reply).unwrap();
             assert_eq!(
-                served_with_seal(profile, true, &reply, &entry_digest(&uncleaned)).unwrap(),
+                served_with_seal(
+                    profile,
+                    Cleaning::EverySign,
+                    &reply,
+                    &entry_digest(&uncleaned)
+                )
+                .unwrap(),
                 Some((before.clone(), Sealed::Earlier { retexted: true })),
                 "{profile}"
             );
             assert_eq!(
-                served_with_seal(profile, false, &reply, &entry_digest(&before)).unwrap(),
+                served_with_seal(profile, Cleaning::AsWritten, &reply, &entry_digest(&before))
+                    .unwrap(),
                 None,
                 "{profile}"
             );
@@ -1518,35 +1550,43 @@ mod tests {
         // A reply the two rules clean alike was never served in another text.
         let plain = json!({"id": "a2", "type": "assistant", "time": {"created": 1},
             "content": text(&format!("{sign}7{sign} ok"))});
-        let uncleaned = served_message("opencode-v2", false, &plain).unwrap();
+        let uncleaned = served_message("opencode-v2", Cleaning::AsWritten, &plain).unwrap();
         assert_eq!(
-            served_with_seal("opencode-v2", true, &plain, &entry_digest(&uncleaned))
-                .unwrap()
-                .map(|(_, sealed)| sealed),
+            served_with_seal(
+                "opencode-v2",
+                Cleaning::EverySign,
+                &plain,
+                &entry_digest(&uncleaned)
+            )
+            .unwrap()
+            .map(|(_, sealed)| sealed),
             Some(Sealed::Earlier { retexted: false })
         );
     }
 
-    /// After an undo, a reply that the module's next version stored with its own section signs is
-    /// read as that version served it. Everything this version stores itself is without them.
+    /// A session goes from one rule to the other at one message, and each reply keeps the form it
+    /// was stored in, whichever rule a read expects.
     #[test]
-    fn a_reply_that_the_next_version_stored_is_still_read() {
-        for written in ["§7§ See § 433 BGB.", "See § 433 BGB."] {
-            let reply = |text: &str| {
-                json!({"id": "a1", "type": "assistant", "time": {"created": 1},
-                    "content": [{"type": "text", "text": text}]})
-            };
-            let host = reply(written);
-            let next = reply("See § 433 BGB.");
-            assert_eq!(
-                served_with_seal("opencode-v2", true, &host, &entry_digest(&next)).unwrap(),
-                Some((next, Sealed::Current)),
-                "{written}"
-            );
-            assert_eq!(
-                served_message("opencode-v2", true, &host).unwrap(),
-                reply("See  433 BGB.")
-            );
+    fn a_reply_is_read_by_the_rule_it_was_stored_by() {
+        let reply = |text: &str| {
+            json!({"id": "a1", "type": "assistant", "time": {"created": 1},
+                "content": [{"type": "text", "text": text}]})
+        };
+        let host = reply("§7§ See § 433 BGB.");
+        for (rule, shown) in [
+            (Cleaning::EverySign, "See  433 BGB."),
+            (Cleaning::CopiedNumbers, "See § 433 BGB."),
+        ] {
+            let served = reply(shown);
+            assert_eq!(served_message("opencode-v2", rule, &host).unwrap(), served);
+            for expected in [Cleaning::EverySign, Cleaning::CopiedNumbers] {
+                assert_eq!(
+                    served_with_seal("opencode-v2", expected, &host, &entry_digest(&served))
+                        .unwrap(),
+                    Some((served.clone(), Sealed::Current)),
+                    "{rule:?} read as {expected:?}"
+                );
+            }
         }
     }
 
@@ -1565,20 +1605,20 @@ mod tests {
             before["content"][call]["caller"] = json!({"type": "direct"});
         }
         let profile = crate::compaction::ANTHROPIC_SERIALIZER_PROFILE;
-        for cleans in [false, true] {
+        for cleaning in [Cleaning::AsWritten, Cleaning::EverySign] {
             assert_eq!(
-                served_with_seal(profile, cleans, &now, &entry_digest(&before)).unwrap(),
+                served_with_seal(profile, cleaning, &now, &entry_digest(&before)).unwrap(),
                 Some((now.clone(), Sealed::Earlier { retexted: false }))
             );
             assert_eq!(
-                served_with_seal(profile, cleans, &now, &entry_digest(&now)).unwrap(),
+                served_with_seal(profile, cleaning, &now, &entry_digest(&now)).unwrap(),
                 Some((now.clone(), Sealed::Current))
             );
         }
         // Another change is still a change.
         before["content"][1]["input"] = json!({"text": "other"});
         assert_eq!(
-            served_with_seal(profile, true, &now, &entry_digest(&before)).unwrap(),
+            served_with_seal(profile, Cleaning::EverySign, &now, &entry_digest(&before)).unwrap(),
             None
         );
     }

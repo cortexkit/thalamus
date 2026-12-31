@@ -264,7 +264,7 @@ pub(super) async fn release_once(
     Ok(Some(Duration::ZERO))
 }
 
-/// Take back one approval that an ended run left open.
+/// Take back one approval that a run no longer waits for.
 pub(super) async fn withdraw_once(
     store: &Store,
     relay: &Relay,
@@ -301,7 +301,8 @@ pub(super) fn unknown_hold_end() -> u64 {
 
 impl Runner {
     /// An answer that came after its step had stopped waiting. A run that goes on asks again and
-    /// gets the same answer. For one that is over, whatever the answer left behind goes back.
+    /// gets the same answer. A cancelled run cannot take an approval even while the host
+    /// is still stopping; the terminal write only sees approvals saved in a pause.
     pub(crate) fn settle_late_verdict(
         &self,
         late: &crate::routing::LateVerdict,
@@ -324,11 +325,12 @@ impl Runner {
         }
         self.store.write(&late.session, |tx| {
             let run = tx.run_state::<RunRecord>(&late.run_id)?;
-            if run.as_ref().is_some_and(|run| !run.terminal()) {
-                return Ok(());
-            }
-            if asks {
+            let ended = run.as_ref().is_none_or(RunRecord::terminal);
+            if asks && (ended || run.as_ref().is_some_and(|run| run.cancel_requested)) {
                 tx.owe_card_withdrawal(&late.owner, &late.request_id, late.scope.as_ref())?;
+            }
+            if !ended {
+                return Ok(());
             }
             let own = run.as_ref().and_then(|run| run.budget_hold.as_ref());
             if let Some(hold) =

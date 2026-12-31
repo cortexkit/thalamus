@@ -164,8 +164,8 @@ async fn personal_check_needs_the_expected_route_and_nonempty_tools() {
     check.tools(&Ok(json!({"tools": [],"missing":[],"too_old":["aft"]})));
     assert!(matches!(&*progress.borrow(), Progress::TooOld(parts) if parts == &["aft"]));
     assert_eq!(
-        failure(App::Pi, "too_old", Some("Code Tools"))["message"],
-        "Your version of Code Tools is too old for your own Pi. Update CortexKit and try again."
+        failure(App::Pi, "too_old", Some("Agent Foundational Toolkit"))["message"],
+        "Your version of Agent Foundational Toolkit is too old for your own Pi. Update CortexKit and try again."
     );
     check.tools(&Ok(
         json!({"tools": [{"name":"test_tool"}],"too_old":["magic-context"]}),

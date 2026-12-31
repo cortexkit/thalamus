@@ -69,6 +69,7 @@ export function heldAnswer(held: Record<string, unknown>, answer: Record<string,
   if (held.generation == null || held.generation !== answer.generation) return differs("plan_changed");
   if (held.view === undefined || held.view !== (answer.view_version ?? null)) return differs("view_changed");
   if (held.epoch == null || held.epoch !== answer.render_epoch) return differs("epoch_changed");
+  if ((held.signs === true) !== (plan.signs_above !== undefined)) return differs("epoch_changed");
   const at = plan.items.findIndex((item: any) => item.item === "entry" && item.mid === held.through);
   if (typeof held.through !== "string" || at < 0) return differs("through_not_planned");
   if ("leaf" in held && held.leaf !== plan.through) return differs("leaf_unread");

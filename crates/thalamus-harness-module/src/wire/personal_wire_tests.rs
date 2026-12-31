@@ -171,6 +171,31 @@ impl Daemon {
         .unwrap_or_else(|_| panic!("the module didn't answer: {calls:?}"))
     }
 
+    /// Serve the module until the last scope has ended. It asks Agent Foundational Toolkit about commands
+    /// between the app's word and the end.
+    async fn scopes_end(&mut self) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !self.scopes.is_empty() {
+                let frame = read_frame(&mut self.control)
+                    .await
+                    .unwrap()
+                    .expect("module stopped before its scopes ended");
+                if frame.header.ty != FrameType::Request {
+                    continue;
+                }
+                if frame.header.channel == 0 {
+                    self.scope_request(frame).await;
+                } else {
+                    let body = serde_json::from_slice(&frame.body).unwrap();
+                    self.notices.push((frame.header.channel, body));
+                    self.app_requests.push_back(frame);
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("these scopes never ended: {:?}", self.scopes));
+    }
+
     async fn scope_request(&mut self, frame: Frame) {
         let body: Value = serde_json::from_slice(&frame.body).unwrap();
         let requested = match body["op"].as_str() {
@@ -413,6 +438,28 @@ fn own_store(folder: &Path) -> PathBuf {
     path
 }
 
+/// The tables in which OpenCode 2.7.0 keeps the messages of the chats of [`own_store`].
+fn with_messages(database: &Path) {
+    rusqlite::Connection::open(database)
+        .unwrap()
+        .execute_batch(
+            "ALTER TABLE session_v2 ADD COLUMN directory TEXT NOT NULL DEFAULT '/place';
+             ALTER TABLE session_v2 ADD COLUMN fork_session_id TEXT;
+             ALTER TABLE session_v2 ADD COLUMN fork_boundary TEXT;
+             ALTER TABLE session_v2 ADD COLUMN revert TEXT;
+             ALTER TABLE session_v2 ADD COLUMN version TEXT NOT NULL DEFAULT '2.7.0';
+             CREATE TABLE session_message(id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+             type TEXT NOT NULL, seq INTEGER NOT NULL, data TEXT NOT NULL,
+             time_created INTEGER DEFAULT 1, time_updated INTEGER DEFAULT 1,
+             UNIQUE(session_id,seq));
+             CREATE INDEX by_row_type ON session_message(session_id,type,seq);
+             CREATE TABLE session_part(session_id TEXT NOT NULL,message_id TEXT NOT NULL,
+             ordinal INTEGER NOT NULL,type TEXT NOT NULL,data TEXT NOT NULL);
+             CREATE INDEX by_message ON session_part(session_id,message_id,ordinal);",
+        )
+        .unwrap();
+}
+
 fn app_attach(folder: &Path, database: &Path) -> Value {
     json!({"method":"personal.attach","params":{
         "format":1,"app":{"harness":"opencode2","version":"2.7.0","channel":"latest"},
@@ -620,7 +667,7 @@ async fn personal_double_open_keeps_one_session_scope_and_plan_and_one_window_ca
     assert_eq!(daemon.scopes, scopes);
     let (ty, answer) = daemon.ask(8, chat("personal.closed")).await;
     assert_eq!(ty, FrameType::Response, "{answer}");
-    assert!(daemon.scopes.is_empty());
+    daemon.scopes_end().await;
     drop(store);
     daemon.end().await;
 }

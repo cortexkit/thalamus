@@ -30,7 +30,8 @@ without an automatic retry (`stopped`), or Engram has taken none of its waiting 
 for 15 minutes (`behind`), in that order. The member is absent when there is nothing to
 report, including during a move or when the chat isn't backed up here. Its `since_ms`
 is the refusal time, or for `behind` the time the producer first saw waiting work since
-the last progress. The producer may see that work later than the oldest waiting change.
+the last progress, even across a restart. The producer may see that work later than the
+oldest waiting change.
 `causes`, when present, use the same refusal codes as health. Backup status changes move
 `updated_at`, not `history_version` or the message ordinals. They don't hold up sends or
 runs and aren't shown to the model.
@@ -92,7 +93,7 @@ every format that this version can read in each store, and `session.head` (`seal
 and the freeze answer name those that a chat's own files need. They leave the names out when
 the files can't be read just now, and Agent Coordination then offers no move to another
 runner. `exports` and `imports` name OpenCode 2, Claude Code, Pi and Antigravity
-([recorded answer](../crates/thalamus-harness-module/test-vectors/thalamus-sealed-history-describe-v5.7/)).
+([recorded answer](../crates/thalamus-harness-module/test-vectors/thalamus-sealed-history-describe-v5.8/)).
 It lists `harness_move.freeze`, `harness_move.export`,
 `harness_move.import`, `harness_move.abort`, `harness_move.package_page`,
 `harness_move.media_page`, `harness_move.release_package`, `sealed_history.leave`,
@@ -905,7 +906,13 @@ there is one, and otherwise places the note according to the provider's message-
   (`run.cancel`, `session.stop_all` or an interrupting send), a plan tool call that hasn't
   gone to its provider is refused on every host with "The turn was stopped before the call
   ran.", for as long as the host still ends that turn. A call that its provider already has
-  is cancelled.
+  is cancelled. If a person stopped the run (`run.cancel` with `reason: "person_stopped"`,
+  `session.stop_all`, or an interrupting message of the person's own), the provider is told
+  first: `tool.withdraw` with the same `reason` goes out for each such call, also for one
+  that waits for an approval, and the request is cut once the provider answered or after two
+  seconds. A provider can then close the question that the call left open. Any other end of a
+  run gives no reason. A provider that refuses the `reason` gets the withdrawal once more
+  without it. In a person's own OpenCode or Pi, stopping the turn counts as the person's.
 - **Datetime templates (llm-runner §9.7).** OpenCode 2, Pi and Claude Code declare
   `template_datetime` in `role.describe`. Composers send plans with these slots
   only to runners declaring the group. A slot declared as

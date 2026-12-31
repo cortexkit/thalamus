@@ -80,6 +80,28 @@ impl Question {
         {
             return None;
         }
+        Some(Self::new(relay, (session, run), id, module, deadline, fork))
+    }
+
+    pub(super) fn for_key(
+        relay: &Arc<Relay>,
+        run: (&str, &str),
+        id: &str,
+        module: &str,
+        deadline: Instant,
+    ) -> Self {
+        // Even a router without a release method can return a hold that needs to go back.
+        Self::new(relay, run, id, module, deadline, false)
+    }
+
+    fn new(
+        relay: &Arc<Relay>,
+        (session, run): (&str, &str),
+        id: &str,
+        module: &str,
+        deadline: Instant,
+        fork: bool,
+    ) -> Self {
         // Use the outbox's wall-clock anchor (not the run's logical clock). Round
         // up so a deadline with fractional milliseconds is never shortened.
         let left = deadline.saturating_duration_since(Instant::now());
@@ -101,7 +123,7 @@ impl Question {
             active.calls += 1;
             active.deadline_ms = active.deadline_ms.max(repeat_after_ms);
         }
-        Some(Self {
+        Self {
             relay: relay.clone(),
             run,
             id: id.into(),
@@ -111,7 +133,7 @@ impl Question {
                 module: module.into(),
                 repeat_after_ms: Some(repeat_after_ms),
             },
-        })
+        }
     }
 
     /// Returns true if any overlapping ask under this id installed its admission.
@@ -156,6 +178,9 @@ impl Question {
         let relay = &self.relay;
         let _order = relay.order();
         Ok(relay.outbox.store().with_conn_fenced(|tx| {
+            if abandoned_key(tx, &self.id)? {
+                return Ok(false);
+            }
             let Some((false, mut questions)) = read_summary(tx, &self.run, false)? else {
                 return Ok(false);
             };
@@ -370,6 +395,43 @@ fn insert(
     )
 }
 
+pub(crate) fn abandoned_key(tx: &Connection, id: &str) -> rusqlite::Result<bool> {
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM harness_runner_routing_outbox
+          WHERE event_id=?1 AND json_extract(params,'$.abandoned_key')=1)",
+        [format!("{id}:{KIND}")],
+        |row| row.get(0),
+    )
+}
+
+pub(super) fn bind_abandoned_key(
+    tx: &Connection,
+    id: &str,
+    verdict: Option<&str>,
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "UPDATE harness_runner_routing_outbox SET
+         params=json_set(params,'$.abandoned_key',1,'$.abandoned_verdict',?2)
+         WHERE event_id=?1",
+        params![format!("{id}:{KIND}"), verdict],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn returned_abandoned_hold(
+    tx: &Connection,
+    request: &str,
+    hold: &super::PlacedHold,
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "UPDATE harness_runner_routing_outbox SET
+         params=json_set(params,'$.after_budget_hold',?2,'$.budget_owner',?3)
+         WHERE kind=?4 AND json_extract(params,'$.abandoned_verdict')=?1",
+        params![request, hold.hold_id, hold.owner(), KIND],
+    )?;
+    Ok(())
+}
+
 pub(super) fn terminal_runs(
     store: &cortexkit_store::SqliteStore,
 ) -> Result<Vec<RunKey>, crate::Error> {
@@ -385,6 +447,39 @@ pub(super) fn terminal_runs(
 }
 
 impl Relay {
+    /// Called in the same write as the phase change, under `order`. Keep the old
+    /// address on the release and let any in-flight answer return its hold first.
+    pub(super) fn abandon_key_question(
+        &self,
+        tx: &Connection,
+        (session, run): (&str, &str),
+        id: &str,
+        module: &str,
+    ) -> rusqlite::Result<usize> {
+        let run = (session.to_owned(), run.to_owned());
+        let Some((_, mut questions)) = read_summary(tx, &run, false)? else {
+            return Ok(0);
+        };
+        let flight = self
+            .in_flight_questions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&run)
+            .and_then(|ids| ids.get(id))
+            .map(|active| active.deadline_ms);
+        let found = questions.remove(id);
+        if found.is_none() && flight.is_none() {
+            return Ok(0);
+        }
+        let mut question = found.unwrap_or_default();
+        question.module = module.to_owned();
+        question.repeat_after_ms = question.repeat_after_ms.max(flight);
+        let inserted = insert(tx, &run.1, id, &question, self.outbox.now_ms(), flight)?;
+        bind_abandoned_key(tx, id, None)?;
+        write_questions(tx, &run, &questions)?;
+        Ok(inserted)
+    }
+
     pub(super) fn release_unstarted_model(&self, admission: &super::Admitted) {
         self.queue_account_releases(
             &(
@@ -448,7 +543,7 @@ impl Relay {
                     questions.remove(id);
                 }
                 if let Some((id, question)) = remember {
-                    if !is_admitted(tx, run, id)? {
+                    if !is_admitted(tx, run, id)? && !abandoned_key(tx, id)? {
                         let entry = questions
                             .entry(id.to_owned())
                             .or_insert_with(|| question.clone());
@@ -629,22 +724,32 @@ enum SendRelease {
 }
 
 async fn send(provider: &dyn Provider, row: &outbox::Row) -> SendRelease {
+    let bound = row.observation.params["abandoned_key"] == 1;
     let result = tokio::time::timeout(TIMEOUT, async {
-        // Use the current router's advertisement, including after a replacement.
-        let (module, listed) = provider.target().await.map_err(|_| ())?;
-        let supported = match listed {
-            Some(listed) => listed.contains(KIND),
-            None => match provider.wait_capabilities(&module).await {
+        let target = provider.target().await;
+        let former =
+            bound && !matches!(&target, Ok((module, _)) if module == &row.observation.module);
+        let module = if former {
+            // A provisional key placement belongs to its original router. If that
+            // router is gone, the placement expires there rather than moving here.
+            row.observation.module.clone()
+        } else {
+            let (module, listed) = target.map_err(|_| ())?;
+            let supported = match listed {
                 Some(listed) => listed.contains(KIND),
-                None => provider
-                    .lists_capability(&module, KIND)
-                    .await
-                    .map_err(|_| ())?,
-            },
+                None => match provider.wait_capabilities(&module).await {
+                    Some(listed) => listed.contains(KIND),
+                    None => provider
+                        .lists_capability(&module, KIND)
+                        .await
+                        .map_err(|_| ())?,
+                },
+            };
+            if !supported {
+                return Ok::<_, ()>(SendRelease::Unsupported);
+            }
+            module
         };
-        if !supported {
-            return Ok::<_, ()>(SendRelease::Unsupported);
-        }
         let id = &row.observation.params["admission_id"];
         // The run's session may already have been deleted. The runner's authenticated
         // identity and the admission id are enough for routing to match the question.
@@ -670,14 +775,17 @@ async fn send(provider: &dyn Provider, row: &outbox::Row) -> SendRelease {
             {
                 SendRelease::Answered
             }
+            _ if former => SendRelease::Unsupported,
             _ => SendRelease::Away,
         })
     })
     .await;
-    result
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or(SendRelease::Away)
+    match result {
+        Ok(Ok(reply)) => reply,
+        // A missing former owner cannot keep other releases waiting behind this one.
+        _ if bound => SendRelease::Unsupported,
+        _ => SendRelease::Away,
+    }
 }
 
 /// Send this row or leave it for its next eligible attempt. False means the

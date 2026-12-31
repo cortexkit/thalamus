@@ -2,6 +2,7 @@
 //! apply the server's in-memory streaming overlay or its model-context transformations.
 
 mod db;
+mod kept;
 mod layout;
 mod media;
 mod projection;
@@ -10,6 +11,7 @@ mod rows;
 mod tests;
 
 use super::store::harness_content::{HarnessContent, Row};
+pub use kept::{KeptPage, KEPT_PAGE_BYTES};
 use rusqlite::{params, params_from_iter, OptionalExtension};
 use serde::Deserialize;
 use serde_json::Value;
@@ -123,7 +125,7 @@ pub struct MediaError {
     pub reference: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, Deserialize)]
 pub struct ChangeMark {
     epoch: u64,
     /// `None` if the layout lacks a per-chat counter or the chat has no event yet.
@@ -342,6 +344,8 @@ impl OpenCodeChat {
                     .query_row(params![id, self.id], rows::stored)
                     .optional()?
                 {
+                    #[cfg(any(test, feature = "test-seams"))]
+                    self.store.0.count_hydration();
                     rows.push(rows::hydrate(conn, layout, &self.id, record)?);
                 }
             }
@@ -411,6 +415,8 @@ impl OpenCodeChat {
             let mut rows = Vec::with_capacity(limit);
             while rows.len() < limit {
                 let Some(row) = cursor.next()? else { break; };
+                #[cfg(any(test, feature = "test-seams"))]
+                self.store.0.count_hydration();
                 rows.push(rows::hydrate(conn, layout, &self.id, rows::stored(row)?)?);
             }
             let has_more = rows.len() == limit && cursor.next()?.is_some();
@@ -482,6 +488,14 @@ impl OpenCodeChat {
         self.store
             .0
             .read(|conn, layout, epoch| db::mark(conn, layout, epoch, &self.id))
+    }
+
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn hydrations_for_test(&self) -> usize {
+        self.store
+            .0
+            .hydrations
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn transcript_since(&self, after: Option<&str>) -> Result<Option<Vec<Value>>> {

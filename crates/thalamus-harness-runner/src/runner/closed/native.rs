@@ -166,7 +166,7 @@ impl<'a> Rows<'a> {
             };
             let served = served_if_unchanged(
                 profile,
-                session.cleans_replies(),
+                session.replies().at(indexed.ordinal),
                 body,
                 &indexed.entry_digest,
             )

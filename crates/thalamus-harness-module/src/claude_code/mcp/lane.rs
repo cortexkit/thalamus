@@ -182,10 +182,10 @@ impl ModuleLane {
     /// Stop every call of the session the runner knows as `reference` that is still out,
     /// as a cancel of its run or an interrupting send asks. A call this instance of the
     /// module sent is stopped in the lane it runs in, and its outcome recorded (or, for a
-    /// call its provider held, the provider's answer to its withdrawal). One an earlier
-    /// instance sent can't be reached from here, so it is never claimed stopped: it is
+    /// call its provider held, the provider's answer to its withdrawal). The route of one
+    /// that an earlier instance sent is gone, so it is never claimed stopped: it is
     /// answered from now on that it may have run, and a late result that still comes for
-    /// it settles it.
+    /// it settles it. Its provider is still asked to withdraw it.
     pub async fn stop_calls(&self, reference: &str) {
         let open = match self.runner.open_tool_calls_of(reference) {
             Ok(open) => open,
@@ -215,6 +215,13 @@ impl ModuleLane {
                     tracing::warn!(target: "claude_code", session = %reference, key = %record.call_key, %error,
                         "an earlier instance's call couldn't be marked as possibly run");
                 }
+                let (tools, reference) = (self.tools.clone(), reference.to_owned());
+                let stop = tools.who_stops(&reference, &serde_json::Value::Null);
+                tokio::spawn(async move {
+                    tools
+                        .withdraw_inherited_call(&reference, record, stop)
+                        .await;
+                });
                 continue;
             }
             let Some(native) = &native else {

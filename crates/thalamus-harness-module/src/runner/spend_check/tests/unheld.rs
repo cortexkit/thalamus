@@ -42,11 +42,17 @@ fn assert_asks_for_a_limit(rig: &Rig, body: &Value) {
     assert_eq!(body["credential_id"], "key-a");
     assert_eq!(body["est_cost_nanos"], 0);
     assert!(body.get("hold_id").is_none());
+    assert!(body.get("run_id").is_none(), "{body}");
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_paid_run_without_a_hold_asks_before_each_step_and_writes_nothing() {
     let rig = paid(stand_in::owner()).await;
+    rig.fake
+        .budget_lists
+        .lock()
+        .unwrap()
+        .insert(cortexkit_role_budget::BUDGET_RUN_APPROVAL_CAPABILITY.into());
     assert_eq!(rig.main("one").await["choice"]["credential_id"], "key-a");
     rig.counted("step-one");
     let before = rig.f.runner.store.write_transactions();

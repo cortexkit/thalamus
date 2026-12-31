@@ -148,6 +148,7 @@ fn plan(items: Value, drop: Value, through: Option<&str>) -> HostPlan {
         drop: serde_json::from_value(drop).unwrap(),
         through: through.map(str::to_owned),
         last_tag: 0,
+        signs_above: None,
     }
 }
 
@@ -580,7 +581,10 @@ fn a_reply_of_only_its_own_number_goes_out_as_the_model_wrote_it() {
             json!({"text": "§5§"}),
             &part,
             true,
-            epoch,
+            Lowering {
+                epoch,
+                signs_above: None,
+            },
             &mut HashSet::new(),
         )
         .unwrap()["text"]

@@ -90,10 +90,13 @@ impl Runner {
             return Ok(false);
         };
         let codec = store::entry_codec::for_session(&session)?;
-        let cleans = self.store.snapshot(session_ref, |tx| tx.cleans_replies())?;
-        Ok(
-            store::harness_content::served_with_seal(codec.profile(), cleans, row, digest)?
-                .is_some(),
-        )
+        let replies = self.store.snapshot(session_ref, |tx| tx.replies())?;
+        Ok(store::harness_content::served_with_seal(
+            codec.profile(),
+            replies.newest(),
+            row,
+            digest,
+        )?
+        .is_some())
     }
 }

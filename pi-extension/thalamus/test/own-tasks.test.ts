@@ -15,6 +15,7 @@ import type { Registry } from "../own/models.ts";
 import type { Question } from "../own/tasks.ts";
 import { fake } from "./fakes.ts";
 import type { Observed } from "./fakes.ts";
+import { withoutProviderCredentials } from "./provider-env.ts";
 
 const task = (more: Partial<Question> = {}): Question => ({
   task_id: "t1", conversation: "c1", chat: "chat", entry: { provider: "faux", model: "model", effort: "low", sign_in: { names: "provider", name: "faux" } },
@@ -95,7 +96,8 @@ test("Pi's refusals say whether a model can have worked on the task", async () =
   assert.equal(gone.state === "failed" && gone.code, "model_unavailable_now");
 });
 
-test("the list of models names Pi's sign-ins and default, and the efforts that Pi offers", async () => {
+test("the list of models names Pi's sign-ins and default, and the efforts that Pi offers", async (t) => {
+  withoutProviderCredentials(t);
   const { registry, settings } = await start();
   const list = await listModels(registry, settings.getGlobalSettings());
   const { sign_ins: [signIn], models: [model], default_model, complete } = list;

@@ -4,7 +4,7 @@ use super::*;
 fn spending_key_reads_every_recorded_router_variant() {
     const PACKET: &str = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/test-vectors/route-key-search-v1-pretag/pairs.json"
+        "/test-vectors/route-key-search-v1/pairs.json"
     ));
     let packets: Vec<Value> = serde_json::from_str(PACKET).unwrap();
     assert_eq!(packets.len(), 22);

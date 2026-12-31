@@ -184,6 +184,31 @@ test("a task ends when its time is over or the module takes it back", async () =
   await tasks.stop();
 });
 
+test("an app that closes doesn't wait for a request that never ends", async () => {
+  const { app, tasks } = await setup();
+  app.reply = () => new Promise(() => {});
+  const stuck = tasks.run(task());
+  while (app.sent.length < 1) await new Promise((resolve) => setTimeout(resolve, 1));
+  const started = performance.now();
+  await tasks.stop();
+  assert.ok(performance.now() - started < 3_000);
+  assert.deepEqual(code(await stuck), ["ended", "maybe"]);
+  assert.equal(app.sessions.size, 0);
+});
+
+test("a task that ends while OpenCode still prepares it sends nothing and leaves no session", async () => {
+  const { app, tasks } = await setup();
+  let go = () => {};
+  const { create } = app.ctx.session;
+  app.ctx.session.create = (async (input: never) => { await new Promise<void>((resolve) => { go = resolve; }); return create(input); }) as typeof create;
+  const slow = tasks.run(task({ ms: 20 }));
+  assert.deepEqual(code(await slow), ["timed_out", "maybe"]);
+  go();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual([app.sent.length, app.sessions.size], [0, 0]);
+  await tasks.stop();
+});
+
 test("the sessions of an app that died are removed, and no others", async () => {
   const app = new App();
   app.sessions.set("old", { title: "CortexKit background work", metadata: { cortexkit_task: 1 } });

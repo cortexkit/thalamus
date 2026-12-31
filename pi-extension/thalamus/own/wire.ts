@@ -14,7 +14,7 @@ import type { HostPlan, MarkerAnswer, PlanInsert, PlanItem, PlanTool, StepAsks, 
 // answer that comes later is dropped, so the module answers in time with the view in use and
 // counts a view as used only when the report names the question whose answer brought it.
 export type OwnStepBody = {
-  request: string; wait_ms: number; session_id: string; at_ms: number; provider?: string; model?: string; effort?: string;
+  request: string; wait_ms: number; session_id: string; at_ms: number; provider?: string; model?: string; variant?: string;
   leaf?: string; context?: number; output?: number; compacts_at?: number; held?: StepHeld;
 };
 
@@ -108,7 +108,7 @@ export type OwnRoutes = {
   "/own/tools": { body: Record<string, never>; answer: OwnToolsAnswer };
   "/own/tools/execute": { body: ToolCallKey & { tool: string; args: unknown; read_rules?: ReadRules }; answer: OwnToolReply };
   "/own/tools/wait": { body: ToolCallKey & { answer?: OwnAnswer; knows?: string }; answer: OwnToolReply };
-  "/own/tools/cancel": { body: ToolCallKey; answer: unknown };
+  "/own/tools/cancel": { body: ToolCallKey & { reason?: "person_stopped" }; answer: unknown };
   "/own/marker": { body: { session_id: string; asked?: true }; answer: OwnMarkerAnswer };
 };
 

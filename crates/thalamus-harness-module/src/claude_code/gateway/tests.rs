@@ -187,6 +187,10 @@ struct Sessions {
     main_steps: Mutex<Vec<(String, String)>>,
     /// Every session the gateway told the host a spending limit paused.
     spend_pauses: Mutex<Vec<String>>,
+    /// Whether a restart begins once a request has passed the first look for one.
+    restarts_meanwhile: std::sync::atomic::AtomicBool,
+    restart_looks: std::sync::atomic::AtomicUsize,
+    held_for_restart: tokio::sync::Notify,
     /// The run rendering a request starts, as landing a queued send's request does.
     run_after_render: Mutex<Option<u64>>,
     /// How many more sends the model catalog's trust state allows; without one, every send.
@@ -397,6 +401,14 @@ impl GatewaySessions for Sessions {
             .unwrap()
             .pop_front()
             .unwrap_or(crate::claude_code::spend_gate::Answer::Forward { step_token: None })
+    }
+
+    async fn hold_before_restart(&self, _session_ref: &str) {
+        let looked = self.restart_looks.fetch_add(1, Ordering::SeqCst) > 0;
+        if looked && self.restarts_meanwhile.load(Ordering::SeqCst) {
+            self.held_for_restart.notify_one();
+            std::future::pending::<()>().await;
+        }
     }
 
     fn spend_paused(&self, session_ref: &str) {
@@ -2975,6 +2987,7 @@ fn compacting(sessions: &Sessions, captured: &Captured) {
             value["messages"].as_array().unwrap().len() - 1
         )),
         last_tag: 0,
+        signs_above: None,
     }));
 }
 
@@ -3781,6 +3794,26 @@ async fn a_step_the_spending_limits_stop_is_neither_sent_nor_billed() {
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(rig.sessions.billing_reports().is_empty());
     }
+}
+
+/// A request can wait for its account while a restart begins, and the restart doesn't wait for
+/// it. It must not go out afterwards.
+#[tokio::test]
+async fn a_step_that_waited_into_a_restart_never_goes_out() {
+    let rig = rig().await;
+    rig.sessions.answer([chosen("acct-1", ONE)]);
+    rig.sessions
+        .restarts_meanwhile
+        .store(true, Ordering::SeqCst);
+    let requests = main_requests();
+    tokio::select! {
+        _ = rig.send_captured(&requests[0], |_| {}) => panic!("the step was answered"),
+        () = rig.sessions.held_for_restart.notified() => {}
+    }
+    assert_eq!(rig.sessions.spend_checks.lock().unwrap().len(), 1);
+    assert_eq!(rig.received(), 0);
+    assert!(rig.sessions.billing_reports().is_empty());
+    assert!(rig.sessions.forwarded.lock().unwrap().is_empty());
 }
 
 /// A step that got no account still asks the spending limits, with no lease: a run paused

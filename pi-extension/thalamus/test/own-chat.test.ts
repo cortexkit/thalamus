@@ -60,10 +60,10 @@ async function setup() {
   const app = new App();
   const module = new Module(app);
   const dir = await mkdtemp(join(tmpdir(), "own-pi-"));
-  const extension = () => {
+  const extension = (effort: () => string | undefined = () => undefined) => {
     const saved = createSavedViews(dir);
     disks.push(saved);
-    return createOwnChats({ call: module.call, open: module.open, saved, reserve: () => 16_000, helpers: async () => ({ toMessages: sessionEntryToContextMessages }) });
+    return createOwnChats({ call: module.call, open: module.open, saved, effort, reserve: () => 16_000, helpers: async () => ({ toMessages: sessionEntryToContextMessages }) });
   };
   return { app, module, dir, extension, chats: extension() };
 }
@@ -164,6 +164,51 @@ test("each question names itself and its time, and a report names the question w
   await send(chats, app);
   assert.ok(module.asked[0]!.wait_ms > 0);
   assert.equal(module.reports[0]!.request, module.asked[0]!.request);
+});
+
+test("what the module has confirmed isn't named again", async () => {
+  const { app, module, chats } = await setup();
+  talked(app, module);
+  const sent = [await send(chats, app)];
+  for (let turn = 1; turn < 4; turn++) {
+    app.reply(`answer ${turn}`);
+    app.prompt(`question ${turn}`);
+    sent.push(await send(chats, app));
+    const { held } = module.asked[turn]!;
+    assert.equal(held!.tail.length, 2, `turn ${turn}`);
+    sent[turn - 1]!.forEach((message, index) => assert.equal(sent[turn]![index], message));
+  }
+  assert.deepEqual(texts(sent.at(-1)!).slice(-3), ["§9§ question 2", "§10§ answer 3", "§11§ question 3"]);
+});
+
+test("the thinking level goes with each question to the module", async () => {
+  const { app, module, extension } = await setup();
+  let level = "high";
+  const chats = extension(() => level);
+  talked(app, module);
+  await send(chats, app);
+  level = "low";
+  app.reply("done");
+  app.prompt("next");
+  await send(chats, app);
+  assert.deepEqual(module.asked.map(({ variant }) => variant), ["high", "low"]);
+});
+
+test("a history that the module gave back to Pi stays Pi's when nobody answers", async () => {
+  const { app, module, chats, extension } = await setup();
+  talked(app, module);
+  await send(chats, app);
+  app.reply("done");
+  app.prompt("next");
+  module.history = "app";
+  await send(chats, app);
+  module.away = true;
+  app.reply("done again");
+  app.prompt("and now?");
+  for (const which of [chats, extension()]) {
+    const sent = texts(await send(which, app));
+    assert.deepEqual([sent[0], sent.at(-1)], ["old question", "and now?"]);
+  }
 });
 
 test("a stopped turn is aborted and tells the person why", () => {

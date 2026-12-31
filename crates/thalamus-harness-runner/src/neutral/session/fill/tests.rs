@@ -165,6 +165,7 @@ fn facts(fills: StepFills) -> Facts {
         signed_floor: None,
         reported_floor: None,
         unknown_through: None,
+        signs_after: None,
     }
 }
 

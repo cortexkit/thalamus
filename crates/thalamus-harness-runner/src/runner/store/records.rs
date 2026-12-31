@@ -1,6 +1,7 @@
 //! Bounded live metadata reads and independently updated call records. Explicit
 //! run readers may hydrate a run's history; model-step observation never does.
 use super::{decode, encode, params, OptionalExtension, Tx};
+use crate::neutral::reply_text::Replies;
 use crate::sqlite_integer::{optional_sql_i64, read_optional_u64, read_u64, read_usize, sql_i64};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
@@ -213,7 +214,7 @@ pub(crate) struct CallArgsBatch {
     rows: Vec<CallArgsRow>,
     next: Option<(String, u64)>,
     reader: std::sync::Arc<dyn super::harness_content::HarnessContent>,
-    cleans: bool,
+    replies: Replies,
     found: std::collections::HashMap<String, Value>,
 }
 
@@ -250,7 +251,7 @@ impl CallArgsBatch {
                     match live.get(mid) {
                         Some(body) => super::harness_content::served_if_unchanged(
                             self.reader.profile(),
-                            self.cleans,
+                            self.replies.at(entry.ordinal),
                             body,
                             &entry.entry_digest,
                         )
@@ -1222,7 +1223,7 @@ impl Tx<'_> {
             rows: picked,
             next,
             reader: self.content_reader()?,
-            cleans: self.cleans_replies()?,
+            replies: self.replies()?,
             found: Default::default(),
         })
     }

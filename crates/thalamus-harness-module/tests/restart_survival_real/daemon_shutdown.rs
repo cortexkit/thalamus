@@ -146,6 +146,11 @@ async fn daemon_shutdown(declared_restart: bool) {
     }
     assert!(processes_running(&rig.module_exe).is_empty());
     assert_eq!(live_opencode_servers(&data), 0);
+    // Its last line says that it closed its stores. A module that waited for the vault, which
+    // ends with the service, used up its time or was killed before that.
+    let log = logs(&rig.root);
+    assert!(log.contains("harness module stopped"), "{log}");
+    assert!(!log.contains("host_shutdown_budget_exhausted"), "{log}");
     rig.assert_pis(&[]);
     eprintln!("DAEMON_SHUTDOWN_GONE {}", json!(before.iter().map(|identity| json!({
         "recorded": identity, "observed": read_identity(identity.pid).unwrap(), "proven_gone": proven_gone(identity),

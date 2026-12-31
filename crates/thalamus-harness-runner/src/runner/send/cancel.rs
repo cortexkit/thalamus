@@ -181,6 +181,7 @@ impl Runner {
         let Some(mut run) = run else {
             return Ok(json!("not_active"));
         };
+        run.stopped_by_person |= request.is_person_stop();
         if run.is_spend_paused() {
             self.store
                 .write(&session_ref, |tx| self.cancel_spend_pause_in(tx, &mut run))?;
@@ -203,6 +204,7 @@ impl Runner {
             let Some(mut current) = tx.run::<RunRecord>(&run.run_id)? else {
                 return Ok(false);
             };
+            current.stopped_by_person |= run.stopped_by_person;
             if self.cancel_spend_pause_in(tx, &mut current)? {
                 return Ok(true);
             }
@@ -292,6 +294,44 @@ impl Runner {
         })
     }
 }
+
+impl Runner {
+    /// Whether a person stopped the run that the session's host was last given. The tools that
+    /// its host now cancels hear of that.
+    pub(crate) fn is_stopped_by_person(&self, session_ref: &str) -> Result<bool, Error> {
+        #[derive(serde::Deserialize)]
+        struct Stopped {
+            state: String,
+            #[serde(default)]
+            cancel_requested: bool,
+            #[serde(default)]
+            stopped_by_person: bool,
+        }
+        self.store.snapshot(session_ref, |tx| {
+            let Some((Some(lineage), _)) = tx
+                .session_projection::<(Option<String>, serde::de::IgnoredAny)>(&[
+                    "$.lineage",
+                    "$.harness",
+                ])?
+            else {
+                return Ok(false);
+            };
+            let mut before = None;
+            while let Some((seq, run)) = tx.newest_run_summary::<Stopped>(&lineage, before)? {
+                // A run that only waits for its turn has no calls.
+                if run.state != "pending" || run.cancel_requested {
+                    return Ok(run.stopped_by_person);
+                }
+                before = Some(seq);
+            }
+            Ok(false)
+        })
+    }
+}
+
+#[cfg(test)]
+#[path = "cancel_tests.rs"]
+mod tests;
 
 /// Whether `run` started and hasn't ended, a run that waits included.
 fn under_way(run: &RunRecord) -> bool {

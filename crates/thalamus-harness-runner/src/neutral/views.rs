@@ -39,7 +39,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
-use crate::neutral::reply_text::PLAN_VERSION;
+use crate::neutral::reply_text::{Replies, PLAN_VERSION};
 use cortexkit_compaction_view::render::{check_carried, plan_view, plan_view_at};
 use cortexkit_compaction_view::rules::Floor;
 use cortexkit_role_compaction::read::{Cursor, Entry};
@@ -304,10 +304,14 @@ pub const RENDER_EPOCH_HOST_NOTES: u32 = 6;
 /// end is normalised, on every host.
 pub const RENDER_EPOCH_OWN_BYTES: u32 = 7;
 
-/// The epoch from which a reply keeps its own section signs
-/// ([`super::reply_text::KEEPS_SECTION_SIGNS`]). No view gets it yet: a chat that the module's
-/// next version served under it goes on under it after an undo, so its requests keep their bytes.
-pub const RENDER_EPOCH_SECTION_SIGNS: u32 = 8;
+/// How a host turns a plan into the bytes of a request.
+#[derive(Clone, Copy, Debug)]
+pub struct Lowering {
+    /// The rules of the applied view ([`Views::applied_render_epoch`]).
+    pub epoch: u32,
+    /// [`super::plan::HostPlan::signs_above`].
+    pub signs_above: Option<u64>,
+}
 
 /// A reply's text as a request shows it: the number `tag`, then `written` cleaned of the
 /// numbers the model echoed into it. From [`RENDER_EPOCH_OWN_BYTES`] on, a text the model
@@ -315,17 +319,14 @@ pub const RENDER_EPOCH_SECTION_SIGNS: u32 = 8;
 /// than white space (rule T7 of the compaction contract). The provider holds those bytes
 /// from when the model wrote them, so any other form ends the cached prefix there. The
 /// OpenCode 2 plugin and the Pi extension carry the same rule as `numberedReply`.
-pub fn numbered_reply(tag: u64, written: &str, epoch: u32) -> String {
-    use super::reply_text::{clean_for, KEEPS_SECTION_SIGNS};
+pub fn numbered_reply(tag: u64, written: &str, lowering: Lowering) -> String {
     use cortexkit_compaction_view::clean::is_js_space;
     let number = cortexkit_compaction_view::tags::tag_prefix(tag);
-    let rule = match epoch {
-        RENDER_EPOCH_SECTION_SIGNS.. => KEEPS_SECTION_SIGNS,
-        _ => PLAN_VERSION,
-    };
-    let cleaned = clean_for(rule, written);
+    let cleaned = Replies::cleaned(lowering.signs_above)
+        .at(tag)
+        .clean(written);
     let own = written.strip_prefix(number.trim_end());
-    if epoch >= RENDER_EPOCH_OWN_BYTES
+    if lowering.epoch >= RENDER_EPOCH_OWN_BYTES
         && own.is_some_and(|rest| rest.trim_matches(is_js_space) == cleaned)
     {
         return written.to_owned();
@@ -1033,10 +1034,20 @@ impl Views {
             .map(TranslatedSeed::checkpoint_after_tail)
     }
 
-    fn has_first_view(&self) -> bool {
-        self.applied.is_some()
-            || self.pending.is_some()
-            || (self.moved.is_some() && self.base.is_some())
+    /// Install a chat's first view, which waits for the chat's first step. The provider can hand
+    /// over a later view before that step. It stays pending meanwhile, and the next step boundary
+    /// checks it over the first view, like every pending view.
+    fn install_first(
+        &mut self,
+        install: impl FnOnce(&mut Self) -> Result<(), InstallRefusal>,
+    ) -> Result<(), InstallRefusal> {
+        if self.applied.is_some() || (self.moved.is_some() && self.base.is_some()) {
+            return Err(InstallRefusal::HasView);
+        }
+        let later = (self.pending.take(), self.pending_by.take());
+        let installed = install(self);
+        (self.pending, self.pending_by) = later;
+        installed
     }
 
     /// Apply an imported chat's first view before intake. A cut uses the same checks
@@ -1050,9 +1061,20 @@ impl Views {
         rules: &ProviderRules,
         floor: Floor<'_>,
     ) -> Result<(), InstallRefusal> {
-        if self.has_first_view() {
-            return Err(InstallRefusal::HasView);
-        }
+        self.install_first(|views| {
+            views.install_imported_now(view, tag_floor, entries, window, rules, floor)
+        })
+    }
+
+    fn install_imported_now(
+        &mut self,
+        view: View,
+        tag_floor: u64,
+        entries: &[Entry],
+        window: Option<&WindowBase>,
+        rules: &ProviderRules,
+        floor: Floor<'_>,
+    ) -> Result<(), InstallRefusal> {
         if let Some(through) = cut_through(&view) {
             let checkpoint = checkpoint_through(entries, through, window, None)
                 .unwrap_or(tag_floor)
@@ -1091,9 +1113,16 @@ impl Views {
         rules: &ProviderRules,
         floor: Floor<'_>,
     ) -> Result<(), InstallRefusal> {
-        if self.has_first_view() {
-            return Err(InstallRefusal::HasView);
-        }
+        self.install_first(|views| views.install_after_border_now(view, entries, rules, floor))
+    }
+
+    fn install_after_border_now(
+        &mut self,
+        view: View,
+        entries: &[Entry],
+        rules: &ProviderRules,
+        floor: Floor<'_>,
+    ) -> Result<(), InstallRefusal> {
         let mut checked = self.clone();
         checked
             .accept(view, entries, None, rules, floor)
@@ -1124,9 +1153,20 @@ impl Views {
         rules: &ProviderRules,
         floor: Floor<'_>,
     ) -> Result<(), InstallRefusal> {
-        if self.has_first_view() {
-            return Err(InstallRefusal::HasView);
-        }
+        self.install_first(|views| {
+            views.install_moved_now(view, checkpoint, entries, window, rules, floor)
+        })
+    }
+
+    fn install_moved_now(
+        &mut self,
+        view: View,
+        checkpoint: u64,
+        entries: &[Entry],
+        window: Option<&WindowBase>,
+        rules: &ProviderRules,
+        floor: Floor<'_>,
+    ) -> Result<(), InstallRefusal> {
         if let Some(moved) = self
             .moved
             .as_ref()

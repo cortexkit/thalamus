@@ -334,7 +334,7 @@ async fn real_daemon_personal_question_round_trip() {
     timeout(Duration::from_secs(5), questions.wait("carrier", "stopped"))
         .await
         .unwrap();
-    personal_lane.cancel("stopped").await;
+    personal_lane.cancel("stopped", Stop::Other).await;
     assert!(matches!(
         timeout(Duration::from_secs(5), stopped)
             .await

@@ -578,11 +578,9 @@ impl Runner {
             tx.owe_fork_budget_release(&record, decided.reply.finish != ForkFinish::ModelError)?;
             // The head's requests show the model a number before each message, and a fork's
             // request begins with the head's. The model copies such numbers into its answer.
-            if tx.cleans_replies()? {
-                let cleaned = crate::neutral::reply_text::clean(&decided.reply.answer);
-                if cleaned != decided.reply.answer {
-                    ask.written = Some(std::mem::replace(&mut decided.reply.answer, cleaned));
-                }
+            let cleaned = tx.replies()?.newest().clean(&decided.reply.answer);
+            if cleaned != decided.reply.answer {
+                ask.written = Some(std::mem::replace(&mut decided.reply.answer, cleaned));
             }
             ask.answer = Some(decided.reply.clone());
             ask.run_id = Some(run_id.to_owned());
@@ -1125,10 +1123,11 @@ impl Runner {
     /// plan, notes and lowering rules its last request went out under.
     ///
     /// Those are what is in force now: a view or a plan change handed over since the
-    /// head's last request waits for its next one. Nothing of the head changes here: no
-    /// messages are taken in, its provider is sent nothing, no view is applied, no send
-    /// lands and no request is recorded. `model` is the model the fork's request goes to,
-    /// which is the head's.
+    /// head's last request waits for its next one. Nothing of the head changes here, except
+    /// that a chat which has just changed its harness gets its first view: no messages are
+    /// taken in, its provider is sent nothing, no other view is applied, no send lands and no
+    /// request is recorded. `model` is the model the fork's request goes to, which is the
+    /// head's.
     ///
     /// Refused `fork_base_unavailable` when the head has stored a message since the fork
     /// was prepared: its stored messages then hold more than the base, and it will soon
@@ -1168,7 +1167,7 @@ impl Runner {
         if session.harness == crate::runner::host::PI {
             self.answer_message_exclusions(head, &mut surface)?;
         }
-        match self.plan_in_force(head).await? {
+        match self.plan_for_fork(head, &session).await? {
             Some((plan, view_version, render_epoch)) => {
                 surface["plan"] = serde_json::to_value(&plan).map_err(crate::Error::from)?;
                 surface["view_version"] = json!(view_version);

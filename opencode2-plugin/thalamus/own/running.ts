@@ -32,8 +32,9 @@ export type Running = {
   limitMs: number;
   signal: AbortSignal | undefined;
   ask: (question: OwnQuestion) => Promise<Answered>;
-  // Takes the app's open question away, because the call no longer waits for it.
-  withdraw: () => void;
+  // Takes this one question off the app's screen, because the call no longer waits for it. The
+  // call's next question can be there before that is done.
+  withdraw: (question: string) => void;
   now: () => number;
   onError: (error: unknown) => void;
 };
@@ -80,14 +81,17 @@ export async function runCall({ call, key, tool, args, limitMs, reading, signal,
   };
   const takeBack = () => {
     if (open === undefined) return;
+    const { id } = open;
     close();
-    withdraw();
+    withdraw(id);
   };
-  const cancel = () => {
+  const cancel = (reason?: "person_stopped") => {
     takeBack();
-    void call("/own/tools/cancel", key, CANCEL_MS).catch(onError);
+    void call("/own/tools/cancel", { ...key, ...(reason && { reason }) }, CANCEL_MS).catch(onError);
   };
-  signal?.addEventListener("abort", cancel, { once: true });
+  // Only a person stops a turn in their own app.
+  const stop = () => cancel("person_stopped");
+  signal?.addEventListener("abort", stop, { once: true });
   // The app's no counts only once the provider has heard it and ended the call on its side.
   let refused: { error: unknown } | undefined;
   let answered: string | undefined;
@@ -131,6 +135,6 @@ export async function runCall({ call, key, tool, args, limitMs, reading, signal,
     onError(error);
     return { reply: left ? "unknown" : "away", ...(refused === undefined ? {} : { refused }) };
   } finally {
-    signal?.removeEventListener("abort", cancel);
+    signal?.removeEventListener("abort", stop);
   }
 }

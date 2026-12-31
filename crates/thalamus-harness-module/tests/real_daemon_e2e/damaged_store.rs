@@ -1,4 +1,5 @@
 use super::*;
+use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 
 /// The database's bytes, and whether SQLite began to change it.
@@ -12,6 +13,41 @@ fn stored(folder: &Path) -> (Vec<u8>, bool) {
 #[tokio::test]
 #[ignore = "requires THALAMUS_SUBCONSCIOUS_ROOT at the pinned test daemon revision"]
 async fn real_daemon_reports_a_damaged_database_and_leaves_it_alone() {
+    let startup = damaged_database_report(false).await;
+    let running = damaged_database_report(true).await;
+    assert_eq!(running, startup);
+}
+
+fn damage_session_page(store: &Path) {
+    let conn = rusqlite::Connection::open(store).unwrap();
+    let size: i64 = conn
+        .pragma_query_value(None, "page_size", |row| row.get(0))
+        .unwrap();
+    let root: i64 = conn
+        .query_row(
+            "SELECT rootpage FROM sqlite_schema WHERE name='harness_runner_session'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    // Make existing pooled connections reload the schema rather than rely on old pages.
+    let schema: i64 = conn
+        .pragma_query_value(None, "schema_version", |row| row.get(0))
+        .unwrap();
+    conn.pragma_update(None, "schema_version", schema + 1)
+        .unwrap();
+    let busy: i64 = conn
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(busy, 0, "could not checkpoint the test store");
+    drop(conn);
+    let mut file = std::fs::OpenOptions::new().write(true).open(store).unwrap();
+    file.seek(SeekFrom::Start(u64::try_from((root - 1) * size).unwrap()))
+        .unwrap();
+    file.write_all(&[0]).unwrap();
+}
+
+async fn damaged_database_report(while_running: bool) -> Value {
     let dir = tempfile::Builder::new().prefix("th-d-").tempdir().unwrap();
     let rig = dir.path();
     let daemon = ckdev_binary(pinned_daemon::build_ck_subc());
@@ -32,12 +68,16 @@ async fn real_daemon_reports_a_damaged_database_and_leaves_it_alone() {
         let ledger = ledger.lock().unwrap();
         ledger.high_water().unwrap().close().unwrap();
     }
-    // Its first page still says that it is a database.
-    let mut bytes = std::fs::read(&store).unwrap();
-    assert!(bytes.len() > 8192);
-    bytes[4096..].fill(0x5a);
-    std::fs::write(&store, &bytes).unwrap();
-    let before = stored(&folder);
+    let before = if while_running {
+        None
+    } else {
+        // Its first page still says that it is a database.
+        let mut bytes = std::fs::read(&store).unwrap();
+        assert!(bytes.len() > 8192);
+        bytes[4096..].fill(0x5a);
+        std::fs::write(&store, &bytes).unwrap();
+        Some(stored(&folder))
+    };
     let harness_config = rig.join("harness.json");
     std::fs::write(&harness_config, br#"{"format":2}"#).unwrap();
     std::fs::write(
@@ -96,20 +136,54 @@ async fn real_daemon_reports_a_damaged_database_and_leaves_it_alone() {
     )
     .await
     .unwrap();
+    let channel = route["route_channel"].as_u64().unwrap().try_into().unwrap();
+    let epoch = route["route_epoch"].as_u64().unwrap().try_into().unwrap();
+    let before = match before {
+        Some(before) => before,
+        None => {
+            loop {
+                corr += 1;
+                let (kind, body) = rpc_frame(
+                    &mut client,
+                    channel,
+                    epoch,
+                    corr,
+                    json!({"method":"session.head","params":{}}),
+                )
+                .await;
+                if kind != FrameType::Error {
+                    break;
+                }
+                let body: Value = serde_json::from_slice(&body).unwrap();
+                assert!(
+                    Instant::now() < deadline,
+                    "runner did not serve a head: {body}"
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            damage_session_page(&store);
+            stored(&folder)
+        }
+    };
+    let method = if while_running {
+        "session.head"
+    } else {
+        "role.describe"
+    };
     let refusal = loop {
         corr += 1;
         let (kind, body) = rpc_frame(
             &mut client,
-            route["route_channel"].as_u64().unwrap().try_into().unwrap(),
-            route["route_epoch"].as_u64().unwrap().try_into().unwrap(),
+            channel,
+            epoch,
             corr,
-            json!({"method":"role.describe","params":{}}),
+            json!({"method":method,"params":{}}),
         )
         .await;
         let body: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(kind, FrameType::Error, "{body}");
         // Before it has looked at its database, the module can still be waiting for the vault.
-        if body["code"] != "transient" {
+        if while_running || body["code"] != "transient" {
             break body;
         }
         assert!(Instant::now() < deadline, "{body}");
@@ -134,4 +208,5 @@ async fn real_daemon_reports_a_damaged_database_and_leaves_it_alone() {
     assert!(status.eq_ignore_ascii_case("failing"), "{health}");
     assert_eq!(health["summary"], refusal["message"], "{health}");
     assert!(stored(&folder) == before, "the damaged file was changed");
+    refusal
 }

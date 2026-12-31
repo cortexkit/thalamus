@@ -1267,7 +1267,7 @@ mod tests {
         );
         assert!(crate::runner::store::harness_content::served_if_unchanged(
             crate::compaction::GEMINI_SERIALIZER_PROFILE,
-            false,
+            crate::neutral::reply_text::Cleaning::AsWritten,
             &changed,
             &seal,
         )

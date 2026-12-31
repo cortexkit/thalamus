@@ -106,7 +106,7 @@ export type OwnRoutes = {
   "/own/tools": { body: Record<string, never>; answer: OwnToolsAnswer };
   "/own/tools/execute": { body: ToolCallKey & { tool: string; args: unknown; read_rules?: ReadRules }; answer: OwnToolReply };
   "/own/tools/wait": { body: ToolCallKey & { answer?: OwnAnswer; knows?: string }; answer: OwnToolReply };
-  "/own/tools/cancel": { body: ToolCallKey; answer: unknown };
+  "/own/tools/cancel": { body: ToolCallKey & { reason?: "person_stopped" }; answer: unknown };
   "/own/marker": { body: { session_id: string; asked?: true }; answer: OwnMarkerAnswer };
 };
 

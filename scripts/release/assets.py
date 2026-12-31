@@ -359,9 +359,13 @@ def main():
         elif args.command == "verify-target":
             verify_target(args)
         elif args.command == "matrix":
-            print(json.dumps({"include": [{"target": target, "runner": RUNNERS[target], "builder": BUILDERS.get(target, RUNNERS[target]),
-                                           "triple": TRIPLES[target]}
-                                          for target in targets(args.publish_windows == "true")]}))
+            wanted = targets(args.publish_windows == "true")
+            # The workflow adds each `include` row to the jobs of its target, so a job can have
+            # values of its own beside these.
+            print(json.dumps({"target": list(wanted),
+                              "include": [{"target": target, "runner": RUNNERS[target],
+                                           "builder": BUILDERS.get(target, RUNNERS[target]),
+                                           "triple": TRIPLES[target]} for target in wanted]}))
         elif args.command == "assemble":
             args.targets = [args.dry_run_target] if args.dry_run_target else targets(args.publish_windows)
             assemble(args)

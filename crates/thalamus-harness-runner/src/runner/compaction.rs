@@ -428,6 +428,7 @@ impl Runner {
                 signed_floor,
                 reported_floor,
                 unknown_through,
+                signs_after: session.signs_after,
             },
             effort_change_cache,
         )))
@@ -1868,6 +1869,12 @@ impl Runner {
         let Some(mut facts) = self.compaction_facts(&session).await? else {
             return Ok(After::Idle);
         };
+        // A chat that moved here can switch again before its first step. Setup names the view
+        // that applies, and without one the provider would take its first view for lost.
+        if setup {
+            self.install_moved_view(session_ref, &session, &facts)
+                .await?;
+        }
         let route = self.compaction_route(&session, &facts)?;
         let compaction = self
             .compaction()
@@ -2087,6 +2094,38 @@ impl Runner {
         Some(rows)
     }
 
+    /// Personal OpenCode can seek its copied rows directly by id. It does not need to
+    /// hydrate and map the runner's whole numbered window to find the start of this range.
+    pub fn personal_kept_view(
+        &self,
+        session_ref: &str,
+    ) -> Result<(Option<String>, String), Refusal> {
+        let session = self
+            .session(session_ref)?
+            .ok_or_else(|| Refusal::invalid("session_id"))?;
+        let views = self
+            .compaction()
+            .ok_or_else(|| unavailable("this module holds no compaction state"))?
+            .sessions
+            .views(session_ref)
+            .map_err(unavailable)?;
+        let cut = views
+            .applied
+            .as_ref()
+            .and_then(crate::neutral::views::cut_through)
+            .or_else(|| views.base.as_ref().map(|base| &base.through))
+            .or(views.anchor.as_ref())
+            .or_else(|| views.moved.as_ref().map(|moved| &moved.through));
+        let stamp = json!([
+            session.incarnation,
+            views.applied_name(),
+            cut,
+            views.marker,
+            views.fallback()
+        ]);
+        Ok((cut.cloned(), stamp.to_string()))
+    }
+
     /// The host's stored messages below compaction marker `marker` that the applied
     /// view keeps: after its cut (all of them when it has none), oldest first. The host
     /// builds a request only from its newest marker on, so its plugin rebuilds these.
@@ -2258,6 +2297,30 @@ impl Runner {
             .await
             .map(Some)
             .map_err(unavailable)
+    }
+
+    /// [`Self::plan_in_force`] for a fork of `session`. The first view of a chat that has just
+    /// changed its harness waits for the chat's next model step, but a fork can be asked before
+    /// that. Without the view its request would hold only the newest messages, with no summary
+    /// of what came before.
+    pub(super) async fn plan_for_fork(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+    ) -> Result<Option<(crate::neutral::plan::HostPlan, Option<u64>, u32)>, Refusal> {
+        if let (Some(_), Some(facts)) = (self.compaction(), self.compaction_facts(session).await?) {
+            self.install_moved_view(session_ref, session, &facts)
+                .await?;
+        }
+        self.plan_in_force(session_ref).await
+    }
+
+    /// The version of the view that a fork of the session would be rendered from.
+    #[cfg(any(test, feature = "test-seams"))]
+    pub async fn fork_view_version_for_test(&self, session_ref: &str) -> Option<u64> {
+        let session = self.session(session_ref).unwrap().unwrap();
+        let plan = self.plan_for_fork(session_ref, &session).await.unwrap();
+        plan.and_then(|(_, version, _)| version)
     }
 
     /// A host couldn't render the session's applied compaction view `view_version` where

@@ -13,10 +13,10 @@
 //! the Claude Code chats and ties what is left to the message that holds the words
 //! ([`Runner::tie_strayed_sends`]).
 
-use super::{params, Error, Store, Tx};
+use super::{entries, params, Error, Store, Tx};
 use crate::{
     runner::{host, joined_sends, Runner, SessionRecord},
-    sqlite_integer::read_u64,
+    sqlite_integer::{read_u64, sql_i64},
 };
 use rusqlite::Row;
 use serde_json::Value;
@@ -33,12 +33,12 @@ const LANDED_IN: &str = "SELECT d.id, json_extract(d.receipt,'$.request.text_sha
       AND s.session_ref=?1 AND json_extract(s.record,'$.delivery_id')=+d.id
     ORDER BY d.rowid";
 
-/// The landed deliveries whose message line `?2` no longer has, with the time each landed. The
-/// first four columns are those of [`LANDED_IN`], with the message.
+/// The landed deliveries whose message line `?2` no longer has. Keep the receipt as read so
+/// that a repair cannot overwrite a concurrent change to it.
 const STRAYED: &str = "SELECT d.id, json_extract(d.receipt,'$.request.text_sha256'),
         json_extract(d.receipt,'$.request.text'),
         json_extract(d.receipt,'$.host_metadata.message_id') AS message,
-        json_extract(d.receipt,'$.updated_at')
+        json_extract(d.receipt,'$.updated_at'), d.receipt, s.send_id
     FROM harness_runner_send s
     CROSS JOIN harness_delivery d ON d.id=json_extract(s.record,'$.delivery_id')
     WHERE s.session_ref=?1 AND d.state='landed' AND message IS NOT NULL
@@ -49,14 +49,38 @@ const STRAYED: &str = "SELECT d.id, json_extract(d.receipt,'$.request.text_sha25
 /// How much earlier than a send's landing the file can date the message that its words joined.
 /// Claude Code writes the line first, and the runner reads it later.
 const READ_LATER_MS: u64 = 10_000;
-/// The messages from there on that are searched for a send's words.
-const SEARCHED: usize = 3;
+/// Read only a few of the harness's bodies before releasing them and looking for more.
+const BODIES_PER_BATCH: i64 = 16;
 
 /// One delivery whose message this write removed.
 pub(super) struct CutSend {
     mid: String,
     delivery: String,
     text_sha256: String,
+}
+
+struct StrayedSend {
+    cut: CutSend,
+    receipt: String,
+    send_id: String,
+}
+type Strays = BTreeMap<(u64, usize), StrayedSend>;
+
+struct Tie {
+    send: StrayedSend,
+    ordinal: u64,
+    mid: String,
+    digest: String,
+    written_at: u64,
+}
+
+/// Tool results use the user role too. A result-only row can't hold a send or close its range.
+fn can_hold_words(message: &Value) -> bool {
+    match &message["content"] {
+        Value::String(_) => true,
+        Value::Array(parts) => parts.iter().any(|part| part["type"] != "tool_result"),
+        _ => false,
+    }
 }
 
 impl CutSend {
@@ -134,45 +158,87 @@ impl Tx<'_> {
     }
 
     /// The deliveries whose message `lineage` no longer has, each with the time it landed.
-    fn strayed_sends(&self, lineage: &str) -> rusqlite::Result<Vec<(CutSend, u64)>> {
+    fn strayed_sends(&self, lineage: &str) -> rusqlite::Result<Strays> {
         let mut query = self.tx.prepare_cached(STRAYED)?;
         let mut rows = query.query(params![self.session_ref, lineage])?;
-        let mut strayed = Vec::new();
+        let mut strayed = BTreeMap::new();
         while let Some(row) = rows.next()? {
             if let Some(send) = CutSend::read(row, row.get(3)?)? {
-                strayed.push((send, read_u64(row, 4)?));
+                strayed.insert(
+                    (read_u64(row, 4)?, strayed.len()),
+                    StrayedSend {
+                        cut: send,
+                        receipt: row.get(5)?,
+                        send_id: row.get(6)?,
+                    },
+                );
             }
         }
         Ok(strayed)
     }
 
-    /// The user messages of `lineage` that can hold the words of `strayed`, oldest first. Words
-    /// without an answer join the next message, so only the first ones after each landing count.
+    /// Walk the ordered user index once for the chat, rather than starting over for each send.
     fn may_hold(
         &self,
         lineage: &str,
-        strayed: &[(CutSend, u64)],
-    ) -> rusqlite::Result<BTreeMap<u64, String>> {
-        let mut found = BTreeMap::new();
-        if strayed.is_empty() {
-            return Ok(found);
-        }
-        let mut query = self.tx.prepare_cached(
-            "SELECT ordinal, written_at, mid FROM harness_runner_entry
-             WHERE session_ref=?1 AND lineage=?2 AND role='user' ORDER BY ordinal",
+        after: i64,
+        from: u64,
+    ) -> rusqlite::Result<Vec<entries::Entry>> {
+        self.tx
+            .prepare_cached(&format!(
+                "SELECT {} FROM harness_runner_entry INDEXED BY harness_runner_entry_role
+             WHERE session_ref=?1 AND lineage=?2 AND role='user' AND ordinal>?3 AND written_at>=?4
+             ORDER BY ordinal LIMIT ?5",
+                entries::COLUMNS,
+            ))?
+            .query_map(
+                params![
+                    self.session_ref,
+                    lineage,
+                    after,
+                    sql_i64(from)?,
+                    BODIES_PER_BATCH
+                ],
+                entries::extract,
+            )?
+            .collect()
+    }
+
+    fn tie_unchanged(&self, lineage: &str, ties: Vec<Tie>) -> rusqlite::Result<usize> {
+        let current: bool = self.tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM harness_runner_session WHERE session_ref=?1
+                           AND json_extract(record,'$.lineage')=?2)",
+            params![self.session_ref, lineage],
+            |row| row.get(0),
         )?;
-        let messages: Vec<(u64, u64, String)> = query
-            .query_map(params![self.session_ref, lineage], |row| {
-                Ok((read_u64(row, 0)?, read_u64(row, 1)?, row.get(2)?))
-            })?
-            .collect::<Result<_, _>>()?;
-        for (_, landed_at) in strayed {
-            let from = landed_at.saturating_sub(READ_LATER_MS);
-            let first = messages.iter().position(|(_, at, _)| *at >= from);
-            let next = messages.iter().skip(first.unwrap_or(messages.len()));
-            found.extend(next.take(SEARCHED).map(|(at, _, mid)| (*at, mid.clone())));
+        if !current {
+            return Ok(0);
         }
-        Ok(found)
+        let mut update = self.tx.prepare_cached(
+            "UPDATE harness_delivery SET receipt=json_set(receipt,'$.host_metadata.message_id',?3)
+             WHERE id=?1 AND state='landed' AND receipt=?2
+               AND EXISTS(SELECT 1 FROM harness_runner_entry WHERE session_ref=?4 AND lineage=?5
+                          AND ordinal=?6 AND mid=?3 AND entry_digest=?7 AND written_at=?8)
+               AND NOT EXISTS(SELECT 1 FROM harness_runner_entry WHERE session_ref=?4 AND lineage=?5 AND mid=?9)
+               AND EXISTS(SELECT 1 FROM harness_runner_send WHERE session_ref=?4 AND send_id=?10
+                          AND json_extract(record,'$.delivery_id')=?1)",
+        )?;
+        let mut tied = 0;
+        for tie in ties {
+            tied += update.execute(params![
+                tie.send.cut.delivery,
+                tie.send.receipt,
+                tie.mid,
+                self.session_ref,
+                lineage,
+                sql_i64(tie.ordinal)?,
+                tie.digest,
+                sql_i64(tie.written_at)?,
+                tie.send.cut.mid,
+                tie.send.send_id,
+            ])?;
+        }
+        Ok(tied)
     }
 }
 
@@ -225,34 +291,73 @@ impl Runner {
     }
 
     async fn tie_strayed_sends_of(&self, session_ref: &str, lineage: &str) -> Result<usize, Error> {
-        let candidates = self.store.snapshot(session_ref, |tx| {
-            let strayed = tx.strayed_sends(lineage)?;
-            tx.may_hold(lineage, &strayed)
-        })?;
-        let mut bodies = Vec::new();
-        for mid in candidates.into_values() {
-            let index = |tx: &Tx<'_>| tx.entry_index_by_mid(lineage, &mid);
-            if let Some(entry) = self.store.entry_later(session_ref, false, index).await? {
-                bodies.push((mid, serde_json::from_str::<Value>(&entry.raw)?));
+        let mut strayed = self
+            .store
+            .snapshot(session_ref, |tx| tx.strayed_sends(lineage))?;
+        let mut after = -1;
+        let mut ties = Vec::new();
+        while let Some((&(first, _), _)) = strayed.first_key_value() {
+            let (_, batch) = self
+                .store
+                .entries_later(session_ref, false, |tx| {
+                    Ok((
+                        (),
+                        tx.may_hold(lineage, after, first.saturating_sub(READ_LATER_MS))?,
+                    ))
+                })
+                .await?;
+            if batch.is_empty() {
+                break;
+            }
+            for entry in batch {
+                after = sql_i64(entry.ordinal)?;
+                let body = serde_json::from_str::<Value>(&entry.raw)?;
+                if !can_hold_words(&body) {
+                    continue;
+                }
+                let latest = (entry.written_at.saturating_add(READ_LATER_MS), usize::MAX);
+                let mut candidates: Vec<_> =
+                    strayed.range(..=latest).map(|(&key, _)| key).collect();
+                // Equal text is attributed in delivery order, not in timestamp order.
+                candidates.sort_unstable_by_key(|key| key.1);
+                let digests = candidates
+                    .iter()
+                    .map(|key| strayed[key].cut.text_sha256.clone())
+                    .collect();
+                for at in joined_sends::beside_others(&body, digests) {
+                    if let Some(send) = strayed.remove(&candidates[at]) {
+                        ties.push(Tie {
+                            send,
+                            ordinal: entry.ordinal,
+                            mid: entry.mid.clone(),
+                            digest: entry.entry_digest.clone(),
+                            written_at: entry.written_at,
+                        });
+                    }
+                }
+                // The first later prompt may itself contain the joined words. After testing it,
+                // stop: a prompt beyond the same ten-second observation slack is a new turn,
+                // and the words should not be attributed to an even later repetition.
+                if !super::entry_codec::anthropic_formats::is_merged_steer(&body) {
+                    let clearly_before = entry.written_at.saturating_sub(READ_LATER_MS);
+                    while strayed
+                        .first_key_value()
+                        .is_some_and(|(&(landed, _), _)| landed < clearly_before)
+                    {
+                        strayed.pop_first();
+                    }
+                }
+                if strayed.is_empty() {
+                    break;
+                }
             }
         }
-        if bodies.is_empty() {
+        if ties.is_empty() {
             return Ok(0);
         }
         let now = self.now();
         self.store.write(session_ref, |tx| {
-            // The chat went on meanwhile: what counts is what is stored now.
-            let mut stored = Vec::new();
-            for (mid, body) in &bodies {
-                if tx.entry_ordinal(lineage, mid)?.is_some() {
-                    stored.push((mid.as_str(), body));
-                }
-            }
-            let strayed = tx.strayed_sends(lineage)?;
-            tx.cut_sends
-                .borrow_mut()
-                .extend(strayed.into_iter().map(|(send, _)| send));
-            let tied = tx.carry_sends(&stored)?;
+            let tied = tx.tie_unchanged(lineage, ties)?;
             if tied > 0 {
                 // Apps keep pages of a chat for as long as its history version stays.
                 tx.raise_history_version(now)?;

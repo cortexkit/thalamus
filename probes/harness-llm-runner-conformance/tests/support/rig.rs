@@ -4276,6 +4276,16 @@ impl LlmRunnerSubject for Subject {
         model::call_yield::install(&self.model.shared, session, root, arguments, block_answer);
         Ok(true)
     }
+    async fn reject_tool_withdraw_reason(
+        &self,
+        _session: &str,
+        arguments: &Value,
+    ) -> Result<bool, HarnessError> {
+        Ok(model::call_yield::refuse_reason(
+            &self.model.shared,
+            arguments,
+        ))
+    }
     /// What reached the tools provider for the call, and what the module's store holds:
     /// the log position at which the store was first seen holding the send, and every
     /// notice a module sent into the session ([`native::provider_notices`]).

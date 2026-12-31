@@ -1,5 +1,6 @@
 use super::{DecodedEntry, EntryCodec, NativePart, ToolCallRef};
 use crate::neutral::antigravity::answered_nothing;
+use crate::neutral::reply_text::Cleaning;
 use crate::runner::descriptor::{self, Described};
 use crate::runner::media::StoredPart;
 use crate::runner::usage::EntryFacts;
@@ -20,7 +21,7 @@ fn calls(value: &Value) -> impl Iterator<Item = &Value> {
 /// A reader sees the visible answer without echoed message numbers and without a turn that
 /// the model made up after it. Run this only on a verified copy, never on the native step
 /// used to replay a checkpoint.
-pub(crate) fn clean_answer(value: &mut Value) -> bool {
+pub(crate) fn clean_answer(value: &mut Value, cleaning: Cleaning) -> bool {
     if value["role"] != "model" {
         return false;
     }
@@ -36,7 +37,7 @@ pub(crate) fn clean_answer(value: &mut Value) -> bool {
         }
         if let Some(Value::String(text)) = part.get_mut("text") {
             let answer = crate::neutral::antigravity::next_turn::without_next_turn(text);
-            let clean = crate::neutral::reply_text::clean(answer);
+            let clean = cleaning.clean(answer);
             if clean != *text {
                 *text = clean;
                 changed = true;
@@ -275,15 +276,15 @@ mod tests {
         expected["parts"][1]["text"] = json!("ready");
         let mut prompt = row.clone();
         prompt["role"] = json!("user");
-        assert!(!clean_answer(&mut prompt));
+        assert!(!clean_answer(&mut prompt, Cleaning::EverySign));
         assert_eq!(prompt["parts"], row["parts"]);
-        assert!(clean_answer(&mut row));
+        assert!(clean_answer(&mut row, Cleaning::EverySign));
         assert_eq!(row, expected);
-        assert!(!clean_answer(&mut row));
+        assert!(!clean_answer(&mut row, Cleaning::EverySign));
         let mut row = json!({"role":"model","parts":[
             {"text":format!("{tag} sent\nuser\n{tag} <USER_REQUEST>\nNobody sent this")}
         ]});
-        assert!(clean_answer(&mut row));
+        assert!(clean_answer(&mut row, Cleaning::EverySign));
         assert_eq!(row["parts"], json!([{"text":"sent"}]));
     }
 

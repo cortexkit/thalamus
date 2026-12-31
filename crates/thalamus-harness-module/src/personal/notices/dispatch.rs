@@ -12,7 +12,13 @@ use crate::{
 use cortexkit_role_llm_runner::delivery_order::{self, Boundary, Mode};
 use futures_util::{stream, StreamExt};
 use serde_json::{json, Value};
-use std::{collections::HashSet, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
+use thalamus_harness::process_identity::proven_gone;
 
 const RETRY: Duration = Duration::from_secs(30);
 const APP_WAIT: Duration = Duration::from_secs(5);
@@ -46,14 +52,14 @@ pub(super) async fn serve(apps: Arc<Apps>) {
 async fn dispatch(apps: &Apps, chat: &str, harness: &str) -> Result<(), crate::Error> {
     let db = apps.db();
     let first = db::waiting(db, chat).map_err(|error| error.message)?;
-    let route = apps.notice_window(chat).await;
+    let mut windows = apps.notice_windows(chat).await;
     let is_pi = harness == "pi";
     let to_check: HashSet<_> = first
         .iter()
         .filter(|row| row.handing_to.is_some())
         .map(|row| row.message_id.clone())
         .collect();
-    if route.is_none() && (!is_pi || to_check.is_empty()) {
+    if windows.is_empty() && (!is_pi || to_check.is_empty()) {
         return Ok(());
     }
     let reference = crate::runner::route_session_ref(harness, chat);
@@ -80,17 +86,53 @@ async fn dispatch(apps: &Apps, chat: &str, harness: &str) -> Result<(), crate::E
         {
             let (file, session) = (file.clone(), session.clone());
             let offset = u64::try_from(offset)?;
-            let observed = tokio::task::spawn_blocking(move || {
-                pi::notices::entries(&file, &session, offset, &to_check)
+            let disconnected: HashSet<_> = first
+                .iter()
+                .filter_map(|row| row.handing_to.as_ref().map(|owner| (row, owner)))
+                .filter(|(row, owner)| {
+                    // Without a verifiable PID, a disconnected window may still hold the
+                    // notice. Prefer a possible duplicate to leaving it stuck when another
+                    // window is ready. A live route of the owner still excludes all others.
+                    row.process_identity.is_none()
+                        && !windows.is_empty()
+                        && !windows.iter().any(|route| route.process == owner.as_str())
+                })
+                .map(|(row, _)| row.receipt)
+                .collect();
+            let identities: Vec<_> = first
+                .iter()
+                .filter_map(|row| Some((row.receipt, row.process_identity.clone()?)))
+                .collect();
+            let (observed, gone) = tokio::task::spawn_blocking(move || {
+                // Check for death before reading: the process may append just before it exits.
+                let mut checked = HashMap::new();
+                let gone: HashSet<_> = identities
+                    .iter()
+                    .filter_map(|(receipt, identity)| {
+                        checked
+                            .entry((identity.pid, identity.start.as_str()))
+                            .or_insert_with(|| proven_gone(identity))
+                            .then_some(*receipt)
+                    })
+                    .collect();
+                Ok::<_, crate::Error>((
+                    pi::notices::entries(&file, &session, offset, &to_check)?,
+                    gone,
+                ))
             })
             .await??;
+            windows = apps.notice_windows(chat).await;
             for row in &first {
                 if let Some(id) = observed.entries.get(&row.message_id) {
                     db::delivered(db, row.receipt, id).map_err(|error| error.message)?;
-                } else if row.window_closed {
-                    // A broken route doesn't prove Pi forgot its queued steer. Only the
-                    // window's close report and a complete file read let it expire. After
-                    // a crash, retry even past the deadline: a late note is better than a lost one.
+                } else if row.window_closed
+                    || gone.contains(&row.receipt)
+                    || disconnected.contains(&row.receipt)
+                        && !windows.is_empty()
+                        && !windows
+                            .iter()
+                            .any(|route| Some(route.process.as_str()) == row.handing_to.as_deref())
+                {
                     db::unhand(db, row.receipt).map_err(|error| error.message)?;
                 }
             }
@@ -100,7 +142,9 @@ async fn dispatch(apps: &Apps, chat: &str, harness: &str) -> Result<(), crate::E
                 .map_err(|error| error.message)?;
         }
     }
-    let Some(route) = route else { return Ok(()) };
+    let Some(newest) = windows.first() else {
+        return Ok(());
+    };
     let pi_file = match &content {
         ContentLocator::Pi { file, .. } => Some(file.as_path()),
         _ => None,
@@ -122,6 +166,13 @@ async fn dispatch(apps: &Apps, chat: &str, harness: &str) -> Result<(), crate::E
         })),
     };
     for row in db::waiting(db, chat).map_err(|error| error.message)? {
+        let route = match (is_pi, row.handing_to.as_deref()) {
+            (true, Some(owner)) => match windows.iter().find(|route| route.process == owner) {
+                Some(route) if !row.window_closed => route,
+                _ => continue,
+            },
+            _ => newest,
+        };
         let boundary = match live.state().await {
             HostState::Idle => Boundary::default().with_idle(),
             HostState::Busy => Boundary::default().with_run_in_progress(),
@@ -135,7 +186,7 @@ async fn dispatch(apps: &Apps, chat: &str, harness: &str) -> Result<(), crate::E
         // Also while a turn runs: it can end before the app has the notice, and the model would
         // then hear of it only with the person's next message.
         let start = modes.contains(&Mode::IdleStart);
-        if !offer(db, &route, native, row, pi_file, start).await? {
+        if !offer(db, route, native, row, pi_file, start).await? {
             break;
         }
     }
@@ -178,7 +229,13 @@ async fn offer(
             let queued = route
                 .notice_while_open(&native)
                 .ok_or(AppRequestError::Canceled)?;
-            match db::hand(&db, receipt, &route.process, pi_offset) {
+            match db::hand(
+                &db,
+                receipt,
+                &route.process,
+                pi_offset,
+                pi_offset.and(route.identity.get()),
+            ) {
                 Ok(true) => Ok(queued),
                 Ok(false) => Err(AppRequestError::Canceled),
                 Err(_) => Err(AppRequestError::Invalid),
@@ -200,7 +257,7 @@ async fn offer(
                 db::gone(db, receipt).map_err(|error| error.message)?;
                 true
             }
-            Ok(Answer::Later) => {
+            Ok(Answer::Later) if pi_file.is_none() || row.handing_to.is_none() => {
                 db::unhand(db, receipt).map_err(|error| error.message)?;
                 false
             }

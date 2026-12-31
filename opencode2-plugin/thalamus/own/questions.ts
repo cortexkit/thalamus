@@ -1,11 +1,11 @@
 // The permission questions of CortexKit's tools in a person's own OpenCode.
 //
-// Code Tools asks before it reads, changes or runs something, as OpenCode's own tools do. It
+// Agent Foundational Toolkit asks before it reads, changes or runs something, as OpenCode's own tools do. It
 // can't see OpenCode's rules, so it sends every question with the arguments that OpenCode's
 // `permission.assert` takes, and OpenCode answers it: from the person's rules, or by asking
 // the person. The plugin words nothing and decides nothing, with two exceptions that OpenCode
 // can't express (`about` and `rules_only` below), and there it does what the plugin did that
-// Code Tools had for OpenCode.
+// Agent Foundational Toolkit had for OpenCode.
 import type { Context } from "../host.ts";
 import { readRules, restrictsShell, ruleFor, rulesForReading } from "./rules.ts";
 import type { RuleSets } from "./rules.ts";
@@ -23,11 +23,17 @@ type Assert = Parameters<Host["permission"]["assert"]>[0];
 // The tool call a question belongs to, as OpenCode names it.
 export type QuestionedCall = { readonly sessionID: string; readonly messageID: string; readonly id: string; readonly agent?: string };
 const RULES_MS = 1_000;
+// What a question carries for `withdraw`. OpenCode lists a question with its call, and a call can
+// have a second question while the first is still being taken back.
+const QUESTION = "cortexkit_question";
+const LOOK_MS = 100, LOOKS = 20;
 
 export function createQuestions(host: Host) {
   // The calls whose question must reach the person although a rule allows it, by call and
   // resource, while OpenCode decides about them.
   const insisted = new Map<string, number>();
+  // The questions that aren't settled yet, and whether their call still waits for them.
+  const asked = new Map<string, { wanted: boolean }>();
   const key = (call: { messageID?: string; id?: string }, resource: string) => `${call.messageID}\u0000${call.id}\u0000${resource}`;
 
   async function insisting<T>(call: QuestionedCall, resource: string, work: () => Promise<T>): Promise<T> {
@@ -69,6 +75,16 @@ export function createQuestions(host: Host) {
   }
 
   async function ask(question: OwnQuestion, call: QuestionedCall): Promise<Answered> {
+    const state = { wanted: true };
+    asked.set(question.id, state);
+    try {
+      return await put(question, call, state);
+    } finally {
+      asked.delete(question.id);
+    }
+  }
+
+  async function put(question: OwnQuestion, call: QuestionedCall, state: { readonly wanted: boolean }): Promise<Answered> {
     const action = question.permission === "bash" ? "shell" : question.permission;
     // OpenCode's rules spell a file with slashes on every system.
     const resources = action === "read" ? question.patterns.map((path) => path.replaceAll("\\", "/")) : [...question.patterns];
@@ -77,7 +93,7 @@ export function createQuestions(host: Host) {
     let metadata = question.metadata ?? {};
     let insist = false;
 
-    // The person allowed everything outside the project in Code Tools' own settings. Then
+    // The person allowed everything outside the project in Agent Foundational Toolkit' own settings. Then
     // only a rule of theirs for that place counts, and no rule means yes.
     if (question.rules_only === true) {
       const sets = await rules(call);
@@ -88,7 +104,7 @@ export function createQuestions(host: Host) {
       }
     }
 
-    // A command that Code Tools can't read fully comes as `*`, and text for a terminal as
+    // A command that Agent Foundational Toolkit can't read fully comes as `*`, and text for a terminal as
     // `bash_write …`. A general "allow" matches both, although the person may have a rule
     // against what is inside. So the question reaches the person as soon as any rule
     // restricts shell commands.
@@ -114,9 +130,10 @@ export function createQuestions(host: Host) {
       if (free && guarded) metadata = { ...metadata, reason: typeof metadata.reason === "string" ? metadata.reason : "" };
     }
 
+    if (!state.wanted) return { answer: { outcome: "cancelled" } };
     const assert = () => host.permission.assert({
       sessionID: call.sessionID, ...(call.agent ? { agent: call.agent } : {}), action, resources, save,
-      ...(Object.keys(metadata).length > 0 ? { metadata } : {}),
+      metadata: { ...metadata, [QUESTION]: question.id },
       source: { type: "tool", messageID: call.messageID, id: call.id },
     } as Assert);
     try {
@@ -136,16 +153,25 @@ export function createQuestions(host: Host) {
       if (event.effect !== "allow" || event.action !== "shell" || event.resources.length !== 1 || !event.source) return;
       if (insisted.has(key(event.source, event.resources[0]!))) event.effect = "ask";
     },
-    // Takes the call's open question off the person's screen when the tool no longer waits for
-    // it: Code Tools took it back, or the person stopped the call. OpenCode can't cancel a
-    // question of a plugin, only settle it, and a "reject" settles the questions of all other
-    // calls of the same reply too. So it's settled with a yes for this one time, which is
-    // saved nowhere and which nobody is there to act on (`ask`'s answer is dropped).
-    async withdraw(call: QuestionedCall) {
-      const open = await host.permission.list({ sessionID: call.sessionID });
-      for (const { id, source } of open) {
-        if (source?.messageID !== call.messageID || source.id !== call.id) continue;
-        await host.permission.reply({ sessionID: call.sessionID, requestID: id, decision: "once" });
+    // Takes a question off the person's screen when the tool no longer waits for it: Agent
+    // Foundational Toolkit took it back, or the person stopped the call. OpenCode can't cancel a
+    // question of a plugin, only settle it, and a "reject" settles the questions of all other calls of the
+    // same reply too. So it's settled with a yes for this one time, which is saved nowhere and
+    // which nobody is there to act on (`ask`'s answer is dropped). That holds for this question
+    // alone: a yes to the call's next one would let the tool run.
+    async withdraw(question: string, call: QuestionedCall) {
+      const state = asked.get(question);
+      if (state === undefined) return;
+      state.wanted = false;
+      // OpenCode may still be on its way to showing it.
+      for (let look = 0; look < LOOKS && asked.get(question) === state; look++) {
+        const open = await host.permission.list({ sessionID: call.sessionID });
+        const found = open.find(({ metadata, source }) => source?.messageID === call.messageID && source.id === call.id && metadata?.[QUESTION] === question);
+        if (found !== undefined) {
+          await host.permission.reply({ sessionID: call.sessionID, requestID: found.id, decision: "once" });
+          return;
+        }
+        await new Promise((resolve) => setTimeout(resolve, LOOK_MS));
       }
     },
   };

@@ -749,10 +749,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     }
                 }
             } else if id == "conformance-tools" && body["name"] == "tool.withdraw" {
-                // Kept for the call-yield observations; the answer stays the empty one
-                // this provider gives any request it doesn't serve.
-                let _ = post("/tool-withdraw", &json!({"request": body})).await;
-                json!({})
+                // Kept for the call-yield observations. The answer is the empty one that this
+                // provider gives any request it doesn't serve, or the refusal that the case
+                // asked for.
+                match post("/tool-withdraw", &json!({"request": body})).await {
+                    Ok((true, answer)) if answer["code"].is_string() => {
+                        ty = FrameType::Error;
+                        answer
+                    }
+                    _ => json!({}),
+                }
             } else if id == "conformance-compaction" && body["method"].is_string() {
                 compaction_answer(&body, &mut ty)
             } else if matches!(

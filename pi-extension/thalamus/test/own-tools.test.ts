@@ -31,6 +31,7 @@ async function setup({ mode = "tui", hasUI = true, kept }: { mode?: string; hasU
   const executed: unknown[] = [];
   const answers: OwnAnswer[] = [];
   const paths: string[] = [];
+  const cancels: unknown[] = [];
   const settled: (string | undefined)[] = [];
   const dialogs: { title: string; signal: AbortSignal; decide(yes: boolean): void }[] = [];
   const state = { question: undefined as OwnQuestion | undefined, away: false, ends: () => {}, kept };
@@ -39,7 +40,7 @@ async function setup({ mode = "tui", hasUI = true, kept }: { mode?: string; hasU
     paths.push(path);
     if (state.away) throw unsent("away");
     if (path === "/own/tools") return { tools: TOOLS };
-    if (path === "/own/tools/cancel") return {};
+    if (path === "/own/tools/cancel") { cancels.push((body as { reason?: string }).reason); return {}; }
     if (path === "/own/tools/execute") {
       executed.push(body);
       return state.question === undefined ? done("ran") : { pending: true, question: state.question };
@@ -63,7 +64,7 @@ async function setup({ mode = "tui", hasUI = true, kept }: { mode?: string; hasU
   });
   const stop = new AbortController();
   const run = (name: string, params: unknown = {}) => registered.get(name)!.execute("call_1", params as never, stop.signal, undefined, ctx);
-  return { registered, executed, answers, paths, settled, dialogs, state, stop, run };
+  return { registered, executed, answers, paths, cancels, settled, dialogs, state, stop, run };
 }
 const text = (result: Awaited<ReturnType<ToolDefinition["execute"]>>) => (result.content[0] as { text: string }).text;
 const outside: OwnQuestion = { id: "q1", message: "Read a file outside the project: /x/a", permission: "external_directory", patterns: ["/x/a"], always: ["/x/a"], exception: true };
@@ -122,14 +123,14 @@ test("a dialog that nobody waits for any more closes, and its answer goes nowher
   assert.ok(taken.dialogs[0]!.signal.aborted);
   assert.deepEqual(taken.answers, []);
 
-  const { state, dialogs, answers, stop, paths, settled, run } = await setup();
+  const { state, dialogs, answers, stop, paths, cancels, settled, run } = await setup();
   state.question = outside;
   const halted = run("read");
   await until(() => dialogs.length === 1);
   stop.abort();
   await assert.rejects(halted, { code: "cancelled" });
   assert.ok(dialogs[0]!.signal.aborted);
-  assert.deepEqual([answers, paths.at(-1), settled], [[], "/own/tools/cancel", ["tool_answer_unknown"]]);
+  assert.deepEqual([answers, paths.at(-1), cancels, settled], [[], "/own/tools/cancel", ["person_stopped"], ["tool_answer_unknown"]]);
 });
 
 test("the tools stay offered while CortexKit is away, and a call says that nothing was done", async () => {

@@ -182,6 +182,9 @@ pub struct Facts {
     /// contract T11), else it is refused `cut_before_numbers`
     /// ([`super::views::cut_before_numbers`]).
     pub unknown_through: Option<String>,
+    /// The message number after which a reply keeps its own section signs
+    /// (`SessionRecord::signs_after`).
+    pub signs_after: Option<u64>,
 }
 
 /// The token counts of a request's system text and tool definitions.
@@ -280,6 +283,18 @@ impl Facts {
 
     pub(crate) fn rules(&self) -> ProviderRules {
         super::setup::rules(&self.model.model, self.preserved_reasoning)
+    }
+
+    /// The highest part number that `entries` give up to [`Self::signs_after`], for a host,
+    /// which knows a part by its number: [`super::plan::HostPlan::signs_above`].
+    fn signs_above(&self, entries: &[Entry]) -> Option<u64> {
+        let after = self.signs_after?;
+        let earlier = &entries[..entries.partition_point(|entry| entry.ordinal <= after)];
+        let mut tags = earlier
+            .iter()
+            .rev()
+            .flat_map(|entry| entry.parts.iter().rev().filter_map(|part| part.tag));
+        Some(tags.next().unwrap_or(0))
     }
 
     fn floor(&self) -> Option<&crate::runner::signed_floor::Floor> {
@@ -2082,7 +2097,10 @@ impl Compaction {
                 facts.floor_after_promotion(stored.promote_floor.as_ref()),
             )
             .ok()
-            .map(|plan| (plan, stored.views.applied_render_epoch()))
+            .map(|mut plan| {
+                plan.signs_above = facts.signs_above(entries);
+                (plan, stored.views.applied_render_epoch())
+            })
         } else {
             None
         };
@@ -3072,6 +3090,7 @@ impl Compaction {
         // so over its whole transcript the plan's highest number is that, until a newer
         // message is numbered. A window already counts from its base's checkpoint.
         let mut plan = plan;
+        plan.signs_above = facts.signs_above(entries);
         if let (Some(moved), None) = (&stored.views.moved, window) {
             plan.last_tag = last_number_after(entries, moved);
         } else if let Some(floor) = stored.views.import_tag_floor {
@@ -3243,6 +3262,7 @@ impl Compaction {
         )
         .or_else(|_| super::plan::host_plan(entries, None, PLAN_VERSION, window, &rules, floor))
         .map_err(|refusal| format!("transcript doesn't plan: {refusal:?}"))?;
+        plan.signs_above = facts.signs_above(entries);
         if let (Some(moved), None) = (&views.moved, window) {
             plan.last_tag = last_number_after(entries, moved);
         } else if let Some(floor) = views.import_tag_floor {
@@ -3294,6 +3314,7 @@ impl Compaction {
             facts.floor(),
         )
         .map_err(|refusal| format!("transcript doesn't plan: {refusal:?}"))?;
+        plan.signs_above = facts.signs_above(entries);
         if let (Some(moved), None) = (&views.moved, window) {
             plan.last_tag = last_number_after(entries, moved);
         } else if let Some(floor) = views.import_tag_floor {

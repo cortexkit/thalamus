@@ -225,6 +225,10 @@ const PACE_ABOVE: u64 = 1_000;
 /// budget.
 pub const DRAIN_BUDGET: Duration = Duration::from_secs(5);
 
+/// The same when the service has ended. Nothing can be sent then; what is still in memory goes
+/// to the outbox.
+pub const STORE_BUDGET: Duration = Duration::from_millis(500);
+
 /// How long after a transient provider failure that named no retry time routing is asked
 /// to keep the account off new admissions: routing's own default for such a failure, so
 /// the runner asks for neither more nor less than routing would assume.

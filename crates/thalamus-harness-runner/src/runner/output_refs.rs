@@ -4,6 +4,7 @@
 use super::call_identity::{CallKeys, Keyed};
 use super::{groups, host, store, Binding, Refusal, Runner, SessionRecord};
 use crate::neutral::antigravity;
+use crate::neutral::reply_text::Cleaning;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use cortexkit_role_compaction::part::{PartBody, ToolStatus};
 use cortexkit_role_compaction::read::Entry;
@@ -42,14 +43,14 @@ pub(super) fn claude_code_tool_name(name: &str) -> &str {
 }
 
 impl<'a> Reply<'a> {
-    /// The finished reply that `message`, a body as the runner serves it, is. `None` for any
-    /// other message.
-    pub(super) fn of(message: &'a Value) -> Option<Self> {
+    /// The finished reply that `message`, a body as the runner serves it, is, with its words
+    /// cleaned by `cleaning`. `None` for any other message.
+    pub(super) fn of(message: &'a Value, cleaning: Cleaning) -> Option<Self> {
         let blocks = |content: &'a Value| content.as_array().map_or(&[][..], Vec::as_slice);
         let text = |value: &'a Value| value.as_str().unwrap_or_default();
         // A model sometimes starts its reply with a number it saw before the messages of its
         // request. Readers never see that number.
-        let cleaned = |value: &'a Value| Cow::from(crate::neutral::reply_text::clean(text(value)));
+        let cleaned = |value: &'a Value| Cow::from(cleaning.clean(text(value)));
         if super::call_identity::is_pi_entry(message) {
             let body = &message["message"];
             if body["role"] != "assistant" {
@@ -238,7 +239,7 @@ pub(super) fn record(
     if !super::declares_group(&session.harness, groups::OUTPUT_REFS) {
         return Ok(());
     }
-    let Some(reply) = Reply::of(message) else {
+    let Some(reply) = Reply::of(message, session.numbered_reply(u64::MAX)) else {
         return Ok(());
     };
     let plan_id = session.plan_identity.clone().unwrap_or_default();
@@ -423,7 +424,9 @@ fn empty_reply_set(
     message: &Value,
 ) -> rusqlite::Result<Option<wire::Descriptor>> {
     let names_none = |reply: &Reply<'_>| reply.references(&BTreeMap::new()).records.is_empty();
-    if !Reply::of(message).as_ref().is_some_and(names_none)
+    // Which section signs stay changes no reference.
+    let reply = Reply::of(message, Cleaning::CopiedNumbers);
+    if !reply.as_ref().is_some_and(names_none)
         || tx.owes_output_refs_for(mid)?
         || tx
             .output_ref_descriptors(mid)?
@@ -886,7 +889,11 @@ impl Runner {
             host::CLAUDE_CODE => &row["message"],
             _ => row,
         };
-        let Some(reply) = Reply::of(message) else {
+        let stored = self
+            .store
+            .read(session_ref, |tx| tx.line_digest(&session.lineage, mid))?;
+        let ordinal = stored.map_or(u64::MAX, |(ordinal, _)| ordinal);
+        let Some(reply) = Reply::of(message, session.numbered_reply(ordinal)) else {
             return Ok(None);
         };
         let keys = self.store.snapshot(session_ref, |tx| {
@@ -1054,7 +1061,8 @@ impl Runner {
             host::CLAUDE_CODE => &row["message"],
             _ => row,
         };
-        let (Some(at), Some(reply)) = (call_position(message, part), Reply::of(message)) else {
+        let reply = Reply::of(message, session.numbered_reply(entry.ordinal));
+        let (Some(at), Some(reply)) = (call_position(message, part), reply) else {
             return Ok(None);
         };
         if tool.status == ToolStatus::Running {

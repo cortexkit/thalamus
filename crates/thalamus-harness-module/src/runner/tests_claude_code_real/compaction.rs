@@ -1685,7 +1685,7 @@ async fn real_claude_code_reads_its_unchanged_file_again_without_a_rewrite() {
     assert_eq!(first["state"], "completed", "{first}");
     let session = rig.runner.session(&reference).unwrap().unwrap();
     assert!(
-        session.cleans_replies(),
+        session.replies().is_cleaned(),
         "the provider's plan cleans replies"
     );
     let Some(crate::runner::store::harness_content::ContentLocator::ClaudeCode { file, .. }) =

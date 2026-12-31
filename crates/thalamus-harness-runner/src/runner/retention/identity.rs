@@ -70,6 +70,7 @@ pub(super) fn forget_session_content(session: &mut SessionRecord) {
         user_grants: _,
         imported_calls: _,
         serves_server_fallback: _,
+        signs_after: _,
         changed_messages: _,
         hold: _,
     } = session;

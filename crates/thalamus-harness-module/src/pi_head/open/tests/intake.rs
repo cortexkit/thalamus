@@ -865,7 +865,8 @@ async fn an_attach_finds_a_cleaned_reply_unchanged() {
             .session(&key)
             .unwrap()
             .unwrap()
-            .cleans_replies(),
+            .replies()
+            .is_cleaned(),
         "the session must store its replies cleaned for this to test anything"
     );
     pi_writes(

@@ -31,8 +31,8 @@ const PROVIDERS: &[(&str, PlanItems)] = &[
 /// What a person knows a provider as.
 pub(super) fn name(provider: &str) -> &str {
     match provider {
-        AFT => "Code Tools",
-        MAGIC_CONTEXT => "CortexKit Memory",
+        AFT => "Agent Foundational Toolkit",
+        MAGIC_CONTEXT => "Context and Memory Manager",
         other => other,
     }
 }

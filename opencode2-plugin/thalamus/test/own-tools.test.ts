@@ -8,6 +8,7 @@ import type { ToolContext, ToolEditor } from "../host.ts";
 import { createQuestions } from "../own/questions.ts";
 import { matches, restrictsShell, rulesForReading } from "../own/rules.ts";
 import type { Rule } from "../own/rules.ts";
+import { runCall } from "../own/running.ts";
 import { createOwnTools } from "../own/tools.ts";
 import { unsent } from "../own/wire.ts";
 import type { OwnAnswer, OwnCall, OwnQuestion, OwnTool, OwnToolReply } from "../own/wire.ts";
@@ -84,6 +85,7 @@ class Module {
   asks: OwnQuestion[] = [];
   answers: OwnAnswer[] = [];
   paths: string[] = [];
+  cancels: unknown[] = [];
   ran = 0;
   executed: unknown[] = [];
   fails: unknown[] = [];
@@ -95,13 +97,14 @@ class Module {
     return { accepted: true, result: { outcome: "completed", result: { content: [{ type: "text", text: "ran" }] } } };
   }
   private advance() { this.waiting = this.asks.shift(); if (this.waiting === undefined) this.ran++; for (const go of this.changed.splice(0)) go(); }
+  replace(question: OwnQuestion) { this.waiting = question; for (const go of this.changed.splice(0)) go(); }
   withdraw() { this.waiting = undefined; this.takesBack = true; for (const go of this.changed.splice(0)) go(); }
   call: OwnCall = (async (path: string, body: { answer?: OwnAnswer; knows?: string }) => {
     this.paths.push(path);
     const error = this.fails.shift();
     if (error !== undefined && error !== null) throw error;
     if (path === "/own/tools") return { tools: this.tools };
-    if (path === "/own/tools/cancel") return {};
+    if (path === "/own/tools/cancel") { this.cancels.push((body as { reason?: string }).reason); return {}; }
     if (path === "/own/tools/execute") {
       this.executed.push(body);
       this.advance();
@@ -197,7 +200,7 @@ test("a question goes to the app as it came, and the yes lets the call run", asy
   await until(() => app.open.length === 1);
   assert.equal(module.ran, 0);
   assert.deepEqual(app.asserted, [{
-    sessionID: CHAT, agent: "build", action: "edit", resources: ["src/a.rs"], save: ["*"], metadata: { filepath: "src/a.rs" },
+    sessionID: CHAT, agent: "build", action: "edit", resources: ["src/a.rs"], save: ["*"], metadata: { filepath: "src/a.rs", cortexkit_question: "q1" },
     source: { type: "tool", messageID: "msg_1", id: "call_7" },
   }]);
   app.open[0]!.settle();
@@ -267,9 +270,57 @@ test("a question that nobody waits for any more leaves the screen without touchi
   await assert.rejects(halted, { code: "cancelled" });
   await until(() => app.open.length === 0);
   assert.equal(module.paths.at(-1), "/own/tools/cancel");
+  assert.deepEqual(module.cancels, ["person_stopped"]);
   assert.deepEqual(module.answers, []);
   assert.equal(settled.at(-1), "tool_answer_unknown");
   assert.ok(!app.replies.includes("reject"));
+});
+
+test("taking a question back never answers the one that follows it", async () => {
+  const { app, module, run } = await setup();
+  // OpenCode lists its questions only after the next one has reached the screen.
+  const { list } = app.permission;
+  app.permission.list = async () => { await until(() => app.asserted.length === 2); return list(); };
+  module.asks = [question()];
+  const running = run();
+  await until(() => app.open.length === 1);
+  module.replace(question({ id: "q2", patterns: ["src/b.rs"] }));
+  await until(() => app.replies.length === 1);
+  await until(() => app.open.length === 1);
+  assert.deepEqual(app.open[0]!.resources, ["src/b.rs"]);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(module.ran, 0);
+  app.open[0]!.settle(tagged("Permission.DeclinedError"));
+  await assert.rejects(running);
+  assert.deepEqual(module.answers, [{ question: "q2", outcome: "rejected" }]);
+  assert.equal(module.ran, 0);
+});
+
+test("a question taken back before OpenCode has it never reaches the screen", async () => {
+  const { app, module, run } = await setup();
+  let go = () => {};
+  const { get } = app.agent;
+  app.agent.get = async () => { await new Promise<void>((resolve) => { go = resolve; }); return get(); };
+  module.asks = [question({ permission: "bash", patterns: ["bash_write yes"], about: "terminal_text" })];
+  const running = run();
+  await until(() => module.paths.at(-1) === "/own/tools/wait");
+  module.withdraw();
+  assert.deepEqual(await running, { content: "ended without an answer" });
+  go();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(app.asserted.length, 0);
+});
+
+test("a call that ran out of time is cancelled, but not as stopped by the person", async () => {
+  const cancelled: unknown[] = [];
+  const key = { session_id: "s1", call_id: "call_1", call_key: "m1/call_1" };
+  const call = (async (path: string, body: unknown) => {
+    if (path === "/own/tools/cancel") { cancelled.push(body); return {}; }
+    return { pending: true };
+  }) as OwnCall;
+  const never = () => { throw new Error("nobody is asked"); };
+  const ended = await runCall({ call, key, tool: "bash", args: {}, limitMs: 0, signal: new AbortController().signal, ask: never, withdraw: never, now: Date.now, onError: never });
+  assert.deepEqual([ended, cancelled], [{ reply: "unknown" }, [key]]);
 });
 
 test("a call survives a restart of the module, and says so when CortexKit isn't there at all", async () => {
@@ -324,7 +375,7 @@ test("an unreadable command is asked about as soon as any rule restricts command
     }
     await running;
     // OpenCode's own check of a command that nobody can read looks for a reason.
-    assert.deepEqual(app.asserted[0]!.metadata, asked ? undefined : { reason: "" }, version);
+    assert.deepEqual(app.asserted[0]!.metadata, { ...(asked ? {} : { reason: "" }), cortexkit_question: "q1" }, version);
   }
   // Another call isn't asked about because this one was.
   const { app } = await setup();
@@ -391,8 +442,8 @@ test("a general ask is answered by the question about the search", () => {
   assert.deepEqual(read(...Array.from({ length: 1_025 }, (_, i): [string, "deny"] => [`f${i}`, "deny"])), { version: 1, unknown: true });
 });
 
-// The cases that Code Tools holds its own matching against.
-test("read rules match the files that Code Tools takes them for", () => {
+// The cases that Agent Foundational Toolkit holds its own matching against.
+test("read rules match the files that Agent Foundational Toolkit takes them for", () => {
   const cases: { pattern: string; path: string; platform: NodeJS.Platform; matches: boolean }[] = JSON.parse(readFileSync(new URL("./read-rule-wildcards.json", import.meta.url), "utf8"));
   for (const { pattern, path, platform, matches: expected } of cases) assert.equal(matches(path, pattern, platform), expected, `${pattern} on ${path} (${platform})`);
 });

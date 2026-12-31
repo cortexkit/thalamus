@@ -110,27 +110,31 @@ async fn an_unanswered_notice_stays_a_notice_beside_the_persons_message() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_chat_from_an_earlier_version_gets_its_senders_back() {
     let rig = joined("cc-joined-earlier-version", typed(), notice()).await;
+    // While a turn runs, the runner reads the newest message again and ties its sends itself.
+    let run = rig.settled_send("notice").await["run_id"].clone();
+    stopped(&rig);
+    rig.ended_run(&run).await;
     let right = only_message(&rig).await;
     let db = rig.runner.move_store_for_test();
+    let version = || async {
+        let head = rig.call("session.head", json!({})).await;
+        head["history_version"].as_u64().unwrap()
+    };
+    let before = version().await;
+    // The played session dates its messages, and a send is looked for near its landing.
     let left = db.with_conn_fenced(|tx| {
         tx.execute(
             "UPDATE harness_delivery
-             SET receipt=json_set(receipt,'$.host_metadata.message_id','gone')
+             SET receipt=json_set(receipt,'$.host_metadata.message_id','gone','$.updated_at',?1)
              WHERE id=(SELECT json_extract(record,'$.delivery_id') FROM harness_runner_send
-                 ORDER BY seq LIMIT 1)",
-            [],
+                 WHERE json_extract(send_id,'$[1]')='typed')",
+            [right["written_at"].as_i64()],
         )
     });
     assert_eq!(left.unwrap(), 1);
     let wrong = only_message(&rig).await;
     assert_eq!(wrong["send_id"], "notice", "{wrong}");
     assert!(wrong["joined_sends"].is_null(), "{wrong}");
-
-    let version = || async {
-        let head = rig.call("session.head", json!({})).await;
-        head["history_version"].as_u64().unwrap()
-    };
-    let before = version().await;
     rig.runner.tie_strayed_sends_for_test().await;
     assert_eq!(only_message(&rig).await, right);
     let tied = version().await;

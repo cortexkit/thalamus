@@ -517,7 +517,7 @@ fn task(parts: Parts) -> Result<Task, crate::Error> {
     super::discard::take_up_stopped(&parts.store)?;
     let fenced = super::discard::fenced(&parts.store)?;
     let (inbox, wake) = super::subscribe(&parts.store);
-    let backup_status = backup::load(&parts.store)?;
+    let backup_kept = backup::load(&parts.store)?;
     let export_journal = Journal(parts.store);
     let suspended_exports = export_journal.suspended()?;
     let door = Door::new(parts.door);
@@ -534,7 +534,7 @@ fn task(parts: Parts) -> Result<Task, crate::Error> {
         naming: parts.naming,
         stops: parts.stops,
         streams: BTreeMap::new(),
-        backup_status,
+        backup_kept,
         backup_heads: BTreeSet::new(),
         backup_clock: backup::Clock::new(),
         fenced,
@@ -566,6 +566,11 @@ pub struct Driver {
 impl Driver {
     pub fn new(parts: Parts) -> Result<Self, crate::Error> {
         Ok(Self { task: task(parts)? })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn anchor_backup_clock(&mut self, at: Instant, epoch_ms: u64) {
+        self.task.backup_clock = backup::Clock::anchored(at, epoch_ms);
     }
 
     #[cfg(test)]
@@ -637,7 +642,7 @@ struct Task {
     naming: ContainerNaming,
     stops: StopSink,
     streams: BTreeMap<String, Stream>,
-    backup_status: BTreeMap<String, backup::Status>,
+    backup_kept: BTreeMap<String, backup::Kept>,
     backup_heads: BTreeSet<String>,
     backup_clock: backup::Clock,
     /// Once deletion is confirmed, neither discovery nor a queued move may resurrect
@@ -737,7 +742,9 @@ impl Task {
         for key in &self.backup_heads {
             if let Some(stream) = self.streams.get_mut(key) {
                 if stream.waiting_to_admit() {
-                    stream.backup.start_waiting(Instant::now());
+                    stream
+                        .backup
+                        .start_waiting(self.backup_clock.ms(Instant::now()));
                 }
             }
         }
@@ -772,8 +779,13 @@ impl Task {
 
     fn report_backup(&mut self) {
         let now = Instant::now();
+        let now_ms = self.backup_clock.ms(now);
+        let empty = backup::Kept::default();
         for key in &self.backup_heads {
-            if self.fenced.contains(key) || self.suspended_exports.contains(key) {
+            if self.fenced.contains(key)
+                || self.suspended_exports.contains(key)
+                || self.recheck.contains(key)
+            {
                 continue;
             }
             let Some(stream) = self.streams.get_mut(key) else {
@@ -781,10 +793,10 @@ impl Task {
             };
             let waiting = stream.waiting_to_admit();
             let end = stream.admitted_end();
-            let advanced = stream.backup.observe(waiting, end, now);
-            let previous = self.backup_status.get(key);
-            let next = stream.backup.status(
-                previous,
+            let advanced = stream.backup.observe(waiting, end, now_ms);
+            let previous = self.backup_kept.get(key).unwrap_or(&empty);
+            let status = stream.backup.status(
+                previous.status.as_ref(),
                 stream.stopped.as_ref().map(|(code, _)| code.as_str()),
                 stream
                     .held_up
@@ -795,23 +807,23 @@ impl Task {
                 now,
                 &self.backup_clock,
             );
-            if next.as_ref() == previous {
+            let status_changed = status != previous.status;
+            let next = backup::Kept {
+                status,
+                wait: stream.backup.waiting(),
+            };
+            if &next == previous {
                 continue;
             }
-            match backup::save(
-                &self.export_journal.0,
-                key,
-                next.as_ref(),
-                self.backup_clock.ms(now),
-            ) {
+            match backup::save(&self.export_journal.0, key, &next, status_changed, now_ms) {
                 Ok(changed) => {
-                    if let Some(next) = next {
-                        self.backup_status.insert(key.clone(), next);
-                    } else {
-                        self.backup_status.remove(key);
-                    }
-                    if changed {
+                    if changed && status_changed {
                         self.heads.backup_changed(key);
+                    }
+                    if next == empty {
+                        self.backup_kept.remove(key);
+                    } else {
+                        self.backup_kept.insert(key.clone(), next);
                     }
                 }
                 Err(error) => {
@@ -990,9 +1002,8 @@ impl Task {
                         self.recheck.insert(key.clone());
                     }
                     stream.cursor = cursor;
-                    stream
-                        .backup
-                        .observe(false, stream.admitted_end(), Instant::now());
+                    let kept = self.backup_kept.get(&key).and_then(|entry| entry.wait);
+                    stream.backup.seed(stream.admitted_end(), kept);
                 }
                 Err(error) => {
                     let _ = waiter.send(Err(DoorError::new("unavailable", error.to_string())));
@@ -1198,9 +1209,8 @@ impl Task {
                                 self.recheck.insert(key.clone());
                             }
                             stream.cursor = cursor;
-                            stream
-                                .backup
-                                .observe(false, stream.admitted_end(), Instant::now());
+                            let kept = self.backup_kept.get(&key).and_then(|entry| entry.wait);
+                            stream.backup.seed(stream.admitted_end(), kept);
                         }
                         Err(error) => {
                             tracing::warn!(target: "agent_streams", session = %key, %error, "couldn't read a stream's cursor");

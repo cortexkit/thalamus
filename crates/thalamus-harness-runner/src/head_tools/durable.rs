@@ -112,6 +112,7 @@ pub(crate) async fn withdraw_retiring_calls(
     runner: &Runner,
     session: &SessionRecord,
     calls: &[AwaitedCall],
+    stop: Stop,
 ) {
     let Some(plans) = runner.plan_provider() else {
         return;
@@ -135,7 +136,7 @@ pub(crate) async fn withdraw_retiring_calls(
         let attempt = withdraw_once(
             None,
             withdrawal.open(),
-            withdraw_body(withdrawal.arguments()),
+            withdraw_body(stop.explain(withdrawal.arguments())),
         );
         let _ = tokio::time::timeout(WITHDRAW_BUDGET, attempt).await;
     }))
@@ -613,7 +614,8 @@ impl HeadTools {
         slot: Option<&crate::runner::ResultJoin>,
     ) -> Result<Value, &'static str> {
         if op == ToolOp::Cancel {
-            return self.keyed_cancel(reference, session, key).await;
+            let stop = self.who_stops(reference, value);
+            return self.keyed_cancel(reference, session, key, stop).await;
         }
         let until = Instant::now() + wait_slice();
         let asked = (op == ToolOp::Execute).then(|| Fingerprint::of(value));
@@ -2225,19 +2227,20 @@ impl HeadTools {
         async move {
             futures_util::future::join_all(
                 keys.iter()
-                    .map(|key| tools.keyed_cancel(&reference, &session, key)),
+                    .map(|key| tools.keyed_cancel(&reference, &session, key, Stop::Other)),
             )
             .await;
         }
     }
 
-    /// A call from this instance can be cancelled on its original route. A personal
-    /// app can also stop a call it inherited after that route closed.
+    /// A call from this instance is cancelled on its original route. The route of a call that
+    /// an earlier instance sent is gone, so its provider is asked to withdraw it.
     async fn keyed_cancel(
         &self,
         reference: &str,
         session: &str,
         key: &str,
+        stop: Stop,
     ) -> Result<Value, &'static str> {
         let _move_activity = self.begin_tool_write(reference)?;
         let record = self
@@ -2275,26 +2278,32 @@ impl HeadTools {
             self.cancel_running(
                 session,
                 record.as_ref().map_or(key, |record| &record.provider_key),
+                stop,
             )
             .await;
-        } else if let Some(record) =
-            record.filter(|record| self.runner.is_personal() && record.state.open())
-        {
-            if let Some(session) = self.runner.session(reference).ok().flatten() {
-                withdraw_retiring_calls(
-                    &self.runner,
-                    &session,
-                    &[AwaitedCall {
-                        key: record.provider_key,
-                        provider: record.provider,
-                        scope: record.scope,
-                        carrier: self.carrier.into(),
-                    }],
-                )
-                .await;
-            }
+        } else if let Some(record) = record.filter(|record| record.state.open()) {
+            self.withdraw_inherited_call(reference, record, stop).await;
         }
         Ok(json!({"accepted": true}))
+    }
+
+    /// Ask the provider of a call that an earlier instance sent to withdraw it, once.
+    pub async fn withdraw_inherited_call(
+        &self,
+        reference: &str,
+        record: ToolCallRecord,
+        stop: Stop,
+    ) {
+        let Some(session) = self.runner.session(reference).ok().flatten() else {
+            return;
+        };
+        let call = AwaitedCall {
+            key: record.provider_key,
+            provider: record.provider,
+            scope: record.scope,
+            carrier: self.carrier.into(),
+        };
+        withdraw_retiring_calls(&self.runner, &session, &[call], stop).await;
     }
 
     /// The execution mode `module` declared for `tool` in the daemon's catalog, as read

@@ -42,6 +42,8 @@ export type FullRender = {
   generation: number | null;
   version: number | null;
   epoch: number;
+  // The plan's `signs_above`: which replies kept their own section signs.
+  signsAbove?: number;
   through: string | null;
   rows: readonly Row[];
   messages: readonly AgentMessage[];
@@ -115,9 +117,12 @@ function joinedFrom(prepared: Prepared, tail: readonly PlanItem[] | undefined, c
     if (item.parts.some((part) => (part.rides ?? []).length > 0)) throw stale();
     return false;
   });
-  const plan: HostPlan = items
-    ? { items, through: fresh.at(-1)?.id ?? null, last_tag: held.next - 1 }
-    : { items: [], through: null, last_tag: kept.last };
+  const plan: HostPlan = {
+    ...(items
+      ? { items, through: fresh.at(-1)?.id ?? null, last_tag: held.next - 1 }
+      : { items: [], through: null, last_tag: kept.last }),
+    ...(kept.signsAbove !== undefined ? { signs_above: kept.signsAbove } : {}),
+  };
   const rendered = renderWithPlan(fresh, plan, { clean, toMessages, epoch: kept.epoch });
   const appended = items ? withRides(rendered.messages, items, rendered.owners) : rendered.messages;
   return {
@@ -166,7 +171,7 @@ export function createJoiner(toMessages: ToMessages, withRides: WithRides) {
       return {
         held: {
           generation: kept.generation, view: kept.version, epoch: kept.epoch, through: kept.through,
-          leaf: after.rows.at(-1)?.id ?? kept.end, tail, next,
+          leaf: after.rows.at(-1)?.id ?? kept.end, tail, next, ...(kept.signsAbove !== undefined ? { signs: true as const } : {}),
         },
         fresh: after.rows,
         leaf: after.leaf,
@@ -177,7 +182,7 @@ export function createJoiner(toMessages: ToMessages, withRides: WithRides) {
       answer: { same: true; tail: PlanItem[] } | { same: false; why: string } | undefined): Joined {
       const end = full.rows.at(-1)?.id;
       kept = end === undefined ? undefined
-        : { generation: full.generation, version: full.version, epoch: full.epoch, through: full.through, messages: full.messages, sources: full.sources, owners: full.owners, last: full.last, end, at: full.leaf ?? end, unlisted: [] };
+        : { generation: full.generation, version: full.version, epoch: full.epoch, signsAbove: full.signsAbove, through: full.through, messages: full.messages, sources: full.sources, owners: full.owners, last: full.last, end, at: full.leaf ?? end, unlisted: [] };
       if (!prepared) return { not: "nothing_kept" };
       if ("not" in prepared) return { not: prepared.not };
       if (!answer) return { not: "not_answered" };
@@ -192,7 +197,7 @@ export function createJoiner(toMessages: ToMessages, withRides: WithRides) {
       // ask lists none, and its entries' numbers are kept to be named next time.
       const listed = tail ? lastListed({ items: [...tail] }) : null;
       kept = {
-        generation: answer.generation, version: answer.version, epoch: answer.epoch,
+        generation: answer.generation, version: answer.version, epoch: answer.epoch, signsAbove: prepared.kept.signsAbove,
         through: listed ?? prepared.kept.through,
         messages: joined.messages, sources: joined.sources, owners: joined.owners, last: joined.last, end: prepared.fresh.at(-1)?.id ?? prepared.kept.end,
         at: prepared.leaf,

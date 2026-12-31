@@ -27,7 +27,7 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
-use super::{same_body, Named};
+use super::{same_body, Named, Replies};
 use crate::claude_code::journal::{HistoryView, Journal};
 use crate::runner::store::entries::Entry;
 use crate::runner::Runner;
@@ -137,7 +137,7 @@ pub(super) fn agree(
     history: &HistoryView,
     named: Named,
     journal: &Journal,
-    cleans_replies: bool,
+    replies: Replies,
     changed_from: Option<usize>,
 ) -> Result<Agreement, String> {
     let len = history.len();
@@ -176,7 +176,7 @@ pub(super) fn agree(
             named.mid(history, at) == held.mid
                 && bodies
                     .get(&held.mid)
-                    .is_some_and(|body| same_body(held, body, cleans_replies))
+                    .is_some_and(|body| same_body(held, body, replies))
         };
         // A reply stored under its content hash: the whole stored history is compared.
         let hash_named = (lo_now..hi).any(|at| {
@@ -203,7 +203,7 @@ pub(super) fn agree(
         let changed = (common..hi).find_map(|at| {
             let held = stored.at(at);
             let body = bodies.get(&held.mid)?;
-            (!same_body(held, body, cleans_replies)).then_some(held.ordinal)
+            (!same_body(held, body, replies)).then_some(held.ordinal)
         });
         return Ok(Agreement {
             stored: stored.host_count,

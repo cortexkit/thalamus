@@ -793,7 +793,12 @@ impl Runner {
             self.session_io(
                 session_ref,
                 guard,
-                crate::head_tools::withdraw_retiring_calls(self, session, &calls),
+                crate::head_tools::withdraw_retiring_calls(
+                    self,
+                    session,
+                    &calls,
+                    crate::native_tools::Stop::Other,
+                ),
             )
             .await?;
         }

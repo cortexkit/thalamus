@@ -29,8 +29,6 @@ mod workdir;
 /// most of a minute. A Pi that ends sooner ends the wait at once.
 pub const SESSION_ATTACH_WITHIN: Duration = Duration::from_secs(60);
 
-const SECRET_CLEANUP_WITHIN: Duration = Duration::from_secs(2);
-
 use crate::runner::host::OpenSurface;
 
 pub(crate) struct OpenMetadata {
@@ -1454,7 +1452,7 @@ impl Supervisor {
         let id = &generation.request.paths.host_id;
         if !matches!(
             tokio::time::timeout(
-                SECRET_CLEANUP_WITHIN,
+                crate::module_secrets::DELETE_WITHIN,
                 self.settings.secrets.delete_holder(id)
             )
             .await,

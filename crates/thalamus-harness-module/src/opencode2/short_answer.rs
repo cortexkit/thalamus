@@ -125,7 +125,9 @@ pub(crate) fn tail<'a>(
     if !same("view", "view_version") {
         return Err(Differs::ViewChanged);
     }
-    if !same("epoch", "render_epoch") {
+    // A plugin that holds a request from before the chat's replies kept their section signs
+    // would take them out of the next reply, too.
+    if !same("epoch", "render_epoch") || (held["signs"] == true) != plan.signs_above.is_some() {
         return Err(Differs::EpochChanged);
     }
     let through = held["through"].as_str().ok_or(Differs::ThroughNotPlanned)?;
@@ -378,6 +380,7 @@ mod tests {
             drop: BTreeMap::new(),
             through: Some("msg_c".into()),
             last_tag: 9,
+            signs_above: None,
         }
     }
 
