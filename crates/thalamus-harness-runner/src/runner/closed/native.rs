@@ -395,6 +395,7 @@ impl<'a> Rows<'a> {
             }
         }
         if self.purpose == Purpose::Sealed && row.indexed.is_some() {
+            leave_to_the_parts(&mut facts);
             name_carriers(&entry, &mut facts);
             name_carried_notes(runner, reference, &order, &mut entry, &facts)
                 .map_err(|error| refuse(&error.message))?;
@@ -777,6 +778,18 @@ fn add_unreported_brought_calls(
         times.append(&mut added);
     }
     Ok(())
+}
+
+/// Take off what the sealed form says by the call's part: how the call ended and how large its
+/// result is. Model Runner records both beside the call, and a chat that came from it keeps
+/// them. They can say more than the part has: the size counts the result's pictures, and a
+/// stopped call ended `cancelled`. The sealed form refuses such a difference.
+fn leave_to_the_parts(facts: &mut Map<String, Value>) {
+    let times = facts.get_mut("tool_times").and_then(Value::as_array_mut);
+    for time in times.into_iter().flatten().filter_map(Value::as_object_mut) {
+        time.remove("output_bytes");
+        time.remove("outcome");
+    }
 }
 
 /// Name the runner that recorded each call. On this runner's own rows a missing name means this

@@ -461,13 +461,18 @@ pub(crate) fn check_variant(
     if host.selects_variant(model, variant) {
         return Ok(());
     }
-    Err(Refusal::new(
+    Err(variant_refusal("the send's model variant"))
+}
+
+/// The refusal of a variant that the host can't run a model in.
+pub(crate) fn variant_refusal(named: &str) -> Refusal {
+    Refusal::new(
         errors::INVALID_PARAMS,
-        "the send's model variant can't be selected on this host",
+        &format!("{named} can't be selected on this host"),
         Some(
             serde_json::json!({"field": "model.variant", "reason": cortexkit_role_llm_runner::head_selection::UNSUPPORTED_MODEL}),
         ),
-    ))
+    )
 }
 
 /// The variant a raw `plan.model` names, when it names one as a string.

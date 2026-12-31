@@ -1,0 +1,82 @@
+{
+  "reply": {
+    "history_version": 0,
+    "incarnation": "inc_8e60932a9ead47adbf2ccba1520caa08",
+    "messages": [
+      {
+        "mid": "m0003",
+        "ordinal": 1,
+        "row": {
+          "parts": [
+            {
+              "part": "0",
+              "text": "Keep this turn running",
+              "type": "text"
+            }
+          ],
+          "role": "user",
+          "sender": "prefrontal-core",
+          "text": "Keep this turn running"
+        },
+        "written_at": 3
+      },
+      {
+        "mid": "m0004",
+        "ordinal": 2,
+        "row": {
+          "parts": [
+            {
+              "part": "0",
+              "text": "finished",
+              "type": "text"
+            }
+          ],
+          "role": "assistant",
+          "text": "finished"
+        },
+        "written_at": 4
+      },
+      {
+        "mid": "m0006",
+        "ordinal": 3,
+        "row": {
+          "client_message_id": "message",
+          "parts": [
+            {
+              "part": "0",
+              "text": "Try these words again",
+              "type": "text"
+            }
+          ],
+          "role": "user",
+          "sender": "prefrontal-core",
+          "text": "Try these words again"
+        },
+        "written_at": 6
+      },
+      {
+        "mid": "m0007",
+        "ordinal": 4,
+        "row": {
+          "parts": [
+            {
+              "part": "0",
+              "text": "Here is the answer.",
+              "type": "text"
+            }
+          ],
+          "role": "assistant",
+          "text": "Here is the answer."
+        },
+        "written_at": 7
+      }
+    ]
+  },
+  "request": {
+    "method": "session.history",
+    "params": {
+      "form": "display",
+      "limit": 20
+    }
+  }
+}

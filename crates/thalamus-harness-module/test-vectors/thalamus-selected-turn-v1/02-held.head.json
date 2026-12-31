@@ -1,0 +1,58 @@
+{
+  "reply": {
+    "first_ordinal": 1,
+    "head": {
+      "session": "00e01c18b76c0892",
+      "sub_index": 0,
+      "wal_seq": 2
+    },
+    "history_version": 0,
+    "incarnation": "inc_8e60932a9ead47adbf2ccba1520caa08",
+    "input": {
+      "attachments": "unknown"
+    },
+    "last_run_error": {
+      "cause": "nothing_written",
+      "class": "handover_failed",
+      "provider_code": "provider_error"
+    },
+    "last_run_state": {
+      "awaits": {
+        "party": "nobody",
+        "since_ms": 1000000
+      },
+      "run_id": "run_000000000000000000000001",
+      "state": "error"
+    },
+    "model": {
+      "model": "chosen",
+      "provider": "anthropic",
+      "variant": "high"
+    },
+    "retention_policy": {
+      "archive_after_days": 0,
+      "backup": false,
+      "keep": "forever",
+      "request_dumps": false
+    },
+    "retention_state": {
+      "source": "runner"
+    },
+    "sender": {
+      "interrupt": true,
+      "modes": [
+        "tool_result",
+        "turn_system_cleared",
+        "steer",
+        "idle_start"
+      ],
+      "owner": true
+    },
+    "service_tier": "standard",
+    "updated_at": 1000000
+  },
+  "request": {
+    "method": "session.head",
+    "params": {}
+  }
+}

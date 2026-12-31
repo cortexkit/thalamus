@@ -1,0 +1,26 @@
+{
+  "reply": {
+    "causes": [
+      {
+        "code": "message_not_delivered",
+        "group": "other",
+        "module": "llm-runner",
+        "started": "no",
+        "values": {
+          "program": {
+            "id": "opencode2"
+          }
+        }
+      }
+    ],
+    "reason": "selection_changed",
+    "run_id": "run_000000000000000000000003",
+    "state": "not_delivered"
+  },
+  "request": {
+    "method": "session.send_status",
+    "params": {
+      "send_id": "next"
+    }
+  }
+}

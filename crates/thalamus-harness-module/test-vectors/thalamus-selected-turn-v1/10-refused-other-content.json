@@ -1,0 +1,26 @@
+{
+  "error": {
+    "code": "send_id_reuse",
+    "detail": {
+      "field": "prompt"
+    },
+    "message": "send_id was used for a different send"
+  },
+  "request": {
+    "method": "session.send",
+    "params": {
+      "client_message_id": "message",
+      "delivery": "selected_turn",
+      "model": {
+        "model": "chosen",
+        "provider": "anthropic",
+        "variant": "high"
+      },
+      "prompt": "Other words",
+      "replaces": {
+        "send_id": "old"
+      },
+      "send_id": "next"
+    }
+  }
+}

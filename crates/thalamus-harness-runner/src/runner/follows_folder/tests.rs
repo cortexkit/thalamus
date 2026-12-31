@@ -606,6 +606,60 @@ async fn follows_folder_a_message_that_would_start_a_turn_is_refused_at_once() {
     assert_eq!(f.host.delivery_offers.load(Ordering::SeqCst), offers);
 }
 
+/// The owner knows no folder for a chat that had one, as after a restore, until the person has
+/// chosen one.
+#[tokio::test]
+async fn follows_folder_a_queued_message_waits_until_the_folder_is_known() {
+    let f = fixture();
+    f.runner.set_follows_folder(true);
+    let dir = tempfile::tempdir().unwrap();
+    let mut route = owner();
+    route.set_folder(dir.path());
+    let reference = route.session_ref().unwrap();
+    let daemon = service(&f, &route);
+    f.call(&route, "session.send", send("hello", "first"))
+        .await
+        .unwrap();
+    f.handover_finished(&reference).await;
+    f.host.answer(&f.host.only(), "first answer");
+    f.observe(&reference).await;
+    let offers = || f.host.delivery_offers.load(Ordering::SeqCst);
+    let before = offers();
+
+    let named = |stamp: &Binding| {
+        *daemon.answer.lock().unwrap() = Ok(Described {
+            live: stamp.stamp.clone(),
+            owner_synced: true,
+            owner_configured: true,
+            gone: false,
+        });
+    };
+    let mut unknown = route.clone();
+    unknown.stamp.as_mut().unwrap().scope_epoch += 1;
+    unknown.stamp.as_mut().unwrap().workdir = None;
+    named(&unknown);
+    let direct = f
+        .call(&unknown, "session.send", send("second", "direct"))
+        .await
+        .unwrap_err();
+    assert_eq!(direct.code, "transient");
+    let mut queued = send("third", "queued");
+    queued["delivery"] = json!(["idle_start"]);
+    let waits = f.call(&unknown, "session.send", queued).await.unwrap();
+    assert_eq!(waits["state"], "pending", "{waits}");
+    f.handover_finished(&reference).await;
+    f.observe(&reference).await;
+    assert_eq!(offers(), before);
+
+    route.stamp.as_mut().unwrap().scope_epoch += 2;
+    named(&route);
+    f.call(&route, "session.head", json!({})).await.unwrap();
+    for _ in 0..3 {
+        f.observe(&reference).await;
+    }
+    assert_eq!(offers(), before + 1);
+}
+
 /// "Send now" holds the send gate while its look hands the message over. The rule once made that
 /// look wait for the same gate, and the running turn took its next step without the message.
 #[tokio::test]

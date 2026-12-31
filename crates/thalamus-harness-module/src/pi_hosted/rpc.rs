@@ -63,6 +63,14 @@ pub(super) const DELIVERY_SUBJECT: &str = "_thalamus_delivery";
 /// model variant names one of them.
 pub const THINKING_LEVELS: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
+/// Pi's thinking level for a run's model variant, `None` when Pi has no such level. The lists
+/// of models call thinking that is switched off `none`, and Pi calls it `off`.
+pub fn thinking_level(variant: &str) -> Option<&'static str> {
+    let named = if variant == "none" { "off" } else { variant };
+    let mut levels = THINKING_LEVELS.iter().copied();
+    levels.find(|level| *level == named)
+}
+
 /// The level Pi starts a model at when its settings name none (Pi 1.5.0
 /// `core/defaults.js` `DEFAULT_THINKING_LEVEL`).
 pub const PI_DEFAULT_THINKING_LEVEL: &str = "medium";

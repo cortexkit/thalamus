@@ -68,6 +68,7 @@ pub(super) fn case_needs_routing(case: &str) -> bool {
         || case.starts_with("on_spend_limit_")
         || case.starts_with("card_withdrawal_")
         || case == "spending_key_decision_lookup"
+        || case == "answer_check_never_waits"
         || case == "route_decision_id_fixed_per_run"
         || spending_case(case)
         || mid_run_model::case_enabled(case)

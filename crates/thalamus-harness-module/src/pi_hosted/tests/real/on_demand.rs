@@ -1524,7 +1524,7 @@ async fn real_pi_session_starts_from_a_worker_plan() {
         &owner,
         &json!({
             "send_id": "start", "prompt": marker, "plan": plan,
-            "model": {"provider": "probe", "model": "probe"}
+            "model": {"provider": "probe", "model": "probe-think", "variant": "none"}
         }),
     )
     .await;
@@ -1547,7 +1547,7 @@ async fn real_pi_session_starts_from_a_worker_plan() {
             row["message"]["role"] == "assistant" && row["message"]["stopReason"] == "stop"
         })
         .unwrap();
-    assert_eq!(own_reply["message"]["model"], "probe");
+    assert_eq!(own_reply["message"]["model"], "probe-think");
     let displayed = display["messages"]
         .as_array()
         .unwrap()
@@ -1565,6 +1565,8 @@ async fn real_pi_session_starts_from_a_worker_plan() {
         .await
         .unwrap();
     assert_eq!(state["autoCompactionEnabled"], false, "{state}");
+    // Pi's word for the effort `none`.
+    assert_eq!(state["thinkingLevel"], "off", "{state}");
     let body: Vec<Value> = open_tests::captures(rig.mock.1)
         .into_iter()
         .map(|capture| capture["body"].clone())

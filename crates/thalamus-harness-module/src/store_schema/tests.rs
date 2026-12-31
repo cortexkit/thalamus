@@ -894,6 +894,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
                         | "harness_runner_move_stream"
                         | "harness_runner_move_stream_id"
                         | "harness_runner_open_turn_note"
+                        | "harness_runner_own_signs"
                         | "harness_runner_payer_pending_run"
                         | "harness_runner_pending_import"
                         | "harness_runner_restored_session"
@@ -931,6 +932,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
             "harness_runner_moved_message_client",
             "harness_runner_moved_message_send",
             "harness_runner_open_turn_note",
+            "harness_runner_own_signs",
             "harness_runner_post_tool_by_call",
             "harness_runner_ride_without_ref",
             "harness_runner_routing_admissions_session",

@@ -1577,6 +1577,34 @@ async fn pi_session_first_message_on_a_model_that_pi_lacks_is_refused_for_good()
     assert_eq!(refusal.code, "transient", "{refusal:?}");
 }
 
+/// The same message meets the same answer later: Pi has no such effort level, or not for this
+/// model.
+#[tokio::test]
+async fn pi_session_first_message_at_an_effort_that_pi_lacks_is_refused_for_good() {
+    // This Pi runs every model with thinking off.
+    let refusal = refuse_start(
+        json!({"provider":"mock", "model":"stand-in", "variant":"high"}),
+        None,
+    )
+    .await;
+    assert_eq!(refusal.code, "invalid_params", "{refusal:?}");
+    assert_eq!(refusal.detail.unwrap()["field"], "model.variant");
+
+    let rig = SessionRig::new();
+    let loud = json!({"provider":"mock", "model":"stand-in", "variant":"loud"});
+    let refusal = rig
+        .send(
+            json!({"prompt":"not sent", "send_id":"first", "tools":[], "model":loud}),
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(refusal.code, "invalid_params", "{refusal:?}");
+    assert_eq!(refusal.detail.unwrap()["field"], "model.variant");
+    rig.close().await;
+}
+
 async fn refuse_start(model: Value, thinking_response: Option<&str>) -> Refusal {
     let script = thinking_response.map_or(RESPONDING_PI.to_owned(), |response| {
         RESPONDING_PI.replace(

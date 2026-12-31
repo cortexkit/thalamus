@@ -1,0 +1,32 @@
+{
+  "reply": {
+    "history_version": 0,
+    "incarnation": "inc_8e60932a9ead47adbf2ccba1520caa08",
+    "messages": [
+      {
+        "mid": "m0003",
+        "ordinal": 1,
+        "row": {
+          "parts": [
+            {
+              "part": "0",
+              "text": "Keep this turn running",
+              "type": "text"
+            }
+          ],
+          "role": "user",
+          "sender": "prefrontal-core",
+          "text": "Keep this turn running"
+        },
+        "written_at": 3
+      }
+    ]
+  },
+  "request": {
+    "method": "session.history",
+    "params": {
+      "form": "display",
+      "limit": 20
+    }
+  }
+}

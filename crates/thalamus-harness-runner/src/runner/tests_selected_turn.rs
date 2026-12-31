@@ -6,6 +6,9 @@ use std::sync::atomic::Ordering::SeqCst;
 use thalamus_harness::contract::{DeliveryClass, DeliveryId};
 use thalamus_harness::ledger::{not_forwarded_causes, NotForwarded, ReceiptState, Timestamp};
 
+#[path = "tests_selected_turn/samples.rs"]
+mod samples;
+
 fn key(id: &str) -> String {
     json!(["prefrontal-core", id]).to_string()
 }

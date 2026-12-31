@@ -135,6 +135,14 @@ pub const HELD_FOR: std::time::Duration = std::time::Duration::from_secs(30);
 /// when it sends the request.
 pub const NEWEST_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Which messages of the chat a model request carried.
+#[derive(Clone, Debug)]
+pub enum RequestReach {
+    Known(crate::runner::AnswerCheckRequest),
+    /// Its newest messages, for the session file to say once it holds them.
+    Tail(super::journal::RequestTail),
+}
+
 /// One forwarded request, for tests: its session, its body as Claude Code wrote it apart
 /// from tool names (what a gateway that renders nothing sends), and the body sent.
 #[cfg(test)]
@@ -821,7 +829,7 @@ pub trait GatewaySessions: Send + Sync {
         _run_id: &str,
         _messages: &[Value],
         _rendered: Option<&[Option<String>]>,
-    ) -> Option<crate::runner::AnswerCheckRequest> {
+    ) -> Option<RequestReach> {
         None
     }
 
@@ -830,7 +838,7 @@ pub trait GatewaySessions: Send + Sync {
         _session_ref: &str,
         _run_id: &str,
         _reply: &str,
-        _users: crate::runner::AnswerCheckRequest,
+        _reach: RequestReach,
     ) {
     }
 
@@ -1833,7 +1841,7 @@ async fn step(
                     answer_check_rendered.as_deref(),
                 )
                 .await
-                .map(|users| (run_id.to_owned(), users))
+                .map(|reach| (run_id.to_owned(), reach))
         } else {
             None
         };
@@ -2465,7 +2473,7 @@ fn respond<B>(
     kept: Option<(Arc<kept::KeptRequest>, crate::kept_requests::Answering)>,
     model: &str,
     started_at_ms: u64,
-    answer_check_seen: Option<(String, crate::runner::AnswerCheckRequest)>,
+    answer_check_seen: Option<(String, RequestReach)>,
 ) -> Result<Response<GatewayBody>, Refusal>
 where
     B: hyper::body::Body<Data = Bytes> + Unpin + Send + 'static,
@@ -2535,8 +2543,8 @@ where
     .with_completed(payer::on_completed(
         attempt.clone(),
         Box::new(move |message, blocks, usage| {
-            if let Some((run, users)) = &answer_check_seen {
-                steps_to.answer_check_reply(&steps_of, run, message, users.clone());
+            if let Some((run, reach)) = &answer_check_seen {
+                steps_to.answer_check_reply(&steps_of, run, message, reach.clone());
             }
             steps_to.model_step(
                 &steps_of,

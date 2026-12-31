@@ -65,6 +65,19 @@ fn answer_check_suffix(messages: &[Value], hash: impl FnMut(&Value) -> Hash) -> 
         .collect()
 }
 
+/// The newest messages of a model request, by which the session file later shows how far the
+/// request reached ([`Journal::answer_check_through`]).
+#[derive(Clone, Debug)]
+pub struct RequestTail(Vec<Hash>);
+
+impl RequestTail {
+    pub(crate) fn of(messages: &[Value]) -> Self {
+        Self(answer_check_suffix(messages, |message| {
+            unhex(&message_hash(message)).expect("the message hash is hex")
+        }))
+    }
+}
+
 #[test]
 fn answer_check_hashes_only_the_same_tail_in_short_and_long_chats() {
     let tail: Vec<_> = (0..ANSWER_CHECK_TAIL)
@@ -3169,16 +3182,14 @@ impl Journal {
         Ok(known)
     }
 
-    /// Identify the native request's last entry without opening journal bodies.
+    /// Identify the last entry of a native request without opening journal bodies. `None` while
+    /// the file doesn't hold the request's newest messages.
     pub(super) fn answer_check_through(
         &self,
-        messages: &[Value],
+        tail: &RequestTail,
     ) -> Result<Option<crate::runner::AnswerCheckRequest>, JournalError> {
-        let wanted = answer_check_suffix(messages, |message| {
-            unhex(&message_hash(message)).expect("the message hash is hex")
-        });
         let history = self.history(true)?;
-        let Some(end) = history.unique_end(&wanted) else {
+        let Some(end) = history.unique_end(&tail.0) else {
             return Ok(None);
         };
         let first = history.settled_len();

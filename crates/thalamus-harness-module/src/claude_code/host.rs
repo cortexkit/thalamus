@@ -398,6 +398,15 @@ impl Live {
     }
 }
 
+/// A reply of run `run`, and the newest messages of the request it answers.
+struct UnplacedReply {
+    run: String,
+    reply: String,
+    tail: super::journal::RequestTail,
+}
+
+const UNPLACED_REPLIES_KEPT: usize = 64;
+
 /// What this host handed the runner of a session's history, as the journal named it:
 /// how many entries, how many of those were settled history then (which the journal
 /// never renames nor moves), each later entry's id fingerprint, and the newest id. A pass
@@ -599,6 +608,9 @@ struct Session {
     /// The model steps of the session's newest run, as the gateway saw its responses
     /// ([`RunSteps`]).
     steps: Mutex<RunSteps>,
+    /// Replies whose request the session file hasn't placed yet
+    /// ([`gateway::RequestReach::Tail`]), oldest first.
+    unplaced_replies: Mutex<std::collections::VecDeque<UnplacedReply>>,
     /// The rule taking Claude Code's image notes out of the session's model requests, when
     /// the session was recorded with host-text rules that say so. The session's journal
     /// takes them out of every message it reads by the same rule.
@@ -2041,6 +2053,9 @@ impl ClaudeCodeHost {
         #[cfg(not(test))]
         let named = Named { hash_ids: false };
         let len = history.len();
+        // Before the rows are handed over: the runner can end the run with them, and then asks
+        // which messages the last reply saw.
+        session.place_replies(&runner, &journal);
         if let Err(error) = self.land(&journal, session) {
             tracing::warn!(target: "claude_code", session = %session.reference, %error, "a landing couldn't be recorded; the next pass tries again");
             session.retry_later();

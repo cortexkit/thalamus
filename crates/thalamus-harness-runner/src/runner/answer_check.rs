@@ -660,6 +660,17 @@ impl Runner {
         });
     }
 
+    /// What the runner knows `reply` of run `run` saw.
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn answer_check_seen_for_test(
+        &self,
+        reference: &str,
+        run: &str,
+        reply: &str,
+    ) -> Option<AnswerCheckRequest> {
+        self.answer_check_evidence.seen(reference, run, reply)
+    }
+
     pub(super) fn reminder_failure(
         &self,
         reference: &str,
