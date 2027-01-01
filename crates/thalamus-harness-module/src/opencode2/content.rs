@@ -7,6 +7,7 @@ use std::{
 };
 
 mod on_disk;
+pub(crate) use on_disk::texts as texts_on_disk;
 pub(super) use on_disk::{messages as messages_on_disk, page_before};
 
 /// OpenCode 2: messages from its server's database where the stored rows are the message that

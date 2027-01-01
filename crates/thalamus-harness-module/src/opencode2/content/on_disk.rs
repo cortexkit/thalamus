@@ -42,20 +42,29 @@ pub(in crate::opencode2) fn messages(
     session: &str,
     mids: &[&str],
 ) -> HashMap<String, Value> {
+    let parsed = |row: RawMessage| parsed(&row).map(|message| (row.id, message));
+    let rows = rows(server, session, mids).into_iter();
+    rows.filter_map(parsed).collect()
+}
+
+/// As [`messages`], each as the JSON text that the server would answer, byte for byte: decoding
+/// sorts an object's keys, and a tool call's input goes to the model in the order it was made in.
+pub(crate) fn texts(server: &str, session: &str, mids: &[&str]) -> HashMap<String, String> {
+    let rows = rows(server, session, mids).into_iter();
+    rows.filter_map(|row| Some((row.id, row.json.ok()?)))
+        .collect()
+}
+
+fn rows(server: &str, session: &str, mids: &[&str]) -> Vec<RawMessage> {
     if mids.is_empty() {
-        return HashMap::new();
+        return Vec::new();
     }
     let found = with_chat(server, session, |chat| {
-        let mut found = HashMap::with_capacity(mids.len());
+        let mut found = Vec::with_capacity(mids.len());
         for mids in mids.chunks(PAGE_SIZE) {
-            let rows = match chat.raw_messages(mids) {
-                Err(error) if error.concerns_one_message() => one_by_one(chat, mids)?,
-                rows => rows?,
-            };
-            for row in rows {
-                if let Some(message) = parsed(&row) {
-                    found.insert(row.id, message);
-                }
+            match chat.raw_messages(mids) {
+                Err(error) if error.concerns_one_message() => found.extend(one_by_one(chat, mids)?),
+                rows => found.extend(rows?),
             }
         }
         Ok(found)

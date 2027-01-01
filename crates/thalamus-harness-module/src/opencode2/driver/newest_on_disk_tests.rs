@@ -5,12 +5,7 @@ use serde_json::{json, Value};
 use super::*;
 use crate::runner::stand_in::{fixture, owner};
 
-const SCHEMA: &str = "
-    CREATE TABLE session_v2(id TEXT PRIMARY KEY, directory TEXT NOT NULL, parent_id TEXT,
-        fork_session_id TEXT, fork_boundary TEXT, revert TEXT, version TEXT NOT NULL);
-    INSERT INTO session_v2 VALUES('ses_test_driver','/place',NULL,NULL,NULL,NULL,'2.7.0');";
-
-/// The server doesn't answer for the messages, and not whether the chat is at work.
+/// The server answers nothing at all, as while it is busy with other chats' turns.
 #[tokio::test]
 async fn a_pass_stores_new_messages_while_the_server_answers_nothing() {
     let fixture = fixture();
@@ -23,22 +18,16 @@ async fn a_pass_stores_new_messages_while_the_server_answers_nothing() {
     fixture.handover_finished(&reference).await;
     let hosted = TestDriver::hosting(&fixture.runner, &reference);
     let (driver, native) = (&hosted.driver, hosted.native.as_str());
-    let server = super::super::prompt_tests::server_replying(6, true, false, |_| (200, json!({})));
-    let server = server.await;
-    assert!(driver.event_client.set(server.client.clone()).is_ok());
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = Client::through_holder(thalamus_harness_opencode::http::HolderEndpoint {
+        base_url: format!("http://{}", silent.local_addr().unwrap()),
+        token: "unused".into(),
+        generation: Some(1),
+    });
+    assert!(driver.event_client.set(Arc::new(client.unwrap())).is_ok());
 
-    let database = crate::opencode2::stored_media::database(&driver.host.server_key());
-    std::fs::create_dir_all(database.parent().unwrap()).unwrap();
-    let database = rusqlite::Connection::open(&database).unwrap();
-    database
-        .execute_batch(crate::opencode2::stored_media::TEST_SCHEMA)
-        .unwrap();
-    database.execute_batch(SCHEMA).unwrap();
-    let write = |id: &str, kind: &str, seq: i64, data: Value| {
-        let row = rusqlite::params![id, native, kind, seq, data.to_string()];
-        let insert = "INSERT INTO session_message VALUES(?1,?2,?3,?4,1,1,?5)";
-        database.execute(insert, row).unwrap();
-    };
+    let chat = crate::opencode2::stored_media::TestChat::new(&driver.host.server_key(), native);
+    let write = |id, kind, seq, data: Value| chat.write(id, kind, seq, &data.to_string());
     let model = json!({"providerID": "anthropic", "id": "claude-opus-5"});
     let text = json!([{"type": "text", "text": "Done."}]);
     let asked = json!({"text": "one more thing", "time": {"created": 3}});
@@ -51,18 +40,11 @@ async fn a_pass_stores_new_messages_while_the_server_answers_nothing() {
     let behind = json!({"text": "behind it", "time": {"created": 7}});
     write("msg_behind", "user", 4, behind);
 
-    driver.event(
-        native,
-        &json!({"type": "session.inbox.delivered", "data": {}}),
-    );
+    // A model request or a reader that waits for the messages waits for nothing else.
+    let brought = tokio::time::timeout(ACTIVE_WAIT / 2, driver.bring_in(native)).await;
+    assert!(brought.expect("the pass waited for the server").unwrap());
     let holds = |mid: &str| fixture.runner.message_stored(&reference, mid).unwrap();
-    let both = async {
-        while !(holds("msg_asked") && holds("msg_reply")) {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    };
-    let waited = tokio::time::timeout(std::time::Duration::from_secs(10), both).await;
-    assert!(waited.is_ok(), "the pass waited for the server");
+    assert!(holds("msg_asked") && holds("msg_reply"));
     // A reply that is being written isn't taken in, and neither is what follows it.
     assert!(!holds("msg_writing") && !holds("msg_behind"));
 

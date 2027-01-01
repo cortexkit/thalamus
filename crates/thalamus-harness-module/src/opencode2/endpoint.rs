@@ -24,7 +24,7 @@ mod kept_texts;
 pub(crate) use self::kept_texts::rows_page;
 #[cfg(test)]
 use self::kept_texts::ROWS_PAGE_BYTES;
-use self::kept_texts::{same_message, KeptTexts};
+use self::kept_texts::{decodes_to, same_message, KeptTexts};
 use super::Opencode2Host;
 use crate::bridge::shim_v4::{self, Transport};
 use crate::runner::request_rides::RidePlan;
@@ -1989,7 +1989,31 @@ impl Endpoint {
         };
         let mut texts = kept.reuse(rows);
         let mut matched = true;
-        let missing: Vec<usize> = (0..rows.len()).filter(|&at| texts[at].is_none()).collect();
+        let mut missing: Vec<usize> = (0..rows.len()).filter(|&at| texts[at].is_none()).collect();
+        if !missing.is_empty() {
+            // OpenCode answers between the turns of all its chats, one message at a time, and a
+            // model request waits here. So its database is read first.
+            let (server, session) = (self.host.server_key(), native.to_owned());
+            let wanted: Vec<(usize, Row)> =
+                missing.iter().map(|&at| (at, rows[at].clone())).collect();
+            let read = tokio::task::spawn_blocking(move || {
+                let mids: Vec<&str> = wanted
+                    .iter()
+                    .filter_map(|(_, row)| row["id"].as_str())
+                    .collect();
+                let mut found = super::content::texts_on_disk(&server, &session, &mids);
+                let of_row = |(at, row): &(usize, Row)| {
+                    let text = found.remove(row["id"].as_str()?)?;
+                    // One that was rewritten since the runner read it is asked for below.
+                    decodes_to(&text, row).then_some((*at, text))
+                };
+                wanted.iter().filter_map(of_row).collect::<Vec<_>>()
+            });
+            for (at, text) in read.await.unwrap_or_default() {
+                texts[at] = Some(text);
+            }
+            missing.retain(|&at| texts[at].is_none());
+        }
         if !missing.is_empty() {
             let client = self.host.client().await.map_err(|_| "shim_unavailable")?;
             let mids: Vec<String> = missing
@@ -2273,6 +2297,7 @@ mod tests {
 
     include!("compaction_away_tests.rs");
     include!("loader_tests.rs");
+    include!("rows_below_tests.rs");
 
     /// A rows answer in pages: each page holds rows up to the byte budget (a larger row
     /// goes alone), `next` names where the following page starts, and a page naming
