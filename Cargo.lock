@@ -404,7 +404,7 @@ dependencies = [
  "broca-protocol",
  "broca-session-store",
  "cortexkit-role-compaction",
- "cortexkit-role-llm-runner 0.10.130",
+ "cortexkit-role-llm-runner 0.10.132",
  "imagesize",
  "serde",
  "serde_jcs",
@@ -432,7 +432,7 @@ dependencies = [
  "cortexkit-compaction-view",
  "cortexkit-role-budget",
  "cortexkit-role-compaction",
- "cortexkit-role-llm-runner 0.10.130",
+ "cortexkit-role-llm-runner 0.10.132",
  "cortexkit-role-llm-runner 0.7.48",
  "jiff",
  "jsonschema",
@@ -934,7 +934,7 @@ version = "0.5.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6938b5ddadd33d5bf1f1383bb1905f9ae145a814d44c1fc967fc35921c0bf95e"
 dependencies = [
- "cortexkit-role-llm-runner 0.10.130",
+ "cortexkit-role-llm-runner 0.10.132",
  "serde",
  "serde_jcs",
  "serde_json",
@@ -957,9 +957,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-llm-runner"
-version = "0.10.130"
+version = "0.10.132"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ba68c7c30babbb62e933c784f5eb601dc1b2dd192ec449cf586d2a143db4e9aa"
+checksum = "2fe6abf606c2b60bb28316f139d76701964a559fbf573df9c37136a7440a2faa"
 dependencies = [
  "base64 0.22.1",
  "cortexkit-causes",
@@ -1005,7 +1005,7 @@ version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ecaef4c101b3ef65334e4f0afe74056deb219c9a45f54e3abed651dee55d3580"
 dependencies = [
- "cortexkit-role-llm-runner 0.10.130",
+ "cortexkit-role-llm-runner 0.10.132",
  "serde",
  "serde_json",
 ]
@@ -3357,10 +3357,10 @@ dependencies = [
 
 [[package]]
 name = "thalamus-harness"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "cortexkit-role-agent-data",
- "cortexkit-role-llm-runner 0.10.130",
+ "cortexkit-role-llm-runner 0.10.132",
  "cortexkit-store",
  "libc",
  "rusqlite",
@@ -3376,7 +3376,7 @@ dependencies = [
 
 [[package]]
 name = "thalamus-harness-archive"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "base64 0.22.1",
  "broca-neutral",
@@ -3387,7 +3387,7 @@ dependencies = [
  "cortexkit-compaction-view",
  "cortexkit-lease",
  "cortexkit-role-compaction",
- "cortexkit-role-llm-runner 0.10.130",
+ "cortexkit-role-llm-runner 0.10.132",
  "serde",
  "serde_jcs",
  "serde_json",
@@ -3399,7 +3399,7 @@ dependencies = [
 
 [[package]]
 name = "thalamus-harness-module"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "async-nats",
  "async-trait",
@@ -3421,7 +3421,7 @@ dependencies = [
  "cortexkit-role-agent-data",
  "cortexkit-role-budget",
  "cortexkit-role-compaction",
- "cortexkit-role-llm-runner 0.10.130",
+ "cortexkit-role-llm-runner 0.10.132",
  "cortexkit-role-routing",
  "cortexkit-role-tool-provider",
  "cortexkit-store",
@@ -3484,7 +3484,7 @@ dependencies = [
 
 [[package]]
 name = "thalamus-harness-opencode"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "base64 0.22.1",
  "broca-owner-only",
@@ -3504,7 +3504,7 @@ dependencies = [
 
 [[package]]
 name = "thalamus-harness-pi"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "broca-owner-only",
  "rand 0.8.7",
@@ -3517,7 +3517,7 @@ dependencies = [
 
 [[package]]
 name = "thalamus-harness-runner"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "async-nats",
  "async-trait",
@@ -3536,7 +3536,7 @@ dependencies = [
  "cortexkit-role-agent-data",
  "cortexkit-role-budget",
  "cortexkit-role-compaction",
- "cortexkit-role-llm-runner 0.10.130",
+ "cortexkit-role-llm-runner 0.10.132",
  "cortexkit-role-routing",
  "cortexkit-role-step-transform-provider",
  "cortexkit-role-tool-provider",
@@ -3574,7 +3574,7 @@ dependencies = [
 
 [[package]]
 name = "thalamus-harness-support"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "broca-owner-only",
  "libc",
@@ -3590,7 +3590,7 @@ dependencies = [
 
 [[package]]
 name = "thalamus-high-water"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "broca-owner-only",
  "cortexkit-cli-output",
@@ -3608,7 +3608,7 @@ dependencies = [
 
 [[package]]
 name = "thalamus-holder"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3635,7 +3635,7 @@ dependencies = [
 
 [[package]]
 name = "thalamus-host-supervisor"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "libc",
  "rustix",

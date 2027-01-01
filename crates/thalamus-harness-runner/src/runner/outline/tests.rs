@@ -1,0 +1,245 @@
+use std::sync::atomic::Ordering;
+
+use cortexkit_role_llm_runner::display::DisplayPage;
+use cortexkit_role_llm_runner::outline::{Entry, OutlinePage};
+use cortexkit_role_llm_runner::read::ReadPage;
+
+use super::*;
+use crate::runner::closed::seal::tests::Sealed;
+
+/// A chat of 80 turns, five messages each, sealed up to its newest 60 messages. Its replies call
+/// two tools each, and the harness keeps the results in messages of their own.
+async fn chat() -> (Sealed, u64) {
+    let mut chat = Sealed::new(80).await;
+    chat.cut(60).await;
+    chat.seal().await;
+    let sealed = chat.part().reference.unwrap().through.ordinal;
+    (chat, sealed)
+}
+
+fn owner(chat: &Sealed) -> Binding {
+    let mut owner = chat.rig.provider.clone();
+    owner.role_versions = None;
+    owner.principal = Some(subc_protocol::Principal::Reserved {
+        module_id: "prefrontal".into(),
+    });
+    owner
+}
+
+async fn ask(chat: &Sealed, params: Value) -> Result<OutlinePage, Refusal> {
+    let page = chat.rig.runner.outline(&owner(chat), &params).await?;
+    let page: OutlinePage = serde_json::from_str(&page).unwrap();
+    let request: OutlineRequest = serde_json::from_value(params).unwrap();
+    page.check(&request).unwrap();
+    Ok(page)
+}
+
+/// Every message as a reader finds it out from the rows: `session.history` and `session.read`.
+async fn from_rows(chat: &Sealed) -> Vec<Message> {
+    let (runner, owner) = (&chat.rig.runner, owner(chat));
+    let (mut shown, mut raw) = (Vec::new(), Vec::new());
+    let mut next = Some(1);
+    while let Some(at) = next {
+        let params = json!({"from_ordinal": at, "limit": 200, "sealed_first": true,
+            "include_display_facts": true});
+        let page = runner.read(&owner, &params).await.unwrap();
+        let page: ReadPage = serde_json::from_str(&page).unwrap();
+        next = page.next_from_ordinal;
+        raw.extend(page.messages);
+    }
+    let mut params = json!({"from_ordinal": 1, "form": "display"});
+    loop {
+        params["limit"] = json!(200);
+        params["sealed_first"] = json!(true);
+        let page = runner.history(&owner, &params).await.unwrap();
+        let page: DisplayPage = serde_json::from_str(&page).unwrap();
+        shown.extend(page.messages);
+        let Some(newer) = page.newer else { break };
+        params = json!({"cursor": newer, "form": "display"});
+    }
+    assert_eq!(shown.len(), raw.len());
+    let mut ends = HashMap::new();
+    for entry in &shown {
+        for part in &entry.row.parts {
+            if let DisplayPart::ToolResult(result) = part {
+                let end = [CallEnd::Answered, CallEnd::Failed][usize::from(result.is_error)];
+                ends.insert(result.tool_call_id.clone(), end);
+            }
+        }
+    }
+    shown
+        .iter()
+        .zip(&raw)
+        .map(|(shown, raw)| {
+            outline::message(shown, raw.into(), |call| {
+                ends.get(&call.tool_call_id).copied()
+            })
+        })
+        .collect()
+}
+
+fn messages(page: &OutlinePage) -> Vec<Message> {
+    let one = |entry: &Entry| match entry {
+        Entry::Message(message) => Some(message.clone()),
+        _ => None,
+    };
+    page.entries.iter().filter_map(one).collect()
+}
+
+#[tokio::test]
+async fn an_outline_says_what_the_rows_say() {
+    let (chat, sealed) = chat().await;
+    let rows = from_rows(&chat).await;
+    assert!(rows.len() as u64 > sealed && sealed > 200);
+    let called = rows.iter().filter(|row| !row.calls.is_empty());
+    assert!(called.count() > 50);
+    // The second time the facts are at hand, and the harness isn't asked.
+    for again in [false, true] {
+        for backward in [false, true] {
+            let mut found = Vec::new();
+            let mut request = if backward {
+                json!({})
+            } else {
+                json!({"from_ordinal": 1})
+            };
+            loop {
+                request["limit"] = json!(150);
+                let page = ask(&chat, request).await.unwrap();
+                let covered = page.covered.unwrap();
+                let at = if backward { 0 } else { found.len() };
+                found.splice(at..at, messages(&page));
+                request = match (backward, page.older, page.newer) {
+                    (true, true, _) => json!({"before_ordinal": covered.from}),
+                    (false, _, true) => json!({"from_ordinal": covered.through + 1}),
+                    _ => break,
+                };
+            }
+            assert_eq!(found, rows, "again {again}, backward {backward}");
+        }
+        chat.rig.host.messages_fail.store(true, Ordering::SeqCst);
+    }
+}
+
+/// A question can end between a reply and the results of its calls. What it says of the calls is
+/// kept for the next question too.
+#[tokio::test]
+async fn a_listed_reply_says_how_its_calls_ended_whatever_the_question_ends_at() {
+    let (chat, _) = chat().await;
+    let rows = from_rows(&chat).await;
+    for reply in rows.iter().filter(|row| !row.calls.is_empty()).take(3) {
+        let request = json!({"before_ordinal": reply.ordinal + 1, "limit": 1});
+        let page = ask(&chat, request).await.unwrap();
+        let listed = messages(&page);
+        assert_eq!(listed.last(), Some(reply));
+    }
+}
+
+#[tokio::test]
+async fn an_outline_lists_what_fits_and_counts_the_rest() {
+    let (chat, _) = chat().await;
+    let rows = from_rows(&chat).await;
+    let request = json!({"select": {"any": [{"roles": ["user"]}]}, "stretches": true, "limit": 3});
+    let page = ask(&chat, request).await.unwrap();
+    let listed = messages(&page);
+    let users: Vec<_> = rows.iter().filter(|row| row.role == "user").collect();
+    assert_eq!(
+        listed.iter().collect::<Vec<_>>(),
+        users[users.len() - 3..].to_vec()
+    );
+    assert!(page.older && !page.newer);
+    let covered = page.covered.unwrap();
+    assert_eq!(covered.from, listed[0].ordinal);
+    let counted: u64 = page
+        .entries
+        .iter()
+        .map(|entry| match entry {
+            Entry::Stretch(stretch) => stretch.messages,
+            _ => 1,
+        })
+        .sum();
+    assert_eq!(counted, covered.through + 1 - covered.from);
+}
+
+/// Nothing fits, so the answer would look through the whole chat.
+#[tokio::test]
+async fn an_outline_that_finds_nothing_ends_early() {
+    let mut chat = Sealed::new(160).await;
+    chat.cut(10).await;
+    chat.seal().await;
+    let request = json!({"select": {"any": [{"calls": ["nobody's tool"]}]}});
+    let page = ask(&chat, request.clone()).await.unwrap();
+    let covered = page.covered.unwrap();
+    assert!(page.entries.is_empty() && page.older);
+    let read = covered.through + 1 - covered.from;
+    assert!((READ_AT_MOST as u64..READ_AT_MOST as u64 + TOGETHER).contains(&read));
+    // What is at hand costs nothing, so the same question gets further.
+    let page = ask(&chat, request).await.unwrap();
+    assert!(page.covered.unwrap().from < covered.from);
+}
+
+#[tokio::test]
+async fn numbers_that_the_chat_never_had_are_refused() {
+    let (chat, _) = chat().await;
+    let newest = ask(&chat, json!({"limit": 1}))
+        .await
+        .unwrap()
+        .covered
+        .unwrap()
+        .through;
+    for name in ["from_ordinal", "before_ordinal"] {
+        let refused = ask(&chat, json!({name: newest + 1})).await.unwrap_err();
+        assert_eq!(refused.code, "unknown_ordinal");
+    }
+    let first = ask(&chat, json!({"before_ordinal": 1})).await.unwrap();
+    assert!(first.covered.is_none() && !first.older && !first.newer);
+}
+
+/// A run that goes on can still get its last message and the ends of its calls.
+#[tokio::test]
+async fn the_facts_of_a_running_turn_are_asked_for_again() {
+    let (chat, sealed) = chat().await;
+    let runner = &chat.rig.runner;
+    let newest = ask(&chat, json!({"limit": 1}))
+        .await
+        .unwrap()
+        .covered
+        .unwrap()
+        .through;
+    let session = runner.session(&chat.rig.key).unwrap().unwrap();
+    let kept = |ordinal: u64| {
+        let found = runner
+            .outlines
+            .get(&chat.rig.key, &session, ordinal..ordinal + 1);
+        found.is_some()
+    };
+    assert!(kept(newest), "no run goes on");
+    runner.outlines.drop_chat(&chat.rig.key);
+    let began = newest - 1;
+    let run: RunRecord = serde_json::from_value(json!({
+        "run_id": "goes-on", "lineage": session.lineage, "send_id": "goes-on-send",
+        "state": "active", "started_at": 1000,
+    }))
+    .unwrap();
+    let written = runner.store.write(&chat.rig.key, |tx| {
+        tx.put_run(&run.run_id, &run)?;
+        tx.tx.execute(
+            "UPDATE harness_runner_entry SET run_id='goes-on' WHERE session_ref=?1 AND ordinal>=?2",
+            rusqlite::params![tx.session_ref, began as i64],
+        )
+    });
+    assert_eq!(written.unwrap(), 2);
+    ask(&chat, json!({"limit": 5})).await.unwrap();
+    assert!(!kept(newest) && !kept(began) && kept(began - 1));
+
+    // The turn is a long one, and what it began with is already sealed.
+    let written = runner.store.write(&chat.rig.key, |tx| {
+        tx.tx.execute(
+            "UPDATE harness_runner_entry SET run_id='goes-on' WHERE session_ref=?1 AND ordinal>=?2",
+            rusqlite::params![tx.session_ref, sealed as i64 - 20],
+        )
+    });
+    written.unwrap();
+    runner.outlines.drop_chat(&chat.rig.key);
+    ask(&chat, json!({})).await.unwrap();
+    assert!(kept(sealed - 20) && kept(sealed) && !kept(sealed + 1));
+}
