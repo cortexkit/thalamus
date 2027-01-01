@@ -1261,12 +1261,20 @@ async fn restore_where_the_archive_was_written(own_folder: bool) {
         .with_read(|conn| cuts::is_closed(conn, key))
         .unwrap());
     std::fs::rename(offline, database).unwrap();
+    // The module started since the chat went away. That start left the closed copy alone.
+    f.runner.recover().await.unwrap();
+    f.runner.recovery_ready(key).unwrap();
     assert_eq!(
         f.runner
             .agent_data(step("activate", Some(CUT)))
             .await
             .unwrap(),
         json!({})
+    );
+    // Its host doesn't have the chat either, until a recovery hands it over.
+    assert_eq!(
+        f.runner.recovery_ready(key).unwrap_err().code,
+        cortexkit_role_llm_runner::errors::TRANSIENT
     );
     assert_eq!(
         door.cut_payload_reads(),

@@ -998,6 +998,8 @@ impl Receiver {
             if let Some(closed) = &pending.closed {
                 runner.finish_return(key, *mode == Some(Return::Rebuild));
                 cuts.gate.thaw(&closed.cut, [key.as_str()]);
+                // A start passes over closed copies, so since then no host has had this chat.
+                runner.recover_again(key);
             }
         }
         for (key, held_files) in replaced {
