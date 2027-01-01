@@ -572,6 +572,7 @@ async fn real_antigravity_a_restart_waits_for_the_running_step() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
 async fn real_antigravity_a_waiting_steer_joins_the_resumed_run() {
+    let _ = tracing_subscriber::fmt().with_writer(std::io::stderr).with_ansi(false).try_init();
     for how in EVERY {
         let rig = Rig::new();
         let tools = hold_tools(&rig);
@@ -594,6 +595,12 @@ async fn real_antigravity_a_waiting_steer_joins_the_resumed_run() {
             life.cut(&rig, &binding, how, None).await
         };
         let status = settle(&life.module.runner, &binding, &run, 60).await;
+        if status["state"] != "completed" {
+            let session = session_of(&life.module, &binding);
+            for (idx, row) in session.journal.newest(12).unwrap() {
+                eprintln!("ZZ step {idx} {}", row.to_string().chars().take(600).collect::<String>());
+            }
+        }
         assert_eq!(status["state"], "completed", "{how:?}: {status}");
         let landed = finished(&life.module, &binding, "steer").await;
         assert_eq!(landed["run_id"], run, "{how:?}: {landed}");
