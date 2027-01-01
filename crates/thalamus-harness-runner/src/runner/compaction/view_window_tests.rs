@@ -310,3 +310,41 @@ async fn a_pending_undo_view_reopens_its_earlier_cut_for_the_next_model_request(
         serde_json::to_vec(&expected).unwrap()
     );
 }
+
+/// A chat that changed its program, or was imported, has no measured request here yet. Its first
+/// one still holds what the view keeps, and a spending limit has to hear of that.
+#[tokio::test]
+async fn a_history_that_no_provider_measured_here_counts_as_its_request_will_hold_it() {
+    let (system, tools) = surface();
+    let mut rig = Rig::new(Shape::Opencode2, Shape::Opencode2.turns(0, 12, 1, 1_000)).await;
+    rig.index_with_host_digests(&[]);
+    let size = async |rig: &Rig, run| {
+        let of = (run, "send");
+        let size = rig.runner.request_size(&rig.key, of, "anthropic", "model");
+        size.await.unwrap().tokens
+    };
+    let whole = size(&rig, "first").await;
+    let words: usize = rig
+        .host
+        .rows
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|row| row.to_string().len())
+        .sum();
+    let words = u64::try_from(words / 4).unwrap();
+    assert!(
+        (words / 2..words * 3 / 2).contains(&whole),
+        "{whole} of {words}"
+    );
+    // It is read once for each run.
+    let reads = rig.host.reads();
+    assert_eq!(size(&rig, "first").await, whole);
+    assert_eq!(rig.host.reads(), reads);
+
+    rig.set_up(&system, &tools).await;
+    rig.hand_over(6).await;
+    rig.step(&system, &tools).await;
+    let cut = size(&rig, "second").await;
+    assert!(cut < whole * 2 / 3, "{cut} of {whole}");
+}

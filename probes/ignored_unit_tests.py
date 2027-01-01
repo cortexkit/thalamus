@@ -1096,13 +1096,6 @@ LOCAL_HOST_BINARY = {
     # A chat switches harnesses before moving its sealed history to another data root.
     "thalamus-harness-module runner::tests_opencode2_real::harness_move_border::carried::real_sealed_carry_opencode_to_claude_code",
     "thalamus-harness-module runner::tests_opencode2_real::harness_move_border::carried::real_sealed_carry_opencode_to_antigravity",
-    "thalamus-harness-module runner::tests_opencode2_real::harness_move::real_harness_move_opencode_to_claude_and_abort",
-    "thalamus-harness-module runner::tests_opencode2_real::harness_move::real_app_harness_move_opencode_to_claude",
-    "thalamus-harness-module runner::tests_opencode2_real::harness_move_agy::real_app_harness_move_opencode_to_antigravity",
-    "thalamus-harness-module runner::tests_opencode2_real::harness_move::real_app_harness_move_claude_to_antigravity",
-    "thalamus-harness-module runner::tests_opencode2_real::harness_move::real_app_harness_move_claude_to_opencode",
-    "thalamus-harness-module runner::tests_opencode2_real::harness_move::real_harness_move_broca_from_claude",
-    "thalamus-harness-module runner::tests_opencode2_real::harness_move::real_harness_move_broca_from_opencode",
     "thalamus-harness-module runner_tests::runner_harness_move_tests::app_flow::reply_method::real_reply_method_move_to_opencode",
     "thalamus-harness-module runner::tests_opencode2_real::host_rows::real_opencode2_continuation_host_rows_and_model_request_bytes",
     "thalamus-harness-module runner::tests_opencode2_real::host_rows::real_opencode2_output_limit_stores_a_coded_host_row_before_the_guard",

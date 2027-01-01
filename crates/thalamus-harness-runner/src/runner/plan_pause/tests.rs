@@ -115,7 +115,14 @@ fn pin(values: &[(String, Value)]) {
     }
     let mut checksums = String::new();
     for (name, value) in values {
-        let text = serde_json::to_string(value).unwrap() + "\n";
+        let mut value = value.clone();
+        // `run_started` names its send since `run_cause`, which the published set is older than.
+        for frame in value.as_array_mut().into_iter().flatten() {
+            if record.is_none() && frame["event"]["type"] == "run_started" {
+                frame["event"].as_object_mut().unwrap().remove("send_id");
+            }
+        }
+        let text = serde_json::to_string(&value).unwrap() + "\n";
         if let Some(dir) = &record {
             fs::write(dir.join(name), &text).unwrap();
         } else {

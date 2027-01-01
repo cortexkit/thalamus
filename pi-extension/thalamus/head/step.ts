@@ -721,7 +721,7 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
       await connection.available();
       const asked = now();
       const limit = { at: asked + deadlineMs, until: asked + OUTAGE_MS + deadlineMs, recovery: connection.outageRecovery().count };
-      const request: StepBody = { at_ms: now() };
+      const request: StepBody = { own_signs: true, at_ms: now() };
       if (typeof model === "string" && model) request.model = model;
       if (selected) request.selected = selected;
       if (restart !== undefined) request.restart_trigger = restart;
@@ -927,7 +927,7 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
   // plan. A refusal ends the request here, reported to the module with its reason and the
   // request-wide limit the request breaks (`failed`), when there is one.
   async function askMedia(ask: Record<string, unknown>, model: string | undefined, failed: string | undefined): Promise<MediaAnswer> {
-    const body: Record<string, unknown> = { at_ms: now(), ...ask };
+    const body: Record<string, unknown> = { own_signs: true, at_ms: now(), ...ask };
     if (typeof model === "string" && model) body.model = model;
     const answer = await connection.step(body as StepBody, deadlineMs) as unknown as MediaAnswer | { refused?: unknown };
     if ("media_outcome" in answer && answer.media_outcome === "refused") {

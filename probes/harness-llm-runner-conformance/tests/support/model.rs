@@ -1334,8 +1334,10 @@ fn serve(
             "application/json",
         ))
     } else if request.url() == "/tool-withdraw" {
-        call_yield::withdrawn(&shared, &body["request"]);
-        Ok(("{}".to_owned(), "application/json"))
+        Ok((
+            call_yield::withdrawn(&shared, &body["request"]).to_string(),
+            "application/json",
+        ))
     } else if request.url() == "/tool-definition" {
         use cortexkit_role_llm_runner_conformance::call_identity::{
             CHANGED_DEFINITION, DISPATCHED_DEFINITION,

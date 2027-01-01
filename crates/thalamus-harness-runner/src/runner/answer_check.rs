@@ -205,7 +205,7 @@ pub(super) fn applicable(session: &SessionRecord) -> Option<&AnswerCheck> {
 
 /// The check of a run that starts now. A change that takes effect with the start leaves the
 /// tools as they are, so the session's registrations hold for it, too.
-fn at_start(session: &SessionRecord) -> Option<&AnswerCheck> {
+pub(super) fn at_start(session: &SessionRecord) -> Option<&AnswerCheck> {
     match super::session_change::starts_with_the_run(session) {
         Some(change) => usable(session, change.answer_check.as_ref()?),
         None => applicable(session),
@@ -284,6 +284,7 @@ fn make_send(
         refuses_limit: true,
         send_awaits: None,
         prompt: Some(check.text.clone()),
+        prompt_bytes: None,
         changed_by: Vec::new(),
         client_message_id: None,
         route_decision_id: run.route_decision_id.clone(),
@@ -359,12 +360,19 @@ fn carried<'a>(
 }
 
 fn person(session: &SessionRecord, facts: &store::records::SendFacts) -> bool {
-    !facts.marks.notice
-        && facts.marks.speaks_for.is_none()
-        && facts
-            .sender
-            .as_deref()
-            .is_some_and(|sender| sender_is_person(&session.senders, sender))
+    is_from_person(session, facts.sender.as_deref(), &facts.marks)
+}
+
+/// Whether a message is the person's own: sent for a person, and neither an automatic message
+/// nor an agent's words.
+pub(super) fn is_from_person(
+    session: &SessionRecord,
+    sender: Option<&str>,
+    marks: &cortexkit_role_llm_runner::message_marks::MessageMarks,
+) -> bool {
+    !marks.notice
+        && marks.speaks_for.is_none()
+        && sender.is_some_and(|sender| sender_is_person(&session.senders, sender))
 }
 
 fn sender_is_person(

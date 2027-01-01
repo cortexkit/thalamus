@@ -467,6 +467,7 @@ impl Runner {
                     retention: None,
                     retention_policy: None,
                     released: None,
+                    release_kept_history: false,
                     last_activity: self.now(),
                     launches: 1,
                     expired_at: None,
@@ -498,6 +499,7 @@ impl Runner {
                     serves_server_fallback: false,
                     changed_messages: false,
                     signs_after: None,
+                    own_signs: false,
                 };
                 // Publish the key/file association before a new session row can
                 // be seen by a concurrent admission. A failed insert publishes no session.

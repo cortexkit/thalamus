@@ -8,18 +8,17 @@
 //!   `active` while the session may still write; a head is never anything else;
 //! - a session the runner retires for good becomes `done`, with `done_at_ms` the time of
 //!   the write that first says so;
-//! - its folder is deleted once [`DELETE_AFTER_MS`] has passed since it became done;
-//!   its entry goes with it. Unless the catalog confirms Astrocyte is not installed,
-//!   `<data home>/astrocyte/acks/claude-code.json` must list it as read through;
+//! - its folder is deleted, and its entry with it, as soon as
+//!   `<data home>/astrocyte/acks/claude-code.json` lists it as read through at or after
+//!   `done_at_ms`, or at once when the catalog confirms Astrocyte is not installed;
 //! - a required acknowledgement still missing after [`OVERDUE_MS`] is named in
 //!   the module's health, which reports Degraded.
 //!
 //! The module root is the store's folder, `<data home>/thalamus-harness`, the folder the
 //! OpenCode billing roots live under too (`runner::billing`), so the data home is its
 //! parent.
-use crate::billing_roots::{self, ResolveError, Source};
+use crate::billing_roots::{self, Acknowledged, ResolveError, Source};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 /// The roots file's name, in the host's folder.
@@ -27,12 +26,6 @@ pub use billing_roots::ROOTS;
 
 pub(crate) use crate::runner::step_events::STEP_KEY_AND_OWNER_SESSION;
 
-/// How long after a session became done its folder is kept, even once Astrocyte has
-/// acknowledged reading it.
-pub use billing_roots::DELETE_AFTER_MS;
-
-/// How long after a session became done Astrocyte's acknowledgement may stay missing
-/// before the module's health names the session.
 pub use billing_roots::OVERDUE_MS;
 
 /// Whether a session may still write.
@@ -70,26 +63,12 @@ struct Document {
     roots: Vec<Root>,
 }
 
-/// Astrocyte's acknowledgement file. Only the sessions it lists are read; other fields
-/// are ignored, as Astrocyte may add some.
-#[derive(Deserialize)]
-struct Acks {
-    version: u64,
-    read_through: Vec<Read>,
-}
-
-#[derive(Deserialize)]
-struct Read {
-    session: String,
-}
-
 /// What a deletion check did with a done session's folder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Deletion {
     /// The folder is gone and the session has no entry left.
     Deleted,
-    /// The folder is kept: Astrocyte hasn't acknowledged reading it, or it became done
-    /// less than [`DELETE_AFTER_MS`] ago.
+    /// The folder is kept: Astrocyte hasn't acknowledged reading it.
     Waiting,
 }
 
@@ -314,14 +293,13 @@ impl Billing {
         Ok(Some(now))
     }
 
-    /// Delete a done session's folder after [`DELETE_AFTER_MS`], then drop its entry.
-    /// Unless the catalog confirms Astrocyte is not installed, the folder also needs an
-    /// acknowledgement. An active session is never deleted, and a session without an
-    /// entry counts as deleted only when it has no folder either.
+    /// Delete a done session's folder once Astrocyte has acknowledged it, or at once when the
+    /// catalog confirms Astrocyte is not installed, then drop its entry. An active session is
+    /// never deleted, and a session without an entry counts as deleted only when it has no
+    /// folder either.
     pub fn delete_when_ready(
         &self,
         session: uuid::Uuid,
-        now: u64,
         tracker_absent: bool,
     ) -> Result<Deletion, String> {
         let acknowledged = (!tracker_absent).then(|| self.acknowledged());
@@ -337,7 +315,7 @@ impl Billing {
                 )),
             };
         };
-        if !self.ready(&current.roots[at], acknowledged.as_ref(), now)? {
+        if !self.ready(&current.roots[at], acknowledged.as_ref())? {
             return Ok(Deletion::Waiting);
         }
         if let Some(folder) = folder {
@@ -361,28 +339,18 @@ impl Billing {
         Ok(Deletion::Deleted)
     }
 
-    pub fn reader_ready(
-        &self,
-        session: uuid::Uuid,
-        now: u64,
-        tracker_absent: bool,
-    ) -> Result<bool, String> {
+    pub fn reader_ready(&self, session: uuid::Uuid, tracker_absent: bool) -> Result<bool, String> {
         let acknowledged = (!tracker_absent).then(|| self.acknowledged());
         let mut document = self.lock();
         let current = self.loaded(&mut document)?;
         let id = session.to_string();
         match current.roots.iter().find(|root| root.session == id) {
-            Some(root) => self.ready(root, acknowledged.as_ref(), now),
+            Some(root) => self.ready(root, acknowledged.as_ref()),
             None => Ok(self.session_folder(session)?.is_none()),
         }
     }
 
-    fn ready(
-        &self,
-        root: &Root,
-        acknowledged: Option<&std::collections::BTreeSet<String>>,
-        now: u64,
-    ) -> Result<bool, String> {
+    fn ready(&self, root: &Root, acknowledged: Option<&Acknowledged>) -> Result<bool, String> {
         let done = match (root.state, root.done_at_ms) {
             (State::Done, Some(done)) => done,
             _ => {
@@ -392,22 +360,20 @@ impl Billing {
                 ))
             }
         };
-        let safe_at = done.saturating_add(DELETE_AFTER_MS);
-        // The test reader's watermark stands in for acknowledgement and elapsed grace,
-        // and for elapsed grace alone when no Tracker is installed: the conformance
-        // kit advances retention through it, not through the wall clock. Shipping builds
-        // use the session acknowledgement and elapsed wall time.
+        // The test reader's watermark stands in for the acknowledgement, also where no Tracker
+        // is installed.
         #[cfg(feature = "test-support")]
         if let Some(path) = &self.test_reader_watermark {
             return Ok(std::fs::read_to_string(path)
                 .ok()
                 .and_then(|text| text.trim().parse::<u64>().ok())
-                .is_some_and(|watermark| watermark >= safe_at));
+                .is_some_and(|watermark| watermark >= done));
         }
-        let Some(acknowledged) = acknowledged else {
-            return Ok(now >= safe_at);
-        };
-        Ok(acknowledged.contains(&root.session) && now >= safe_at)
+        Ok(billing_roots::read_to_the_end(
+            acknowledged,
+            &root.session,
+            done,
+        ))
     }
 
     fn sync_session_directory(&self) -> Result<(), String> {
@@ -446,10 +412,14 @@ impl Billing {
             .iter()
             .filter(|root| {
                 root.state == State::Done
-                    && root
-                        .done_at_ms
-                        .is_some_and(|done| now.saturating_sub(done) > OVERDUE_MS)
-                    && !acknowledged.contains(&root.session)
+                    && root.done_at_ms.is_some_and(|done| {
+                        now.saturating_sub(done) > OVERDUE_MS
+                            && !billing_roots::read_to_the_end(
+                                Some(&acknowledged),
+                                &root.session,
+                                done,
+                            )
+                    })
             })
             .map(|root| root.session.as_str())
             .collect();
@@ -546,35 +516,8 @@ impl Billing {
         }
     }
 
-    /// The sessions Astrocyte's acknowledgement file lists as read through. A file that is
-    /// missing, can't be read or isn't version 1 lists none, so nothing is deleted on it.
-    fn acknowledged(&self) -> BTreeSet<String> {
-        let Some(path) = &self.acks else {
-            return BTreeSet::new();
-        };
-        let bytes = match std::fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return BTreeSet::new(),
-            Err(error) => {
-                tracing::debug!(target: "claude_code", %error, "Astrocyte's acknowledgement file can't be read; no Claude Code folder is deleted");
-                return BTreeSet::new();
-            }
-        };
-        match serde_json::from_slice::<Acks>(&bytes) {
-            Ok(acks) if acks.version == 1 => acks
-                .read_through
-                .into_iter()
-                .map(|read| read.session)
-                .collect(),
-            Ok(acks) => {
-                tracing::debug!(target: "claude_code", version = acks.version, "Astrocyte's acknowledgement file is another version; no Claude Code folder is deleted");
-                BTreeSet::new()
-            }
-            Err(error) => {
-                tracing::debug!(target: "claude_code", %error, "Astrocyte's acknowledgement file can't be decoded; no Claude Code folder is deleted");
-                BTreeSet::new()
-            }
-        }
+    fn acknowledged(&self) -> Acknowledged {
+        billing_roots::acknowledged("Claude Code", self.acks.as_deref())
     }
 
     /// Replace the roots file with `document` the way the OpenCode billing roots are

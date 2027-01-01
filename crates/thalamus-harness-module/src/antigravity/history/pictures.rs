@@ -179,11 +179,60 @@ fn large_picture(folder: &str, name: &str) -> Option<&'static str> {
     })
 }
 
-/// The pictures that `step` names.
-pub(super) fn marks(step: &Message<'_>, idx: i64) -> Vec<Mark> {
-    recorded(step, idx).map_or_else(Vec::new, |(_, found)| {
-        found.iter().map(Recorded::mark).collect()
-    })
+/// A kept transcript needs only a marker for a prompt's externally stored image.
+fn external_prompt_images(owner: Owner, found: &[Recorded<'_>]) -> usize {
+    if owner != Owner::Person {
+        return 0;
+    }
+    found
+        .iter()
+        .filter(|image| {
+            image.bytes.is_none() && !image.names.is_empty() && image.mime.starts_with("image/")
+        })
+        .count()
+}
+
+/// The pictures a step names and the number its prompt holds only by reference.
+pub(super) fn marks(step: &Message<'_>, idx: i64) -> (Vec<Mark>, usize) {
+    recorded(step, idx).map_or_else(
+        || (Vec::new(), 0),
+        |(owner, found)| {
+            (
+                found.iter().map(Recorded::mark).collect(),
+                external_prompt_images(owner, &found),
+            )
+        },
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn kept_part_counts_a_prompt_image_reference_without_opening_its_file() {
+    let found = [
+        Recorded {
+            mime: "image/png",
+            bytes: None,
+            names: vec!["missing.png"],
+            line: None,
+            recorded: true,
+        },
+        Recorded {
+            mime: "image/png",
+            bytes: Some(b"inline"),
+            names: vec!["inline.png"],
+            line: None,
+            recorded: true,
+        },
+        Recorded {
+            mime: "text/plain",
+            bytes: None,
+            names: vec!["missing.txt"],
+            line: None,
+            recorded: true,
+        },
+    ];
+    assert_eq!(external_prompt_images(Owner::Person, &found), 1);
+    assert_eq!(external_prompt_images(Owner::Tool, &found), 0);
 }
 
 /// Take the lines that name `marks` out of `text`, a result's text as the agent sends it.

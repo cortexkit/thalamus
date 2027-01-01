@@ -200,6 +200,13 @@ pub const TABLES: &[(&str, Treatment, CarryTreatment, SnapshotTreatment)] = {
             Leave("the spending tracker there says it again"),
             Local,
         ),
+        // Decided once for the whole store, by the version that opened it before.
+        (
+            "harness_runner_own_signs",
+            NotMoved("what an undo of the source's update can read"),
+            Leave("the module there decided it for its own store"),
+            Local,
+        ),
         (
             "harness_runner_held_step",
             NotMoved("step facts under the source module's budget holds"),
@@ -329,6 +336,12 @@ pub const TABLES: &[(&str, Treatment, CarryTreatment, SnapshotTreatment)] = {
         (
             "harness_runner_stream_discard",
             NotMoved("stream discard belongs to the source's Engram binding"),
+            Ref,
+            Local,
+        ),
+        (
+            "harness_runner_fragment_delete",
+            NotMoved("fragment deletion belongs to the source's Engram binding"),
             Ref,
             Local,
         ),

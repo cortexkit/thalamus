@@ -1139,8 +1139,7 @@ impl ClaudeCodeHost {
     fn retire_and_delete(&self, key: &str, id: uuid::Uuid, now: u64) -> bool {
         let result = (|| -> Result<super::billing::Deletion, String> {
             self.ensure_retired(key, id, now)?;
-            self.billing
-                .delete_when_ready(id, now, self.tracker_absent())
+            self.billing.delete_when_ready(id, self.tracker_absent())
         })();
         match result {
             Ok(super::billing::Deletion::Deleted) => true,
@@ -1500,15 +1499,6 @@ impl ClaudeCodeHost {
             .ok_or_else(|| format!("the session holds no compaction marker {}", marker.id))
     }
 
-    #[cfg(test)]
-    pub(crate) async fn marker_body_reads(&self, reference: &str) -> u64 {
-        let session = self
-            .by_reference(reference)
-            .expect("the test session is hosted");
-        let reads = session.journal.lock().await.marker_body_reads();
-        reads
-    }
-
     /// The render plan of `session_ref`'s next model request, rendered at `at_ms` by the
     /// host's clock: the runner's compaction step over the surface in effect
     /// ([`Runner::compaction_step`]). `None` for a session whose plan names no compaction
@@ -1545,6 +1535,7 @@ impl ClaudeCodeHost {
                 crate::runner::compaction::RequestFacts {
                     thinking: Some(thinking),
                     account,
+                    own_signs: true,
                 },
             )
             .await
@@ -3974,9 +3965,7 @@ impl Host for ClaudeCodeHost {
         let now = self.now_ms();
         self.ensure_retired(key, id, now)?;
         self.report_billing();
-        Ok(self
-            .billing
-            .reader_ready(id, now, runner.tracker_absent())?)
+        Ok(self.billing.reader_ready(id, runner.tracker_absent())?)
     }
 
     /// Undo a launch the runner refused to record: the session is no longer hosted here,

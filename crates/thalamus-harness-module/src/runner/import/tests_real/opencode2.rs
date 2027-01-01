@@ -290,6 +290,8 @@ impl Rig {
             .await
             .unwrap();
         host.start_server().await.unwrap();
+        // As in a module: a chat whose server was still starting is recovered by the watcher.
+        runner.spawn_watcher();
         (runner, running)
     }
 }

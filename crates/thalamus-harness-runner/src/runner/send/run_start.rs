@@ -12,43 +12,69 @@ impl Runner {
         send: &SendRecord,
         folder_checked: bool,
     ) -> Result<bool, Refusal> {
+        let ready = self
+            .run_start_ready(session_ref, guard, session, send, folder_checked)
+            .await?;
+        if ready {
+            self.start_holds.passed(session_ref);
+        }
+        Ok(ready)
+    }
+
+    async fn run_start_ready(
+        &self,
+        session_ref: &str,
+        guard: &mut Option<super::super::session_lock::SessionGuard>,
+        session: &SessionRecord,
+        send: &SendRecord,
+        folder_checked: bool,
+    ) -> Result<bool, Refusal> {
         if send.reminder {
             return Ok(true);
         }
-        if !self.starter_has_turn(session_ref, session, send)?
-            || !self.selected_turn_ready(session_ref, send)?
-            || self.waits_for_account(session_ref, send)?
-        {
-            return Ok(false);
+        let held = |reason| {
+            self.start_holds.held(session_ref, &send.run_id, reason);
+            Ok(false)
+        };
+        if !self.starter_has_turn(session_ref, session, send)? {
+            return held("another_message_first");
+        }
+        if !self.selected_turn_ready(session_ref, send)? {
+            return held("selected_turn");
+        }
+        if self.waits_for_account(session_ref, send)? {
+            return held("account");
         }
         if self.expire_account_send(session_ref, send)? {
             return Ok(false);
         }
         if !Box::pin(self.parent_allows_start(session_ref, session, guard)).await? {
-            return Ok(false);
+            return held("parent");
         }
         if !folder_checked
             && !Box::pin(self.queued_workdir_ready(session_ref, guard, session, send)).await?
         {
-            return Ok(false);
+            return held("folder");
         }
         if !self
             .model_at_run_start_boxed(session_ref, guard, session, send)
             .await?
         {
-            return Ok(false);
+            return held("model");
         }
         if session.change.pending.is_some()
             && !Box::pin(self.run_start_tools_preflight(session_ref, guard, session, send)).await?
         {
-            return Ok(false);
+            return held("tools");
         }
         if !self
             .freeze_run_effort_fact(session_ref, guard, session, send)
             .await?
-            || !Box::pin(self.plan_lets_start(session_ref, guard, session, send)).await?
         {
-            return Ok(false);
+            return held("effort");
+        }
+        if !Box::pin(self.plan_lets_start(session_ref, guard, session, send)).await? {
+            return held("usage_limit");
         }
         let decision = send.route_decision_id.as_deref();
         // A plugin can reuse the previous request before it asks for an account.
@@ -196,8 +222,29 @@ impl Runner {
             )?;
             return Ok(true);
         }
+        let head_turn = decision.is_none() && session.head_scope;
         // The session lock is released while routing answers (module calls never run
         // under it).
+        let extras = match &recorded {
+            Some(_) => None,
+            None => {
+                let of = (run.run_id.as_str(), run.send_id.as_str());
+                let extras = Box::pin(async {
+                    let size = self.request_size(session_ref, of, &provider, &model).await;
+                    let deadline = tokio::time::Instant::now() + crate::routing::TIMEOUT;
+                    relay
+                        .extras_until(
+                            head_turn,
+                            run.requested_tier,
+                            run.refuses_limit,
+                            size,
+                            deadline,
+                        )
+                        .await
+                });
+                self.session_io(session_ref, guard, extras).await?
+            }
+        };
         let mut selection = self
             .session_io(
                 session_ref,
@@ -212,14 +259,14 @@ impl Runner {
                     None,
                     decision,
                     None,
-                    decision.is_none() && session.head_scope,
+                    head_turn,
                     run.scope.as_ref(),
                     // The spending check needs a run the host has already taken.
                     // This prompt is still pending, but its speed is already known.
                     None,
                     run.requested_tier,
                     run.refuses_limit,
-                    None,
+                    extras,
                     recorded.as_ref().and_then(Option::as_ref),
                     true,
                     tokio::time::Instant::now()
@@ -261,7 +308,13 @@ impl Runner {
             }
             self.clear_spend_preflight(session_ref, &run.run_id)?;
         }
-        if run.refuses_limit
+        let declined = super::super::spend_limit::declined(
+            selection
+                .spend_denial
+                .as_ref()
+                .map(|denial| &denial.spend_limit),
+        );
+        if (run.refuses_limit || declined)
             && selection.refused.as_deref() == Some(super::super::spend_limit::REASON)
         {
             self.refuse_spend_before_handover(

@@ -1400,6 +1400,11 @@ fn last_run_error(run: &RunMeta) -> Option<cortexkit_role_llm_runner::read::Last
     if let Some(cause) = error.cause {
         head = head.with_cause(cause);
     }
+    head.nothing_ran = error.nothing_ran;
+    head.spend_limit = error
+        .detail
+        .filter(|_| head.provider_code.as_deref() == Some(errors::SPEND_LIMIT_REACHED))
+        .and_then(|detail| serde_json::from_value(detail).ok());
     Some(head)
 }
 
@@ -1542,6 +1547,13 @@ impl Runner {
         session_ref: &str,
     ) -> Result<Option<SessionRecord>, Refusal> {
         self.observed(session_ref)?;
+        self.unobserved_readable_snapshot(session_ref)
+    }
+
+    pub(super) fn unobserved_readable_snapshot(
+        &self,
+        session_ref: &str,
+    ) -> Result<Option<SessionRecord>, Refusal> {
         let Some(session) = self.session(session_ref)? else {
             return Ok(None);
         };
@@ -2990,6 +3002,23 @@ impl Runner {
         run_id: Option<&str>,
         options: ReadOptions,
     ) -> Result<Beside, Refusal> {
+        if options.display_facts {
+            if let Some(moved) = self
+                .store
+                .snapshot(session_ref, |tx| tx.moved_beside(mid))?
+            {
+                let mut facts = Beside::default();
+                for time in moved::tool_times(&moved, moved.facts.tool_times.clone()) {
+                    if let Some(reason) = time.reason {
+                        facts
+                            .cut_calls
+                            .insert(time.time.tool_call_id.clone(), reason);
+                    }
+                    facts.tool_times.push(time.time);
+                }
+                return Ok(facts);
+            }
+        }
         let mut beside = self.own_beside(
             session_ref,
             session,
@@ -3698,7 +3727,12 @@ impl Runner {
         self.put_model_change(&session_ref, &current, None, &mut model_change)?;
         drop(_guard.take());
         Ok(self
-            .whole_head(&session_ref, head, waiting, model_change)
+            .whole_head(
+                &session_ref,
+                head.with_kept_parts(self.kept_part_count(&session_ref, &current.incarnation())),
+                waiting,
+                model_change,
+            )
             .await)
     }
 

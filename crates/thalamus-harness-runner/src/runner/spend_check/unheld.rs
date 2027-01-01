@@ -2,8 +2,12 @@
 //!
 //! No hold doesn't mean that no limit applies. The person may have set the first one while the
 //! run was already at work, or the budget owner didn't answer in time when routing asked it. So
-//! each main step asks the owner again, without an amount, until it answers with a hold. The
-//! run's steps are checked on that hold from then on.
+//! each main step asks the owner again, until it answers with a hold. The run's steps are checked
+//! on that hold from then on.
+//!
+//! What the step will cost isn't known here, and the question leaves it out. An owner that takes
+//! only amounts is asked about zero: it gives its hold, too, but it lets this step pass at a limit
+//! that is already reached.
 
 use super::*;
 use crate::routing::PlacedHold;
@@ -42,10 +46,18 @@ impl Runner {
         }) else {
             return Ok(None);
         };
-        let mut question =
-            VerdictRequest::new(&admission_id, Kind::Model, 0).with_credential_id(credential_id);
-        (question.agent_id, question.project_id) = run.spending_attribution();
-        let question = Question::Priced(question);
+        let (agent, project) = run.spending_attribution();
+        let question = if relay.takes_unpriced(deadline).await {
+            let mut question = UnpricedVerdictRequest::new(&admission_id, Kind::Model)
+                .with_credential_id(credential_id);
+            (question.agent_id, question.project_id) = (agent, project);
+            Question::Unpriced(question)
+        } else {
+            let mut question = VerdictRequest::new(&admission_id, Kind::Model, 0)
+                .with_credential_id(credential_id);
+            (question.agent_id, question.project_id) = (agent, project);
+            Question::Priced(question)
+        };
         if run
             .restart
             .as_ref()
@@ -83,6 +95,7 @@ impl Runner {
                     expires_at_ms: hold_expires_at_ms.unwrap_or_else(unknown_hold_end),
                     admission_id,
                     owner: Some(owner),
+                    first_step: None,
                 };
                 return self
                     .take_hold(session, &run, revision, &hold, credential_id)
@@ -175,8 +188,7 @@ impl Runner {
             .map_err(check_store_error)?
     }
 
-    /// Put the run on `hold`, which the owner placed for no amount: the step in hand is already
-    /// checked on it like a later one.
+    /// Put the run on `hold`, which the owner placed for the step in hand without an amount.
     fn take_hold(
         &self,
         session: &str,
@@ -216,8 +228,8 @@ impl Runner {
                     Some(hold),
                     credential_id,
                 )?;
-                // The owner has just allowed this step for no amount. It is asked about again only
-                // when its price is known: without one, the second answer would say nothing new.
+                // The owner has just allowed this step. It is asked about again only when its price
+                // is known: without one, the second answer would say nothing new.
                 let checks = run.spend_checks.get_or_insert_with(Checks::default);
                 checks.hold_start = Some(HoldStart {
                     hold_id: hold.hold_id.clone(),

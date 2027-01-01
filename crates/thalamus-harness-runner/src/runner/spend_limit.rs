@@ -1,7 +1,7 @@
 //! A send can ask for its run to end instead of waiting for a spending limit.
 
 use super::*;
-use cortexkit_role_budget::SpendLimitReached;
+use cortexkit_role_budget::{RefuseReason, SpendLimitReached};
 use cortexkit_role_llm_runner::run::RunError;
 
 pub(super) use cortexkit_role_llm_runner::{
@@ -16,6 +16,31 @@ pub(crate) fn no_card(question: &mut Value) {
     question["card"] = json!("never");
 }
 
+/// Whether the person answered no to the card of this very request. Unlike a limit that is
+/// used up, that never changes by itself, so the run ends instead of waiting for room.
+pub(super) fn declined(detail: Option<&SpendLimitReached>) -> bool {
+    detail.is_some_and(|detail| *detail.limit.effective_reason() == RefuseReason::Declined)
+}
+
+/// Whether no model request of `run` can have left this computer: no account was ever chosen for
+/// it, and nothing of it is stored. The rows of the accounts chosen for a run stay until it ends.
+fn nothing_ran(tx: &store::Tx<'_>, run: &RunRecord) -> rusqlite::Result<bool> {
+    let checked = run.spend_checks.as_ref();
+    if run.first_reply.is_some() || checked.is_some_and(|checks| !checks.steps.is_empty()) {
+        return Ok(false);
+    }
+    let facts = tx.run_facts(&run.lineage, &run.run_id)?;
+    if facts.is_some_and(|facts| facts.completed_steps != 0) {
+        return Ok(false);
+    }
+    tx.tx.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM harness_runner_routing_admissions
+         WHERE session_ref=?1 AND run_id=?2)",
+        [tx.session_ref, run.run_id.as_str()],
+        |row| row.get(0),
+    )
+}
+
 pub(super) fn requested(send: &Map<String, Value>) -> Result<bool, Refusal> {
     match send.get(FIELD) {
         None => Ok(false),
@@ -24,6 +49,17 @@ pub(super) fn requested(send: &Map<String, Value>) -> Result<bool, Refusal> {
             Some(REFUSE) => Ok(true),
             _ => Err(Refusal::invalid(FIELD)),
         },
+    }
+}
+
+impl RunRecord {
+    /// The detail of the limit the run ended at, when the person had answered no to its card.
+    pub(super) fn declined_cost(&self) -> Option<&Value> {
+        let error = self.error.as_ref()?;
+        let declined = RefuseReason::Declined;
+        (error["provider_code"] == REASON
+            && error["detail"]["limit"]["reason"] == declined.as_str())
+        .then(|| &error["detail"])
     }
 }
 
@@ -110,8 +146,14 @@ impl Runner {
         detail: Option<&SpendLimitReached>,
         origin_causes: &[Value],
     ) -> rusqlite::Result<()> {
-        let mut error = RunError::new("permanent", "the spending limit was reached", REASON);
+        let message = if declined(detail) {
+            "the person didn't allow the cost"
+        } else {
+            "the spending limit was reached"
+        };
+        let mut error = RunError::new("permanent", message, REASON);
         error.detail = detail.map(|detail| json!(detail));
+        error.nothing_ran = nothing_ran(tx, run)?;
         if super::causes::enabled() && !origin_causes.is_empty() {
             error.detail.get_or_insert_with(|| json!({}))["causes"] = json!(origin_causes);
         }
