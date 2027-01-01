@@ -1011,6 +1011,7 @@ impl Driver {
         let retaken =
             Box::pin(self.check_newest_reply(&runner, &client, native, &reference, read_at))
                 .await?;
+        let checked = started.elapsed();
         // The host's kept transcript takes what the pass read, so a step's read of the
         // window needs nothing from the server. After an undo this also drops the removed
         // messages from it, in the same pass that cuts them from the runner's line.
@@ -1019,6 +1020,7 @@ impl Driver {
         #[cfg(test)]
         let part = cost::part("keep: the host's window");
         let rewritten = Box::pin(self.read_rewritten(&client, native, &fresh, ascending)).await;
+        let reread = started.elapsed();
         if seeking || ascending {
             self.host.events_missed(native).await;
         } else if late.is_empty() {
@@ -1239,7 +1241,9 @@ impl Driver {
         };
         tracing::info!(target: "opencode2", session = %native, rows, removed,
             list_ms = ms(std::time::Duration::ZERO, listed),
-            keep_ms = ms(listed, kept),
+            check_ms = ms(listed, checked),
+            reread_ms = ms(checked, reread),
+            keep_ms = ms(reread, kept),
             store_ms = ms(kept, stored_at),
             active_ms = ms(stored_at, started.elapsed()),
             "a pass handed the runner messages");

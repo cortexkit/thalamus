@@ -5,6 +5,7 @@
 //! the harness's own store, through the same reader as `session.read`.
 use super::closed::read::{not_requested, Form, Members, Named, Span as ClosedSpan};
 use super::harness_move::border::Border;
+use super::read::sealed_first::{self, Asked};
 use super::read::{FRAME_HEADER, FRAME_LIMIT};
 use super::store::moved_messages::Beside;
 use super::*;
@@ -20,7 +21,7 @@ use cortexkit_role_llm_runner::{
 const PAGE_LIMIT: usize = 200;
 const HISTORY_RETRIES: usize = 3;
 
-fn history_changing() -> Refusal {
+pub(super) fn history_changing() -> Refusal {
     // llm-runner's TRANSIENT is retryable: the runner could not answer now for a
     // reason that may clear by itself, including a briefly unavailable store.
     Refusal::transient("session history is changing; retry")
@@ -40,7 +41,7 @@ pub(super) fn expired_cursor() -> Refusal {
         None,
     )
 }
-fn unknown_ordinal() -> Refusal {
+pub(super) fn unknown_ordinal() -> Refusal {
     Refusal::new(errors::UNKNOWN_ORDINAL, "no such surviving ordinal", None)
 }
 
@@ -107,6 +108,13 @@ struct Bounds {
     budget: usize,
 }
 
+/// The attempts to read a history that isn't rewritten meanwhile.
+#[derive(Default)]
+pub(super) struct Steady {
+    attempts: usize,
+    version: Option<u64>,
+}
+
 /// One entry read for a page: the entry, its display row when the page is in display
 /// form, and its bytes in the page's form.
 struct Fitted {
@@ -117,6 +125,8 @@ struct Fitted {
 
 struct HistoryRead {
     entry: HistoryEntry,
+    /// The entry as `session.read` has it, without the message, for a reader of its facts.
+    raw: Option<Box<ReadMessage>>,
     row: Option<Result<display::DisplayRow, Refusal>>,
 }
 
@@ -124,6 +134,19 @@ struct HistoryReader<'a> {
     request: &'a HistoryRequest,
     profile: &'a str,
     neutral_roles: bool,
+    /// Only the facts beside each message are wanted, and its display row.
+    facts: bool,
+}
+
+/// A message's display row, and whether display pages leave the message out.
+struct Projected {
+    row: Result<display::DisplayRow, Refusal>,
+    /// An empty reply that ended with an abort. Pages leave it out when a submitted result ended
+    /// the run that way.
+    empty_abort: bool,
+    /// Words that Claude Code may have written itself. Pages leave them out unless a model said
+    /// them.
+    unspoken: bool,
 }
 
 /// Rows projected from the original message, before encoding the intermediate page with
@@ -131,7 +154,7 @@ struct HistoryReader<'a> {
 pub(super) struct DisplayRows<'a> {
     profile: &'a str,
     limits: Option<&'a display::Limits>,
-    projected: BTreeMap<u64, Result<display::DisplayRow, Refusal>>,
+    projected: BTreeMap<u64, Projected>,
 }
 
 impl DisplayRows<'_> {
@@ -144,6 +167,9 @@ impl DisplayRows<'_> {
         message: Value,
         moved: Option<&Beside>,
     ) {
+        let empty_abort = store::entry_codec::pi_delivery::empty_abort(&message);
+        let unspoken = session.harness == super::host::CLAUDE_CODE
+            && store::entry_codec::anthropic::reads_as_unspoken(&message);
         let mut entry = HistoryEntry::new(read.ordinal, read.mid, read.written_at, message);
         entry.run.clone_from(&read.run);
         let row = match moved {
@@ -172,7 +198,12 @@ impl DisplayRows<'_> {
             row.turn_end_word.clone_from(&read.turn_end_word);
             Ok(row)
         });
-        self.projected.insert(read.ordinal, row);
+        let projected = Projected {
+            row,
+            empty_abort,
+            unspoken,
+        };
+        self.projected.insert(read.ordinal, projected);
     }
 }
 
@@ -219,7 +250,7 @@ fn unwritten_history(
 
 impl Runner {
     pub async fn history(&self, binding: &Binding, params: &Value) -> Result<String, Refusal> {
-        let (params, include_sealed) = self.include_sealed(params)?;
+        let (params, asked) = self.sealed_asked(params)?;
         let request: HistoryRequest = decode_strict(
             &params,
             &[
@@ -240,50 +271,96 @@ impl Runner {
         request.mode().map_err(Refusal::invalid)?;
         super::read::check_media_refs(request.media, super::groups_for_harness(binding.harness()))?;
         let reference = binding.session_ref()?;
-        for attempt in 0..=HISTORY_RETRIES {
-            // The lock is held while the session is woken and the page's bounds are read;
-            // the attempt lets it go before it reads any entry.
-            let mut guard = Some(self.lock(&reference).await);
-            let version = self.session(&reference)?.map(|s| s.history_version);
-            let result = self
-                .history_attempt(
-                    &reference,
-                    &request,
-                    include_sealed,
-                    binding.neutral_roles,
-                    &mut guard,
-                )
+        let mut steady = Steady::default();
+        while let Some(mut guard) = self.steady(&reference, &mut steady).await? {
+            let neutral_roles = binding.neutral_roles;
+            let page = self
+                .history_attempt(&reference, &request, asked, neutral_roles, &mut guard)
                 .await;
             drop(guard);
-            if self.session(&reference)?.map(|s| s.history_version) == version {
-                return result;
-            }
-            // Only a rewrite moves ordinals. Appends and notices can progress while a
-            // page is read without restarting the request.
-            if attempt < HISTORY_RETRIES {
-                self.history_read_retries
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if self.was_steady(&reference, &steady)? {
+                return page;
             }
         }
-        self.history_changing_refusals
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Err(history_changing())
+    }
+
+    /// Begin the next attempt to read a history that isn't rewritten meanwhile, or `None` after
+    /// too many. The lock is held while the session is woken and the page's bounds are read; the
+    /// attempt lets it go before it reads any entry.
+    pub(super) async fn steady(
+        &self,
+        reference: &str,
+        steady: &mut Steady,
+    ) -> Result<Option<Option<super::session_lock::SessionGuard>>, Refusal> {
+        use std::sync::atomic::Ordering;
+        if steady.attempts > HISTORY_RETRIES {
+            self.history_changing_refusals
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(None);
+        }
+        if steady.attempts > 0 {
+            self.history_read_retries.fetch_add(1, Ordering::Relaxed);
+        }
+        steady.attempts += 1;
+        let guard = self.lock(reference).await;
+        steady.version = self.session(reference)?.map(|s| s.history_version);
+        Ok(Some(Some(guard)))
+    }
+
+    /// Whether the history is still the one that the attempt began with. Only a rewrite moves
+    /// ordinals. Appends and notices can progress while a page is read without restarting the
+    /// request.
+    pub(super) fn was_steady(&self, reference: &str, steady: &Steady) -> Result<bool, Refusal> {
+        Ok(self.session(reference)?.map(|s| s.history_version) == steady.version)
     }
 
     async fn history_attempt(
         &self,
         reference: &str,
         request: &HistoryRequest,
-        include_sealed: bool,
+        asked: Asked,
         neutral_roles: bool,
         guard: &mut Option<super::session_lock::SessionGuard>,
     ) -> Result<String, Refusal> {
-        let mode = request.mode().map_err(Refusal::invalid)?;
-        // The role gate already admitted this caller for `session.history` (the owner,
-        // a plan-named reader, or the session's compaction provider), as it does for
-        // `session.read`.
+        let Some((session, bounds)) = self.history_line(reference, guard).await? else {
+            let mode = request.mode().map_err(Refusal::invalid)?;
+            let mut page = unwritten_history(mode, self.unwritten_identity(reference))?;
+            sealed_first::say(&mut page, asked.through(None));
+            return Ok(page);
+        };
+        let ends = self.sealed_ends(reference, &session, bounds.0, asked)?;
+        let mut ends = ends.into_iter().peekable();
+        while let Some(border) = ends.next() {
+            let page = self
+                .history_page(
+                    reference,
+                    request,
+                    asked,
+                    neutral_roles,
+                    &session,
+                    bounds,
+                    border,
+                )
+                .await;
+            if !(ends.peek().is_some() && sealed_first::harness_stands_in(reference, &page)) {
+                return page;
+            }
+        }
+        Err(Refusal::transient("history page unavailable"))
+    }
+
+    /// The session as its history is read: with the numbers of the first message that the harness
+    /// has and of the one after the newest. `None` for a session without a record. The role gate
+    /// already admitted this caller (the owner, a plan-named reader, or the session's
+    /// compaction provider), as it does for `session.read`.
+    pub(super) async fn history_line(
+        &self,
+        reference: &str,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+    ) -> Result<Option<(SessionRecord, (u64, u64))>, Refusal> {
         let Some(session) = self.session(reference)? else {
-            return unwritten_history(mode, self.unwritten_identity(reference));
+            return Ok(None);
         };
         let session = self
             .awaken_for_read(reference, guard)
@@ -304,13 +381,33 @@ impl Runner {
         // after the attempt, so the session's lock isn't needed for it: the session's next
         // model request, a send or another read doesn't wait for this page's bodies.
         drop(guard.take());
-        let (first, end) = (catalog.first_ordinal, catalog.end);
+        Ok(Some((session, (catalog.first_ordinal, catalog.end))))
+    }
+
+    /// The page of a history whose messages up to `border` are answered from sealed files, and
+    /// whose other messages, from `first` up to but not including `end`, the harness has.
+    #[allow(clippy::too_many_arguments)]
+    async fn history_page(
+        &self,
+        reference: &str,
+        request: &HistoryRequest,
+        asked: Asked,
+        neutral_roles: bool,
+        session: &SessionRecord,
+        (first, end): (u64, u64),
+        border: Option<Border>,
+    ) -> Result<String, Refusal> {
+        let sealed_through = asked.through(border.as_ref());
+        // The harness can have sealed messages, too.
+        let first = border
+            .as_ref()
+            .map_or(first, |border| first.max(border.ordinal + 1));
         let limit = request.limit.unwrap_or(50).clamp(1, PAGE_LIMIT as u64);
         let cap = request
             .max_bytes
             .unwrap_or(MAX_BYTES_DEFAULT)
             .min(MAX_BYTES_MAXIMUM) as usize;
-        let border = self.border_of(reference, first)?;
+        let mode = request.mode().map_err(Refusal::invalid)?;
         // An ordinal this runner assigned and still holds.
         let held = |ordinal: u64| ordinal >= first && ordinal < end;
         // A closed message, or the place right after the newest one.
@@ -328,9 +425,7 @@ impl Runner {
                 // version without the entry, and an empty page would wrongly answer it.
                 let sealed = cursor.anchor.digest == SEALED;
                 let holds = if sealed {
-                    border.as_ref().is_some_and(|border| {
-                        border.ordinal == cursor.anchor.ordinal && border.mid == cursor.anchor.mid
-                    })
+                    self.sealed_anchor_holds(reference, session, border.as_ref(), &cursor.anchor)?
                 } else {
                     self.store.snapshot(reference, |tx| {
                         tx.entry_identity(&session.lineage, cursor.anchor.ordinal)
@@ -407,18 +502,19 @@ impl Runner {
                 _ => None,
             };
             if let Some(span) = span {
-                if !include_sealed {
+                if !asked.include {
                     return Err(not_requested(border));
                 }
                 return self
                     .closed_history_page(
                         reference,
-                        &session,
+                        session,
                         border,
                         span,
                         end,
                         (limit as usize, cap),
                         request,
+                        sealed_through,
                     )
                     .await;
             }
@@ -458,7 +554,7 @@ impl Runner {
             }
             .encode()
         };
-        let codec = store::entry_codec::for_session(&session)
+        let codec = store::entry_codec::for_session(session)
             .map_err(|_| Refusal::transient("this session's harness has no history projection"))?;
         let profile = codec.profile();
         let display = request.form() == HistoryForm::Display;
@@ -467,16 +563,19 @@ impl Runner {
         let encode = |page: &HistoryPage,
                       rows: &std::collections::HashMap<u64, display::DisplayRow>|
          -> Result<String, Refusal> {
-            if !display {
-                return serde_json::to_string(page)
-                    .map_err(|_| Refusal::transient("history page unavailable"));
-            }
-            let display = DisplayPage::from_history(page, |entry| {
-                rows.get(&entry.ordinal).cloned().ok_or(())
-            })
-            .map_err(|_| Refusal::transient("host display projection unavailable"))?;
-            serde_json::to_string(&display)
-                .map_err(|_| Refusal::transient("display page unavailable"))
+            let mut encoded = if display {
+                let display = DisplayPage::from_history(page, |entry| {
+                    rows.get(&entry.ordinal).cloned().ok_or(())
+                })
+                .map_err(|_| Refusal::transient("host display projection unavailable"))?;
+                serde_json::to_string(&display)
+                    .map_err(|_| Refusal::transient("display page unavailable"))?
+            } else {
+                serde_json::to_string(page)
+                    .map_err(|_| Refusal::transient("history page unavailable"))?
+            };
+            sealed_first::say(&mut encoded, sealed_through);
+            Ok(encoded)
         };
         let new_page =
             || HistoryPage::new(session.history_version, session.incarnation(), Vec::new());
@@ -488,7 +587,7 @@ impl Runner {
         let fitted = self
             .history_range(
                 reference,
-                &session,
+                session,
                 Bounds {
                     from,
                     to,
@@ -499,6 +598,7 @@ impl Runner {
                     request,
                     profile,
                     neutral_roles: neutral_roles && !display,
+                    facts: false,
                 },
             )
             .await?;
@@ -521,7 +621,7 @@ impl Runner {
                     border.is_some().then_some(from)
                 };
                 let anchor = match beside {
-                    Some(beside) => self.anchor_at(reference, &session, beside)?,
+                    Some(beside) => self.anchor_at(reference, session, beside)?,
                     None => None,
                 };
                 // With nothing after the border yet, the border itself is the anchor.
@@ -535,7 +635,7 @@ impl Runner {
                     page.older = Some(cursor(false, from, anchor));
                 }
             } else if to < end {
-                if let Some(anchor) = self.anchor_at(reference, &session, to)? {
+                if let Some(anchor) = self.anchor_at(reference, session, to)? {
                     page.newer = Some(cursor(true, to, anchor));
                 }
             }
@@ -543,11 +643,11 @@ impl Runner {
             // with messages beyond them: the reader goes on past those.
             if from < to {
                 if forward && to < end {
-                    if let Some(anchor) = self.anchor_at(reference, &session, to)? {
+                    if let Some(anchor) = self.anchor_at(reference, session, to)? {
                         page.newer = Some(cursor(true, to, anchor));
                     }
                 } else if !forward && (from > first || border.is_some()) {
-                    if let Some(anchor) = self.anchor_at(reference, &session, from)? {
+                    if let Some(anchor) = self.anchor_at(reference, session, from)? {
                         page.older = Some(cursor(false, from, anchor));
                     }
                 }
@@ -620,6 +720,31 @@ impl Runner {
         }
     }
 
+    /// Whether a cursor beside sealed messages still holds: its message is still sealed in the
+    /// chat. The chat can have sealed more since, which moved `border`.
+    fn sealed_anchor_holds(
+        &self,
+        reference: &str,
+        session: &SessionRecord,
+        border: Option<&Border>,
+        anchor: &Anchor,
+    ) -> Result<bool, Refusal> {
+        let Some(border) = border.filter(|border| anchor.ordinal <= border.ordinal) else {
+            return Ok(false);
+        };
+        if anchor.ordinal == border.ordinal {
+            return Ok(anchor.mid == border.mid);
+        }
+        let held = self.store.snapshot(reference, |tx| {
+            let left_behind = tx.border()?.map(|border| (border.ordinal, border.mid));
+            let here = tx.entry_identity(&session.lineage, anchor.ordinal)?;
+            let here = here.map(|(mid, _)| (anchor.ordinal, mid));
+            Ok([left_behind, here])
+        })?;
+        let wanted = (anchor.ordinal, anchor.mid.clone());
+        Ok(held.contains(&Some(wanted)))
+    }
+
     /// A page of closed rows, with cursors that also lead across the border. `end` is the number
     /// after the session's newest message.
     #[allow(clippy::too_many_arguments)]
@@ -628,10 +753,11 @@ impl Runner {
         reference: &str,
         session: &SessionRecord,
         border: &Border,
-        span: ClosedSpan,
+        span: ClosedSpan<'_>,
         end: u64,
         bounds: (usize, usize),
         request: &HistoryRequest,
+        sealed_through: Option<u64>,
     ) -> Result<String, Refusal> {
         let cursor = |forward: bool, at: u64| {
             HistoryCursor {
@@ -663,6 +789,7 @@ impl Runner {
                 if page.next < end {
                     answer["newer"] = json!(cursor(true, page.next));
                 }
+                sealed_first::say_in(answer, sealed_through);
                 Ok(())
             },
         )
@@ -1087,7 +1214,7 @@ impl Runner {
                 .history_run(reference, session, start..stop, forward, reader)
                 .await?;
             let mut run = Vec::with_capacity(read.len());
-            for HistoryRead { entry, row } in read {
+            for HistoryRead { entry, row, .. } in read {
                 let row = row.transpose()?;
                 let bytes = match &row {
                     Some(row) => serde_json::to_string(&display::DisplayEntry::from_history(
@@ -1122,6 +1249,61 @@ impl Runner {
             }
         }
         Ok(taken)
+    }
+
+    /// The messages `ordinals` that display pages show, oldest first: each with its display row, and
+    /// as `session.read` has it, but without the message itself.
+    pub(super) async fn display_range(
+        &self,
+        reference: &str,
+        session: &SessionRecord,
+        ordinals: std::ops::Range<u64>,
+    ) -> Result<Vec<(display::DisplayEntry, ReadMessage)>, Refusal> {
+        let codec = store::entry_codec::for_session(session)
+            .map_err(|_| Refusal::transient("this session's harness has no history projection"))?;
+        let request = HistoryRequest::default().with_form(HistoryForm::Display);
+        let reader = HistoryReader {
+            request: &request,
+            profile: codec.profile(),
+            neutral_roles: false,
+            facts: true,
+        };
+        let (read, blocked) = self
+            .history_run(reference, session, ordinals, true, &reader)
+            .await?;
+        if let Some(refusal) = blocked {
+            return Err(refusal);
+        }
+        let mut shown = Vec::with_capacity(read.len());
+        for HistoryRead { entry, raw, row } in read {
+            if let (Some(row), Some(raw)) = (row, raw) {
+                shown.push((display::DisplayEntry::from_history(&entry, row?), *raw));
+            }
+        }
+        Ok(shown)
+    }
+
+    /// Whether display pages leave out message `mid` of run `run`.
+    fn unshown(
+        &self,
+        reference: &str,
+        mid: &str,
+        run: Option<&str>,
+        projected: &Projected,
+    ) -> Result<bool, Refusal> {
+        // A model can say the same words. Only Claude Code's own rows name no real model.
+        if projected.unspoken && self.claude_display_facts(reference, mid)?.model == "<synthetic>" {
+            return Ok(true);
+        }
+        let Some(run) = run.filter(|_| projected.empty_abort) else {
+            return Ok(false);
+        };
+        Ok(self.store.snapshot(reference, |tx| {
+            Ok(tx.run_state::<super::RunRecord>(run)?.is_some_and(|run| {
+                let mut submits = run.accepted_submits.iter();
+                submits.any(|submit| submit.omit_abort.as_deref() == Some(mid))
+            }))
+        })?)
     }
 
     /// The entries with ordinals in `ordinals` as `session.read` serves them, each with
@@ -1176,6 +1358,8 @@ impl Runner {
                         senders: super::declares_group(&session.harness, groups::MESSAGE_SENDERS),
                         marks: super::declares_group(&session.harness, groups::MESSAGE_MARKS),
                         display_rows: display,
+                        display_facts: reader.facts,
+                        without_body: reader.facts,
                         turn_end_word: display && self.serves_turn_end_stamps(),
                         ..super::read::ReadOptions::default()
                     },
@@ -1211,49 +1395,32 @@ impl Runner {
                 break;
             }
             for message in messages {
-                let submit_abort =
-                    display && store::entry_codec::pi_delivery::empty_abort(&message["message"]);
-                let unspoken = display
-                    && session.harness == super::host::CLAUDE_CODE
-                    && store::entry_codec::anthropic::reads_as_unspoken(&message["message"]);
                 let message: ReadMessage = serde_json::from_value(message)
                     .map_err(|_| Refusal::transient("history entry unavailable"))?;
                 if message.ordinal >= to {
                     return Ok((out, blocked));
                 }
                 next = message.ordinal + 1;
-                // A model can say the same words. Only Claude Code's own rows name no real model.
-                if unspoken
-                    && self.claude_display_facts(reference, &message.mid)?.model == "<synthetic>"
-                {
-                    continue;
-                }
-                if submit_abort {
-                    if let Some(run) = &message.run {
-                        if self.store.snapshot(reference, |tx| {
-                            Ok(tx
-                                .run_state::<super::RunRecord>(&run.run_id)?
-                                .is_some_and(|run| {
-                                    run.accepted_submits.iter().any(|submit| {
-                                        submit.omit_abort.as_deref() == Some(&message.mid)
-                                    })
-                                }))
-                        })? {
-                            continue;
-                        }
+                let projected = rows
+                    .as_mut()
+                    .and_then(|rows| rows.projected.remove(&message.ordinal));
+                if let Some(projected) = &projected {
+                    let run = message.run.as_ref().map(|run| run.run_id.as_str());
+                    if self.unshown(reference, &message.mid, run, projected)? {
+                        continue;
                     }
                 }
+                let raw = reader.facts.then(|| Box::new(message.clone()));
                 let entry = HistoryEntry::from_read(message)
                     .ok_or_else(|| Refusal::transient("history entry has no creation time"))?;
                 // Only surface a projection error for a row the history run keeps.
-                let row = rows.as_mut().map(|rows| {
-                    rows.projected.remove(&entry.ordinal).unwrap_or_else(|| {
-                        Err(Refusal::transient("host display projection unavailable"))
-                    })
+                let row = display.then(|| match projected {
+                    Some(projected) => projected.row,
+                    None => Err(Refusal::transient("host display projection unavailable")),
                 });
                 #[cfg(any(test, feature = "test-seams"))]
                 PROBE.with(|probe| probe.borrow_mut().entries += 1);
-                out.push(HistoryRead { entry, row });
+                out.push(HistoryRead { entry, raw, row });
             }
         }
         Ok((out, blocked))
