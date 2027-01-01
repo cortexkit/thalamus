@@ -242,7 +242,10 @@ impl Rig {
     }
 
     /// A rig whose sessions' compaction provider is the scripted `mc`.
-    async fn start_with(label: &str, mc: Option<Arc<super::test_providers::Mc>>) -> Self {
+    pub(crate) async fn start_with(
+        label: &str,
+        mc: Option<Arc<super::test_providers::Mc>>,
+    ) -> Self {
         Self::start_hosting(label, mc, Default::default()).await
     }
 

@@ -3,7 +3,7 @@ use crate::runner::{
     self,
     store::{
         entries::{EntryInput, SourceCheckpoint},
-        harness_content::ContentLocator,
+        harness_content::{entry_digest, served_message, ContentLocator},
     },
 };
 
@@ -63,24 +63,28 @@ async fn parked_reply_method_source(
                 &json!({"run_id":run,"lineage":session.lineage,"send_id":"historical",
             "state":"completed","reply_method":"say"}),
             )?;
+            let profile = crate::compaction::ANTHROPIC_SERIALIZER_PROFILE;
             for (mid, role) in [
                 (user, "user"),
                 (stamped, "assistant"),
                 (result, "user"),
                 (unstamped, "assistant"),
             ] {
+                let message = &rows[mid]["message"];
+                let body = served_message(profile, session.replies().newest(), message).unwrap();
+                let digest = entry_digest(&body);
                 tx.append_entries_as(
-                    crate::compaction::ANTHROPIC_SERIALIZER_PROFILE,
+                    profile,
                     &session.lineage,
                     &[EntryInput {
                         mid,
-                        raw: &rows[mid].to_string(),
+                        raw: &body.to_string(),
                         written_at: 1,
                         role,
                         parent_mid: None,
                         origin: "host",
-                        host_semantic_digest: "",
-                        entry_digest: "",
+                        host_semantic_digest: &digest,
+                        entry_digest: &digest,
                         run_id: (mid != unstamped).then_some(run),
                         delivered_as: None,
                         anchor_mid: None,
@@ -102,7 +106,8 @@ async fn parked_reply_method_source(
 async fn real_reply_method_move_to_opencode() {
     use crate::runner::tests_opencode2_real::{model, Rig};
 
-    let rig = Rig::start("reply-method-move").await;
+    // The move asks for the chat's summaries, which a module without Magic Context can't answer.
+    let rig = Rig::start_with("reply-method-move", Some(Default::default())).await;
     let (_source, owner, mut request, mids) = parked_reply_method_source(Some(&rig.runner)).await;
     let [user, stamped, result, unstamped] = mids.each_ref().map(String::as_str);
     request.model = serde_json::from_value(model()).unwrap();

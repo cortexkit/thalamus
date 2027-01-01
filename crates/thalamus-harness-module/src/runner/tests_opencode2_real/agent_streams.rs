@@ -526,7 +526,8 @@ async fn opencode_move_with_backup(
     if named {
         // The module starts again while the chat is away. That start passes over the closed
         // copy, so OpenCode's host learns of the chat only when it returns.
-        source.restart().await;
+        // Apart from the scenario, whose stack frame is large already.
+        Box::pin(source.restart()).await;
         source_host = source.running.host().clone();
         takes_back(&source);
     }
