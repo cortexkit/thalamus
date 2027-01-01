@@ -9,6 +9,7 @@ use cortexkit_role_llm_runner::subscribe::{kinds, SubscribeFrom};
 use std::collections::HashMap;
 
 pub(super) mod call_times;
+mod in_flight;
 #[cfg(test)]
 mod lanes_tests;
 mod ordered;
@@ -402,6 +403,10 @@ impl Runner {
             Some((_, mid)) => self.stored_block_snapshot(&session_ref, mid)?,
             None => Vec::new(),
         };
+        let stored_words = match flight.as_ref().filter(|_| words && !block_order) {
+            Some((_, mid)) => self.stored_words(&session_ref, mid)?,
+            None => Vec::new(),
+        };
         let pending_attach = if block_order {
             self.store.snapshot(&session_ref, |tx| {
                 let mut stored = std::collections::BTreeSet::new();
@@ -485,6 +490,8 @@ impl Runner {
         if words && step.is_some() && attach.is_empty() {
             attach.push(json!({"type":"display_reset"}));
         }
+        // Words of the next reply can be there already. They follow the stored one's.
+        attach.splice(attach.len().min(1)..attach.len().min(1), stored_words);
         // Later than the end of any run that the replayed controls hold.
         let attach_order = state.next_order();
         let attach_through = last.clone().filter(|_| block_order && !attach.is_empty());
@@ -1136,14 +1143,17 @@ impl Runner {
             displays.extend(
                 std::mem::take(&mut subscription.attach)
                     .into_iter()
-                    .filter(|event| {
-                        subscription.block_order || event["mid"].as_str().is_none_or(active)
-                    })
-                    .map(|event| {
-                        (
-                            subscription.attach_order,
-                            json!({"kind":"display","event":event}),
-                        )
+                    .filter_map(|mut event| {
+                        let stored = in_flight::was_stored(&mut event);
+                        let shown = stored
+                            || subscription.block_order
+                            || event["mid"].as_str().is_none_or(active);
+                        shown.then(|| {
+                            (
+                                subscription.attach_order,
+                                json!({"kind":"display","event":event}),
+                            )
+                        })
                     }),
             );
             while let Some(words) = &mut subscription.display {
