@@ -12,7 +12,8 @@
 //! - `package.jsonl`: the package. It gets its name last, so a folder with this file holds a
 //!   whole package.
 //! - `media.jsonl`: one line per media reference the package uses. Only these are served.
-//! - `media/<sha256>`: the bytes, each content once, also when several messages show it.
+//! - `media/<sha256>`: the bytes, each content once, also when several messages show it. An empty
+//!   `media/<sha256>.gone` instead says that nobody has them any more.
 //!
 //! What can't be expressed refuses the whole package and names the message. Nothing is left
 //! out silently, except what [`entry`] lists.
@@ -24,6 +25,7 @@ mod signatures;
 #[cfg(test)]
 mod tests;
 
+pub(super) use pages::media_gone;
 #[cfg(test)]
 use pages::Page;
 pub use pages::{media_page, medium, page, remove, PAGE_MAX};
@@ -532,10 +534,18 @@ impl Media {
                 if !std::mem::replace(&mut self.made, true) {
                     private_fs::create_dir(&self.folder).map_err(unavailable)?;
                 }
+                let gone = medium.bytes.is_gone();
+                let name = if gone {
+                    pages::gone(&sha256)
+                } else {
+                    sha256.clone()
+                };
                 let mut file =
-                    private_fs::create_file(&self.folder.join(&sha256)).map_err(unavailable)?;
-                let content = medium.bytes.read().map_err(unavailable)?;
-                file.write_all(&content).map_err(unavailable)?;
+                    private_fs::create_file(&self.folder.join(name)).map_err(unavailable)?;
+                if !gone {
+                    let content = medium.bytes.read().map_err(unavailable)?;
+                    file.write_all(&content).map_err(unavailable)?;
+                }
                 file.sync_all().map_err(unavailable)?;
             }
             types.push(medium.mime.clone());

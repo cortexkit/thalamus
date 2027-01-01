@@ -2,6 +2,7 @@ use super::{decode, encode, params, OptionalExtension, Tx};
 use crate::runner::step_events::{step_key, RecordedStep};
 use cortexkit_role_llm_runner::run::StepUsage;
 use serde::{Deserialize, Serialize};
+use thalamus_harness::ledger::RunModel;
 
 #[derive(Deserialize, Serialize)]
 struct StoredUsage {
@@ -41,6 +42,20 @@ pub struct HeldStepUsage {
     pub provider: String,
     pub model: String,
     pub usage: StepUsage,
+}
+
+impl HeldStepUsage {
+    /// `tokens` of uncached input for `model`, and no output.
+    pub fn of_input(model: &RunModel, tokens: u64) -> Self {
+        let mut usage = StepUsage::unreported();
+        usage.input_tokens = Some(tokens);
+        usage.output_tokens = Some(0);
+        Self {
+            provider: model.provider.clone(),
+            model: model.model.clone(),
+            usage,
+        }
+    }
 }
 
 impl Tx<'_> {

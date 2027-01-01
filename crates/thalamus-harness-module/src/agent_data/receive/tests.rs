@@ -152,12 +152,7 @@ impl Fixture {
     ) -> Self {
         let local = crate::runner::stand_in::fixture();
         let reference = crate::move_sessions::session_ref(crate::MODULE_ID, "opencode2", name);
-        let mut source_db = Connection::open_in_memory().unwrap();
-        for (_, chain) in crate::store_schema::CHAINS {
-            for migration in chain {
-                source_db.execute_batch(migration.statements).unwrap();
-            }
-        }
+        let mut source_db = crate::store_schema::in_memory(|_| true);
         let source = source_db.transaction().unwrap();
         let session = json!({"harness":"opencode2", "session":name,"lineage":"line","lineage_no":1,"last_activity":100});
         source

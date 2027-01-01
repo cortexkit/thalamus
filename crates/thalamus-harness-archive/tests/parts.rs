@@ -169,6 +169,7 @@ fn model() -> ModelHandle {
 
 fn record_facts(ordinal: u64, tag_base: u64, run: &str) -> Record {
     Record::EntryFacts(Arc::new(EntryFacts {
+        reply_cleaning: None,
         ordinal,
         written_at_ms: Some(1_000 + ordinal),
         tag_base,
@@ -212,6 +213,8 @@ fn content(value: serde_json::Value) -> ContentBlock {
 
 fn run_start(run_id: String, send_id: Option<String>, seeded: Option<bool>) -> RunStart {
     RunStart {
+        model_follow: None,
+        refuse_spend_limit: None,
         named_speaker: None,
         kept_notice: None,
         run_id,
@@ -304,6 +307,7 @@ async fn run(session: &mut Session<LocalBackend>, n: u64) {
         .unwrap();
     let step = |step_id| {
         Record::StepStart(StepStart {
+            answer_check: None,
             run_id: run.clone(),
             step_id,
             mid: None,
@@ -489,7 +493,7 @@ async fn session_after(home: &Path, came_along: &[ClosedMessage], runs: u64) -> 
         start.compaction_plan_version = Some(PLAN_VERSION);
         let mut records = vec![Record::RunStart(Box::new(start))];
         for row in rows {
-            row.into_records("moved", &mut records, &mut Vec::new())
+            row.into_records("moved", &mut records, &mut Default::default())
                 .unwrap();
         }
         records.push(run_end("moved".into()));

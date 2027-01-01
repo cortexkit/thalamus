@@ -458,16 +458,15 @@ async fn harness_move_leaves_nothing_staged_when_the_numbering_differs() {
         .snapshot(&rig.key, |tx| Head::read(tx, direction))
         .unwrap()
         .unwrap();
-    let request = Translate {
+    let request = MoveFixture {
         session_ref: rig.key.clone(),
         to: HARNESS.into(),
         model: target_model(),
         session_name: Some("moved-chat".into()),
         through_mid: None,
-        dry_run: false,
         border: Some(border.clone()),
     };
-    let (_, intent, _, _) = rig.runner.freeze_translation(direction, &request).unwrap();
+    let (_, intent, _, _) = record_sealed(&rig.runner, direction, &request).unwrap();
     let files = Files::new(&root, &intent, hosts());
     std::fs::write(root.join(".test-swap-staged-messages"), "").unwrap();
     let refusal = rig
@@ -487,6 +486,12 @@ async fn harness_move_leaves_nothing_staged_when_the_numbering_differs() {
     assert!(!files.staged_file.exists());
     assert!(!files.staged_list.exists());
     assert!(!files.spool.exists());
+    rig.runner
+        .abort_translation(Abort {
+            session_ref: rig.key.clone(),
+        })
+        .await
+        .unwrap();
     assert_eq!(move_rows(&rig), 0);
 }
 

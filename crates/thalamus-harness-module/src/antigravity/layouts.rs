@@ -149,7 +149,7 @@ impl Layouts {
 }
 
 /// The layout that `bytes`, a saved file, hold for executable `sha256`, if they are intact.
-fn checked(bytes: &[u8], sha256: &str) -> Option<Decoder> {
+pub(super) fn checked(bytes: &[u8], sha256: &str) -> Option<Decoder> {
     let saved: Saved = serde_json::from_slice(bytes).ok()?;
     if saved.format != FORMAT || saved.checksum != checksum(&saved.layout) {
         return None;

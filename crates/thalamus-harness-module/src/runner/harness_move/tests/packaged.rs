@@ -470,6 +470,37 @@ async fn pictures_leave_antigravity_with_the_chat_and_outlast_its_files() {
     }
 }
 
+/// A chat can change its program although nobody has the picture of an older message any more. The
+/// message names it as before, and whoever asks for its bytes is told that there are none.
+#[tokio::test]
+async fn a_chat_leaves_with_an_older_picture_that_is_gone() {
+    let (system, tools) = surface();
+    for shape in [Shape::Opencode2, Shape::ClaudeCode, Shape::Pi] {
+        let to = shape.harness();
+        let (mut world, mut first) = leaving(ANTIGRAVITY, pictured(), 13).await;
+        first.host.rows.lock().unwrap()[2]
+            .as_object_mut()
+            .unwrap()
+            .remove("pictures");
+        let moved = move_chat(&mut world, &mut first, "one", to).await;
+        let border = border_of(&moved.frozen);
+        let mut second = chat_at(&world, &first, shape, &moved.intent, &moved.view);
+        second.step(&system, &tools).await;
+        let owner = owner_of(&second);
+        let read = closed_messages(&second.runner, &owner, border).await;
+        let sha256 = cortexkit_role_llm_runner::content_digest::sha256_hex(
+            &bytes_of(&json!({ "data": RED })).unwrap(),
+        );
+        let closed = json!(read).to_string();
+        assert!(closed.contains(&sha256[..12]), "{to}: {closed}");
+        let params = json!({"sha256": sha256, "offset": 0, "length": 1_000});
+        let refused = dispatch(&second.runner, &owner, "session.media_read", params)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, "unknown_media", "{to}");
+    }
+}
+
 /// A chat on `harness` that holds `rows`, under a view that covers all but the newest `kept`.
 pub(super) async fn leaving(harness: &'static str, rows: Vec<Value>, kept: usize) -> (World, Rig) {
     crate::runner_assembly::use_for_stand_in();
@@ -980,31 +1011,18 @@ async fn an_import_refuses_a_package_that_changed_since_its_export() {
 
 /// A move from one of these harnesses needs a package and a request that can name sealed history.
 #[tokio::test]
-async fn the_older_calls_still_refuse_these_sources() {
+async fn both_packaged_sources_refuse_a_freeze_without_sealed_history() {
     for from in [ANTIGRAVITY, PI] {
         let (_world, rig) = sample(from).await;
         let owner = owner_of(&rig);
         let old = call(&rig.runner, &owner, FREEZE, json!({}))
             .await
             .unwrap_err();
-        assert_eq!(old.code, "harness_move_not_supported", "{from}");
+        assert_eq!(old.code, "sealed_history_required", "{from}");
         let plain = json!({"move_id":"one","request_key":"plain"});
         let plain = call(&rig.runner, &owner, FREEZE, plain).await.unwrap_err();
-        assert_eq!(plain.code, "harness_move_unsupported", "{from}");
+        assert_eq!(plain.code, "sealed_history_required", "{from}");
         rig.runner.check_move_intake(&rig.key).unwrap();
-        for to in [OPENCODE2, CLAUDE_CODE] {
-            let translate = Translate {
-                session_ref: rig.key.clone(),
-                to: to.into(),
-                model: serde_json::from_value(model(to)).unwrap(),
-                session_name: (to == CLAUDE_CODE).then(|| "chat".into()),
-                through_mid: mids(&rig).pop(),
-                dry_run: false,
-                border: None,
-            };
-            let refused = rig.runner.translate(translate).await.unwrap_err();
-            assert_eq!(refused.code, "harness_move_not_supported", "{from} to {to}");
-        }
     }
 }
 

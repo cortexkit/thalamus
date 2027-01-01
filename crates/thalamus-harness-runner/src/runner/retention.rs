@@ -17,7 +17,7 @@ use store::tool_call_records::AwaitedCall;
 pub mod apply;
 mod identity;
 #[cfg(test)]
-mod release_expect_tests;
+pub(super) mod release_expect_tests;
 
 const MAX_DAYS: u32 = 365;
 const UNRELEASED_HOLD_MS: u64 = 300_000;
@@ -793,7 +793,12 @@ impl Runner {
             self.session_io(
                 session_ref,
                 guard,
-                crate::head_tools::withdraw_retiring_calls(self, session, &calls),
+                crate::head_tools::withdraw_retiring_calls(
+                    self,
+                    session,
+                    &calls,
+                    crate::native_tools::Stop::Other,
+                ),
             )
             .await?;
         }
@@ -861,8 +866,15 @@ impl Runner {
                     let mut releases = 0;
                     let mut retire = || {
                         tx.retire_late_results(calls, now)?;
-                        releases =
-                            retire_lifetime(tx, session, expired_at, reason, now, retirement)?;
+                        releases = retire_lifetime(
+                            tx,
+                            session,
+                            expired_at,
+                            reason,
+                            now,
+                            retirement,
+                            harness_release,
+                        )?;
                         Ok(())
                     };
                     if closed {
@@ -1223,6 +1235,7 @@ pub(crate) fn retire_lifetime(
     reason: &str,
     now: u64,
     retirement: Option<&crate::routing::account_release::Retirement>,
+    chat_continues_under_another_session: bool,
 ) -> rusqlite::Result<usize> {
     let owes_discard = crate::agent_streams::ends_with_its_session(session)
         && !lives_elsewhere(tx.tx, tx.session_ref)?;
@@ -1288,7 +1301,17 @@ pub(crate) fn retire_lifetime(
     if owes_discard {
         // What this store knows isn't enough to say that the chat is here: it can be an older
         // copy, from before the chat went to another computer.
-        crate::agent_streams::discard::owe(tx.tx, tx.session_ref, false, now)?;
+        if chat_continues_under_another_session && !session.release_kept_history {
+            // Removing an old harness's stream doesn't delete the continuing chat.
+            crate::agent_streams::discard::owe(tx.tx, tx.session_ref, false, now)?;
+        } else {
+            crate::agent_streams::discard::owe_chat(
+                tx.tx,
+                tx.session_ref,
+                &session.incarnation(),
+                now,
+            )?;
+        }
     }
     Ok(releases)
 }
@@ -1387,7 +1410,15 @@ fn replay_removal_with_scope(
         if closed || harness_release {
             session.released = Some(Released::new(expired_at, expired_at));
         }
-        retire_lifetime(&mut handle, &mut session, expired_at, reason, at_ms, None)?;
+        retire_lifetime(
+            &mut handle,
+            &mut session,
+            expired_at,
+            reason,
+            at_ms,
+            None,
+            harness_release,
+        )?;
         if session.lineage != *lineage {
             handle.tombstone(lineage, expired_at)?;
         }

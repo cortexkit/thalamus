@@ -40,6 +40,9 @@ pub struct PersonalChat<'a> {
     pub scope: SessionScope,
     pub plan: Value,
     pub provider_order: &'a [String],
+    /// Whether the app was started since it had the chat open. Then it takes up the tools anew,
+    /// so what a part changed since can take effect here, too.
+    pub renew: bool,
 }
 
 pub struct PersonalAdmission {
@@ -88,14 +91,7 @@ impl Runner {
         plan["system_text_items"] = json!([]);
         let bind = personal_bind(harness, &scope.scope_ref, &scope.scope_ref);
         catalogs
-            .fill_for(
-                &plan,
-                providers,
-                provider,
-                &bind,
-                scope,
-                std::time::Duration::from_secs(4),
-            )
+            .fill(&plan, providers, provider, &bind, scope, true)
             .await;
         let missing = catalogs.left_out().into_iter().map(str::to_owned).collect();
         let frozen = catalogs.freeze(&mut plan, providers);
@@ -215,10 +211,18 @@ impl Runner {
         let fetched = if let Some(provider) = self
             .plans
             .as_ref()
-            .filter(|_| first || !catalogs.complete())
+            .filter(|_| first || chat.renew || !catalogs.complete())
         {
+            let known = !chat.renew;
             catalogs
-                .fill(&plan, chat.provider_order, provider, &bind, &chat.scope)
+                .fill(
+                    &plan,
+                    chat.provider_order,
+                    provider,
+                    &bind,
+                    &chat.scope,
+                    known,
+                )
                 .await
         } else {
             false
@@ -481,6 +485,7 @@ impl Runner {
             retention: None,
             retention_policy: None,
             released: None,
+            release_kept_history: false,
             hold: None,
             last_activity: self.now(),
             launches: 0,
@@ -509,6 +514,7 @@ impl Runner {
             serves_server_fallback: false,
             changed_messages: false,
             signs_after: Some(0),
+            own_signs: false,
             billing_owner: None,
             billing_owner_changed: false,
         }
