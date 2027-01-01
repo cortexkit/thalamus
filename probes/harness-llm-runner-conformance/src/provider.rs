@@ -72,11 +72,17 @@ pub const MCP_RESULT: &str = "conformance_mcp_result";
 const CATALOG_UPDATE_CORR: u64 = 1 << 32;
 const SCOPE_SYNC_CORR: u64 = 1 << 24;
 
-fn scope_sync(scope: &Value, carriers: &Value) -> Value {
+/// The scope under which the rig asks whether the host is back after a start. It never changes, so
+/// asking leaves no trace in the cases' own scope.
+const HOST_BACK_SCOPE: &str = "host-back";
+
+fn scope_sync(scope: &Value, carriers: &Value, workdir: &str) -> Value {
     let mut entry = scope.clone();
     entry["ref"] = json!("conformance");
     entry["carriers"] = carriers.clone();
-    json!({"op":"scope.sync","generation":entry["scope_epoch"],"scopes":[entry]})
+    let host_back = json!({"ref":HOST_BACK_SCOPE,"scope_epoch":1,"kind":"head","workdir":workdir,
+        "carriers":carriers});
+    json!({"op":"scope.sync","generation":entry["scope_epoch"],"scopes":[entry,host_back]})
 }
 
 fn read_scope_fixture(path: &std::path::Path) -> Option<Value> {
@@ -88,6 +94,7 @@ async fn follow_scope_fixture(
     flags: Flags,
     path: PathBuf,
     carriers: Value,
+    workdir: String,
     mut sent: u64,
 ) {
     let mut tick = tokio::time::interval(Duration::from_millis(25));
@@ -105,7 +112,9 @@ async fn follow_scope_fixture(
             0,
             0,
             SCOPE_SYNC_CORR + epoch,
-            scope_sync(&scope, &carriers).to_string().into_bytes(),
+            scope_sync(&scope, &carriers, &workdir)
+                .to_string()
+                .into_bytes(),
         )
         .expect("scope fixture can be sent in one frame");
         if write_frame(&mut *writer.lock().await, &frame)
@@ -457,10 +466,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let scope_fixture = std::env::var_os("CONFORMANCE_SCOPE_FIXTURE").map(PathBuf::from);
     let mut initial_epoch = 1;
     let mut carriers = json!([]);
+    let mut workdir = String::new();
     if owner {
         // Under protocol 0.34 a route bind carries no project, and the runner takes a
         // new session's folder only from its scope, so the owner's scope names it.
-        let workdir = std::env::var("CONFORMANCE_WORKDIR")?;
+        workdir = std::env::var("CONFORMANCE_WORKDIR")?;
         // The harness may open to any module: the kit makes up the names of its scripted
         // step-transform providers while a case runs (`tests/support/step_hooks.rs`).
         let mut modules =
@@ -483,7 +493,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         initial_epoch = scope["scope_epoch"]
             .as_u64()
             .ok_or("missing fixture epoch")?;
-        let sync = scope_sync(&scope, &carriers);
+        let sync = scope_sync(&scope, &carriers, &workdir);
         write_frame(
             &mut stream,
             &Frame::build(
@@ -516,6 +526,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             flags,
             path,
             carriers,
+            workdir,
             initial_epoch,
         ));
     }

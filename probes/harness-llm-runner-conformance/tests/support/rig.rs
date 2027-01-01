@@ -1441,7 +1441,8 @@ impl Subject {
             return Ok(());
         }
         // Only a running server answers this, and it leaves no session behind. The scope is one of
-        // its own: a case counts on finding the epoch of the cases' scope as it left it.
+        // its own (`HOST_BACK_SCOPE` in `src/provider.rs`): a case counts on finding the epoch of the
+        // cases' scope as it left it.
         let mut stamp = self.owner_stamp();
         if let Some(scope) = &mut stamp.scope {
             scope.scope_ref = "host-back".into();
