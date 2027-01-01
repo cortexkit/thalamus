@@ -350,7 +350,7 @@ fn pi_billing_lets_a_chat_go_on_that_came_back_from_the_archive_after_a_start() 
     let root = &rig.file()["roots"][0];
     assert_eq!(root["state"], "active");
     assert_eq!(root["done_at_ms"], Value::Null);
-    restarted.maintain(None, AT + DELETE_AFTER_MS, true, &Default::default());
+    restarted.maintain(None, AT + OVERDUE_MS, true, &Default::default());
     assert!(journal.exists());
 }
 
