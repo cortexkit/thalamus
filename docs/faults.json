@@ -1,0 +1,102 @@
+[
+ {
+  "name": "outline-keeps-what-a-run-still-changes",
+  "file": "crates/thalamus-harness-runner/src/runner/outline.rs",
+  "from": "        Ok(started.unwrap_or(chat.end).max(open))",
+  "to": "        Ok(started.map_or(chat.end, |_| chat.end).max(open))",
+  "tests": "outline",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ]
+ },
+ {
+  "name": "results-behind-the-block-are-not-looked-for",
+  "file": "crates/thalamus-harness-runner/src/runner/outline.rs",
+  "from": "const RESULTS_WITHIN: u64 = 200;",
+  "to": "const RESULTS_WITHIN: u64 = 0;",
+  "tests": "outline",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ]
+ },
+ {
+  "name": "outline-reads-on-without-end",
+  "file": "crates/thalamus-harness-runner/src/runner/outline.rs",
+  "from": "            && read < READ_AT_MOST",
+  "to": "            && read < READ_AT_MOST * 1000",
+  "tests": "outline",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ]
+ },
+ {
+  "name": "undone-seal-is-served",
+  "file": "crates/thalamus-harness-runner/src/runner/read/sealed_first.rs",
+  "from": "            Ok(here.is_some_and(|(mid, _)| mid == end.mid).then_some(end))",
+  "to": "            Ok(here.is_some_and(|(mid, _)| mid == end.mid || true).then_some(end))",
+  "tests": "sealed_first",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ]
+ },
+ {
+  "name": "failed-files-refuse-the-read",
+  "file": "crates/thalamus-harness-runner/src/runner/read/sealed_first.rs",
+  "from": "    refusal.code == errors::SEALED_PART_UNREADABLE",
+  "to": "    refusal.code == errors::SEALED_PART_UNREADABLE && false",
+  "tests": "sealed_first",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ]
+ },
+ {
+  "name": "newest-page-mixes-both-forms",
+  "file": "crates/thalamus-harness-runner/src/runner/read.rs",
+  "from": "                .is_none_or(|sealed| *ordinal > sealed)",
+  "to": "                .is_none_or(|sealed| *ordinal > sealed || true)",
+  "tests": "sealed_first",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ]
+ },
+ {
+  "name": "left-out-message-is-served-by-number",
+  "file": "crates/thalamus-harness-runner/src/runner/read/by_number.rs",
+  "from": "        if shown != listed.len() {",
+  "to": "        if shown != listed.len() && false {",
+  "tests": "sealed_first",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ]
+ },
+ {
+  "name": "moved-chat-gives-closed-rows-unasked",
+  "file": "crates/thalamus-harness-runner/src/runner/read/by_number.rs",
+  "from": "            if !asked.include {",
+  "to": "            if !asked.include && false {",
+  "tests": "sealed_first",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ]
+ },
+ {
+  "name": "next-number-is-not-of-the-list",
+  "file": "crates/thalamus-harness-runner/src/runner/read.rs",
+  "from": "                Some(named) => named.get(picked.len()).map(|next| *next as usize),",
+  "to": "                Some(named) => named.get(picked.len()).map(|next| *next as usize + 1),",
+  "tests": "sealed_first",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ]
+ },
+ {
+  "name": "worked-out-size-of-a-pi-chat-counts",
+  "file": "crates/thalamus-harness-runner/src/neutral/pi.rs",
+  "from": "        .filter(|_| from_server)",
+  "to": "        .filter(|_| from_server || true)",
+  "tests": "neutral::pi",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ]
+ }
+]

@@ -289,6 +289,29 @@ impl Tx<'_> {
         self.tx.prepare(&format!("SELECT ordinal FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal>=?3 AND mid NOT IN (SELECT value FROM json_each(?5)) ORDER BY ordinal {order} LIMIT ?4"))?.query_map(params![self.session_ref,lineage,sql_i64(from.unwrap_or(0))?,sql_i64(limit)?,excluded], |row| read_u64(row, 0))?.collect()
     }
 
+    /// How many of the messages `ordinals`, which are all different, the chat shows.
+    pub(crate) fn shown_ordinals(
+        &self,
+        lineage: &str,
+        ordinals: &[u64],
+        excluded: &std::collections::BTreeSet<String>,
+    ) -> rusqlite::Result<usize> {
+        let mut query = self.tx.prepare_cached(
+            "SELECT mid FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3",
+        )?;
+        let mut shown = 0;
+        for ordinal in ordinals {
+            let mid: Option<String> = query
+                .query_row(
+                    params![self.session_ref, lineage, sql_i64(*ordinal)?],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            shown += usize::from(mid.is_some_and(|mid| !excluded.contains(&mid)));
+        }
+        Ok(shown)
+    }
+
     pub(crate) fn window_cut(&self, lineage: &str) -> rusqlite::Result<Option<WindowCut>> {
         let raw: Option<String> = self
             .tx
