@@ -165,6 +165,7 @@ pub(crate) fn open_closed(conn: &Connection, key: &str, closed: &Closed) -> rusq
     }
     fences::install(conn, &closed.cut)?;
     erase_export_proof(conn, &closed.cut, key)?;
+    crate::agent_streams::discard::cancel_unconfirmed(conn, key)?;
     conn.execute(
         "DELETE FROM harness_runner_stream_discard WHERE session_ref=?1",
         [key],
@@ -639,6 +640,7 @@ pub(crate) fn free_name(conn: &Connection, key: &str) -> rusqlite::Result<Option
     bring_back::forget(conn, key)?;
     // Here stands whether the chat's stream is to be discarded once its agent is deleted. Left
     // from the copy that went, it could empty the stream of the chat that arrives.
+    crate::agent_streams::discard::cancel_unconfirmed(conn, key)?;
     conn.execute(
         "DELETE FROM harness_runner_stream_discard WHERE session_ref=?1",
         [key],

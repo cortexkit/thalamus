@@ -32,6 +32,7 @@ fn old_rows(conn: &Connection) -> Vec<(String, u32, i64)> {
                                   'thalamus_routing_admissions', 'thalamus_agent_data',
                                   'thalamus_stream_discard', 'thalamus_media_boundary',
                                   'thalamus_legacy_discard', 'thalamus_tool_call_prune',
+                                  'thalamus_fragment_delete',
                                   'thalamus_retirement_erase', 'thalamus_delivery_session_index',
                                   'thalamus_import', 'thalamus_budget_release', 'thalamus_held_steps',
                                   'thalamus_payer_pending_run', 'thalamus_block_order',
@@ -113,6 +114,7 @@ fn new_chains() -> BTreeMap<String, u32> {
         ("thalamus_stream_discard".into(), 1),
         ("thalamus_media_boundary".into(), 1),
         ("thalamus_legacy_discard".into(), 1),
+        ("thalamus_fragment_delete".into(), 1),
         ("thalamus_tool_call_prune".into(), 1),
         ("thalamus_retirement_erase".into(), 1),
         ("thalamus_delivery_session_index".into(), 1),
@@ -862,6 +864,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
             name.contains("harness_runner_routing_admissions")
                 || name.starts_with("harness_runner_legacy_discard")
                 || name.starts_with("harness_runner_stream_discard")
+                || name.starts_with("harness_runner_fragment_delete")
                 || name.starts_with("harness_runner_held_step")
                 || name.starts_with("harness_runner_card_withdrawal")
                 || name.ends_with("_late_dispatch_epoch")
@@ -928,6 +931,8 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
             "harness_runner_closed_part_collect",
             "harness_runner_closed_part_locator",
             "harness_runner_closed_session_part",
+            "harness_runner_fragment_delete_due",
+            "harness_runner_fragment_delete_session",
             "harness_runner_held_step_number",
             "harness_runner_held_step_ref",
             "harness_runner_legacy_discard_attempted",
@@ -968,6 +973,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
             "harness_runner_client_message",
             "harness_runner_closed_part",
             "harness_runner_closed_session",
+            "harness_runner_fragment_delete",
             "harness_runner_head_backup",
             "harness_runner_held_step",
             "harness_runner_imported_display",

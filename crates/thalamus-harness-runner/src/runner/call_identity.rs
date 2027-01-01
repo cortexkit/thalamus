@@ -647,6 +647,58 @@ fn gemini_attribution(
         .collect()
 }
 
+/// A tool's label as recorded for the specific call. Do not look in the current
+/// plan: it may call the same tool something else by the time the row is read.
+pub(super) fn recorded_display_labels(
+    tx: &store::Tx<'_>,
+    session: &SessionRecord,
+    profile: &str,
+    mid: &str,
+    message: &Value,
+    row: &cortexkit_role_llm_runner::display::DisplayRow,
+) -> rusqlite::Result<std::collections::BTreeMap<String, String>> {
+    use crate::compaction;
+    use cortexkit_role_llm_runner::display::DisplayPart;
+    use std::collections::BTreeMap;
+
+    let mut calls = row
+        .parts
+        .iter()
+        .filter_map(|part| match part {
+            DisplayPart::ToolCall(call) => Some(call),
+            _ => None,
+        })
+        .peekable();
+    let mut labels = BTreeMap::new();
+    if calls.peek().is_none() {
+        return Ok(labels);
+    }
+    let keys = CallKeys::of(session);
+    let index = index_of(tx);
+    let supplied: BTreeMap<_, _> = if matches!(
+        profile,
+        compaction::PI_SERIALIZER_PROFILE | compaction::OPENCODE2_SERIALIZER_PROFILE
+    ) {
+        keys.of_message(&index, message)?.into_iter().collect()
+    } else {
+        BTreeMap::new()
+    };
+    for call in calls {
+        let id = &call.tool_call_id;
+        let key = match profile {
+            compaction::ANTHROPIC_SERIALIZER_PROFILE => Some(keys.claude_code(&index, mid, id)?),
+            compaction::GEMINI_SERIALIZER_PROFILE => Some(keys.step_call(tx, mid, id)?),
+            _ => supplied.get(id).cloned().flatten(),
+        };
+        if let Some(key) = key {
+            if let Some(label) = key.recorded(|key| tx.recorded_tool(key))? {
+                labels.insert(id.clone(), label);
+            }
+        }
+    }
+    Ok(labels)
+}
+
 pub(super) fn display(
     tx: &store::Tx<'_>,
     keys: &CallKeys,

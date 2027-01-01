@@ -26,6 +26,18 @@ impl DatabaseDamage {
     }
 }
 
+scoped_tls::scoped_thread_local!(static LENT: Connection);
+scoped_tls::scoped_thread_local!(static LENT_BY: MainDatabase);
+
+/// What the store library makes of an error in one of its own reads.
+fn named(error: rusqlite::Error) -> StoreError {
+    if cortexkit_store::sqlite_error_is_damaged(&error) {
+        StoreError::Damaged(error.to_string())
+    } else {
+        StoreError::Backend(error.to_string())
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct MainDatabase {
     store: Arc<SqliteStore>,
@@ -48,6 +60,56 @@ impl MainDatabase {
             return Err(StoreError::Damaged(super::super::STORE_DAMAGED.into()));
         }
         f(&self.store).inspect_err(|error| self.damage.observe(error))
+    }
+
+    /// [`Self::with_read`] for a reader that needs the transaction itself.
+    pub(super) fn with_snapshot<T>(
+        &self,
+        f: impl FnOnce(&Transaction<'_>) -> rusqlite::Result<T>,
+    ) -> Result<T, StoreError> {
+        if self.is_lent() {
+            return self.checked(|_| {
+                LENT.with(|lent| {
+                    let tx = lent.unchecked_transaction();
+                    tx.and_then(|tx| f(&tx)).map_err(named)
+                })
+            });
+        }
+        self.with_read(|connection| {
+            connection.set_prepared_statement_cache_capacity(super::STATEMENTS_KEPT);
+            // `with_read` runs this inside a read transaction that it opened, and only opening
+            // one yields a `Transaction`. Its own has read nothing yet, so it is ended and this
+            // one is opened in its place; the snapshot is still taken by the first query `f`
+            // makes. Another is begun afterwards for `with_read` to end.
+            connection.execute_batch("COMMIT")?;
+            let value = connection.unchecked_transaction().and_then(|tx| f(&tx));
+            let begun = connection.execute_batch("BEGIN");
+            let value = value?;
+            begun?;
+            Ok(value)
+        })
+    }
+
+    /// Lend one read connection to every [`Self::with_snapshot`] that `f` takes on this thread.
+    pub(super) fn with_one_connection<T>(&self, f: impl FnOnce() -> T) -> Result<T, StoreError> {
+        if self.is_lent() {
+            return Ok(f());
+        }
+        self.with_read(|connection| {
+            connection.set_prepared_statement_cache_capacity(super::STATEMENTS_KEPT);
+            connection.execute_batch("COMMIT")?;
+            let value = LENT_BY.set(self, || LENT.set(connection, f));
+            connection.execute_batch("BEGIN")?;
+            Ok(value)
+        })
+    }
+
+    /// Whether this thread has a connection of this store that no snapshot uses right now. A
+    /// snapshot inside another one takes a connection of its own.
+    fn is_lent(&self) -> bool {
+        LENT_BY.is_set()
+            && LENT_BY.with(|by| Arc::ptr_eq(&by.store, &self.store))
+            && LENT.with(Connection::is_autocommit)
     }
 
     pub(super) fn with_read<T>(
