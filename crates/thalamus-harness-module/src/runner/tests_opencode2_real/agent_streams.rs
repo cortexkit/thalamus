@@ -244,7 +244,7 @@ async fn opencode_move_with_backup(
     assert_eq!(to.session_ref().unwrap(), reference);
     let folder = to.project_root().unwrap();
     assert_ne!(from.project_root().unwrap(), folder);
-    let source_host = source.running.host().clone();
+    let mut source_host = source.running.host().clone();
     let destination_host = receiver.running.host().clone();
     // Both servers run the executable under test, so each must report the version that
     // executable prints; the fixture runs against whichever OpenCode version is staged.
@@ -486,18 +486,21 @@ async fn opencode_move_with_backup(
         reference: reference.clone(),
         expected: AtomicU64::new(0),
     });
-    source.runner.set_move_receiver(Receiver::new(
-        &source.root,
-        door.clone(),
-        Arc::new(TestInventory {
-            roots: vec![test_root(from.project_root().unwrap(), "bound")],
-            resolves: "the-project",
-        }),
-        Some(Arc::new(WatchedReturnHost(
-            source_host.clone(),
-            return_billing.clone(),
-        ))),
-    ));
+    let takes_back = |source: &Rig| {
+        source.runner.set_move_receiver(Receiver::new(
+            &source.root,
+            door.clone(),
+            Arc::new(TestInventory {
+                roots: vec![test_root(from.project_root().unwrap(), "bound")],
+                resolves: "the-project",
+            }),
+            Some(Arc::new(WatchedReturnHost(
+                source.running.host().clone(),
+                return_billing.clone(),
+            ))),
+        ));
+    };
+    takes_back(&source);
     assert_eq!(
         cut.release(&source.runner, (!rebuild).then_some(archive))
             .await,
@@ -519,6 +522,13 @@ async fn opencode_move_with_backup(
     cut.held_write(!rebuild, &refused);
     if !rebuild {
         assert_eq!(refused.detail.unwrap()["archive"], archive);
+    }
+    if named {
+        // The module starts again while the chat is away. That start passes over the closed
+        // copy, so OpenCode's host learns of the chat only when it returns.
+        source.restart().await;
+        source_host = source.running.host().clone();
+        takes_back(&source);
     }
     let source_client = source_host.running_client().await.unwrap();
     let before_restore = source_client.session(&native).await.unwrap().unwrap();
