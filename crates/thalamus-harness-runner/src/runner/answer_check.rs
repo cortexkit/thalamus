@@ -205,7 +205,7 @@ pub(super) fn applicable(session: &SessionRecord) -> Option<&AnswerCheck> {
 
 /// The check of a run that starts now. A change that takes effect with the start leaves the
 /// tools as they are, so the session's registrations hold for it, too.
-fn at_start(session: &SessionRecord) -> Option<&AnswerCheck> {
+pub(super) fn at_start(session: &SessionRecord) -> Option<&AnswerCheck> {
     match super::session_change::starts_with_the_run(session) {
         Some(change) => usable(session, change.answer_check.as_ref()?),
         None => applicable(session),

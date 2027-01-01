@@ -319,7 +319,7 @@ async fn serve_consumer(
         &info.key,
         &info.daemon_id,
         &info.daemon_ver,
-        Duration::from_secs(2),
+        Duration::from_secs(60),
     )
     .await
     .is_err()

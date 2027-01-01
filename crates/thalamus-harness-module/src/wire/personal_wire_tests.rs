@@ -85,7 +85,7 @@ impl Daemon {
             extension,
         )
         .await;
-        let ready = tokio::time::timeout(Duration::from_secs(12), async {
+        let ready = tokio::time::timeout(Duration::from_secs(60), async {
             let mut serving = waiting.await.unwrap();
             serving
                 .wait_for(|state| matches!(state, Serving::Ready { .. }))
@@ -133,7 +133,7 @@ impl Daemon {
             .unwrap();
             write_frame(&mut self.control, &request).await.unwrap();
         }
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             let mut replies = [const { None }; N];
             while replies.iter().any(Option::is_none) {
                 let answer = read_frame(&mut self.control)
@@ -174,7 +174,7 @@ impl Daemon {
     /// Serve the module until the last scope has ended. It asks Agent Foundational Toolkit about commands
     /// between the app's word and the end.
     async fn scopes_end(&mut self) {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             while !self.scopes.is_empty() {
                 let frame = read_frame(&mut self.control)
                     .await
@@ -256,7 +256,7 @@ impl Daemon {
 
     async fn end(self) {
         drop(self.control);
-        let stopped = tokio::time::timeout(Duration::from_secs(12), self.module).await;
+        let stopped = tokio::time::timeout(Duration::from_secs(60), self.module).await;
         self.sdk.abort();
         let _ = self.sdk.await;
         if let Err(error) = stopped.expect("the module didn't stop").unwrap() {

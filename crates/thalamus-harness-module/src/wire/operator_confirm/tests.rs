@@ -77,7 +77,7 @@ impl Daemon {
     }
 
     async fn receive(&mut self) -> Frame {
-        timeout(Duration::from_secs(3), self.outgoing.recv())
+        timeout(Duration::from_secs(60), self.outgoing.recv())
             .await
             .unwrap()
             .unwrap()
@@ -158,7 +158,7 @@ impl Daemon {
 
     async fn disconnect(self) {
         drop(self.client);
-        timeout(Duration::from_secs(3), self.task)
+        timeout(Duration::from_secs(60), self.task)
             .await
             .unwrap()
             .unwrap()

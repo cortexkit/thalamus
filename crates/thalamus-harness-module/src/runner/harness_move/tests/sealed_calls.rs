@@ -1757,9 +1757,31 @@ async fn a_locked_vault_refuses_both_freezes_without_holding_either_chat() {
     assert!(answer["sealed"].is_object());
 }
 
+/// The free space that a change of program needs.
+const FLOOR: u64 = 512 * 1024 * 1024;
+
+/// A later summary leaves more to seal while the chat is already held for its move.
+#[tokio::test]
+async fn sealed_freeze_lets_go_of_a_held_chat_when_the_disk_has_filled_up() {
+    let (mut world, mut rig) = usual(Shape::Opencode2).await;
+    let owner = owner_of(&rig);
+    freeze(&rig.runner, &owner, "one", CLAUDE_CODE)
+        .await
+        .unwrap();
+    assert!(rig.runner.check_move_intake(&rig.key).is_err());
+    rig.hand_over(1).await;
+
+    world.available_archive_bytes = Some(FLOOR - 1);
+    rig.runner = world.runner();
+    let request = freeze_request("one", "one/again", CLAUDE_CODE, None);
+    let refused = until_idle(&rig.runner, &owner, request).await.unwrap_err();
+    assert_eq!(refused.detail.unwrap()["reason"], "not_enough_space");
+    rig.runner.check_move_intake(&rig.key).unwrap();
+    assert!(state_of(&rig).is_none());
+}
+
 #[tokio::test]
 async fn sealed_freeze_refuses_low_archive_space_before_holding_the_chat() {
-    const FLOOR: u64 = 512 * 1024 * 1024;
     let (mut world, mut rig) = usual(Shape::Opencode2).await;
     world.available_archive_bytes = Some(FLOOR - 1);
     rig.runner = world.runner();
