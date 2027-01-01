@@ -918,7 +918,10 @@ async fn a_chat_whose_view_cuts_at_its_border_seals_what_follows_it() {
     assert_eq!(runner.closed_border(&key).await.unwrap(), Some(BORDER));
     chat.seal().await;
     assert_eq!(runner.seals.refused(&key), None);
-    assert!(runner.seals.take(None).is_none(), "the chat is still queued");
+    assert!(
+        runner.seals.take(None).is_none(),
+        "the chat is still queued"
+    );
     let part = runner.store.read(&key, |tx| tx.closed_session()).unwrap();
     assert!(part.is_none());
 

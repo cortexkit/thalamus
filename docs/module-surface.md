@@ -575,7 +575,7 @@ the file itself may be missing. The format-2 file has only these keys:
 | `opencode2.hosts.cache_policy` | Cache policy providers for the server. |
 | `opencode2.hosts.env` | Variables supplied by the deployment, such as auth plugin state folders. |
 | `model_facts.enabled` | Off by default, but always on for an OpenCode without an `opencode2` section. When `true`, use [catalog model facts](model-facts.md) for OpenCode 2 servers and hosted Pi processes. `opencode2.hosts.env.OPENCODE_MODELS_PATH` becomes the base file for rendering OpenCode's list. The [catalog's trust state](model-facts.md#trust) is checked with the switch off too. |
-| `personal_chats.enabled` | Off by default. When `true`, open a separate runner for chats in a person's own OpenCode 2 or Pi. Changing this setting requires a module restart. This setting does not install an extension or launch the person's app. |
+| `personal_chats.enabled` | Chats in a person's own OpenCode 2 or Pi have a separate runner and store. By default the module opens them when an app or its installer first asks, and at every later start. `false` keeps them switched off; `true` opens them at every start. Changing this setting requires a module restart. This setting does not install an extension or launch the person's app. |
 | `closed_history` | Old deployment files may still contain this section. The module ignores it. |
 | `pi.plugins` | Ordered list of absolute sign-in package folders for hosted heads and on-demand Pi. An empty list loads none; an omitted list uses the legacy Anthropic fallback (§3.2). |
 | `pi.hosted_heads.loader`, `pi.hosted_heads.node`, `pi.hosted_heads.pi` | The loader folder, Node binary's folder, and Pi entry point (executable on Unix, npm `cli.js` on Windows) for hosted heads (§3.2). |
@@ -588,7 +588,8 @@ The module always declares `scope-personal/v1` (it understands the daemon's pers
 stamp) and `peer-confined/v1` (the daemon can supply a direct caller's confinement as `yes`,
 `no` or `unknown`). These declarations do not tell whether personal chats are enabled. A
 route stamped by the daemon with the JSON boolean `personal: true` cannot access a managed
-chat. The first request on it is refused with `personal_chats_off` if the setting is off, or
+chat. The first request on it is refused with `personal_chats_off` if the setting is off or
+no app has used personal chats on this computer yet, or
 `personal_store_unavailable` if the personal store cannot open. Other routes still use the
 managed store unless they are an app connection. A request body cannot change which
 store its route uses.
@@ -632,7 +633,8 @@ its model requests; the personal exchange path is not yet served.
 Only `reserved:magic-context` can call the background work operations, on an
 unscoped management route. They use the sign-in of the person's own open OpenCode
 or Pi, not a managed chat's account. The module advertises them at startup and
-refuses them with `personal_chats_off` if personal chats are switched off.
+refuses them with `personal_chats_off` if personal chats are switched off, or no app has used
+them on this computer yet.
 
 | Background operation | Effect |
 |---|---|
@@ -734,7 +736,7 @@ The store's folder, which the daemon's storage descriptor names; by default
 |---|---|
 | `store.db` | The store, at the path the daemon's descriptor names. |
 | `personal/logs/` | Written by the plugins in a person's own apps, one file each (`opencode2.log`, `pi.log`): when and why CortexKit didn't take part in something. The app itself goes on without CortexKit and mostly shows nothing. No chat text; at most 256 KB each, and one older file. |
-| `personal/personal.db` | The separate personal-chat store. Created only when `personal_chats.enabled` is `true`. It is not in the backup catalogue and the restore commands do not install it. |
+| `personal/personal.db` | The separate personal-chat store. Created when an app or its installer first asks for it, or at the start if `personal_chats.enabled` is `true`. It is not in the backup catalogue and the restore commands do not install it. |
 | `store.high-water`, `removals/` | Restore detection and the removals journal; see [data model](data-model.md). |
 | `closed-history/` | The encrypted old messages of chats that changed their harness, copied after `store.db` into every backup, all but its `leases/`, which belong to this computer. `restore` and `restore-install --from-backup` place it together with the store. If `restore.json` names the entry but the folder is missing, `restore` warns on stderr and leaves the local `closed-history/` alone. A backup of an older version doesn't have it: the store is placed alone, and a chat whose sealed part is missing refuses those messages with `sealed_part_unreadable`. The key is in the vault and comes back with the vault's own backup. |
 | `closed-history-arriving/` | The sealed parts of chats that are moving here from another computer, in a folder for each move, until `agent_data.activate` puts them into `closed-history/`. A move that ends or is refused deletes its folder, and a start deletes the ones that no move owns. No backup holds it. |

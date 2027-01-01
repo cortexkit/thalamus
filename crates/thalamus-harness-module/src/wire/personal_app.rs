@@ -337,7 +337,15 @@ pub(super) async fn enqueue(
                     return Err(not_attached());
                 }
             }
-            let apps = access.apps().await.map_err(|refusal| {
+            // What an app or its installer asks for opens the side for people's own chats. A
+            // question about chats that can only be there already doesn't.
+            let opened = match &operation {
+                Operation::Task(_) | Operation::MagicContext(CHAT_LIST_DROP | LIST_PAGE) => {
+                    access.apps().await
+                }
+                _ => access.wanted().await,
+            };
+            let apps = opened.map_err(|refusal| {
                 if refusal.code == "personal_chats_off" {
                     refusal
                 } else {

@@ -248,7 +248,7 @@ deliberately. Raising a chain version also raises the rollback floor (§5).
 
 ### Personal chats
 
-With `personal_chats.enabled` set in the deployment file (off by default), the module
+Once a person's own OpenCode 2 or Pi has asked for it, the module
 opens `<module data folder>/personal/personal.db`. This private SQLite store has its own
 writer lease, namespace, delivery ledger and high-water state. It uses the same runner
 migration chains as `store.db`, but neither runner can see sessions in the other's database,

@@ -1479,7 +1479,7 @@ async fn run_inner(
         );
     };
     let config = Arc::new(loaded.config);
-    if !config.personal_chats_enabled {
+    if config.personal_chats == Some(false) {
         personal.disable();
     }
     management.set_switched_off(config.settings.switched_off().collect());
@@ -1932,17 +1932,20 @@ async fn run_inner(
         && (config.pi.is_none() || pi.is_some())
         && (!config.hosts_claude_code() || claude_code.is_some())
         && (!config.hosts_antigravity() || antigravity.is_some());
-    let personal_task = (config.personal_chats_enabled && ended.is_none() && start_error.is_none())
-        .then(|| {
-            personal.start(
-                root.clone(),
-                connection_file_path.clone(),
-                &signal,
-                health.clone(),
-                drain.clone(),
-                config.personal.clone(),
-            )
-        });
+    let personal_task = (config.personal_chats != Some(false)
+        && ended.is_none()
+        && start_error.is_none())
+    .then(|| {
+        personal.start(
+            root.clone(),
+            connection_file_path.clone(),
+            &signal,
+            health.clone(),
+            drain.clone(),
+            config.personal.clone(),
+            config.personal_chats.is_none(),
+        )
+    });
     let mut recovery_jobs = tokio::task::JoinSet::<()>::new();
     if ended.is_none() && start_error.is_none() {
         let root = root.clone();
@@ -2692,7 +2695,8 @@ async fn serve_control<R: AsyncRead + Unpin>(
         let (personal, serving, connection) =
             (personal.clone(), serving.clone(), connection.clone());
         app_jobs.spawn(async move {
-            if let (Ok(apps), Ok(_)) = (personal.apps().await, served_once_started(serving).await) {
+            if let (Ok(apps), Ok(_)) = (personal.opened().await, served_once_started(serving).await)
+            {
                 apps.connected(connection).await;
             }
         });
