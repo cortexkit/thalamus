@@ -2395,11 +2395,15 @@ impl Runner {
         session.baseline = pending.baseline.clone();
         session.baseline.accepted_generation = generations.0;
         session.baseline.applied_generation = generations.1;
-        session.baseline.effective = Some(EffectiveBaseline {
-            generation: pending.generation,
-            applied_by: applied_by::FOLD.into(),
-            manifest_digest: pending.plan_identity.clone(),
-        });
+        // A fold makes the prefix anew, so what is absent from it is absent from the plan in
+        // force, too.
+        let absent = session.baseline.absent_items.clone();
+        let effective = EffectiveBaseline::new(
+            pending.generation,
+            applied_by::FOLD,
+            pending.plan_identity.clone(),
+        );
+        session.baseline.effective = Some(effective.with_absent_items(absent));
         session.baseline.pending = newer.as_ref().map(|newer| PendingChange {
             generation: newer.generation,
             policy: newer.policy.clone(),
