@@ -261,6 +261,8 @@ const QUEUE_HOLD_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 /// How long a send of an ordered steer chosen for a running turn waits for the steer's
 /// row to be written to the host before it answers.
 const STEER_ROW_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// How often a send looks at a chat that changes each time.
+const SEND_PASSES: usize = 3;
 
 /// Let a test replace a failed host before observation schedules the retry. Sessions
 /// have separate pauses so tests running alongside cannot release each other's work.
@@ -1002,6 +1004,10 @@ impl Runner {
         .map(|_| json!({}))
     }
 
+    /// Takes a send. A chat can change while its host or a provider is asked about it, and then
+    /// what was learned is thrown away. The send starts again from the chat as it is now, so
+    /// that its caller doesn't hear of it. Its `send_id` keeps a pass that recorded it from being
+    /// repeated.
     pub(super) async fn send_inner(
         &self,
         binding: &Binding,
@@ -1009,8 +1015,29 @@ impl Runner {
         provider_notice: bool,
         catch_up: bool,
     ) -> Result<Value, Refusal> {
+        let mut passes = 1;
+        loop {
+            let pass = self.send_pass(binding, &params, provider_notice, catch_up);
+            match Box::pin(pass).await {
+                Err(refusal)
+                    if super::io_phase::stale_refusal(&refusal) && passes < SEND_PASSES =>
+                {
+                    passes += 1;
+                }
+                answer => return answer,
+            }
+        }
+    }
+
+    async fn send_pass(
+        &self,
+        binding: &Binding,
+        params: &Value,
+        provider_notice: bool,
+        catch_up: bool,
+    ) -> Result<Value, Refusal> {
         let guarded_retry =
-            self.check_selected_delivery(binding.harness(), &params, provider_notice)?;
+            self.check_selected_delivery(binding.harness(), params, provider_notice)?;
         let is_selected = guarded_retry.is_some();
         if let Some(object) = params.as_object() {
             self.check_plan_wait(object)?;
@@ -1022,7 +1049,7 @@ impl Runner {
             && !super::recovery_reads::local_only()
             && params.get("template").is_none_or(Value::is_null)
         {
-            if let Some(reply) = self.replay_boxed(binding, &params, catch_up).await? {
+            if let Some(reply) = self.replay_boxed(binding, params, catch_up).await? {
                 return Ok(reply);
             }
         }
@@ -1030,7 +1057,7 @@ impl Runner {
         let mut looks = if provider_notice || super::recovery_reads::local_only() {
             Looks::default()
         } else {
-            self.look_boxed(binding, &params).await?
+            self.look_boxed(binding, params).await?
         };
         let mut send_gate = Some(self.send_gate(&session_ref).await);
         // The send gate serializes intake even while host I/O releases the session lock.
