@@ -475,11 +475,74 @@ fn forty_chats_share_one_sealing_worker() {
         assert_eq!(seals.ask(chat, false), i == 0);
     }
     for chat in &chats {
-        assert_eq!(seals.take().as_ref(), Some(chat));
+        assert_eq!(seals.take(None).as_ref(), Some(chat));
         assert!(!seals.hurried(chat), "initial backfill uses the paced path");
         seals.ended(chat, false);
     }
-    assert_eq!(seals.take(), None);
+    assert_eq!(seals.take(None), None);
+}
+
+#[test]
+fn a_resting_chat_goes_first_but_not_before_a_waiting_change_of_harness() {
+    let seals = Seals::default();
+    for chat in ["busy", "resting", "last"] {
+        seals.ask(chat, false);
+    }
+    assert_eq!(seals.unhurried(), ["busy", "resting", "last"]);
+    assert_eq!(seals.take(Some("resting")).as_deref(), Some("resting"));
+    seals.ended("resting", false);
+    seals.ask("moving", true);
+    assert!(seals.unhurried().is_empty());
+    assert_eq!(seals.take(Some("last")).as_deref(), Some("moving"));
+    seals.ended("moving", false);
+    assert_eq!(seals.take(Some("gone")).as_deref(), Some("busy"));
+}
+
+/// A turn can take hours, or stand for days at a used-up limit. The other chats don't wait for
+/// its end.
+#[tokio::test(start_paused = true)]
+async fn a_chat_in_a_long_turn_lets_the_resting_ones_go_first() {
+    let (chat, cut) = unsealed().await;
+    let runner = chat.rig.runner.clone();
+    let (key, other) = (chat.rig.key.clone(), "a-resting-chat");
+    let session = runner.session(&key).unwrap().unwrap();
+    let written = runner.store.write(other, |tx| tx.put_session(&session, 0));
+    written.unwrap();
+    let mut run: crate::runner::RunRecord = serde_json::from_value(serde_json::json!({
+        "run_id": "long-turn", "lineage": session.lineage, "send_id": "long-turn-send",
+        "state": "active", "started_at": 1000,
+    }))
+    .unwrap();
+    let save = |run: &crate::runner::RunRecord| {
+        let saved = runner.store.write(&key, |tx| tx.put_run(&run.run_id, run));
+        saved.unwrap();
+    };
+    save(&run);
+    // The job tries again once its pause for the key is over.
+    tokio::time::sleep(RETRY + PATIENCE * 3).await;
+    assert_eq!(runner.seals.queue().active.as_deref(), Some(key.as_str()));
+
+    runner.queue_sealing(other, false);
+    tokio::time::timeout(PATIENCE * 2, async {
+        while runner
+            .seals
+            .queue()
+            .waiting
+            .iter()
+            .any(|waiting| waiting == other)
+            || runner.seals.queue().active.as_deref() == Some(other)
+        {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the resting chat had its turn");
+    assert_eq!(chat.part().through(), None, "the busy chat still waits");
+
+    run.state = "completed".into();
+    save(&run);
+    chat.wait_for_sealing().await;
+    chat.holds(cut).await;
 }
 
 /// A chat with closed messages that aren't sealed yet, and the border that they end at.
@@ -855,7 +918,7 @@ async fn a_chat_whose_view_cuts_at_its_border_seals_what_follows_it() {
     assert_eq!(runner.closed_border(&key).await.unwrap(), Some(BORDER));
     chat.seal().await;
     assert_eq!(runner.seals.refused(&key), None);
-    assert!(runner.seals.take().is_none(), "the chat is still queued");
+    assert!(runner.seals.take(None).is_none(), "the chat is still queued");
     let part = runner.store.read(&key, |tx| tx.closed_session()).unwrap();
     assert!(part.is_none());
 

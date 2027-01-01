@@ -7,9 +7,9 @@
 //! relies on the part.
 //!
 //! One chat is sealed at a time, outside its session lock, so neither a turn nor a request
-//! waits for the job. It rests nine times as long as it works and doesn't start a page while
-//! the chat runs a turn. A chat whose change of harness was asked for goes first and doesn't
-//! rest.
+//! waits for the job. It rests longer than it works ([`REST`]) and doesn't start a page while
+//! the chat runs a turn. A turn can take hours, so chats that rest are sealed before those that
+//! run one. A chat whose change of harness was asked for goes first and doesn't rest.
 //!
 //! What the files hold beyond the recorded end was left by a stop in between. It is compared
 //! like the rest, never trusted.
@@ -50,6 +50,9 @@ const REST: u32 = 3;
 const LONGEST_REST: Duration = Duration::from_secs(10);
 /// How long the job waits before it looks again whether the chat's turn is over.
 const TURN: Duration = Duration::from_secs(2);
+/// How long the job waits for the chat's turn to end before it turns to a chat that rests. What it
+/// read for the step that it leaves is read again later.
+const PATIENCE: Duration = Duration::from_secs(10);
 /// How long the job waits after a failure that can pass, and while the key can't be read.
 const RETRY: Duration = Duration::from_secs(300);
 /// After this many failures in a row that can pass, a change of harness stops waiting.
@@ -143,9 +146,29 @@ impl Seals {
         !std::mem::replace(&mut queue.worker, true)
     }
 
-    fn take(&self) -> Option<String> {
+    /// The chats that wait, when none of them has a change of harness waiting.
+    fn unhurried(&self) -> Vec<String> {
+        let queue = self.queue();
+        let hurried = |waiting: &String| queue.hurried.contains(waiting);
+        if queue.waiting.iter().any(hurried) {
+            return Vec::new();
+        }
+        queue.waiting.iter().cloned().collect()
+    }
+
+    /// Take the next chat: `resting` if it still waits and no change of harness does, or else the
+    /// first.
+    fn take(&self, resting: Option<&str>) -> Option<String> {
         let mut queue = self.queue();
-        queue.active = queue.waiting.pop_front();
+        let first_hurries = queue
+            .waiting
+            .front()
+            .is_some_and(|first| queue.hurried.contains(first));
+        let at = resting
+            .filter(|_| !first_hurries)
+            .and_then(|resting| queue.waiting.iter().position(|waiting| waiting == resting))
+            .unwrap_or(0);
+        queue.active = queue.waiting.remove(at);
         queue.again = false;
         if queue.active.is_none() {
             queue.worker = false;
@@ -321,7 +344,8 @@ async fn worker(runner: Weak<Runner>) {
         let Some(current) = runner.upgrade() else {
             return;
         };
-        let Some(reference) = current.seals.take() else {
+        let resting = current.resting_chat();
+        let Some(reference) = current.seals.take(resting.as_deref()) else {
             return;
         };
         let blocked = {
@@ -1177,15 +1201,26 @@ impl Runner {
         }
     }
 
-    /// Wait while the chat runs a turn, unless its change of harness waits for the job.
+    /// The first waiting chat that runs no turn.
+    fn resting_chat(&self) -> Option<String> {
+        let mut waiting = self.seals.unhurried().into_iter();
+        waiting.find(|waiting| self.active_run_id(waiting).is_none())
+    }
+
+    /// Wait while the chat runs a turn, unless its change of harness waits for the job. Another
+    /// chat that rests goes first after [`PATIENCE`].
     async fn wait_for_turn(&self, turn: &Turn, reference: &str) -> Result<(), Stop> {
         go_on(turn)?;
+        let since = tokio::time::Instant::now();
         while !self.seals.hurried(reference) {
             if self.seals.other_hurried(reference) {
                 return Err(Stop::Yield);
             }
             if self.active_run_id(reference).is_none() {
                 break;
+            }
+            if since.elapsed() >= PATIENCE && self.resting_chat().is_some() {
+                return Err(Stop::Yield);
             }
             tokio::time::sleep(TURN).await;
             go_on(turn)?;
