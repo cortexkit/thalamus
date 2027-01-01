@@ -1,0 +1,394 @@
+[
+ {
+  "app": "opencode",
+  "plugin": "anthropic-auth",
+  "folder": "node_modules/@cortexkit/opencode-anthropic-auth",
+  "packages": [
+   {
+    "path": "node_modules/@cortexkit/anthropic-auth-core",
+    "url": "https://registry.npmjs.org/@cortexkit/anthropic-auth-core/-/anthropic-auth-core-2.33.1.tgz",
+    "sha256": "41c9bdfff7f8e243b16bb8441e3c7525e496a99502e5f21a6bbba81209d865be",
+    "bytes": 870036
+   },
+   {
+    "path": "node_modules/@cortexkit/claustrum-client",
+    "url": "https://registry.npmjs.org/@cortexkit/claustrum-client/-/claustrum-client-0.29.1.tgz",
+    "sha256": "31bbeb92b4d1d2f746824deb4acbd64019d57ad1c83244dd2f38ddb6ff5b64e6",
+    "bytes": 33600
+   },
+   {
+    "path": "node_modules/@cortexkit/opencode-anthropic-auth",
+    "url": "https://registry.npmjs.org/@cortexkit/opencode-anthropic-auth/-/opencode-anthropic-auth-2.33.1.tgz",
+    "sha256": "a9efd77bac9570168522d8016ea4f9b8db04db2efabd36e157ce591078ee8e35",
+    "bytes": 387952
+   },
+   {
+    "path": "node_modules/@cortexkit/private-files",
+    "url": "https://registry.npmjs.org/@cortexkit/private-files/-/private-files-0.2.2.tgz",
+    "sha256": "273efe717b9f3166cc9132a59598dfc3d6e9a0da3fbb1fe9dbe06b3ec68354b5",
+    "bytes": 161931
+   },
+   {
+    "path": "node_modules/@cortexkit/store",
+    "url": "https://registry.npmjs.org/@cortexkit/store/-/store-0.2.4.tgz",
+    "sha256": "cdab730a6a8940f781d682746fd13e068c58bb7fedc141b183fe480860621c32",
+    "bytes": 17531
+   },
+   {
+    "path": "node_modules/@cortexkit/subc-client",
+    "url": "https://registry.npmjs.org/@cortexkit/subc-client/-/subc-client-0.30.0.tgz",
+    "sha256": "cf00c3bc4865412fae8afc1cc388d9d5d348b6b5a75565ae28f32f445b45bd7d",
+    "bytes": 2737117
+   },
+   {
+    "path": "node_modules/jsonc-parser",
+    "url": "https://registry.npmjs.org/jsonc-parser/-/jsonc-parser-3.3.1.tgz",
+    "sha256": "4a0315b8671e7463bae7af7c142cdf19e9aa7ba39eb36dc2df383b8648e3cbc9",
+    "bytes": 27354
+   },
+   {
+    "path": "node_modules/xxhash-wasm",
+    "url": "https://registry.npmjs.org/xxhash-wasm/-/xxhash-wasm-1.1.0.tgz",
+    "sha256": "cddd90f792012cd253728e11a643e15251268a7a9588851ccc51a5c8f16340ad",
+    "bytes": 16075
+   }
+  ]
+ },
+ {
+  "app": "opencode",
+  "plugin": "openai-auth",
+  "folder": "node_modules/@cortexkit/opencode-openai-auth",
+  "packages": [
+   {
+    "path": "node_modules/@cortexkit/claustrum-client",
+    "url": "https://registry.npmjs.org/@cortexkit/claustrum-client/-/claustrum-client-0.29.1.tgz",
+    "sha256": "31bbeb92b4d1d2f746824deb4acbd64019d57ad1c83244dd2f38ddb6ff5b64e6",
+    "bytes": 33600
+   },
+   {
+    "path": "node_modules/@cortexkit/opencode-openai-auth",
+    "url": "https://registry.npmjs.org/@cortexkit/opencode-openai-auth/-/opencode-openai-auth-1.36.3.tgz",
+    "sha256": "8e0af2c8c431e51df3ec3b92a946024e3c698b0841056ee82c2c67c14b30a866",
+    "bytes": 1108871
+   },
+   {
+    "path": "node_modules/@cortexkit/private-files",
+    "url": "https://registry.npmjs.org/@cortexkit/private-files/-/private-files-0.2.2.tgz",
+    "sha256": "273efe717b9f3166cc9132a59598dfc3d6e9a0da3fbb1fe9dbe06b3ec68354b5",
+    "bytes": 161931
+   },
+   {
+    "path": "node_modules/@cortexkit/store",
+    "url": "https://registry.npmjs.org/@cortexkit/store/-/store-0.2.4.tgz",
+    "sha256": "cdab730a6a8940f781d682746fd13e068c58bb7fedc141b183fe480860621c32",
+    "bytes": 17531
+   },
+   {
+    "path": "node_modules/@cortexkit/subc-client",
+    "url": "https://registry.npmjs.org/@cortexkit/subc-client/-/subc-client-0.30.0.tgz",
+    "sha256": "cf00c3bc4865412fae8afc1cc388d9d5d348b6b5a75565ae28f32f445b45bd7d",
+    "bytes": 2737117
+   },
+   {
+    "path": "node_modules/jsonc-parser",
+    "url": "https://registry.npmjs.org/jsonc-parser/-/jsonc-parser-3.3.1.tgz",
+    "sha256": "4a0315b8671e7463bae7af7c142cdf19e9aa7ba39eb36dc2df383b8648e3cbc9",
+    "bytes": 27354
+   }
+  ]
+ },
+ {
+  "app": "opencode",
+  "plugin": "antigravity-auth",
+  "folder": "node_modules/@cortexkit/opencode-antigravity-auth",
+  "packages": [
+   {
+    "path": "node_modules/@cortexkit/claustrum-client",
+    "url": "https://registry.npmjs.org/@cortexkit/claustrum-client/-/claustrum-client-0.24.0.tgz",
+    "sha256": "2f3a72143410c694e3953ed0209efbe291f4a75d47e22eecdb294c47530ad964",
+    "bytes": 29457
+   },
+   {
+    "path": "node_modules/@cortexkit/opencode-antigravity-auth",
+    "url": "https://registry.npmjs.org/@cortexkit/opencode-antigravity-auth/-/opencode-antigravity-auth-3.2.14.tgz",
+    "sha256": "8d531a984866db3f6822daf08092ded6ccdeb29f5444b49b52db4cb33434dfc1",
+    "bytes": 6841171
+   },
+   {
+    "path": "node_modules/@cortexkit/private-files",
+    "url": "https://registry.npmjs.org/@cortexkit/private-files/-/private-files-0.2.2.tgz",
+    "sha256": "273efe717b9f3166cc9132a59598dfc3d6e9a0da3fbb1fe9dbe06b3ec68354b5",
+    "bytes": 161931
+   },
+   {
+    "path": "node_modules/@cortexkit/store",
+    "url": "https://registry.npmjs.org/@cortexkit/store/-/store-0.2.4.tgz",
+    "sha256": "cdab730a6a8940f781d682746fd13e068c58bb7fedc141b183fe480860621c32",
+    "bytes": 17531
+   },
+   {
+    "path": "node_modules/@cortexkit/subc-client",
+    "url": "https://registry.npmjs.org/@cortexkit/subc-client/-/subc-client-0.28.0.tgz",
+    "sha256": "4ec91ef280494f4bca18de14d9b34221aa70a393d7e766fbd3ca4c3c227ace7e",
+    "bytes": 2697344
+   },
+   {
+    "path": "node_modules/jsonc-parser",
+    "url": "https://registry.npmjs.org/jsonc-parser/-/jsonc-parser-3.3.1.tgz",
+    "sha256": "4a0315b8671e7463bae7af7c142cdf19e9aa7ba39eb36dc2df383b8648e3cbc9",
+    "bytes": 27354
+   },
+   {
+    "path": "node_modules/zod",
+    "url": "https://registry.npmjs.org/zod/-/zod-4.6.7.tgz",
+    "sha256": "84efd155bed93270286e793fc951be270b536cbd5b0eeb111f0fa3967201d698",
+    "bytes": 1141941
+   }
+  ]
+ },
+ {
+  "app": "opencode",
+  "plugin": "claustrum-auth",
+  "folder": "node_modules/@cortexkit/opencode-claustrum-auth",
+  "packages": [
+   {
+    "path": "node_modules/@cortexkit/claustrum-client",
+    "url": "https://registry.npmjs.org/@cortexkit/claustrum-client/-/claustrum-client-0.29.1.tgz",
+    "sha256": "31bbeb92b4d1d2f746824deb4acbd64019d57ad1c83244dd2f38ddb6ff5b64e6",
+    "bytes": 33600
+   },
+   {
+    "path": "node_modules/@cortexkit/opencode-claustrum-auth",
+    "url": "https://registry.npmjs.org/@cortexkit/opencode-claustrum-auth/-/opencode-claustrum-auth-0.8.0.tgz",
+    "sha256": "19abb23f4b18eb77dc309e555af7edb63a4b874c32c377737226b1df077c5d6b",
+    "bytes": 375851
+   },
+   {
+    "path": "node_modules/@cortexkit/private-files",
+    "url": "https://registry.npmjs.org/@cortexkit/private-files/-/private-files-0.2.2.tgz",
+    "sha256": "273efe717b9f3166cc9132a59598dfc3d6e9a0da3fbb1fe9dbe06b3ec68354b5",
+    "bytes": 161931
+   },
+   {
+    "path": "node_modules/@cortexkit/store",
+    "url": "https://registry.npmjs.org/@cortexkit/store/-/store-0.2.4.tgz",
+    "sha256": "cdab730a6a8940f781d682746fd13e068c58bb7fedc141b183fe480860621c32",
+    "bytes": 17531
+   },
+   {
+    "path": "node_modules/@cortexkit/subc-client",
+    "url": "https://registry.npmjs.org/@cortexkit/subc-client/-/subc-client-0.30.0.tgz",
+    "sha256": "cf00c3bc4865412fae8afc1cc388d9d5d348b6b5a75565ae28f32f445b45bd7d",
+    "bytes": 2737117
+   }
+  ]
+ },
+ {
+  "app": "pi",
+  "plugin": "anthropic-auth",
+  "folder": "node_modules/@cortexkit/pi-anthropic-auth",
+  "packages": [
+   {
+    "path": "node_modules/@cortexkit/anthropic-auth-core",
+    "url": "https://registry.npmjs.org/@cortexkit/anthropic-auth-core/-/anthropic-auth-core-2.33.1.tgz",
+    "sha256": "41c9bdfff7f8e243b16bb8441e3c7525e496a99502e5f21a6bbba81209d865be",
+    "bytes": 870036
+   },
+   {
+    "path": "node_modules/@cortexkit/claustrum-client",
+    "url": "https://registry.npmjs.org/@cortexkit/claustrum-client/-/claustrum-client-0.29.1.tgz",
+    "sha256": "31bbeb92b4d1d2f746824deb4acbd64019d57ad1c83244dd2f38ddb6ff5b64e6",
+    "bytes": 33600
+   },
+   {
+    "path": "node_modules/@cortexkit/pi-anthropic-auth",
+    "url": "https://registry.npmjs.org/@cortexkit/pi-anthropic-auth/-/pi-anthropic-auth-2.33.1.tgz",
+    "sha256": "86fc8028e209b48ad04e20e47d878dcecb60501d894c3861314f922c52e66bfc",
+    "bytes": 120639
+   },
+   {
+    "path": "node_modules/@cortexkit/private-files",
+    "url": "https://registry.npmjs.org/@cortexkit/private-files/-/private-files-0.2.2.tgz",
+    "sha256": "273efe717b9f3166cc9132a59598dfc3d6e9a0da3fbb1fe9dbe06b3ec68354b5",
+    "bytes": 161931
+   },
+   {
+    "path": "node_modules/@cortexkit/store",
+    "url": "https://registry.npmjs.org/@cortexkit/store/-/store-0.2.4.tgz",
+    "sha256": "cdab730a6a8940f781d682746fd13e068c58bb7fedc141b183fe480860621c32",
+    "bytes": 17531
+   },
+   {
+    "path": "node_modules/@cortexkit/subc-client",
+    "url": "https://registry.npmjs.org/@cortexkit/subc-client/-/subc-client-0.30.0.tgz",
+    "sha256": "cf00c3bc4865412fae8afc1cc388d9d5d348b6b5a75565ae28f32f445b45bd7d",
+    "bytes": 2737117
+   },
+   {
+    "path": "node_modules/jsonc-parser",
+    "url": "https://registry.npmjs.org/jsonc-parser/-/jsonc-parser-3.3.1.tgz",
+    "sha256": "4a0315b8671e7463bae7af7c142cdf19e9aa7ba39eb36dc2df383b8648e3cbc9",
+    "bytes": 27354
+   },
+   {
+    "path": "node_modules/xxhash-wasm",
+    "url": "https://registry.npmjs.org/xxhash-wasm/-/xxhash-wasm-1.1.0.tgz",
+    "sha256": "cddd90f792012cd253728e11a643e15251268a7a9588851ccc51a5c8f16340ad",
+    "bytes": 16075
+   }
+  ]
+ },
+ {
+  "app": "pi",
+  "plugin": "openai-auth",
+  "folder": "node_modules/@cortexkit/pi-openai-auth",
+  "packages": [
+   {
+    "path": "node_modules/@cortexkit/claustrum-client",
+    "url": "https://registry.npmjs.org/@cortexkit/claustrum-client/-/claustrum-client-0.29.1.tgz",
+    "sha256": "31bbeb92b4d1d2f746824deb4acbd64019d57ad1c83244dd2f38ddb6ff5b64e6",
+    "bytes": 33600
+   },
+   {
+    "path": "node_modules/@cortexkit/pi-openai-auth",
+    "url": "https://registry.npmjs.org/@cortexkit/pi-openai-auth/-/pi-openai-auth-1.36.3.tgz",
+    "sha256": "25ebf3c255d78a4e2dfe4cf4e8c1d909372d470e177c59828ee3fdf8a945790c",
+    "bytes": 275903
+   },
+   {
+    "path": "node_modules/@cortexkit/private-files",
+    "url": "https://registry.npmjs.org/@cortexkit/private-files/-/private-files-0.2.2.tgz",
+    "sha256": "273efe717b9f3166cc9132a59598dfc3d6e9a0da3fbb1fe9dbe06b3ec68354b5",
+    "bytes": 161931
+   },
+   {
+    "path": "node_modules/@cortexkit/store",
+    "url": "https://registry.npmjs.org/@cortexkit/store/-/store-0.2.4.tgz",
+    "sha256": "cdab730a6a8940f781d682746fd13e068c58bb7fedc141b183fe480860621c32",
+    "bytes": 17531
+   },
+   {
+    "path": "node_modules/@cortexkit/subc-client",
+    "url": "https://registry.npmjs.org/@cortexkit/subc-client/-/subc-client-0.30.0.tgz",
+    "sha256": "cf00c3bc4865412fae8afc1cc388d9d5d348b6b5a75565ae28f32f445b45bd7d",
+    "bytes": 2737117
+   },
+   {
+    "path": "node_modules/jsonc-parser",
+    "url": "https://registry.npmjs.org/jsonc-parser/-/jsonc-parser-3.3.1.tgz",
+    "sha256": "4a0315b8671e7463bae7af7c142cdf19e9aa7ba39eb36dc2df383b8648e3cbc9",
+    "bytes": 27354
+   }
+  ]
+ },
+ {
+  "app": "pi",
+  "plugin": "claustrum-auth",
+  "folder": "node_modules/@cortexkit/pi-claustrum-auth",
+  "packages": [
+   {
+    "path": "node_modules/@cortexkit/claustrum-client",
+    "url": "https://registry.npmjs.org/@cortexkit/claustrum-client/-/claustrum-client-0.29.1.tgz",
+    "sha256": "31bbeb92b4d1d2f746824deb4acbd64019d57ad1c83244dd2f38ddb6ff5b64e6",
+    "bytes": 33600
+   },
+   {
+    "path": "node_modules/@cortexkit/common-auth",
+    "url": "https://registry.npmjs.org/@cortexkit/common-auth/-/common-auth-0.84.1.tgz",
+    "sha256": "56ed88843cd5687d09c5667b75f5ae07e6c992658a37446e5318c9dacb6a6562",
+    "bytes": 585498
+   },
+   {
+    "path": "node_modules/@cortexkit/pi-claustrum-auth",
+    "url": "https://registry.npmjs.org/@cortexkit/pi-claustrum-auth/-/pi-claustrum-auth-0.8.0.tgz",
+    "sha256": "ceb224512371a3e1ba6d68fac4481901ef8ddf42de9759edf79d60735e955f80",
+    "bytes": 137767
+   },
+   {
+    "path": "node_modules/@cortexkit/private-files",
+    "url": "https://registry.npmjs.org/@cortexkit/private-files/-/private-files-0.2.2.tgz",
+    "sha256": "273efe717b9f3166cc9132a59598dfc3d6e9a0da3fbb1fe9dbe06b3ec68354b5",
+    "bytes": 161931
+   },
+   {
+    "path": "node_modules/@cortexkit/store",
+    "url": "https://registry.npmjs.org/@cortexkit/store/-/store-0.2.4.tgz",
+    "sha256": "cdab730a6a8940f781d682746fd13e068c58bb7fedc141b183fe480860621c32",
+    "bytes": 17531
+   },
+   {
+    "path": "node_modules/@cortexkit/subc-client",
+    "url": "https://registry.npmjs.org/@cortexkit/subc-client/-/subc-client-0.30.0.tgz",
+    "sha256": "cf00c3bc4865412fae8afc1cc388d9d5d348b6b5a75565ae28f32f445b45bd7d",
+    "bytes": 2737117
+   },
+   {
+    "path": "node_modules/jsonc-parser",
+    "url": "https://registry.npmjs.org/jsonc-parser/-/jsonc-parser-3.3.1.tgz",
+    "sha256": "4a0315b8671e7463bae7af7c142cdf19e9aa7ba39eb36dc2df383b8648e3cbc9",
+    "bytes": 27354
+   }
+  ]
+ },
+ {
+  "app": "pi",
+  "plugin": "antigravity-auth",
+  "folder": "node_modules/@cortexkit/pi-antigravity-auth",
+  "packages": [
+   {
+    "path": "node_modules/@cortexkit/antigravity-auth-core",
+    "url": "https://registry.npmjs.org/@cortexkit/antigravity-auth-core/-/antigravity-auth-core-3.2.14.tgz",
+    "sha256": "ab7449c57e09a7b923ae8bed6dfecf868833cbda90ac824d8a85497c31f1ffa5",
+    "bytes": 1004537
+   },
+   {
+    "path": "node_modules/@cortexkit/claustrum-client",
+    "url": "https://registry.npmjs.org/@cortexkit/claustrum-client/-/claustrum-client-0.24.0.tgz",
+    "sha256": "2f3a72143410c694e3953ed0209efbe291f4a75d47e22eecdb294c47530ad964",
+    "bytes": 29457
+   },
+   {
+    "path": "node_modules/@cortexkit/pi-antigravity-auth",
+    "url": "https://registry.npmjs.org/@cortexkit/pi-antigravity-auth/-/pi-antigravity-auth-3.2.14.tgz",
+    "sha256": "0b8e3587c83f3828499ba822ed04ac1b73f3aa4bf949ec619249d9fbe54bd45e",
+    "bytes": 93735
+   },
+   {
+    "path": "node_modules/@cortexkit/private-files",
+    "url": "https://registry.npmjs.org/@cortexkit/private-files/-/private-files-0.2.2.tgz",
+    "sha256": "273efe717b9f3166cc9132a59598dfc3d6e9a0da3fbb1fe9dbe06b3ec68354b5",
+    "bytes": 161931
+   },
+   {
+    "path": "node_modules/@cortexkit/store",
+    "url": "https://registry.npmjs.org/@cortexkit/store/-/store-0.2.4.tgz",
+    "sha256": "cdab730a6a8940f781d682746fd13e068c58bb7fedc141b183fe480860621c32",
+    "bytes": 17531
+   },
+   {
+    "path": "node_modules/@cortexkit/subc-client",
+    "url": "https://registry.npmjs.org/@cortexkit/subc-client/-/subc-client-0.28.0.tgz",
+    "sha256": "4ec91ef280494f4bca18de14d9b34221aa70a393d7e766fbd3ca4c3c227ace7e",
+    "bytes": 2697344
+   },
+   {
+    "path": "node_modules/jsonc-parser",
+    "url": "https://registry.npmjs.org/jsonc-parser/-/jsonc-parser-3.3.1.tgz",
+    "sha256": "4a0315b8671e7463bae7af7c142cdf19e9aa7ba39eb36dc2df383b8648e3cbc9",
+    "bytes": 27354
+   },
+   {
+    "path": "node_modules/xdg-basedir",
+    "url": "https://registry.npmjs.org/xdg-basedir/-/xdg-basedir-5.1.0.tgz",
+    "sha256": "5efa29c81b3fa106d3fb74d009df4aa9d946dcc957bfcc8ab0a635eeebffac73",
+    "bytes": 2624
+   },
+   {
+    "path": "node_modules/zod",
+    "url": "https://registry.npmjs.org/zod/-/zod-4.6.7.tgz",
+    "sha256": "84efd155bed93270286e793fc951be270b536cbd5b0eeb111f0fa3967201d698",
+    "bytes": 1141941
+   }
+  ]
+ }
+]
