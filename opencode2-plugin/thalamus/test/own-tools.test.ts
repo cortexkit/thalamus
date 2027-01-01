@@ -8,6 +8,7 @@ import type { ToolContext, ToolEditor } from "../host.ts";
 import { createQuestions } from "../own/questions.ts";
 import { matches, restrictsShell, rulesForReading } from "../own/rules.ts";
 import type { Rule } from "../own/rules.ts";
+import { runCall } from "../own/running.ts";
 import { createOwnTools } from "../own/tools.ts";
 import { unsent } from "../own/wire.ts";
 import type { OwnAnswer, OwnCall, OwnQuestion, OwnTool, OwnToolReply } from "../own/wire.ts";
@@ -60,8 +61,9 @@ class App {
     hook: async () => ({ dispose: async () => {} }),
   };
   tool = { transform: async (change: (editor: ToolEditor) => void) => {
+    const before = [...this.tools];
     change(fake<ToolEditor>({ get: (id: string) => this.tools.get(id), remove: (id: string) => this.tools.delete(id), add: (tool: Tool) => void this.tools.set(tool.name, tool) }));
-    return { dispose: async () => {} };
+    return { dispose: async () => { this.tools = new Map(before); } };
   } };
 }
 
@@ -84,10 +86,14 @@ class Module {
   asks: OwnQuestion[] = [];
   answers: OwnAnswer[] = [];
   paths: string[] = [];
+  cancels: unknown[] = [];
   ran = 0;
   executed: unknown[] = [];
   fails: unknown[] = [];
   takesBack = false;
+  lost = false;
+  pure = false;
+  missing: string[] | undefined;
   private waiting: OwnQuestion | undefined;
   private changed: (() => void)[] = [];
   private reply(): OwnToolReply {
@@ -101,10 +107,11 @@ class Module {
     this.paths.push(path);
     const error = this.fails.shift();
     if (error !== undefined && error !== null) throw error;
-    if (path === "/own/tools") return { tools: this.tools };
-    if (path === "/own/tools/cancel") return {};
+    if (path === "/own/tools") return { tools: this.tools, ...(this.missing && { missing: this.missing }) };
+    if (path === "/own/tools/cancel") { this.cancels.push((body as { reason?: string }).reason); return {}; }
     if (path === "/own/tools/execute") {
       this.executed.push(body);
+      if (this.lost) return { accepted: true, ...(this.pure && { pure: true }), result: { outcome: "outcome_unknown", code: "result_lost", message: "this call may have run; check its effects before repeating it" } };
       this.advance();
       return this.reply();
     }
@@ -131,14 +138,16 @@ async function setup(version?: string) {
   const settled: (string | undefined)[] = [];
   let kept: OwnTool[] | undefined;
   const errors: unknown[] = [];
+  // Each look at the clock moves it on by `step`.
+  const clock = { at: 0, step: 0 };
   const plugin = () => createOwnTools({
-    call: module.call, questions, settled: (_, waits) => settled.push(waits), onError: (error) => errors.push(error),
+    call: module.call, questions, now: () => (clock.at += clock.step), settled: (_, waits) => settled.push(waits), onError: (error) => errors.push(error),
     kept: { read: async () => kept, write: async (tools) => { kept = structuredClone(tools) as OwnTool[]; } },
   });
-  await plugin().start(app as unknown as Parameters<ReturnType<typeof plugin>["start"]>[0]);
+  const started = (await plugin().start(app as unknown as Parameters<ReturnType<typeof plugin>["start"]>[0]))!;
   const stop = new AbortController();
   const run = (name = "shell", id = "call_1") => app.tools.get(name)!.execute({ path: "a" }, fake<ToolContext>({ sessionID: CHAT, messageID: "msg_1", id, agent: "build", signal: stop.signal }));
-  return { app, module, questions, settled, errors, plugin, run, stop, kept: () => kept, keep: (tools: OwnTool[] | undefined) => { kept = tools; } };
+  return { app, module, questions, settled, errors, plugin, started, run, stop, clock, kept: () => kept, keep: (tools: OwnTool[] | undefined) => { kept = tools; } };
 }
 
 test("a tool with a role takes the app's place, name and permission, and the others stand beside", async () => {
@@ -149,6 +158,28 @@ test("a tool with a role takes the app's place, name and permission, and the oth
   assert.equal(app.tools.get("edit")!.description, "the app's");
   assert.equal(app.tools.get("search")!.options!.permission, undefined);
   assert.deepEqual(await run(), { content: [{ type: "text", text: "ran" }] });
+});
+
+test("a folder whose tools changed since the last start has the new ones as soon as the module names them", async () => {
+  const { app, module, plugin, kept, keep, started } = await setup();
+  const start = async () => {
+    const taken = await plugin().start(app as unknown as Parameters<ReturnType<typeof plugin>["start"]>[0]);
+    for (let turn = 0; turn < 20; turn += 1) await new Promise((resolve) => setImmediate(resolve));
+    return { after: [...app.tools.keys()], taken };
+  };
+  const all = module.tools;
+  await started.dispose();
+  // One was switched off since.
+  module.tools = all.filter(({ name }) => name !== "search");
+  const off = await start();
+  assert.deepEqual([off.after.includes("search"), off.after.includes("shell")], [false, true]);
+  assert.deepEqual(kept(), module.tools);
+  await off.taken!.dispose();
+  assert.equal(app.tools.get("shell")?.description, "the app's");
+  // A part that isn't ready is no reason to take its tools away.
+  keep(all);
+  module.missing = ["magic-context"];
+  assert.ok((await start()).after.includes("search"));
 });
 
 test("the texts of the tools name each tool as OpenCode knows it", async () => {
@@ -169,16 +200,9 @@ test("the texts of the tools name each tool as OpenCode knows it", async () => {
   });
 });
 
-test("the tools come from the last start while CortexKit is away, and a new set waits for the next one", async () => {
-  const { app, module, plugin, kept, keep } = await setup();
-  const before = kept()!;
+test("the tools come from the last start while CortexKit is away", async () => {
+  const { app, module, plugin, keep } = await setup();
   const ctx = app as unknown as Parameters<ReturnType<typeof plugin>["start"]>[0];
-  module.tools = [{ name: "search" }, { name: "new_one" }];
-  app.tools.clear();
-  await plugin().start(ctx);
-  assert.deepEqual([...app.tools.keys()], ["read", "shell", "patch", "search"]);
-  await until(() => kept()!.length === 2);
-  keep(before);
   app.tools.clear();
   module.fails = [unsent("away")];
   await plugin().start(ctx);
@@ -268,6 +292,7 @@ test("a question that nobody waits for any more leaves the screen without touchi
   await assert.rejects(halted, { code: "cancelled" });
   await until(() => app.open.length === 0);
   assert.equal(module.paths.at(-1), "/own/tools/cancel");
+  assert.deepEqual(module.cancels, ["person_stopped"]);
   assert.deepEqual(module.answers, []);
   assert.equal(settled.at(-1), "tool_answer_unknown");
   assert.ok(!app.replies.includes("reject"));
@@ -308,14 +333,72 @@ test("a question taken back before OpenCode has it never reaches the screen", as
   assert.equal(app.asserted.length, 0);
 });
 
+test("a call that ran out of time is cancelled, but not as stopped by the person", async () => {
+  const cancelled: unknown[] = [];
+  const key = { session_id: "s1", call_id: "call_1", call_key: "m1/call_1" };
+  const call = (async (path: string, body: unknown) => {
+    if (path === "/own/tools/cancel") { cancelled.push(body); return {}; }
+    return { pending: true };
+  }) as OwnCall;
+  const never = () => { throw new Error("nobody is asked"); };
+  const ended = await runCall({ call, key, tool: "bash", args: {}, limitMs: 0, signal: new AbortController().signal, ask: never, withdraw: never, now: Date.now, onError: never });
+  assert.deepEqual([ended, cancelled], [{ reply: "unknown" }, [key]]);
+});
+
+test("a call without effects that a restart cut off runs once more, unless it asked the person", async () => {
+  const cut: OwnToolReply = { accepted: true, result: { outcome: "outcome_unknown", code: "provider_route_closed" } };
+  const late: OwnToolReply = { accepted: true, result: { outcome: "outcome_unknown", code: "deadline_exceeded" } };
+  const done: OwnToolReply = { accepted: true, result: { outcome: "completed", result: "seen" } };
+  const run = async (pure: boolean, replies: (OwnToolReply | "asks")[]) => {
+    const keys: string[] = [];
+    const call = (async (path: string, body: { call_key: string; answer?: OwnAnswer }) => {
+      if (path === "/own/tools/execute") keys.push(body.call_key);
+      if (path === "/own/tools/wait" && body.answer === undefined) return new Promise(() => {});
+      const reply = replies.shift();
+      if (reply === "asks") return { pending: true, question: question() };
+      return pure && reply?.result?.outcome === "outcome_unknown" ? { ...reply, pure } : reply;
+    }) as OwnCall;
+    const { reply } = await runCall({
+      call, key: { session_id: "s1", call_id: "call_1", call_key: "m1/call_1" }, tool: "bash_watch", args: {}, limitMs: 60_000, signal: undefined,
+      ask: async () => ({ answer: { outcome: "allowed" } }), withdraw: () => {}, now: Date.now, onError: (error) => { throw error; },
+    });
+    return [reply, keys];
+  };
+  assert.deepEqual(await run(true, [cut, done]), [done, ["m1/call_1", "m1/call_1/again"]]);
+  assert.deepEqual(await run(true, [cut, cut, done]), [{ ...cut, pure: true }, ["m1/call_1", "m1/call_1/again"]], "only once");
+  assert.deepEqual(await run(false, [cut, done]), [cut, ["m1/call_1"]]);
+  assert.deepEqual(await run(true, [late, done]), [{ ...late, pure: true }, ["m1/call_1"]]);
+  assert.deepEqual(await run(true, ["asks", cut, done]), [{ ...cut, pure: true }, ["m1/call_1"]]);
+  // A call that reaches a module about to stop isn't sent on, so any tool's is sent again.
+  const early: OwnToolReply = { accepted: true, result: { outcome: "provider_error", code: "call_not_run", message: "", detail: { reason: "restart" } } };
+  const other: OwnToolReply = { accepted: true, result: { outcome: "provider_error", code: "call_not_run", message: "", detail: null } };
+  assert.deepEqual(await run(true, [cut, early, done]), [done, ["m1/call_1", "m1/call_1/again", "m1/call_1/again2"]]);
+  assert.deepEqual(await run(false, [early, done]), [done, ["m1/call_1", "m1/call_1/again"]]);
+  assert.deepEqual(await run(false, [early, cut, done]), [cut, ["m1/call_1", "m1/call_1/again"]]);
+  assert.deepEqual(await run(true, [other, done]), [other, ["m1/call_1"]]);
+  assert.deepEqual(await run(false, ["asks", early, done]), [early, ["m1/call_1"]]);
+});
+
+test("a lost call says that it changed nothing when the tool that ran has no effects", async () => {
+  const { module, run } = await setup();
+  module.lost = true;
+  await assert.rejects(run("read"), /check its effects/);
+  module.pure = true;
+  await assert.rejects(run("read"), /It changed nothing, so you can call it again/);
+});
+
 test("a call survives a restart of the module, and says so when CortexKit isn't there at all", async () => {
-  const { app, module, run } = await setup();
+  const { app, module, run, clock } = await setup();
   module.asks = [question()];
   module.fails = [new Error("connection lost"), null, unsent("away"), unsent("away")];
   const running = run();
   await until(() => app.open.length === 1);
   app.open[0]!.settle();
   assert.deepEqual(await running, { content: [{ type: "text", text: "ran" }] });
+  // A restart takes about 15 seconds.
+  clock.step = 5_000;
+  module.fails = Array.from({ length: 3 }, () => unsent("away"));
+  assert.deepEqual(await run(), { content: [{ type: "text", text: "ran" }] });
   module.fails = Array.from({ length: 50 }, () => unsent("away"));
   await assert.rejects(run(), /CortexKit isn't running, so nothing was done.*OpenCode's own tools/);
 });

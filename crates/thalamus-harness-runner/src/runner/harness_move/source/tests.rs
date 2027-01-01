@@ -137,7 +137,7 @@ fn opus() -> Model {
     Model::new("anthropic".into(), "claude-opus-5".into())
 }
 
-/// The rows of `entries` for a destination on `target`, as `[source, role, blocks, from]`.
+/// The rows of `entries` for a destination on `target`, as `[source, role, blocks, from, cuts]`.
 fn rows(entries: &[Entry], target: Model) -> Vec<Value> {
     let (_root, package) = write(entries);
     let messages = read(&package).unwrap();
@@ -167,7 +167,12 @@ fn rows(entries: &[Entry], target: Model) -> Vec<Value> {
                 })
                 .collect();
             let source = entry.source.map(|source| source.mid);
-            json!([source, entry.role.as_str(), entry.blocks, from])
+            let cuts: Vec<_> = entry
+                .cuts
+                .iter()
+                .map(|cut| json!([cut.call_id, cut.block, cut.cut]))
+                .collect();
+            json!([source, entry.role.as_str(), entry.blocks, from, cuts])
         })
         .collect()
 }
@@ -207,23 +212,108 @@ fn a_result_goes_to_its_own_call_when_an_id_repeats() {
     assert_eq!(rows[3][3], json!([[6, [0, 1], []]]));
 }
 
-/// A destination answers calls by id. When a reply uses one id for two calls, their results
-/// stand in the order of the calls, whatever order they are stored in.
+/// Results stay in storage order, with the id and counts of the call they answer.
 #[test]
 fn two_calls_of_a_reply_with_one_id_keep_their_results() {
-    let mut first = called("a", "same", "first", Some((3, 1)));
-    first["cut"] = json!({"lines_omitted":1,"bytes_omitted":2});
+    let first = called("a", "same", "first", Some((3, 1)));
+    let mut second = called("b", "same", "second", Some((3, 0)));
+    second["cut"] = json!({"lines_omitted":1,"bytes_omitted":2});
     let chat = [
-        reply(
-            2,
-            json!([first, called("b", "same", "second", Some((3, 0)))]),
-        ),
+        reply(2, json!([first, second])),
         results(3),
         text(4, "assistant", "Done."),
     ];
     let rows = rows(&chat, opus());
-    assert_eq!(output(&rows[1], 0), ("same", "first"));
-    assert_eq!(output(&rows[1], 1), ("same", "second"));
+    let second = "call_d729683f3b629a95024d879e";
+    assert_eq!(rows[0][2][0]["id"], "same");
+    assert_eq!(rows[0][2][1]["id"], second);
+    assert_eq!(output(&rows[1], 0), (second, "second"));
+    assert_eq!(output(&rows[1], 1), ("same", "first"));
+    assert_eq!(
+        rows[1][4],
+        json!([[second,0,{"lines_omitted":1,"bytes_omitted":2}]])
+    );
+}
+
+#[test]
+fn three_calls_share_an_id_only_within_their_reply() {
+    let chat = [
+        reply(
+            2,
+            json!([
+                called("a", "same", "first", None),
+                called("b", "same", "second", None),
+                called("c", "same", "third", None),
+            ]),
+        ),
+        reply(3, json!([called("a", "same", "later", None)])),
+    ];
+    let translated = rows(&chat, opus());
+    assert_eq!(translated, rows(&chat, opus()));
+    let ids = [
+        "same",
+        "call_d729683f3b629a95024d879e",
+        "call_cf88a243ac6c82b4f3994a32",
+    ];
+    for (at, (id, words)) in ids
+        .into_iter()
+        .zip(["first", "second", "third"])
+        .enumerate()
+    {
+        assert_eq!(translated[0][2][at]["id"], id);
+        assert_eq!(output(&translated[1], at), (id, words));
+    }
+    assert_eq!(translated[2][2][0]["id"], "same");
+    assert_eq!(output(&translated[3], 0), ("same", "later"));
+}
+
+#[test]
+fn a_notice_stays_with_its_result_when_both_calls_report_the_delivery() {
+    let delivery =
+        json!([{"send_id":"note","sender":"module","text":"Look again.","text_bytes":11}]);
+    let mut first = called("a", "same", "first", None);
+    let mut second = called("b", "same", "second", None);
+    first["delivered"] = delivery.clone();
+    second["delivered"] = delivery;
+    let mut reply = reply(2, json!([first, second]));
+    reply.facts = Some(
+        serde_json::from_value(json!({"notices":[{
+            "part":1,"call_key":"m2/same","send_id":"note","sender":"module",
+            "text":"Look again.","delivered_as":"tool_result"
+        }]}))
+        .unwrap(),
+    );
+    let translated = rows(&[reply], opus());
+    assert_eq!(output(&translated[1], 0), ("same", "first"));
+    assert_eq!(
+        output(&translated[1], 1),
+        ("call_d729683f3b629a95024d879e", "second\n\nLook again.")
+    );
+}
+
+#[test]
+fn distinct_ids_leave_the_translated_rows_byte_identical() {
+    let chat = [reply(
+        2,
+        json!([
+            called("a", "original_a", "first", None),
+            called("b", "original_b", "second", None),
+        ]),
+    )];
+    let expected = json!([
+        ["m2","assistant",[
+            {"type":"tool_use","id":"original_a","name":"mcp__thalamus__read","input":{"path":"a"}},
+            {"type":"tool_use","id":"original_b","name":"mcp__thalamus__read","input":{"path":"b"}}
+        ],[[2,[0,2],["a","b"]]],[]],
+        [null,"user",[
+            {"type":"tool_result","tool_use_id":"original_a","content":[{"type":"text","text":"first"}]},
+            {"type":"tool_result","tool_use_id":"original_b","content":[{"type":"text","text":"second"}]}
+        ],[[2,[0,2],[]]],[]]
+    ]);
+    assert_eq!(
+        serde_json::to_vec(&rows(&chat, opus())).unwrap(),
+        serde_json::to_vec(&expected).unwrap()
+    );
 }
 
 /// The results stand right after their reply, also when somebody wrote between them. The

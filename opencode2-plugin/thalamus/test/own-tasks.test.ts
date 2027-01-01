@@ -24,6 +24,7 @@ class App {
   active: Record<string, object | undefined> = { anthropic: { type: "credential", id: "cre_1", method: "oauth", label: "me@example.com" } };
   sessions = new Map<string, Record<string, any>>();
   sent: Sent[] = [];
+  listed: object[] = [];
   // Whether OpenCode offers a limit for the answer; it doesn't for ChatGPT's sign-in.
   limit: number | undefined = 32_000;
   reply: (signal: AbortSignal) => Promise<unknown> = async () => ({ text: "A summary.", tokens: TOKENS, cost: 0 });
@@ -42,7 +43,7 @@ class App {
       hook: async (name: string, callback: (event: any) => void) => { assert.equal(name, "generate"); this.hook = callback; return { dispose: async () => {} }; },
       create: async (input: object) => { const id = `ses_task_${this.sessions.size + 1}`; this.sessions.set(id, input); return { id, ...input }; },
       remove: async ({ sessionID }: { sessionID: string }) => { this.sessions.delete(sessionID); },
-      list: async () => ({ data: [...this.sessions].map(([id, input]) => ({ id, ...input })) }),
+      list: async (input: object) => ({ data: (this.listed.push(input), [...this.sessions].map(([id, input]) => ({ id, ...input }))) }),
       generate: async ({ sessionID, prompt }: { sessionID: string; prompt: string }, { signal }: { signal: AbortSignal }) => {
         if (this.unbuilt !== undefined) throw this.unbuilt;
         const event = {
@@ -98,6 +99,16 @@ test("a task without a chat gets a session in the project's folder", async () =>
   assert.deepEqual([app.sessions.get("ses_task_1")!.location, app.sessions.get("ses_task_1")!.parentID], [{ directory: "/work/project" }, undefined]);
   await tasks.stop();
   assert.equal(app.sessions.size, 0);
+});
+
+test("a task without a chat goes under the folder's newest chat, so that no list of chats shows it", async () => {
+  const { app, tasks } = await setup();
+  const { chat: _, ...nightly } = task();
+  app.sessions.set("ses_left", { metadata: { cortexkit_task: Date.now() } }).set("ses_newest", {}).set("ses_older", {});
+  await tasks.run(nightly);
+  const { parentID, location } = app.sessions.get("ses_task_4")!;
+  assert.deepEqual([parentID, location], ["ses_newest", undefined]);
+  assert.deepEqual(app.listed.at(-1), { directory: "/work/project", parentID: null, archived: false, order: "desc", limit: 5 });
 });
 
 test("asked again for the same task, the app answers and doesn't ask the model twice", async () => {

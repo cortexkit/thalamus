@@ -36,12 +36,29 @@ pub struct ClosedHistory {
     floor: u64,
     checkpoints: Vec<(u64, u64)>,
     move_cut: Option<u64>,
-    /// End ordinal and tag checkpoint of a full translation whose positional
-    /// count doesn't reach the checkpoint the original runner handed over.
-    unknown_prefix: Option<(u64, u64)>,
+    /// The messages up to the move's cut whose part numbers don't count.
+    unknown: Option<UnknownStretch>,
     model: Option<ModelRef>,
     #[cfg(test)]
     pub(in crate::runner) held: std::sync::Arc<Held>,
+}
+
+/// Messages of a chat that came from another runner, which were numbered here by position. The
+/// numbers after the cut go on above the checkpoint that the original runner handed over.
+#[derive(Clone, Copy, Debug)]
+struct UnknownStretch {
+    /// 1 when the count doesn't match the checkpoint of a full translation. Otherwise the first
+    /// message with a number above the checkpoint: a later message has that number, too, and it
+    /// is the one that the number means.
+    from: u64,
+    cut: u64,
+    checkpoint: u64,
+}
+
+impl UnknownStretch {
+    fn holds(&self, at: u64) -> bool {
+        (self.from..=self.cut).contains(&at)
+    }
 }
 
 /// A message in use, for a change of harness: what a closed message has, and what the
@@ -172,7 +189,8 @@ impl Runner {
             .map_err(|why| Refusal::transient(&why))?;
         let mut checkpoints = Vec::new();
         let mut move_cut = None;
-        let mut unknown_prefix = None;
+        let mut unknown = None;
+        let mut moved_checkpoint = None;
         let mut floor = 0;
         let mut first = 1;
         if let Some(views) = views {
@@ -202,6 +220,7 @@ impl Runner {
             };
             if let Some(moved) = &views.moved {
                 add(&moved.through, moved.checkpoint, true)?;
+                moved_checkpoint = Some(moved.checkpoint);
             }
             if let Some(base) = views
                 .base
@@ -234,7 +253,11 @@ impl Runner {
                             tx.numbers_through(at, Some(&seed.cut))
                         })?;
                         if counted.is_some_and(|high| high != checkpoint) {
-                            unknown_prefix = Some((cut, checkpoint));
+                            unknown = Some(UnknownStretch {
+                                from: 1,
+                                cut,
+                                checkpoint,
+                            });
                             for (at, high) in &mut checkpoints {
                                 if *at == cut {
                                     *high = checkpoint;
@@ -253,6 +276,21 @@ impl Runner {
                 }
             }
         }
+        if let (None, Some(cut), Some(checkpoint)) = (unknown, move_cut, moved_checkpoint) {
+            let from = self.store.read(session_ref, |tx| {
+                let Some(at) = line.indexed(cut) else {
+                    return Ok(None);
+                };
+                tx.numbered_above(at, checkpoint)
+            })?;
+            unknown = from
+                .and_then(|at| line.mapped(at))
+                .map(|from| UnknownStretch {
+                    from,
+                    cut,
+                    checkpoint,
+                });
+        }
         let model = if session.compaction.is_some() {
             self.request_route(session_ref, &session)?.model
         } else {
@@ -270,7 +308,7 @@ impl Runner {
             floor,
             checkpoints,
             move_cut,
-            unknown_prefix,
+            unknown,
             model,
             #[cfg(test)]
             held: Default::default(),
@@ -441,7 +479,7 @@ pub(in crate::runner) fn name_by_position(message: &mut NeutralMessage) {
 impl ClosedHistory {
     /// Only a whole, hidden stretch can be left behind without its old tags.
     pub(in crate::runner) fn lost_through(&self, cut: u64) -> bool {
-        self.unknown_prefix.is_some_and(|(last, _)| last == cut)
+        self.unknown.is_some_and(|unknown| unknown.cut == cut)
     }
 
     /// The by-id reads used to place messages left behind by an OpenCode restart.
@@ -627,10 +665,10 @@ impl ClosedHistory {
         first: u64,
         purpose: Purpose,
     ) -> Result<(u64, bool), Refusal> {
-        let unknown = self.unknown_prefix.filter(|_| purpose == Purpose::Sealed);
-        if let Some((cut, checkpoint)) = unknown {
-            if first <= cut + 1 {
-                return Ok((checkpoint, false));
+        let unknown = self.unknown.filter(|_| purpose == Purpose::Sealed);
+        if let Some(unknown) = unknown.filter(|unknown| first > unknown.from || unknown.from == 1) {
+            if first <= unknown.cut + 1 {
+                return Ok((unknown.checkpoint, false));
             }
         }
         if first <= self.first {
@@ -646,6 +684,13 @@ impl ClosedHistory {
         let (checked, tag) = runner.store.read(&self.reference, |tx| {
             if !numbering_checked(tx, &self.lineage, prior)? {
                 return Ok((false, None));
+            }
+            if let Some(unknown) = unknown {
+                let after = self.line.indexed(unknown.cut).map_or(0, |cut| cut + 1);
+                let counted = tx.lowest_numbered_from(after)?;
+                if first > unknown.cut && counted.is_none_or(|(at, _)| at > prior) {
+                    return Ok((true, Some(unknown.checkpoint)));
+                }
             }
             let Some(recent) = numbers_through(tx, &self.lineage, prior)? else {
                 return Ok((true, None));

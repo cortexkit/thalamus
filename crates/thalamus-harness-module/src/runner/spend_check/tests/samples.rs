@@ -133,6 +133,7 @@ async fn budget_check_samples_record_body_and_carrier_for_head_worker_and_scopel
                     "astrocyte",
                     "hold-a",
                     None,
+                    false,
                     VERDICT_WAIT
                 )
                 .await
@@ -180,6 +181,7 @@ async fn budget_check_samples_of_an_owner_whose_approvals_cover_a_turn() {
                 &owed.owner,
                 &owed.hold_id,
                 ended,
+                owed.nothing_sent,
                 VERDICT_WAIT
             )
             .await

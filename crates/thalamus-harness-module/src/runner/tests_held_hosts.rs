@@ -607,6 +607,58 @@ async fn a_recorded_send_replays_byte_for_byte_during_recovery_without_store_or_
     );
 }
 
+/// A message that comes while the module still starts the chat's server waits for the server.
+#[tokio::test]
+async fn a_message_waits_for_a_server_that_is_being_started() {
+    use crate::runner::held_ends::HeldHost;
+    use std::time::Duration;
+    for known in [false, true] {
+        let f = held_fixture();
+        if known {
+            f.call(&owner(), "session.send", send("before", "first"))
+                .await
+                .unwrap();
+            f.observe(&owner().session_ref().unwrap()).await;
+        }
+        let server = HeldHost::Opencode2;
+        let classify = |now| *f.host.held_classification.lock().unwrap() = now;
+        classify(host::HeldClassification::NotClassified);
+        f.runner.host_starting(server.clone());
+        let runner = f.runner.clone();
+        let asked = tokio::spawn(async move {
+            let body = json!({"method":"session.send","params":send("meanwhile", "second")});
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            let body = body.to_string();
+            runner
+                .dispatch_with_deadline(&owner(), body.as_bytes(), deadline)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!asked.is_finished(), "known: {known}");
+        classify(host::HeldClassification::Attached);
+        f.runner.host_started(&server);
+        let reply: Value = serde_json::from_str(&asked.await.unwrap().unwrap()).unwrap();
+        assert_ne!(reply["state"], "refused", "known: {known}: {reply}");
+
+        // A server that isn't being started is no reason to wait, and a caller's deadline holds.
+        classify(host::HeldClassification::Unknown);
+        for starts in [false, true] {
+            if starts {
+                f.runner.host_starting(server.clone());
+            }
+            let body = json!({"method":"session.send","params":send("later", "third")}).to_string();
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
+            let refused = f
+                .runner
+                .dispatch_with_deadline(&owner(), body.as_bytes(), deadline)
+                .await
+                .unwrap_err();
+            assert_eq!(refused.detail.unwrap()["reason"], "recovering");
+            assert_eq!(tokio::time::Instant::now() >= deadline, starts);
+        }
+    }
+}
+
 async fn display_gap_fixture(kind: &str, restart: bool) -> Vec<Value> {
     let mut f = held_fixture();
     f.call(&owner(), "session.send", send("live reply", "display-gap"))

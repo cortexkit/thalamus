@@ -10,9 +10,8 @@
 //! session apart is a lock of their own, and an abort stops a running one through [`Running`].
 
 use super::{
-    border, calls, fetch, files::Files, moving, source, state, unavailable, waiting, Chat,
+    border, calls, fetch, files::Files, moving, source, state, unavailable, waiting, Border, Chat,
     Direction, Elsewhere, Import, Intent, Leaving, Phase, Refusal, Runner, Served, Setup,
-    Translate,
 };
 use crate::agent_data::cuts;
 use crate::management::OpenModel;
@@ -170,19 +169,11 @@ impl Runner {
         let direction = Direction::for_target(&request.to)?;
         let destination = binding.session_ref()?;
         let place = Place::of(binding)?;
-        let translate = Translate {
-            session_ref: destination.clone(),
-            to: request.to.clone(),
-            model: super::move_in::Model {
-                provider: request.model.provider.clone(),
-                model: request.model.model.clone(),
-            },
-            session_name: request.session_name.clone(),
-            through_mid: None,
-            dry_run: false,
-            border: Some(border::after_parts(&sealed.parts)),
+        let target_model = super::move_in::Model {
+            provider: request.model.provider.clone(),
+            model: request.model.model.clone(),
         };
-        self.check_request(direction, &translate)?;
+        self.check_target_model(direction, &target_model)?;
         if !self.hosts.contains_key(direction.target()) {
             return Err(super::disabled_target(direction));
         }
@@ -199,7 +190,7 @@ impl Runner {
                     && from.parts == sealed.parts
                     && crate::module_identity::same_principal(place.owner, &from.owner)
             });
-            if !same || staged.intent.setup.model != translate.model {
+            if !same || staged.intent.setup.model != target_model {
                 return Err(moving());
             }
             // Everything but an unfinished translation needs nothing from the package.
@@ -213,7 +204,7 @@ impl Runner {
                 };
                 let recorded = (staged.phase, staged.ready);
                 return self
-                    .stage_and_publish(&chat, &staged.intent, recorded, None, true)
+                    .stage_and_publish(&chat, &staged.intent, recorded, None)
                     .await;
             }
         }
@@ -258,8 +249,14 @@ impl Runner {
         };
 
         let _destination = self.send_gate(&destination).await;
-        let (intent, phase, ready) =
-            self.record_elsewhere(direction, &translate, leaving, elsewhere)?;
+        let border = border::after_parts(&sealed.parts);
+        let (intent, phase, ready) = self.record_elsewhere(
+            &destination,
+            (direction, &binding.identity.session, &target_model),
+            border,
+            leaving,
+            elsewhere,
+        )?;
         let chat = Chat {
             reference: &header.source.session_ref,
             leaving,
@@ -270,7 +267,7 @@ impl Runner {
             list: Some(list),
             package: Some(package),
         };
-        self.stage_and_publish(&chat, &intent, (phase, ready), Some(&import), true)
+        self.stage_and_publish(&chat, &intent, (phase, ready), Some(&import))
             .await
     }
 
@@ -292,12 +289,12 @@ impl Runner {
     /// stopped while it translated.
     fn record_elsewhere(
         &self,
-        direction: Direction,
-        request: &Translate,
+        destination: &str,
+        (direction, name, model): (Direction, &str, &super::move_in::Model),
+        border: Border,
         leaving: Leaving<'_>,
         elsewhere: Elsewhere,
     ) -> Result<(Intent, Phase, Option<state::Ready>), Refusal> {
-        let destination = &request.session_ref;
         self.store
             .cuts
             .db
@@ -314,18 +311,28 @@ impl Runner {
                     Uuid::new_v4(),
                     leaving,
                     direction,
-                    Setup::of(leaving, &request.model),
-                    request.session_name.clone(),
+                    Setup::of(leaving, model),
+                    Some(name.to_owned()),
                 );
                 let mut intent = match intent {
                     Ok(intent) => intent,
                     Err(refusal) => return Ok(Err(refusal)),
                 };
-                intent.border.clone_from(&request.border);
+                intent.border = Some(border);
                 intent.elsewhere = Some(elsewhere);
                 let refs = super::source_refs(destination, direction.target())?;
                 cuts::begin(tx, &intent.cut_id(), &refs, std::iter::empty())?;
-                state::begin(tx, &intent, request)?;
+                state::begin(
+                    tx,
+                    &intent,
+                    &state::ImportKey {
+                        session_ref: destination,
+                        to: direction.target(),
+                        model,
+                        session_name: name,
+                        through_mid: None,
+                    },
+                )?;
                 Ok(Ok((intent, Phase::Building, None)))
             })
             .map_err(unavailable)?
