@@ -48,6 +48,11 @@ pub(super) const LAST_RUN_ORDINAL: &str =
     "SELECT ordinal FROM harness_runner_entry INDEXED BY harness_runner_entry_run
      WHERE session_ref=?1 AND lineage=?2 AND run_id=?3 ORDER BY ordinal DESC LIMIT 1";
 
+/// The oldest entry of run `?3`.
+const FIRST_RUN_ORDINAL: &str =
+    "SELECT ordinal FROM harness_runner_entry INDEXED BY harness_runner_entry_run
+     WHERE session_ref=?1 AND lineage=?2 AND run_id=?3 ORDER BY ordinal LIMIT 1";
+
 /// [`LAST_RUN_ORDINAL`], passing over the messages named in the JSON list `?4`.
 pub(super) const LAST_VISIBLE_RUN_ORDINAL: &str =
     "SELECT ordinal FROM harness_runner_entry INDEXED BY harness_runner_entry_run
@@ -55,6 +60,16 @@ pub(super) const LAST_VISIBLE_RUN_ORDINAL: &str =
        AND mid NOT IN (SELECT value FROM json_each(?4)) ORDER BY ordinal DESC LIMIT 1";
 
 impl Tx<'_> {
+    /// The number of the first message of run `run`, if it has one yet.
+    pub(crate) fn first_of_run(&self, lineage: &str, run: &str) -> rusqlite::Result<Option<u64>> {
+        self.tx
+            .prepare_cached(FIRST_RUN_ORDINAL)?
+            .query_row(params![self.session_ref, lineage, run], |row| {
+                read_u64(row, 0)
+            })
+            .optional()
+    }
+
     pub(crate) fn native_part_position(
         &self,
         lineage: &str,
