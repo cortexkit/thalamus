@@ -327,8 +327,7 @@ fn build(order: &Order<'_>, records: &mut Records, folder: &Path) -> Result<(), 
         .parent()
         .ok_or_else(|| failed("the chat's database has no folder"))?;
     make_dirs(parent)?;
-    fill(&file, &facts, records)?;
-    read_back(&file, &facts, records)?;
+    tables(&file, &facts, records)?;
     for name in records.files().map_err(failed)?.into_keys() {
         let path = order
             .host
@@ -350,6 +349,23 @@ fn build(order: &Order<'_>, records: &mut Records, folder: &Path) -> Result<(), 
         .map_err(failed)?;
     sync(parent)?;
     sync(folder)
+}
+
+fn tables(file: &Path, facts: &Facts, records: &mut Records) -> Result<(), Refused> {
+    fill(file, facts, records)?;
+    read_back(file, facts, records)
+}
+
+/// Build just the tables, without installing a chat, a host layout or attachment files.
+/// Display readers can take what they need from the host facts in the stream itself.
+pub(in crate::agent_streams) fn private_tables(
+    file: &Path,
+    info: &[u8],
+    records: &mut Records,
+) -> Result<serde_json::Map<String, serde_json::Value>, Refused> {
+    let facts = Facts::decode(info).map_err(failed)?;
+    tables(file, &facts, records)?;
+    Ok(facts.host)
 }
 
 /// Create the database `file` and insert every row.

@@ -28,6 +28,12 @@ const GROUPS_NOT_DECLARED: &[(&str, &str, &str)] = &[
     ("fork_tools", "OPCA", WITH_THE_HOST),
     ("restart_survival", "OPCA", WITH_THE_HOST),
     ("sealed_history", "OPCA", WITH_THE_HOST),
+    (
+        "kept_items",
+        "OPCA",
+        "a plan marks an item optional only for a runner that takes `fetch-plan-optional-tools/v1`; \
+         here a refresh without a provider's answer is refused and the plan in force stays",
+    ),
     // OpenCode 2 declares it by itself from 2.6.0 on.
     ("persistent_reasoning", "O", WITH_THE_HOST),
     (

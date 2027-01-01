@@ -51,6 +51,7 @@ pub(crate) fn carry_concurrent_writes(
         retention: _,
         retention_policy: _,
         released: _,
+        release_kept_history: _,
         hold: _,
         compaction: _,
         serving_facts: _,
@@ -144,6 +145,7 @@ pub(crate) fn carry_concurrent_writes(
     carry!(retention);
     carry!(retention_policy);
     carry!(released);
+    carry!(release_kept_history);
     carry!(owner);
     carry!(awaiting_adopt);
     carry!(history_intake_open);

@@ -294,7 +294,7 @@ struct ModelFactsDeployment {
 #[serde(deny_unknown_fields)]
 struct PersonalChats {
     #[serde(default)]
-    enabled: bool,
+    enabled: Option<bool>,
 }
 
 fn present<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
@@ -613,7 +613,9 @@ pub(crate) struct LaunchConfig {
     /// it was at the start.
     pub personal: settings::personal::Choices,
     pub model_facts_enabled: bool,
-    pub personal_chats_enabled: bool,
+    /// Whether chats in a person's own apps are served. `None` opens their store when they are
+    /// first asked for.
+    pub personal_chats: Option<bool>,
     /// The OpenCode 2 that `config.json` names, while it is switched on. In the copy that
     /// [`Self::with_installed`] makes, also the installed one.
     pub opencode2: Option<crate::opencode2::Config>,
@@ -726,7 +728,7 @@ impl LaunchConfig {
             && self.antigravity == other.antigravity
             && self.finds_antigravity == other.finds_antigravity
             && self.model_facts_enabled == other.model_facts_enabled
-            && self.personal_chats_enabled == other.personal_chats_enabled
+            && self.personal_chats == other.personal_chats
     }
 
     pub(crate) fn read(data: &Path, deployment: &Path, user: &Path) -> Result<Self, FileProblem> {
@@ -823,7 +825,7 @@ impl LaunchConfig {
             settings,
             // An installed OpenCode has no model list of its own.
             model_facts_enabled: deployment.model_facts.enabled || finds_opencode2,
-            personal_chats_enabled: deployment.personal_chats.enabled,
+            personal_chats: deployment.personal_chats.enabled,
             opencode2,
             finds_opencode2,
             user_folder: PathBuf::new(),

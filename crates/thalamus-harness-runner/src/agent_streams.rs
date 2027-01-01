@@ -21,6 +21,7 @@ pub(crate) mod files;
 pub mod frame;
 pub mod hash;
 pub mod journal;
+pub mod kept_parts;
 pub mod live;
 pub mod producer;
 pub mod records;
@@ -215,6 +216,15 @@ fn note(store: &cortexkit_store::SqliteStore, session_ref: &str, change: Change)
             producer.wake.notify_one();
         }
     }
+}
+
+#[cfg(feature = "test-seams")]
+pub fn note_change_for_test(
+    store: &cortexkit_store::SqliteStore,
+    session_ref: &str,
+    change: Change,
+) {
+    note(store, session_ref, change);
 }
 
 fn subscribe(store: &Arc<cortexkit_store::SqliteStore>) -> (Arc<Inbox>, Arc<tokio::sync::Notify>) {

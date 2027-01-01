@@ -519,6 +519,14 @@ const LINE_CHANGED_FROM: &str = "SELECT MIN(ordinal) FROM (
         AND NOT EXISTS(SELECT 1 FROM harness_runner_entry o WHERE o.session_ref=?1 AND o.lineage=?2
             AND o.ordinal=n.ordinal))";
 
+/// A session's change signal: how often what is stored of it changed, and how often only its live
+/// words did. A reader that doesn't follow the words needn't wake for them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Changes {
+    pub stored: u64,
+    pub words: u64,
+}
+
 #[derive(Clone)]
 pub struct Store {
     db: damage::MainDatabase,
@@ -540,7 +548,7 @@ pub struct Store {
     /// Readers of each session's harness store, from which host messages are read back.
     pub content: Arc<harness_content::ContentSources>,
     /// Per session: a counter bumped after each committed write that appended events.
-    signals: Arc<Mutex<HashMap<String, watch::Sender<u64>>>>,
+    signals: Arc<Mutex<HashMap<String, watch::Sender<Changes>>>>,
     native_sessions: Arc<Mutex<native_sessions::Index>>,
     refusal_health: Arc<Mutex<refusal_health::Index>>,
     /// What `own_signs.sql` decided for this store, once it was asked.
@@ -699,6 +707,64 @@ fn decode<T: DeserializeOwned>(text: &str) -> rusqlite::Result<T> {
             format!("runner record from a newer writer: {e}").into(),
         )
     })
+}
+
+pub(crate) struct FragmentSession {
+    pub(crate) harness: String,
+    session: String,
+    lineage: String,
+    incarnation: Option<String>,
+    expired: bool,
+}
+
+impl FragmentSession {
+    pub(crate) fn incarnation(self) -> String {
+        self.incarnation
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| super::legacy_incarnation(&self.session, &self.lineage))
+    }
+}
+
+pub(crate) fn fragment_session(
+    conn: &rusqlite::Connection,
+    session_ref: &str,
+) -> rusqlite::Result<Option<FragmentSession>> {
+    // The stream and discard workers don't need the session's shared record parts.
+    conn.prepare_cached(
+        "SELECT json_extract(record,'$.harness'), json_extract(record,'$.session'),
+                json_extract(record,'$.lineage'), json_extract(record,'$.incarnation'),
+                json_extract(record,'$.expired_at') IS NOT NULL
+         FROM harness_runner_session WHERE session_ref=?1",
+    )?
+    .query_row([session_ref], |row| {
+        Ok(FragmentSession {
+            harness: row.get(0)?,
+            session: row.get(1)?,
+            lineage: row.get(2)?,
+            incarnation: row.get(3)?,
+            expired: row.get(4)?,
+        })
+    })
+    .optional()
+}
+
+pub(crate) fn fragment_binding(
+    conn: &rusqlite::Connection,
+    session_ref: &str,
+) -> rusqlite::Result<Option<(FragmentSession, Option<u64>)>> {
+    let Some(record) = fragment_session(conn, session_ref)?.filter(|r| !r.expired) else {
+        return Ok(None);
+    };
+    // The index preserves the host's written time across moves. Activity and store update
+    // times can be much newer than the messages already held in the backup.
+    let first = conn
+        .prepare_cached(
+            "SELECT written_at FROM harness_runner_message_index WHERE session_ref=?1
+             ORDER BY ordinal LIMIT 1",
+        )?
+        .query_row([session_ref], |row| read_u64(row, 0))
+        .optional()?;
+    Ok(Some((record, first)))
 }
 
 pub(crate) mod user_commands;
@@ -2155,24 +2221,24 @@ impl Store {
             .db
             .with_read(|conn| thalamus_harness::high_water::is_moved_reference(conn, reference))?)
     }
-    fn sender(&self, session_ref: &str) -> watch::Sender<u64> {
+    fn sender(&self, session_ref: &str) -> watch::Sender<Changes> {
         self.signals
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .entry(session_ref.to_owned())
-            .or_insert_with(|| watch::channel(0).0)
+            .or_insert_with(|| watch::channel(Changes::default()).0)
             .clone()
     }
     /// A receiver of `session_ref`'s change signal. It sees every bump made after it was
     /// created, so a reader that subscribes before reading never misses an append. It
     /// subscribes under the map's lock, so [`Store::forget_unread_signals`] never drops
     /// the sender between its lookup and the subscription.
-    pub fn changes(&self, session_ref: &str) -> watch::Receiver<u64> {
+    pub fn changes(&self, session_ref: &str) -> watch::Receiver<Changes> {
         self.signals
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .entry(session_ref.to_owned())
-            .or_insert_with(|| watch::channel(0).0)
+            .or_insert_with(|| watch::channel(Changes::default()).0)
             .subscribe()
     }
     /// Drop the change signal of each session `forget` names that no reader receives: a
@@ -2185,7 +2251,16 @@ impl Store {
     }
     pub(crate) fn window_changed(&self, session_ref: &str) {
         self.sender(session_ref)
-            .send_modify(|n| *n = n.wrapping_add(1));
+            .send_modify(|changes| changes.stored = changes.stored.wrapping_add(1));
+    }
+    #[cfg(test)]
+    pub(crate) fn event_reads(&self) -> u64 {
+        self.event_reads.load(Ordering::SeqCst)
+    }
+    /// Live words of the session changed, and nothing that is stored.
+    pub(crate) fn words_changed(&self, session_ref: &str) {
+        self.sender(session_ref)
+            .send_modify(|changes| changes.words = changes.words.wrapping_add(1));
     }
     /// Write transactions so far by the source line that opened each (reads through
     /// [`Store::read`] are not counted).
@@ -2570,7 +2645,7 @@ impl Store {
         // reads the events this write appended (or the lifetime it ended).
         if appended {
             self.sender(session_ref)
-                .send_modify(|n| *n = n.wrapping_add(1));
+                .send_modify(|changes| changes.stored = changes.stored.wrapping_add(1));
         }
         Ok(value)
     }
@@ -2766,7 +2841,7 @@ impl Store {
         }
         if appended {
             self.sender(session_ref)
-                .send_modify(|n| *n = n.wrapping_add(1));
+                .send_modify(|changes| changes.stored = changes.stored.wrapping_add(1));
         }
         Ok(value)
     }
@@ -2999,25 +3074,19 @@ impl Store {
         );
         let changed = std::cell::RefCell::new(None);
         self.db
-            .with_read(|connection| {
+            .with_snapshot(|tx| {
                 #[cfg(any(test, feature = "test-seams"))]
                 let _holding = Holding::pool();
-                connection.set_prepared_statement_cache_capacity(STATEMENTS_KEPT);
-                // `with_read` runs this inside a read transaction it opened, but a `Tx`
-                // is built over a `rusqlite::Transaction`, which only opening one yields.
-                // Its transaction has read nothing yet, so it is ended and this one is
-                // opened in its place; the snapshot is still taken by the first query
-                // `f` makes. Another is begun afterwards for `with_read` to end.
-                connection.execute_batch("COMMIT")?;
-                let value = connection
-                    .unchecked_transaction()
-                    .and_then(|tx| served_change(&changed, f(&self.reading(&tx, session_ref))));
-                let begun = connection.execute_batch("BEGIN");
-                let value = value?;
-                begun?;
-                Ok(value)
+                served_change(&changed, f(&self.reading(tx, session_ref)))
             })
             .map_err(|error| typed_store_error(changed.into_inner(), error))
+    }
+    /// Run `f` with one of the pooled read connections for all the snapshots that it takes on
+    /// this thread. Each is still a snapshot of its own, so `f` sees what is committed meanwhile.
+    /// For work that takes many of them, such as one message of a page: getting a connection
+    /// each time costs more than most of its queries.
+    pub(crate) fn with_one_connection<T>(&self, f: impl FnOnce() -> T) -> Result<T, Error> {
+        Ok(self.db.with_one_connection(f)?)
     }
     /// A handle for reading in `tx`: it queues no events and admits nothing.
     pub(crate) fn reading<'a>(&'a self, tx: &'a Transaction<'a>, session_ref: &'a str) -> Tx<'a> {

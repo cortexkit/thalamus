@@ -352,6 +352,41 @@ impl StepNotes {
     }
 }
 
+/// A message's place in its chat, and the digest that it was taken in under.
+pub(crate) struct TakenIn {
+    pub mid: String,
+    pub ordinal: u64,
+    pub digest: String,
+}
+
+/// The messages of `taken_in` as the harness's own files hold them
+/// ([`HarnessContent::on_disk`]), without those that changed since.
+///
+/// [`HarnessContent::on_disk`]: super::harness_content::HarnessContent::on_disk
+pub(crate) fn unchanged_on_disk(
+    reader: &dyn super::harness_content::HarnessContent,
+    replies: Replies,
+    taken_in: &[TakenIn],
+) -> std::collections::HashMap<String, serde_json::Value> {
+    let mids: Vec<&str> = taken_in.iter().map(|entry| entry.mid.as_str()).collect();
+    let mut found = reader.on_disk(&mids);
+    for entry in taken_in {
+        let unchanged = found.get(&entry.mid).is_some_and(|message| {
+            let served = super::harness_content::served_if_unchanged(
+                reader.profile(),
+                replies.at(entry.ordinal),
+                message,
+                &entry.digest,
+            );
+            matches!(served, Ok(Some(_)))
+        });
+        if !unchanged {
+            found.remove(&entry.mid);
+        }
+    }
+    found
+}
+
 impl BodyRead {
     /// This read, served from the bodies read lately where it can be
     /// ([`super::harness_content::BodyCache`]), for a message reads ask for again and
@@ -406,39 +441,95 @@ impl BodyRead {
                 tracing::warn!(target: "runner", session = %self.session_ref, mid = %entry.mid, "the harness no longer holds a numbered message");
                 refusal(EntryError::ContentMissing { mid: entry.mid.clone() })
             })?;
-            let served = super::harness_content::served_with_seal(
-                self.reader.profile(),
-                self.replies.at(entry.ordinal),
-                &stored,
-                &entry.entry_digest,
-            )
-            .map_err(|error| refusal(EntryError::ContentUnreadable(error)))?;
-            let Some((mut served, sealed)) = served else {
+            if !self.serve(entry, &stored)? {
                 tracing::warn!(target: "runner", session = %self.session_ref, mid = %entry.mid, "a numbered message changed in the harness's store; refusing to serve it");
                 return Err(refusal(EntryError::ServedBytesChanged {
                     mid: entry.mid.clone(),
                 }));
-            };
-            // The reply is still served in the text its digest names, which the current
-            // cleaning rule would give differently: the session's sweep moves it to that
-            // text's digest and raises the history version in the same write.
-            if sealed == (super::harness_content::Sealed::Earlier { retexted: true }) {
-                self.earlier.note(&self.session_ref, &entry.mid);
-            }
-            // Only now: the digest is of the step as the agent stored it.
-            if let Some(pictures) = self.pictures.get(&entry.mid) {
-                pictures.show(&mut served);
-            }
-            if let Some(notes) = self.notes.get(&entry.mid) {
-                notes.leave_out(&mut served);
-            }
-            entry.raw = serde_json::to_string(&served)
-                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-            if self.cached {
-                self.cache.put(self.key(entry), &entry.raw);
             }
         }
         Ok(())
+    }
+
+    /// Put `stored` in `entry` as its body. `false`, with nothing put, when it isn't the message
+    /// that the entry's digest was taken of.
+    fn serve(&self, entry: &mut Entry, stored: &serde_json::Value) -> rusqlite::Result<bool> {
+        let served = super::harness_content::served_with_seal(
+            self.reader.profile(),
+            self.replies.at(entry.ordinal),
+            stored,
+            &entry.entry_digest,
+        )
+        .map_err(|error| refusal(EntryError::ContentUnreadable(error)))?;
+        let Some((mut served, sealed)) = served else {
+            return Ok(false);
+        };
+        // The reply is still served in the text its digest names, which the current
+        // cleaning rule would give differently: the session's sweep moves it to that
+        // text's digest and raises the history version in the same write.
+        if sealed == (super::harness_content::Sealed::Earlier { retexted: true }) {
+            self.earlier.note(&self.session_ref, &entry.mid);
+        }
+        // Only now: the digest is of the step as the agent stored it.
+        if let Some(pictures) = self.pictures.get(&entry.mid) {
+            pictures.show(&mut served);
+        }
+        if let Some(notes) = self.notes.get(&entry.mid) {
+            notes.leave_out(&mut served);
+        }
+        entry.raw = serde_json::to_string(&served)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        if self.cached {
+            self.cache.put(self.key(entry), &entry.raw);
+        }
+        Ok(true)
+    }
+
+    /// Fill in what the harness's own files hold ([`HarnessContent::on_disk`]). Answers the
+    /// positions of `wanted` that its host must be asked for. The host runs every turn of its
+    /// chats, so a question to it waits for them and holds them up.
+    ///
+    /// [`HarnessContent::on_disk`]: super::harness_content::HarnessContent::on_disk
+    fn from_disk(&self, entries: &mut [Entry], mut wanted: Vec<usize>) -> Vec<usize> {
+        if wanted.is_empty() || super::super::recovery_reads::local_only() {
+            return wanted;
+        }
+        let mids: Vec<&str> = wanted.iter().map(|&i| entries[i].mid.as_str()).collect();
+        let found = self.reader.on_disk(&mids);
+        if !found.is_empty() {
+            wanted.retain(|&index| {
+                let entry = &mut entries[index];
+                let stored = found.get(&entry.mid);
+                !stored.is_some_and(|stored| self.serve(entry, stored).unwrap_or(false))
+            });
+        }
+        wanted
+    }
+
+    /// [`Self::from_disk`] on a blocking thread.
+    async fn from_disk_later(
+        self: &std::sync::Arc<Self>,
+        mut entries: Vec<Entry>,
+        wanted: Vec<usize>,
+    ) -> rusqlite::Result<(Vec<Entry>, Vec<usize>)> {
+        if wanted.is_empty() || !self.reader.requires_live_host() {
+            return Ok((entries, wanted));
+        }
+        let read = self.clone();
+        let local_only = super::super::recovery_reads::local_only();
+        if local_only {
+            return Ok((entries, wanted));
+        }
+        tokio::task::spawn_blocking(move || {
+            let wanted = read.from_disk(&mut entries, wanted);
+            (entries, wanted)
+        })
+        .await
+        .map_err(|_| {
+            refusal(EntryError::ContentUnreadable(
+                "harness store unreadable: the read stopped".into(),
+            ))
+        })
     }
 
     fn counted(&self) {
@@ -467,6 +558,7 @@ pub(crate) fn fill_bodies(
         return Ok(entries);
     };
     let wanted = read.wanted(&mut entries);
+    let wanted = read.from_disk(&mut entries, wanted);
     if wanted.is_empty() {
         return Ok(entries);
     }
@@ -517,6 +609,8 @@ async fn fill_bodies_with_run(
         return Ok(entries);
     };
     let wanted = read.wanted(&mut entries);
+    let read = std::sync::Arc::new(read);
+    let (mut entries, wanted) = read.from_disk_later(entries, wanted).await?;
     if wanted.is_empty() {
         return Ok(entries);
     }
@@ -576,6 +670,8 @@ pub(crate) async fn fill_each_later(
         return Ok(entries.into_iter().map(Some).collect());
     };
     let wanted = read.wanted(&mut entries);
+    let read = std::sync::Arc::new(read);
+    let (mut entries, wanted) = read.from_disk_later(entries, wanted).await?;
     let mut found = if wanted.is_empty() {
         Default::default()
     } else {
@@ -715,6 +811,96 @@ mod recovery_body_tests {
             notes: Default::default(),
             pictures: Default::default(),
         }
+    }
+
+    /// A host that runs, and whose files hold `disk`. It notes what it is asked for itself.
+    struct Running {
+        disk: HashMap<String, Value>,
+        host: HashMap<String, Value>,
+        asked: std::sync::Mutex<Vec<String>>,
+    }
+    impl HarnessContent for Running {
+        fn profile(&self) -> &'static str {
+            crate::compaction::OPENCODE2_SERIALIZER_PROFILE
+        }
+        fn requires_live_host(&self) -> bool {
+            true
+        }
+        fn on_disk(&self, mids: &[&str]) -> HashMap<String, Value> {
+            let held = |mid: &&str| Some((mid.to_string(), self.disk.get(*mid)?.clone()));
+            mids.iter().filter_map(held).collect()
+        }
+        fn messages(&self, mids: &[&str]) -> Result<HashMap<String, Value>, String> {
+            let mut asked = self.asked.lock().unwrap();
+            asked.extend(mids.iter().map(|mid| mid.to_string()));
+            let held = |mid: &&str| Some((mid.to_string(), self.host.get(*mid)?.clone()));
+            Ok(mids.iter().filter_map(held).collect())
+        }
+    }
+
+    /// The files can be behind the host: the newest reply may not be written yet, or not in the
+    /// form in which it was taken in.
+    #[tokio::test]
+    async fn the_host_is_asked_only_for_what_its_files_do_not_hold_as_it_was_taken_in() {
+        let message = |id: &str, text: &str| serde_json::json!({"id":id,"type":"user","text":text,"time":{"created":1}});
+        let host: HashMap<_, _> = ["same", "older", "absent"]
+            .map(|id| (id.to_owned(), message(id, "as taken in")))
+            .into();
+        let mut disk = host.clone();
+        disk.insert("older".into(), message("older", "before"));
+        disk.remove("absent");
+        let digests: Vec<(u64, &str, String)> = ["same", "older", "absent"]
+            .iter()
+            .zip(1..)
+            .map(|(mid, ordinal)| {
+                let served = super::super::harness_content::served_message(
+                    crate::compaction::OPENCODE2_SERIALIZER_PROFILE,
+                    Replies::AS_WRITTEN.at(ordinal),
+                    &host[*mid],
+                );
+                let digest = super::super::harness_content::entry_digest(&served.unwrap());
+                (ordinal, *mid, digest)
+            })
+            .collect();
+        let entries = || -> Vec<Entry> {
+            let taken = digests.iter().map(|(ordinal, mid, digest)| Entry {
+                ordinal: *ordinal,
+                entry_digest: digest.clone(),
+                ..entry(mid)
+            });
+            taken.collect()
+        };
+        let running = Arc::new(Running {
+            disk,
+            host,
+            asked: Default::default(),
+        });
+        let read = BodyRead {
+            reader: running.clone(),
+            ..reader()
+        };
+        let asked = || std::mem::take(&mut *running.asked.lock().unwrap());
+        let whole = |filled: &[Entry]| filled.iter().all(|entry| entry.raw.contains("as taken in"));
+
+        let filled = fill_bodies_later(entries(), Some(read.clone())).await;
+        assert!(whole(&filled.unwrap()));
+        assert_eq!(asked(), ["older", "absent"]);
+        let filled = fill_run_bodies_later(entries(), Some(read.clone()), None).await;
+        assert!(whole(&filled.unwrap()));
+        assert_eq!(asked(), ["older", "absent"]);
+        let filled = fill_each_later(entries(), Some(read.clone())).await;
+        assert_eq!(filled.unwrap().iter().flatten().count(), 3);
+        assert_eq!(asked(), ["older", "absent"]);
+        assert!(whole(&fill_bodies(entries(), Some(read)).unwrap()));
+        assert_eq!(asked(), ["older", "absent"]);
+        let taken_in = digests.iter().map(|(ordinal, mid, digest)| TakenIn {
+            mid: mid.to_string(),
+            ordinal: *ordinal,
+            digest: digest.clone(),
+        });
+        let taken_in: Vec<_> = taken_in.collect();
+        let on_disk = unchanged_on_disk(&*running, Replies::AS_WRITTEN, &taken_in);
+        assert_eq!(on_disk.keys().collect::<Vec<_>>(), ["same"]);
     }
 
     #[tokio::test]
@@ -2110,6 +2296,30 @@ impl Tx<'_> {
             {
                 found.push(entry);
             }
+        }
+        Ok(found)
+    }
+
+    /// What `mids` were taken in as. A mid the store doesn't hold is left out.
+    pub(crate) fn entry_digests(
+        &self,
+        lineage: &str,
+        mids: &[&str],
+    ) -> rusqlite::Result<Vec<TakenIn>> {
+        let mut query = self.tx.prepare_cached(
+            "SELECT mid,ordinal,entry_digest FROM harness_runner_entry
+             WHERE session_ref=?1 AND lineage=?2 AND mid=?3",
+        )?;
+        let mut found = Vec::with_capacity(mids.len());
+        for mid in mids {
+            let entry = query.query_row(params![self.session_ref, lineage, mid], |row| {
+                Ok(TakenIn {
+                    mid: row.get(0)?,
+                    ordinal: read_u64(row, 1)?,
+                    digest: row.get(2)?,
+                })
+            });
+            found.extend(entry.optional()?);
         }
         Ok(found)
     }

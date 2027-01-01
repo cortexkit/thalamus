@@ -225,6 +225,22 @@ backup is from still uses it, and without an answer the module asks again. The d
 the store and repeated until Engram takes it. An agent's stream is discarded only after
 Agents and Projects has confirmed twice that the agent is deleted.
 
+When Engram advertises `session-fragments/v1`, the producer names each chat to Engram
+(`session.fragment_bind`) once per Engram process and chat lifetime. It sends the chat's
+incarnation, harness, session reference, and the first indexed message's time (or the time of
+the bind for an empty chat), never a title or message content. Binds run one at a time beside
+the producer and retry with backoff; a stream write never waits for a bind. Each fragment
+operation uses the Engram process that advertised support, even when it needs multiple calls.
+
+Deleting a chat or explicitly releasing its unused source history after a harness move
+also records the deletion of its held fragments (`session.fragment_delete`),
+under the same ownership and agent-confirmation rules as stream discard. A capable Engram
+accepts the fragment deletion before the module discards the same container. An older Engram
+can still discard the stream; the fragment deletion waits for a version that supports it.
+If Engram permanently refuses the fragment call, the stream discard can continue and the
+fragment deletion is tried again after Engram restarts. A fragment deletion does not hold
+the lock that serializes stream discard with sealed-part sends.
+
 An OpenCode 2 stream names the server version that began it. When another version writes
 on, the stream says so in a `record_remove` frame without ids that holds `host_version`.
 
@@ -559,7 +575,7 @@ the file itself may be missing. The format-2 file has only these keys:
 | `opencode2.hosts.cache_policy` | Cache policy providers for the server. |
 | `opencode2.hosts.env` | Variables supplied by the deployment, such as auth plugin state folders. |
 | `model_facts.enabled` | Off by default, but always on for an OpenCode without an `opencode2` section. When `true`, use [catalog model facts](model-facts.md) for OpenCode 2 servers and hosted Pi processes. `opencode2.hosts.env.OPENCODE_MODELS_PATH` becomes the base file for rendering OpenCode's list. The [catalog's trust state](model-facts.md#trust) is checked with the switch off too. |
-| `personal_chats.enabled` | Off by default. When `true`, open a separate runner for chats in a person's own OpenCode 2 or Pi. Changing this setting requires a module restart. This setting does not install an extension or launch the person's app. |
+| `personal_chats.enabled` | Chats in a person's own OpenCode 2 or Pi have a separate runner and store. By default the module opens them when an app or its installer first asks, and at every later start. `false` keeps them switched off; `true` opens them at every start. Changing this setting requires a module restart. This setting does not install an extension or launch the person's app. |
 | `closed_history` | Old deployment files may still contain this section. The module ignores it. |
 | `pi.plugins` | Ordered list of absolute sign-in package folders for hosted heads and on-demand Pi. An empty list loads none; an omitted list uses the legacy Anthropic fallback (§3.2). |
 | `pi.hosted_heads.loader`, `pi.hosted_heads.node`, `pi.hosted_heads.pi` | The loader folder, Node binary's folder, and Pi entry point (executable on Unix, npm `cli.js` on Windows) for hosted heads (§3.2). |
@@ -568,11 +584,16 @@ the file itself may be missing. The format-2 file has only these keys:
 | `claude_code.plugin` | Optional absolute path to the Claude Code plugin folder containing `hooks/hooks.json`. The module uses its bundled plugin if this key is omitted. If the named folder does not exist, the module uses the bundled plugin and names the missing folder in health. |
 | `antigravity.executable`, `antigravity.version`, `antigravity.enabled` | The Antigravity executable and version, required in the `antigravity` section, which is optional. `enabled` is off by default here: a section without `"enabled": true` keeps Antigravity off, also when a copy is on this computer. |
 
+The module declares `session-read-direct/v1`: a `session.read` takes its messages from the
+harness's own files or database, so it neither waits for a running turn nor slows one. The
+running program is asked only for a message that the files don't hold as it was taken in.
+
 The module always declares `scope-personal/v1` (it understands the daemon's personal scope
 stamp) and `peer-confined/v1` (the daemon can supply a direct caller's confinement as `yes`,
 `no` or `unknown`). These declarations do not tell whether personal chats are enabled. A
 route stamped by the daemon with the JSON boolean `personal: true` cannot access a managed
-chat. The first request on it is refused with `personal_chats_off` if the setting is off, or
+chat. The first request on it is refused with `personal_chats_off` if the setting is off or
+no app has used personal chats on this computer yet, or
 `personal_store_unavailable` if the personal store cannot open. Other routes still use the
 managed store unless they are an app connection. A request body cannot change which
 store its route uses.
@@ -616,7 +637,8 @@ its model requests; the personal exchange path is not yet served.
 Only `reserved:magic-context` can call the background work operations, on an
 unscoped management route. They use the sign-in of the person's own open OpenCode
 or Pi, not a managed chat's account. The module advertises them at startup and
-refuses them with `personal_chats_off` if personal chats are switched off.
+refuses them with `personal_chats_off` if personal chats are switched off, or no app has used
+them on this computer yet.
 
 | Background operation | Effect |
 |---|---|
@@ -718,7 +740,7 @@ The store's folder, which the daemon's storage descriptor names; by default
 |---|---|
 | `store.db` | The store, at the path the daemon's descriptor names. |
 | `personal/logs/` | Written by the plugins in a person's own apps, one file each (`opencode2.log`, `pi.log`): when and why CortexKit didn't take part in something. The app itself goes on without CortexKit and mostly shows nothing. No chat text; at most 256 KB each, and one older file. |
-| `personal/personal.db` | The separate personal-chat store. Created only when `personal_chats.enabled` is `true`. It is not in the backup catalogue and the restore commands do not install it. |
+| `personal/personal.db` | The separate personal-chat store. Created when an app or its installer first asks for it, or at the start if `personal_chats.enabled` is `true`. It is not in the backup catalogue and the restore commands do not install it. |
 | `store.high-water`, `removals/` | Restore detection and the removals journal; see [data model](data-model.md). |
 | `closed-history/` | The encrypted old messages of chats that changed their harness, copied after `store.db` into every backup, all but its `leases/`, which belong to this computer. `restore` and `restore-install --from-backup` place it together with the store. If `restore.json` names the entry but the folder is missing, `restore` warns on stderr and leaves the local `closed-history/` alone. A backup of an older version doesn't have it: the store is placed alone, and a chat whose sealed part is missing refuses those messages with `sealed_part_unreadable`. The key is in the vault and comes back with the vault's own backup. |
 | `closed-history-arriving/` | The sealed parts of chats that are moving here from another computer, in a folder for each move, until `agent_data.activate` puts them into `closed-history/`. A move that ends or is refused deletes its folder, and a start deletes the ones that no move owns. No backup holds it. |
@@ -730,6 +752,7 @@ The store's folder, which the daemon's storage descriptor names; by default
 | `harnesses/` | The programs that `harness.install` installed, and in `opencode-sign-ins/` the sign-in plugins for a person's own OpenCode. |
 | `provider-auth/` | Owner-only state of the sign-in plugins of an OpenCode or a Pi without a section in the deployment file. |
 | `config.json` | Deployment state (optional); user settings live outside the data folder. |
+| `kept-parts/` | Owner-only temporary work and Markdown files prepared from earlier parts held by Backup and Restore. The library clears the directory on the first file use after startup. If opening it fails, only the file feature is unavailable and the next use retries. Prepared files expire one hour after the last read. |
 | `host-supervisor/` | This build's pinned executable, on platforms that need one. |
 | `logs/` | The module's log files. |
 | `opencode2-server/`, `opencode2-worker-server/`, `hosts/` | Private state for the heads and optional workers servers, and their process records, which name their holders as owners. |

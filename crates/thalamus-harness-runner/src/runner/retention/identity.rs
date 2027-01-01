@@ -51,6 +51,7 @@ pub(super) fn forget_session_content(session: &mut SessionRecord) {
         retention: _,
         retention_policy: _,
         released: _,
+        release_kept_history: _,
         last_activity: _,
         launches: _,
         expired_at: _,
