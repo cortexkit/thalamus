@@ -161,10 +161,14 @@ impl Fixture {
             }
             fact
         };
-        let page = json!({"catalog_version":price,"resolved_at_ms":1_800_000_000_000_i64 + price,
+        let mut page = json!({"catalog_version":price,"resolved_at_ms":1_800_000_000_000_i64 + price,
             "source":"models.dev","models": {MODEL: {"existence":"present",
                 "model.family":"claude","limit.context":200_000,"limit.output":32_000,
                 "capability.tool_call":true,"rate.input":rate(2),"rate.output":rate(price)}}});
+        if self.root.join("first-step-trial").is_file() {
+            page["models"][MODEL]["rate.cache_read"] = json!({"state":"priced","currency":"USD",
+                "units":200_000_000,"exponent":9,"unit_provenance":{"kind":"stated"}});
+        }
         let reply = match name {
             "catalog.get" if args["auth_method"].is_string() => {
                 return (

@@ -404,7 +404,7 @@ dependencies = [
  "broca-protocol",
  "broca-session-store",
  "cortexkit-role-compaction",
- "cortexkit-role-llm-runner 0.10.117",
+ "cortexkit-role-llm-runner 0.10.127",
  "imagesize",
  "serde",
  "serde_jcs",
@@ -432,7 +432,7 @@ dependencies = [
  "cortexkit-compaction-view 0.7.1",
  "cortexkit-role-budget",
  "cortexkit-role-compaction",
- "cortexkit-role-llm-runner 0.10.117",
+ "cortexkit-role-llm-runner 0.10.127",
  "cortexkit-role-llm-runner 0.7.48",
  "jiff",
  "jsonschema",
@@ -931,9 +931,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-budget"
-version = "0.1.29"
+version = "0.1.36"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d007b6463edc05de7bf1f2f7426aac1324631eda693aaabcaf7921dc5b33ab75"
+checksum = "7b6c03a9659f1860f94b9ee7d6e6ca4bb74dc10a7903285b036a7e8db6f9cfa0"
 dependencies = [
  "serde",
  "serde_json",
@@ -945,7 +945,7 @@ version = "0.5.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6938b5ddadd33d5bf1f1383bb1905f9ae145a814d44c1fc967fc35921c0bf95e"
 dependencies = [
- "cortexkit-role-llm-runner 0.10.117",
+ "cortexkit-role-llm-runner 0.10.127",
  "serde",
  "serde_jcs",
  "serde_json",
@@ -968,9 +968,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-llm-runner"
-version = "0.10.117"
+version = "0.10.127"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fa67be4d30a788a5d1ebd78195c0c3cbd0a97ae8cb926a0458ce7d1b1e0f0637"
+checksum = "6d3157ef0361e7b19a81f233eca12e4f720c4898158eb7e749d5bbb83561912f"
 dependencies = [
  "base64 0.22.1",
  "cortexkit-causes",
@@ -1000,9 +1000,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-routing"
-version = "0.10.34"
+version = "0.10.42"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "90fd3bbe713cb4baf26f0f7451c490143006b566cf2f8b0fe8836342024d5591"
+checksum = "ccb70e22df71a365a00094385e2acf85e793db25cea4073d6fc29b5e885a4d1d"
 dependencies = [
  "cortexkit-role-budget",
  "cortexkit-role-media",
@@ -1016,7 +1016,7 @@ version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ecaef4c101b3ef65334e4f0afe74056deb219c9a45f54e3abed651dee55d3580"
 dependencies = [
- "cortexkit-role-llm-runner 0.10.117",
+ "cortexkit-role-llm-runner 0.10.127",
  "serde",
  "serde_json",
 ]
@@ -1036,9 +1036,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-tool-provider"
-version = "0.15.47"
+version = "0.15.50"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c54919d68eb5e86905391e379aaafa782b674f72039c4fc04b61c28a80f09c1c"
+checksum = "8267e155263004373392ee48ff5c2c62a9a8273a489b2b60b2ed72695961c5c2"
 dependencies = [
  "cortexkit-bus-naming",
  "cortexkit-role-tool-display",
@@ -3156,9 +3156,9 @@ dependencies = [
 
 [[package]]
 name = "subc-client-rs"
-version = "0.52.46"
+version = "0.52.49"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1906e02f26fffa523fdd015458d2a13e1cd49b68be7df8a43c70bae101a8835c"
+checksum = "86c2b59dfd1092c47717bbe1ac7686c1888e019f70fdeeb8e1b7832aba7a40c9"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -3177,9 +3177,9 @@ dependencies = [
 
 [[package]]
 name = "subc-config"
-version = "0.2.20"
+version = "0.2.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e48394bbf896346013b70d517ce5c8fb3a425384e9c0defd8b1ac2775bf2907"
+checksum = "1cbaa2861d3a2dd501509a2722111c949c1fdc73801a0524bf1aac572490171c"
 dependencies = [
  "regex",
  "ryu",
@@ -3191,9 +3191,9 @@ dependencies = [
 
 [[package]]
 name = "subc-control"
-version = "0.52.38"
+version = "0.52.41"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f580ae574081894d7658ee39a43a039faa551ca787982a3d55f2e179ad9eb7fc"
+checksum = "06359e90f5c7e91c0e11480e33fb92556904c6ff9d9db365607f7d098e0512e9"
 dependencies = [
  "serde",
  "serde_json",
@@ -3203,18 +3203,18 @@ dependencies = [
 
 [[package]]
 name = "subc-jsonc"
-version = "0.1.8"
+version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b09d0a8c83c0629e04556f76a4efae14878650a37d111f0ddc96b364e0a28f49"
+checksum = "7818b601c448421d2b2f6cee9aed360cafe08640a9ec0da79504225250810efb"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "subc-os"
-version = "0.1.103"
+version = "0.1.105"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9b2225585d787f762cecd385eea554867707080f597d516c1e2040876faa94c8"
+checksum = "b1a619204e7794815e7aa8db015f82cf8880d5695129e41759c70a4a7ba4015f"
 dependencies = [
  "libc",
  "plist",
@@ -3245,9 +3245,9 @@ dependencies = [
 
 [[package]]
 name = "subc-protocol"
-version = "0.40.29"
+version = "0.40.31"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "525da02293eb5d38fb2ed8f31d20a9b917ed44b4102cde2d7cb96e0427973194"
+checksum = "3f4ff245b4611d8528e818ba9c061ce653fab4e6648276a5de40bfeb7112eb7e"
 dependencies = [
  "base64 0.22.1",
  "cortexkit-causes",
@@ -3260,9 +3260,9 @@ dependencies = [
 
 [[package]]
 name = "subc-transport"
-version = "0.20.6"
+version = "0.20.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0ff83327b6e147756c39c3f1210a1c3f806753629582faabac0e5da81d47d953"
+checksum = "7a235d24cc949fcb19e728f478f3473ca63b8eb31da5b9d38181fbb3d6db5944"
 dependencies = [
  "getrandom 0.2.17",
  "hmac",
@@ -3361,10 +3361,10 @@ dependencies = [
 
 [[package]]
 name = "thalamus-harness"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "cortexkit-role-agent-data",
- "cortexkit-role-llm-runner 0.10.117",
+ "cortexkit-role-llm-runner 0.10.127",
  "cortexkit-store",
  "libc",
  "rusqlite",
@@ -3380,7 +3380,7 @@ dependencies = [
 
 [[package]]
 name = "thalamus-harness-archive"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "base64 0.22.1",
  "broca-neutral",
@@ -3391,7 +3391,7 @@ dependencies = [
  "cortexkit-compaction-view 0.8.0",
  "cortexkit-lease",
  "cortexkit-role-compaction",
- "cortexkit-role-llm-runner 0.10.117",
+ "cortexkit-role-llm-runner 0.10.127",
  "serde",
  "serde_jcs",
  "serde_json",
@@ -3403,7 +3403,7 @@ dependencies = [
 
 [[package]]
 name = "thalamus-harness-module"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "async-nats",
  "async-trait",
@@ -3425,7 +3425,7 @@ dependencies = [
  "cortexkit-role-agent-data",
  "cortexkit-role-budget",
  "cortexkit-role-compaction",
- "cortexkit-role-llm-runner 0.10.117",
+ "cortexkit-role-llm-runner 0.10.127",
  "cortexkit-role-routing",
  "cortexkit-role-tool-provider",
  "cortexkit-store",
@@ -3488,7 +3488,7 @@ dependencies = [
 
 [[package]]
 name = "thalamus-harness-opencode"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "base64 0.22.1",
  "broca-owner-only",
@@ -3508,7 +3508,7 @@ dependencies = [
 
 [[package]]
 name = "thalamus-harness-pi"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "broca-owner-only",
  "rand 0.8.7",
@@ -3521,7 +3521,7 @@ dependencies = [
 
 [[package]]
 name = "thalamus-harness-runner"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "async-nats",
  "async-trait",
@@ -3540,7 +3540,7 @@ dependencies = [
  "cortexkit-role-agent-data",
  "cortexkit-role-budget",
  "cortexkit-role-compaction",
- "cortexkit-role-llm-runner 0.10.117",
+ "cortexkit-role-llm-runner 0.10.127",
  "cortexkit-role-routing",
  "cortexkit-role-step-transform-provider",
  "cortexkit-role-tool-provider",
@@ -3577,7 +3577,7 @@ dependencies = [
 
 [[package]]
 name = "thalamus-harness-support"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "broca-owner-only",
  "libc",
@@ -3593,7 +3593,7 @@ dependencies = [
 
 [[package]]
 name = "thalamus-high-water"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "broca-owner-only",
  "cortexkit-cli-output",
@@ -3611,7 +3611,7 @@ dependencies = [
 
 [[package]]
 name = "thalamus-holder"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3638,7 +3638,7 @@ dependencies = [
 
 [[package]]
 name = "thalamus-host-supervisor"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "libc",
  "rustix",

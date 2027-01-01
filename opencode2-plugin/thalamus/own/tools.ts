@@ -13,7 +13,7 @@ import type { Context, ToolContext, ToolEditor } from "../host.ts";
 import { deadline, inputSchema, outcomeResult, TOOL_OUTCOME_UNKNOWN, toolResult } from "../tools.ts";
 import { describedHere, namedHere } from "./names.ts";
 import type { QuestionedCall, Questions } from "./questions.ts";
-import { runCall } from "./running.ts";
+import { harmless, NOTHING_CHANGED, runCall } from "./running.ts";
 import type { OwnCall, OwnTool } from "./wire.ts";
 
 // OpenCode's own name for each kind of tool that one of ours can stand in for.
@@ -56,20 +56,27 @@ type Added = Parameters<ToolEditor["add"]>[0];
 
 export function createOwnTools({ call, kept, questions, settled = () => {}, away = () => {}, incomplete = () => {}, outdated = () => {}, now = () => performance.now(), onError = () => {} }: OwnToolsOptions) {
   // The tools that only one kind of chat has, by the names that OpenCode knows them by.
-  const lacks = { chat: [] as string[], subagent: [] as string[] };
+  let lacks = { chat: [] as string[], subagent: [] as string[] };
   // Every name under which one of our tools is offered.
   const ours = new Set<string>();
 
-  // Offers the tools in this folder. The answer takes them back.
+  // Offers the tools in this folder. Calling what it returns removes them again. It starts with
+  // the tools that the folder had last time, because OpenCode waits for its plugins. When the
+  // module then names others, those take their place, so that they fit what the model reads about
+  // them: a part of CortexKit can have been updated or switched off since.
   async function start(ctx: { readonly tool: Pick<Context["tool"], "transform"> }): Promise<Registration | undefined> {
     const known = await kept.read().catch((error) => { onError(error); return undefined; });
     const lacking = () => { if (known === undefined) incomplete(); };
+    let whole = false;
     const asked = call("/own/tools", {}, TOOLS_MS).then(({ tools, missing = [], too_old = [] }) => {
       if (!Array.isArray(tools)) throw failure("cortexkit_tools_unknown");
       if (too_old.length > 0) outdated(too_old);
       // An incomplete set would cost the person those tools at the next start, too.
       if (missing.length > 0) lacking();
-      else if (JSON.stringify(tools) !== JSON.stringify(known)) void kept.write(tools).catch(onError);
+      else {
+        whole = true;
+        if (JSON.stringify(tools) !== JSON.stringify(known)) void kept.write(tools).catch(onError);
+      }
       return tools;
     });
     if (known !== undefined) asked.catch(onError);
@@ -79,6 +86,23 @@ export function createOwnTools({ call, kept, questions, settled = () => {}, away
       if (!String(error?.code).startsWith("personal_")) lacking();
       return [];
     });
+    let current = await register(ctx, tools);
+    let taken = false;
+    if (known !== undefined) void asked.then(async (now) => {
+      if (taken || !whole || JSON.stringify(now) === JSON.stringify(known)) return;
+      await current?.dispose();
+      current = await register(ctx, now);
+      if (taken) await current?.dispose();
+    }, () => {}).catch(onError);
+    return { dispose: async () => {
+      taken = true;
+      await current?.dispose();
+    } };
+  }
+
+  async function register(ctx: Parameters<typeof start>[0], tools: readonly OwnTool[]): Promise<Registration | undefined> {
+    lacks = { chat: [], subagent: [] };
+    ours.clear();
     if (tools.length === 0) return undefined;
     for (const { name, stands_in, only } of tools) {
       const known = stands_in === undefined ? name : STANDS_IN[stands_in];
@@ -132,6 +156,7 @@ export function createOwnTools({ call, kept, questions, settled = () => {}, away
         away(sessionID);
         throw failure("cortexkit_away", AWAY);
       }
+      if (harmless(reply)) throw failure("cortexkit_no_answer", NOTHING_CHANGED);
       if (reply === "unknown") return toolResult(TOOL_OUTCOME_UNKNOWN);
       if (reply.accepted === false) throw failure(reply.reason ?? "tool_refused");
       return outcomeResult(reply.result, false);

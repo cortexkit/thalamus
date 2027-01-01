@@ -1,5 +1,5 @@
 //! A personal chat composes its plan from catalogs under its own scope.
-use super::{ADMISSION_DEADLINE, SYSTEM_JOIN};
+use super::SYSTEM_JOIN;
 use crate::{
     management::SessionScope,
     native_tools::{self, OpenSessionError, Provider, SessionBind},
@@ -15,7 +15,12 @@ use std::{
     sync::Arc,
 };
 
-#[derive(Clone, Deserialize, Serialize)]
+/// The app waits ten seconds for its chat to open, and then its request goes out without
+/// CortexKit. A part that isn't ready by now is left out instead, and asked again at the chat's
+/// next opening.
+const CATALOG_WAIT: std::time::Duration = std::time::Duration::from_secs(4);
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
 pub(in crate::runner) struct Catalog {
     tools: Vec<Value>,
     digest: String,
@@ -101,7 +106,9 @@ impl Snapshot {
         }
     }
 
-    /// Keep confirmed answers when the app reopens; only unanswered items are asked again.
+    /// Ask the parts for their tools and texts, and say whether anything changed. With `known`
+    /// only those that never answered are asked. A part that doesn't answer keeps the answer that
+    /// the chat has from it.
     pub(in crate::runner) async fn fill(
         &mut self,
         plan: &Value,
@@ -109,28 +116,16 @@ impl Snapshot {
         provider: &Arc<dyn Provider>,
         bind: &SessionBind,
         scope: &SessionScope,
-    ) -> bool {
-        self.fill_for(plan, expected, provider, bind, scope, ADMISSION_DEADLINE)
-            .await
-    }
-
-    pub(in crate::runner) async fn fill_for(
-        &mut self,
-        plan: &Value,
-        expected: &[String],
-        provider: &Arc<dyn Provider>,
-        bind: &SessionBind,
-        scope: &SessionScope,
-        limit: std::time::Duration,
+        known: bool,
     ) -> bool {
         let empty = Vec::new();
         let tools = plan["tool_items"].as_array().unwrap_or(&empty);
         let texts = plan["system_text_items"].as_array().unwrap_or(&empty);
         let pending: Vec<_> = expected
             .iter()
-            .filter(|id| !self.answered.contains_key(*id))
+            .filter(|id| !known || !self.answered.contains_key(*id))
             .collect();
-        let deadline = tokio::time::Instant::now() + limit;
+        let deadline = tokio::time::Instant::now() + CATALOG_WAIT;
         let outcomes = futures_util::future::join_all(pending.into_iter().map(|id| async move {
             let Some(tool) = tools.iter().find(|item| item["provider"] == id.as_str()) else {
                 return (id, Err("not_installed"));
@@ -174,9 +169,10 @@ impl Snapshot {
             match outcome {
                 Ok(answer) => {
                     self.absent.remove(id);
+                    changed |= self.answered.get(id) != Some(&answer);
                     self.answered.insert(id.clone(), answer);
-                    changed = true;
                 }
+                Err(_) if self.answered.contains_key(id) => {}
                 Err(reason) => {
                     self.absent.insert(id.clone(), reason.into());
                 }
@@ -358,7 +354,8 @@ mod tests {
                     &order,
                     &provider,
                     &bind,
-                    &scope
+                    &scope,
+                    true,
                 )
                 .await
         );
@@ -371,13 +368,13 @@ mod tests {
         let installed = json!({"tool_items":[aft,memory]});
         assert!(
             !snapshot
-                .fill(&installed, &order, &provider, &bind, &scope)
+                .fill(&installed, &order, &provider, &bind, &scope, true)
                 .await
         );
         assert_eq!(snapshot.left_out(), ["magic-context"]);
         assert!(
             snapshot
-                .fill(&installed, &order, &provider, &bind, &scope)
+                .fill(&installed, &order, &provider, &bind, &scope, true)
                 .await
         );
         assert!(snapshot.complete());
@@ -387,6 +384,91 @@ mod tests {
             targets.as_slice(),
             ["aft", "magic-context", "magic-context"]
         );
+    }
+
+    #[tokio::test]
+    async fn personal_plan_takes_what_a_part_changed_and_keeps_the_rest_when_it_is_renewed() {
+        use crate::native_tools::tests::{catalog, scope, FakeAft};
+        let fake = FakeAft::new(1_000);
+        let provider: Arc<dyn Provider> = fake.clone();
+        let order = ["aft".into(), "magic-context".into()];
+        let bind = SessionBind::new("opencode2", "own-shop-chat");
+        let scope = scope();
+        let installed = json!({"tool_items":[{"provider":"aft","preset":"head"},
+            {"provider":"magic-context","preset":"head"}]});
+        let mut snapshot = Snapshot::default();
+        let ask = |known: bool, mut snapshot: Snapshot| {
+            let (installed, order, provider, bind, scope) =
+                (&installed, &order, &provider, &bind, &scope);
+            async move {
+                let changed = snapshot
+                    .fill(installed, order, provider, bind, scope, known)
+                    .await;
+                (changed, snapshot)
+            }
+        };
+        let changed;
+        (changed, snapshot) = ask(false, snapshot).await;
+        assert!(changed && snapshot.complete());
+        let changed;
+        (changed, snapshot) = ask(false, snapshot).await;
+        assert!(!changed, "the same answers change nothing");
+
+        // Magic Context was switched off in this project, and Code Tools doesn't answer.
+        let mut off = catalog(1_000);
+        off["tools"] = json!([]);
+        fake.catalogs
+            .lock()
+            .unwrap()
+            .insert("magic-context".into(), off);
+        fake.open_errors.lock().unwrap().insert(
+            "aft".into(),
+            [Some(crate::native_tools::Outcome::DeadlineExceeded)].into(),
+        );
+        let changed;
+        (changed, snapshot) = ask(true, snapshot).await;
+        assert!(!changed, "nobody was asked");
+        let changed;
+        (changed, snapshot) = ask(false, snapshot).await;
+        assert!(changed && snapshot.complete());
+        assert!(snapshot.answered["magic-context"].tools.is_empty());
+        assert!(!snapshot.answered["aft"].tools.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn personal_plan_leaves_out_a_part_that_stays_silent_before_the_app_gives_up() {
+        struct Silent;
+        #[async_trait::async_trait]
+        impl Provider for Silent {
+            async fn modules(&self) -> Result<Vec<String>, native_tools::Outcome> {
+                Ok(vec!["aft".into()])
+            }
+            async fn open(
+                &self,
+                _module: &str,
+                _bind: Option<&subc_protocol::BindIdentity>,
+                _scope: Option<&SessionScope>,
+            ) -> Result<native_tools::OpenedRoute, native_tools::Outcome> {
+                std::future::pending().await
+            }
+        }
+        let provider: Arc<dyn Provider> = Arc::new(Silent);
+        let mut snapshot = Snapshot::default();
+        let began = tokio::time::Instant::now();
+        assert!(
+            !snapshot
+                .fill(
+                    &json!({"tool_items":[{"provider":"aft","preset":"head"}]}),
+                    &["aft".into()],
+                    &provider,
+                    &SessionBind::new("opencode2", "own-shop-chat"),
+                    &crate::native_tools::tests::scope(),
+                    true,
+                )
+                .await
+        );
+        assert_eq!(snapshot.left_out(), ["aft"]);
+        assert!(began.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]

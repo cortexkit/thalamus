@@ -980,31 +980,18 @@ async fn an_import_refuses_a_package_that_changed_since_its_export() {
 
 /// A move from one of these harnesses needs a package and a request that can name sealed history.
 #[tokio::test]
-async fn the_older_calls_still_refuse_these_sources() {
+async fn both_packaged_sources_refuse_a_freeze_without_sealed_history() {
     for from in [ANTIGRAVITY, PI] {
         let (_world, rig) = sample(from).await;
         let owner = owner_of(&rig);
         let old = call(&rig.runner, &owner, FREEZE, json!({}))
             .await
             .unwrap_err();
-        assert_eq!(old.code, "harness_move_not_supported", "{from}");
+        assert_eq!(old.code, "sealed_history_required", "{from}");
         let plain = json!({"move_id":"one","request_key":"plain"});
         let plain = call(&rig.runner, &owner, FREEZE, plain).await.unwrap_err();
-        assert_eq!(plain.code, "harness_move_unsupported", "{from}");
+        assert_eq!(plain.code, "sealed_history_required", "{from}");
         rig.runner.check_move_intake(&rig.key).unwrap();
-        for to in [OPENCODE2, CLAUDE_CODE] {
-            let translate = Translate {
-                session_ref: rig.key.clone(),
-                to: to.into(),
-                model: serde_json::from_value(model(to)).unwrap(),
-                session_name: (to == CLAUDE_CODE).then(|| "chat".into()),
-                through_mid: mids(&rig).pop(),
-                dry_run: false,
-                border: None,
-            };
-            let refused = rig.runner.translate(translate).await.unwrap_err();
-            assert_eq!(refused.code, "harness_move_not_supported", "{from} to {to}");
-        }
     }
 }
 

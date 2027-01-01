@@ -924,18 +924,26 @@ async fn the_switches_control_discovery_for_every_host() {
         if (harness, held) == (OPENCODE2, true) {
             continue; // The same description as without a holder.
         }
-        // Versions 2 and 3 are published; keep testing those exact bytes. Version 2 came
-        // before causes and the reminder, version 3 before the head's word about its backup.
-        // Version 4 is the whole answer.
+        // Versions 2 to 4 are published; keep testing those exact bytes. Version 2 came
+        // before causes and the reminder, version 3 before the head's word about its backup,
+        // version 4 before the send that a run's start names. Version 5 is the whole answer.
         let whole = rig.call("role.describe", json!({})).await;
-        let mut without_backup = whole.clone();
+        let mut without_cause = whole.clone();
+        take(&mut without_cause["capabilities"], "run_cause");
+        let mut without_backup = without_cause.clone();
         take(&mut without_backup["capabilities"], "head_backup");
         let mut earlier = super::causes::without_causes_for_test(
             super::answer_check::without_for_test(rig.call("role.describe", json!({}))),
         )
         .await;
         take(&mut earlier["capabilities"], "head_backup");
-        for (version, mut published) in [("v2", earlier), ("v3", without_backup), ("v4", whole)] {
+        take(&mut earlier["capabilities"], "run_cause");
+        for (version, mut published) in [
+            ("v2", earlier),
+            ("v3", without_backup),
+            ("v4", without_cause),
+            ("v5", whole),
+        ] {
             let folder = vectors.join(format!("thalamus-new-rules-describe-{version}"));
             let file = folder.join(format!("{harness}.json"));
             // The version is that of the build that was recorded.

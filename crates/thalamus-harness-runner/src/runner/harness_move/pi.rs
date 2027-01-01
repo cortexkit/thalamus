@@ -23,7 +23,7 @@ use crate::runner::{compaction::MARKER_TEXT, provider_names::fleet_provider};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     io::{self, Write},
 };
 
@@ -134,7 +134,7 @@ impl<'a, W: Write> Transcript<'a, W> {
         &mut self,
         source: Source,
         body: Option<&Value>,
-        rides: BTreeMap<String, String>,
+        rides: crate::runner::request_rides::ResultRides,
         cuts: &SourceCuts,
     ) -> io::Result<()> {
         let rows = match (self.mapping.as_mut(), body) {

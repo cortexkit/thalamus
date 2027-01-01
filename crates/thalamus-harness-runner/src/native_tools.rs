@@ -122,7 +122,8 @@ impl Outcome {
         Self::ProviderError {
             code: "call_not_run".into(),
             message: "A restart cut the step that asked for this call before it was sent, so it did not run and is safe to repeat.".into(),
-            detail: Value::Null,
+            // The plugins of a person's own apps repeat such a call by themselves.
+            detail: json!({"reason": "restart"}),
         }
     }
 }
@@ -716,6 +717,7 @@ mod provider_wait;
 pub mod questions;
 pub(crate) mod result_intake;
 pub(crate) mod saved_outputs;
+mod stop;
 mod unstored;
 pub(crate) use unstored::release_late;
 pub mod subc_route;
@@ -726,6 +728,7 @@ pub use result_intake::{
     claude_code_failed_results, HostFailedResults, Intake, ProviderReply, ToolFailure,
 };
 use result_intake::{Format, Policy, TerminalReply};
+pub use stop::Stop;
 
 /// Module tests and the conformance adapter check the compiled policy independently
 /// of the tool answer they receive.
@@ -1083,10 +1086,10 @@ pub(crate) async fn withdraw_once(
     body: Value,
 ) -> Result<Value, Outcome> {
     if let Some(route) = route.filter(|route| !route.is_closed()) {
-        return route.request(body, WITHDRAW_BUDGET).await;
+        return stop::ask(route, body, WITHDRAW_BUDGET).await;
     }
     let opened = open.await?;
-    let sent = opened.route.request(body, WITHDRAW_BUDGET).await;
+    let sent = stop::ask(&opened.route, body, WITHDRAW_BUDGET).await;
     let _ = tokio::time::timeout(Duration::from_millis(250), opened.route.close()).await;
     sent
 }
@@ -1252,6 +1255,8 @@ pub(crate) struct DispatchFacts {
     pub deadline_ms: u64,
     /// The session's scope the call runs under.
     pub scope: crate::management::SessionScope,
+    /// What the tool says of repeating a lost call, if its provider says it in the catalog.
+    pub execution_mode: Option<cortexkit_role_tool_provider::reply_custody::ExecutionMode>,
 }
 #[derive(Debug, Hash, PartialEq, Eq)]
 struct CatalogCacheKey {
@@ -1550,7 +1555,7 @@ struct OwnerContext {
 /// A session's running calls, by call key, each with the sender that cancels it. A plain
 /// mutex, so a call is entered before its first await: a cancel that comes while the
 /// call's route opens finds it.
-type Calls = Arc<std::sync::Mutex<HashMap<String, oneshot::Sender<()>>>>;
+type Calls = Arc<std::sync::Mutex<HashMap<String, oneshot::Sender<Stop>>>>;
 
 /// What one read of a provider's late-results feed found.
 struct LatePage {
@@ -3410,7 +3415,7 @@ struct SlotRoute {
 
 struct ToolReply {
     result: Result<ProviderReply, ToolFailure>,
-    stopped: bool,
+    stopped: Option<Stop>,
     asked: bool,
 }
 impl SlotRoute {
@@ -3630,6 +3635,7 @@ impl Lane {
                 schema_pin: tool.schema_pin().encode().ok()?,
                 deadline_ms: OwnerLane::deadline(tool, args),
                 scope: entry.scope.clone(),
+                execution_mode: tool.execution_mode.clone(),
             })
         })
     }
@@ -3666,9 +3672,9 @@ impl Lane {
             .chain(self.routed.lock().unwrap().values())
             .any(|entry| entry.module_id == module && entry.late_results)
     }
-    pub async fn cancel(&self, call_id: &str) {
+    pub async fn cancel(&self, call_id: &str, stop: Stop) {
         for entry in &self.entries {
-            entry.cancel(call_id).await;
+            entry.cancel(call_id, stop).await;
         }
     }
     pub async fn close(&self) {
@@ -3712,6 +3718,7 @@ impl OwnerLane {
         deadline: tokio::time::Instant,
         target: NoticeTarget,
         policy: Policy,
+        stop: Stop,
     ) -> Intake {
         let owner = self.clone();
         let (call, opened, handle, log) = (
@@ -3724,7 +3731,7 @@ impl OwnerLane {
             request_withdraw(
                 Some(&opened),
                 || owner.open_for(&handle),
-                WithdrawArguments::new(call),
+                stop.explain(WithdrawArguments::new(call)),
                 &mut false,
                 log.as_deref(),
             )
@@ -4030,7 +4037,7 @@ impl OwnerLane {
         identity: &CallIdentity<'_>,
         body: Value,
         budget: Duration,
-        cancelled: &mut oneshot::Receiver<()>,
+        cancelled: &mut oneshot::Receiver<Stop>,
     ) -> ToolReply {
         let call_id = identity.call_key;
         // Only recorded calls can be handed back: their late notice survives restart.
@@ -4040,16 +4047,16 @@ impl OwnerLane {
         let listed = std::sync::OnceLock::new();
         let generation = identity.upgrade.map(|upgrade| upgrade.generation());
         let mut outbound = route.request_model_tool(body, budget);
-        let mut started = false;
+        let started = std::sync::atomic::AtomicBool::new(false);
         let send = std::future::poll_fn(|cx| {
-            if !started {
+            if !started.load(std::sync::atomic::Ordering::Relaxed) {
                 // Order the first poll, which hands the request to the route, against
                 // a stop that reached the host before the route had a cancel sender.
                 let stop = identity.cancelled.map(|stop| stop.lock().unwrap());
                 if stop.as_deref() == Some(&true) {
                     return std::task::Poll::Ready(Err(Outcome::Cancelled.into()));
                 }
-                started = true;
+                started.store(true, std::sync::atomic::Ordering::Relaxed);
                 let dispatched = outbound.as_mut().poll(cx);
                 // Listing can trigger a yield immediately. Hand the call to its route
                 // first, and don't list a call that already answered.
@@ -4078,15 +4085,14 @@ impl OwnerLane {
             }
         };
         tokio::pin!(request);
-        let reply = tokio::select! {
+        let (reply, stopped) = tokio::select! {
             biased;
-            _ = cancelled => None,
-            result = &mut request => Some(result),
+            stop = cancelled => (None, Some(stop.unwrap_or_default())),
+            result = &mut request => (Some(result), None),
         };
         // A stop takes the call off the list. If a message asked to hand it back first,
         // give the provider a chance to answer that request before treating it as stopped.
-        let stopped = reply.is_none();
-        let reply = match reply {
+        let mut reply = match reply {
             Some(reply) => Some(reply),
             None => match listed.get().and_then(call_yield::Listed::stopped) {
                 Some(ask) => {
@@ -4099,8 +4105,23 @@ impl OwnerLane {
                 None => None,
             },
         };
+        if reply.is_none()
+            && stopped == Some(Stop::Person)
+            && started.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            let told = stop::tell(route, call_id);
+            tokio::pin!(told);
+            // The provider can end the call before it answers the withdrawal.
+            loop {
+                tokio::select! {
+                    biased;
+                    () = &mut told => break,
+                    result = &mut request, if reply.is_none() => reply = Some(result),
+                }
+            }
+        }
         let asked = listed.get().is_some_and(|listed| listed.asked());
-        tracing::debug!(target: "native_tools", call_key = call_id, stopped, asked,
+        tracing::debug!(target: "native_tools", call_key = call_id, ?stopped, asked,
             ended = reply.is_some(), "a call's request ended");
         let result = match reply {
             None => Err(Outcome::Cancelled.into()),
@@ -4280,7 +4301,7 @@ impl OwnerLane {
                 // under the original key: the route was closed before the request was
                 // written, or the daemon refused the request before forwarding it.
                 let (refusal, proved) = match &reply.result {
-                    _ if reply.stopped => break reply,
+                    _ if reply.stopped.is_some() => break reply,
                     Err(failure) if failure.unsent && !federated => {
                         (RouteRefusal::closed_route(), true)
                     }
@@ -4393,13 +4414,14 @@ impl OwnerLane {
                             identity.hooks.clone(),
                         )
                         .await
-                    } else if stopped {
+                    } else if let Some(stop) = stopped {
                         // The provider held the call instead: the held reply ended the
                         // request, so the stop reaches the call only by withdrawing it.
                         match held {
                             Some(_) => {
                                 self.withdraw(
                                     &route, &session, tool, &identity, deadline, target, policy,
+                                    stop,
                                 )
                                 .await
                             }
@@ -4449,7 +4471,7 @@ impl OwnerLane {
                             biased;
                             // The held reply ended the request, so a CANCEL no longer
                             // reaches the call: it is withdrawn.
-                            _ = &mut cancelled => self.withdraw(&route, &session, tool, &identity, deadline, target, policy.clone()).await,
+                            stop = &mut cancelled => self.withdraw(&route, &session, tool, &identity, deadline, target, policy.clone(), stop.unwrap_or_default()).await,
                             // A held call's answer is the provider's terminal late entry
                             // (a result, `not_started` or `expired`), and the provider owns
                             // when it comes: a person may take minutes to consent. The
@@ -4474,7 +4496,7 @@ impl OwnerLane {
                         }
                     }
                 }
-                Err(_) if stopped => Outcome::Cancelled.into(),
+                Err(_) if stopped.is_some() => Outcome::Cancelled.into(),
                 Err(mut failure) => {
                     if let Some((choice, pure)) = routed {
                         // Check the reply itself: a lost read's refusal is synthesized below.
@@ -4506,7 +4528,7 @@ impl OwnerLane {
                             biased;
                             // The request ended with its route, so a CANCEL no longer
                             // reaches the call: it is withdrawn, as a held call is.
-                            _ = &mut cancelled => self.withdraw(&route, &session, tool, &identity, deadline, target, policy.clone()).await,
+                            stop = &mut cancelled => self.withdraw(&route, &session, tool, &identity, deadline, target, policy.clone(), stop.unwrap_or_default()).await,
                             late = settled => match late {
                                 Some(late) => {
                                     match &identity.log {
@@ -4642,14 +4664,14 @@ impl OwnerLane {
         ));
         outcome
     }
-    pub async fn cancel(&self, call_id: &str) {
+    pub async fn cancel(&self, call_id: &str, stop: Stop) {
         let cancel = self
             .calls
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(call_id);
         if let Some(tx) = cancel {
-            let _ = tx.send(());
+            let _ = tx.send(stop);
         }
     }
     pub async fn close(&self) {
@@ -4662,7 +4684,7 @@ impl OwnerLane {
             .drain()
             .collect();
         for (_, tx) in calls {
-            let _ = tx.send(());
+            let _ = tx.send(Stop::Other);
         }
         if let Some(open) = self.route.lock().await.take() {
             open.route.close().await;

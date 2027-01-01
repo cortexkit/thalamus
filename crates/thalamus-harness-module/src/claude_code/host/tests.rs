@@ -1864,13 +1864,12 @@ async fn an_idle_head_is_declared_when_the_runner_records_it() {
 }
 
 /// Retention deletes a session through [`Host::delete`] after stopping it. The session
-/// becomes done at once; its folder is kept until Astrocyte acknowledged it and an hour
-/// passed since: not before the hour, never without the acknowledgement (the module's
+/// becomes done at once; its folder is kept until Astrocyte acknowledged it (the module's
 /// health names it a day on), and then the folder and the entry go. A folder never
 /// declared, whose owner nothing records, is kept.
 #[tokio::test]
-async fn deleting_a_session_waits_for_astrocytes_acknowledgement_and_an_hour() {
-    use crate::claude_code::billing::{DELETE_AFTER_MS, OVERDUE_MS};
+async fn deleting_a_session_waits_for_astrocytes_acknowledgement() {
+    use crate::claude_code::billing::OVERDUE_MS;
     let (dir, root) = data_home();
     let host = host_with(&root, Some(repo_plugin()));
     let health = Arc::new(crate::health::Health::default());
@@ -1899,7 +1898,7 @@ async fn deleting_a_session_waits_for_astrocytes_acknowledgement_and_an_hour() {
         let acks = dir.path().join("astrocyte/acks");
         std::fs::create_dir_all(&acks).unwrap();
         let read = if listed {
-            json!([{"session": id.to_string(), "at_ms": 1}])
+            json!([{"session": id.to_string(), "at_ms": T}])
         } else {
             json!([])
         };
@@ -1920,11 +1919,6 @@ async fn deleting_a_session_waits_for_astrocytes_acknowledgement_and_an_hour() {
         (json!("done"), json!(T))
     );
     assert!(folder.exists());
-    // Acknowledged, but within the hour.
-    acknowledge(true);
-    at(T + DELETE_AFTER_MS - 1);
-    assert!(!host.delete("key", &launched.session.id).await);
-    assert!(folder.exists());
     // Never without the acknowledgement: a day on, the folder is still kept and the
     // module's health names the session.
     acknowledge(false);
@@ -1934,7 +1928,7 @@ async fn deleting_a_session_waits_for_astrocytes_acknowledgement_and_an_hour() {
     let (status, reason, _) = health.report();
     assert_eq!(status, subc_protocol::session::HealthStatus::Degraded);
     assert!(reason.unwrap().contains(&id.to_string()));
-    // Acknowledged and past the hour: the folder and the entry go, and health recovers.
+    // Acknowledged: the folder and the entry go, and health recovers.
     acknowledge(true);
     assert!(host.delete("key", &launched.session.id).await);
     assert!(!folder.exists());
