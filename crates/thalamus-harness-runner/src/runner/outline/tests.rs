@@ -6,11 +6,19 @@ use cortexkit_role_llm_runner::read::ReadPage;
 
 use super::*;
 use crate::runner::closed::seal::tests::Sealed;
+use crate::runner::compaction::rig::Shape;
 
 /// A chat of 80 turns, five messages each, sealed up to its newest 60 messages. Its replies call
-/// two tools each, and the harness keeps the results in messages of their own.
+/// two tools each, and the harness keeps the results in messages of their own. Every third call
+/// failed.
 async fn chat() -> (Sealed, u64) {
-    let mut chat = Sealed::new(80).await;
+    let mut messages = Shape::Pi.turns(0, 80, 2, 1_000);
+    let results = messages.iter_mut().map(|entry| &mut entry["message"]);
+    let results = results.filter(|message| message["role"] == "toolResult");
+    for failed in results.step_by(3) {
+        failed["isError"] = json!(true);
+    }
+    let mut chat = Sealed::of(messages).await;
     chat.cut(60).await;
     chat.seal().await;
     let sealed = chat.part().reference.unwrap().through.ordinal;
@@ -86,6 +94,18 @@ fn messages(page: &OutlinePage) -> Vec<Message> {
     page.entries.iter().filter_map(one).collect()
 }
 
+/// A message that was never meant for the person is still in the sealed files.
+#[tokio::test]
+async fn a_message_that_was_left_out_is_not_in_the_outline() {
+    let (chat, _) = chat().await;
+    let before = from_rows(&chat).await;
+    chat.rig.leave_behind([before[5].mid.clone()]);
+    let rows = from_rows(&chat).await;
+    assert_eq!(rows.len(), before.len() - 1);
+    let page = ask(&chat, json!({"from_ordinal": 1, "limit": 20})).await;
+    assert_eq!(messages(&page.unwrap()), rows[..20]);
+}
+
 #[tokio::test]
 async fn an_outline_says_what_the_rows_say() {
     let (chat, sealed) = chat().await;
@@ -93,6 +113,8 @@ async fn an_outline_says_what_the_rows_say() {
     assert!(rows.len() as u64 > sealed && sealed > 200);
     let called = rows.iter().filter(|row| !row.calls.is_empty());
     assert!(called.count() > 50);
+    let failed = rows.iter().flat_map(|row| &row.calls);
+    assert!(failed.map(|calls| calls.failed).sum::<u64>() > 50);
     // The second time the facts are at hand, and the harness isn't asked.
     for again in [false, true] {
         for backward in [false, true] {
@@ -171,10 +193,48 @@ async fn an_outline_that_finds_nothing_ends_early() {
     let covered = page.covered.unwrap();
     assert!(page.entries.is_empty() && page.older);
     let read = covered.through + 1 - covered.from;
-    assert!((READ_AT_MOST as u64..READ_AT_MOST as u64 + TOGETHER).contains(&read));
+    // The last blocks are read side by side.
+    let most = READ_AT_MOST as u64 + SIDE_BY_SIDE as u64 * TOGETHER;
+    assert!((READ_AT_MOST as u64..most).contains(&read));
     // What is at hand costs nothing, so the same question gets further.
     let page = ask(&chat, request).await.unwrap();
     assert!(page.covered.unwrap().from < covered.from);
+}
+
+/// The blocks that are read side by side hold each message once.
+#[tokio::test]
+async fn blocks_read_side_by_side_adjoin_each_other() {
+    let (chat, sealed) = chat().await;
+    let runner = &chat.rig.runner;
+    let session = runner.session(&chat.rig.key).unwrap().unwrap();
+    let asked = Asked {
+        include: true,
+        first: true,
+    };
+    let ends = runner.sealed_ends(&chat.rig.key, &session, 1, asked);
+    let one = Chat {
+        reference: &chat.rig.key,
+        session: &session,
+        border: ends.unwrap().remove(0),
+        first: 1,
+        end: 401,
+    };
+    let (from, to) = (3 * TOGETHER, sealed + 1);
+    for backward in [false, true] {
+        let (next, left) = if backward {
+            (to - 2..to, 1..to - 2)
+        } else {
+            (1..TOGETHER, TOGETHER..to)
+        };
+        let mut blocks = runner.blocks_from(&one, next.clone(), &left, backward, 3);
+        assert_eq!((blocks.len(), &blocks[0]), (3, &next));
+        if backward {
+            blocks.reverse();
+        } else {
+            assert_eq!(blocks[2].end, from);
+        }
+        assert!(blocks.windows(2).all(|two| two[0].end == two[1].start));
+    }
 }
 
 #[tokio::test]

@@ -36,7 +36,12 @@ impl Sealed {
     /// An agent's own chat of `turns` turns with tool calls, whose files go to a temporary
     /// folder.
     pub async fn new(turns: usize) -> Self {
-        let mut rig = Rig::new(Shape::Pi, Shape::Pi.turns(0, turns, 2, 1_000)).await;
+        Self::of(Shape::Pi.turns(0, turns, 2, 1_000)).await
+    }
+
+    /// A chat of Pi with these `messages`.
+    pub async fn of(messages: Vec<serde_json::Value>) -> Self {
+        let mut rig = Rig::new(Shape::Pi, messages).await;
         rig.index();
         rig.rewrite(|session| {
             session.owner.principal = subc_protocol::Principal::Reserved {

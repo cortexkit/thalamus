@@ -31,8 +31,8 @@ const READ_AT_MOST: usize = 800;
 const ASKED_AT_MOST: usize = 400;
 /// How many messages one answer looks through when their facts are kept.
 const LOOK_THROUGH: usize = 20_000;
-/// How many messages are read together.
-const TOGETHER: u64 = 100;
+/// How many messages are read together. In tests a block ends in the middle of a turn now and then.
+const TOGETHER: u64 = if cfg!(test) { 7 } else { 100 };
 /// How many of these blocks are read side by side, once the first one didn't hold enough. Only
 /// sealed ones are: what takes the time there is decoding rows, which every processor can do.
 const SIDE_BY_SIDE: usize = 8;

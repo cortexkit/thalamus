@@ -99,16 +99,20 @@ async fn the_words_of_a_reply_that_is_complete_at_once_reach_readers_before_it_i
     let live = json!({"from": "live"});
     let mut reader = fixture.runner.subscribe(&binding, &live).await.unwrap();
 
+    // The words come while the reply's start still waits for the message before it.
+    let reading = driver.hold_pass_for_test(native).await;
     let at = json!({"assistantMessageID": "msg_reply", "ordinal": 0, "delta": "Done."});
-    for kind in [
-        "inbox.delivered",
-        "step.started",
-        "text.started",
-        "text.delta",
+    for kinds in [
+        ["inbox.delivered", "step.started"],
+        ["text.started", "text.delta"],
     ] {
-        let event = json!({"type": format!("session.{kind}"), "data": at});
-        driver.event(native, &event);
+        for kind in kinds {
+            let event = json!({"type": format!("session.{kind}"), "data": at});
+            driver.event(native, &event);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
+    drop(reading);
     let mut seen: Vec<String> = Vec::new();
     let both = async {
         while !seen
