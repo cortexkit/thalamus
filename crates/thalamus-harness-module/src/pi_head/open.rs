@@ -339,6 +339,17 @@ impl Endpoint {
         });
     }
 
+    /// Take in what Pi wrote before a reply whose first words are in `events`. Readers then get
+    /// a message that joined the turn before the words that follow it. Words don't wait longer
+    /// than [`crate::bridge::shim_v4::WORDS_WAIT`] for it.
+    async fn before_words(&self, reference: &str, events: &Value) {
+        if self.intake.starts_words(reference, events) {
+            // Boxed: the read's future is too large to move through a worker thread's stack.
+            let taken = Box::pin(self.take_in_before_words(reference));
+            let _ = tokio::time::timeout(crate::bridge::shim_v4::WORDS_WAIT, taken).await;
+        }
+    }
+
     /// The extension's report on installing an offered plan change. A verified install
     /// puts the change in effect, and the session's tool lane is frozen again from it on
     /// its next call, so new tools run and dropped ones don't.
@@ -1195,6 +1206,10 @@ impl Endpoint {
             shim_v4::PI_WROTE => {
                 self.take_in(reference, false).await?;
                 return Ok(json!({}));
+            }
+            shim_v4::EVENTS => {
+                self.before_words(reference, &value).await;
+                return self.transport.request(reference, path, value).await;
             }
             _ => return self.transport.request(reference, path, value).await,
         }

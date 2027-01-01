@@ -1,0 +1,102 @@
+[
+ {
+  "name": "results-behind-the-block-are-not-looked-for",
+  "file": "crates/thalamus-harness-runner/src/runner/outline.rs",
+  "from": "const RESULTS_WITHIN: u64 = 200;",
+  "to": "const RESULTS_WITHIN: u64 = 0;",
+  "tests": "outline",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ]
+ },
+ {
+  "name": "blocks-beside-each-other-overlap",
+  "file": "crates/thalamus-harness-runner/src/runner/outline.rs",
+  "from": "                last.end..left.end.min((last.end / TOGETHER + 1) * TOGETHER)",
+  "to": "                last.start..left.end.min((last.end / TOGETHER + 1) * TOGETHER)",
+  "tests": "outline",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ]
+ },
+ {
+  "name": "blocks-beside-each-other-go-over-the-border",
+  "file": "crates/thalamus-harness-runner/src/runner/outline.rs",
+  "from": "        ordinals.end <= border + 1\n",
+  "to": "        ordinals.end <= border + 1 || true\n",
+  "tests": "outline",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ]
+ },
+ {
+  "name": "left-out-message-is-in-the-outline",
+  "file": "crates/thalamus-harness-runner/src/runner/closed/read.rs",
+  "from": "rows.retain(|row| row.closed.listed && !left_out.contains(&row.closed.entry.mid));",
+  "to": "rows.retain(|row| row.closed.listed);",
+  "tests": "outline",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ]
+ },
+ {
+  "name": "stored-words-of-a-running-step-stay-away",
+  "file": "crates/thalamus-harness-runner/src/runner/subscribe/in_flight.rs",
+  "from": "                (!words.is_empty()).then_some(frame)",
+  "to": "                words.is_empty().then_some(frame)",
+  "tests": "subscribe",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ]
+ },
+ {
+  "name": "complete-reply-is-stored-before-its-words",
+  "file": "crates/thalamus-harness-module/src/opencode2/driver.rs",
+  "from": "                schedule.let_words_go(id).await;\n",
+  "to": "",
+  "tests": "live_order_tests",
+  "pkgs": [
+   "thalamus-harness-module"
+  ]
+ },
+ {
+  "name": "words-go-before-the-joined-message",
+  "file": "crates/thalamus-harness-module/src/opencode2/driver.rs",
+  "from": ".hold_words(reply, announced, crate::bridge::shim_v4::WORDS_WAIT)",
+  "to": ".hold_words(reply, announced * 0, crate::bridge::shim_v4::WORDS_WAIT)",
+  "tests": "live_order_tests",
+  "pkgs": [
+   "thalamus-harness-module"
+  ]
+ },
+ {
+  "name": "later-words-miss-the-reply",
+  "file": "crates/thalamus-harness-module/src/opencode2/driver.rs",
+  "from": "                    events.extend(queue.arrived());\n",
+  "to": "",
+  "tests": "live_order_tests",
+  "pkgs": [
+   "thalamus-harness-module"
+  ]
+ },
+ {
+  "name": "pi-reply-is-stored-before-its-words",
+  "file": "crates/thalamus-harness-module/src/pi_head/open/intake.rs",
+  "from": "            if until == Until::NewestReply && !batch.more && prefix == 0 {",
+  "to": "            if until != until && !batch.more && prefix == 0 {",
+  "tests": "pi_head::open::tests::intake",
+  "pkgs": [
+   "thalamus-harness-module"
+  ]
+ },
+ {
+  "name": "pi-words-go-before-the-joined-message",
+  "file": "crates/thalamus-harness-module/src/pi_head/open.rs",
+  "from": "        if self.intake.starts_words(reference, events) {",
+  "to": "        if self.intake.starts_words(reference, events) && events.is_null() {",
+  "tests": "pi_head::open::tests::intake",
+  "pkgs": [
+   "thalamus-harness-module"
+  ]
+ }
+]

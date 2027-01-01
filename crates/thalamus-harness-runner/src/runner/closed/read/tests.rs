@@ -7,6 +7,8 @@ use super::*;
 use crate::runner::closed::seal::tests::Sealed;
 use thalamus_harness_archive::SealedThrough as Border;
 
+mod sealed_first;
+
 const FACTS: Members = Members {
     display_facts: true,
     rich_ui: true,

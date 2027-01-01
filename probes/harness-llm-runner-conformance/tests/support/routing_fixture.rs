@@ -25,6 +25,8 @@ pub(super) struct Routing {
     pub withdrawal_routing: Option<RecordingRoutingPeer>,
     pub refusal_sessions: BTreeSet<String>,
     pub account_limits: BTreeMap<String, Option<u64>>,
+    /// The limited models that the runner has asked about since their limit began.
+    pub limits_looked_at: BTreeSet<String>,
     pub budgets: BTreeMap<String, Budget>,
     pub spending: BTreeMap<String, Spending>,
     pub final_refusals: BTreeMap<(String, String), bool>,
@@ -267,9 +269,12 @@ pub(super) fn answer(shared: &Shared, body: &Value) -> Result<Value, Value> {
     let params = &body["params"];
     let model = params["model"].as_str().unwrap_or_default();
     match body["method"].as_str() {
-        Some("route.pool_block") => match state.routing.account_limits.get(model) {
-            // Check the fixture again on the next sweep, rather than waiting until its reset.
-            Some(reset) => Ok(json!({"blocked":true,"retry_after_secs":1,"resets_at_ms":reset})),
+        Some("route.pool_block") => match state.routing.account_limits.get(model).copied() {
+            Some(reset) => {
+                state.routing.limits_looked_at.insert(model.to_owned());
+                // The runner asks again in a second, rather than waiting until the reset.
+                Ok(json!({"blocked":true,"retry_after_secs":1,"resets_at_ms":reset}))
+            }
             None => Ok(json!({"blocked":false})),
         },
         Some("route.account_for") => {

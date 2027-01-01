@@ -3427,6 +3427,21 @@ impl LlmRunnerSubject for Subject {
     }
 
     async fn release_account_wait(&self, session: &str) -> Result<bool, HarnessError> {
+        // Lift the limit only after the runner asked routing about it once. A runner that hears
+        // "blocked" and then "open" goes on at once. One that only ever hears "open" can't tell
+        // whether routing knows of the limit yet, so it waits until the limit's own reset time.
+        for _ in 0..100 {
+            {
+                let mut state = self.model.shared.0.lock().unwrap();
+                let model = model::model_id(&mut state, session);
+                if !state.routing.account_limits.contains_key(&model)
+                    || state.routing.limits_looked_at.contains(&model)
+                {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         let mut state = self.model.shared.0.lock().unwrap();
         let model = model::model_id(&mut state, session);
         Ok(state.routing.account_limits.remove(&model).is_some())
@@ -4542,6 +4557,7 @@ fn advertised_host(host: Host) -> BTreeSet<Capability> {
         Capability::FollowsFolder,
         Capability::OtherKeyAtLimit,
         Capability::SelectedTurn,
+        Capability::SealedFirst,
     ]);
     // The kit selects cases before startup. The gateway and the configured
     // loopback providers add both cache groups to the live role description.
