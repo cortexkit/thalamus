@@ -584,6 +584,10 @@ the file itself may be missing. The format-2 file has only these keys:
 | `claude_code.plugin` | Optional absolute path to the Claude Code plugin folder containing `hooks/hooks.json`. The module uses its bundled plugin if this key is omitted. If the named folder does not exist, the module uses the bundled plugin and names the missing folder in health. |
 | `antigravity.executable`, `antigravity.version`, `antigravity.enabled` | The Antigravity executable and version, required in the `antigravity` section, which is optional. `enabled` is off by default here: a section without `"enabled": true` keeps Antigravity off, also when a copy is on this computer. |
 
+The module declares `session-read-direct/v1`: a `session.read` takes its messages from the
+harness's own files or database, so it neither waits for a running turn nor slows one. The
+running program is asked only for a message that the files don't hold as it was taken in.
+
 The module always declares `scope-personal/v1` (it understands the daemon's personal scope
 stamp) and `peer-confined/v1` (the daemon can supply a direct caller's confinement as `yes`,
 `no` or `unknown`). These declarations do not tell whether personal chats are enabled. A

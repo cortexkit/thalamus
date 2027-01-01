@@ -6,9 +6,12 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
-/// OpenCode 2: messages as the module's shared server serves them over HTTP, which decodes
-/// its tables (rows, parts and stored media) the way its own readers do. Reads run on
-/// one long-lived runtime over one client per server ([`shared_client`]).
+mod on_disk;
+
+/// OpenCode 2: messages from its server's database where the stored rows are the message that
+/// the runner took in, and otherwise as the server serves them over HTTP, which decodes its
+/// tables (rows, parts and stored media) the way its own readers do. Reads over HTTP run on one
+/// long-lived runtime over one client per server ([`shared_client`]).
 struct Opencode2 {
     session: String,
     server: String,
@@ -182,6 +185,10 @@ impl HarnessContent for Opencode2 {
         if !mids.is_empty() {
             crate::runner::store::harness_content::check_history_read(&self.session)?;
         }
+        let found = on_disk::messages(&self.server, &self.session, mids);
+        if mids.iter().all(|mid| found.contains_key(*mid)) {
+            return Ok(found);
+        }
         let database = crate::opencode2::stored_media::database(&self.server);
         let reader = crate::host_db::open_readonly(&database).map_err(|error| error.to_string())?;
         reader.read(|connection| {
@@ -205,6 +212,15 @@ impl HarnessContent for Opencode2 {
             }
             Ok(found)
         }).map_err(|error|error.to_string())
+    }
+    fn on_disk(&self, mids: &[&str]) -> HashMap<String, Value> {
+        #[cfg(test)]
+        if !mids.is_empty()
+            && crate::runner::store::harness_content::check_history_read(&self.session).is_err()
+        {
+            return HashMap::new();
+        }
+        on_disk::messages(&self.server, &self.session, mids)
     }
     fn requires_live_host(&self) -> bool {
         true
@@ -392,6 +408,67 @@ mod tests {
         assert!(!database.with_extension("db-shm").exists());
     }
     use super::*;
+
+    /// A server's database with one reply whose parts stand in rows of their own.
+    fn with_a_split_reply() -> (tempfile::TempDir, Opencode2) {
+        let directory = tempfile::tempdir().unwrap();
+        let server = directory.path().to_str().unwrap().to_owned();
+        let database = crate::opencode2::stored_media::database(&server);
+        std::fs::create_dir_all(database.parent().unwrap()).unwrap();
+        let connection = rusqlite::Connection::open(&database).unwrap();
+        connection
+            .execute_batch(
+                r#"CREATE TABLE session_v2(id TEXT PRIMARY KEY, directory TEXT NOT NULL, parent_id TEXT,
+                    fork_session_id TEXT, fork_boundary TEXT, revert TEXT, version TEXT NOT NULL);
+                CREATE TABLE session_message(id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+                    type TEXT NOT NULL, seq INTEGER NOT NULL, data TEXT NOT NULL);
+                CREATE UNIQUE INDEX by_seq ON session_message(session_id,seq);
+                CREATE INDEX by_type ON session_message(session_id,type,seq);
+                CREATE TABLE session_part(session_id TEXT NOT NULL, message_id TEXT NOT NULL,
+                    ordinal INTEGER NOT NULL, type TEXT NOT NULL, data TEXT NOT NULL);
+                CREATE INDEX by_message ON session_part(session_id,message_id,ordinal);
+                INSERT INTO session_v2 VALUES('native','/place',NULL,NULL,NULL,NULL,'2.7.0');
+                INSERT INTO session_message VALUES('user','native','user',1,
+                    '{"text":"hello","time":{"created":17}}');
+                INSERT INTO session_message VALUES('reply','native','assistant',2,
+                    '{"time":{"created":18,"completed":19},"agent":"build","content":[]}');
+                INSERT INTO session_part VALUES('native','reply',0,'text',
+                    '{"type":"text","text":"split"}');"#,
+            )
+            .unwrap();
+        let reader = Opencode2 {
+            session: "native".into(),
+            server,
+            pages: Arc::default(),
+        };
+        (directory, reader)
+    }
+
+    /// No server runs here, so what the reader answers comes from the database.
+    #[test]
+    fn a_message_and_a_split_reply_are_read_without_the_server() {
+        let (_directory, reader) = with_a_split_reply();
+        let found = reader.on_disk(&["user", "reply", "elsewhere"]);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert_eq!(found["user"]["text"], "hello");
+        assert_eq!(
+            found["reply"]["content"],
+            serde_json::json!([{"type":"text","text":"split"}])
+        );
+        let recovering = reader.recovery_messages(&["user", "reply"]).unwrap();
+        assert_eq!(recovering, found);
+    }
+
+    #[test]
+    fn a_database_that_cannot_be_read_leaves_its_messages_to_the_server() {
+        let directory = tempfile::tempdir().unwrap();
+        let reader = Opencode2 {
+            session: "native".into(),
+            server: directory.path().to_str().unwrap().into(),
+            pages: Arc::default(),
+        };
+        assert!(reader.on_disk(&["user"]).is_empty());
+    }
 
     #[tokio::test]
     async fn host_unreachable_body_read_error_keeps_the_holders_reason() {

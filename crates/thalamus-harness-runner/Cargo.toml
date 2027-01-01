@@ -39,6 +39,8 @@ subc-protocol = { workspace = true }
 subc-transport = { workspace = true }
 subc-client-rs = { workspace = true }
 tempfile = { workspace = true }
+# Lends one store connection to the reads of a page (`runner::store::lent`).
+scoped-tls = "1"
 subc-os = { workspace = true }
 cortexkit-role-tool-provider = { workspace = true }
 cortexkit-role-step-transform-provider = { workspace = true }

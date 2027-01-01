@@ -66,3 +66,80 @@ async fn a_page_of_pictures_reads_its_bodies_in_few_batches() {
     page.unwrap();
     assert!(batches <= 3, "{batches} batches");
 }
+
+/// Sharing a connection doesn't freeze what is read: each read is a snapshot of its own.
+#[tokio::test]
+async fn reads_that_share_a_connection_see_what_is_written_between_them() {
+    let f = fixture();
+    let reference = owner().session_ref().unwrap();
+    f.call(&owner(), "session.send", {
+        let mut request = send("hello", "first");
+        request["plan"] = worker_plan();
+        request
+    })
+    .await
+    .unwrap();
+    let store = &f.runner.store;
+    let noted = || {
+        let read = store.snapshot(&reference, |tx| Ok(tx.transport()?.1["noted"].clone()));
+        read.unwrap()
+    };
+    store
+        .with_one_connection(|| {
+            assert_eq!(noted(), Value::Null);
+            let write = store.write(&reference, |tx| {
+                let mut state = tx.transport()?.1;
+                state["noted"] = json!("now");
+                tx.put_transport(&state)
+            });
+            write.unwrap();
+            assert_eq!(noted(), "now");
+            // A read inside another one has a connection of its own.
+            let inner = store.snapshot(&reference, |_| Ok(noted()));
+            assert_eq!(inner.unwrap(), "now");
+        })
+        .unwrap();
+}
+
+/// zz: how long a page of a working chat takes.
+#[tokio::test]
+async fn zz_time_of_a_page_with_tool_calls() {
+    let f = fixture();
+    let reference = owner().session_ref().unwrap();
+    for turn in 0..40 {
+        let mut request = send("do it", &format!("turn-{turn}"));
+        if turn == 0 {
+            request["plan"] = worker_plan();
+        }
+        f.call(&owner(), "session.send", request).await.unwrap();
+        f.handover_finished(&reference).await;
+        f.observe(&reference).await;
+        let call = |n: usize| {
+            json!({"type": "tool", "id": format!("call_{turn}_{n}"), "name": "read",
+            "time": {"created": 1, "completed": 2},
+            "state": {"status": "completed", "input": {"filePath": "/x"}, "content": [
+                {"type": "text", "text": "line of a file\n".repeat(300)},
+            ]}})
+        };
+        let said =
+            json!({"type": "text", "text": "seen and understood, going on with the next one"});
+        f.host
+            .reply(&f.host.only(), json!([call(0), call(1), said]));
+        f.observe(&reference).await;
+    }
+    let caller = owner();
+    let params = json!({"limit": 400, "media": "media_refs", "tool_media": "refs", "max_bytes": 2_000_000, "include_display_facts": true, "from_ordinal": 1});
+    for round in 0..6 {
+        let started = std::time::Instant::now();
+        let page = f
+            .call(&caller, "session.read", params.clone())
+            .await
+            .unwrap();
+        println!(
+            "ZZ round {round}: {} messages, {} bytes, {:?}",
+            page["messages"].as_array().unwrap().len(),
+            page.to_string().len(),
+            started.elapsed()
+        );
+    }
+}

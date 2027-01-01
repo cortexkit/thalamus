@@ -3057,25 +3057,19 @@ impl Store {
         );
         let changed = std::cell::RefCell::new(None);
         self.db
-            .with_read(|connection| {
+            .with_snapshot(|tx| {
                 #[cfg(any(test, feature = "test-seams"))]
                 let _holding = Holding::pool();
-                connection.set_prepared_statement_cache_capacity(STATEMENTS_KEPT);
-                // `with_read` runs this inside a read transaction it opened, but a `Tx`
-                // is built over a `rusqlite::Transaction`, which only opening one yields.
-                // Its transaction has read nothing yet, so it is ended and this one is
-                // opened in its place; the snapshot is still taken by the first query
-                // `f` makes. Another is begun afterwards for `with_read` to end.
-                connection.execute_batch("COMMIT")?;
-                let value = connection
-                    .unchecked_transaction()
-                    .and_then(|tx| served_change(&changed, f(&self.reading(&tx, session_ref))));
-                let begun = connection.execute_batch("BEGIN");
-                let value = value?;
-                begun?;
-                Ok(value)
+                served_change(&changed, f(&self.reading(tx, session_ref)))
             })
             .map_err(|error| typed_store_error(changed.into_inner(), error))
+    }
+    /// Run `f` with one of the pooled read connections for all the snapshots that it takes on
+    /// this thread. Each is still a snapshot of its own, so `f` sees what is committed meanwhile.
+    /// For work that takes many of them, such as one message of a page: getting a connection
+    /// each time costs more than most of its queries.
+    pub(crate) fn with_one_connection<T>(&self, f: impl FnOnce() -> T) -> Result<T, Error> {
+        Ok(self.db.with_one_connection(f)?)
     }
     /// A handle for reading in `tx`: it queues no events and admits nothing.
     pub(crate) fn reading<'a>(&'a self, tx: &'a Transaction<'a>, session_ref: &'a str) -> Tx<'a> {

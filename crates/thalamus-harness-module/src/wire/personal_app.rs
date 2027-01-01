@@ -337,8 +337,8 @@ pub(super) async fn enqueue(
                     return Err(not_attached());
                 }
             }
-            // What an app or its installer asks for opens the side for people's own chats. A
-            // question about chats that can only be there already doesn't.
+            // A request from an app or its installer opens the personal chats if nobody has used
+            // them yet. One about a chat that has to exist already doesn't.
             let opened = match &operation {
                 Operation::Task(_) | Operation::MagicContext(CHAT_LIST_DROP | LIST_PAGE) => {
                     access.apps().await

@@ -2518,7 +2518,11 @@ impl Runner {
                         .fetch(session_ref, session, media, index, size, &mut prefetched)
                         .await
                     {
-                        Ok(stored) => encode(&stored, true),
+                        Ok(stored) => self
+                            .store
+                            .with_one_connection(|| encode(&stored, true))
+                            .map_err(Refusal::from)
+                            .and_then(|encoded| encoded),
                         Err(error) => Err(error),
                     }
                 }

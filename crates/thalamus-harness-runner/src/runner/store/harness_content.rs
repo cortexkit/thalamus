@@ -223,6 +223,14 @@ pub trait HarnessContent: Send + Sync + 'static {
     /// holding its thread uses [`Self::messages_later`].
     fn messages(&self, mids: &[&str]) -> Result<HashMap<String, Value>, String>;
 
+    /// The named messages as the harness's own files hold them now, for a harness whose
+    /// [`Self::messages`] asks its running host. The files can be behind the host, or be in a
+    /// form that this reader doesn't know, so a message counts only when it has the digest taken
+    /// at intake; the host is asked for the others. Empty when there is nothing to read this way.
+    fn on_disk(&self, _mids: &[&str]) -> HashMap<String, Value> {
+        HashMap::new()
+    }
+
     /// Local-only recovery hydration. A reader that needs a host must explicitly
     /// implement an offline source; its ordinary HTTP/RPC path is never a fallback.
     fn recovery_messages(&self, mids: &[&str]) -> Result<HashMap<String, Value>, String> {

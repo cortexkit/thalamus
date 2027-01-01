@@ -50,8 +50,8 @@ const REST: u32 = 3;
 const LONGEST_REST: Duration = Duration::from_secs(10);
 /// How long the job waits before it looks again whether the chat's turn is over.
 const TURN: Duration = Duration::from_secs(2);
-/// How long the job waits for the chat's turn to end before it turns to a chat that rests. What it
-/// read for the step that it leaves is read again later.
+/// How long the job waits for the chat's turn to end before it turns to a chat that rests. The
+/// messages that it has read but not written yet are read again when it comes back.
 const PATIENCE: Duration = Duration::from_secs(10);
 /// How long the job waits after a failure that can pass, and while the key can't be read.
 const RETRY: Duration = Duration::from_secs(300);
