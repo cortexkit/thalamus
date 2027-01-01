@@ -369,6 +369,28 @@ impl Relay {
         })
     }
 
+    /// Whether the admission `id` of a run is on an API key that Routing can look for a
+    /// substitute for. [`Self::spending_key`] says so once the run has a hold.
+    pub(crate) fn can_switch_key(
+        &self,
+        session: &str,
+        run: &str,
+        id: &str,
+        credential: &str,
+    ) -> bool {
+        let admissions = self.admissions.lock().unwrap_or_else(|p| p.into_inner());
+        admissions
+            .get(&(session.into(), run.into()))
+            .and_then(|run| {
+                run.held
+                    .iter()
+                    .find(|a| a.id == id && !a.side && !a.awaiting_model_request)
+            })
+            .filter(|a| a.account.credential_id == credential && a.account.is_spending_key())
+            .and_then(|a| self.provider.capabilities(&a.module))
+            .is_some_and(|names| supports(&names))
+    }
+
     pub(crate) async fn ask_other_key(
         self: &Arc<Self>,
         session: &str,

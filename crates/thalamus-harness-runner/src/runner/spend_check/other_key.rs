@@ -591,6 +591,19 @@ impl Runner {
             .map_err(check_store_error)?
     }
 
+    /// Whether a step of `run` at its key's own limit looks for another key before the person is
+    /// asked.
+    pub(super) fn looks_for_another_key(&self, run: &RunRecord, reminder: bool) -> bool {
+        self.takes_other_key_at_limit()
+            && !reminder
+            && run.provisional_model_step().is_none()
+            && run
+                .restart
+                .as_ref()
+                .and_then(|restart| restart.spend_pause())
+                .is_none()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn start_key_search(
         &self,
@@ -613,15 +626,7 @@ impl Runner {
         {
             return Ok(true);
         }
-        if !self.takes_other_key_at_limit()
-            || reminder
-            || run.provisional_model_step().is_some()
-            || run
-                .restart
-                .as_ref()
-                .and_then(|restart| restart.spend_pause())
-                .is_some()
-        {
+        if !self.looks_for_another_key(run, reminder) {
             return Ok(false);
         }
         let Some(present) = run

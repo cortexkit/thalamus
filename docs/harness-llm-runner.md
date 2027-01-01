@@ -1640,7 +1640,9 @@ started. Thalamus then asks before every main step, without `hold_id`, whether a
 by now. What the step will cost isn't known, so the question has no `est_cost_nanos` where the
 owner lists `budget-unpriced/v1`. A limit that the person set meanwhile and that is already
 reached stops that very step. An `allow` with a hold covers the step, and the later steps are
-checked on that hold. An owner that doesn't list it is asked for zero: it gives its hold, too,
+checked on that hold. When another key can be looked for, this question has `card: "never"`. At the
+key's own limit Thalamus then places a hold for zero, which passes, and checks the step on it, so
+that the search for another key comes before any card. An owner that doesn't list it is asked for zero: it gives its hold, too,
 but the step in hand goes out even when the limit is reached.
 
 A question on a hold is saved before it is sent. A retry, a re-ask and a restarted module repeat
