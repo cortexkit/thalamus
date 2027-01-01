@@ -324,10 +324,11 @@ fn sync_parent(_path: &Path) -> Result<(), Why> {
 
 fn read_spool(
     file: std::fs::File,
+    start: u64,
     mut take: impl FnMut(Kind, u64, u64, &mut dyn Read) -> Result<(), Why>,
 ) -> Result<(), Why> {
     let mut file = BufReader::with_capacity(PAYLOAD_CAP, file);
-    let mut offset = 0;
+    let mut offset = start;
     while !file.fill_buf().map_err(unavailable)?.is_empty() {
         let truncated = || {
             problem(
@@ -386,25 +387,7 @@ fn stage_file(
     // Validate the private path before opening the current file or placing a temporary one.
     let exists = crate::agent_data::receive::journal::present(file)
         .map_err(|why| problem(JOURNAL_UNREADABLE, why.message))?;
-    let mut data = crate::private_fs::temp_file_in(dir).map_err(unavailable)?;
-    read_spool(raw, |kind, _, len, bytes| {
-        match kind {
-            Kind::Header => {
-                header(&payload(len, bytes)?, head)?;
-            }
-            Kind::FileSnapshot | Kind::FileAppend => {
-                if kind == Kind::FileSnapshot {
-                    data.as_file().set_len(0).map_err(unavailable)?;
-                    data.rewind().map_err(unavailable)?;
-                }
-                io::copy(bytes, &mut data).map_err(unavailable)?;
-            }
-            _ => {
-                io::copy(bytes, &mut io::sink()).map_err(unavailable)?;
-            }
-        }
-        Ok(())
-    })?;
+    let data = rebuild_file(raw, 0, dir, head)?;
     let mut read = BufReader::new(data.reopen().map_err(unavailable)?);
     let mut header = Vec::new();
     crate::agent_data::bounded::line(&mut read, &mut header).map_err(unavailable)?;
@@ -424,6 +407,37 @@ fn stage_file(
     }
     staged.as_file().sync_all().map_err(unavailable)?;
     Ok(staged)
+}
+
+pub(in crate::agent_streams) fn rebuild_file(
+    raw: std::fs::File,
+    start: u64,
+    dir: &Path,
+    head: &Head,
+) -> Result<NamedTempFile, Why> {
+    let mut data = crate::private_fs::temp_file_in(dir).map_err(unavailable)?;
+    read_spool(raw, start, |kind, offset, len, bytes| {
+        if offset == start && start != 0 && kind != Kind::FileSnapshot {
+            return Err(incomplete());
+        }
+        match kind {
+            Kind::Header => {
+                header(&payload(len, bytes)?, head)?;
+            }
+            Kind::FileSnapshot | Kind::FileAppend => {
+                if kind == Kind::FileSnapshot {
+                    data.as_file().set_len(0).map_err(unavailable)?;
+                    data.rewind().map_err(unavailable)?;
+                }
+                io::copy(bytes, &mut data).map_err(unavailable)?;
+            }
+            _ => {
+                io::copy(bytes, &mut io::sink()).map_err(unavailable)?;
+            }
+        }
+        Ok(())
+    })?;
+    Ok(data)
 }
 
 fn prefix(mut local: impl Read, mut incoming: impl Read) -> io::Result<bool> {
@@ -451,15 +465,42 @@ fn stage_records(
     journal: bool,
     versions: Option<(&str, &str)>,
 ) -> Result<(Vec<u8>, spool::RecordSpool), Why> {
+    rebuild_records(raw, dir, head, journal, versions, None)
+}
+
+pub(in crate::agent_streams) fn rebuild_records(
+    raw: std::fs::File,
+    dir: &Path,
+    head: &Head,
+    journal: bool,
+    versions: Option<(&str, &str)>,
+    preview_start: Option<u64>,
+) -> Result<(Vec<u8>, spool::RecordSpool), Why> {
     let stage = |why: cortexkit_role_agent_data::errors::ErrorBody| unavailable(why.message);
     let mut records = spool::Records::create(dir).map_err(stage)?;
     let mut info = None;
     let mut streamed_version = None;
-    read_spool(raw, |kind, start, len, bytes| {
+    let floor = preview_start.unwrap_or(0);
+    read_spool(raw, floor, |kind, start, len, bytes| {
+        if start == floor && floor != 0 {
+            let checkpoint = if journal {
+                Kind::SessionInfo
+            } else {
+                Kind::RecordSnapshot
+            };
+            if kind != checkpoint {
+                return Err(incomplete());
+            }
+        }
         match kind {
             Kind::Header => streamed_version = header(&payload(len, bytes)?, head)?,
             Kind::RecordSnapshot if !journal => {
                 info = Some(records.snapshot(bytes, start).map_err(stage)?);
+            }
+            // A display read needs the attachment reference from the message, not the
+            // attached bytes. Don't copy media into the rebuilt copy just to omit it.
+            Kind::Blob if preview_start.is_some() => {
+                io::copy(bytes, &mut io::sink()).map_err(unavailable)?;
             }
             Kind::SessionInfo | Kind::Blob | Kind::RecordPut | Kind::RecordRemove if journal => {
                 journal::write::take(
@@ -518,7 +559,7 @@ fn stage_records(
             ));
         }
     }
-    if records.count().map_err(unavailable)? == 0 {
+    if preview_start.is_none() && records.count().map_err(unavailable)? == 0 {
         return Err(incomplete());
     }
     if journal {

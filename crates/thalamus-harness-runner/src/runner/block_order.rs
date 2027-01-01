@@ -94,7 +94,7 @@ impl Block {
     }
 }
 
-pub(super) fn project(
+pub(crate) fn project(
     profile: &str,
     message: &Value,
     limits: Option<&display::Limits>,

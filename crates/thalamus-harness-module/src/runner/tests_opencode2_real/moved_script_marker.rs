@@ -699,14 +699,12 @@ async fn real_opencode2_a_moved_head_with_a_script_marker() {
         small.non_driver, large.non_driver,
         "first-turn reads grew with pre-cut history"
     );
+    // The bodies of stored messages come from OpenCode's database, without asking its server.
     assert_eq!(
         small.non_driver,
-        [
-            json!({"limit": 200, "order": "desc", "cursor_order": null, "cursor_direction": null}),
-            json!({"limit": 9, "order": null, "cursor_order": "asc", "cursor_direction": "next"}),
-        ]
+        [json!({"limit": 200, "order": "desc", "cursor_order": null, "cursor_direction": null})]
     );
-    assert_eq!(small.received_rows_bound, 209);
+    assert_eq!(small.received_rows_bound, 200);
     assert_eq!(large.received_rows_bound, small.received_rows_bound);
     // Driver polls are event-driven, so their count varies with scheduling. Their
     // newest-only shape and per-poll row bound, not the poll count, must stay fixed.

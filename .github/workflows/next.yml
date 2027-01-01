@@ -1,0 +1,19 @@
+name: Diagnosis under load
+on: { push: { branches: ['diag-*'] } }
+permissions: { contents: read }
+env: { CARGO_PROFILE_DEV_DEBUG: '0', CARGO_PROFILE_TEST_DEBUG: '0' }
+jobs:
+  one:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - run: |
+          uname -a; df -T /tmp
+          cargo test --locked -p thalamus-harness-module --features test-support --lib --no-run
+          curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C ~/.cargo/bin
+          cargo nextest run --locked -p thalamus-harness-module --features test-support --lib --no-fail-fast --stress-count 400 --test-threads 8 -E 'test(/opencode2::content::tests/) or test(/person_store/)' --final-status-level fail --status-level none --failure-output final > out.txt 2>&1 || true
+          grep -cE ' FAIL ' out.txt || true
+          grep -E 'FAIL|ZZ|WARN|panicked|left:|Summary' out.txt | cut -c1-700 | tail -150

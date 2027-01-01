@@ -271,6 +271,7 @@ impl Runner {
             }
             self.settle_media_backfill();
             self.forget_old_step_answers_later();
+            self.list_old_events_later();
             let known: BTreeSet<&String> = refs.iter().collect();
             self.forget_unlisted_sessions(&known);
             self.forget_upload_copies(&known);

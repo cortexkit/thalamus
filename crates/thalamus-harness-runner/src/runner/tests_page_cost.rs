@@ -66,3 +66,37 @@ async fn a_page_of_pictures_reads_its_bodies_in_few_batches() {
     page.unwrap();
     assert!(batches <= 3, "{batches} batches");
 }
+
+/// Sharing a connection doesn't freeze what is read: each read is a snapshot of its own.
+#[tokio::test]
+async fn reads_that_share_a_connection_see_what_is_written_between_them() {
+    let f = fixture();
+    let reference = owner().session_ref().unwrap();
+    f.call(&owner(), "session.send", {
+        let mut request = send("hello", "first");
+        request["plan"] = worker_plan();
+        request
+    })
+    .await
+    .unwrap();
+    let store = &f.runner.store;
+    let noted = || {
+        let read = store.snapshot(&reference, |tx| Ok(tx.transport()?.1["noted"].clone()));
+        read.unwrap()
+    };
+    store
+        .with_one_connection(|| {
+            assert_eq!(noted(), Value::Null);
+            let write = store.write(&reference, |tx| {
+                let mut state = tx.transport()?.1;
+                state["noted"] = json!("now");
+                tx.put_transport(&state)
+            });
+            write.unwrap();
+            assert_eq!(noted(), "now");
+            // A read inside another one has a connection of its own.
+            let inner = store.snapshot(&reference, |_| Ok(noted()));
+            assert_eq!(inner.unwrap(), "now");
+        })
+        .unwrap();
+}
