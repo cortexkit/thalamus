@@ -508,16 +508,7 @@ async fn a_chat_in_a_long_turn_lets_the_resting_ones_go_first() {
     let session = runner.session(&key).unwrap().unwrap();
     let written = runner.store.write(other, |tx| tx.put_session(&session, 0));
     written.unwrap();
-    let mut run: crate::runner::RunRecord = serde_json::from_value(serde_json::json!({
-        "run_id": "long-turn", "lineage": session.lineage, "send_id": "long-turn-send",
-        "state": "active", "started_at": 1000,
-    }))
-    .unwrap();
-    let save = |run: &crate::runner::RunRecord| {
-        let saved = runner.store.write(&key, |tx| tx.put_run(&run.run_id, run));
-        saved.unwrap();
-    };
-    save(&run);
+    long_turn(&chat, "active");
     // The job tries again once its pause for the key is over.
     tokio::time::sleep(RETRY + PATIENCE * 3).await;
     assert_eq!(runner.seals.queue().active.as_deref(), Some(key.as_str()));
@@ -539,10 +530,49 @@ async fn a_chat_in_a_long_turn_lets_the_resting_ones_go_first() {
     .expect("the resting chat had its turn");
     assert_eq!(chat.part().through(), None, "the busy chat still waits");
 
-    run.state = "completed".into();
-    save(&run);
+    long_turn(&chat, "completed");
     chat.wait_for_sealing().await;
     chat.holds(cut).await;
+}
+
+/// The job has the lock that the clean-up needs while it waits for a turn. A turn that stands for
+/// days at a used-up limit must not keep the replaced files of every chat for as long.
+#[tokio::test(start_paused = true)]
+async fn replaced_files_go_also_while_the_job_waits_for_a_long_turn() {
+    let mut chat = Sealed::new(12).await;
+    chat.cut(20).await;
+    chat.seal().await;
+    let later = crate::now().0 + REPLACED_KEPT_MS;
+    let runner = chat.rig.runner.clone();
+    let key = chat.rig.key.clone();
+    let border = chat.cut(5).await;
+    long_turn(&chat, "active");
+    runner.queue_sealing(&key, false);
+    tokio::time::sleep(PATIENCE * 3).await;
+    assert_eq!(runner.seals.queue().active.as_deref(), Some(key.as_str()));
+    assert!(!runner.store.collectable_parts(later).unwrap().is_empty());
+
+    tokio::time::timeout(PATIENCE * 3, runner.collect_replaced(later))
+        .await
+        .expect("the clean-up had its turn");
+    assert!(runner.store.collectable_parts(later).unwrap().is_empty());
+
+    long_turn(&chat, "completed");
+    chat.wait_for_sealing().await;
+    chat.holds(border).await;
+}
+
+/// Save a run of `chat` in `state`.
+fn long_turn(chat: &Sealed, state: &str) {
+    let (runner, key) = (&chat.rig.runner, &chat.rig.key);
+    let session = runner.session(key).unwrap().unwrap();
+    let run: crate::runner::RunRecord = serde_json::from_value(serde_json::json!({
+        "run_id": "long-turn", "lineage": session.lineage, "send_id": "long-turn-send",
+        "state": state, "started_at": 1000,
+    }))
+    .unwrap();
+    let saved = runner.store.write(key, |tx| tx.put_run(&run.run_id, &run));
+    saved.unwrap();
 }
 
 /// A chat with closed messages that aren't sealed yet, and the border that they end at.
