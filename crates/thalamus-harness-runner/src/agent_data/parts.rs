@@ -13,7 +13,9 @@
 use cortexkit_role_agent_data::refs::{Ref, Refs};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use thalamus_harness_archive::{SealedPart, HARNESSES, MODEL_RUNNER, SESSIONS_FORMAT};
+use thalamus_harness_archive::{
+    format_number, written_formats, SealedPart, HARNESSES, MODEL_RUNNER, SESSIONS_FORMAT,
+};
 
 use crate::agent_streams::{discard, door::Digest};
 
@@ -49,9 +51,11 @@ fn session_format(number: u64) -> String {
     format!("broca-sessions/{number}")
 }
 
-/// The format of the parts that this build sends.
+/// The format of the parts that this build sends. The library's own number also counts the
+/// formats that only Model Runner writes, and an older version would refuse a part for them.
 pub(crate) fn write_format() -> String {
-    session_format(SESSIONS_FORMAT)
+    let newest = format_number(&written_formats());
+    session_format(newest.expect("the library knows each format that this build writes"))
 }
 
 /// The formats of the parts that this build takes in.

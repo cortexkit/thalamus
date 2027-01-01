@@ -504,6 +504,12 @@ async fn real_opencode2_chat_goes_on_once_it_is_installed_updated_and_removed() 
         .collect();
     let models = own[0]["models"].as_array().unwrap();
     assert!(models.contains(&json!(CLAUDE.1)), "{served}");
+    // The list can be there a moment before the server.
+    computer
+        .until("the install starts the server", async || {
+            computer.pid().await.is_some()
+        })
+        .await;
     let pid = computer.pid().await.unwrap();
     let program = |pid: u32| std::fs::read_link(format!("/proc/{pid}/exe")).unwrap();
     assert_eq!(program(pid), installed);

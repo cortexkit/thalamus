@@ -483,6 +483,7 @@ impl Health {
             .as_ref()
             .and_then(|runner| runner.sealed_history_space_warning())
             .map(str::to_owned);
+        let sealing = runner.as_ref().and_then(|runner| runner.sealing_so_far());
         let r = self.readiness.read().unwrap_or_else(|p| p.into_inner());
         let control = (!self.control.load(Ordering::Relaxed))
             .then_some("daemon control disconnected".to_string());
@@ -709,6 +710,13 @@ impl Health {
             "sealed_history":component(&archive_space),
         },"sessions":r.sessions,"observations":0,
             "bus_unreachable_age_ms":bus_unreachable_age_ms});
+        if let Some(sealing) = sealing {
+            metrics["components"]["sealed_history"]["chats"] = json!({
+                "total": sealing.chats,
+                "waiting": sealing.waiting,
+                "refused": sealing.refused,
+            });
+        }
         if r.personal_store.is_some() {
             metrics["components"]["personal_store"] = component(&r.personal_store);
         }

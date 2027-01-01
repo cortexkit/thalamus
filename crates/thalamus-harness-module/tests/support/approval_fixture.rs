@@ -8,14 +8,24 @@ const VERSION: &str = "0.0.0";
 
 pub(super) async fn wait_for_held_step(root: PathBuf, request: &Value) {
     let path = request["arguments"]["filePath"].as_str().unwrap();
+    let first_step_tool = root.join("first-step-trial").is_file()
+        && path.split_once('-').is_some_and(|(prefix, rest)| {
+            prefix == "synthetic"
+                && rest.strip_prefix("case-").is_some_and(|number| {
+                    number
+                        .strip_suffix(".txt")
+                        .is_some_and(|n| n.parse::<u32>().is_ok_and(|n| n < 10))
+                })
+        });
     assert!(
-        matches!(
-            path,
-            "synthetic-case-0.txt"
-                | "synthetic-case-1.txt"
-                | "synthetic-next-0.txt"
-                | "synthetic-next-1.txt"
-        ),
+        first_step_tool
+            || matches!(
+                path,
+                "synthetic-case-0.txt"
+                    | "synthetic-case-1.txt"
+                    | "synthetic-next-0.txt"
+                    | "synthetic-next-1.txt"
+            ),
         "{request}"
     );
     let permit = root.join(path);
@@ -182,7 +192,11 @@ impl Fixture {
             let ask: Value = serde_json::from_slice(&std::fs::read(&request).unwrap()).unwrap();
             std::fs::remove_file(&request).unwrap();
             let method = ask["method"].as_str().unwrap();
-            assert!(matches!(method, "budget.verdict" | "spend.limits.status"));
+            assert!(
+                matches!(method, "budget.verdict" | "spend.limits.status")
+                    || (method == "spend.limits.events"
+                        && self.root.join("first-step-trial").is_file())
+            );
             let reply = self.call(&consumer, method, ask["params"].clone()).await;
             let pending = mailbox.join("reply.pending");
             std::fs::write(&pending, reply.to_string()).unwrap();

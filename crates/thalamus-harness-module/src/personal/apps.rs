@@ -84,6 +84,7 @@ pub(crate) struct AppRoute {
     live: AtomicBool,
     pub(super) notice: Arc<dyn Notice>,
     answers: Mutex<VecDeque<(u64, Arc<Answer>)>>,
+    since: tokio::time::Instant,
 }
 
 type Answer = tokio::sync::OnceCell<Result<Value, Refusal>>;
@@ -98,6 +99,7 @@ impl AppRoute {
             live: AtomicBool::new(true),
             notice,
             answers: Mutex::default(),
+            since: tokio::time::Instant::now(),
         }
     }
 
@@ -470,9 +472,10 @@ impl Apps {
             let profile = attached.profile.clone();
             // Magic Context may take a while, and the app's own requests go on meanwhile.
             drop(route_state);
-            let scope = self.scope(&session(&profile, native_id(&params)?))?;
-            let harness = profile.app.harness();
-            return window::answer(&self.connection_file, harness, scope, method, &params).await;
+            let session = session(&profile, native_id(&params)?);
+            let (scope, compacts) = (self.scope(&session)?, self.person.compacts(&session));
+            let (file, harness) = (&self.connection_file, profile.app.harness());
+            return window::answer(file, harness, scope, compacts, method, &params).await;
         }
         match method {
             "personal.open" => {
@@ -532,13 +535,16 @@ impl Apps {
                     let attached = route_state.attached.as_ref().expect("admitted app");
                     let (folder, profile) = (attached.folder.clone(), attached.profile.clone());
                     let connection = connection.cloned();
+                    let since = route.since;
                     drop(route_state);
                     let answer = match connection {
                         Some(connection) => {
                             let apps = self.clone();
                             // Finish the catalog lookup and close its scope even if the app stops waiting.
                             tokio::spawn(async move {
-                                apps.tools.folder(&apps, connection, folder, &profile).await
+                                apps.tools
+                                    .folder(&apps, connection, folder, &profile, since)
+                                    .await
                             })
                             .await
                             .unwrap_or_else(|_| Err(scopes::unavailable()))

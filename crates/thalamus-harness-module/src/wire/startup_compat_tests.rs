@@ -308,7 +308,8 @@ fn the_resolved_module_data_root_allows_private_moves_but_not_inner_links() {
     let staging = root.join("harness-moves");
     files::write(&staging.join("move-list.json"), &"move list").unwrap();
     assert!(expected.join("harness-moves/move-list.json").is_file());
-    let spool = Spool::temporary(&staging).unwrap();
+    let deadline = std::time::Instant::now() + crate::runner::harness_move::STAGING_BUDGET;
+    let spool = Spool::create(&staging.join("move-spool.sqlite"), deadline).unwrap();
     assert_eq!(spool.message_count().unwrap(), 0);
 
     let outside = temp.path().join("outside");
@@ -317,7 +318,7 @@ fn the_resolved_module_data_root_allows_private_moves_but_not_inner_links() {
     symlink(&outside, &redirect).unwrap();
     let refusal = files::write(&redirect.join("move-list.json"), &"move list").unwrap_err();
     assert!(refusal.message.contains("is not a directory"));
-    assert!(Spool::temporary(&redirect).is_err());
+    assert!(Spool::create(&redirect.join("move-spool.sqlite"), deadline).is_err());
     assert_eq!(fs::read_dir(outside).unwrap().count(), 0);
 }
 

@@ -20,7 +20,7 @@ pub(super) use cortexkit_role_llm_runner::ops::SESSION_MODEL_CHANGE_COSTS as OP;
 const MAX_ENTRIES: usize = 512;
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 struct RequestWindow {
     first: u64,

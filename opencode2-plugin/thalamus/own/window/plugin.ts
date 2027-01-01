@@ -66,9 +66,11 @@ export function setupWindow(ctx: Context, present: Presentation, {
     state.select(current);
   };
   present.watch(pick);
-  const offIdle = ctx.data.on("session.idle", (event) => {
-    if (event.data.sessionID === current) void state.refresh();
-  });
+  // OpenCode still lists `session.idle`, but no longer sends it.
+  const offEnds = (["session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"] as const)
+    .map((type) => ctx.data.on(type, (event) => {
+      if (event.data.sessionID === current) void state.refresh();
+    }));
   const offStep = ctx.data.on("session.step.started", (event) => {
     if (event.data.sessionID === current) state.answering();
   });
@@ -121,7 +123,7 @@ export function setupWindow(ctx: Context, present: Presentation, {
 
   return () => {
     openWindows().delete(folder);
-    offIdle();
+    for (const off of offEnds) off();
     offStep();
     offSlot();
     if (open) ctx.ui.dialog.clear();

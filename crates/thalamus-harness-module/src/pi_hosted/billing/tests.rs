@@ -143,8 +143,14 @@ fn pi_billing_never_shrinks_an_advanced_return_cutoff() {
 
 #[test]
 fn pi_billing_accepts_the_astrocyte_ack_samples_and_logs_unknown_version() {
-    assert_eq!(parse_acks(ACK), BTreeMap::from([(OWNER.into(), AT)]));
-    assert_eq!(parse_acks(EMPTY), BTreeMap::new());
+    let dir = tempfile::tempdir().unwrap();
+    let read = |bytes: &[u8]| {
+        let file = dir.path().join("pi.json");
+        fs::write(&file, bytes).unwrap();
+        billing_roots::acknowledged("Pi", Some(&file))
+    };
+    assert_eq!(read(ACK), Acknowledged::from([(OWNER.into(), AT)]));
+    assert_eq!(read(EMPTY), Acknowledged::new());
     use std::sync::{Arc, Mutex};
     #[derive(Clone, Default)]
     struct Log(Arc<Mutex<Vec<String>>>);
@@ -155,13 +161,13 @@ fn pi_billing_accepts_the_astrocyte_ack_samples_and_logs_unknown_version() {
     }
     let log = Log::default();
     let _capture = crate::test_tracing::enter(log.clone());
-    assert!(parse_acks(br#"{"version":2,"read_through":[{"session":"ses_core_bound_conversation","at_ms":1791850000000}]}"#).is_empty());
+    assert!(read(br#"{"version":2,"read_through":[{"session":"ses_core_bound_conversation","at_ms":1791850000000}]}"#).is_empty());
     assert!(log
         .0
         .lock()
         .unwrap()
         .iter()
-        .any(|event| event.contains("acknowledgement file is another version")));
+        .any(|event| event.contains("version 2")));
 }
 
 #[test]
@@ -187,29 +193,17 @@ fn pi_billing_requires_a_timely_ack_for_the_owner_not_the_native_id() {
             Some(&health),
             AT + OVERDUE_MS + 1,
             false,
-            &Default::default(),
+            &done(&rig.billing),
         );
         assert!(dir(&launch).exists());
         assert_eq!(health.report().2["pi_billing_kept_folders"], 1);
         assert!(health.host_error(HEALTH).unwrap().contains(OWNER));
     }
     rig.write_ack(ACK);
-    rig.billing.maintain(
-        Some(&health),
-        AT + DELETE_AFTER_MS - 1,
-        false,
-        &Default::default(),
-    );
-    assert!(dir(&launch).exists());
-    assert!(health.host_error(HEALTH).is_none());
-    assert_eq!(health.report().2["pi_billing_kept_folders"], 1);
-    rig.billing.maintain(
-        Some(&health),
-        AT + DELETE_AFTER_MS,
-        false,
-        &Default::default(),
-    );
+    rig.billing
+        .maintain(Some(&health), AT, false, &done(&rig.billing));
     assert!(!dir(&launch).exists());
+    assert!(health.host_error(HEALTH).is_none());
     assert_eq!(health.report().2["pi_billing_kept_folders"], 0);
     assert_eq!(rig.file()["roots"], json!([]));
 }
@@ -290,13 +284,13 @@ fn pi_billing_sweep_removes_only_unused_orphans_and_refuses_redirects() {
     rig.write_ack(
         br#"{"version":1,"read_through":[{"session":"was-handed","at_ms":1791850000000}]}"#,
     );
-    restarted.maintain(None, AT + DELETE_AFTER_MS, false, &Default::default());
+    restarted.maintain(None, AT, false, &done(&restarted));
     assert!(outside.join(PROMPT).exists());
     assert_eq!(rig.file()["roots"], Value::Array(roots));
 }
 
 /// Before 0.1.6, a start of the module took an imported chat whose first start had failed for
-/// ended, and an hour later its folder went.
+/// ended, and later its folder went.
 #[test]
 fn pi_billing_takes_back_that_a_chat_that_never_started_has_ended() {
     let rig = Rig::new();
@@ -323,7 +317,7 @@ fn pi_billing_takes_back_that_a_chat_that_never_started_has_ended() {
     restarted
         .reconcile(&folders.into_iter().collect(), AT)
         .unwrap();
-    restarted.maintain(None, AT + DELETE_AFTER_MS, true, &Default::default());
+    restarted.maintain(None, AT, true, &done(&restarted));
     assert!(dir(&waiting).join(JOURNAL).exists());
     assert!(!dir(&ended).exists());
     start(&restarted).unwrap();
@@ -356,7 +350,7 @@ fn pi_billing_lets_a_chat_go_on_that_came_back_from_the_archive_after_a_start() 
     let root = &rig.file()["roots"][0];
     assert_eq!(root["state"], "active");
     assert_eq!(root["done_at_ms"], Value::Null);
-    restarted.maintain(None, AT + DELETE_AFTER_MS, true, &Default::default());
+    restarted.maintain(None, AT + OVERDUE_MS, true, &Default::default());
     assert!(journal.exists());
 }
 
@@ -369,26 +363,43 @@ fn pi_billing_keeps_a_served_journal_and_says_when_its_reader_is_done() {
     let launch = rig.launch("released", OWNER);
     rig.declare(&launch).unwrap();
     fs::write(dir(&launch).join(JOURNAL), b"journal").unwrap();
-    let ready = |now, absent| rig.billing.reader_ready(&launch, now, absent).unwrap();
+    let ready = |absent| rig.billing.reader_ready(&launch, absent).unwrap();
     // Its Pi may still write: no reader is done with it.
-    assert!(!ready(AT + OVERDUE_MS, true));
+    assert!(!ready(true));
     assert!(!rig.billing.finish(&launch, AT).unwrap());
-    let after = AT + DELETE_AFTER_MS;
-    assert!(!ready(after, false), "Astrocyte hasn't read it");
+    assert!(!ready(false), "Astrocyte hasn't read it");
+    assert!(ready(true), "nobody reads it");
     rig.write_ack(ACK);
-    assert!(!ready(after - 1, false), "the grace time isn't over");
-    assert!(ready(after, false));
-    assert!(ready(after, true));
+    assert!(ready(false));
 
-    let served = [dir(&launch).to_owned()].into();
     assert_eq!(
         rig.billing.done(),
         [(dir(&launch).to_owned(), launch.session_ref.clone())]
     );
-    rig.billing.maintain(None, after, false, &served);
+    // The runner still reads it.
+    rig.billing.maintain(None, AT, false, &Default::default());
     assert!(dir(&launch).join(JOURNAL).exists());
-    rig.billing
-        .maintain(None, after, false, &Default::default());
+    rig.billing.maintain(None, AT, false, &done(&rig.billing));
     assert!(!dir(&launch).exists());
-    assert!(ready(after, false), "a deleted journal has no reader left");
+    assert!(ready(false), "a deleted journal has no reader left");
+}
+
+/// Every folder of an ended session, as when the runner reads none of them any more.
+fn done(billing: &Billing) -> std::collections::BTreeSet<PathBuf> {
+    let folders = billing.done().into_iter();
+    folders.map(|(folder, _)| folder).collect()
+}
+
+#[test]
+fn a_chat_that_ends_after_the_sweep_looked_keeps_its_folder_until_the_next() {
+    let rig = Rig::new();
+    let launch = rig.launch("still-readable", OWNER);
+    rig.declare(&launch).unwrap();
+    fs::write(dir(&launch).join(JOURNAL), b"journal").unwrap();
+    let looked = done(&rig.billing);
+    rig.billing.finish(&launch, AT).unwrap();
+    rig.billing.maintain(None, AT, true, &looked);
+    assert!(dir(&launch).join(JOURNAL).exists());
+    rig.billing.maintain(None, AT, true, &done(&rig.billing));
+    assert!(!dir(&launch).exists());
 }

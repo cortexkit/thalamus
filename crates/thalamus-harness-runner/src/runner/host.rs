@@ -1038,10 +1038,9 @@ pub trait Host: std::any::Any + Send + Sync {
     fn names_request_accounts(&self) -> bool {
         false
     }
-    /// Whether this host compacts session `session` by itself when it gets full. Only then can
-    /// a person leave the compaction of their sessions to it. The hosts that this module runs
-    /// have it switched off.
-    fn compacts_by_itself(&self, _session: &SessionId) -> bool {
+    /// Whether this host can compact session `session`. Only then can a person leave the
+    /// compaction of their sessions to it. The hosts that this module runs have it switched off.
+    fn can_compact(&self, _session: &SessionId) -> bool {
         false
     }
     /// Whether nothing runs session `session` until a person opens it again, in an app of

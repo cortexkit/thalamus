@@ -75,7 +75,7 @@ async fn a_cancel_while_the_route_opens_stops_the_call() {
         })
     };
     provider.opening.notified().await;
-    lane.cancel("call-1").await;
+    lane.cancel("call-1", Stop::Other).await;
     provider.open.add_permits(1);
     let outcome = tokio::time::timeout(Duration::from_secs(5), call)
         .await

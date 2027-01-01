@@ -4,7 +4,7 @@ use super::unavailable;
 use crate::private_fs;
 use crate::runner::Refusal;
 use cortexkit_role_llm_runner::content_digest::sha256_hex;
-use cortexkit_role_llm_runner::errors::HARNESS_MOVE_PACKAGE_GONE;
+use cortexkit_role_llm_runner::errors::{HARNESS_MOVE_MEDIA_GONE, HARNESS_MOVE_PACKAGE_GONE};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
@@ -24,6 +24,33 @@ pub(super) struct Listed {
     /// Names the file in `media/`.
     pub sha256: String,
     pub bytes: u64,
+}
+
+/// The file that stands in the place of a medium whose bytes nobody has any more.
+pub(super) fn gone(sha256: &str) -> String {
+    format!("{sha256}.gone")
+}
+
+/// The file with the medium `sha256` in the folder `media`. One whose bytes are gone refuses
+/// `harness_move_media_gone`, which no repetition changes.
+fn open_medium(media: &Path, sha256: &str) -> Result<File, Refusal> {
+    open(media, &media.join(sha256)).map_err(|refusal| {
+        let marked = || open(media, &media.join(gone(sha256))).is_ok();
+        if refusal.code == HARNESS_MOVE_PACKAGE_GONE && marked() {
+            media_gone(sha256)
+        } else {
+            refusal
+        }
+    })
+}
+
+/// Nobody has the bytes of the medium `sha256` any more.
+pub(in crate::runner::harness_move) fn media_gone(sha256: &str) -> Refusal {
+    Refusal::new(
+        HARNESS_MOVE_MEDIA_GONE,
+        "a picture or file of the chat doesn't exist any more",
+        Some(serde_json::json!({"sha256": sha256})),
+    )
 }
 
 /// Some bytes of a package or of one of its media.
@@ -63,16 +90,14 @@ pub fn media_page(
             break listed;
         }
     };
-    let media = folder.join(MEDIA);
-    let mut file = open(&media, &media.join(&listed.sha256))?;
+    let mut file = open_medium(&folder.join(MEDIA), &listed.sha256)?;
     read(&mut file, Some(listed.bytes), offset, limit)
 }
 
 /// All bytes of the medium with the digest `sha256`, or `None` when they aren't stored whole.
 /// The caller took the digest from the package, whose reader checked that it is one.
 pub fn medium(folder: &Path, sha256: &str, bytes: u64) -> Result<Option<Vec<u8>>, Refusal> {
-    let media = folder.join(MEDIA);
-    let mut file = match open(&media, &media.join(sha256)) {
+    let mut file = match open_medium(&folder.join(MEDIA), sha256) {
         Ok(file) => file,
         Err(refusal) if refusal.code == HARNESS_MOVE_PACKAGE_GONE => return Ok(None),
         Err(refusal) => return Err(refusal),

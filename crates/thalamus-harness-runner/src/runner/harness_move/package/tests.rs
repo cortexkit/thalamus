@@ -1207,6 +1207,38 @@ async fn an_omitted_part_of_every_kind_stays_omitted() {
     }
 }
 
+/// A picture that nobody has any more doesn't hold up the chat. The package says so, and whoever
+/// asks for its bytes learns that asking again is no use.
+#[tokio::test]
+async fn a_picture_that_is_gone_is_named_as_gone() {
+    let chat = Chat::new(OPENCODE2, sample(OPENCODE2)).await;
+    let history = chat.runner.closed_history(&chat.reference).await.unwrap();
+    let page = chat
+        .runner
+        .in_use_page(&history, 1, 2, PAGE_BYTES, None)
+        .await
+        .unwrap();
+    let media = page.messages.into_iter().flat_map(|row| row.message.media);
+    let mut picture = media.into_iter().next().unwrap();
+    let (sha256, size) = (picture.bytes.sha256(), picture.bytes.size());
+    for is_gone in [false, true] {
+        if is_gone {
+            picture.bytes = thalamus_harness_archive::MediumBytes::gone(sha256.as_str(), size);
+        }
+        let folder = Folder::new();
+        let mut draft = Draft::start(folder.path()).unwrap();
+        draft.media.keep(&picture).unwrap();
+        let found = medium(draft.media.folder.parent().unwrap(), &sha256, size);
+        if is_gone {
+            let refused = found.unwrap_err();
+            assert_eq!(refused.code, "harness_move_media_gone");
+            assert_eq!(refused.detail, Some(json!({"sha256": sha256})));
+        } else {
+            assert_eq!(found.unwrap().unwrap().len() as u64, size);
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_package_that_reads_back_differently_is_refused() {
     let chat = Chat::new(OPENCODE2, prompts(0, 1)).await;
