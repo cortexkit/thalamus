@@ -19,6 +19,7 @@ fn hold() -> PlacedHold {
         expires_at_ms: START_MS + LONG_MS,
         admission_id: "warm-one".into(),
         owner: None,
+        first_step: None,
     }
 }
 

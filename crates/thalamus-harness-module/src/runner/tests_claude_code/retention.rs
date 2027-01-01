@@ -2,11 +2,11 @@
 //! and Astrocyte's acknowledgement file. When the session expires the runner erases what
 //! it holds of it, so every read answers `expired`, and marks the session done in
 //! `roots.json`. The session's folder, with Claude Code's session file in it, is the copy
-//! Astrocyte bills from: it is kept until Astrocyte's acknowledgement lists the session
-//! and an hour has passed since it became done, and deleted at the first retention sweep
-//! after that, by whichever module run makes it.
+//! Astrocyte bills from: it is kept until Astrocyte's acknowledgement says that it read the
+//! session after it became done, and deleted by a retention sweep after that, whichever
+//! module run makes it.
 use super::*;
-use crate::claude_code::billing::DELETE_AFTER_MS;
+use crate::claude_code::billing::OVERDUE_MS;
 use crate::runner::billing::TrackerInstallation;
 use serde_json::json;
 use std::sync::atomic::Ordering;
@@ -58,12 +58,14 @@ impl Rig {
     }
 
     /// Astrocyte's acknowledgement file, listing the session as read through.
+    /// Astrocyte says that it read the done session to its end.
     fn acknowledge(&self) {
+        let done = self.declared().unwrap()["done_at_ms"].clone();
         let acks = self._dir.path().join("astrocyte/acks");
         std::fs::create_dir_all(&acks).unwrap();
         std::fs::write(
             acks.join("claude-code.json"),
-            json!({"version": 1, "read_through": [{"session": self.handle.0, "at_ms": T}]})
+            json!({"version": 1, "read_through": [{"session": self.handle.0, "at_ms": done}]})
                 .to_string(),
         )
         .unwrap();
@@ -169,8 +171,8 @@ async fn an_expired_sessions_file_waits_for_astrocyte_across_restarts() {
     );
     rig.kept(&file, "at expiry");
     assert_eq!(rig.cleanup_pending(), [false, false, true]);
-    // No acknowledgement: kept a day on, whatever the hour since it became done.
-    rig.at(expiry + 24 * DELETE_AFTER_MS);
+    // No acknowledgement: kept, a day on as well.
+    rig.at(expiry + OVERDUE_MS);
     rig.runner.sweep().await;
     rig.kept(&file, "a day on");
     // A module restart keeps it, and the entry keeps the time it first became done.
@@ -193,11 +195,10 @@ async fn an_expired_sessions_file_waits_for_astrocyte_across_restarts() {
     rig.reads_expired(expiry).await;
 }
 
-/// Once Astrocyte has acknowledged reading an expired session, its file still waits an
-/// hour from the time the session became done, across a module restart, and is deleted
-/// by the first retry of its cleanup past that hour.
+/// An expired session's file waits for Astrocyte, across a module restart. A cleanup that
+/// waits is tried again a minute after its last try, not on every sweep.
 #[tokio::test]
-async fn an_acknowledged_sessions_file_waits_out_the_hour_across_a_restart() {
+async fn a_file_that_waits_for_astrocyte_goes_within_a_minute_after_a_restart_too() {
     let mut rig = Rig::new(SESSION).await;
     rig.catch_up().await;
     rig.declare();
@@ -207,17 +208,16 @@ async fn an_acknowledged_sessions_file_waits_out_the_hour_across_a_restart() {
     let done = T + KEEP_S * 1000;
     rig.at(done);
     rig.runner.sweep().await;
-    rig.acknowledge();
-    rig.runner.sweep().await;
-    rig.kept(&file, "acknowledged as it became done");
+    rig.kept(&file, "not acknowledged");
     rig.restart_without_the_session().await;
-    rig.at(done + DELETE_AFTER_MS - 1);
     rig.runner.sweep().await;
-    rig.kept(&file, "after a restart, within the hour");
+    rig.kept(&file, "after a restart");
     assert_eq!(rig.cleanup_pending(), [false, false, true]);
-    // Past the hour the sweep deletes it: a cleanup waiting on its host is tried again a
-    // minute after its last try (at the hour less a millisecond), not on every sweep.
-    rig.at(done + DELETE_AFTER_MS - 1 + 60_000);
+    rig.acknowledge();
+    rig.at(done + 59_999);
+    rig.runner.sweep().await;
+    rig.kept(&file, "before the next try");
+    rig.at(done + 60_000);
     rig.runner.sweep().await;
     assert!(!rig.session_folder().exists(), "the folder is kept");
     assert_eq!(rig.declared(), None);
@@ -230,7 +230,7 @@ async fn tracker_retention_claude_folder_expires_and_send_stays_refused() {
     let rig = Rig::new(SESSION).await;
     rig.catch_up().await;
     let catalog = rig.runner.watch_tracker_catalog_for_test();
-    catalog.send_replace((0, TrackerInstallation::Absent));
+    catalog.send_replace((0, TrackerInstallation::Installed));
     rig.declare();
     rig.at(T);
     rig.keep_for(KEEP_S, T);
@@ -244,7 +244,8 @@ async fn tracker_retention_claude_folder_expires_and_send_stays_refused() {
     assert_eq!(pending.code, "transient", "{pending:?}");
     assert_eq!(pending.message, "session deletion is still pending");
 
-    rig.at(done + DELETE_AFTER_MS);
+    catalog.send_replace((0, TrackerInstallation::Absent));
+    rig.at(done + 60_000);
     rig.runner.sweep().await;
     assert!(
         !rig.session_folder().exists(),

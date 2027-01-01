@@ -84,6 +84,57 @@ async fn translated() -> tests::Sealed {
     tests::Sealed { rig, folder, vault }
 }
 
+/// A chat whose rows were copied here with its first program's data was numbered by position past
+/// the checkpoint that came with it. Its new messages took the numbers above the checkpoint again.
+#[tokio::test]
+async fn a_number_given_twice_around_a_move_stays_with_the_later_message() {
+    const CHECKPOINT: u64 = 97;
+    let mut chat = translated().await;
+    install(&chat.rig, CHECKPOINT, 108);
+    let mut stored = chat.rig.stored();
+    Arc::make_mut(&mut stored.views).translated_seed = None;
+    let sessions = &chat.rig.compaction().sessions;
+    sessions
+        .store_for_test()
+        .put(&chat.rig.key, &stored)
+        .unwrap();
+    let runner = &chat.rig.runner;
+    let history = runner.closed_history(&chat.rig.key).await.unwrap();
+    let page = async |first: u64, limit: usize| {
+        let page = runner.closed_page(&history, first, limit, 1 << 20, None);
+        page.await.unwrap().messages
+    };
+    let rows = page(1, 107).await;
+    for (row, at) in rows.iter().zip(1..) {
+        let number = match at {
+            1..=CHECKPOINT => Some(at),
+            98..=102 => None,
+            _ => Some(at - 102 + CHECKPOINT),
+        };
+        assert_eq!(row.entry.parts[0].tag, number, "{at}");
+        assert_eq!(row.entry.numbers_unknown, number.is_none(), "{at}");
+    }
+    for at in [1, 97, 98, 99, 102, 103, 104] {
+        assert_eq!(page(at, 1).await[0], rows[at as usize - 1], "{at}");
+    }
+    chat.seal().await;
+    let part = chat.part().reference.unwrap();
+    assert_eq!(part.through.tag_checkpoint, CHECKPOINT + 5);
+    let files = chat.rig.runner.closed_files().unwrap();
+    let reader = files.reader(&part).await.unwrap();
+    for (tag, ordinal) in [(1, 1), (97, 97), (98, 103), (102, 107)] {
+        let found = reader.row_by_tag(tag).await.unwrap();
+        assert!(
+            matches!(&found, Numbered::Row(row) if row.closed.entry.ordinal == ordinal),
+            "{tag}: {found:?}"
+        );
+    }
+    drop(reader);
+    chat.restart();
+    chat.seal().await;
+    assert_eq!(chat.part().reference, Some(part));
+}
+
 #[tokio::test]
 async fn a_full_translation_keeps_its_real_numbers_across_seal_pages_and_restart() {
     for checkpoint in [100, 102, 105] {

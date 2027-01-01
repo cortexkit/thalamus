@@ -9,15 +9,13 @@ use serde_json::{json, Value};
 use subc_client_rs::{CallError, CallOptions, ConsumerOptions, SubcConsumer};
 use subc_protocol::{BindIdentity, RouteTarget};
 
-use crate::runner::harness_move::{ABORT, RESET_DESTINATION, TRANSLATE};
+use crate::runner::harness_move::{ABORT, RESET_DESTINATION};
 
 pub const SUBCOMMAND: &str = "harness-move";
 
-const USAGE: &str = "ck-thalamus-harness harness-move translate --subc <connection-file> --session-ref <ref> --to claude-code|opencode2 --model <[provider/]id> [--session-name <name>] [--through-mid <mid>] [--dry-run]\n\
-    ck-thalamus-harness harness-move abort --subc <connection-file> --session-ref <ref>\n\
+const USAGE: &str = "ck-thalamus-harness harness-move abort --subc <connection-file> --session-ref <ref>\n\
     ck-thalamus-harness harness-move reset-destination --subc <connection-file> --session-ref <ref> --source-ref <ref>";
 
-// Translations, like restores, may read a long history before answering.
 const CALL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Debug, PartialEq)]
@@ -30,7 +28,6 @@ fn parse(args: Vec<OsString>) -> Result<Args, String> {
     let mut args = args.into_iter();
     let first = args.next();
     let (method, sub) = match first.as_deref().and_then(|action| action.to_str()) {
-        Some("translate") => (TRANSLATE, "translate"),
         Some("abort") => (ABORT, "abort"),
         Some("reset-destination") => (RESET_DESTINATION, "reset-destination"),
         _ => {
@@ -40,24 +37,20 @@ fn parse(args: Vec<OsString>) -> Result<Args, String> {
                 .unwrap_or_default();
             if received.is_empty() {
                 return Err(format!(
-                    "expected translate, abort or reset-destination\n{USAGE}\n{}",
+                    "expected abort or reset-destination\n{USAGE}\n{}",
                     crate::cli::try_help(SUBCOMMAND)
                 ));
             } else {
                 return Err(format!(
-                    "unknown action {received}: expected translate, abort or reset-destination\n{USAGE}\n{}",
+                    "unknown action {received}: expected abort or reset-destination\n{USAGE}\n{}",
                     crate::cli::try_help(SUBCOMMAND)
                 ));
             }
         }
     };
     let try_here = || crate::cli::try_subcommand(SUBCOMMAND, sub);
-    let translate = method == TRANSLATE;
-    let (mut connection, mut session_ref, mut to, mut model, mut through_mid) =
-        (None, None, None, None, None);
-    let mut session_name = None;
+    let (mut connection, mut session_ref) = (None, None);
     let mut source_ref = None;
-    let mut dry_run = false;
     while let Some(arg) = args.next() {
         let flag = arg.to_string_lossy();
         let mut value = || {
@@ -76,18 +69,6 @@ fn parse(args: Vec<OsString>) -> Result<Args, String> {
             "--source-ref" if method == RESET_DESTINATION && source_ref.is_none() => {
                 source_ref = Some(text()?)
             }
-            "--to" if translate && to.is_none() => to = Some(text()?),
-            "--model" if translate && model.is_none() => model = Some(text()?),
-            "--session-name" if translate && session_name.is_none() => session_name = Some(text()?),
-            _ if translate && session_name.is_none() && flag.starts_with("--session-name=") => {
-                session_name = Some(
-                    arg.to_str().ok_or("--session-name needs a UTF-8 value")?
-                        ["--session-name=".len()..]
-                        .to_owned(),
-                );
-            }
-            "--through-mid" if translate && through_mid.is_none() => through_mid = Some(text()?),
-            "--dry-run" if translate && !dry_run => dry_run = true,
             _ => {
                 return Err(format!(
                     "unexpected or duplicate argument: {flag}\n{}",
@@ -102,49 +83,7 @@ fn parse(args: Vec<OsString>) -> Result<Args, String> {
     ))?;
     let session_ref =
         session_ref.ok_or(format!("--session-ref <ref> is required\n{}", try_here()))?;
-    let body = if translate {
-        let to = to.ok_or(format!(
-            "--to claude-code|opencode2 is required\n{}",
-            try_here()
-        ))?;
-        if !matches!(to.as_str(), "claude-code" | "opencode2") {
-            return Err(format!(
-                "--to must be claude-code or opencode2\n{}",
-                try_here()
-            ));
-        }
-        let model = model.ok_or(format!(
-            "--model <[provider/]id> is required\n{}",
-            try_here()
-        ))?;
-        let (provider, id) = model.split_once('/').unwrap_or(("anthropic", &model));
-        if provider.is_empty() || id.is_empty() {
-            return Err(format!(
-                "--model must name a model id and, if qualified, a provider\n{}",
-                try_here()
-            ));
-        }
-        let mut params = json!({
-            "session_ref": session_ref,
-            "to": to,
-            "model": {"provider": provider, "model": id},
-        });
-        if let Some(name) = session_name {
-            params["session_name"] = json!(name);
-        }
-        if let Some(mid) = through_mid {
-            params["through_mid"] = json!(mid);
-        } else if !dry_run {
-            return Err(format!(
-                "--through-mid <mid> from wrap-up is required for a real move\n{}",
-                try_here()
-            ));
-        }
-        if dry_run {
-            params["dry_run"] = json!(true);
-        }
-        json!({"method": TRANSLATE, "params": params})
-    } else if method == RESET_DESTINATION {
+    let body = if method == RESET_DESTINATION {
         let source_ref =
             source_ref.ok_or(format!("--source-ref <ref> is required\n{}", try_here()))?;
         json!({"method": RESET_DESTINATION, "params": {
@@ -243,75 +182,20 @@ mod tests {
     }
 
     #[test]
-    fn real_requests_encode_the_forward_and_reverse_move_params() {
-        for (reference, harness, model_flag, provider, model, mid, session_name) in [
-            (
-                "8a1f1a2e8c8df279254f201b224c6c45",
-                "claude-code",
-                "claude-haiku-5-5",
-                "anthropic",
-                "claude-haiku-5-5",
-                "msg_19e7044881a000urce0000000026",
-                Some("ses_1234567890abcdef1234567890abcdef"),
-            ),
-            (
-                "3aa609f3ac1432148c52a5c695c991b4",
-                "opencode2",
-                "probe/probe",
-                "probe",
-                "probe",
-                "msg_standin_0001",
-                None,
-            ),
-        ] {
-            let mut command = format!(
-                "translate --subc test.json --session-ref {reference} --to {harness} \
-                 --model {model_flag} --through-mid {mid}"
-            );
-            let mut expected = json!({"method": "harness_move.translate", "params": {
-                "session_ref": reference, "to": harness, "through_mid": mid,
-                "model": {"provider": provider, "model": model},
-            }});
-            if let Some(name) = session_name {
-                command.push_str(&format!(" --session-name {name}"));
-                expected["params"]["session_name"] = json!(name);
-            }
-            let translate = parse(args(&command)).unwrap();
-            assert_eq!(translate.connection, PathBuf::from("test.json"));
-            assert_eq!(translate.body, expected);
-            let abort = parse(args(&format!(
-                "abort --session-ref {reference} --subc test.json"
-            )))
-            .unwrap();
-            assert_eq!(
-                abort.body,
-                json!({"method": "harness_move.abort", "params": {"session_ref": reference}})
-            );
-        }
+    fn abort_encodes_the_source_reference() {
+        let parsed = parse(args("abort --session-ref source --subc test.json")).unwrap();
+        assert_eq!(parsed.connection, PathBuf::from("test.json"));
+        assert_eq!(
+            parsed.body,
+            json!({"method":"harness_move.abort", "params":{"session_ref":"source"}})
+        );
     }
 
     #[test]
-    fn only_dry_run_can_omit_the_wrapup_mid() {
-        let translate =
-            "translate --subc test.json --session-ref ref --to opencode2 --model anthropic/opus";
-        assert!(parse(args(translate))
-            .unwrap_err()
-            .contains("--through-mid"));
-        assert_eq!(
-            parse(args(&format!("{translate} --dry-run"))).unwrap().body,
-            json!({"method": "harness_move.translate", "params": {
-                "session_ref": "ref", "to": "opencode2", "dry_run": true,
-                "model": {"provider": "anthropic", "model": "opus"},
-            }})
-        );
-        assert_eq!(
-            parse(args(&format!("{translate} --dry-run --through-mid m1")))
-                .unwrap()
-                .body["params"]["through_mid"],
-            "m1"
-        );
+    fn translate_is_not_a_command() {
+        let error = parse(args("translate --subc test.json --session-ref source --to claude-code --model opus --through-mid last")).unwrap_err();
+        assert!(error.contains("unknown action translate: expected abort or reset-destination"));
     }
-
     #[test]
     fn reset_destination_requires_both_refs_and_encodes_management_request() {
         let command = "reset-destination --subc test.json --session-ref dest";

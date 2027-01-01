@@ -105,12 +105,7 @@ fn head_binding(project: &Path) -> Binding {
 
 /// The chat as the other computer sends it: another history line, and none of the sends here.
 fn arriving_state(reference: &str, entries: &[(&str, &str)]) -> Vec<u8> {
-    let mut db = Connection::open_in_memory().unwrap();
-    for (_, chain) in crate::store_schema::CHAINS {
-        for migration in chain {
-            db.execute_batch(migration.statements).unwrap();
-        }
-    }
+    let mut db = crate::store_schema::in_memory(|_| true);
     let tx = db.transaction().unwrap();
     let session = json!({"harness":PI, "session":"pattern", "lineage":"arrived", "lineage_no":7,
         "last_activity":100});

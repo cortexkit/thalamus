@@ -5,7 +5,7 @@ use std::{
     fs,
     io::{self, BufRead, Read, Seek, Write},
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 pub struct Files {
@@ -70,8 +70,8 @@ impl Seal {
     }
 }
 
-pub(super) fn clean_previews(root: &Path, startup: bool) -> io::Result<()> {
-    const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+/// Older builds wrote disposable previews that can still be present on upgrade.
+pub(super) fn clean_previews(root: &Path) -> io::Result<()> {
     let dir = root.join("harness-move-previews");
     for path in children(&dir)? {
         let path = path?.path();
@@ -80,9 +80,7 @@ pub(super) fn clean_previews(root: &Path, startup: bool) -> io::Result<()> {
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error),
         };
-        if !metadata.is_dir()
-            && (startup || metadata.modified()?.elapsed().is_ok_and(|age| age >= DAY))
-        {
+        if !metadata.is_dir() {
             remove_file(&path)?;
         }
     }

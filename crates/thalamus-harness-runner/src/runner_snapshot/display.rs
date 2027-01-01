@@ -208,94 +208,6 @@ pub(super) fn collect(
     Ok(())
 }
 
-/// Visit one source display record at a time for cross-harness remapping. The first
-/// local value for a source key replaces its previously imported values. The calls that an
-/// earlier change brought aren't among them: a move takes each call as the source serves it.
-pub(crate) fn visit_translation(
-    tx: &Connection,
-    reference: &str,
-    reply_method_enabled: bool,
-    turn_end_stamps: bool,
-    mut add: impl FnMut(&str, &str, String, bool, bool) -> rusqlite::Result<()>,
-) -> rusqlite::Result<()> {
-    let json = |error| rusqlite::Error::ToSqlConversionFailure(Box::new(error));
-    let mut query = tx.prepare(
-        "SELECT kind,id,CASE WHEN length(CAST(facts AS BLOB)) <= ?2 THEN facts END
-         FROM harness_runner_imported_display WHERE session_ref=?1 AND kind NOT IN ('reply_method','turn_end_word',?3)
-        ORDER BY kind,id",
-    )?;
-    let mut rows = query.query(params![reference, FACT_BYTES as i64, kept_calls::KIND])?;
-    while let Some(row) = rows.next()? {
-        let kind: String = row.get(0)?;
-        let id: String = row.get(1)?;
-        let value: Option<String> = row.get(2)?;
-        let value = value.ok_or_else(|| {
-            rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(
-                "imported display facts exceed the move byte limit",
-            )))
-        })?;
-        add(&kind, &id, value, false, false)?;
-    }
-
-    let mut query = tx.prepare(&format!("{DELIVERIES} ORDER BY 9,d.rowid"))?;
-    let mut rows = query.query([reference])?;
-    let mut previous = String::new();
-    while let Some(row) = rows.next()? {
-        let id: String = row.get(8)?;
-        add(
-            "message",
-            &id,
-            serde_json::to_string(&delivery(row)?).map_err(json)?,
-            previous != id,
-            true,
-        )?;
-        previous = id;
-    }
-    let mut query = tx.prepare(
-        "SELECT native_mid,run_id,tool_call_id,json_extract(record,'$.cut_cause')
-        FROM harness_runner_call WHERE session_ref=?1 AND json_type(record,'$.cut_cause')='text'
-        ORDER BY native_mid,run_id,slot",
-    )?;
-    let mut rows = query.query([reference])?;
-    previous.clear();
-    while let Some(row) = rows.next()? {
-        let id: String = row.get(0)?;
-        let call = CutCall {
-            run: row.get(1)?,
-            call: row.get(2)?,
-            cause: row.get(3)?,
-        };
-        add(
-            "cut_calls",
-            &id,
-            serde_json::to_string(&call).map_err(json)?,
-            previous != id,
-            true,
-        )?;
-        previous = id;
-    }
-    let mut query = tx.prepare(
-        "SELECT run_id,json_extract(record,'$.rich_ui') FROM harness_runner_run
-        WHERE session_ref=?1 AND json_type(record,'$.rich_ui')='object'",
-    )?;
-    let mut rows = query.query([reference])?;
-    while let Some(row) = rows.next()? {
-        let id: String = row.get(0)?;
-        add("rich_ui", &id, row.get(1)?, true, false)?;
-    }
-    if reply_method_enabled {
-        visit_reply_methods(tx, reference, |mid, method| {
-            add("reply_method", mid, encode_method(method)?, true, false)
-        })?;
-    }
-    if turn_end_stamps {
-        visit_turn_end_words(tx, reference, |mid, word| {
-            add("turn_end_word", mid, encode_stamp(word)?, true, false)
-        })?;
-    }
-    Ok(())
-}
-
 /// The sends that wrote the messages `moved`, each looked up by its message: the work follows
 /// these messages, not everything the chat ever had. The runner itself reads them, to know a
 /// notice from a person's words. What is served beside a message moves on its own
@@ -339,34 +251,6 @@ pub(crate) fn visit_moved<'a>(
         }
     }
     Ok(())
-}
-
-pub(crate) fn visit_reply_methods(
-    tx: &Connection,
-    reference: &str,
-    mut add: impl FnMut(&str, ReplyMethod) -> rusqlite::Result<()>,
-) -> rusqlite::Result<()> {
-    let mut query = tx.prepare(
-        "SELECT f.id,CASE WHEN length(CAST(f.facts AS BLOB)) <= ?2 THEN f.facts END
-         FROM harness_runner_imported_display AS f
-         WHERE f.session_ref=?1 AND f.kind='reply_method' AND EXISTS (
-            SELECT 1 FROM harness_runner_entry AS e
-            WHERE e.session_ref=f.session_ref AND e.mid=f.id AND e.role='assistant' AND e.origin='host'
-            AND e.lineage=(SELECT json_extract(record,'$.lineage')
-                FROM harness_runner_session WHERE session_ref=?1)
-         ) ORDER BY f.id",
-    )?;
-    let mut rows = query.query(params![reference, FACT_BYTES as i64])?;
-    while let Some(row) = rows.next()? {
-        let mid: String = row.get(0)?;
-        let value: String = row.get(1)?;
-        let method: String = serde_json::from_str(&value)
-            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-        if let Some(method) = reply_method::known(&method) {
-            add(&mid, method)?;
-        }
-    }
-    visit_local_reply_methods(tx, reference, add)
 }
 
 pub(crate) fn encode_method(method: ReplyMethod) -> rusqlite::Result<String> {
