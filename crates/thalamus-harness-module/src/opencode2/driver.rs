@@ -157,6 +157,16 @@ struct CatchUp {
     cursor: Option<String>,
 }
 
+/// Whether the chat is at work, as its server says. A server that is busy with the turns of its
+/// other chats holds nobody up: the chat is looked at again a little later.
+async fn activity_of(client: &Client, native: &str) -> Activity {
+    match tokio::time::timeout(ACTIVE_WAIT, client.active(native)).await {
+        Ok(Ok(true)) => Activity::Busy,
+        Ok(Ok(false)) => Activity::Idle,
+        Ok(Err(_)) | Err(_) => Activity::Unknown,
+    }
+}
+
 struct Pass {
     activity: Activity,
     handed: bool,
@@ -709,8 +719,8 @@ impl Driver {
     /// Bring `native`'s new finished messages in. Answers whether the session is still
     /// running, and whether the pass handed the runner anything (new or changed messages,
     /// or an undo). With `quiet`, a pass that finds nothing new and nothing removed stops
-    /// there, without reporting to the runner or asking whether the session runs (and
-    /// answers [`Activity::Unknown`]).
+    /// there, without reporting to the runner, and none waits to hear whether the session
+    /// runs (each answers [`Activity::Unknown`]).
     async fn pass(self: &Arc<Self>, native: &str, quiet: bool) -> Result<Pass, Failure> {
         let _activity = self.host.activity();
         let lock = self.pass_lock(native);
@@ -1243,12 +1253,33 @@ impl Driver {
             runner.compaction_wrote(&reference);
         }
         let stored_at = started.elapsed();
-        // Everything is stored by now, so a server that is busy with the turns of its other
-        // chats doesn't hold this one up: the chat is looked at again a little later.
-        let activity = match tokio::time::timeout(ACTIVE_WAIT, client.active(native)).await {
-            Ok(Ok(true)) => Activity::Busy,
-            Ok(Ok(false)) => Activity::Idle,
-            Ok(Err(_)) | Err(_) => Activity::Unknown,
+        let handed_over = removed || retaken || !unchanged;
+        if handed_over {
+            // The session's agent stream, if it has one, follows what this pass handed over:
+            // a note never blocks, and the stream is written by its own task.
+            if removed || retaken {
+                runner.note_agent_stream_change(&reference, crate::agent_streams::Change::Removed);
+            }
+            runner.note_agent_stream_change(&reference, crate::agent_streams::Change::Finished);
+        }
+        let ended = {
+            let (runner, reference) = (runner.clone(), reference.clone());
+            move |activity| {
+                if handed_over && activity == Activity::Idle {
+                    let change = crate::agent_streams::Change::RunEnded;
+                    runner.note_agent_stream_change(&reference, change);
+                }
+            }
+        };
+        // Everything is stored by now, and who asked for a quiet pass waits for nothing else.
+        let activity = if quiet {
+            let native = native.to_owned();
+            tokio::spawn(async move { ended(activity_of(&client, &native).await) });
+            Activity::Unknown
+        } else {
+            let activity = activity_of(&client, native).await;
+            ended(activity);
+            activity
         };
         let ms = |from: std::time::Duration, to: std::time::Duration| {
             to.saturating_sub(from).as_millis() as u64
@@ -1261,21 +1292,7 @@ impl Driver {
             store_ms = ms(kept, stored_at),
             active_ms = ms(stored_at, started.elapsed()),
             "a pass handed the runner messages");
-        // The session's agent stream, if it has one, follows what this pass handed over:
-        // a note never blocks, and the stream is written by its own task.
-        if removed || retaken {
-            runner.note_agent_stream_change(&reference, crate::agent_streams::Change::Removed);
-        }
-        if removed || retaken || !unchanged {
-            runner.note_agent_stream_change(&reference, crate::agent_streams::Change::Finished);
-            if activity == Activity::Idle {
-                runner.note_agent_stream_change(&reference, crate::agent_streams::Change::RunEnded);
-            }
-        }
-        Ok(Pass::done(
-            activity,
-            removed || retaken || !unchanged || took_file || edited,
-        ))
+        Ok(Pass::done(activity, handed_over || took_file || edited))
     }
 
     fn save_catch_up(self: &Arc<Self>, native: &str, progress: CatchUp) {
