@@ -2575,6 +2575,9 @@ mod live {
         event["type"] == "session.step.started"
     }
 
+    /// A wait of a reply's first words that a reader notices, and that the log names.
+    const NOTICEABLE_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
+
     /// On a reply's start: how many changes the server had announced by then.
     pub(super) const ANNOUNCED: &str = "announced";
 
@@ -3035,12 +3038,18 @@ mod live {
                     else {
                         return;
                     };
-                    if !schedule
+                    let since = tokio::time::Instant::now();
+                    let stored = schedule
                         .read_up_to(announced, crate::bridge::shim_v4::WORDS_WAIT)
-                        .await
-                    {
+                        .await;
+                    let waited = since.elapsed();
+                    if !stored {
                         tracing::info!(target: "opencode2", session = %native,
                             "a reply's live text goes ahead of messages that aren't stored yet");
+                    } else if waited > NOTICEABLE_WAIT {
+                        tracing::info!(target: "opencode2", session = %native,
+                            waited_ms = waited.as_millis() as u64,
+                            "a reply's live text waited for the messages before it");
                     }
                 }
                 let (batch, lost) = batch(&mut replies, &events);
