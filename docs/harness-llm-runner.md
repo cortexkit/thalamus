@@ -35,6 +35,7 @@ oldest waiting change.
 `causes`, when present, use the same refusal codes as health. Backup status changes move
 `updated_at`, not `history_version` or the message ordinals. They don't hold up sends or
 runs and aren't shown to the model.
+Samples: [`thalamus-head-backup-v1`](../crates/thalamus-harness-module/test-vectors/thalamus-head-backup-v1/).
 
 Two optional groups describe how a runner handles spending:
 
