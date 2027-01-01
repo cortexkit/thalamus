@@ -953,6 +953,7 @@ impl Compaction for HistoryPort {
             )
         })
         .await
+        .ok()?
         .ok()??;
         Some((picture.mime, bytes))
     }

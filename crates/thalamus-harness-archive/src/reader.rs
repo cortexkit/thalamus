@@ -16,7 +16,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use broca_neutral::{carries_results, served_entry, tag_through, NeutralMessage, Row, RowMedium};
+use broca_neutral::{
+    carries_results, served_entry, tag_through, MediumBytes, NeutralMessage, Row, RowMedium,
+};
 use broca_protocol::content::{ContentBlock, MediaRef, ToolOutput, ToolOutputPart};
 use broca_records::session_storage::StorageClass;
 use broca_session_store::imported_display::Member;
@@ -488,16 +490,20 @@ impl Reader {
         for (block, part, _) in media_of(&entry) {
             let bytes = if bytes {
                 let medium = self.part.media(entry.ordinal, block, part).await?;
-                let medium = medium.and_then(|medium| medium.bytes);
-                medium.ok_or(PartError::Damaged)?
+                let medium = medium.ok_or(PartError::Damaged)?;
+                match medium.bytes {
+                    Some(bytes) => bytes.into(),
+                    // The message was stored without them, see `MediumBytes::gone`.
+                    None => MediumBytes::gone(medium.reference.sha256, medium.reference.byte_size),
+                }
             } else {
-                Vec::new()
+                Vec::new().into()
             };
             let number = |at: usize| u32::try_from(at).map_err(|_| PartError::Unsupported);
             media.push(RowMedium {
                 block: number(block)?,
                 part: part.map(number).transpose()?,
-                bytes: bytes.into(),
+                bytes,
             });
         }
         Ok(Row {

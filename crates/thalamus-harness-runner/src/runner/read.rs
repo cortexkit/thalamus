@@ -2248,6 +2248,7 @@ impl Runner {
                                 place,
                                 sha256,
                             )
+                            .ok()?
                         },
                     ))
                 }

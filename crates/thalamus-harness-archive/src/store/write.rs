@@ -7,7 +7,7 @@ use broca_session_store::codec::hex;
 use broca_session_store::head::SessionStart;
 use broca_session_store::record::{CallFacts, ImportReceipt, Record, RunEnd, RunStart};
 use broca_session_store::session::{
-    is_broca_id_form, MediaError, NoPartRef, Session, SessionError, MAX_BATCH_RECORDS,
+    is_broca_id_form, ImportMedia, MediaError, NoPartRef, Session, SessionError, MAX_BATCH_RECORDS,
 };
 use cortexkit_lease::LeaseHandle;
 use sha2::{Digest, Sha256};
@@ -285,7 +285,7 @@ impl Writer {
         let run = start(first);
         let run_id = run.run_id.clone();
         let mut records = vec![Record::RunStart(Box::new(run))];
-        let mut media = Vec::new();
+        let mut media = ImportMedia::default();
         for row in rows {
             row.into_records(&run_id, &mut records, &mut media)?;
         }
@@ -441,5 +441,7 @@ fn start(first: u64) -> RunStart {
         imported_ids: None,
         render_identity: None,
         message_marks: None,
+        model_follow: None,
+        refuse_spend_limit: None,
     }
 }

@@ -461,6 +461,13 @@ impl<'a> Rows<'a> {
             return Ok((message, None));
         }
         let media = media::collect(runner, reference, self.session, &entry, raw, &results).await?;
+        // The first message sealed without its picture makes every older version refuse the whole
+        // archive folder. This version reads such messages; a later one may write them.
+        if self.purpose == Purpose::Sealed && media.iter().any(|medium| medium.bytes.is_gone()) {
+            return Err(refuse(
+                "a picture or file of the message doesn't exist any more",
+            ));
+        }
         let cuts = result_cuts(runner, reference, self.session, raw, &entry)?;
         let beside = if self.purpose == Purpose::InUse {
             Some(Beside {

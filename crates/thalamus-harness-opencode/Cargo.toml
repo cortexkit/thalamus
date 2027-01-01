@@ -25,7 +25,7 @@ tokio = { workspace = true, features = ["process"] }
 tracing = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-broca-owner-only = { git = "https://github.com/cortexkit/broca.git", rev = "49c5855c2666e99b0d8d4585b0fee4e6dcddd79c" }
+broca-owner-only = { git = "https://github.com/cortexkit/broca.git", rev = "7af7bddab09b227d645bd3a70b6eb8e8fb5c058c" }
 
 [dev-dependencies]
 tempfile = { workspace = true }
