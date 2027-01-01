@@ -722,6 +722,61 @@ async fn budget_hold_release_names_the_ended_run_to_an_owner_that_approves_runs(
     }
 }
 
+/// The person stops a message, and the account that it waited for comes afterwards. Nothing goes
+/// out on that hold, so its owner needn't go on counting it.
+#[tokio::test]
+async fn a_hold_that_comes_after_its_run_ended_is_given_back_as_unused() {
+    for takes_the_word in [true, false] {
+        let f = stand_in::fixture();
+        let fake = Fake::new();
+        let relay = Relay::new(fake.clone());
+        f.runner.set_routing(relay.clone());
+        if takes_the_word {
+            let mut lists = fake.budget_lists.lock().unwrap();
+            lists.insert(cortexkit_role_budget::BUDGET_RELEASE_UNUSED_CAPABILITY.into());
+        }
+        let session = start(&f, &stand_in::owner()).await;
+        admit_with(&fake, "hold-a");
+        ask(&f.runner, &session, "admit", None).await;
+        let running = run(&f.runner, &session);
+        let id = running.run_id;
+        end(&f.runner, &session, &id, "cancelled", None);
+        let late = PlacedHold {
+            hold_id: "hold-late".into(),
+            ..running.budget_hold.unwrap()
+        };
+        let taken = f.runner.record_selection(
+            &session,
+            &id,
+            None,
+            Some(&late),
+            Some("a-key"),
+            None,
+            None,
+            || {},
+        );
+        assert_eq!(taken.unwrap(), None);
+        for _ in 0..2 {
+            release_once(&f.runner.store, &relay, &f.runner.clock)
+                .await
+                .unwrap();
+        }
+        let calls = fake.calls.lock().unwrap();
+        let released: Vec<_> = calls
+            .iter()
+            .filter(|(_, op, _)| op == "budget.release")
+            .map(|(_, _, body)| (body["hold_id"].clone(), body.get("nothing_sent").cloned()))
+            .collect();
+        assert_eq!(
+            released,
+            [
+                (json!("hold-a"), None),
+                (json!("hold-late"), takes_the_word.then_some(json!(true)))
+            ]
+        );
+    }
+}
+
 /// The next try is due by the wall clock, which goes on while the computer sleeps.
 #[tokio::test]
 async fn budget_hold_release_looks_at_the_clock_again_within_a_minute() {

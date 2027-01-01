@@ -275,12 +275,19 @@ fn compaction_plan(mut plan: Value, preset: &str) -> Option<Map<String, Value>> 
 /// person's own messages, which the person-message fixture sends through.
 const PERSON_SENDER: &str = "conformance-sender-b";
 
-/// Whether `session` belongs to one of the kit's call-yield or notice-yield cases, whose
-/// plans offer the scripted tool as one that can hand back. The kit names each session
-/// `cf-<case label>-<n>`, and those cases' labels are their names. A call-yield case
-/// opens its session before it installs the fixture, so the plan can't wait for that.
+/// Whether `session` belongs to one of the kit's call-yield or notice-yield cases, or to the
+/// case that stops a run after such a yield. Their plans offer the scripted tool as one that
+/// can hand back. The kit names each session `cf-<case label>-<n>`, and those cases' labels
+/// are their names. A call-yield case opens its session before it installs the fixture, so
+/// the plan can't wait for that.
 fn call_yield_case(session: &str) -> bool {
-    session.starts_with("cf-call_yield_") || session.starts_with("cf-notice_yield_")
+    [
+        "cf-call_yield_",
+        "cf-notice_yield_",
+        "cf-run_cancel_withdraw_leaves_background_call-",
+    ]
+    .iter()
+    .any(|label| session.starts_with(label))
 }
 
 /// `plan` with the scripted tool tagged `call.yield/v1`, in the tool item's params the
@@ -1422,7 +1429,40 @@ impl Subject {
             *instance.state.events.lock().unwrap() = Some(Arc::new(bus));
         }
         self.captures.lock().unwrap().launched(root);
+        self.host_back(root).await?;
         Ok(instance)
+    }
+
+    /// Waits for the OpenCode server that a start brings back for its recorded sessions. Until
+    /// then a session's head can't name the model's limits, so a case that compares two heads
+    /// around a refusal would see a change that the refusal didn't make.
+    async fn host_back(&self, root: &Path) -> Result<(), HarnessError> {
+        if self.host != Host::OpenCode2 {
+            return Ok(());
+        }
+        // Only a running server answers this, and it leaves no session behind. The scope is one of
+        // its own (`HOST_BACK_SCOPE` in `src/provider.rs`): a case counts on finding the epoch of the
+        // cases' scope as it left it.
+        let mut stamp = self.owner_stamp();
+        if let Some(scope) = &mut stamp.scope {
+            scope.scope_ref = "host-back".into();
+        }
+        let route = self.bound_root(root, "host-back", &stamp).await?;
+        for _ in 0..240 {
+            let asked = route
+                .request("session.upload_status", json!({"upload_id":"none"}))
+                .await;
+            let recovering = matches!(&asked,
+                Ok(cortexkit_role_llm_runner_conformance::Reply::Error(refusal))
+                    if refusal.detail.as_ref().is_some_and(|d| d["reason"] == "recovering"));
+            if !recovering {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        Err(error(
+            "the OpenCode server did not come back after the start",
+        ))
     }
     async fn bound(
         &self,
@@ -1630,6 +1670,7 @@ impl Harness for Subject {
             ),
         );
         self.captures.lock().unwrap().launched(root);
+        self.host_back(root).await?;
         Ok(held.instance)
     }
     async fn kill_at(
@@ -4271,6 +4312,16 @@ impl LlmRunnerSubject for Subject {
         model::call_yield::install(&self.model.shared, session, root, arguments, block_answer);
         Ok(true)
     }
+    async fn reject_tool_withdraw_reason(
+        &self,
+        _session: &str,
+        arguments: &Value,
+    ) -> Result<bool, HarnessError> {
+        Ok(model::call_yield::refuse_reason(
+            &self.model.shared,
+            arguments,
+        ))
+    }
     /// What reached the tools provider for the call, and what the module's store holds:
     /// the log position at which the store was first seen holding the send, and every
     /// notice a module sent into the session ([`native::provider_notices`]).
@@ -4477,6 +4528,7 @@ fn advertised_host(host: Host) -> BTreeSet<Capability> {
         Capability::SpendingUnsettled,
         Capability::FollowsFolder,
         Capability::OtherKeyAtLimit,
+        Capability::SelectedTurn,
     ]);
     // The kit selects cases before startup. The gateway and the configured
     // loopback providers add both cache groups to the live role description.

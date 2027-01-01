@@ -22,6 +22,8 @@ enum Answer {
 mod held_release_tests;
 #[path = "late_bus_tests.rs"]
 mod late_bus_tests;
+#[path = "stop_tests.rs"]
+mod stop_tests;
 
 /// A provider serving one tool, `work`, that can hand back (`call.yield/v1`, answers in
 /// `tool-result/v1`, `late_results` declared). A call of it waits until it is handed back
@@ -34,6 +36,8 @@ struct Yielding {
     /// Whether `work` carries the `call.yield/v1` tag.
     tagged: bool,
     pending_withdrawal: AtomicBool,
+    /// How it takes the reason of a withdrawal.
+    withdrawing: std::sync::Mutex<stop_tests::Withdrawing>,
     requests: std::sync::Mutex<Vec<Value>>,
     late: std::sync::Mutex<Vec<LateEntry>>,
     interim_text: std::sync::Mutex<Option<String>>,
@@ -50,6 +54,7 @@ impl Yielding {
             serves_yield: true,
             tagged: true,
             pending_withdrawal: AtomicBool::new(false),
+            withdrawing: Default::default(),
             requests: Default::default(),
             late: Default::default(),
             interim_text: Default::default(),
@@ -123,6 +128,7 @@ impl Route for YieldingRoute {
         match body["name"].as_str() {
             Some("tool.catalog") => Ok(provider.catalog()),
             Some("work") => {
+                let _open = stop_tests::Open::new(provider);
                 provider.called.notify_one();
                 let mut end = provider.end.subscribe();
                 let handed_back = *end.wait_for(Option::is_some).await.unwrap();
@@ -168,6 +174,7 @@ impl Route for YieldingRoute {
                     detail: json!({"retry_after_ms": 1000}),
                 })
             }
+            Some("tool.withdraw") => stop_tests::withdraw(provider, &body).await,
             _ => Ok(json!({"answer": "unknown_call"})),
         }
     }
@@ -580,7 +587,7 @@ async fn a_permanently_pending_withdrawal_releases_the_tool_and_stops_retrying()
     rig.yielding.end.send_replace(Some(true));
     tokio::time::sleep(Duration::from_millis(1)).await;
     assert!(rig.log.held.load(Ordering::SeqCst));
-    rig.lane.cancel("pending-stop").await;
+    rig.lane.cancel("pending-stop", Stop::Other).await;
     let answer = json!(tokio::time::timeout(Duration::from_secs(7), call)
         .await
         .expect("withdrawal held up the tool after its deadline and grace")
@@ -911,7 +918,7 @@ async fn a_stop_after_the_ask_still_ends_the_call_handed_back() {
     let call = rig.start("msg_1/call_1").await;
     // The ask goes out on a task of its own, which hasn't run when the stop comes.
     let asking = hand_back(&rig.provider, &rig.session.id.0, PERSON_MESSAGE);
-    rig.lane.cancel("msg_1/call_1").await;
+    rig.lane.cancel("msg_1/call_1", Stop::Other).await;
     asking.await.unwrap();
     let outcome = tokio::time::timeout(Duration::from_secs(5), call)
         .await
@@ -948,7 +955,7 @@ async fn a_stop_after_a_refused_ask_ends_the_call_at_once() {
     let rig = rig(Yielding::new(Answer::NotYieldable)).await;
     let call = rig.start("msg_1/call_1").await;
     let asking = hand_back(&rig.provider, &rig.session.id.0, PERSON_MESSAGE);
-    rig.lane.cancel("msg_1/call_1").await;
+    rig.lane.cancel("msg_1/call_1", Stop::Other).await;
     asking.await.unwrap();
     let outcome = tokio::time::timeout(Duration::from_secs(2), call)
         .await

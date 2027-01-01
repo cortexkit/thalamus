@@ -307,6 +307,10 @@ pub(super) fn waiting_for_a_result(
         .collect()
 }
 
+/// What rode on the tool results of one message: by call key, each text with the index of the
+/// tool part that carried it. Two calls of a reply can have the same key.
+pub(super) type ResultRides = BTreeMap<String, Vec<(u32, String)>>;
+
 impl Runner {
     // A waiting send with no explicit choice can join any run, so ordinary requests
     // need no run read just to find out whether such a send is waiting.
@@ -649,17 +653,18 @@ impl Runner {
     }
 
     /// The rendered suffixes of the tool results carried by the indexed assistant
-    /// messages in this page. A turn note was not appended to a tool result.
+    /// messages in this page, by message and call, each with the index of the tool part that
+    /// carried it. A turn note was not appended to a tool result.
     pub(super) fn result_ride_suffixes(
         &self,
         session_ref: &str,
         lineage: &str,
         mids: &[&str],
-    ) -> Result<BTreeMap<String, BTreeMap<String, String>>, Error> {
+    ) -> Result<BTreeMap<String, ResultRides>, Error> {
         let sends: Vec<SendRecord> = self
             .store
             .read(session_ref, |tx| tx.tool_result_sends_on(mids))?;
-        let mut results = BTreeMap::<String, BTreeMap<String, String>>::new();
+        let mut results = BTreeMap::<String, ResultRides>::new();
         for (send, landing) in landings(&sends, lineage) {
             if !super::turn_notes::is_note(send) {
                 results
@@ -667,7 +672,7 @@ impl Runner {
                     .or_default()
                     .entry(landing.call_key.clone())
                     .or_default()
-                    .push_str(&landing.rendered);
+                    .push((landing.part, landing.rendered.clone()));
             }
         }
         Ok(results)

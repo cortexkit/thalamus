@@ -90,9 +90,11 @@ export type OwnAnswer = {
   outcome: "allowed" | "denied_by_rule" | "rejected" | "cancelled" | "unavailable";
 };
 // While a call is pending, `question` is the one it waits on now. A reply without it says that
-// no question is open any more.
+// no question is open any more. `pure` comes with a lost outcome when the tool that ran has no
+// effects.
 export type OwnToolReply = Pick<ToolReply, "pending" | "held" | "accepted" | "reason" | "result" | "step_asks"> & {
   question?: OwnQuestion;
+  pure?: true;
   // The live tool row, separate from the model's result.
   details?: Record<string, unknown>;
   // The result as data, for a script of the model. Only the first answer has it.
@@ -108,7 +110,7 @@ export type OwnRoutes = {
   "/own/tools": { body: Record<string, never>; answer: OwnToolsAnswer };
   "/own/tools/execute": { body: ToolCallKey & { tool: string; args: unknown; read_rules?: ReadRules }; answer: OwnToolReply };
   "/own/tools/wait": { body: ToolCallKey & { answer?: OwnAnswer; knows?: string }; answer: OwnToolReply };
-  "/own/tools/cancel": { body: ToolCallKey; answer: unknown };
+  "/own/tools/cancel": { body: ToolCallKey & { reason?: "person_stopped" }; answer: unknown };
   "/own/marker": { body: { session_id: string; asked?: true }; answer: OwnMarkerAnswer };
 };
 
@@ -118,3 +120,6 @@ export type OwnRoutes = {
 export type OwnCall = <Path extends keyof OwnRoutes>(path: Path, body: OwnRoutes[Path]["body"], ms: number) => Promise<OwnRoutes[Path]["answer"]>;
 export const unsent = (message: string) => Object.assign(new Error(message), { code: "cortexkit_away", unsent: true });
 export const neverSent = (error: unknown) => (error as { unsent?: unknown } | null | undefined)?.unsent === true;
+// The connection ended under the request, so it may have arrived and has no answer. Only a
+// request that changes nothing may be sent again.
+export const cutShort = (error: unknown) => (error as { cut?: unknown } | null | undefined)?.cut === true;

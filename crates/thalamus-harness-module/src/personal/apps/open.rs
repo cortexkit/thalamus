@@ -190,16 +190,18 @@ impl Apps {
 
         let mut pending = PendingScopes::default();
         let existing = pending.read(self, &session)?;
-        let catalog =
-            if existing.is_none() || self.runner.personal_plan_needs_catalog(harness, &session)? {
-                tokio::time::timeout(Duration::from_secs(2), self.catalogs.catalog())
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .unwrap_or(Value::Null)
-            } else {
-                Value::Null
-            };
+        let catalog = if existing.is_none()
+            || opening.request.first
+            || self.runner.personal_plan_needs_catalog(harness, &session)?
+        {
+            tokio::time::timeout(Duration::from_secs(2), self.catalogs.catalog())
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        };
         let installed = installed(&catalog);
         let mut scope = if let Some(scope) = existing.clone() {
             for ancestor in &ancestors {
@@ -255,6 +257,9 @@ impl Apps {
             }
         };
 
+        if let Some(compacts) = opening.request.compacts {
+            self.person.note_opening(&session, compacts);
+        }
         let setting = self
             .choices
             .guidance(&profile.profile_id, scope.project_id.as_deref());
@@ -273,6 +278,7 @@ impl Apps {
                 scope.parent.is_some(),
             ),
             provider_order: &plan::order(),
+            renew: opening.request.first,
         };
         let admitted = self
             .runner

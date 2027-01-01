@@ -3361,7 +3361,16 @@ async fn warm_hint_retries_keep_the_first_hint_even_across_a_relay_restart() {
 /// more members after the first question went out, or fewer after a restart.
 #[tokio::test]
 async fn a_repeated_account_question_has_the_members_of_the_first_one() {
-    let all = || Some(["account_head_turn".into(), "service_tier".into()].into());
+    let all = || {
+        Some(
+            [
+                "account_head_turn".into(),
+                "service_tier".into(),
+                "account_first_step".into(),
+            ]
+            .into(),
+        )
+    };
     for (first, later, marked) in [(None, all(), false), (all(), None, true)] {
         let answers = vec![chosen("a"), chosen("a"), chosen("a"), chosen("a")];
         let (f, session, routing) = scripted(answers).await;
@@ -3388,6 +3397,15 @@ async fn a_repeated_account_question_has_the_members_of_the_first_one() {
         let ask = question("lost-answer");
         *routing.capabilities.lock().unwrap() = first;
         f.runner.route_account(&session, &ask).await;
+        // The runner could tell the size better by now.
+        f.runner
+            .store
+            .write(&session, |tx| {
+                let mut started = tx.send::<SendRecord>(&run.send_id)?.unwrap();
+                started.prompt_bytes = Some(1_700);
+                tx.put_send(&run.send_id, &started)
+            })
+            .unwrap();
         *routing.capabilities.lock().unwrap() = later.clone();
         f.runner.route_account(&session, &ask).await;
         f.runner.set_routing(Relay::new(routing.clone()));
@@ -3397,10 +3415,19 @@ async fn a_repeated_account_question_has_the_members_of_the_first_one() {
         let asked = routing.asked.lock().unwrap();
         assert_eq!(asked[0].get("head_turn").is_some(), marked);
         assert_eq!(asked[0].get("service_tier").is_some(), marked);
+        assert_eq!(asked[0].get("request_input_tokens").is_some(), marked);
+        assert_eq!(asked[0]["run_id"] == run.run_id.as_str(), marked);
         assert_eq!(asked[0], asked[1]);
         assert_eq!(asked[1], asked[2]);
         // Another request asks a question of its own, by what the router takes now.
         assert_eq!(asked[3].get("head_turn").is_some(), later.is_some());
+        for body in asked.iter() {
+            let typed: cortexkit_role_routing::account::AccountForRequest =
+                serde_json::from_value(body.clone()).unwrap();
+            assert_eq!(&serde_json::to_value(typed).unwrap(), body);
+        }
+        let size = asked[3]["request_input_tokens"].as_u64();
+        assert_eq!(size.is_some_and(|size| size > 400), later.is_some());
     }
 }
 
