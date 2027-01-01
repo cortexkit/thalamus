@@ -413,6 +413,31 @@ fn exe(pid: u32) -> Option<PathBuf> {
     Some(path.map(PathBuf::from).unwrap_or(file))
 }
 
+/// An app that updated itself while a window was open still runs from the file it replaced.
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn a_program_replaced_while_it_runs_keeps_its_path() {
+    let folder = tempfile::tempdir().unwrap();
+    let program = folder.path().canonicalize().unwrap().join("opencode");
+    // Another process writes it: a child that a test beside this one starts could otherwise
+    // inherit the open file, and Linux refuses to run a program that is open for writing.
+    let copied = std::process::Command::new("cp")
+        .arg("/bin/sleep")
+        .arg(&program)
+        .status()
+        .unwrap();
+    assert!(copied.success());
+    let mut running = std::process::Command::new(&program)
+        .arg("60")
+        .spawn()
+        .unwrap();
+    fs::remove_file(&program).unwrap();
+    let found = exe(running.id());
+    running.kill().unwrap();
+    running.wait().unwrap();
+    assert_eq!(found, Some(program));
+}
+
 #[cfg(unix)]
 fn cwd(pid: u32) -> Option<PathBuf> {
     fs::read_link(format!("/proc/{pid}/cwd")).ok()
