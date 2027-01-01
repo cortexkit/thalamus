@@ -1,8 +1,12 @@
-//! Reclaim the part of a session's event stream that an attach can no longer read.
+//! Reclaim the old part of a session's event stream: events of an earlier line, which an
+//! attach can no longer read, and events of the current line beyond the newest [`KEPT`].
 //! An older snapshot can bring back rows that startup finds again from the persisted
 //! anchors, so no removal journal is needed. A detected restore can give a session a
 //! new line with no anchor. The pruner leaves it alone, and `start` replays only the
 //! events in the restored snapshot; a snapshot taken after a prune has no erased rows.
+//!
+//! The event that began the current line, its anchor, stays however old it is: every
+//! subscription reads it to tell the current line's cursors from an earlier line's.
 
 use super::{dead_lines::LIVE, records::STEP_START_SCAN, retention::erase::ROWS_PER_STEP, *};
 use crate::runner::{subscribe::step_in_flight, Runner};
@@ -11,9 +15,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-// Even if this build lowers its scan limit, the rollback build can look for a step
-// start among the newest 10,000 legacy events. Keep that tail and its tool changes.
-const ROLLBACK_STEP_START_SCAN: i64 = 10_000;
+/// How many of its newest events a session keeps, with the tool changes among them. A busy
+/// agent's chat writes about as many in a day. A reader that comes back with an older place
+/// is refused `cursor_expired` and reads the session anew (runner contract §7).
+pub(super) const KEPT: i64 = 20_000;
+// A live attach looks for the start of the step under way among this many events. An older
+// build that an undo brings back looks among 10,000.
+const _: () = assert!(KEPT >= STEP_START_SCAN && KEPT >= 10_000);
+/// How long until the chats with old events are looked for again.
+const LIST_EVERY_MS: u64 = 60 * 60 * 1000;
 const BATCH_PAUSE: Duration = Duration::from_millis(20);
 
 type Position = (i64, i64);
@@ -29,6 +39,8 @@ struct Progress {
 pub(in crate::runner) struct Queue {
     pending: Mutex<BTreeMap<String, Progress>>,
     running: tokio::sync::Mutex<()>,
+    /// When the chats with old events are next looked for, on the runner's clock.
+    list_due: std::sync::atomic::AtomicU64,
 }
 
 impl Queue {
@@ -41,13 +53,19 @@ impl Queue {
     }
 }
 
-/// Nothing at or beyond this position can be pruned. Read the anchor using the
-/// lineage index and read the tail boundary using only the event primary key.
+/// What a prune leaves of a session's events: those from `tail` on, and the anchor.
+struct Keep {
+    tail: Position,
+    anchor: Position,
+}
+
+/// Read the anchor using the lineage index and the tail boundary using only the event
+/// primary key. `None` when nothing can be pruned.
 fn cutoff(
     conn: &rusqlite::Connection,
     session: &str,
     lineage: &str,
-) -> rusqlite::Result<Option<Position>> {
+) -> rusqlite::Result<Option<Keep>> {
     let position = |row: &rusqlite::Row<'_>| Ok((row.get(0)?, row.get(1)?));
     let Some(anchor) = conn
         .query_row(LINEAGE_START, [session, lineage], position)
@@ -59,12 +77,11 @@ fn cutoff(
         .query_row(
             "SELECT wal_seq, sub_index FROM harness_runner_event WHERE session_ref=?1
          ORDER BY wal_seq DESC, sub_index DESC LIMIT 1 OFFSET ?2",
-            params![session, STEP_START_SCAN.max(ROLLBACK_STEP_START_SCAN) - 1],
+            params![session, KEPT - 1],
             position,
         )
         .optional()?;
-    // With fewer than a full scan's worth of events, every legacy control is visible.
-    Ok(tail.map(|tail| anchor.min(tail)))
+    Ok(tail.map(|tail| Keep { tail, anchor }))
 }
 
 const LIVE_SESSION: &str = "SELECT session_ref, json_extract(record,'$.lineage')
@@ -94,13 +111,14 @@ impl Store {
                 let Some(lineage) = row.get::<_, Option<String>>(1)? else {
                     continue;
                 };
-                if let Some((wal, sub)) = cutoff(conn, &session, &lineage)? {
+                if let Some(Keep { tail, anchor }) = cutoff(conn, &session, &lineage)? {
                     let has_prefix = conn.query_row(
                         "SELECT EXISTS(SELECT 1 FROM harness_runner_event
-                           WHERE session_ref=?1 AND (wal_seq,sub_index)<(?2,?3))
+                           WHERE session_ref=?1 AND (wal_seq,sub_index)<(?2,?3)
+                             AND (wal_seq,sub_index)<>(?4,?5))
                          OR EXISTS(SELECT 1 FROM harness_runner_tool_change
                            WHERE session_ref=?1 AND (wal_seq,sub_index)<(?2,?3))",
-                        params![session, wal, sub],
+                        params![session, tail.0, tail.1, anchor.0, anchor.1],
                         |row| row.get::<_, bool>(0),
                     )?;
                     if has_prefix {
@@ -136,7 +154,7 @@ impl Store {
             if self.cuts.gate.check_intake(session).is_err() {
                 return Ok(Batch::Deferred);
             }
-            let Some((wal, sub)) = cutoff(tx, session, &lineage)? else {
+            let Some(Keep { tail, anchor }) = cutoff(tx, session, &lineage)? else {
                 return Ok(Batch::Finished(0));
             };
             if step_in_flight(&Tx::detached(tx, session))?.is_some() {
@@ -145,15 +163,23 @@ impl Store {
             let mut rows = tx.execute(
                 "DELETE FROM harness_runner_event WHERE rowid IN
                    (SELECT rowid FROM harness_runner_event
-                    WHERE session_ref=?1 AND (wal_seq,sub_index)<(?2,?3) LIMIT ?4)",
-                params![session, wal, sub, ROWS_PER_STEP as i64],
+                    WHERE session_ref=?1 AND (wal_seq,sub_index)<(?2,?3)
+                      AND (wal_seq,sub_index)<>(?5,?6) LIMIT ?4)",
+                params![
+                    session,
+                    tail.0,
+                    tail.1,
+                    ROWS_PER_STEP as i64,
+                    anchor.0,
+                    anchor.1
+                ],
             )?;
             if rows < ROWS_PER_STEP {
                 rows += tx.execute(
                     "DELETE FROM harness_runner_tool_change WHERE session_ref=?1 AND call_key IN
                        (SELECT call_key FROM harness_runner_tool_change
                         WHERE session_ref=?1 AND (wal_seq,sub_index)<(?2,?3) LIMIT ?4)",
-                    params![session, wal, sub, (ROWS_PER_STEP - rows) as i64],
+                    params![session, tail.0, tail.1, (ROWS_PER_STEP - rows) as i64],
                 )?;
             }
             Ok(if rows == ROWS_PER_STEP {
@@ -174,6 +200,7 @@ impl Store {
 }
 
 impl Runner {
+    /// Look for the chats with old events and prune them.
     pub async fn start_event_prune(&self) {
         let store = self.store.clone();
         match tokio::task::spawn_blocking(move || store.queue_event_prune_backlog()).await {
@@ -184,6 +211,21 @@ impl Runner {
             Err(error) => {
                 tracing::warn!(target: "runner", %error, "event log prune backlog task did not finish")
             }
+        }
+    }
+
+    /// A chat's events grow old without a change of its line, which is what else queues it.
+    pub(in crate::runner) fn list_old_events_later(&self) {
+        use std::sync::atomic::Ordering;
+        let (due, now) = (&self.store.event_prune.list_due, self.now());
+        if now < due.load(Ordering::Relaxed) {
+            return;
+        }
+        due.store(now + LIST_EVERY_MS, Ordering::Relaxed);
+        if let Some(runner) = self.self_ref.upgrade() {
+            let _task = tokio::spawn(async move { runner.start_event_prune().await });
+            #[cfg(test)]
+            self.sweep_cleanups.lock().unwrap().push(_task);
         }
     }
 

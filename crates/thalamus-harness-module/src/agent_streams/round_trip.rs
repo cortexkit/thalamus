@@ -1126,6 +1126,10 @@ impl Streaming {
         }
     }
 
+    pub(crate) fn note(&self, session: &str, change: super::Change) {
+        super::note_change_for_test(&self.store, session, change);
+    }
+
     /// Stop streaming: whatever the harness data gains from here on stays out of the
     /// streams.
     pub(crate) fn stop(&mut self) {
