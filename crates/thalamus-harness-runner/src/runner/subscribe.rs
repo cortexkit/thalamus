@@ -4,6 +4,7 @@ use super::events::RECOVERY_WAIT;
 use super::*;
 use cortexkit_role_llm_runner::display::Limits;
 use cortexkit_role_llm_runner::live::block_kinds;
+use cortexkit_role_llm_runner::live::SubscribeLanes;
 use cortexkit_role_llm_runner::subscribe::{kinds, SubscribeFrom};
 use std::collections::HashMap;
 
@@ -55,19 +56,12 @@ const SUBSCRIBE_BATCH: usize = 256;
 /// Whether `lanes` of a subscribe request asks for the live words, too. Without the member a
 /// subscription has both lanes.
 fn follows_words(lanes: Option<&Value>) -> Result<bool, Refusal> {
-    let asked = match lanes {
-        None | Some(Value::Null) => return Ok(true),
-        Some(lanes) => lanes.as_array().map(|lanes| {
-            let names = lanes.iter().map(Value::as_str);
-            names.collect::<Vec<_>>()
-        }),
+    let Some(lanes) = lanes else {
+        return Ok(true);
     };
-    match asked.as_deref() {
-        Some([Some(kinds::CONTROL)]) => Ok(false),
-        Some([Some(kinds::CONTROL), Some(kinds::DISPLAY)])
-        | Some([Some(kinds::DISPLAY), Some(kinds::CONTROL)]) => Ok(true),
-        _ => Err(Refusal::invalid("lanes")),
-    }
+    SubscribeLanes::deserialize(lanes)
+        .map(SubscribeLanes::display)
+        .map_err(|_| Refusal::invalid("lanes"))
 }
 
 fn cursor_expired() -> Refusal {

@@ -112,7 +112,7 @@ pub(crate) fn manifest_with_harnesses(
                 crate::personal::CONFINED_CAPABILITY.into(),
                 // An app may read a chat ahead of need: a `session.read` doesn't ask the
                 // program that runs the chat's turn.
-                "session-read-direct/v1".into(),
+                cortexkit_role_llm_runner::SESSION_READ_DIRECT_CAPABILITY.into(),
                 cortexkit_role_compaction::COMPACTION_RUNNER_PROVIDES.into(),
                 cortexkit_role_agent_data::PROVIDES.into(),
                 crate::doctor::PROVIDES.into(),
