@@ -80,6 +80,10 @@ mod follows_folder;
 pub mod host_journal;
 pub mod host_parts;
 pub mod host_retry;
+mod kept_part_ops;
+pub use kept_part_ops::KeptPartFileService;
+mod kept_parts;
+pub use kept_parts::KeptPartFacts;
 mod host_wait;
 mod idle_processes;
 pub mod io_phase;
@@ -181,7 +185,7 @@ pub use refusals::STORE_DAMAGED;
 mod tag_read;
 mod temperature;
 pub use store::session_parts::Shared;
-mod block_order;
+pub(crate) mod block_order;
 #[cfg(any(test, feature = "test-seams"))]
 pub mod length_refusal_support;
 #[cfg(any(test, feature = "test-seams"))]
@@ -388,6 +392,7 @@ pub const GROUPS: &[&str] = &[
     groups::STREAMING,
     groups::LIVE_EVENTS,
     groups::RUN_CAUSE,
+    groups::SUBSCRIBE_LANES,
     groups::PLANS,
     // A preset-less `system_text` item is forwarded unchanged when its provider declares
     // `system-text-default/v1` in the daemon catalog, and refused by name otherwise.
@@ -553,6 +558,7 @@ pub const GROUPS_PI: &[&str] = &[
     // `live_id` until then, to subscribers that ask for it.
     groups::LIVE_EVENTS,
     groups::RUN_CAUSE,
+    groups::SUBSCRIBE_LANES,
     groups::LIVE_IDS,
     // A sent user message's row names its sender from its `message_started` on: the
     // runner holds that start until Pi has stored the message and the extension has
@@ -869,6 +875,7 @@ pub const GROUPS_OPENCODE2: &[&str] = &[
     groups::STREAMING,
     groups::LIVE_EVENTS,
     groups::RUN_CAUSE,
+    groups::SUBSCRIBE_LANES,
     // A user message stored from a module's send names that module on its display row.
     // The module lands each delivery before handing its message to the runner, and a
     // stored message's start goes out only once it is stored, so the row is readable
@@ -1152,6 +1159,7 @@ pub const GROUPS_CLAUDE_CODE: &[&str] = &[
     groups::STREAMING,
     groups::LIVE_EVENTS,
     groups::RUN_CAUSE,
+    groups::SUBSCRIBE_LANES,
     // A user message stored from a module's send names that module on its display row:
     // the host lands each delivery before handing its message to the runner, so the row
     // is readable with its sender when `message_started` arrives.
@@ -1429,6 +1437,7 @@ pub const GROUPS_ANTIGRAVITY: &[&str] = &[
     groups::STREAMING,
     groups::LIVE_EVENTS,
     groups::RUN_CAUSE,
+    groups::SUBSCRIBE_LANES,
     groups::MESSAGE_SENDERS,
     // A run's calls are rebuilt at each read from the agent's stored steps, joined to the
     // tool server's records (`runner::tool_calls`).
@@ -1896,6 +1905,7 @@ pub fn serves(method: &str, _params: Option<&Value>) -> bool {
         || method == export::SESSION_EXPORT
         || method == SESSION_HOLD
         || method == model_change_costs::OP
+        || kept_part_ops::OPS.contains(&method)
         || fork::OPS.contains(&method)
         || compaction::COMPACTION_RUNNER_OPS.contains(&method)
 }
@@ -2083,6 +2093,8 @@ pub struct Binding {
     /// Only this route's reader has opted in to neutral speaker labels.
     pub neutral_roles: bool,
     pub spend_keys_exhausted: bool,
+    /// The daemon marked the session route as an app of the person.
+    pub person_app: bool,
 }
 impl Binding {
     /// Whether the caller opened this route as a compaction provider calling the runner
@@ -2341,6 +2353,9 @@ pub struct SessionRecord {
     pub(crate) retention_policy: Option<retention::FrozenPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub released: Option<cortexkit_role_llm_runner::session_retention::Released>,
+    /// The owner deleted the unused sealed history that a move left in the source harness.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) release_kept_history: bool,
     pub last_activity: u64,
     #[serde(default)]
     pub launches: u64,
@@ -2797,6 +2812,7 @@ mod personal_request;
 pub struct Runner {
     pub(crate) self_ref: std::sync::Weak<Runner>,
     mode: RunnerMode,
+    kept_parts: std::sync::OnceLock<Arc<kept_part_ops::Service>>,
     pub store: Store,
     ledger: crate::management::SharedLedger,
     /// Delivery receipts, read without holding `ledger` or the store's writer: a plain
@@ -3242,11 +3258,15 @@ impl SessionRecord {
         if !self.incarnation.is_empty() {
             return self.incarnation.clone();
         }
-        use sha2::{Digest, Sha256};
-        let digest = Sha256::digest(format!("{}:{}:incarnation", self.session, self.lineage));
-        let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
-        format!("inc_{hex}")
+        legacy_incarnation(&self.session, &self.lineage)
     }
+}
+
+fn legacy_incarnation(session: &str, lineage: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("{session}:{lineage}:incarnation"));
+    let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+    format!("inc_{hex}")
 }
 
 /// A fresh incarnation for a session record being created.
@@ -3285,6 +3305,9 @@ impl Runner {
     /// harness's sessions are served every op this surface recognizes. Which caller may
     /// use them is decided per route at dispatch.
     pub(crate) fn serves_method(&self, harness: &str, method: &str) -> bool {
+        if kept_part_ops::OPS.contains(&method) {
+            return self.serves_kept_parts(harness);
+        }
         if method == model_change_costs::OP {
             return self.takes_mid_run_model()
                 && matches!(
@@ -3372,6 +3395,7 @@ impl Runner {
         let runner = Arc::new_cyclic(|weak| Self {
             self_ref: weak.clone(),
             mode,
+            kept_parts: Default::default(),
             store: store.with_discovery_runner(weak.clone()),
             ledger,
             receipts,
@@ -4144,7 +4168,12 @@ impl Runner {
             .unwrap_or_default();
         let params = object.get("params").cloned().unwrap_or_else(|| json!({}));
         if binding.stamp.is_none() {
-            Box::pin(self.check_unscoped_settlement(binding, method)).await?;
+            let admission_method = if kept_part_ops::OPS.contains(&method) {
+                ops::SESSION_READ
+            } else {
+                method
+            };
+            Box::pin(self.check_unscoped_settlement(binding, admission_method)).await?;
         }
         let members = params
             .as_object()
@@ -4186,6 +4215,9 @@ impl Runner {
         }
         if !self.serves_route_method(binding.harness(), &binding.identity.session, method) {
             return Err(self.unserved_method(binding, method)?);
+        }
+        if kept_part_ops::OPS.contains(&method) {
+            return Box::pin(self.kept_part_op(binding, method, &params)).await;
         }
         if method == model_change_costs::OP
             || method == hold::OP
@@ -4499,6 +4531,9 @@ impl Runner {
                     if self.serves_sealed_history() {
                         let own_signs = self.store.moved_signs().is_ok_and(|from| from.is_some());
                         describe_sealed_history(&mut description, own_signs);
+                    }
+                    if self.serves_kept_parts(binding.harness()) {
+                        kept_part_ops::describe(&mut description);
                     }
                     description = self.describe_switched_rules(binding.harness(), description);
                     self.describe_spending_groups(&mut description);

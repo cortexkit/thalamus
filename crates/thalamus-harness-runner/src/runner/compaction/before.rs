@@ -1849,6 +1849,15 @@ impl Runner {
             }
             return Ok(rows);
         }
+        let mut rows = if session.harness == crate::runner::host::OPENCODE2 {
+            self.messages_on_disk(session_ref, session, mids).await
+        } else {
+            HashMap::new()
+        };
+        let mids: Vec<&String> = mids.iter().filter(|mid| !rows.contains_key(*mid)).collect();
+        if mids.is_empty() {
+            return Ok(rows);
+        }
         let (host, handle) = (host?, handle?);
         // A few reads at a time, each read in full before the next few start.
         let mut pending = mids
@@ -1864,8 +1873,7 @@ impl Runner {
             }
             found.extend(futures_util::future::join_all(batch).await);
         }
-        let mut rows = HashMap::with_capacity(mids.len());
-        for (mid, found) in mids.iter().zip(found) {
+        for (mid, found) in mids.iter().copied().zip(found) {
             match found {
                 Ok(Some(raw)) => {
                     let row = match serde_json::from_str(raw.get()) {
@@ -1878,13 +1886,39 @@ impl Runner {
                 Ok(None) if lacking != Lacking::Refuses => continue,
                 Ok(None) => return Err("the host doesn't hold a message the index names"),
                 Err(thalamus_harness::read_surface::ReadError::Unsupported) => {
-                    return self.stored_messages(session_ref, mids, lacking).await;
+                    let mids: Vec<String> = mids.iter().copied().cloned().collect();
+                    return self.stored_messages(session_ref, &mids, lacking).await;
                 }
                 Err(_) if lacking == Lacking::LeftOutUnread => continue,
                 Err(_) => return Err(HOST_UNREADABLE),
             }
         }
         Ok(rows)
+    }
+
+    /// Those of `mids` that the harness's own files hold as they were taken in
+    /// ([`HarnessContent::on_disk`]). The others have to come from its host.
+    ///
+    /// [`HarnessContent::on_disk`]: crate::runner::store::harness_content::HarnessContent::on_disk
+    async fn messages_on_disk(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        mids: &[String],
+    ) -> HashMap<String, Value> {
+        let wanted: Vec<&str> = mids.iter().map(String::as_str).collect();
+        let indexed = self.store.read(session_ref, |tx| {
+            let taken_in = tx.entry_digests(&session.lineage, &wanted)?;
+            Ok((tx.content_reader()?, taken_in))
+        });
+        let Ok((reader, taken_in)) = indexed else {
+            return HashMap::new();
+        };
+        let replies = session.replies();
+        let read = tokio::task::spawn_blocking(move || {
+            crate::runner::store::entries::unchanged_on_disk(&*reader, replies, &taken_in)
+        });
+        read.await.unwrap_or_default()
     }
 
     /// [`Self::host_messages`] from the harness's store, where the session's locator

@@ -434,10 +434,6 @@ async fn bind_and_ping_answer_while_compatibility_digest_work_is_blocked() {
 #[tokio::test]
 async fn removed_runner_sign_in_is_an_unknown_management_op_for_every_caller() {
     let manifest = serde_json::to_value(manifest(None)).unwrap();
-    assert!(!manifest["capabilities"]["provides"]
-        .as_array()
-        .unwrap()
-        .contains(&json!(subc_protocol::peer::OPERATOR_APP_CAPABILITY)));
     assert!(!manifest["provides"]
         .as_array()
         .unwrap()

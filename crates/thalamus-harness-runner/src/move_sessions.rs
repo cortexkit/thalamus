@@ -339,6 +339,12 @@ pub const TABLES: &[(&str, Treatment, CarryTreatment, SnapshotTreatment)] = {
             Ref,
             Local,
         ),
+        (
+            "harness_runner_fragment_delete",
+            NotMoved("fragment deletion belongs to the source's Engram binding"),
+            Ref,
+            Local,
+        ),
         // Deleting a head's old backup containers is bookkeeping for this computer's
         // Engram binding; a moved session starts with none.
         (
