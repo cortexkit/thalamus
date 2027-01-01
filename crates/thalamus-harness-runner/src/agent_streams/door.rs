@@ -9,6 +9,44 @@ use serde_json::{json, Value};
 /// Raw bytes one `session.admit` may carry, and the largest `session.read` limit.
 pub const PAYLOAD_CAP: usize = 1_048_576;
 pub(super) const OFFSETS_WATCH: &str = "session.offsets_watch";
+pub(super) const FRAGMENT_BIND: &str = "session.fragment_bind";
+pub(super) const FRAGMENT_DELETE: &str = "session.fragment_delete";
+pub(super) const FRAGMENTS: &str = "session.fragments";
+pub(super) const FRAGMENT_READ: &str = "session.fragment_read";
+pub(super) const FRAGMENT_DROP: &str = "session.fragment_drop";
+
+pub(super) fn fragment_method(method: &str) -> bool {
+    matches!(
+        method,
+        FRAGMENTS | FRAGMENT_BIND | FRAGMENT_DELETE | FRAGMENT_READ | FRAGMENT_DROP
+    )
+}
+
+pub(super) fn fragment_error_code(code: &str) -> &str {
+    match code {
+        "unavailable"
+        | "invalid_request"
+        | "caller_forbidden"
+        | "fragment_gone"
+        | "storage_full"
+        | "restore_recovery_pending"
+        | "offset_out_of_range" => code,
+        _ => "other",
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpawnIdentity {
+    pub incarnation: String,
+    pub spawn: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FragmentCapability {
+    Unknown,
+    Absent,
+    Provided(SpawnIdentity),
+}
 
 /// One session-door call: the method name and its JSON params, answered with the
 /// reply's `result` or the refusal. Implemented by the live subc transport and by the
@@ -16,6 +54,28 @@ pub(super) const OFFSETS_WATCH: &str = "session.offsets_watch";
 #[async_trait::async_trait]
 pub trait Transport: Send + Sync {
     async fn call(&self, method: &str, params: Value) -> Result<Value, DoorError>;
+
+    async fn call_fragment(
+        &self,
+        engram: &SpawnIdentity,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, DoorError> {
+        if self.fragment_capability() != FragmentCapability::Provided(engram.clone()) {
+            return Err(fragment_process_changed());
+        }
+        self.call(method, params).await
+    }
+
+    /// The catalog state for fragment calls, if this transport discovers Engram.
+    fn fragment_capability(&self) -> FragmentCapability {
+        FragmentCapability::Absent
+    }
+
+    /// Sleep until the catalog gives a different answer about fragment calls.
+    async fn fragment_capability_changed(&self, _seen: &FragmentCapability) {
+        std::future::pending().await
+    }
 
     /// Follow the offsets for one container until the watch is refused or ends.
     async fn follow_offsets(
@@ -28,6 +88,10 @@ pub trait Transport: Send + Sync {
             "this transport does not serve offsets watches",
         )
     }
+}
+
+pub(super) fn fragment_process_changed() -> DoorError {
+    DoorError::new("unavailable", "Engram's fragment capability changed")
 }
 
 /// A refused or failed door call.
@@ -208,9 +272,9 @@ struct ReadReply {
 }
 
 impl ReadReply {
-    fn page(self, from: u64, limit: u64) -> Result<Page, DoorError> {
+    fn page(self, method: &str, from: u64, limit: u64) -> Result<Page, DoorError> {
         let bytes = unhex(&self.bytes)
-            .ok_or_else(|| DoorError::malformed("session.read", "bytes are not lowercase hex"))?;
+            .ok_or_else(|| DoorError::malformed(method, "bytes are not lowercase hex"))?;
         if self.from_offset != from
             || self.end_offset.checked_sub(from) != Some(bytes.len() as u64)
             || bytes.len() as u64 > limit
@@ -218,7 +282,7 @@ impl ReadReply {
             || (bytes.is_empty() && from != self.stream_end)
         {
             return Err(DoorError::malformed(
-                "session.read",
+                method,
                 "the page doesn't match its request",
             ));
         }
@@ -315,6 +379,81 @@ impl<T: Transport + ?Sized> Door<T> {
         Ok(reply.floor)
     }
 
+    pub(crate) fn fragment_capability(&self) -> FragmentCapability {
+        self.transport.fragment_capability()
+    }
+
+    pub(crate) async fn fragment_capability_changed(&self, seen: &FragmentCapability) {
+        self.transport.fragment_capability_changed(seen).await;
+    }
+
+    async fn call_fragment<R: serde::de::DeserializeOwned>(
+        &self,
+        engram: &SpawnIdentity,
+        method: &str,
+        params: Value,
+    ) -> Result<R, DoorError> {
+        let expected = FragmentCapability::Provided(engram.clone());
+        let reply = tokio::select! {
+            () = self.transport.fragment_capability_changed(&expected) => return Err(fragment_process_changed()),
+            reply = self.transport.call_fragment(engram, method, params) => reply,
+        };
+        if self.fragment_capability() != expected {
+            return Err(fragment_process_changed());
+        }
+        serde_json::from_value(reply?).map_err(|error| DoorError::malformed(method, error))
+    }
+
+    pub async fn fragment_bind(
+        &self,
+        engram: &SpawnIdentity,
+        container: &str,
+        lifetime: &str,
+        header: Value,
+        alive_since_ms: u64,
+    ) -> Result<(), DoorError> {
+        self.fragment_accept(
+            engram,
+            FRAGMENT_BIND,
+            json!({
+                "sessionRef": container, "lifetime": lifetime, "header": header,
+                "alive_since_ms": alive_since_ms,
+            }),
+        )
+        .await
+    }
+
+    pub async fn fragment_delete(
+        &self,
+        engram: &SpawnIdentity,
+        container: &str,
+        lifetime: &str,
+    ) -> Result<(), DoorError> {
+        self.fragment_accept(
+            engram,
+            FRAGMENT_DELETE,
+            json!({"sessionRef": container, "lifetime": lifetime}),
+        )
+        .await
+    }
+
+    async fn fragment_accept(
+        &self,
+        engram: &SpawnIdentity,
+        method: &str,
+        params: Value,
+    ) -> Result<(), DoorError> {
+        #[derive(Deserialize)]
+        struct Reply {
+            accepted: bool,
+        }
+        let reply: Reply = self.call_fragment(engram, method, params).await?;
+        if !reply.accepted {
+            return Err(DoorError::malformed(method, "acceptance not confirmed"));
+        }
+        Ok(())
+    }
+
     pub(super) async fn follow_offsets(
         &self,
         container: &str,
@@ -363,7 +502,7 @@ impl<T: Transport + ?Sized> Door<T> {
                 json!({"sessionRef": container, "fromOffset": from, "limit": limit}),
             )
             .await?;
-        reply.page(from, limit)
+        reply.page("session.read", from, limit)
     }
 
     /// Read one page under a sealed cut; the door authenticates the cut's digest and floor.
@@ -437,7 +576,7 @@ impl<T: Transport + ?Sized> Door<T> {
             floor: reply.floor,
             midstate: reply.midstate,
         };
-        Ok((reply.data.page(from, limit)?, digest))
+        Ok((reply.data.page("session.read", from, limit)?, digest))
     }
 
     /// Declare `[start, end)` a self-contained checkpoint. Engram keeps the larger end
@@ -485,7 +624,75 @@ impl<T: Transport + ?Sized> Door<T> {
             .await?;
         Ok((reply.requested_floor, reply.committed_floor))
     }
+
+    /// One page of this module's held parts. The cursor is Engram's, not a row ID.
+    pub async fn fragments(
+        &self,
+        engram: &SpawnIdentity,
+        after: Value,
+    ) -> Result<FragmentPage, DoorError> {
+        let page: FragmentPage = self
+            .call_fragment(engram, FRAGMENTS, json!({"after": after}))
+            .await?;
+        for row in &page.rows {
+            if !fragments::is_part_id(&row.part) || !is_digest(&row.digest) || row.start > row.end {
+                return Err(DoorError::malformed(
+                    FRAGMENTS,
+                    "invalid part, digest or range",
+                ));
+            }
+        }
+        Ok(page)
+    }
+
+    /// Read one page with absolute stream offsets, stopping at the end of the held part.
+    pub async fn fragment_read(
+        &self,
+        engram: &SpawnIdentity,
+        container: &str,
+        part: &str,
+        from: u64,
+        limit: u64,
+    ) -> Result<Page, DoorError> {
+        let _slot = match &self.read_slots {
+            Some(slots) => Some(slots.acquire().await.expect("read slots are never closed")),
+            None => None,
+        };
+        let limit = limit.clamp(1, PAYLOAD_CAP as u64);
+        let reply: ReadReply = self
+            .call_fragment(
+                engram,
+                FRAGMENT_READ,
+                json!({"sessionRef": container, "part": part, "start": from, "limit": limit}),
+            )
+            .await?;
+        reply.page(FRAGMENT_READ, from, limit)
+    }
+
+    /// Drop a local part, not the chat lifetime or any cloud backup.
+    pub async fn fragment_drop(
+        &self,
+        engram: &SpawnIdentity,
+        container: &str,
+        part: &str,
+    ) -> Result<bool, DoorError> {
+        #[derive(Deserialize)]
+        struct Reply {
+            dropped: bool,
+        }
+        let reply: Reply = self
+            .call_fragment(
+                engram,
+                FRAGMENT_DROP,
+                json!({"sessionRef": container, "part": part}),
+            )
+            .await?;
+        Ok(reply.dropped)
+    }
 }
+
+mod fragments;
+pub use fragments::{Fragment, FragmentPage, FragmentReadability, FragmentReason, MissingRange};
 
 /// Engram's cloud copy is uploaded from what it holds locally, so it can never be
 /// longer; a reply saying otherwise is not trusted.

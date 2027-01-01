@@ -375,11 +375,12 @@ pub(crate) async fn a_word_that_a_module_took_out_is_nowhere(
     if let Some(folder) = std::env::var_os("THALAMUS_RECORD_CHANGED_BY") {
         return record_samples(&talk, Path::new(&folder)).await;
     }
-    assert_eq!(talk.seen(GUARD, "pre_user").len(), 1);
+    let asked = talk.seen(GUARD, "pre_user").len();
     // The same send again finds its answer without asking a hook. Other words under its id are
     // refused, and the refusal repeats no words.
     let again = talk.ask("session.send", first.clone()).await;
     assert_eq!(again["run_id"], sent["run_id"], "{again}");
+    assert_eq!(talk.seen(GUARD, "pre_user").len(), asked);
     first["prompt"] = json!(format!("{trigger} Another key: {SECRET}."));
     let refused = call_as(talk.chat.runner, talk.chat.owner, "session.send", first).await;
     let refused = refused.expect_err("other words under a used send_id");
@@ -420,14 +421,17 @@ pub(crate) async fn a_word_that_a_module_took_out_is_nowhere(
     }
     let requests = json!((talk.chat.requests)()).to_string();
     assert!(!holds_a_piece(requests.as_bytes()), "the model got it");
-    // A send that was refused because its host changed meanwhile left nothing behind, so the
-    // next try asks the hooks anew.
-    let most = 4 + REFUSED_FOR_NOW.load(std::sync::atomic::Ordering::SeqCst);
-    let guard = talk.seen(GUARD, "pre_user").len();
-    assert!((4..=most).contains(&guard), "{guard} of at most {most}");
-    let reader = talk.seen(READER, "pre_user");
-    assert_eq!(reader.len(), guard, "{reader:?}");
-    assert!(reader.iter().all(|blocks| blocks.contains(HIDDEN)));
+    // A send looks at its chat up to three times when the chat changes meanwhile, and its caller
+    // tries again when that was not enough. Nothing is left behind, so each time asks the hooks
+    // anew. They get the three different texts of the four messages and nothing else.
+    let most = 3 * (4 + REFUSED_FOR_NOW.load(std::sync::atomic::Ordering::SeqCst));
+    for (module, word) in [(GUARD, SECRET), (READER, HIDDEN)] {
+        let asked = talk.seen(module, "pre_user");
+        assert!((4..=most).contains(&asked.len()), "{module}: {asked:?}");
+        let texts: std::collections::BTreeSet<_> = asked.iter().collect();
+        assert_eq!(texts.len(), 3, "{module}: {asked:?}");
+        assert!(texts.iter().all(|text| text.contains(word)), "{asked:?}");
+    }
 
     tokio::time::sleep(Duration::from_secs(1)).await;
     let page = json!({"from_ordinal": 1, "limit": 100, "include_display_facts": true});

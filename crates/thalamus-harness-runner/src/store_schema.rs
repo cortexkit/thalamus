@@ -25,6 +25,10 @@ const LEGACY_DISCARD_MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     statements: include_str!("agent_streams/discard/legacy.sql"),
 }];
+const FRAGMENT_DELETE_MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    statements: include_str!("agent_streams/discard/fragments.sql"),
+}];
 const RETIREMENT_ERASE_MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     statements: include_str!("runner/store/retirement_erase.sql"),
@@ -179,7 +183,7 @@ const HEAD_BACKUP_MIGRATIONS: &[Migration] = &[Migration {
     statements: include_str!("agent_streams/backup.sql"),
 }];
 
-pub const CHAINS: [(&str, &[Migration]); 44] = [
+pub const CHAINS: [(&str, &[Migration]); 45] = [
     (
         thalamus_high_water::NAMESPACE,
         thalamus_high_water::MIGRATIONS,
@@ -194,6 +198,7 @@ pub const CHAINS: [(&str, &[Migration]); 44] = [
     ("thalamus_stream_discard", STREAM_DISCARD_MIGRATIONS),
     ("thalamus_media_boundary", MEDIA_BOUNDARY_MIGRATIONS),
     ("thalamus_legacy_discard", LEGACY_DISCARD_MIGRATIONS),
+    ("thalamus_fragment_delete", FRAGMENT_DELETE_MIGRATIONS),
     ("thalamus_tool_call_prune", TOOL_CALL_PRUNE_MIGRATIONS),
     ("thalamus_retirement_erase", RETIREMENT_ERASE_MIGRATIONS),
     (

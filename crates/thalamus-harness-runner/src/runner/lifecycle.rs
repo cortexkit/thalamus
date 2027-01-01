@@ -467,6 +467,7 @@ impl Runner {
                     retention: None,
                     retention_policy: None,
                     released: None,
+                    release_kept_history: false,
                     last_activity: self.now(),
                     launches: 1,
                     expired_at: None,
