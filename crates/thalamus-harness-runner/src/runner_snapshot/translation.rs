@@ -30,16 +30,20 @@ pub struct Translation<'a> {
 /// snapshot format used by a cross-computer move. Normal destination intake indexes
 /// the imported history; no source index digests travel with it.
 pub fn stage_translation(tx: &Transaction<'_>, seed: Translation<'_>) -> Result<(), Error> {
+    let mut session = serde_json::json!({
+        "harness": seed.harness,
+        "session": seed.session,
+        "lineage": seed.lineage,
+        "lineage_no": 1,
+        "last_activity": seed.last_activity,
+    });
+    if let Some(after) = crate::runner::store::own_signs::moved_signs(tx)? {
+        session["signs_after"] = after.into();
+    }
     let mut snapshot = Snapshot {
         version: TRANSLATED_SEED_VERSION,
         session_ref: seed.destination.into(),
-        session: serde_json::from_value(serde_json::json!({
-            "harness": seed.harness,
-            "session": seed.session,
-            "lineage": seed.lineage,
-            "lineage_no": 1,
-            "last_activity": seed.last_activity,
-        }))?,
+        session: serde_json::from_value(session)?,
         tables: BTreeMap::new(),
         source: None,
         landed_rides: Vec::new(),

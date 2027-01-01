@@ -1596,6 +1596,7 @@ impl Tx<'_> {
         self.carry_sends(&mids.iter().copied().zip(bodies).collect::<Vec<_>>())?;
         self.return_kept_calls(&mids)?;
         let moved_at = self.moved_times(&mids)?;
+        let mut own_signs = false;
         for (offset, input) in inputs.iter().enumerate() {
             let written_at = moved_at.get(input.mid).copied().unwrap_or(input.written_at);
             if input.raw.len() > MAX_ENTRY_BYTES {
@@ -1635,13 +1636,13 @@ impl Tx<'_> {
                 }
                 None => std::borrow::Cow::Borrowed(input.entry_digest),
             };
+            let served = stripped.as_ref().unwrap_or(decoded[offset].value);
             if input.role == "assistant" {
-                self.rewrite_block_orders(
-                    input.mid,
-                    codec.profile(),
-                    stripped.as_ref().unwrap_or(decoded[offset].value),
-                )?;
+                self.rewrite_block_orders(input.mid, codec.profile(), served)?;
             }
+            own_signs |= replies.at(ordinal) == Cleaning::CopiedNumbers
+                && served_raw.contains('§')
+                && super::harness_content::has_own_signs(codec.profile(), served);
             // Readers get the step with its pictures. Its digest above stays the one of the body
             // alone, by which every later read knows the step. While the runner can't read the
             // harness's store it keeps the body itself, serves it as it is and records no pictures:
@@ -1758,6 +1759,9 @@ impl Tx<'_> {
                 run = input.run_id;
             }
             last = Some(input.mid);
+        }
+        if own_signs {
+            self.note_own_signs()?;
         }
         let count = start + inputs.len() as u64;
         self.tx.prepare_cached("UPDATE harness_runner_window SET row_count=row_count+?3 WHERE session_ref=?1 AND lineage=?2")?.execute(params![self.session_ref,lineage,sql_i64(inputs.len())?])?;
@@ -2165,6 +2169,11 @@ impl Tx<'_> {
         self.describe_entry(lineage, entry.ordinal, mid, &raw, entry.tag_rendered);
         if entry.role == "assistant" {
             self.rewrite_block_orders(mid, profile, &served)?;
+            if cleaning == Cleaning::CopiedNumbers
+                && super::harness_content::has_own_signs(profile, &served)
+            {
+                self.note_own_signs()?;
+            }
         }
         Ok(Some(entry.ordinal))
     }

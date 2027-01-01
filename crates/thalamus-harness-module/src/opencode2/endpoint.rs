@@ -457,12 +457,16 @@ impl Endpoint {
             .filter(|_| surface["install"] == true);
         match self
             .runner
-            .compaction_step(
+            .compaction_step_with_thinking_mode(
                 reference,
                 &digest,
                 Some((&system, &surface["tools"])),
                 value["at_ms"].as_u64(),
                 offered,
+                crate::runner::compaction::RequestFacts {
+                    own_signs: value["own_signs"] == true,
+                    ..Default::default()
+                },
             )
             .await
         {

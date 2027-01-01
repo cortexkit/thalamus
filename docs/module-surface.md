@@ -39,8 +39,7 @@ successful reply is `{"result": ...}`; a refusal is an error frame whose body is
 | `ck-thalamus-harness stage-compatibility --holders <holder folder> --data <candidate configuration folder>` | Report whether this build can keep the hosts during placement, without contacting or starting them. See [live host compatibility](deploy-and-rollback.md#22-the-live-hosts-compatibility). |
 | `ck-thalamus-harness restore-agents --connection <connection-file> [--session <session-ref>]... [--dry-run]` | Ask the running module to rebuild missing harness data from agent streams as an unscoped operator (§4). |
 | `ck-thalamus-harness retention-apply --connection <connection-file> --owner-module <id> --policy-json <json> --sessions-file <path> [--dry-run]` | Assign a retention policy to eligible existing sessions as an unscoped operator (§4). The file has one session reference per line. The command submits batches of up to 500 and prints JSON counts (`applied`, `skipped`) and `skipped_sessions` with their reasons. With `--dry-run`, `applied` counts sessions that would receive the policy. |
-| `ck-thalamus-harness harness-move translate --subc <connection-file> --session-ref <ref> --to <harness> --model <[provider/]id> [--session-name <name>] [--through-mid <mid>] [--dry-run]` | Translate an idle head on the running module (§4). `<harness>` is `claude-code` or `opencode2`; an unqualified model id uses `anthropic`. Pass prefrontal's prepared `session_id` as `--session-name` for Claude Code only. For a real move, pass the newest source message id recorded at `/ctx-wrapup` as `--through-mid`; a preview may omit it. |
-| `ck-thalamus-harness harness-move abort --subc <connection-file> --session-ref <ref>` | Ask the running module to remove the pending translation and lift the source freeze (§4). |
+| `ck-thalamus-harness harness-move abort --subc <connection-file> --session-ref <ref>` | Ask the running module to cancel an unfinished harness switch and lift the source freeze (§4). |
 | `ck-thalamus-harness harness-move reset-destination --subc <connection-file> --session-ref <destination-ref> --source-ref <source-ref>` | Set aside an unused Claude Code destination admitted after its move was canceled (§4). |
 | `ck-thalamus-harness harness status [--json] [--subc <connection-file>]` | Print one line per agent program: its version, whether CortexKit installed it or it was found on this computer, "not verified yet" for a version that the signed version list doesn't name, the version that the list has when that is newer, with the command that gets it, and for a missing program the command that installs it. |
 | `ck-thalamus-harness harness install claude-code\|antigravity\|opencode [--json] [--subc <connection-file>]` | Have the running module install a program, after the person confirmed it, and show the progress until it is done. A program that is there already is left as it is, unless it is CortexKit's own copy and its files changed: that one is downloaded again. An install that runs already is joined. |
@@ -744,6 +743,7 @@ The store's folder, which the daemon's storage descriptor names; by default
 | `imports/` | The list and mapped history for each imported chat. They are deleted with the chat, which can then be imported again. `imports/staging/` holds copies and metadata while an install is in progress or awaiting a retry. |
 | `hosted-heads/<name>.json` | One owner-only record per listed Pi head. |
 | `pi-heads/<name>/agent/` | A listed head's Pi agent folder. Pi's stdout is read as RPC, and its stderr goes to `pi-heads/<name>/pi.stderr` instead of the holder's `.host.log`. |
+| `launch-files.json` | The checksums of the program and plugin files that hosts are launched from, with each file's size and times. A start reads only the files that changed. Safe to delete; the next start then reads them all. |
 | `pi-temp/` | The temp folder of every hosted Pi. Pi keeps its compiled plugins there, so that only the first start of a new plugin version compiles them. Safe to delete; files older than 90 days are removed at the module's start. |
 | `pi-sessions-agent/` | Shared agent folder prepared on demand for Pi processes started by a send, separate from listed heads' agent folders. |
 | `pi-sessions/<key>/session.jsonl` | Journal for an on-demand Pi session. Pi writes it for a new session; for an imported chat Thalamus first places an unchanged copy of the source journal here. Its first line gets another `cwd` when the chat's first start names another folder. The holder uses the same path after a park or idle stop. |
@@ -1155,7 +1155,7 @@ request before doing any work. From a terminal or other plain connection:
 | `agent_streams.restore`, `session.retention_apply`, `harness_move.abort`, `harness_move.reset_destination` | Ask: the person must approve the prompt each time. At Locked, the daemon refuses these operations without prompting. |
 | `operator.repair_hidden_pi_replies` with `apply: true` | Ask: the person must approve the prompt each time. At Locked, the daemon refuses the apply without prompting. The check does not ask. |
 | `harness.install`, `harness.remove` | Ask: from a terminal the person must approve the prompt each time, at every level. CortexKit's own desktop and phone apps, which the daemon recognizes, may confirm it themselves. At Locked, the daemon refuses these operations from a terminal without prompting. |
-| `harness_move.translate`, `scenario.copy` | Routine: the daemon can approve without a prompt at Open. At Balanced and Locked, the person must approve the prompt. |
+| `scenario.copy` | Routine: the daemon can approve without a prompt at Open. At Balanced and Locked, the person must approve the prompt. |
 
 `harness.status`, `harness.install`, `harness.remove` and `agent_streams.choose_folder` answer any program of the person on a
 management route without a scope. An app may name itself in its route's identity (`harness` and
@@ -1231,8 +1231,8 @@ leaves the operation undone. The person has 290 seconds. When the question was s
 nobody answered it by then, the refusal is `operator_presence_unavailable` with
 `detail.reason` `not_answered_in_time`. Where required, confirmation applies to one request,
 including previews; an approval does not carry over to a subsequent write. The session-bound
-module routes for `harness_move.freeze`, `harness_move.translate`, `harness_move.list_page`
-and `harness_move.abort` keep their existing admission and do not ask for confirmation.
+module routes for `harness_move.freeze`, `harness_move.export`, `harness_move.import`,
+`harness_move.list_page` and `harness_move.abort` do not ask for operator confirmation.
 
 ### `diagnostics.findings`
 
@@ -1497,59 +1497,7 @@ confirms `astrocyte` is not installed. An installed but unresponsive Tracker, a 
 that can't be read, or installation of the Tracker before cleanup leaves the usual
 billing wait in force.
 
-`harness_move.translate` (mutate) admits the same unscoped operator. Once the agent
-has run `/ctx-wrapup` (so the compaction provider's summaries reach its newest message)
-and prefrontal holds the agent (`runner_head.switch_harness` `prepare`), send
-`{session_ref, to, through_mid, model: {provider, model}}`. Use `to: "claude-code"`
-for an OpenCode 2 head and `to: "opencode2"` for a Claude Code head. Either head can
-also move with `to: "antigravity"` when the Antigravity host runs. Give the same
-target model to the controller's switch preparation and host start; for Claude Code
-it must be an Anthropic model, and for Antigravity a Google model the host routes. `session_ref` is the source head's hosted reference
-and `through_mid` is its newest message at wrap-up. Translation freezes writes to
-the source (reads still work) and returns `{session_ref_new, session_id_new, move_list}`.
-For `to: "claude-code"` pass `session_name` (prefrontal's prepared `session_id`).
-It becomes the destination's route name and is returned unchanged as `session_id_new`.
-The reply also has `native_session_id` (the separate Claude Code UUID) and `file`
-(the native journal). For `to: "opencode2"` omit `session_name`; OpenCode imports
-the history into a new session and its ID becomes `session_id_new`.
-For `to: "antigravity"` omit `session_name` too: the module creates a new
-Antigravity conversation in a private folder named by its UUID, which becomes
-`session_id_new`. It writes the history there as Antigravity's own steps: one step for
-each prompt, each model reply with its calls, and each call's result. A call left
-without a result gets a result saying it was interrupted. Reasoning isn't carried,
-because it isn't Google's signed reasoning. Each step is one destination entry,
-numbered from 1 in that order.
-In every direction the source session stays frozen. With `dry_run: true`,
-`through_mid` is optional and the reply is `{move_list, would_refuse?}`; only the
-move-list file is written. A disabled destination still produces a preview and a
-`would_refuse` explanation. With OpenCode 2 disabled there is no model catalog, so
-the preview omits `context_window` and `output_reserve`. Previews are removed on
-module startup and after one day. In either direction the newest message must map to a
-standalone assistant answer without tool calls, so the first view can cut immediately
-before it without splitting a tool round or changing the answer's part numbers.
-
-The JSON is a complete request for Magic Context's `ck-mc move-in` command,
-including the destination's Setup facts
-and its `source_runner_entries: true`, `tag_floor`, `messages`, and
-`newest: {mid, ordinal, digest}`. The `newest` object gives the last mapped entry's
-destination message ID, ordinal, and content digest. The destination `session` in
-the list uses the route name. A preview uses the supplied `session_name` for
-Claude Code and a fresh preview ID for OpenCode 2; its mapped history matches a
-real translation of the same unchanged source.
-Each ordered row has `source_entry` (source compaction ordinal or null), `entry`
-(destination ordinal or null), and `mid` (destination content id, or the source id
-for a row without a destination entry). `source_mid` names the source compaction
-entry, including where its id is unchanged. `merged_into` names the carrying
-entry's ordinal for a merged source entry; a dropped entry omits it. A runner-only
-row is omitted unless it becomes a destination entry of its own. Like a Claude Code
-destination-only tool result, that entry has `source_entry: null` and `added: true`,
-omits `source_mid`, and belongs to the preceding source entry. The runner refuses
-`harness_move_added_entry_without_source` if no source entry precedes it.
-
-On OpenCode 2 tool results become parts of their assistant entry. A source row
-containing only results maps to that assistant via `merged_into`; a row that also
-contains a person's message maps to the separate OpenCode user entry. Repeated
-content ids keep their `.<n>` suffix.
+#### Switching a chat between programs
 
 Each moved message keeps the run it belonged to, and `session.read` serves it with the same
 `run_id`, so an app still shows the agent's earlier answers. The records of those runs stay
@@ -1557,44 +1505,16 @@ with the source: they are over, and the last message of each is its final one. W
 source messages became one entry, it has the run of the message it names. An `added` entry has
 the run of the entry before it. The moved replies aren't counted in the new session's usage. A
 chat that changed harness before the module did this has no runs on its moved messages.
-
-Only prefrontal prepares and commits the switch. Between those two steps, the
-operator translates the history, runs Magic Context's `ck-mc move-in` with the exact
-returned `move_list` bytes, and places the returned first view. A preview file is for
-inspection, not for admitting the destination. Handle the move-in response as follows:
-
-- On `move_incomplete` (`{"code":"move_incomplete","detail":{"rerun":true}}` on
-  standard error), run the identical request again, with the same bytes. Try a few
-  times, a few seconds apart; the operation finishes on replay. Never abort or change
-  the request.
-- On a reply with `source_advanced: true`, stop and keep everything held. Do not
-  commit or abort; a person must decide what to do next.
-- Abort only on any other move-in error. Those errors occur before Magic Context's
-  first write and leave both stores as they were.
-- After success, an identical request returns the same reply while it is saved.
-  Rerunning after a lost reply is safe.
-
-After a successful move-in, place its first view with `ck-thalamus-harness
-install-moved-view --data <module data folder> --session <session_id_new> --from
-<first-view file>`. Then ask prefrontal to commit. It starts the destination with the
-same scoped plan and model, then calls `session.adopt`. The runner checks and applies
-the waiting view before the destination's next step. Sends are withheld until the
-first view installs; a refused view must be corrected and installed before retrying
-the send.
-
-The operator or the reserved `prefrontal` module can call `harness_move.abort`
-(mutate) with `{session_ref}` to remove an unconsumed translation and lift the
-source freeze. It answers `{aborted: false}` when there was nothing to remove and
-`{aborted: true}` when it removed the translation. A successful scoped
-`harness.host_start` consumes the import; after that, abort returns
-`harness_move_committed` and prefrontal rolls forward by retrying `session.adopt` and
-finishing the first-view installation instead. The frozen rollback copy stays until its
-owner calls `session.release` on that source. The runner erases the released history
-after billing has read it, and removes the move list. The live destination is unaffected.
+The operator can call `harness_move.abort` with `{session_ref}` to cancel an unfinished
+switch and let the source chat take messages again. It answers `{aborted: false}` when
+there was nothing to remove and `{aborted: true}` when it canceled the move. Once the
+destination has started or its first view has been installed, finish the switch instead.
+The source remains available for rollback until its owner releases it; the live destination
+is unaffected when the source is erased.
 Host start and adoption refuse `harness_move_plan_mismatch` if the destination plan
-names a different model or compaction preset than the move-in request.
+names a different model or compaction preset than the import.
 
-If the move was aborted just before prefrontal admitted a fresh destination, call
+If the move was aborted just before Agent Coordination admitted a fresh destination, call
 `harness_move.reset_destination` with `{session_ref, source_ref}` as an unscoped
 operator. It requires the unreleased local OpenCode 2 source and the destination's
 waiting first view, staged before any send. It refuses a pending or consumed import,
@@ -1602,30 +1522,31 @@ an installed view, or evidence that the destination sent a model request, report
 usage, or stored a model reply. It stops the host, ends open runs as interrupted, and
 sets aside the native folder under the module's private `harness-move-reset/` directory.
 It removes the destination's runner and compaction state without retiring its ref. The
-waiting view is left in `moved-views/`: translate under the same name again, then have
-prefrontal start and adopt it. A repeated reset before translating again reports `already reset`.
+waiting view is left in `moved-views/`: retry the move under the same name, then have
+Agent Coordination start and adopt it. A repeated reset before retrying reports `already reset`.
 
-#### Moves that leave sealed messages behind
+##### Moves that leave sealed messages behind
 
 Agent Coordination can move a chat between harnesses without copying its closed messages.
 They stay in the chat's sealed part, and only the messages after the border move. See §9.29
-and §9.31.4 of the `cortexkit-role-llm-runner` contract. A request without `move_id` uses the
-older call described above.
+and §9.31.4 of the `cortexkit-role-llm-runner` contract. A freeze must request sealed history;
+without it the runner returns `sealed_history_required`.
 
 The module seals in the background and needs the session-storage key from the vault. If the
-key is unavailable, a move can copy the whole chat only if the harness still holds it all.
+key is unavailable, the runner refuses the move and the chat can still take messages. Unlock
+the vault and retry.
 Below 5 GiB free on the archive disk, sealing in the background pauses and health names the
 cause. A move that somebody asked for still seals its own chat, down to 512 MiB free. Below that,
-a freeze that needs another sealed page or would fall back to a full copy refuses with
+a freeze that needs another sealed page refuses with
 `sealed_history_unavailable`, reason `not_enough_space` and the sizes in `free_bytes` and
 `needed_bytes`. Free space and retry.
 
 A chat can go from OpenCode 2 to Claude Code and back, and from either to Antigravity. From
 Antigravity it can go to OpenCode 2 or Claude Code, and from Pi to any of the three. Out of
-Antigravity and Pi the messages in use travel in the package; the calls described above still
-refuse these two as a source. A model's signed reasoning is kept only when Anthropic signed it and
-the new session uses the same model. All other reasoning, and every part that a harness has no
-place for, stays behind and is named in the list with an empty `to`.
+Antigravity and Pi the messages in use travel in the package. A provider can sign reasoning so
+it can verify it when the session sends it back. The switch keeps reasoning only when Anthropic
+signed it and the new session uses the same model. All other reasoning, and
+every part that a harness has no place for, stays behind and is named in the list with an empty `to`.
 
 A chat also goes to another module's runner and comes from one, always in a package. For a
 chat that comes, the module opens its own route to the other one's `llm-runner/v1` role and
@@ -1641,15 +1562,17 @@ module begins a part of its own.
 A chat of which nothing is closed yet has an empty list of parts. Its package holds every
 message, its move list has no `sealed_through`, and the new session starts at number 1 with no
 part. It doesn't depend on sealed history before its first move with a part. A chat whose view
-already cuts, but so early that no message can stay behind, can't be sealed.
+already cuts, but so early that no message can stay behind, can't be sealed. A chat whose
+summary covers only its first message can't change its harness until the next summary.
 
 | Call | Route | What it does |
 |---|---|---|
-| `harness_move.freeze` with `move_id` | source | While messages before the border are still to be sealed it answers `sealing: {done, total}` and holds nothing. The first answer without `sealing` takes the hold. `idle: true` comes with the parts and `fits`. When the last request used the current view and its input token count is known, `size` gives that count even without a destination limit. Without a count or a limit, `fits` is false. If the messages can't be sealed, the answer omits `sealed`. A chat that already depends on its parts is then refused `sealed_history_unavailable`, and stays held until the abort. |
+| `harness_move.freeze` with `move_id` | source | While messages before the border are still to be sealed it answers `sealing: {done, total}` and holds nothing. When idle, it returns the parts and `fits` and keeps the source held. When the last request used the current view and its input token count is known, `size` gives that count even without a destination limit. Without a count or a limit, `fits` is false. If messages can't be sealed, it refuses with `sealed_history_unavailable`, explains why, and leaves no hold on the chat. |
 | `harness_move.export` | source | Writes the move's package. For another runner as `reader` it holds the messages after the border and their media. For this module it does so when the chat is on Antigravity or Pi. From OpenCode 2 and Claude Code it is then a header with the parts and no entries, because the import reads the source itself; its `through` is then the border. With an empty list of parts it holds every message for every reader. The header names the session (`source.session`), the highest part number the chat ever gave (`tag_floor`), and the compaction provider with its preset and the view that applies now (`compaction`). |
 | `harness_move.package_page`, `harness_move.media_page` | any | Read the package in pages. Only the module that the export named as `reader` and the chat's owner may. |
-| `harness_move.import` | destination | Checks the package, opens every part, then stages the destination as `harness_move.translate` does. The messages come from the harness when the chat leaves OpenCode 2 or Claude Code here, and otherwise from the package. A package or photo that isn't as it was exported is refused `harness_move_package_invalid`. `session_name` is required for every harness and is the route's session; the harness's own id for the session is another one. `list` still has the form described above, for the messages after the border. For a package of another runner the route needs the scope of the agent with its folder, because this module has no record of the old session. Without a compaction provider in the package the answer has no `list`, and the new session starts without a first view. |
+| `harness_move.import` | destination | Checks the package, opens every part, then stages the destination's active messages. The messages come from the harness when the chat leaves OpenCode 2 or Claude Code here, and otherwise from the package. A package or photo that isn't as it was exported is refused `harness_move_package_invalid`. `session_name` is required for every harness and is the route's session; the harness's own id for the session is another one. The move list maps message IDs and part numbers after the border. For a package of another runner the route needs the scope of the agent with its folder, because this module has no record of the old session. Without a compaction provider in the package the answer has no `list`, and the new session starts without a first view. |
 | `session.install_view` | destination | Installs the first view, version 1, on the staged session, and answers its `{version, checksum}`. `tag_checkpoint` may be left out; otherwise it has to be the highest part number the chat ever gave. The view cuts where the translation did, at the last message, or at the border: then every message that moved is in use. It needs no cut when the chat has no part. The same view gets the same answer again. |
+| `harness_move.install_view` | source | Compatibility only: installs the first view for a switch already published by version 0.1.8 or earlier. New switches install their first view on the destination. |
 | `harness_move.abort` with `move_id` | both | On the source's route it drops the staged chat, the package and the hold. On the destination's it drops the staged chat only. After the start it is refused `harness_move_started`. |
 | `harness_move.release_package` | any | Deletes a package. One that nobody releases is deleted after 24 hours. |
 | `sealed_history.leave` | source | Answers `{}` once the destination has started. For a chat that went to another runner, whose start this module doesn't see, the call itself leaves the session. It has to name the move that exported the package. |
@@ -1658,7 +1581,7 @@ already cuts, but so early that no message can stay behind, can't be sealed.
 A final answer is kept under its `request_key`, so a repeated call gets it again, also after a
 restart of the module. A refusal that can pass isn't kept.
 
-Only these calls take a chat to Pi; `harness_move.translate` refuses it. The import writes
+When a chat moves to Pi, the import writes
 Pi's own session file where an on-demand session of that name keeps it, and
 `harness.host_start` opens that file. Other Pi sessions don't take that call, except imported
 ones. Each tool result is a message of its own there, and a call without a result stays
@@ -1735,8 +1658,11 @@ its database is damaged. The fixed entries in `metrics.components`, in component
 `lease`, `settings`, `migration`, `preflight`, `restore_retention`, `engram_catalog`,
 `scan_cache`, `high_water`, `control`, `daemon_features`, `bus`, `host_readiness`, `bridge_handshake`,
 `observation_quality`, `routing_outbox`, `vault_relay`, `held_settings`,
-`opencode_billing`, `held_runs`, `refusing_steps`, `opencode_sign_in`, `moved_rows`.
-Most report `{ready, reason}`.
+`opencode_billing`, `held_runs`, `refusing_steps`, `opencode_sign_in`, `moved_rows`,
+`sealed_history`.
+Most report `{ready, reason}`. `sealed_history` also says in `chats: {total, waiting, refused}` how
+many chats the module has looked at since its start to seal their closed messages, how many of
+them are still to be done, and how many can't be sealed.
 The aggregate detail uses a separate priority: a settings error comes first, and
 step refusals come last. An unavailable vault relay is reported with
 `components.vault_relay.ready: false` but does not by itself degrade health.

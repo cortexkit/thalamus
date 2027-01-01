@@ -257,7 +257,7 @@ impl Runner {
             (session, visit)
         };
         if starts_pass {
-            self.expire_harness_move_previews();
+            self.expire_harness_move_packages();
             let mut refs = self.store.session_refs().ok()?;
             refs.extend(self.store.held_deletions().ok()?);
             if let Err(error) = self.store.prune_deleted_calls(self.now()) {
@@ -270,6 +270,7 @@ impl Runner {
                 tracing::info!(target: "runner", %error, "OpenCode billing roots publication will retry on the next retention sweep");
             }
             self.settle_media_backfill();
+            self.forget_old_step_answers_later();
             let known: BTreeSet<&String> = refs.iter().collect();
             self.forget_unlisted_sessions(&known);
             self.forget_upload_copies(&known);

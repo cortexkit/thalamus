@@ -60,18 +60,6 @@ pub struct Shown {
 }
 
 impl Shown {
-    pub fn of_part(part: &ToolCallPart) -> Self {
-        Self {
-            schema_pin: part.schema_pin.clone(),
-            started_at: part.started_at,
-            finished_at: part.finished_at,
-            outcome: part.outcome.clone(),
-            output_bytes: part.output_bytes,
-            unanswered: part.unanswered.clone(),
-            provider_executed: part.provider_executed,
-        }
-    }
-
     pub fn of_time(time: &ToolTime) -> Self {
         Self {
             schema_pin: time.schema_pin.clone(),
@@ -143,10 +131,39 @@ impl KeptCalls {
 pub(super) type CutCalls = std::cell::RefCell<BTreeMap<String, String>>;
 
 impl Tx<'_> {
-    /// The calls kept for reply `mid`: one lookup by the table's own key.
+    /// The calls kept for reply `mid`, from legacy display records or facts beside the message.
     pub(crate) fn kept_calls(&self, mid: &str) -> rusqlite::Result<KeptCalls> {
+        if let Some(legacy) = self.imported_display(KIND, mid)? {
+            return Ok(KeptCalls(legacy));
+        }
+        let Some(beside) = self.moved_beside(mid)? else {
+            return Ok(KeptCalls::default());
+        };
+        let mut times = beside.facts.tool_times;
         Ok(KeptCalls(
-            self.imported_display(KIND, mid)?.unwrap_or_default(),
+            beside
+                .facts
+                .tool_calls
+                .into_iter()
+                .map(|call| {
+                    let time = times
+                        .iter()
+                        .position(|time| {
+                            time.tool_call_id == call.tool_call_id && time.call_key == call.call_key
+                        })
+                        .map(|at| times.remove(at));
+                    let reason = beside
+                        .incomplete_calls
+                        .contains(&call.tool_call_id)
+                        .then(|| crate::runner::cut_steps::INCOMPLETE.to_owned());
+                    KeptCall {
+                        call,
+                        time,
+                        reason,
+                        shown: None,
+                    }
+                })
+                .collect(),
         ))
     }
 

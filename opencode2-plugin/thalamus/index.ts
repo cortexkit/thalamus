@@ -1016,7 +1016,7 @@ export function createThalamus({
     afterTool = false, freshResults: boolean | undefined = undefined, run_id?: string, restartTriggers?: string[]) {
     // A request's `at_ms` is when it is rendered, by OpenCode's clock: its reply is
     // stamped later, which is how the module knows the view it was produced under.
-    const body: SurfaceBody = step ? { session_id: sessionID, step: true, at_ms: Date.now() } : { session_id: sessionID };
+    const body: SurfaceBody = step ? { session_id: sessionID, step: true, own_signs: true, at_ms: Date.now() } : { session_id: sessionID };
     if (step && typeof model?.id === "string" && model.id) body.model = model.id;
     if (step && typeof model?.providerID === "string" && model.providerID) body.provider = model.providerID;
     if (step && typeof model?.variant === "string" && model.variant) body.variant = model.variant;
@@ -1586,7 +1586,7 @@ export function createThalamus({
   // Asks the module about a request's media: a model request's surface call carrying the
   // ask, answered without a render plan.
   async function askMedia(event: SessionContext, ask: Record<string, unknown>): Promise<MediaAnswer> {
-    const body: Record<string, unknown> = { session_id: event.sessionID, step: true, at_ms: Date.now(), ...ask };
+    const body: Record<string, unknown> = { session_id: event.sessionID, step: true, own_signs: true, at_ms: Date.now(), ...ask };
     if (typeof event.model?.id === "string" && event.model.id) body.model = event.model.id;
     if (typeof event.model?.providerID === "string" && event.model.providerID) body.provider = event.model.providerID;
     const newest = newestId(event.messages);

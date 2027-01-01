@@ -48,6 +48,7 @@ impl Fixture {
                 scope,
                 plan: json!({"tool_items": [], "system_text_items": []}),
                 provider_order: &[],
+                renew: false,
             })
             .await
             .unwrap();
@@ -402,6 +403,7 @@ async fn personal_pi_fork_resolves_its_parent_file_and_keeps_shared_ids() {
             },
             plan: json!({"tool_items": [], "system_text_items": []}),
             provider_order: &[],
+            renew: false,
         })
         .await
         .unwrap();

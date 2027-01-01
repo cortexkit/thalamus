@@ -27,7 +27,7 @@ async function register(reply: (route: string) => OwnToolReply = () => ({})) {
     kept: { read: async () => offered, write: async () => {} },
     loadSchema: async () => { throw new Error("registration tests don't need Pi's validator"); },
   });
-  await tools.start({ registerTool: (definition) => { seen.set(definition.name, definition as ToolDefinition); } });
+  await tools.start({ registerTool: (definition) => { seen.set(definition.name, definition as ToolDefinition); }, getActiveTools: () => [], setActiveTools: () => {} });
   return seen;
 }
 
@@ -174,7 +174,7 @@ test("Pi learns the shape of that data only from a tool that names one", async (
     kept: { read: async () => [{ name: "bash", output_schema: schema }, { name: "edit" }], write: async () => {} },
     loadSchema: async () => { throw new Error("no validator"); },
   });
-  await tools.start({ registerTool: (definition) => { seen.set(definition.name, definition as ToolDefinition); } });
+  await tools.start({ registerTool: (definition) => { seen.set(definition.name, definition as ToolDefinition); }, getActiveTools: () => [], setActiveTools: () => {} });
   assert.deepEqual(seen.get("bash")!.outputSchema, schema);
   assert.equal(Object.hasOwn(seen.get("edit")!, "outputSchema"), false);
 });

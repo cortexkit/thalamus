@@ -35,6 +35,7 @@ oldest waiting change.
 `causes`, when present, use the same refusal codes as health. Backup status changes move
 `updated_at`, not `history_version` or the message ordinals. They don't hold up sends or
 runs and aren't shown to the model.
+Samples: [`thalamus-head-backup-v1`](../crates/thalamus-harness-module/test-vectors/thalamus-head-backup-v1/).
 
 Two optional groups describe how a runner handles spending:
 
@@ -52,7 +53,7 @@ Two optional groups describe how a runner handles spending:
 |---|---|---|
 | major | `llm-runner/v1`, stability `alpha` | the same |
 | ops | `role.describe`, `session.baseline`, `session.send`, `session.send_status`, `send.status`, `session.read`, `session.plan_view`, `session.history`, `session.head`, `session.release`, `run.result`, `run.status`, `run.cancel`, `session.retract`, `session.subscribe`, `session.user_command`, `session.user_command_status`, `session.adopt`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix`, `session.upload_begin`, `session.upload_append`, `session.upload_status`, `session.upload_commit`, `session.media_read`, `session.output_refs`, `session.output_ref_read`, `run.tool_calls`, `session.export`, `session.stop_all`, `session.promote`, `session.fork_prepare`, `session.fork_ask`, `session.fork_end` | `session.retract`, `session.user_command`, `session.user_command_status`, `role.describe`, `session.baseline`, `session.adopt`, `session.send`, `session.send_status`, `send.status`, `run.status`, `run.result`, `session.read`, `session.plan_view`, `session.head`, `session.release`, `session.history`, `session.subscribe`, `run.cancel`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix`, `run.tool_calls`, `session.export`, `session.stop_all`, `session.promote`, `session.upload_begin`, `session.upload_append`, `session.upload_status`, `session.upload_commit`, `session.media_read`, `session.output_refs`, `session.output_ref_read`, `session.fork_prepare`, `session.fork_ask`, `session.fork_end` |
-| capabilities | `tool_routes`, `session_retention`, `structured_output`, `submit_streamed_siblings`, `plans`, `adopt`, `queue`, `steer`, `interrupt`, `interrupt_reason`, `retract`, `retract_own_send`, `send_status`, `run_status`, `run_awaits`, `held_calls`, `run_ops`, `run_usage`, `session_usage`, `finish_reason`, `step_events`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `template_datetime`, `head_sender`, `head_backup`, `sender_succession`, `app_readers`, `transcript_reads`, `host_history`, `history_display`, `read_display_facts`, `client_message_id`, `streaming`, `live_events`, `message_senders`, `send_ids`, `call_identity`, `run_tool_calls`, `attachments`, `media_only_send`, `media_refs`, `output_refs`, `saved_output`, `max_steps`, `max_output_tokens`, `temperature`, `no_tools`, `turn_directives`, `user_commands`, `rich_ui_stamp`, `system_text_default`, `retention`, `session_change`, `tool_versions`, `refresh_relaunch`, `plan_notes`, `plan_view`, `turn_end_word`, `head_selection`, `notices`, `message_marks`, `notice_with_speaks_for`, `notice_keep`, `tag_read`, `tag_read_history`, `history_intake`, `call_yield`, `notice_yield`, `held_release`, `scope_end_wait`, `stop_all`, `send_promote`, `fork_answer`, `admission_reports`, `tool_media_refs`, `fork_effort`, `block_order`, `reply_method`, `stopped_reply`, `answer_check`, `hook_plan_id`, `hook_structured`, `hooks_at_acceptance`, `pre_user_replace`, `serves`, `agent-data/v1`, `harness_move`, `ordered_hook_phases`, `causes`, `service_tier` | `tool_routes`, `plan_notes`, `head_sender`, `head_backup`, `turn_directives`, `rich_ui_stamp`, `system_text_default`, `run_usage`, `session_usage`, `retract`, `retract_own_send`, `interrupt`, `user_commands`, `streaming`, `retention`, `session_retention`, `max_steps`, `max_output_tokens`, `temperature`, `no_tools`, `plans`, `adopt`, `queue`, `attachments`, `media_only_send`, `media_refs`, `send_status`, `run_status`, `run_awaits`, `held_calls`, `run_ops`, `transcript_reads`, `host_history`, `history_display`, `app_readers`, `sender_succession`, `read_display_facts`, `client_message_id`, `finish_reason`, `step_events`, `structured_output`, `submit_streamed_siblings`, `live_events`, `live_ids`, `message_senders`, `send_ids`, `steer`, `send_promote`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `template_datetime`, `session_change`, `tool_versions`, `refresh_relaunch`, `call_identity`, `run_tool_calls`, `notices`, `message_marks`, `notice_with_speaks_for`, `notice_keep`, `tag_read`, `tag_read_history`, `head_selection`, `call_yield`, `notice_yield`, `held_release`, `scope_end_wait`, `stop_all`, `admission_reports`, `interrupt_reason`, `fork_answer`, `plan_view`, `turn_end_word`, `tool_media_refs`, `output_refs`, `saved_output`, `fork_effort`, `block_order`, `reply_method`, `stopped_reply`, `answer_check`, `hook_plan_id`, `hook_structured`, `hooks_at_acceptance`, `pre_user_replace`, `serves`, `agent-data/v1`, `harness_move`, `ordered_hook_phases`, `causes`, `service_tier` |
+| capabilities | `tool_routes`, `session_retention`, `structured_output`, `submit_streamed_siblings`, `plans`, `adopt`, `queue`, `steer`, `interrupt`, `interrupt_reason`, `retract`, `retract_own_send`, `send_status`, `run_status`, `run_awaits`, `held_calls`, `run_ops`, `run_usage`, `session_usage`, `finish_reason`, `step_events`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `template_datetime`, `head_sender`, `head_backup`, `sender_succession`, `app_readers`, `transcript_reads`, `host_history`, `history_display`, `read_display_facts`, `client_message_id`, `streaming`, `live_events`, `run_cause`, `message_senders`, `send_ids`, `call_identity`, `run_tool_calls`, `attachments`, `media_only_send`, `media_refs`, `output_refs`, `saved_output`, `max_steps`, `max_output_tokens`, `temperature`, `no_tools`, `turn_directives`, `user_commands`, `rich_ui_stamp`, `system_text_default`, `retention`, `session_change`, `tool_versions`, `refresh_relaunch`, `plan_notes`, `plan_view`, `turn_end_word`, `head_selection`, `notices`, `message_marks`, `notice_with_speaks_for`, `notice_keep`, `tag_read`, `tag_read_history`, `history_intake`, `call_yield`, `notice_yield`, `held_release`, `scope_end_wait`, `stop_all`, `send_promote`, `fork_answer`, `admission_reports`, `tool_media_refs`, `fork_effort`, `block_order`, `reply_method`, `stopped_reply`, `answer_check`, `hook_plan_id`, `hook_structured`, `hooks_at_acceptance`, `pre_user_replace`, `serves`, `agent-data/v1`, `harness_move`, `ordered_hook_phases`, `causes`, `service_tier` | `tool_routes`, `plan_notes`, `head_sender`, `head_backup`, `turn_directives`, `rich_ui_stamp`, `system_text_default`, `run_usage`, `session_usage`, `retract`, `retract_own_send`, `interrupt`, `user_commands`, `streaming`, `retention`, `session_retention`, `max_steps`, `max_output_tokens`, `temperature`, `no_tools`, `plans`, `adopt`, `queue`, `attachments`, `media_only_send`, `media_refs`, `send_status`, `run_status`, `run_awaits`, `held_calls`, `run_ops`, `transcript_reads`, `host_history`, `history_display`, `app_readers`, `sender_succession`, `read_display_facts`, `client_message_id`, `finish_reason`, `step_events`, `structured_output`, `submit_streamed_siblings`, `live_events`, `run_cause`, `live_ids`, `message_senders`, `send_ids`, `steer`, `send_promote`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `template_datetime`, `session_change`, `tool_versions`, `refresh_relaunch`, `call_identity`, `run_tool_calls`, `notices`, `message_marks`, `notice_with_speaks_for`, `notice_keep`, `tag_read`, `tag_read_history`, `head_selection`, `call_yield`, `notice_yield`, `held_release`, `scope_end_wait`, `stop_all`, `admission_reports`, `interrupt_reason`, `fork_answer`, `plan_view`, `turn_end_word`, `tool_media_refs`, `output_refs`, `saved_output`, `fork_effort`, `block_order`, `reply_method`, `stopped_reply`, `answer_check`, `hook_plan_id`, `hook_structured`, `hooks_at_acceptance`, `pre_user_replace`, `serves`, `agent-data/v1`, `harness_move`, `ordered_hook_phases`, `causes`, `service_tier` |
 | `delivery_order_modes` | `tool_result`, `turn_system_cleared`, `steer`, `idle_start` (`turn_system` in place of `turn_system_cleared` only with `runner::TURN_SYSTEM_CLEARED` off; see Sends and runs) | the same |
 | `service_tiers` | `openai.chatgpt_responses`: `fast`, `ultrafast`; served level `unknown` | the same |
 | `service_tiers_by_provider` | `openai`: as above; `openai-platform` on `openai.responses`: `fast`, `ultrafast`; `anthropic-platform` on `anthropic.messages`: `fast`; served level `unknown` | the same |
@@ -92,8 +93,10 @@ with its group: it also opens the sealed files that Model Runner wrote. Its `for
 every format that this version can read in each store, and `session.head` (`sealed_formats`)
 and the freeze answer name those that a chat's own files need. They leave the names out when
 the files can't be read just now, and Agent Coordination then offers no move to another
-runner. `exports` and `imports` name OpenCode 2, Claude Code, Pi and Antigravity
-([recorded answer](../crates/thalamus-harness-module/test-vectors/thalamus-sealed-history-describe-v5.8/)).
+runner. `reply-section-signs/v1` among them stands for the text of imported replies: the
+runner keeps each as the source served it. A chat needs it when one of its replies has a
+section sign of its own ("§ 433 BGB"), which a runner without the name would take out. `exports` and `imports` name OpenCode 2, Claude Code, Pi and Antigravity
+([recorded answer](../crates/thalamus-harness-module/test-vectors/thalamus-sealed-history-describe-v5.10/)).
 It lists `harness_move.freeze`, `harness_move.export`,
 `harness_move.import`, `harness_move.abort`, `harness_move.package_page`,
 `harness_move.media_page`, `harness_move.release_package`, `sealed_history.leave`,
@@ -119,7 +122,8 @@ in `queued`.
 
 A send that lists `idle_start` holds the chat while it is queued. So does one whose handover
 to the harness has begun, until its outcome is known, and one that a `session.promote`
-moved into a turn. A freeze without a `move_id` waits for every queued send.
+moved into a turn. A freeze must name a move and request sealed history. If the messages
+can't be sealed, the freeze names the reason and does not keep the chat held.
 
 After a restore from a backup, the coordinator can repeat the end of a switch. It uses
 `sealed_history.leave` when the destination exists. The source can then be left even if
@@ -167,7 +171,7 @@ capabilities are `tool_routes`, `plans`, `adopt`, `structured_output`,
 `held_release`, `scope_end_wait`, `client_message_id`, `retract`, `retract_own_send`, `send_promote`,
 `interrupt`, `interrupt_reason`, `stop_all`,
 `send_ids`, `head_sender`, `head_backup`, `sender_succession`, `template_datetime`,
-`system_text_default`, `rich_ui_stamp`, `streaming`, `live_events`, `message_senders`,
+`system_text_default`, `rich_ui_stamp`, `streaming`, `live_events`, `run_cause`, `message_senders`,
 `run_tool_calls`, `finish_reason`, `max_steps`, `max_output_tokens`, `temperature`, `no_tools`,
 `turn_directives`, `user_commands`, `tag_read`, `tag_read_history`,
 `admission_reports`, `retention`, `session_retention`, `fork_answer`, `attachments`,
@@ -910,7 +914,13 @@ there is one, and otherwise places the note according to the provider's message-
   (`run.cancel`, `session.stop_all` or an interrupting send), a plan tool call that hasn't
   gone to its provider is refused on every host with "The turn was stopped before the call
   ran.", for as long as the host still ends that turn. A call that its provider already has
-  is cancelled.
+  is cancelled. If a person stopped the run (`run.cancel` with `reason: "person_stopped"`,
+  `session.stop_all`, or an interrupting message of the person's own), the provider is told
+  first: `tool.withdraw` with the same `reason` goes out for each such call, also for one
+  that waits for an approval, and the request is cut once the provider answered or after two
+  seconds. A provider can then close the question that the call left open. Any other end of a
+  run gives no reason. A provider that refuses the `reason` gets the withdrawal once more
+  without it. In a person's own OpenCode or Pi, stopping the turn counts as the person's.
 - **Datetime templates (llm-runner §9.7).** OpenCode 2, Pi and Claude Code declare
   `template_datetime` in `role.describe`. Composers send plans with these slots
   only to runners declaring the group. A slot declared as
@@ -1625,7 +1635,17 @@ the preceding held step's recorded usage.
 - **The price is known to be zero** when the catalog states rates and they come to zero
   for the recorded usage. The step costs nothing, so it goes out without a question.
 
-A question is saved before it is sent. A retry, a re-ask and a restarted module repeat
+A run on a sign-in that is paid by use can have no hold, because no limit applied when it
+started. Thalamus then asks before every main step, without `hold_id`, whether a limit applies
+by now. What the step will cost isn't known, so the question has no `est_cost_nanos` where the
+owner lists `budget-unpriced/v1`. A limit that the person set meanwhile and that is already
+reached stops that very step. An `allow` with a hold covers the step, and the later steps are
+checked on that hold. When another key can be looked for, this question has `card: "never"`. At the
+key's own limit Thalamus then places a hold for zero, which passes, and checks the step on it, so
+that the search for another key comes before any card. An owner that doesn't list it is asked for zero: it gives its hold, too,
+but the step in hand goes out even when the limit is reached.
+
+A question on a hold is saved before it is sent. A retry, a re-ask and a restarted module repeat
 it unchanged, so a question never gains or loses its estimate.
 
 A budget owner that lists `budget-run-approval/v1` can let one approval cover a whole run.
@@ -1633,7 +1653,12 @@ It gets the run in `run_id` with every question, and a side question names its o
 saved question doesn't have it.
 
 `allow` lets the step proceed. `refuse` and `pending` pause the run. A `pending` answer
-can put an approval card in the paused run's `spend_limit.card_id`. A stopped step is
+can put an approval card in the paused run's `spend_limit.card_id`. When the person
+answers no to that card, the refusal's `limit.reason` is `declined`, and the run ends with
+`spend_limit_reached` instead of waiting: raising the limit later sends nothing of it. Before
+hand-over, its message ends `not_delivered`. When no account was ever chosen for the run, no
+request of it left this computer, and its error says `nothing_ran: true`. The head repeats
+that and the limit in `last_run_error`. A stopped step is
 neither sent nor billed. When no usable answer comes, see
 [When spending can't be checked](#when-spending-cant-be-checked).
 
@@ -1649,10 +1674,11 @@ pause as follows:
   `spend_limit` and `awaits` members show the same pause.
 
 While paused, Thalamus repeats the question that stopped the step. A routing pause asks
-routing again. A budget-verdict pause asks the budget owner again. The first timed
-re-ask is due after 30 seconds. Later timed waits double, up to five minutes. A newly
-reported limit reset can make an earlier re-ask due. A new module process asks without
-waiting for the old process's timer. No answer leaves the run paused.
+routing again. A budget-verdict pause asks the budget owner again. While an approval card is open, the first re-ask is due after 3
+seconds and the waits grow slowly, up to 15 seconds. Otherwise the first one is due after 30
+seconds and later ones after a minute each. A newly reported limit reset can make an earlier
+re-ask due. A new module process asks without waiting for the old process's timer. No answer
+leaves the run paused.
 
 An allow from the budget owner, or an account chosen by routing, moves the run into the
 ordinary [restart recovery path](#runs-cut-by-a-restart). The runner resumes the stopped
@@ -1671,6 +1697,10 @@ owner answers or the hold expires. The release record survives a module restart.
 The same owner is told in `ended_run_id` that the run is over, so an approval for it ends.
 A hold that is only replaced by another says nothing of the kind, and neither does a
 paused run or a restart.
+A hold that no step was let through on, for example because its account came after the person had
+stopped the run, is given back with `nothing_sent: true` where the owner lists
+`budget-release-unused/v1`: the owner stops counting it at once. When a request may have gone
+out, the runner leaves the word out.
 
 An approval that still waits for the person when the run ends is taken back. The runner
 saves this debt with the write that ends the run, and repeats `budget.withdraw` until the
@@ -2062,6 +2092,23 @@ The hint names the credential the session is already warm on: switching accounts
 can miss the provider's prompt cache and rewrite the whole conversation. The module
 forwards it on `route.account_for` only for the run's own model and only when routing
 advertises `account_warm_credential`. Routing alone decides whether it matters.
+When routing advertises `account_first_step`, the question also says how large the run's
+next model request is (`request_input_tokens`): what the provider measured for the chat's last
+request plus the run's new messages, or the plan's text, its tools and those messages in a chat
+without an answer. A chat that changed its program, or was imported or restored, has no measured
+request here at first: then its history counts by the bytes that the next request will hold of it,
+four to a token. `expected_cache_read_tokens` says how much of it the provider still has in its
+cache, and stays out when nothing told the runner how long that lasts. `run_id` names the run.
+Routing prices the placement by them, also for a model that a running turn changes to. A
+question that is repeated keeps its numbers. Side questions carry none of the three.
+A placement that answers with `first_step_nanos` covers the run's first request, so the budget
+owner isn't asked about it again. There are two exceptions:
+- Messages have more than doubled the request since. It is checked like a later step, for the
+  added input alone, because the hold already reserves the placement's price. When the added input
+  can't be priced in time, it is asked about as of unknown price. An approval that answers a
+  repeated question keeps the size that was priced, too.
+- The request goes to another sign-in after a failed attempt, on the same hold. It is checked for
+  all its input, because the price was made for the first sign-in.
 Capabilities are learned by a background `role.describe` on the existing routing
 route, started at module startup and when a routing identity is first discovered.
 A question without a hint never waits for describe. A question with a valid hint
@@ -2710,8 +2757,8 @@ outlive the release if the host can't be reached.
 On Pi, the end of a chat depends on who made its files:
 
 - **A chat a send started.** Once it is idle, its Pi is stopped through its holder. The
-  chat stays readable for an hour after that, and longer while Astrocyte, if installed,
-  hasn't acknowledged reading the journal. Then the runner erases its records and uploads,
+  chat stays readable until Astrocyte, if installed, has acknowledged reading the journal,
+  usually within a minute. Then the runner erases its records and uploads,
   and Pi's folder for it under `<data>/pi-sessions/`: the journal and the saved fork bases.
   A module restart in between changes nothing. The next send starts a new incarnation.
 - **A listed head.** Its journal belongs to the person who listed it and stays, byte for
@@ -3154,8 +3201,8 @@ The observations below that explicitly name 2.1.318 were made on that earlier re
   back the step-key switch omits the member on writes as well as restoring the old key.
   An entry for a session received by `agent-data/v1` may also carry the new optional
   `imported_through_bytes`, the byte length of the copied journal. Billing skips lines
-  starting before that offset. A journal translated from OpenCode 2 by `harness_move`
-  does not copy model usage, so that translation needs no billing cutoff.
+  starting before that offset. A journal staged by a harness import does not copy model
+  usage, so the import needs no billing cutoff.
 - **An answer of reasoning alone.** Claude Code leaves it out of its next request and asks
   the model again (`[Your previous response had no visible output. …]`); the model's
   answer to that is the run's final message. The module leaves Claude Code's retry alone,

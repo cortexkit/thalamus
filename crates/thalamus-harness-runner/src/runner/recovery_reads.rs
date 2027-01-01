@@ -19,6 +19,14 @@ pub(super) fn recovering() -> Refusal {
     )
 }
 
+pub(super) fn is_recovering(refusal: &Refusal) -> bool {
+    refusal.code == errors::TRANSIENT
+        && refusal
+            .detail
+            .as_ref()
+            .is_some_and(|detail| detail["reason"] == "recovering")
+}
+
 pub(super) fn stored_read(method: &str) -> bool {
     matches!(
         method,
@@ -40,6 +48,69 @@ pub(super) fn command_replay(method: &str) -> bool {
 }
 
 impl Runner {
+    /// Whether `method` needs a host that runs under a holder process, which keeps it across a
+    /// restart of the module, and that the module isn't attached to yet.
+    pub(super) fn held_recovering(
+        &self,
+        binding: &Binding,
+        method: &str,
+        provider_notice: bool,
+    ) -> Result<bool, Refusal> {
+        if method == ops::ROLE_DESCRIBE {
+            return Ok(false);
+        }
+        let reference = binding.session_ref()?;
+        let session = self.session(&reference)?.map(Box::new);
+        let key = session
+            .as_ref()
+            .map(|session| session.key.as_str())
+            .unwrap_or(&reference);
+        // A session whose host isn't registered (switched off in settings) isn't
+        // held by anything; the method itself answers for the missing host.
+        let host = match session.as_deref() {
+            Some(session) => self.host_for(session).ok(),
+            None => self.hosts.get(binding.harness()),
+        };
+        let sends = method == ops::SESSION_SEND && !provider_notice;
+        Ok(host.is_some_and(|host| {
+            host.held_classification(key) != host::HeldClassification::Attached
+                && host.holder_managed(
+                    session
+                        .as_ref()
+                        .and_then(|session| session.content.as_ref()),
+                )
+                // Nothing of such a host is on its way back: the send is what starts it.
+                && !(sends && host.program_waits())
+        }))
+    }
+
+    /// Wait for the host of this chat if the module is still starting it, as it does after the
+    /// computer was restarted. Answers whether such a start is over before `deadline`.
+    pub(super) async fn host_start_over(
+        &self,
+        binding: &Binding,
+        deadline: tokio::time::Instant,
+    ) -> Result<bool, Refusal> {
+        let session = self.session(&binding.session_ref()?)?.map(Box::new);
+        let starts = || {
+            let state = self.recovery.lock().unwrap_or_else(|p| p.into_inner());
+            state.starts_host_of(binding.harness(), session.as_deref())
+        };
+        let mut waited = false;
+        loop {
+            let changed = self.recovery_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if !starts() {
+                return Ok(waited);
+            }
+            waited = true;
+            if tokio::time::timeout_at(deadline, changed).await.is_err() {
+                return Ok(false);
+            }
+        }
+    }
+
     pub async fn stored_during_recovery(
         &self,
         binding: &Binding,
