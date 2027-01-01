@@ -15,6 +15,7 @@
 //! like the rest, never trusted.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -23,7 +24,7 @@ use thalamus_harness_archive::{
 };
 
 #[cfg(test)]
-pub(super) mod tests;
+pub(in crate::runner) mod tests;
 #[cfg(test)]
 mod translated_tests;
 
@@ -50,8 +51,8 @@ const REST: u32 = 3;
 const LONGEST_REST: Duration = Duration::from_secs(10);
 /// How long the job waits before it looks again whether the chat's turn is over.
 const TURN: Duration = Duration::from_secs(2);
-/// How long the job waits for the chat's turn to end before it turns to a chat that rests. The
-/// messages that it has read but not written yet are read again when it comes back.
+/// How long the job waits for the chat's turn to end before it lets go of the chat, when another
+/// one rests or replaced files are due for deletion. The messages that it has read but not written yet are read again when it comes back.
 const PATIENCE: Duration = Duration::from_secs(10);
 /// How long the job waits after a failure that can pass, and while the key can't be read.
 const RETRY: Duration = Duration::from_secs(300);
@@ -74,6 +75,8 @@ pub struct Seals {
     /// Held while a chat is sealed and while replaced files are deleted. A part has one writer
     /// at a time, and the other would be refused.
     writing: tokio::sync::Mutex<()>,
+    /// Replaced files are due for deletion. The job lets go of a chat whose turn it waits for.
+    cleaning: AtomicBool,
 }
 
 /// How far the job is, in chats.
@@ -405,6 +408,9 @@ impl Runner {
                 return;
             }
         };
+        self.seals
+            .cleaning
+            .store(!parts.is_empty(), Ordering::Relaxed);
         for part in parts {
             let _writing = self.seals.writing.lock().await;
             // The files of a part that a move takes or brings are looked at again after it.
@@ -417,13 +423,14 @@ impl Runner {
                     .collect_part_at(&part, next)
                     .map_err(|error| error.to_string()),
                 // The job waits for the key too, and says so.
-                Err(ArchiveError::KeyUnavailable) => return,
+                Err(ArchiveError::KeyUnavailable) => break,
                 Err(error) => Err(error.to_string()),
             };
             if let Err(error) = collected {
                 tracing::warn!(target: "closed", part, %error, "the replaced files of a chat's sealed messages stay for now");
             }
         }
+        self.seals.cleaning.store(false, Ordering::Relaxed);
     }
 
     /// Why the job gave up on `reference`, for a test's failure message.
@@ -1207,8 +1214,8 @@ impl Runner {
         waiting.find(|waiting| self.active_run_id(waiting).is_none())
     }
 
-    /// Wait while the chat runs a turn, unless its change of harness waits for the job. Another
-    /// chat that rests goes first after [`PATIENCE`].
+    /// Wait while the chat runs a turn, unless its change of harness waits for the job. After
+    /// [`PATIENCE`], another chat that rests and the deletion of replaced files go first.
     async fn wait_for_turn(&self, turn: &Turn, reference: &str) -> Result<(), Stop> {
         go_on(turn)?;
         let since = tokio::time::Instant::now();
@@ -1219,7 +1226,8 @@ impl Runner {
             if self.active_run_id(reference).is_none() {
                 break;
             }
-            if since.elapsed() >= PATIENCE && self.resting_chat().is_some() {
+            let cleaning = self.seals.cleaning.load(Ordering::Relaxed);
+            if since.elapsed() >= PATIENCE && (cleaning || self.resting_chat().is_some()) {
                 return Err(Stop::Yield);
             }
             tokio::time::sleep(TURN).await;

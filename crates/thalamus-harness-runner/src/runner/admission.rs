@@ -16,6 +16,7 @@ const PROVIDER_OPS: &[&str] = &[
     ops::ROLE_DESCRIBE,
     ops::SESSION_READ,
     ops::SESSION_HISTORY,
+    ops::SESSION_OUTLINE,
     ops::SESSION_MEDIA_READ,
     ops::SESSION_HEAD,
 ];
@@ -27,6 +28,7 @@ const APP_READ_OPS: &[&str] = &[
     ops::SESSION_READ,
     ops::SESSION_PLAN_VIEW,
     ops::SESSION_HISTORY,
+    ops::SESSION_OUTLINE,
     ops::RUN_STATUS,
     ops::SESSION_SUBSCRIBE,
 ];
@@ -49,6 +51,7 @@ const READ_OPS: &[&str] = &[
     ops::SESSION_READ,
     ops::SESSION_PLAN_VIEW,
     ops::SESSION_HISTORY,
+    ops::SESSION_OUTLINE,
     ops::SESSION_MEDIA_READ,
     ops::SESSION_HEAD,
     ops::SESSION_SUBSCRIBE,
@@ -60,13 +63,14 @@ const READ_OPS: &[&str] = &[
 ];
 
 /// What the in-process app reader may call on a session it doesn't own.
-pub(crate) const APP_READER_OPS: [&str; 8] = [
+pub(crate) const APP_READER_OPS: [&str; 9] = [
     ops::SESSION_OUTPUT_REFS,
     ops::SESSION_OUTPUT_REF_READ,
     ops::ROLE_DESCRIBE,
     ops::SESSION_HEAD,
     ops::SESSION_READ,
     ops::SESSION_HISTORY,
+    ops::SESSION_OUTLINE,
     ops::RUN_STATUS,
     ops::SESSION_SUBSCRIBE,
 ];
@@ -83,6 +87,7 @@ const OPERATOR_READ_OPS: &[&str] = &[
     ops::SESSION_MEDIA_READ,
     ops::SESSION_PLAN_VIEW,
     ops::SESSION_HISTORY,
+    ops::SESSION_OUTLINE,
     ops::RUN_STATUS,
     ops::SESSION_SUBSCRIBE,
 ];
