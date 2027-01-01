@@ -1123,9 +1123,12 @@ async fn tag_base_uses_the_move_checkpoint_and_does_not_invent_skipped_numbers()
         .unwrap();
     assert_eq!(
         late.messages[0].tag_base,
-        Some(20),
-        "the older line gave a higher tag before the move"
+        Some(3),
+        "the chat went on above the checkpoint, below what the moved line counted"
     );
+    let moved = rig.runner.closed_page(&history, 1, 1, 1 << 20, None);
+    let moved = moved.await.unwrap().messages.remove(0).entry;
+    assert!(moved.numbers_unknown, "another message has the number 20");
 }
 
 #[test]

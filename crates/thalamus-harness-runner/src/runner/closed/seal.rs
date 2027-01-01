@@ -818,7 +818,7 @@ impl Runner {
         if let (Some(history), Some(sealed)) =
             (history, part.and_then(|part| part.reference.as_ref()))
         {
-            if history.unknown_prefix.is_some() && sealed.through.ordinal == border {
+            if history.unknown.is_some() && sealed.through.ordinal == border {
                 match self.positional_archive(&history, sealed).await {
                     Ok(true) => {
                         return Ok(ForMove::Behind {
@@ -856,16 +856,20 @@ impl Runner {
         history: &ClosedHistory,
         part: &SealedPart,
     ) -> Result<bool, Stop> {
-        let Some((cut, _)) = history.unknown_prefix else {
+        let Some(unknown) = history.unknown else {
+            return Ok(false);
+        };
+        let Some(from) = (unknown.from..=unknown.cut).find_map(|at| history.line.indexed(at))
+        else {
             return Ok(false);
         };
         let indexed = self
             .store
-            .read(&history.reference, |tx| tx.lowest_numbered_from(1))
+            .read(&history.reference, |tx| tx.lowest_numbered_from(from))
             .map_err(|why| Stop::Later(why.to_string()))?;
         let Some(first) = indexed
             .and_then(|(at, _)| history.line.mapped(at))
-            .filter(|&at| at <= cut && at <= part.through.ordinal)
+            .filter(|&at| unknown.holds(at) && at <= part.through.ordinal)
         else {
             return Ok(false);
         };
@@ -903,7 +907,7 @@ impl Runner {
             let carries = page.messages.first().map(|found| !found.results.is_empty());
             match carries {
                 Some(true) => start -= 1,
-                Some(false) if history.unknown_prefix.is_some_and(|(cut, _)| start <= cut) => {
+                Some(false) if history.unknown.is_some_and(|unknown| unknown.holds(start)) => {
                     return Err(Stop::Never(
                         "the cut leaves an unknown stretch in use".into(),
                     ));

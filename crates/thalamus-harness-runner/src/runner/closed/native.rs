@@ -221,11 +221,11 @@ impl<'a> Rows<'a> {
             match (lost, row) {
                 (Some(stretch), _) => Numbered::Lost(stretch.high),
                 (None, Some((number_mid, numbers))) if number_mid == mid => {
-                    match self.history.unknown_prefix {
-                        Some((cut, checkpoint))
-                            if self.purpose == Purpose::Sealed && ordinal <= cut =>
+                    match self.history.unknown {
+                        Some(unknown)
+                            if self.purpose == Purpose::Sealed && unknown.holds(ordinal) =>
                         {
-                            Numbered::Lost(checkpoint)
+                            Numbered::Lost(unknown.checkpoint)
                         }
                         _ => Numbered::Known(numbers),
                     }
