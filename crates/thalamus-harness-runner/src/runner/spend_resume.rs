@@ -610,7 +610,7 @@ impl Runner {
             Answer::Denied(pause) => self.store.write(session, |tx| {
                 if let Some(mut run) = current(tx)? {
                     super::spend_check::other_key::clear_denied_search(&mut run, &pause);
-                    if run.refuses_limit {
+                    if run.refuses_limit || super::spend_limit::declined(pause.as_ref().limit()) {
                         let pause = pause.as_ref();
                         return self.end_at_spend_limit_in(
                             tx,
@@ -736,7 +736,11 @@ impl Runner {
                             .as_ref()
                             .filter(|hold| held.is_none_or(|held| !held.same_reservation(hold)))
                         {
-                            tx.owe_budget_release(hold, asked.scope.as_ref())?;
+                            if run.is_some() {
+                                tx.owe_unused_budget_release(hold, asked.scope.as_ref())?;
+                            } else {
+                                tx.owe_budget_release(hold, asked.scope.as_ref())?;
+                            }
                         }
                         let inserted = if choice.is_held(tx.tx)? {
                             0
@@ -978,6 +982,7 @@ async fn ask_owner(
                     expires_at_ms: hold_expires_at_ms.unwrap_or_else(unknown_hold_end),
                     admission_id: question.request_id().to_owned(),
                     owner: Some(owner),
+                    first_step: None,
                 });
             Answer::Verdict(question, ordinal, placed.or(other))
         }

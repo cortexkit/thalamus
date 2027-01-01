@@ -237,6 +237,7 @@ impl Runner {
                     expires_at_ms: hold_expires_at_ms.unwrap_or_else(unknown_hold_end),
                     admission_id: admitted.admission_id.clone(),
                     owner: Some(owner),
+                    first_step: None,
                 };
                 let saved = self.store.write_past_gate(&flight.session_ref, |tx| {
                     let saved = tx.update_fork_flight(flight, |_, record| {

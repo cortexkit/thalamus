@@ -28,6 +28,7 @@ fn hold(f: &crate::runner::stand_in::Fixture, session: &str) -> String {
                 expires_at_ms: 4_000_000_000_000,
                 admission_id: "earlier-admission".into(),
                 owner: None,
+                first_step: None,
             });
             tx.put_run_state(&run.run_id, &run)
         })

@@ -1,0 +1,527 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Thalamus (Third-Party Harnesses) settings.",
+  "properties": {
+    "antigravity": {
+      "description": "How CortexKit runs chats in Antigravity.",
+      "properties": {
+        "enabled": {
+          "default": true,
+          "description": "Run Antigravity when it is installed.",
+          "title": "Run Antigravity",
+          "type": "boolean",
+          "x-ck-apply": "module_restart",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-level": "simple"
+        },
+        "fork_tools": {
+          "default": true,
+          "description": "A quick question may look things up with tools that change nothing, when the app asks for that.",
+          "title": "Tools for quick questions",
+          "type": "boolean",
+          "x-ck-apply": "module_restart",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-level": "advanced",
+          "x-ck-shown-when": {
+            "equals": true,
+            "setting": "/antigravity/enabled"
+          }
+        }
+      },
+      "title": "Antigravity",
+      "type": "object",
+      "unevaluatedProperties": false,
+      "x-ck-apply": "module_restart",
+      "x-ck-layers": [
+        "user"
+      ],
+      "x-ck-level": "simple"
+    },
+    "carry_containment": {
+      "default": true,
+      "description": "Answers in OpenCode 2 and Pi go on while Third-Party Harnesses restarts or is updated.",
+      "title": "Keep chats running during an update",
+      "type": "boolean",
+      "x-ck-apply": "module_restart",
+      "x-ck-layers": [
+        "user"
+      ],
+      "x-ck-level": "expert"
+    },
+    "claude_code": {
+      "description": "How CortexKit runs chats in Claude Code.",
+      "properties": {
+        "enabled": {
+          "default": true,
+          "description": "Run Claude Code when it is installed.",
+          "title": "Run Claude Code",
+          "type": "boolean",
+          "x-ck-apply": "module_restart",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-level": "simple"
+        },
+        "fork_tools": {
+          "default": true,
+          "description": "A quick question may look things up with tools that change nothing, when the app asks for that.",
+          "title": "Tools for quick questions",
+          "type": "boolean",
+          "x-ck-apply": "module_restart",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-level": "advanced",
+          "x-ck-shown-when": {
+            "equals": true,
+            "setting": "/claude_code/enabled"
+          }
+        }
+      },
+      "title": "Claude Code",
+      "type": "object",
+      "unevaluatedProperties": false,
+      "x-ck-apply": "module_restart",
+      "x-ck-layers": [
+        "user"
+      ],
+      "x-ck-level": "simple"
+    },
+    "opencode2": {
+      "description": "How CortexKit runs chats in OpenCode 2.",
+      "properties": {
+        "drain_max_minutes": {
+          "default": 10,
+          "description": "How long an update waits for answers that are being written. From 0 to 60; 0 restarts at once.",
+          "maximum": 60,
+          "minimum": 0,
+          "title": "Longest wait before a restart (minutes)",
+          "type": "integer",
+          "x-ck-apply": "module_restart",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-level": "advanced",
+          "x-ck-shown-when": {
+            "equals": true,
+            "setting": "/opencode2/enabled"
+          }
+        },
+        "enabled": {
+          "default": true,
+          "description": "Run OpenCode 2 when it is installed.",
+          "title": "Run OpenCode 2",
+          "type": "boolean",
+          "x-ck-apply": "module_restart",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-level": "simple"
+        },
+        "enabled_providers": {
+          "description": "Offer only the models of these providers. Without this setting, OpenCode 2 offers every provider that it can sign in to.",
+          "items": {
+            "description": "OpenCode provider ID.",
+            "pattern": "^[a-z0-9][a-z0-9-]*$",
+            "type": "string",
+            "x-ck-apply": "module_restart",
+            "x-ck-layers": [
+              "user"
+            ],
+            "x-ck-required": false
+          },
+          "title": "AI providers in OpenCode 2",
+          "type": "array",
+          "uniqueItems": true,
+          "x-ck-apply": "module_restart",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-level": "advanced",
+          "x-ck-required": false,
+          "x-ck-shown-when": {
+            "equals": true,
+            "setting": "/opencode2/enabled"
+          }
+        },
+        "env": {
+          "default": {},
+          "description": "The program starts with these variables. Where CortexKit sets the same one, CortexKit's value counts.",
+          "patternProperties": {
+            "^[A-Z][A-Z0-9_]*$": {
+              "description": "Environment variable value.",
+              "type": "string",
+              "x-ck-apply": "module_restart",
+              "x-ck-layers": [
+                "user"
+              ],
+              "x-ck-required": false
+            }
+          },
+          "title": "Environment variables",
+          "type": "object",
+          "unevaluatedProperties": false,
+          "x-ck-apply": "module_restart",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-level": "expert",
+          "x-ck-shown-when": {
+            "equals": true,
+            "setting": "/opencode2/enabled"
+          }
+        },
+        "fork_tools": {
+          "default": true,
+          "description": "A quick question may look things up with tools that change nothing, when the app asks for that.",
+          "title": "Tools for quick questions",
+          "type": "boolean",
+          "x-ck-apply": "module_restart",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-level": "advanced",
+          "x-ck-shown-when": {
+            "equals": true,
+            "setting": "/opencode2/enabled"
+          }
+        },
+        "worker_server": {
+          "default": false,
+          "description": "New workers run in an OpenCode 2 of their own, so that they don't slow down your Fonsos.",
+          "title": "Separate OpenCode 2 for workers",
+          "type": "boolean",
+          "x-ck-apply": "module_restart",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-level": "expert",
+          "x-ck-shown-when": {
+            "equals": true,
+            "setting": "/opencode2/enabled"
+          }
+        }
+      },
+      "title": "OpenCode 2",
+      "type": "object",
+      "unevaluatedProperties": false,
+      "x-ck-apply": "module_restart",
+      "x-ck-layers": [
+        "user"
+      ],
+      "x-ck-level": "simple"
+    },
+    "payer": {
+      "description": "How the use of your chat programs is counted.",
+      "properties": {
+        "declare": {
+          "default": [
+            "antigravity",
+            "claude_code",
+            "opencode",
+            "pi"
+          ],
+          "description": "Spending Tracker waits up to ten minutes to hear which account paid. Costs of other programs count at once.",
+          "items": {
+            "description": "Host whose sessions are declared.",
+            "enum": [
+              "antigravity",
+              "claude_code",
+              "opencode",
+              "pi"
+            ],
+            "type": "string",
+            "x-ck-apply": "module_restart",
+            "x-ck-layers": [
+              "user"
+            ],
+            "x-ck-required": false
+          },
+          "title": "Programs that report which account pays",
+          "type": "array",
+          "uniqueItems": true,
+          "x-ck-apply": "module_restart",
+          "x-ck-layers": [
+            "user"
+          ]
+        }
+      },
+      "title": "Counting costs",
+      "type": "object",
+      "unevaluatedProperties": false,
+      "x-ck-apply": "module_restart",
+      "x-ck-layers": [
+        "user"
+      ],
+      "x-ck-level": "expert"
+    },
+    "personal_apps": {
+      "default": {},
+      "description": "Choose how CortexKit works in your own OpenCode and Pi, by app profile on this computer.",
+      "patternProperties": {
+        "^[A-Za-z0-9_.:-]{1,128}$": {
+          "description": "Choices for one app profile.",
+          "properties": {
+            "background_extensions": {
+              "description": "Load these Pi extensions when Pi works in the background, for example one that signs you in.",
+              "items": {
+                "description": "Pi extension.",
+                "pattern": "^[^\\x00-\\x1f\\x7f]{1,1024}$",
+                "type": "string",
+                "x-ck-apply": "live",
+                "x-ck-layers": [
+                  "user"
+                ],
+                "x-ck-required": false
+              },
+              "maxItems": 64,
+              "title": "Extensions for background work",
+              "type": "array",
+              "uniqueItems": true,
+              "x-ck-apply": "live",
+              "x-ck-layers": [
+                "user"
+              ],
+              "x-ck-required": false
+            },
+            "guidance": {
+              "description": "Tell the model how to use Magic Context's tools. On when left out.",
+              "title": "Memory guidance",
+              "type": "boolean",
+              "x-ck-apply": "live",
+              "x-ck-guards": false,
+              "x-ck-layers": [
+                "user"
+              ],
+              "x-ck-required": false
+            },
+            "guidance_skip_marks": {
+              "description": "Leave the guidance out for an agent whose own text holds one of these marks.",
+              "items": {
+                "description": "Text that marks an agent.",
+                "pattern": "^[^\\x00-\\x1f\\x7f]{1,1024}$",
+                "type": "string",
+                "x-ck-apply": "live",
+                "x-ck-layers": [
+                  "user"
+                ],
+                "x-ck-required": false
+              },
+              "maxItems": 64,
+              "title": "Marks that skip the memory guidance",
+              "type": "array",
+              "uniqueItems": true,
+              "x-ck-apply": "live",
+              "x-ck-guards": false,
+              "x-ck-layers": [
+                "user"
+              ],
+              "x-ck-required": false
+            },
+            "projects": {
+              "description": "Choose something else for a single project, by its project ID.",
+              "patternProperties": {
+                "^[A-Za-z0-9_.:-]{1,128}$": {
+                  "description": "Choices for one project.",
+                  "properties": {
+                    "guidance": {
+                      "description": "Tell the model how to use Magic Context's tools. On when left out.",
+                      "title": "Memory guidance",
+                      "type": "boolean",
+                      "x-ck-apply": "live",
+                      "x-ck-guards": false,
+                      "x-ck-layers": [
+                        "user"
+                      ],
+                      "x-ck-required": false
+                    },
+                    "guidance_skip_marks": {
+                      "description": "Leave the guidance out for an agent whose own text holds one of these marks.",
+                      "items": {
+                        "description": "Text that marks an agent.",
+                        "pattern": "^[^\\x00-\\x1f\\x7f]{1,1024}$",
+                        "type": "string",
+                        "x-ck-apply": "live",
+                        "x-ck-layers": [
+                          "user"
+                        ],
+                        "x-ck-required": false
+                      },
+                      "maxItems": 64,
+                      "title": "Marks that skip the memory guidance",
+                      "type": "array",
+                      "uniqueItems": true,
+                      "x-ck-apply": "live",
+                      "x-ck-guards": false,
+                      "x-ck-layers": [
+                        "user"
+                      ],
+                      "x-ck-required": false
+                    }
+                  },
+                  "type": "object",
+                  "unevaluatedProperties": false,
+                  "x-ck-apply": "live",
+                  "x-ck-layers": [
+                    "user"
+                  ],
+                  "x-ck-required": false
+                }
+              },
+              "title": "Settings for single projects",
+              "type": "object",
+              "unevaluatedProperties": false,
+              "x-ck-apply": "live",
+              "x-ck-layers": [
+                "user"
+              ],
+              "x-ck-required": false
+            }
+          },
+          "type": "object",
+          "unevaluatedProperties": false,
+          "x-ck-apply": "live",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-required": false
+        }
+      },
+      "title": "Your own OpenCode and Pi",
+      "type": "object",
+      "unevaluatedProperties": false,
+      "x-ck-apply": "live",
+      "x-ck-layers": [
+        "user"
+      ],
+      "x-ck-level": "advanced"
+    },
+    "pi": {
+      "description": "How CortexKit runs chats in Pi.",
+      "properties": {
+        "drain_max_minutes": {
+          "default": 10,
+          "description": "How long an update waits for answers that are being written. From 0 to 60; 0 restarts at once.",
+          "maximum": 60,
+          "minimum": 0,
+          "title": "Longest wait before a restart (minutes)",
+          "type": "integer",
+          "x-ck-apply": "module_restart",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-level": "advanced",
+          "x-ck-shown-when": {
+            "equals": true,
+            "setting": "/pi/enabled"
+          }
+        },
+        "enabled": {
+          "default": true,
+          "description": "Run Pi when it is installed.",
+          "title": "Run Pi",
+          "type": "boolean",
+          "x-ck-apply": "module_restart",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-level": "simple"
+        },
+        "env": {
+          "default": {},
+          "description": "The program starts with these variables. Where CortexKit sets the same one, CortexKit's value counts.",
+          "patternProperties": {
+            "^[A-Z][A-Z0-9_]*$": {
+              "description": "Environment variable value.",
+              "type": "string",
+              "x-ck-apply": "module_restart",
+              "x-ck-layers": [
+                "user"
+              ],
+              "x-ck-required": false
+            }
+          },
+          "title": "Environment variables",
+          "type": "object",
+          "unevaluatedProperties": false,
+          "x-ck-apply": "module_restart",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-level": "expert",
+          "x-ck-shown-when": {
+            "equals": true,
+            "setting": "/pi/enabled"
+          }
+        },
+        "fork_tools": {
+          "default": true,
+          "description": "A quick question may look things up with tools that change nothing, when the app asks for that.",
+          "title": "Tools for quick questions",
+          "type": "boolean",
+          "x-ck-apply": "module_restart",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-level": "advanced",
+          "x-ck-shown-when": {
+            "equals": true,
+            "setting": "/pi/enabled"
+          }
+        },
+        "idle_stop_minutes": {
+          "default": 2,
+          "description": "A Pi that has had nothing to do for this long is stopped. It starts again with the next message. At least 1.",
+          "maximum": 4294967295,
+          "minimum": 1,
+          "title": "Stop an idle Pi after (minutes)",
+          "type": "integer",
+          "x-ck-apply": "module_restart",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-level": "advanced",
+          "x-ck-shown-when": {
+            "equals": true,
+            "setting": "/pi/enabled"
+          }
+        },
+        "sessions_max": {
+          "default": 6,
+          "description": "How many Pi chats keep a running Pi. Above this, the one idle the longest stops until its next message. At least 1.",
+          "maximum": 4294967295,
+          "minimum": 1,
+          "title": "Most Pi programs at once",
+          "type": "integer",
+          "x-ck-apply": "module_restart",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-level": "advanced",
+          "x-ck-shown-when": {
+            "equals": true,
+            "setting": "/pi/enabled"
+          }
+        }
+      },
+      "title": "Pi",
+      "type": "object",
+      "unevaluatedProperties": false,
+      "x-ck-apply": "module_restart",
+      "x-ck-layers": [
+        "user"
+      ],
+      "x-ck-level": "simple"
+    }
+  },
+  "type": "object",
+  "unevaluatedProperties": false,
+  "x-ck-apply": "live",
+  "x-ck-layers": [
+    "user"
+  ]
+}

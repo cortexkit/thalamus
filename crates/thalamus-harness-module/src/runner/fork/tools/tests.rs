@@ -1080,6 +1080,7 @@ async fn step_reports_queue_each_payer_row_once_and_keep_prior_usage_on_timeout(
         expires_at_ms: u64::MAX,
         admission_id: "question-admission".into(),
         owner: None,
+        first_step: None,
     });
     rig.runner
         .store

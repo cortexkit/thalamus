@@ -3,8 +3,8 @@ use crate::runner::run_params::ModelLimits;
 use crate::runner::{spend_check::Question, spend_holds::unknown_hold_end};
 use cortexkit_role_budget::{
     self as wire, Kind, ReleaseReply, ReleaseRequest, ReplyDecodeError, Verdict, VerdictRequest,
-    WithdrawReply, WithdrawRequest, BUDGET_RUN_APPROVAL_CAPABILITY, BUDGET_UNPRICED_CAPABILITY,
-    BUDGET_UNPRICED_EXTEND_CAPABILITY,
+    WithdrawReply, WithdrawRequest, BUDGET_RELEASE_UNUSED_CAPABILITY,
+    BUDGET_RUN_APPROVAL_CAPABILITY, BUDGET_UNPRICED_CAPABILITY, BUDGET_UNPRICED_EXTEND_CAPABILITY,
 };
 use tokio::time::Instant;
 
@@ -227,6 +227,7 @@ async fn ask_for_run(
                         .unwrap_or_else(unknown_hold_end),
                     admission_id: request.clone(),
                     owner: Some(late.owner.clone()),
+                    first_step: None,
                 };
                 let stored = tokio::task::spawn_blocking(move || {
                     runner.record_spending_key_hold(&session, &run, scope.as_ref(), &request, hold)
@@ -573,11 +574,25 @@ impl Relay {
                 expires_at_ms: hold_expires_at_ms.unwrap_or_else(unknown_hold_end),
                 admission_id: admission_id.to_owned(),
                 owner: Some(owner),
+                first_step: None,
             }),
             BudgetAnswer::Verdict(..) | BudgetAnswer::GoOn => Placement::NotKept,
             BudgetAnswer::OwnerChanged => Placement::OwnerChanged,
             BudgetAnswer::Wait | BudgetAnswer::Unsettled { .. } => Placement::NoAnswer,
         }
+    }
+
+    /// Whether the budget owner takes a question that names no amount. Not knowing it counts as no.
+    pub(crate) async fn takes_unpriced(&self, deadline: Instant) -> bool {
+        let asked = async {
+            let owner = self.provider.discover_budget().await?;
+            self.provider
+                .lists_capability(&owner, BUDGET_UNPRICED_CAPABILITY)
+                .await
+        };
+        tokio::time::timeout_at(deadline.min(Instant::now() + VERDICT_WAIT), asked)
+            .await
+            .is_ok_and(|answer| answer.unwrap_or(false))
     }
 
     /// Whether the budget owner's approvals can cover a whole run. Not knowing it costs the
@@ -589,14 +604,23 @@ impl Relay {
             .unwrap_or(false)
     }
 
+    async fn takes_unused_releases(&self, module: &str) -> bool {
+        self.provider
+            .lists_capability(module, BUDGET_RELEASE_UNUSED_CAPABILITY)
+            .await
+            .unwrap_or(false)
+    }
+
     /// `ended_run_id` names the run that this was the last hold of and that is over for good.
-    /// An approval of that run ends with it.
+    /// An approval of that run ends with it. With `nothing_sent`, no request went to a provider
+    /// under the hold; an owner that doesn't know the word would refuse the release.
     pub async fn release_budget_hold(
         &self,
         scope: Option<&SessionScope>,
         owner: &str,
         hold_id: &str,
         ended_run_id: Option<&str>,
+        nothing_sent: bool,
         remaining: Duration,
     ) -> bool {
         let reply = tokio::time::timeout(remaining.min(VERDICT_WAIT), async {
@@ -606,14 +630,11 @@ impl Relay {
                     release = release.with_ended_run_id(run_id);
                 }
             }
-            call(
-                self.provider.as_ref(),
-                scope,
-                owner,
-                wire::RELEASE,
-                serde_json::to_value(release).expect("release request serializes"),
-            )
-            .await
+            if nothing_sent && self.takes_unused_releases(owner).await {
+                release = release.with_nothing_sent();
+            }
+            let release = serde_json::to_value(release).expect("release request serializes");
+            call(self.provider.as_ref(), scope, owner, wire::RELEASE, release).await
         })
         .await;
         // `released: false` is definitive too: the owner no longer knows the hold.
@@ -816,6 +837,7 @@ mod tests {
                         LEGACY_BUDGET_OWNER,
                         "held",
                         None,
+                        true,
                         Duration::from_millis(remaining_ms)
                     )
                     .await

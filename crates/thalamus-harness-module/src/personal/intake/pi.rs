@@ -94,9 +94,9 @@ impl PiChat {
         let read = tokio::task::spawn_blocking(move || {
             read(&mut journal.lock().unwrap_or_else(|p| p.into_inner()))
         });
-        Ok(read
-            .await
-            .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))?)
+        Ok(crate::personal::finished(read.await, |why| {
+            Error::Io(std::io::Error::other(why))
+        })?)
     }
 
     /// The entries behind `after` on the branch that Pi goes on with, or `None` when that

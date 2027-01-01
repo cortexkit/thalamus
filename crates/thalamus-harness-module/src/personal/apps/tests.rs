@@ -37,6 +37,7 @@ async fn personal_scope_keeps_a_chat_with_an_open_call_after_thirty_idle_minutes
             scope: scope.route_scope(),
             plan: json!({"tool_items":[],"system_text_items":[]}),
             provider_order: &[],
+            renew: false,
         })
         .await
         .unwrap();
@@ -45,6 +46,8 @@ async fn personal_scope_keeps_a_chat_with_an_open_call_after_thirty_idle_minutes
         file: None,
         parent_file: None,
         parent: None,
+        compacts: None,
+        first: false,
     };
     apps.save_scopes(
         "pi",
@@ -151,6 +154,7 @@ async fn personal_tools_require_an_open_chat_and_refuse_tools_outside_its_plan()
             scope: scope.route_scope(),
             plan: json!({"tool_items":[],"system_text_items":[]}),
             provider_order: &[],
+            renew: false,
         })
         .await
         .unwrap();
@@ -159,6 +163,8 @@ async fn personal_tools_require_an_open_chat_and_refuse_tools_outside_its_plan()
         file: None,
         parent_file: None,
         parent: None,
+        compacts: None,
+        first: false,
     };
     apps.save_scopes(
         "pi",
