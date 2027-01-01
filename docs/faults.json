@@ -1,0 +1,102 @@
+[
+ {
+  "name": "running-chat-holds-up-the-packing",
+  "file": "crates/thalamus-harness-runner/src/runner/closed/seal.rs",
+  "from": "            if since.elapsed() >= PATIENCE && self.resting_chat().is_some() {",
+  "to": "            if since.elapsed() >= PATIENCE && self.resting_chat().is_some() && false {",
+  "tests": "closed::seal",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ]
+ },
+ {
+  "name": "resting-chat-before-a-waiting-change",
+  "file": "crates/thalamus-harness-runner/src/runner/closed/seal.rs",
+  "from": "            .filter(|_| !first_hurries)\n",
+  "to": "            .filter(|_| !first_hurries || true)\n",
+  "tests": "closed::seal",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ]
+ },
+ {
+  "name": "changed-row-on-disk-ends-the-read",
+  "file": "crates/thalamus-harness-runner/src/runner/store/entries.rs",
+  "from": "                !stored.is_some_and(|stored| self.serve(entry, stored).unwrap_or(false))",
+  "to": "                !stored.is_some_and(|stored| self.serve(entry, stored).is_ok())",
+  "tests": "store::entries",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ]
+ },
+ {
+  "name": "lent-connection-used-inside-a-snapshot",
+  "file": "crates/thalamus-harness-runner/src/runner/store/damage.rs",
+  "from": "            && LENT.with(Connection::is_autocommit)",
+  "to": "            && LENT.with(|_| true)",
+  "tests": "page_cost",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ]
+ },
+ {
+  "name": "packing-takes-a-changed-row-from-disk",
+  "file": "crates/thalamus-harness-runner/src/runner/store/entries.rs",
+  "from": "        if !unchanged {\n",
+  "to": "        if !unchanged && false {\n",
+  "tests": "store::entries",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ]
+ },
+ {
+  "name": "own-chats-open-without-being-asked",
+  "file": "crates/thalamus-harness-module/src/personal/mod.rs",
+  "from": "            if when_asked && !store::exists(&root) {",
+  "to": "            if when_asked && !store::exists(&root) && false {",
+  "tests": "personal",
+  "pkgs": [
+   "thalamus-harness-module"
+  ]
+ },
+ {
+  "name": "first-ask-does-not-open-own-chats",
+  "file": "crates/thalamus-harness-module/src/personal/mod.rs",
+  "from": "            self.2.notify_one();",
+  "to": "            let _ = &self.2;",
+  "tests": "personal",
+  "pkgs": [
+   "thalamus-harness-module"
+  ]
+ },
+ {
+  "name": "words-wake-a-control-only-reader",
+  "file": "crates/thalamus-harness-runner/src/runner/subscribe.rs",
+  "from": "|| (words && *now != seen)",
+  "to": "|| *now != seen",
+  "tests": "subscribe::lanes_tests",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ]
+ },
+ {
+  "name": "control-only-reader-gets-the-picture-of-the-words",
+  "file": "crates/thalamus-harness-runner/src/runner/subscribe.rs",
+  "from": "        let mut attach = if !words {",
+  "to": "        let mut attach = if !words && false {",
+  "tests": "subscribe::lanes_tests",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ]
+ },
+ {
+  "name": "control-only-reader-gets-words",
+  "file": "crates/thalamus-harness-runner/src/runner/subscribe.rs",
+  "from": "        let display = words.then(|| {",
+  "to": "        let display = (words || true).then(|| {",
+  "tests": "subscribe::lanes_tests",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ]
+ }
+]

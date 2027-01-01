@@ -7,7 +7,9 @@
 //! hosts only [`super::note`] a change, which never blocks.
 use super::backup;
 use super::cursor::{Cursor, Cursors, IdChanges, Position};
-use super::door::{Digest, Door, DoorError, Offsets, Transport, OFFSETS_WATCH};
+use super::door::{
+    Digest, Door, DoorError, FragmentCapability, Offsets, SpawnIdentity, Transport, OFFSETS_WATCH,
+};
 use super::frame::Kind;
 use super::records::Edits;
 use super::restore::{self, Recovery};
@@ -30,6 +32,9 @@ const OFFSET_WATCH_LIMIT: usize = 24;
 const OFFSET_BACKSTOP: Duration = Duration::from_secs(60);
 const WATCH_SLOT_LOG_INTERVAL: Duration = Duration::from_secs(60);
 const RECOVERY_READ_LIMIT: usize = 2;
+// Naming the chat is best effort; a stalled door must not hold up the writer's normal retry path.
+const FRAGMENT_BIND_BUDGET: Duration = Duration::from_secs(5);
+const FRAGMENT_BIND_BACKOFF: Duration = Duration::from_secs(60);
 
 fn retry_pause(error: &DoorError, backoff: Duration) -> Duration {
     if error.code == super::refusals::RESTORE_RECOVERY_PENDING {
@@ -143,6 +148,8 @@ struct Stream {
     watch_retry_at: Option<Instant>,
     watch_backoff: Duration,
     waiting_for_watch_slot: bool,
+    fragment_bound: Option<SpawnIdentity>,
+    fragment_retry: Option<(SpawnIdentity, Instant, Duration)>,
 }
 
 /// What the next checks of an OpenCode 2 session's records go by.
@@ -183,6 +190,8 @@ impl Stream {
             watch_retry_at: None,
             watch_backoff: Duration::ZERO,
             waiting_for_watch_slot: false,
+            fragment_bound: None,
+            fragment_retry: None,
         }
     }
 
@@ -534,6 +543,10 @@ fn task(parts: Parts) -> Result<Task, crate::Error> {
         naming: parts.naming,
         stops: parts.stops,
         streams: BTreeMap::new(),
+        #[cfg(test)]
+        header_time: None,
+        fragment_binds: tokio::task::JoinSet::new(),
+        fragment_warnings: BTreeSet::new(),
         backup_kept,
         backup_heads: BTreeSet::new(),
         backup_clock: backup::Clock::new(),
@@ -566,6 +579,18 @@ pub struct Driver {
 impl Driver {
     pub fn new(parts: Parts) -> Result<Self, crate::Error> {
         Ok(Self { task: task(parts)? })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_header_time(&mut self, time: u64) {
+        self.task.header_time = Some(time);
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn finish_fragment_bind(&mut self) {
+        if let Some(Ok(result)) = self.task.fragment_binds.join_next().await {
+            self.task.fragment_bound(result);
+        }
     }
 
     #[cfg(test)]
@@ -633,6 +658,8 @@ impl Driver {
     }
 }
 
+type BindResult = (String, String, String, SpawnIdentity, Result<(), DoorError>);
+
 struct Task {
     writer: Writer<dyn Transport>,
     cursors: Arc<Cursors>,
@@ -642,6 +669,10 @@ struct Task {
     naming: ContainerNaming,
     stops: StopSink,
     streams: BTreeMap<String, Stream>,
+    #[cfg(test)]
+    header_time: Option<u64>,
+    fragment_binds: tokio::task::JoinSet<BindResult>,
+    fragment_warnings: BTreeSet<String>,
     backup_kept: BTreeMap<String, backup::Kept>,
     backup_heads: BTreeSet<String>,
     backup_clock: backup::Clock,
@@ -673,25 +704,44 @@ struct Task {
 impl Task {
     async fn run(&mut self) {
         loop {
+            let mut fragments = self.writer.door.fragment_capability();
             let worked = self.round().await;
             if worked {
                 tokio::task::yield_now().await;
                 continue;
             }
-            let wait = self.idle_wait();
-            tokio::select! {
-                _ = self.wake.notified() => {}
-                Some(Ok((session, cursor, outcome, bytes, took))) = self.covers.join_next() => {
-                    self.covered(&session, cursor, outcome, bytes, took);
-                }
-                Some(Ok(result)) = self.checks.join_next() => self.checked(result),
-                Some(request) = async {
-                    match &mut self.cover_requests {
-                        Some(requests) => requests.recv().await,
-                        None => std::future::pending().await,
+            let next_round = Instant::now() + self.idle_wait();
+            loop {
+                tokio::select! {
+                    _ = self.wake.notified() => break,
+                    // A fragment reply or capability change must not start another backup round.
+                    _ = self.writer.door.fragment_capability_changed(&fragments) => {
+                        fragments = self.writer.door.fragment_capability();
+                        self.bind_fragments();
                     }
-                } => self.request(request),
-                _ = tokio::time::sleep(wait) => {}
+                    Some(Ok(result)) = self.fragment_binds.join_next() => {
+                        self.fragment_bound(result);
+                        self.bind_fragments();
+                    }
+                    Some(Ok((session, cursor, outcome, bytes, took))) = self.covers.join_next() => {
+                        self.covered(&session, cursor, outcome, bytes, took);
+                        break;
+                    }
+                    Some(Ok(result)) = self.checks.join_next() => {
+                        self.checked(result);
+                        break;
+                    }
+                    Some(request) = async {
+                        match &mut self.cover_requests {
+                            Some(requests) => requests.recv().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        self.request(request);
+                        break;
+                    }
+                    _ = tokio::time::sleep_until(next_round) => break,
+                }
             }
         }
     }
@@ -771,6 +821,8 @@ impl Task {
         if let Some(key) = self.next_fill(now) {
             worked |= self.pass(&key).await;
         }
+        // A caught-up stream may hold parts even if it never writes again after a restart.
+        self.bind_fragments();
         worked |= self.ended_watches();
         worked |= self.release_watches();
         self.report_backup();
@@ -1613,6 +1665,101 @@ impl Task {
         worked || (had_frames && moved) || produced.progressed
     }
 
+    fn bind_fragments(&mut self) {
+        if let Some(Ok(result)) = self.fragment_binds.try_join_next() {
+            self.fragment_bound(result);
+        }
+        if !self.fragment_binds.is_empty() {
+            return;
+        }
+        let FragmentCapability::Provided(engram) = self.writer.door.fragment_capability() else {
+            return;
+        };
+        let now = Instant::now();
+        for (key, stream) in &self.streams {
+            if self.fenced.contains(key)
+                || self.suspended_exports.contains(key)
+                || stream.fragment_bound.as_ref() == Some(&engram)
+                || stream
+                    .fragment_retry
+                    .as_ref()
+                    .is_some_and(|(run, at, _)| *run == engram && *at > now)
+            {
+                continue;
+            }
+            let Some(cursor) = &stream.cursor else {
+                continue;
+            };
+            let Ok(Some((record, first_message))) = self
+                .export_journal
+                .0
+                .with_read(|conn| crate::runner::store::fragment_binding(conn, key))
+            else {
+                continue;
+            };
+            let header = serde_json::json!({"v": 1, "harness": record.harness, "session": key});
+            let lifetime = record.incarnation();
+            let alive_since = first_message.unwrap_or_else(|| thalamus_harness_support::now().0);
+            let door = self.writer.door.clone();
+            let container = cursor.container.clone();
+            let key = key.clone();
+            self.fragment_binds.spawn(async move {
+                let call = door.fragment_bind(&engram, &container, &lifetime, header, alive_since);
+                let result = tokio::time::timeout(FRAGMENT_BIND_BUDGET, call)
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(DoorError::new("unavailable", "fragment bind timed out"))
+                    });
+                (key, container, lifetime, engram, result)
+            });
+            break;
+        }
+    }
+
+    fn fragment_bound(&mut self, (key, container, lifetime, engram, result): BindResult) {
+        if self.writer.door.fragment_capability() != FragmentCapability::Provided(engram.clone())
+            || self.fenced.contains(&key)
+            || self.suspended_exports.contains(&key)
+        {
+            return;
+        }
+        let Some(stream) = self.streams.get_mut(&key).filter(|stream| {
+            stream
+                .cursor
+                .as_ref()
+                .is_some_and(|cursor| cursor.container == container)
+        }) else {
+            return;
+        };
+        let still_current = self.export_journal.0.with_read(|conn| {
+            Ok(crate::runner::store::fragment_binding(conn, &key)?
+                .is_some_and(|(record, _)| record.incarnation() == lifetime))
+        });
+        if !matches!(still_current, Ok(true)) {
+            return;
+        }
+        match result {
+            Ok(()) => {
+                stream.fragment_bound = Some(engram);
+                stream.fragment_retry = None;
+            }
+            Err(error) => {
+                let delay = stream
+                    .fragment_retry
+                    .as_ref()
+                    .filter(|(run, _, _)| *run == engram)
+                    .map_or(FRAGMENT_BIND_BUDGET, |(_, _, last)| {
+                        (*last * 2).min(FRAGMENT_BIND_BACKOFF)
+                    });
+                stream.fragment_retry = Some((engram, Instant::now() + delay, delay));
+                if self.fragment_warnings.insert(key) {
+                    tracing::warn!(target: "agent_streams", code = super::door::fragment_error_code(&error.code),
+                        "couldn't name the chat to the backup; will try again");
+                }
+            }
+        }
+    }
+
     /// Before a server of another version writes on, say so in the stream. Answers where the
     /// note ends, and the version.
     async fn note_version(
@@ -1654,13 +1801,16 @@ impl Task {
     }
 
     fn header(&self, cursor: &Cursor) -> Out {
+        let now = crate::now().0;
+        #[cfg(test)]
+        let now = self.header_time.unwrap_or(now);
         let payload = serde_json::to_vec(&serde_json::json!({
             "format": super::frame::FRAME_VERSION,
             "harness": cursor.harness,
             "session_ref": cursor.session_ref,
             "native_session": cursor.native_session,
             "host_version": cursor.host_version,
-            "created_at_ms": crate::now().0,
+            "created_at_ms": now,
         }))
         .expect("a header encodes");
         Out {

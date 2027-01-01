@@ -247,6 +247,7 @@ impl Fixture {
             role_versions: None,
             neutral_roles: false,
             spend_keys_exhausted: false,
+            person_app: false,
         };
         let answer = runner
             .compaction_serve(
@@ -434,6 +435,7 @@ async fn personal_pi_keeps_native_tool_details_out_of_index_standing_and_compact
         role_versions: None,
         neutral_roles: false,
         spend_keys_exhausted: false,
+        person_app: false,
     };
     let request = json!({"from_ordinal":1,"limit":10});
     let history = runner.read(&binding, &request).await.unwrap();

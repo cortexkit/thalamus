@@ -800,6 +800,65 @@ async fn personal_disabled_keeps_the_directory_absent_and_accepts_confined_binds
     assert!(!root.path().join("personal").exists());
 }
 
+/// Without a word in the deployment file the store is made when an app or its installer asks
+/// for it, and is opened by every later start.
+#[test]
+fn personal_chats_open_when_an_app_first_asks_and_then_at_each_start() {
+    let root = crate::tests::module_data_dir();
+    let person = tempfile::tempdir().unwrap();
+    config(root.path(), true);
+    std::fs::write(root.path().join("config.json"), r#"{"format":2}"#).unwrap();
+    let store = root.path().join("personal/personal.db");
+    let drop = json!({"method":"personal.chat_list_drop","params":{"sessions":["own-unknown"]}});
+    let magic_context = json!({"op":"route.bind","route_channel":11,"epoch":1,
+        "principal":subc_protocol::Principal::Reserved { module_id: "magic-context".into() },
+        "target":{"kind":"management_surface","module_id":crate::MODULE_ID},
+        "identity":{"harness":"pi","session":""}});
+
+    // A runtime of its own for each start: the store is free again once the first has ended.
+    let first = runtime();
+    first.block_on(async {
+        let mut daemon = Daemon::start_with(root.path(), &[crate::personal::SCOPE_CAPABILITY]).await;
+        refusals(&mut daemon, "personal_chats_off").await;
+        daemon.ask(0, magic_context.clone()).await;
+        assert_eq!(
+            daemon.ask(11, drop.clone()).await.1["code"],
+            "personal_chats_off"
+        );
+        assert!(!store.exists());
+        let (ty, answer) = daemon
+            .ask(
+                0,
+                json!({"op":"route.bind","route_channel":12,"epoch":1,
+            "principal":subc_protocol::Principal::Direct,"confined":"no",
+            "identity":{"harness":"ck","session":"setup"},
+            "target":{"kind":"management_surface","module_id":crate::MODULE_ID}}),
+            )
+            .await;
+        assert_eq!(ty, FrameType::Response, "{answer}");
+        let (ty, answer) = daemon
+            .ask(
+                12,
+                json!({"method":"personal.ensure_profile","params":{"harness":"pi","config_dir":person.path()}}),
+            )
+            .await;
+        assert_eq!(ty, FrameType::Response, "{answer}");
+        assert!(store.exists());
+        let (ty, answer) = daemon.ask(11, drop.clone()).await;
+        assert_eq!(ty, FrameType::Response, "{answer}");
+        daemon.end().await;
+    });
+    first.shutdown_timeout(Duration::from_secs(30));
+    runtime().block_on(async {
+        let mut daemon =
+            Daemon::start_with(root.path(), &[crate::personal::SCOPE_CAPABILITY]).await;
+        daemon.ask(0, magic_context).await;
+        let (ty, answer) = daemon.ask(11, drop).await;
+        assert_eq!(ty, FrameType::Response, "{answer}");
+        daemon.end().await;
+    });
+}
+
 #[tokio::test]
 async fn personal_damaged_database_only_refuses_personal_routes_and_reports_why() {
     let root = crate::tests::module_data_dir();

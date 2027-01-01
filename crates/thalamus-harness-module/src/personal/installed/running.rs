@@ -69,8 +69,15 @@ impl Snapshot {
         Some(found)
     }
 
-    /// What OpenCode's process `pid` is, and for its background server how it is ended.
-    fn opencode(&self, pid: u32, exe: &Path, program: &Path) -> (&'static str, Option<Service>) {
+    /// What OpenCode's process `pid` is, and for its background server how it is ended. `program`
+    /// is the OpenCode that the person's shell finds, and `resolved` the file behind it.
+    fn opencode(
+        &self,
+        pid: u32,
+        exe: &Path,
+        program: &Path,
+        resolved: &Path,
+    ) -> (&'static str, Option<Service>) {
         let process = &self.processes[&pid];
         if !process.has(&["serve", "server"]) {
             return ("window", None);
@@ -78,8 +85,9 @@ impl Snapshot {
         if !process.has(&["--service"]) {
             return ("server", None);
         }
-        // An update can have removed the file that the server was started from.
-        let program = if exe.is_absolute() && exe.is_file() {
+        // The person knows the command by the name in their shell, not by the file in a package
+        // folder. An update can have removed the file that the server was started from.
+        let program = if exe != resolved && exe.is_absolute() && exe.is_file() {
             exe
         } else {
             program
@@ -166,10 +174,8 @@ impl Snapshot {
     }
 
     #[cfg(windows)]
-    pub(super) fn app(&self, app: App, program: &Path) -> Vec<Running> {
-        let selected = program
-            .canonicalize()
-            .unwrap_or_else(|_| program.to_owned());
+    pub(super) fn app(&self, app: App, found: &Path) -> Vec<Running> {
+        let selected = found.canonicalize().unwrap_or_else(|_| found.to_owned());
         self.processes
             .iter()
             .filter_map(|(&pid, process)| {
@@ -196,7 +202,7 @@ impl Snapshot {
                     return None;
                 }
                 let (kind, service) = match app {
-                    App::Opencode2 => self.opencode(pid, &exe, &selected),
+                    App::Opencode2 => self.opencode(pid, &exe, found, &selected),
                     App::Pi => ("window", None),
                 };
                 // Obtaining a running process's current directory would require reading its memory.
@@ -211,10 +217,8 @@ impl Snapshot {
     }
 
     #[cfg(unix)]
-    pub(super) fn app(&self, app: App, program: &Path) -> Vec<Running> {
-        let program = program
-            .canonicalize()
-            .unwrap_or_else(|_| program.to_owned());
+    pub(super) fn app(&self, app: App, found: &Path) -> Vec<Running> {
+        let program = found.canonicalize().unwrap_or_else(|_| found.to_owned());
         self.processes
             .iter()
             .filter_map(|(&pid, process)| {
@@ -234,7 +238,7 @@ impl Snapshot {
                     return None;
                 }
                 let (kind, service) = match app {
-                    App::Opencode2 => self.opencode(pid, &exe, &program),
+                    App::Opencode2 => self.opencode(pid, &exe, found, &program),
                     App::Pi => ("window", None),
                 };
                 Some(Running {
@@ -348,6 +352,33 @@ fn the_background_server_of_opencode_is_told_apart_and_says_how_it_ends() {
             {"pid": pids[2], "folder": null, "kind": "window"},
         ])
     );
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn the_background_server_is_ended_by_the_command_that_the_person_types() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    let (package, other, typed) = (root.join("opencode"), root.join("old"), root.join("bin"));
+    std::fs::write(&package, "").unwrap();
+    std::fs::write(&other, "").unwrap();
+    std::os::unix::fs::symlink(&package, &typed).unwrap();
+    let pid = 4_000_000_001;
+    let process = Process {
+        parent: 1,
+        command: "opencode serve --service".into(),
+    };
+    let snapshot = Snapshot {
+        data: root.join("module"),
+        processes: [(pid, process)].into(),
+        managed: BTreeSet::new(),
+        busy: BTreeMap::new(),
+    };
+    for (exe, ends) in [(&package, &typed), (&other, &other)] {
+        let (_, service) = snapshot.opencode(pid, exe, &typed, &package);
+        let service = serde_json::to_value(service).unwrap();
+        assert_eq!(service["stop"][0], serde_json::json!(ends));
+    }
 }
 
 #[cfg(all(test, windows))]

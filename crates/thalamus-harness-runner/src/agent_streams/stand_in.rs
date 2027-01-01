@@ -303,6 +303,16 @@ impl StandInDoor {
         }
     }
 
+    /// Hold the stream only through `to` (a record end), as after a repair of Engram's database.
+    pub fn fall_back(&self, container: &str, to: u64) {
+        let mut inner = self.lock();
+        let c = inner.containers.get_mut(container).expect("a stream");
+        c.bytes.truncate((to - c.floor) as usize);
+        c.records.retain(|(_, end, _)| *end <= to);
+        c.checkpoints.retain(|_, end| *end <= to);
+        c.cloud = c.cloud.min(to);
+    }
+
     /// This computer lost its copy of the container, or never had one; the cloud holds it.
     pub fn keep_only_in_cloud(&self, container: &str) {
         self.lock().cold.insert(container.into());

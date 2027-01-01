@@ -192,10 +192,11 @@ The Linux staging script defaults to OpenCode 2.5.1. It also accepts 2.6.7 and 2
    number and digests, not its body. A delivery's receipt lands when its message
    appears.
 6. **Reads.** `session.read`, `session.history` and `session.head` page through the
-   runner's index and read each body back from the server
-   (`GET /api/session/{id}/message/{mid}`), checking it against the digest taken when
-   the message arrived; bodies read lately are kept in memory for repeat reads. A body
-   that no longer matches is refused, never served in its place.
+   runner's index and read each body from OpenCode's database, checking it against the
+   digest taken when the message arrived. The server is one process that runs the turns of
+   all its chats, so it is asked only for what the database doesn't hold as it was taken
+   in. Bodies read lately are kept in memory for repeat reads. A body that no longer
+   matches is refused, never served in its place.
 
 A **fork** answers a side question against the request that was a head's newest when
 the fork was prepared, in an empty child session of the head that shares its prompt

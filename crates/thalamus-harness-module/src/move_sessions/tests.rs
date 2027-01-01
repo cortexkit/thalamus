@@ -920,6 +920,7 @@ async fn every_session_keyed_table_is_classified() {
                     | "harness_runner_journal_position"
                     | "harness_runner_restored_session"
                     | "harness_runner_stream_discard"
+                    | "harness_runner_fragment_delete"
                     | "harness_runner_stream_version"
                     | "harness_runner_head_backup"
                     | "thalamus_block_order"

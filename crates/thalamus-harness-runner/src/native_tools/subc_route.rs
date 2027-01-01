@@ -35,13 +35,15 @@ pub(super) fn providers_of(catalog: &Value, capability: &str) -> Result<Vec<Stri
         .ok_or_else(Outcome::unavailable)?;
     Ok(rows
         .iter()
-        .filter(|row| {
-            row["capabilities"]["provides"]
-                .as_array()
-                .is_some_and(|provides| provides.iter().any(|token| token == capability))
-        })
+        .filter(|row| advertises(row, capability))
         .filter_map(|row| row["module_id"].as_str().map(str::to_owned))
         .collect())
+}
+
+pub(crate) fn advertises(row: &Value, capability: &str) -> bool {
+    row["capabilities"]["provides"]
+        .as_array()
+        .is_some_and(|provides| provides.iter().any(|token| token == capability))
 }
 
 pub(super) async fn execution_modes(
@@ -50,7 +52,7 @@ pub(super) async fn execution_modes(
     Ok(declared_execution_modes(&provider.catalog().await?))
 }
 
-type CatalogSnapshot = Option<Result<Value, Outcome>>;
+pub(crate) type CatalogSnapshot = Option<Result<Value, Outcome>>;
 
 pub(super) fn kept_catalog(modules: Vec<CatalogEntry>) -> Value {
     // Newer daemons also list installed modules that aren't running; older ones omit
@@ -133,7 +135,7 @@ impl CatalogWatch {
     }
 }
 
-fn spawn_identity(row: &Value) -> Option<(&str, u64)> {
+pub(crate) fn spawn_identity(row: &Value) -> Option<(&str, u64)> {
     Some((row["incarnation"].as_str()?, row["spawn"].as_u64()?))
 }
 
@@ -154,12 +156,8 @@ impl CatalogCache {
             return None;
         };
         Some(catalog["modules"].as_array().is_some_and(|rows| {
-            rows.iter().any(|row| {
-                row["module_id"] == module_id
-                    && row["capabilities"]["provides"]
-                        .as_array()
-                        .is_some_and(|names| names.iter().any(|name| name == capability))
-            })
+            rows.iter()
+                .any(|row| row["module_id"] == module_id && advertises(row, capability))
         }))
     }
 
@@ -239,6 +237,27 @@ impl CatalogCache {
         generation: u64,
     ) -> Result<Value, Outcome> {
         timeout(Duration::from_millis(DISCOVERY_MS), async {
+            let mut watched = self.watch_generation(connection, generation).await?;
+            loop {
+                if let Some(answer) = watched.borrow().clone() {
+                    return answer;
+                }
+                watched
+                    .changed()
+                    .await
+                    .map_err(|_| Outcome::unavailable())?;
+            }
+        })
+        .await
+        .map_err(|_| Outcome::unavailable())?
+    }
+
+    pub(crate) async fn watch_generation(
+        &self,
+        connection: &Path,
+        generation: u64,
+    ) -> Result<watch::Receiver<CatalogSnapshot>, Outcome> {
+        timeout(Duration::from_millis(DISCOVERY_MS), async {
             let mut slot = self.watched.lock().await;
             if slot.as_ref().is_none_or(|watch| {
                 watch.generation != generation || watch.watched.has_changed().is_err()
@@ -277,21 +296,11 @@ impl CatalogCache {
                 });
                 *slot = Some(CatalogWatch::new(generation, watched));
             }
-            let mut watched = slot
+            Ok(slot
                 .as_ref()
                 .expect("catalog watch installed")
                 .watched
-                .clone();
-            drop(slot);
-            loop {
-                if let Some(answer) = watched.borrow().clone() {
-                    return answer;
-                }
-                watched
-                    .changed()
-                    .await
-                    .map_err(|_| Outcome::unavailable())?;
-            }
+                .clone())
         })
         .await
         .map_err(|_| Outcome::unavailable())?
