@@ -431,9 +431,14 @@ mod tests {
                 INSERT INTO session_message VALUES('user','native','user',1,
                     '{"text":"hello","time":{"created":17}}');
                 INSERT INTO session_message VALUES('reply','native','assistant',2,
-                    '{"time":{"created":18,"completed":19},"agent":"build","content":[]}');
+                    '{"time":{"created":18,"completed":19},"agent":"build",
+                      "model":{"id":"one","providerID":"maker"},"content":[]}');
                 INSERT INTO session_part VALUES('native','reply',0,'text',
-                    '{"type":"text","text":"split"}');"#,
+                    '{"type":"text","text":"split"}');
+                INSERT INTO session_message VALUES('no model','native','assistant',3,
+                    '{"time":{"created":20,"completed":21},"agent":"build","content":[]}');
+                INSERT INTO session_message VALUES('of a later version','native','later',4,
+                    '{"time":{"created":22}}');"#,
             )
             .unwrap();
         let reader = Opencode2 {
@@ -450,6 +455,10 @@ mod tests {
         let (_directory, reader) = with_a_split_reply();
         let found = reader.on_disk(&["user", "reply", "elsewhere"]);
         assert_eq!(found.len(), 2, "{found:?}");
+        // Two messages that this build can't read are left to the server, and only they are.
+        let all = ["user", "no model", "of a later version", "reply"];
+        assert_eq!(reader.on_disk(&all), found);
+        assert_eq!(reader.on_disk(&["user", "reply"]), found);
         assert_eq!(found["user"]["text"], "hello");
         assert_eq!(
             found["reply"]["content"],

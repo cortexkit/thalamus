@@ -39,6 +39,11 @@ impl Error {
             detail: detail.into(),
         }
     }
+
+    /// Whether one message has a shape that this build can't read, and the others can still be.
+    pub fn concerns_one_message(&self) -> bool {
+        self.code.starts_with("opencode_row_")
+    }
 }
 
 impl std::fmt::Display for Error {

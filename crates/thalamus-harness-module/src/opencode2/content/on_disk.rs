@@ -1,6 +1,6 @@
 //! The messages of a server's chats, read from its database. The server is one process that runs
 //! the turns of all its chats, so a page asked of it waits for them.
-use crate::runner::person_store::{Error, OpenCodeStore, PAGE_SIZE};
+use crate::runner::person_store::{Error, OpenCodeChat, OpenCodeStore, RawMessage, PAGE_SIZE};
 use serde_json::Value;
 use std::{
     collections::HashMap,
@@ -35,8 +35,8 @@ fn database(server: &str) -> Arc<Database> {
         .clone()
 }
 
-/// What the database of `server` holds of `mids`. A message that isn't there, or whose picture
-/// can't be read, is left out.
+/// What the database of `server` holds of `mids`. A message that isn't there, that has a shape
+/// this build can't read, or whose picture can't be read, is left out.
 pub(super) fn messages(server: &str, session: &str, mids: &[&str]) -> HashMap<String, Value> {
     let database = database(server);
     let failed = || database.failed.lock().unwrap_or_else(|p| p.into_inner());
@@ -76,6 +76,10 @@ fn read(
     let mut found = HashMap::with_capacity(mids.len());
     for mids in mids.chunks(PAGE_SIZE) {
         let rows = match chat.raw_messages(mids) {
+            Err(error) if error.concerns_one_message() => one_by_one(&chat, mids),
+            rows => rows,
+        };
+        let rows = match rows {
             Ok(rows) => rows,
             Err(error) => {
                 // A restored or replaced database has another file.
@@ -94,4 +98,18 @@ fn read(
         }
     }
     Ok(found)
+}
+
+/// Those of `mids` that can be read. An imported chat or a newer OpenCode can have a message of
+/// another shape, and it must not keep the others on its page from being read.
+fn one_by_one(chat: &OpenCodeChat, mids: &[&str]) -> Result<Vec<RawMessage>, Error> {
+    let mut rows = Vec::with_capacity(mids.len());
+    for mid in mids {
+        match chat.raw_messages(&[mid]) {
+            Ok(found) => rows.extend(found),
+            Err(error) if error.concerns_one_message() => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(rows)
 }
