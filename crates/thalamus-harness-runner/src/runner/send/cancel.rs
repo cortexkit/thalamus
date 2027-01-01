@@ -268,9 +268,10 @@ impl Runner {
     }
 
     /// Whether `run`, still `pending`, has its prompt in its host's hands: its send was
-    /// handed to the host (`HandedToHost`), or handed with its outcome not yet known and
-    /// not yet settled. `run.status` reads such a run as `active`, and `run.cancel` stops
-    /// it as it does a started run. A send still queued, not handed to the host, is
+    /// handed to the host (`HandedToHost`), handed with its outcome not yet known and
+    /// not yet settled, or landed. A host lands a prompt when it stores it, and the run
+    /// becomes `active` only at the pass that follows. `run.status` reads such a run as
+    /// `active`, and `run.cancel` stops it as it does a started run. A send still queued, not handed to the host, is
     /// withdrawn with `session.retract` instead.
     pub(in crate::runner) fn pending_run_handed_over(
         &self,
@@ -288,7 +289,7 @@ impl Runner {
             return Ok(false);
         };
         Ok(match receipt.state {
-            ReceiptState::HandedToHost => true,
+            ReceiptState::HandedToHost | ReceiptState::Landed { .. } => true,
             ReceiptState::OutcomeUnknown => send.delivered.is_none(),
             _ => false,
         })
