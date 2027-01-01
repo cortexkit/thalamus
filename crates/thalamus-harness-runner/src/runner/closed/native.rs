@@ -384,7 +384,7 @@ impl<'a> Rows<'a> {
                             .map_err(|why| refuse(&why))?,
                     ),
                 };
-                sessions.full_read_entry(reference, &entry, self.history.model.as_ref(), speaks_for)
+                sessions.whole_entry(&entry, self.history.model.as_ref(), speaks_for)
             }
             None => entry,
         };

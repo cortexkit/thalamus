@@ -1431,3 +1431,63 @@ async fn an_empty_answer_among_others_has_its_place_in_the_sealed_file() {
     let part = samples::seal(data.path(), ANTIGRAVITY, &messages).await;
     assert_eq!(part.through.ordinal, 6);
 }
+
+/// The provider's connection broke while a reply was writing a call, so OpenCode leaves the call
+/// out of every later request. The chat is sealed after a start, before its first step told what
+/// the compaction provider can read.
+#[tokio::test]
+async fn a_reply_that_broke_off_is_sealed_whole_before_the_provider_is_set_up() {
+    let broke = json!({"type":"provider.transport","message":"broke off"});
+    let rows = vec![
+        json!({"id":mid(0),"type":"user","time":{"created":1},"text":"sample"}),
+        json!({"id":mid(1),"type":"assistant","time":{"created":2,"completed":3},
+            "finish":"error","error":broke,"content":[
+                {"type":"text","text":"I start with"},
+                {"type":"tool","id":"call_broken","name":"patch","executed":false,
+                    "time":{"created":2,"completed":3},
+                    "state":{"status":"error","input":{},"error":broke}}]}),
+        json!({"id":mid(2),"type":"user","time":{"created":4},"text":"sample"}),
+    ];
+    let chat = Chat::new(OPENCODE2, rows).await;
+    let mut entries = chat.entries().await;
+    entries[1]
+        .parts
+        .iter_mut()
+        .for_each(|part| part.omitted = true);
+    let whole = entries[1].parts.clone();
+    let lineage = chat
+        .runner
+        .session(&chat.reference)
+        .unwrap()
+        .unwrap()
+        .lineage;
+    chat.runner
+        .store
+        .write(&chat.reference, |tx| {
+            crate::neutral::store::seed_omitted_parts(tx.tx, &chat.reference, &entries)?;
+            // A part that is left out takes no number.
+            let numbers = [
+                (mid(0), Some((1, 1))),
+                (mid(1), None),
+                (mid(2), Some((2, 2))),
+            ];
+            tx.seed_message_numbers(&lineage, &numbers, true)
+        })
+        .unwrap();
+    assert!(
+        chat.entries().await[1].parts.is_empty(),
+        "nothing is declared"
+    );
+
+    let history = chat.runner.closed_history(&chat.reference).await.unwrap();
+    let page = chat.runner.closed_page(&history, 1, 3, 1 << 20, None);
+    let messages = page.await.unwrap().messages;
+    let parts = messages[1].entry.parts.iter();
+    let parts: Vec<_> = parts.map(|part| (&part.digest, part.omitted)).collect();
+    let whole: Vec<_> = whole.iter().map(|part| (&part.digest, true)).collect();
+    assert_eq!(parts, whole);
+    // Writing reads each message back and compares it.
+    let data = tempfile::tempdir().unwrap();
+    let part = samples::seal(data.path(), OPENCODE2, &messages).await;
+    assert_eq!(part.through.ordinal, 3);
+}
