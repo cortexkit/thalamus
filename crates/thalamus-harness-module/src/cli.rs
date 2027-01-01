@@ -318,25 +318,10 @@ pub const COMMANDS: &[HelpCommand] = &[
     },
     HelpCommand {
         name: crate::harness_move_command::SUBCOMMAND,
-        summary: "Translate, abort or reset a harness move via the running module (prints JSON reply).",
+        summary: "Abort a harness move or reset its destination (prints JSON reply).",
         synopsis: &["harness-move <subcommand> [options]"],
         options: &[],
         subcommands: &[
-            HelpSubcommand {
-                name: "translate",
-                summary: "Move a session to another harness via the module.",
-                synopsis: "harness-move translate --subc <connection-file> --session-ref <ref> --to claude-code|opencode2 --model <[provider/]id> [--session-name <name>] [--through-mid <mid>] [--dry-run]",
-                options: &[
-                    HelpOption { spec: "--subc <connection-file>", description: "The daemon connection file." },
-                    HelpOption { spec: "--session-ref <ref>", description: "The session reference to move." },
-                    HelpOption { spec: "--to claude-code|opencode2", description: "The harness to move to." },
-                    HelpOption { spec: "--model <[provider/]id>", description: "The model for the moved session." },
-                    HelpOption { spec: "--session-name <name>", description: "The new session's route name for --to claude-code; refused for opencode2, which names its own." },
-                    HelpOption { spec: "--through-mid <mid>", description: "The wrap-up message id (required unless --dry-run)." },
-                    HelpOption { spec: "--dry-run", description: "Validate without moving." },
-                    HELP_FLAG,
-                ],
-            },
             HelpSubcommand {
                 name: "abort",
                 summary: "Abort a harness move.",
@@ -1052,6 +1037,8 @@ mod tests {
                     ("thalamus_late_dispatch_epoch", 1_u32),
                     ("thalamus_card_withdrawal", 1_u32),
                     ("thalamus_head_backup", 1_u32),
+                    ("thalamus_budget_release_unused", 1_u32),
+                    ("thalamus_own_signs", 1_u32),
                     ("thalamus_call_recovery", 1_u32),
                     ("thalamus_idle_checks", 1_u32),
                     ("thalamus_closed_parts", 1_u32),

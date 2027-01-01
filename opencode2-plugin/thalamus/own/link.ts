@@ -57,6 +57,12 @@ const APP_REFUSED: Readonly<Record<string, number>> = Object.freeze({
 });
 // A chat that belongs to a Fonso and was opened in an ordinary window.
 const CHAT_REFUSED = "personal_chat_managed";
+// Whether the module said no for longer than anybody waits, so that asking again soon changes
+// nothing.
+export const refusedHere = (error: unknown) => {
+  const code = codeOf(error);
+  return code === CHAT_REFUSED || (code !== undefined && code !== UNCLEAR && Object.hasOwn(APP_REFUSED, code));
+};
 
 // Pauses between the attempts to come back. CortexKit's own update takes a few seconds.
 const BACK_FIRST_MS = 2_000;
@@ -95,6 +101,9 @@ export function createLink({ dial, asked, attach, chat, say = () => {}, now = ()
   const said = new Set<string>();
   // The chats that this window uses, the last one at the end.
   const used = new Set<string>();
+  // The chats that this process has opened. At the first opening the module asks every part of
+  // CortexKit again for the chat's tools and texts, because this process takes them up anew.
+  const known = new Set<string>();
   let stopped = false, unclear = false, returning = false;
 
   function tellPerson(error: Error) {
@@ -130,8 +139,13 @@ export function createLink({ dial, asked, attach, chat, say = () => {}, now = ()
         if (stopped) return;
         try {
           const current = await ready();
-          for (const session of [...used].slice(-BACK_CHATS)) await introduce(current, session).catch(() => {});
-          if (current.route.live) return;
+          let missed = false;
+          for (const session of [...used].slice(-BACK_CHATS)) {
+            await introduce(current, session).catch((error) => { missed ||= !refusedHere(error); });
+          }
+          // A chat can be refused while CortexKit still starts. One that is refused every time
+          // isn't asked about for as long as the window is open.
+          if (current.route.live && (!missed || wait === BACK_LAST_MS)) return;
         } catch (error) {
           if (APP_REFUSED[codeOf(error)!] === Infinity) return;
         }
@@ -176,7 +190,8 @@ export function createLink({ dial, asked, attach, chat, say = () => {}, now = ()
   function introduce(current: Line, session: string): Promise<unknown> {
     let opened = current.chats.get(session);
     if (opened === undefined) {
-      opened = (async () => current.route.request("personal.open", { session_id: session, ...(await chat(session) as object) }, INTRODUCE_MS))().catch((error) => {
+      opened = (async () => current.route.request("personal.open", { session_id: session, ...(await chat(session) as object), ...(known.has(session) ? {} : { first: true }) }, INTRODUCE_MS))()
+        .then((answer) => { known.add(session); return answer; }).catch((error) => {
         current.chats.delete(session);
         const marked = before(error);
         if (codeOf(marked) === CHAT_REFUSED) {
@@ -212,7 +227,8 @@ export function createLink({ dial, asked, attach, chat, say = () => {}, now = ()
       try {
         return await current.route.request(method, params, Math.max(1, until - now()));
       } catch (error) {
-        if (coded(error).unsent !== true || again) throw error;
+        if (coded(error).unsent !== true) throw current.route.live ? error : Object.assign(error as Error, { cut: true });
+        if (again) throw error;
       }
     }
   }

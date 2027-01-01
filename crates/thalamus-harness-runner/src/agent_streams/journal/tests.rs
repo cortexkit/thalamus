@@ -1180,12 +1180,7 @@ mod moves {
         drop(db);
         from.driver().settle().await;
         let reference = crate::move_sessions::session_ref(crate::MODULE_ID, ANTIGRAVITY, "head");
-        let mut source = Connection::open_in_memory().unwrap();
-        for (_, chain) in crate::store_schema::CHAINS {
-            for migration in chain {
-                source.execute_batch(migration.statements).unwrap();
-            }
-        }
+        let mut source = crate::store_schema::in_memory(|_| true);
         let tx = source.transaction().unwrap();
         let session = json!({"harness":ANTIGRAVITY,"session":"head","lineage":"line",
             "lineage_no":1,"last_activity":100,"excluded_message_ids":["left behind"]});

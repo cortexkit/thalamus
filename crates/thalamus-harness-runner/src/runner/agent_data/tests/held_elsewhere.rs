@@ -103,7 +103,6 @@ async fn assert_answers_nothing(f: &Fixture, detail: &Value) {
     for method in [
         harness_move::FREEZE,
         harness_move::ABORT,
-        harness_move::TRANSLATE,
         harness_move::LIST_PAGE,
         harness_move::INSTALL_VIEW,
     ] {

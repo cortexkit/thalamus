@@ -1,27 +1,15 @@
-//! The facts of calls that a change of harness brought along with the whole chat, leaving no older
-//! messages behind in sealed files ([`KeptCall`]): taken here from the session that leaves, as it
-//! serves them, and served here by the session that goes on.
+//! Serve facts kept for calls brought along by a switch, from active messages or legacy
+//! display records.
 
-use super::{display_tool_times, Beside, ReadOptions, RunAttribution, SessionRecord};
+use super::Beside;
 use crate::runner::store::{
-    entries::Entry as Indexed,
-    kept_calls::{KeptCall, KeptCalls, Shown},
+    kept_calls::{KeptCall, KeptCalls},
     Tx,
 };
-use crate::runner::{Refusal, Runner};
 use cortexkit_role_llm_runner::display::DisplayRow;
-use cortexkit_role_llm_runner::history::HistoryEntry;
 use cortexkit_role_llm_runner::output_refs::Target;
 use cortexkit_role_llm_runner::read::ToolCallAttribution;
 use serde_json::Value;
-
-/// Name the runner that gave a call its key. A session leaves this runner's own name out, but in
-/// the next session the call is one that came from elsewhere.
-fn name_carrier(key: Option<&String>, carrier: &mut Option<String>) {
-    if key.is_some() {
-        carrier.get_or_insert_with(|| crate::MODULE_ID.to_owned());
-    }
-}
 
 /// Serve `calls`, the attribution of message `mid`, as the session they came from did.
 pub(in crate::runner) fn attribute(
@@ -122,79 +110,5 @@ impl Beside {
             }
         }
         self.tool_times.append(&mut own);
-    }
-}
-
-impl Runner {
-    /// The calls of `message`, the served body of `entry`, with every fact that this session
-    /// serves for them. They keep their place in the message.
-    pub(in crate::runner) fn served_calls(
-        &self,
-        reference: &str,
-        session: &SessionRecord,
-        entry: &Indexed,
-        message: &Value,
-    ) -> Result<Vec<KeptCall>, Refusal> {
-        let mid = entry.mid.as_str();
-        let calls = self.store.snapshot(reference, |tx| {
-            let keys = super::super::call_identity::CallKeys::of(session);
-            super::super::call_identity::attribution_for_entry(tx, &keys, message, mid)
-        })?;
-        if calls.is_empty() {
-            return Ok(Vec::new());
-        }
-        // Only a model's reply makes calls.
-        let role = "assistant";
-        let options = ReadOptions {
-            display_facts: true,
-            ..ReadOptions::default()
-        };
-        let run = entry.run_id.as_deref();
-        let beside = self.beside(
-            reference,
-            session,
-            entry.ordinal,
-            mid,
-            role,
-            message,
-            run,
-            options,
-        )?;
-        let mut times = display_tool_times(beside.tool_times, &beside.cut_calls);
-        let profile = crate::runner::store::entry_codec::for_session(session)
-            .map_err(|_| Refusal::transient("this session's harness has no history projection"))?
-            .profile();
-        let mut shown = HistoryEntry::new(entry.ordinal, mid, entry.written_at, message.clone());
-        shown.run = run.map(|run| RunAttribution {
-            run_id: run.to_owned(),
-            episode: "1".into(),
-            is_final: false,
-        });
-        let mut row = self.display_row(reference, session, profile, role, &shown, None)?;
-        let mut parts: Vec<_> = row.tool_calls_mut().collect();
-        let kept = calls.into_iter().map(|mut call| {
-            let id = call.tool_call_id.clone();
-            let time = times.iter().position(|time| time.time.tool_call_id == id);
-            let (mut time, reason) = match time.map(|at| times.remove(at)) {
-                Some(time) => (Some(time.time), time.reason),
-                None => (None, None),
-            };
-            let part = parts.iter().position(|part| part.tool_call_id == id);
-            let shown = part.map(|at| Shown::of_part(parts.remove(at)));
-            let of_time = time.as_ref().map(Shown::of_time).unwrap_or_default();
-            name_carrier(call.call_key.as_ref(), &mut call.call_carrier);
-            if let Some(time) = &mut time {
-                name_carrier(time.call_key.as_ref(), &mut time.call_carrier);
-                // The next harness can store the tool under another name.
-                time.name = None;
-            }
-            KeptCall {
-                call,
-                time,
-                reason,
-                shown: shown.filter(|shown| *shown != of_time),
-            }
-        });
-        Ok(kept.collect())
     }
 }

@@ -307,6 +307,7 @@ async fn personal_opening_stores_nothing_once_its_window_closed_or_its_chat_chan
         },
         plan: json!({"tool_items":[],"system_text_items":[]}),
         provider_order: &[],
+        renew: false,
     };
     let stored = || {
         let record = runner.session(&reference).unwrap()?;

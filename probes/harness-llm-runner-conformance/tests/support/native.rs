@@ -1366,15 +1366,23 @@ mod provider_notice_tests {
         );
         let uuid = "89402a41-774d-40d0-886c-919e942302ae";
         let user = |uuid, content| json!({"type":"user", "uuid":uuid, "message":{"role":"user", "content":content}});
-        write_rows(
-            &root.path().join("data/cortexkit/thalamus-harness/claude-code/sessions/cc/config/projects/project/cc.jsonl"),
-            &[
-                user("another-input", json!("An unrelated Claude Code prompt.")),
-                user(uuid, json!([{"type":"text", "text":TEXT}, {"type":"image"}])),
-                json!({"type":"assistant", "uuid":uuid, "message":{"role":"assistant", "content":"not a user prompt"}}),
-            ],
-        );
-        assert_notices(root.path(), Host::ClaudeCode).await;
+        let content = json!([{"type":"text", "text":TEXT}, {"type":"image"}]);
+        for notice in [
+            user(uuid, content.clone()),
+            // One that joined a running turn.
+            json!({"type":"attachment", "uuid":"its-own", "attachment":
+                {"type":"queued_command", "source_uuid":uuid, "prompt":content}}),
+        ] {
+            write_rows(
+                &root.path().join("data/cortexkit/thalamus-harness/claude-code/sessions/cc/config/projects/project/cc.jsonl"),
+                &[
+                    user("another-input", json!("An unrelated Claude Code prompt.")),
+                    notice,
+                    json!({"type":"assistant", "uuid":uuid, "message":{"role":"assistant", "content":"not a user prompt"}}),
+                ],
+            );
+            assert_notices(root.path(), Host::ClaudeCode).await;
+        }
     }
 
     #[tokio::test]

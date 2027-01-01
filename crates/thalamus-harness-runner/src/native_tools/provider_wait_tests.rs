@@ -447,7 +447,7 @@ async fn a_stop_ends_the_wait_at_once() {
     let call = rig.start("key");
     tokio::time::sleep(Duration::from_millis(3_500)).await;
     let stopped = Instant::now();
-    rig.lane.cancel("key").await;
+    rig.lane.cancel("key", Stop::Other).await;
     assert_eq!(call.await.unwrap(), json!({"outcome":"cancelled"}));
     assert_eq!(stopped.elapsed(), Duration::ZERO);
     let attempts = rig.provider.attempts();

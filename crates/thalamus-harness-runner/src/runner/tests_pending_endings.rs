@@ -117,6 +117,52 @@ async fn run_cancel_stops_a_pending_run_handed_to_the_hosts_inbox() {
     assert!(stored_run(&f, &run).cancel_requested);
 }
 
+/// The host has stored the prompt and begun its turn, and the runner's pass that makes the run
+/// `active` comes only now. A person who stops the run in between stops it.
+#[tokio::test]
+async fn run_cancel_stops_a_pending_run_whose_prompt_just_landed() {
+    use std::sync::atomic::Ordering;
+    use thalamus_harness::{
+        contract::{LandedVia, MessageId},
+        ledger::{LandedEvidence, ReceiptState, Timestamp},
+    };
+    let f = fixture();
+    let reference = owner().session_ref().unwrap();
+    *f.host.inbox_next_start.lock().unwrap() = true;
+    let reply = f
+        .call(&owner(), "session.send", send("hello there", "landed"))
+        .await
+        .unwrap();
+    let run = reply["run_id"].as_str().unwrap().to_owned();
+    f.handover_finished(&reference).await;
+    let stored: SendRecord = f
+        .runner
+        .store
+        .read(&reference, |tx| tx.send(&stored_run(&f, &run).send_id))
+        .unwrap()
+        .unwrap();
+    let id = DeliveryId(stored.delivery_id);
+    {
+        let mut ledger = f.ledger.lock().unwrap();
+        let message_id = MessageId("the-stored-prompt".into());
+        let landed = ReceiptState::Landed {
+            via: LandedVia::Native,
+            evidence: LandedEvidence::HostHistory { message_id },
+        };
+        let now = Timestamp(f.clock.load(Ordering::SeqCst));
+        ledger.transition(&id, landed, now).unwrap();
+    }
+    assert_eq!(stored_run(&f, &run).state, "pending");
+    let interrupts = f.host.session(|s| s.interrupts);
+    let answer = f
+        .call(&owner(), "run.cancel", json!({"run_id": run}))
+        .await
+        .unwrap();
+    assert_eq!(answer, "ack");
+    assert_eq!(f.host.session(|s| s.interrupts), interrupts + 1);
+    assert!(stored_run(&f, &run).cancel_requested);
+}
+
 /// A pending run whose send is not yet handed to the host (its hand-over is still on the
 /// way) is not cancelled: nothing of it is in the host's hands, and `session.retract`
 /// withdraws such a send.
