@@ -161,6 +161,16 @@ async fn turn_end_stamp_older_replies_never_borrow_todays_plan() {
 /// the run was stamped at its start. The run's replies are written under the new plan.
 #[tokio::test]
 async fn a_change_taken_with_a_runs_first_request_stamps_that_runs_replies() {
+    takes_a_change_with_the_first_request(false).await;
+}
+
+/// OpenCode 2 reports the change from that very request, whose mark is kept by then.
+#[tokio::test]
+async fn a_change_reported_by_a_runs_first_request_stamps_that_runs_replies() {
+    takes_a_change_with_the_first_request(true).await;
+}
+
+async fn takes_a_change_with_the_first_request(marked: bool) {
     let mut f = fixture();
     f.runner.set_turn_end_stamps(true);
     f.host
@@ -201,6 +211,17 @@ async fn a_change_taken_with_a_runs_first_request_stamps_that_runs_replies() {
     f.observe(&reference).await;
     let offered = f.runner.run_start_surface(&reference).await.unwrap();
     assert_eq!(offered["generation"], 1, "{offered}");
+    if marked {
+        let mut session = f.runner.session(&reference).unwrap().unwrap();
+        session.change.last_request = Some(plan_notes::RequestMark {
+            run_id: f.runner.active_run_id(&reference),
+            ..Default::default()
+        });
+        f.runner
+            .store
+            .write(&reference, |tx| tx.put_session(&session, 1_000_000))
+            .unwrap();
+    }
     f.runner
         .confirm_surface(&reference, 1, true, "")
         .await

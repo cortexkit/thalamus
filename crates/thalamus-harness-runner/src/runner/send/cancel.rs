@@ -181,6 +181,7 @@ impl Runner {
         let Some(mut run) = run else {
             return Ok(json!("not_active"));
         };
+        run.stopped_by_person |= request.is_person_stop();
         if run.is_spend_paused() {
             self.store
                 .write(&session_ref, |tx| self.cancel_spend_pause_in(tx, &mut run))?;
@@ -203,6 +204,7 @@ impl Runner {
             let Some(mut current) = tx.run::<RunRecord>(&run.run_id)? else {
                 return Ok(false);
             };
+            current.stopped_by_person |= run.stopped_by_person;
             if self.cancel_spend_pause_in(tx, &mut current)? {
                 return Ok(true);
             }
@@ -266,9 +268,10 @@ impl Runner {
     }
 
     /// Whether `run`, still `pending`, has its prompt in its host's hands: its send was
-    /// handed to the host (`HandedToHost`), or handed with its outcome not yet known and
-    /// not yet settled. `run.status` reads such a run as `active`, and `run.cancel` stops
-    /// it as it does a started run. A send still queued, not handed to the host, is
+    /// handed to the host (`HandedToHost`), handed with its outcome not yet known and
+    /// not yet settled, or landed. A host lands a prompt when it stores it, and the run
+    /// becomes `active` only at the pass that follows. `run.status` reads such a run as
+    /// `active`, and `run.cancel` stops it as it does a started run. A send still queued, not handed to the host, is
     /// withdrawn with `session.retract` instead.
     pub(in crate::runner) fn pending_run_handed_over(
         &self,
@@ -286,12 +289,69 @@ impl Runner {
             return Ok(false);
         };
         Ok(match receipt.state {
-            ReceiptState::HandedToHost => true,
+            ReceiptState::HandedToHost | ReceiptState::Landed { .. } => true,
             ReceiptState::OutcomeUnknown => send.delivered.is_none(),
             _ => false,
         })
     }
 }
+
+impl Runner {
+    /// Whether a person stopped the run that the session's host was last given. The tools that
+    /// its host now cancels hear of that.
+    ///
+    /// `call_key` names one call. A host can send its cancel late, when another run has begun,
+    /// so the run that made the call counts as soon as the call's message is known.
+    pub(crate) fn is_stopped_by_person(
+        &self,
+        session_ref: &str,
+        call_key: Option<&str>,
+    ) -> Result<bool, Error> {
+        #[derive(serde::Deserialize)]
+        struct Stopped {
+            state: String,
+            #[serde(default)]
+            cancel_requested: bool,
+            #[serde(default)]
+            stopped_by_person: bool,
+        }
+        self.store.snapshot(session_ref, |tx| {
+            let Some((Some(lineage), _)) = tx
+                .session_projection::<(Option<String>, serde::de::IgnoredAny)>(&[
+                    "$.lineage",
+                    "$.harness",
+                ])?
+            else {
+                return Ok(false);
+            };
+            let message = call_key
+                .and_then(|key| key.rsplit_once('/'))
+                .map(|(mid, _)| mid);
+            if let Some(run) = message
+                .map(|mid| tx.run_of_call_message(mid))
+                .transpose()?
+                .flatten()
+            {
+                if let Some(run) = tx.run_summary::<Stopped>(&run)? {
+                    return Ok(run.stopped_by_person);
+                }
+            }
+            let mut before = None;
+            while let Some((seq, run)) = tx.newest_run_summary::<Stopped>(&lineage, before)? {
+                // A run that only waits for its turn has no calls.
+                if run.state != "pending" || run.cancel_requested {
+                    return Ok(run.stopped_by_person);
+                }
+                before = Some(seq);
+            }
+            Ok(false)
+        })
+    }
+}
+
+#[cfg(test)]
+#[path = "cancel_tests.rs"]
+mod tests;
 
 /// Whether `run` started and hasn't ended, a run that waits included.
 fn under_way(run: &RunRecord) -> bool {

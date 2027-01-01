@@ -79,6 +79,7 @@ pub(super) fn session_ref_for_host(name: &str, host: Host) -> Result<String, Har
         role_versions: None,
         neutral_roles: false,
         spend_keys_exhausted: false,
+        person_app: false,
     };
     binding.session_ref().map_err(|r| error(r.message))
 }
@@ -105,6 +106,7 @@ pub fn session_rows(root: &Path, name: &str) -> Result<Vec<u8>, HarnessError> {
         role_versions: None,
         neutral_roles: false,
         spend_keys_exhausted: false,
+        person_app: false,
     };
     let reference = binding.session_ref().map_err(|r| error(r.message))?;
     let path = root.join("data/cortexkit/thalamus-harness/store.db");
@@ -296,6 +298,7 @@ pub fn import_call(
         role_versions: None,
         neutral_roles: false,
         spend_keys_exhausted: false,
+        person_app: false,
     };
     let conn =
         Connection::open(root.join("data/cortexkit/thalamus-harness/store.db")).map_err(error)?;
@@ -1067,6 +1070,7 @@ pub(super) fn session_reference(name: &str) -> Result<String, HarnessError> {
         role_versions: None,
         neutral_roles: false,
         spend_keys_exhausted: false,
+        person_app: false,
     };
     binding.session_ref().map_err(|r| error(r.message))
 }
@@ -1366,15 +1370,23 @@ mod provider_notice_tests {
         );
         let uuid = "89402a41-774d-40d0-886c-919e942302ae";
         let user = |uuid, content| json!({"type":"user", "uuid":uuid, "message":{"role":"user", "content":content}});
-        write_rows(
-            &root.path().join("data/cortexkit/thalamus-harness/claude-code/sessions/cc/config/projects/project/cc.jsonl"),
-            &[
-                user("another-input", json!("An unrelated Claude Code prompt.")),
-                user(uuid, json!([{"type":"text", "text":TEXT}, {"type":"image"}])),
-                json!({"type":"assistant", "uuid":uuid, "message":{"role":"assistant", "content":"not a user prompt"}}),
-            ],
-        );
-        assert_notices(root.path(), Host::ClaudeCode).await;
+        let content = json!([{"type":"text", "text":TEXT}, {"type":"image"}]);
+        for notice in [
+            user(uuid, content.clone()),
+            // One that joined a running turn.
+            json!({"type":"attachment", "uuid":"its-own", "attachment":
+                {"type":"queued_command", "source_uuid":uuid, "prompt":content}}),
+        ] {
+            write_rows(
+                &root.path().join("data/cortexkit/thalamus-harness/claude-code/sessions/cc/config/projects/project/cc.jsonl"),
+                &[
+                    user("another-input", json!("An unrelated Claude Code prompt.")),
+                    notice,
+                    json!({"type":"assistant", "uuid":uuid, "message":{"role":"assistant", "content":"not a user prompt"}}),
+                ],
+            );
+            assert_notices(root.path(), Host::ClaudeCode).await;
+        }
     }
 
     #[tokio::test]

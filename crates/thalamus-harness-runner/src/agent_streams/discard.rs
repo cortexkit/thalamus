@@ -23,6 +23,7 @@ use std::{
 };
 use tokio::sync::Notify;
 
+mod fragments;
 mod legacy;
 mod watch;
 
@@ -54,7 +55,7 @@ pub(crate) fn enqueue(
     now: u64,
 ) -> rusqlite::Result<()> {
     let active = naming.container(session);
-    tx.execute(
+    let inserted = tx.execute(
         "INSERT INTO harness_runner_stream_discard
              (session_ref, agent_id, active_container, legacy_container, due_at_ms)
          VALUES (?1, ?2, ?3, (SELECT container FROM harness_runner_agent_stream
@@ -62,6 +63,12 @@ pub(crate) fn enqueue(
          ON CONFLICT(session_ref) DO NOTHING",
         params![session, agent, active, sql_time(now)],
     )?;
+    if inserted != 0 && fragments::available(tx)? {
+        if let Some(record) = crate::runner::store::fragment_session(tx, session)? {
+            // The same name can be admitted again before retirement is confirmed.
+            fragments::owe(tx, session, &record.incarnation())?;
+        }
+    }
     Ok(())
 }
 
@@ -118,6 +125,39 @@ pub(crate) fn owe(tx: &Connection, session: &str, ours: bool, now: u64) -> rusql
             ],
         )?;
     }
+    Ok(())
+}
+
+/// Only deleting the chat itself tells other computers to forget its lifetime. A move can
+/// discard a container used to send part of a chat without deleting the chat.
+pub(crate) fn owe_chat(
+    tx: &Connection,
+    session: &str,
+    lifetime: &str,
+    now: u64,
+) -> rusqlite::Result<()> {
+    owe(tx, session, false, now)?;
+    if fragments::available(tx)? {
+        tx.execute(
+            "UPDATE harness_runner_stream_discard SET legacy_container=(
+                 SELECT container FROM harness_runner_agent_stream
+                 WHERE session_ref=?1 AND container<>active_container)
+             WHERE session_ref=?1",
+            [session],
+        )?;
+        fragments::owe(tx, session, lifetime)?;
+    }
+    Ok(())
+}
+
+/// A returning chat is not proof of deletion. Drop the old copy's candidate,
+/// without canceling completed ownership checks for a retired lifetime.
+pub(crate) fn cancel_unconfirmed(tx: &Connection, session: &str) -> rusqlite::Result<()> {
+    tx.execute(
+        "DELETE FROM harness_runner_fragment_delete
+         WHERE session_ref=?1 AND linked=1 AND eligible=0",
+        [session],
+    )?;
     Ok(())
 }
 
@@ -278,6 +318,18 @@ impl Pending {
 
     fn save(&self, store: &SqliteStore) -> Result<(), crate::Error> {
         store.with_conn_fenced(|tx| {
+            let newly_confirmed = if self.confirmed && !self.ends_with_session() {
+                tx.prepare(
+                    "SELECT session_ref FROM harness_runner_stream_discard
+                     WHERE agent_id=?1 AND confirmed=0 AND (session_ref=?2 OR session_ref IN (
+                         SELECT f.session_ref FROM runner_move_freeze f JOIN runner_move_cut c
+                         ON c.cut_id=f.cut_id WHERE c.step='released'))",
+                )?
+                .query_map(params![self.agent, self.session], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+            } else {
+                Vec::new()
+            };
             tx.execute(
                 "UPDATE harness_runner_stream_discard SET active_container=?2, legacy_container=?3,
                      first_deleted_at_ms=?4, confirmed=?5, failures=?6, due_at_ms=?7, warning=?8
@@ -302,6 +354,10 @@ impl Pending {
                     params![self.agent, sql_time(self.first_deleted_at.unwrap_or_default().saturating_add(CONFIRM_MS))],
                 )?;
             }
+            for session in newly_confirmed {
+                fragments::confirm_agent(tx, &session, &self.agent)?;
+            }
+            fragments::detach(tx, &self.session, self.active.as_deref(), self.legacy.as_deref())?;
             Ok(())
         })?;
         Ok(())
@@ -394,6 +450,7 @@ impl Service {
             runner: Some(Arc::downgrade(&runner)),
             clock: Arc::new(move || runner.now()),
             warning: Arc::clone(&warning),
+            fragment_refusals: Default::default(),
         };
         Self {
             task: tokio::spawn(async move {
@@ -415,11 +472,13 @@ struct Worker {
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     warning: Arc<Mutex<Option<String>>>,
     runner: Option<std::sync::Weak<crate::runner::Runner>>,
+    fragment_refusals: Mutex<fragments::Refusals>,
 }
 
 impl Worker {
     async fn run(&self, wake: &Notify) {
         loop {
+            let fragments = self.door.fragment_capability();
             let result = match self.step(crate::agent_data::STREAM_NAMING).await {
                 Ok(delay) => self.refresh_warning().map(|()| delay),
                 Err(error) => Err(error),
@@ -438,6 +497,7 @@ impl Worker {
             };
             tokio::select! {
                 _ = wake.notified() => {}
+                _ = self.door.fragment_capability_changed(&fragments) => {}
                 _ = async {
                     match delay {
                         Some(ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
@@ -450,11 +510,19 @@ impl Worker {
 
     async fn step(&self, naming: ContainerNaming) -> Result<Option<u64>, crate::Error> {
         let retire = self.one().await?;
-        if retire == Some(0) || naming != ContainerNaming::SessionRef {
-            return Ok(retire);
+        if retire == Some(0) {
+            return Ok(Some(0));
         }
-        let legacy = self.one_legacy().await?;
-        Ok(Some(retire.map_or(legacy, |delay| delay.min(legacy))))
+        let fragments = self.one_fragment().await?;
+        if fragments == Some(0) {
+            return Ok(Some(0));
+        }
+        let legacy = if naming == ContainerNaming::SessionRef {
+            Some(self.one_legacy().await?)
+        } else {
+            None
+        };
+        Ok([retire, fragments, legacy].into_iter().flatten().min())
     }
 
     /// Run one due retirement action; return the delay until another can be taken.
@@ -504,9 +572,12 @@ impl Worker {
             self.discard(&mut pending).await?;
             // Another computer can take the stream before the next try.
             pending.confirmed = !asked || pending.active.is_none();
-            if pending.ends_with_session() && pending.active.is_none() && pending.warning.is_none()
+            if pending.ends_with_session()
+                && pending.active.is_none()
+                && pending.legacy.is_none()
+                && pending.warning.is_none()
             {
-                self.forget(&pending.session)?;
+                self.forget(&pending.session, false)?;
                 self.cover.resume(&pending.session).await;
                 return Ok(Some(0));
             }
@@ -534,6 +605,7 @@ impl Worker {
                 Ok(status @ (Resolution::Live | Resolution::Merged | Resolution::Archived)) => {
                     tracing::info!(target: "agent_streams", session = %pending.session, ?status, "released head is not retired; keeping its stream");
                     self.store.with_conn_fenced(|tx| {
+                        fragments::not_ours(tx, &pending.session)?;
                         tx.execute(
                             "DELETE FROM harness_runner_stream_discard WHERE session_ref=?1",
                             [&pending.session],
@@ -592,38 +664,50 @@ impl Worker {
             .active
             .as_ref()
             .expect("an unconfirmed stream still has its container");
-        let place = match self.door.place(container).await {
-            // The computer that had the chat last still uses it.
-            Ok(status) if status.place == Place::Free && status.in_use => {
-                Ok(Place::AnotherComputer)
+        match self.owns_container(container).await {
+            Ok(true) => {
+                self.store
+                    .with_conn_fenced(|tx| fragments::confirm_ours(tx, &pending.session))?;
+                Ok(true)
             }
-            Ok(status) => Ok(status.place),
-            Err(error) => Err(error),
-        };
-        let error = match place {
-            Ok(Place::ThisComputer | Place::Free | Place::None) => {
-                return Ok(true);
-            }
-            Ok(Place::AnotherComputer | Place::MovedAway) => {
+            Ok(false) => {
                 tracing::info!(target: "agent_streams", session = %pending.session, "the deleted chat is in use on another computer; keeping its stream");
-                self.forget(&pending.session)?;
-                return Ok(false);
+                self.forget(&pending.session, true)?;
+                Ok(false)
             }
-            Ok(Place::Unavailable) => DoorError::new(
+            Err(error) => {
+                pending.refused((self.clock)(), "session.status", &error, false);
+                pending.save(&self.store)?;
+                Ok(false)
+            }
+        }
+    }
+
+    async fn owns_container(&self, container: &str) -> Result<bool, DoorError> {
+        let place = match self.door.place(container).await? {
+            // The computer that had the chat last still uses it.
+            status if status.place == Place::Free && status.in_use => Place::AnotherComputer,
+            status => status.place,
+        };
+        match place {
+            Place::ThisComputer | Place::Free | Place::None => Ok(true),
+            Place::AnotherComputer | Place::MovedAway => Ok(false),
+            Place::Unavailable => Err(DoorError::new(
                 "unavailable",
                 "Engram can't say yet which computer has the chat",
-            ),
-            Err(error) => error,
-        };
-        pending.refused((self.clock)(), "session.status", &error, false);
-        pending.save(&self.store)?;
-        Ok(false)
+            )),
+        }
     }
 
     /// Forget a stream that ended with its session: its container is empty, or another
     /// computer's.
-    fn forget(&self, session: &str) -> Result<(), crate::Error> {
+    fn forget(&self, session: &str, elsewhere: bool) -> Result<(), crate::Error> {
         Ok(self.store.with_conn_fenced(|tx| {
+            if elsewhere {
+                fragments::not_ours(tx, session)?;
+            } else {
+                fragments::detach(tx, session, None, None)?;
+            }
             for table in [
                 "harness_runner_stream_discard",
                 "harness_runner_move_stream",
@@ -646,10 +730,8 @@ impl Worker {
             .as_ref()
             .or(pending.legacy.as_ref())
             .expect("only a remaining container has scheduled work");
-        if pending.active.is_none()
-            && legacy::was_discarded(&self.store, &pending.session, container)?
-        {
-            pending.finish_container((self.clock)());
+        if let Some(due) = self.before_discard(&pending.session, container).await? {
+            pending.due = Some(due);
             return Ok(());
         }
         // A part's container is filled again when its chat moves again. The copy waits until a
@@ -668,7 +750,19 @@ impl Worker {
             return Ok(());
         }
         let result = match self.cover.quiesce(&pending.session).await {
-            Ok(true) => self.door.discard(container).await,
+            Ok(true) => {
+                if self.fragment_precedes_discard(&pending.session, container)? {
+                    pending.due = Some((self.clock)());
+                    return Ok(());
+                }
+                if pending.active.is_none()
+                    && legacy::was_discarded(&self.store, &pending.session, container)?
+                {
+                    pending.finish_container((self.clock)());
+                    return Ok(());
+                }
+                self.door.discard(container).await
+            }
             Ok(false) => Err(DoorError::new(
                 "stream_draining",
                 "an existing cover is still in flight",

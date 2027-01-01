@@ -3154,11 +3154,14 @@ impl Runner {
             // active only once that run's prompt lands. A run it holds active that already
             // made a model request is an earlier one whose end it hasn't seen yet (Pi starts
             // its next run without waiting for that, `plan_notes::RunStart::Host`), so the
-            // change names no run then.
+            // change names no run then. OpenCode 2 installs the change for the run's first
+            // request itself: by this report the request is marked, and its run is the one
+            // that the prompt just landed for.
             let requested = session
                 .change
                 .last_request
                 .as_ref()
+                .filter(|_| session.harness != super::host::OPENCODE2)
                 .and_then(|mark| mark.run_id.clone());
             let run_id = self
                 .active_run_id(session_ref)

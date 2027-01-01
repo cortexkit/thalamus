@@ -375,6 +375,115 @@ async fn spending_key_goes_on_with_a_key_that_has_no_limit() {
     assert_eq!(search[1]["other_key"]["limited_keys"], json!(["b"]));
 }
 
+/// No limit applied when the run began. The person sets one that is reached already: the very next
+/// step goes out on another key, and nobody is asked.
+#[tokio::test(start_paused = true)]
+async fn spending_key_switches_at_a_limit_that_is_set_while_the_run_works() {
+    for spare_has_limit in [false, true] {
+        let f = stand_in::fixture();
+        let owner = stand_in::owner();
+        let fake = fake();
+        *fake.answer.lock().unwrap() = Ok(grant("a", Some("apikey"), false, false));
+        attach(&f, &fake, true);
+        let (session, run) = start(&f, &owner, false).await;
+        *fake.verdict_reply.lock().unwrap() = Ok(json!({"decision":"allow"}));
+        let payer = |answer: Value| answer["choice"]["credential_id"].clone();
+        assert_eq!(payer(step(&f, &session, "one").await), "a");
+        let current = f.runner.admitted_run(&session).unwrap().unwrap();
+        assert!(current.budget_hold.is_none());
+
+        fake.account_script
+            .lock()
+            .unwrap()
+            .push_back(Box::new(move || {
+                Ok(grant("b", Some("apikey"), spare_has_limit, false))
+            }));
+        fake.verdict_script.lock().unwrap().extend([
+            Ok(refusal("sign_in", "a")),
+            Ok(json!({"decision":"allow","hold_id":"hold-a","hold_expires_at_ms":EXPIRES})),
+            Ok(refusal("sign_in", "a")),
+        ]);
+        assert_eq!(payer(step(&f, &session, "two").await), "b");
+        let asked = questions(&fake, "budget.verdict");
+        let [one, two, zero, on_hold, spare] = asked.as_slice() else {
+            panic!("{asked:#?}")
+        };
+        assert!(asked.iter().all(|ask| ask["card"] == "never"), "{asked:#?}");
+        for ask in [one, two] {
+            assert!(ask.get("est_cost_nanos").is_none(), "{ask}");
+            assert!(ask.get("hold_id").is_none(), "{ask}");
+        }
+        assert_eq!(zero["est_cost_nanos"], 0);
+        assert_eq!(zero["request_id"], two["request_id"]);
+        assert_eq!(on_hold["hold_id"], "hold-a");
+        assert_eq!(spare["credential_id"], "b");
+        let search = searches(&fake);
+        assert_eq!(search.len(), 1);
+        assert_eq!(search[0]["other_key"]["admission_id"], one["request_id"]);
+        let current = f.runner.admitted_run(&session).unwrap().unwrap();
+        assert_eq!(current.run_id, run);
+        assert_eq!(current.budget_hold.is_some(), spare_has_limit);
+        // The first key's hold covered no request.
+        let owed = f.runner.store.next_budget_release().unwrap().unwrap();
+        assert_eq!(owed.hold_id, "hold-a");
+        assert_eq!(payer(step(&f, &session, "three").await), "b");
+    }
+}
+
+/// The same when no other key helps: the person is asked once, and only after the search.
+#[tokio::test(start_paused = true)]
+async fn spending_key_asks_the_person_when_no_key_has_room_at_such_a_limit() {
+    for reason in ["no_other_key", "wider"] {
+        let f = stand_in::fixture();
+        let owner = stand_in::owner();
+        let fake = fake();
+        *fake.answer.lock().unwrap() = Ok(grant("a", Some("apikey"), false, false));
+        attach(&f, &fake, true);
+        let (session, _) = start(&f, &owner, false).await;
+        fake.verdict_script
+            .lock()
+            .unwrap()
+            .push_back(Ok(json!({"decision":"allow"})));
+        step(&f, &session, "one").await;
+
+        let mut script = vec![];
+        if reason == "wider" {
+            script.push(Ok(refusal("project", "p")));
+        } else {
+            fake.account_script
+                .lock()
+                .unwrap()
+                .push_back(Box::new(|| Err(json!({"code":"no_other_key"}))));
+            script.extend([
+                Ok(refusal("sign_in", "a")),
+                Ok(json!({"decision":"allow","hold_id":"hold-a","hold_expires_at_ms":EXPIRES})),
+                Ok(refusal("sign_in", "a")),
+            ]);
+        }
+        script.push(Ok(
+            json!({"decision":"pending","limit":limit("sign_in","a"),"card_id":"card-a"}),
+        ));
+        fake.verdict_script.lock().unwrap().extend(script);
+        let answer = step(&f, &session, "two").await;
+        assert_eq!(
+            answer["refused"]["spend_limit"]["card_id"], "card-a",
+            "{answer}"
+        );
+        let asked = questions(&fake, "budget.verdict");
+        let cards = asked.iter().filter(|ask| ask.get("card").is_none());
+        assert_eq!(cards.count(), 1, "{reason}: {asked:#?}");
+        let last = asked.last().unwrap();
+        assert!(last.get("card").is_none(), "{last}");
+        assert_eq!(last["credential_id"], "a");
+        assert_eq!(
+            last.get("hold_id").is_some(),
+            reason == "no_other_key",
+            "{last}"
+        );
+        assert_eq!(searches(&fake).len(), usize::from(reason == "no_other_key"));
+    }
+}
+
 /// The budget owner answers the step on the new key only after the run was paused for that answer.
 /// The run goes on with this key by itself, whether the answer places a hold or not.
 #[tokio::test(start_paused = true)]
@@ -625,7 +734,10 @@ async fn spending_key_refuse_ends_without_a_card_and_only_announces_known_exhaus
 async fn spending_key_leaves_other_accounts_and_routers_byte_equal() {
     for (method, hold, credits, groups) in [
         (Some("oauth"), true, true, [true, true]), // A no-extra-cost admission may only grant a plan.
-        (Some("apikey"), false, false, [true, true]),
+        (Some("chatgpt"), false, true, [true, true]),
+        (Some("gateway"), false, false, [true, true]),
+        (Some("apikey"), false, false, [false, true]),
+        (Some("apikey"), false, false, [true, false]),
         (None, true, false, [true, true]),
         (Some("gateway"), true, false, [true, true]),
         (Some("apikey"), true, false, [false, true]),

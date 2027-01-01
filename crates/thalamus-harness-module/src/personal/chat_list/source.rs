@@ -143,6 +143,8 @@ impl Reader {
                     file: Some(file),
                     parent_file: None,
                     parent: None,
+                    compacts: None,
+                    first: false,
                 };
                 let file = admission::pi_file(profile, &request)
                     .map_err(|_| admission::unsupported())?

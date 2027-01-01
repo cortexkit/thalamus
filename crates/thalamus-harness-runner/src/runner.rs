@@ -80,6 +80,10 @@ mod follows_folder;
 pub mod host_journal;
 pub mod host_parts;
 pub mod host_retry;
+mod kept_part_ops;
+pub use kept_part_ops::KeptPartFileService;
+mod kept_parts;
+pub use kept_parts::KeptPartFacts;
 mod host_wait;
 mod idle_processes;
 pub mod io_phase;
@@ -130,6 +134,7 @@ pub fn recovery_refusal_is_permanent(reply: &serde_json::Value) -> bool {
 }
 pub mod recovery_reads;
 pub mod request_rides;
+pub(crate) mod request_size;
 pub mod restored;
 pub mod retention;
 pub(crate) mod returning;
@@ -155,6 +160,7 @@ mod joined_sends;
 pub mod serves;
 mod session_lock;
 pub mod signed_floor;
+mod start_holds;
 mod steer_rows;
 pub mod step_asks;
 pub mod step_events;
@@ -179,7 +185,7 @@ pub use refusals::STORE_DAMAGED;
 mod tag_read;
 mod temperature;
 pub use store::session_parts::Shared;
-mod block_order;
+pub(crate) mod block_order;
 #[cfg(any(test, feature = "test-seams"))]
 pub mod length_refusal_support;
 #[cfg(any(test, feature = "test-seams"))]
@@ -385,6 +391,7 @@ pub const GROUPS: &[&str] = &[
     groups::RETRACT,
     groups::STREAMING,
     groups::LIVE_EVENTS,
+    groups::RUN_CAUSE,
     groups::PLANS,
     // A preset-less `system_text` item is forwarded unchanged when its provider declares
     // `system-text-default/v1` in the daemon catalog, and refused by name otherwise.
@@ -549,6 +556,7 @@ pub const GROUPS_PI: &[&str] = &[
     // Pi names a message only when it stores it, so a reply's live text goes out under a
     // `live_id` until then, to subscribers that ask for it.
     groups::LIVE_EVENTS,
+    groups::RUN_CAUSE,
     groups::LIVE_IDS,
     // A sent user message's row names its sender from its `message_started` on: the
     // runner holds that start until Pi has stored the message and the extension has
@@ -864,6 +872,7 @@ pub const GROUPS_OPENCODE2: &[&str] = &[
     // sent once it's stored.
     groups::STREAMING,
     groups::LIVE_EVENTS,
+    groups::RUN_CAUSE,
     // A user message stored from a module's send names that module on its display row.
     // The module lands each delivery before handing its message to the runner, and a
     // stored message's start goes out only once it is stored, so the row is readable
@@ -1146,6 +1155,7 @@ pub const GROUPS_CLAUDE_CODE: &[&str] = &[
     // retried, say) has its words withdrawn by a display reset.
     groups::STREAMING,
     groups::LIVE_EVENTS,
+    groups::RUN_CAUSE,
     // A user message stored from a module's send names that module on its display row:
     // the host lands each delivery before handing its message to the runner, so the row
     // is readable with its sender when `message_started` arrives.
@@ -1422,6 +1432,7 @@ pub const GROUPS_ANTIGRAVITY: &[&str] = &[
     // its sender when `message_started` arrives.
     groups::STREAMING,
     groups::LIVE_EVENTS,
+    groups::RUN_CAUSE,
     groups::MESSAGE_SENDERS,
     // A run's calls are rebuilt at each read from the agent's stored steps, joined to the
     // tool server's records (`runner::tool_calls`).
@@ -1665,11 +1676,12 @@ fn harness_moves() -> cortexkit_role_llm_runner::harness_move::HarnessMove {
 /// runner writes and those it reads, and the operations of a move that leaves the sealed
 /// messages there. A chat then also goes to another runner and comes from one, as a package.
 /// The pairs of this runner's own harnesses stay in `within`. Pi takes a chat only this way.
-fn describe_sealed_history(description: &mut Value) {
+/// `own_signs` says whether an imported reply may keep its own section signs here.
+fn describe_sealed_history(description: &mut Value, own_signs: bool) {
     use cortexkit_role_llm_runner::harness_move::HarnessPair;
     use thalamus_harness_archive::{HARNESSES as STORE, MODEL_RUNNER};
     let reads = vec![STORE.to_owned(), MODEL_RUNNER.to_owned()];
-    let formats = closed::formats::readable(&reads);
+    let formats = closed::formats::readable(&reads, own_signs);
     let member = cortexkit_role_llm_runner::sealed::SealedHistory::new(STORE, reads);
     let member = member.with_formats(formats);
     description["sealed_history"] = json!(member);
@@ -1888,6 +1900,7 @@ pub fn serves(method: &str, _params: Option<&Value>) -> bool {
         || method == export::SESSION_EXPORT
         || method == SESSION_HOLD
         || method == model_change_costs::OP
+        || kept_part_ops::OPS.contains(&method)
         || fork::OPS.contains(&method)
         || compaction::COMPACTION_RUNNER_OPS.contains(&method)
 }
@@ -2075,6 +2088,8 @@ pub struct Binding {
     /// Only this route's reader has opted in to neutral speaker labels.
     pub neutral_roles: bool,
     pub spend_keys_exhausted: bool,
+    /// The daemon marked the session route as an app of the person.
+    pub person_app: bool,
 }
 impl Binding {
     /// Whether the caller opened this route as a compaction provider calling the runner
@@ -2333,6 +2348,9 @@ pub struct SessionRecord {
     pub(crate) retention_policy: Option<retention::FrozenPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub released: Option<cortexkit_role_llm_runner::session_retention::Released>,
+    /// The owner deleted the unused sealed history that a move left in the source harness.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) release_kept_history: bool,
     pub last_activity: u64,
     #[serde(default)]
     pub launches: u64,
@@ -2462,11 +2480,16 @@ pub struct SessionRecord {
     pub(crate) changed_messages: bool,
     /// The message number after which a reply keeps its own section signs ("§ 433 BGB"), in the
     /// chat, for the compaction provider and in requests ([`reply_text::Replies`]). `None`:
-    /// every reply loses them. A chat in a person's own app starts with 0. No other chat gets a
-    /// number yet, but one that a later build set is followed: builds without this member can't
-    /// recognise such a reply, so the public version before the first that sets it reads it.
+    /// every reply loses them. A chat in a person's own app starts with 0, any other one gets
+    /// its number at a step (`Store::begin_own_signs`). Builds without this member can't
+    /// recognise such a reply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) signs_after: Option<u64>,
+    /// Whether a reply was stored that the older rule for section signs would change. The store
+    /// sets it with the message (`Tx::note_own_signs`), and only such a chat needs a reader that
+    /// keeps a reply as it is served.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) own_signs: bool,
 }
 
 struct RequestRoute {
@@ -2522,6 +2545,10 @@ pub struct SendRecord {
     /// between this record and the handoff can still hand it over.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
+    /// How many bytes the prompt has. It stays when the prompt goes, for the size of the run's
+    /// first request ([`request_size`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_bytes: Option<u64>,
     /// The modules that the user allowed to replace text of the message and that did, in that
     /// order (llm-runner `changed_by`): served with the message this send wrote. The runner
     /// keeps nothing of the text from before.
@@ -2668,6 +2695,9 @@ pub struct RunRecord {
     pub steers: Vec<String>,
     #[serde(default)]
     pub cancel_requested: bool,
+    /// A person asked for the cancel. It holds once said, whatever a later cancel says.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopped_by_person: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2777,6 +2807,7 @@ mod personal_request;
 pub struct Runner {
     pub(crate) self_ref: std::sync::Weak<Runner>,
     mode: RunnerMode,
+    kept_parts: std::sync::OnceLock<Arc<kept_part_ops::Service>>,
     pub store: Store,
     ledger: crate::management::SharedLedger,
     /// Delivery receipts, read without holding `ledger` or the store's writer: a plain
@@ -2841,6 +2872,7 @@ pub struct Runner {
     media_backfill_done: std::sync::atomic::AtomicBool,
     recovery_priority: tokio::sync::Notify,
     idle_processes: Mutex<idle_processes::IdleProcesses>,
+    history_sizes: request_size::HistorySizes,
     upload_copies: Mutex<attachments::harness_copy::Copies>,
     relaunch_slots: tokio::sync::Semaphore,
     command_tasks: user_commands::Tasks,
@@ -2944,6 +2976,7 @@ pub struct Runner {
     carry_containment: std::sync::atomic::AtomicBool,
     deferred_drains: Mutex<std::collections::BTreeSet<String>>,
     route_preflights: Mutex<std::collections::BTreeSet<(String, String)>>,
+    start_holds: start_holds::StartHolds,
     /// When the chats that wait for their plan's reset are looked at next.
     plan_looks: plan_wait::Looks,
     /// Whether a send may ask for that wait. Off until the contract names the member: a runner
@@ -3220,11 +3253,15 @@ impl SessionRecord {
         if !self.incarnation.is_empty() {
             return self.incarnation.clone();
         }
-        use sha2::{Digest, Sha256};
-        let digest = Sha256::digest(format!("{}:{}:incarnation", self.session, self.lineage));
-        let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
-        format!("inc_{hex}")
+        legacy_incarnation(&self.session, &self.lineage)
     }
+}
+
+fn legacy_incarnation(session: &str, lineage: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("{session}:{lineage}:incarnation"));
+    let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+    format!("inc_{hex}")
 }
 
 /// A fresh incarnation for a session record being created.
@@ -3263,6 +3300,9 @@ impl Runner {
     /// harness's sessions are served every op this surface recognizes. Which caller may
     /// use them is decided per route at dispatch.
     pub(crate) fn serves_method(&self, harness: &str, method: &str) -> bool {
+        if kept_part_ops::OPS.contains(&method) {
+            return self.serves_kept_parts(harness);
+        }
         if method == model_change_costs::OP {
             return self.takes_mid_run_model()
                 && matches!(
@@ -3350,6 +3390,7 @@ impl Runner {
         let runner = Arc::new_cyclic(|weak| Self {
             self_ref: weak.clone(),
             mode,
+            kept_parts: Default::default(),
             store: store.with_discovery_runner(weak.clone()),
             ledger,
             receipts,
@@ -3396,6 +3437,7 @@ impl Runner {
             media_backfill_done: Default::default(),
             recovery_priority: tokio::sync::Notify::new(),
             idle_processes: Default::default(),
+            history_sizes: Default::default(),
             upload_copies: Default::default(),
             relaunch_slots: tokio::sync::Semaphore::new(events::RECOVERY_CONCURRENCY),
             command_tasks: user_commands::Tasks::new(weak.clone(), commands_started),
@@ -3459,6 +3501,7 @@ impl Runner {
             carry_containment: std::sync::atomic::AtomicBool::new(false),
             deferred_drains: Mutex::new(std::collections::BTreeSet::new()),
             route_preflights: Mutex::new(std::collections::BTreeSet::new()),
+            start_holds: Default::default(),
             plan_looks: Default::default(),
             plan_waits: Default::default(),
             mid_run_model: Default::default(),
@@ -4120,7 +4163,12 @@ impl Runner {
             .unwrap_or_default();
         let params = object.get("params").cloned().unwrap_or_else(|| json!({}));
         if binding.stamp.is_none() {
-            Box::pin(self.check_unscoped_settlement(binding, method)).await?;
+            let admission_method = if kept_part_ops::OPS.contains(&method) {
+                ops::SESSION_READ
+            } else {
+                method
+            };
+            Box::pin(self.check_unscoped_settlement(binding, admission_method)).await?;
         }
         let members = params
             .as_object()
@@ -4162,6 +4210,9 @@ impl Runner {
         }
         if !self.serves_route_method(binding.harness(), &binding.identity.session, method) {
             return Err(self.unserved_method(binding, method)?);
+        }
+        if kept_part_ops::OPS.contains(&method) {
+            return Box::pin(self.kept_part_op(binding, method, &params)).await;
         }
         if method == model_change_costs::OP
             || method == hold::OP
@@ -4286,50 +4337,34 @@ impl Runner {
                 .dispatch_method_boxed(binding, method, params, deadline, provider_notice)
                 .await;
         }
-        let held_recovering = if method == ops::ROLE_DESCRIBE {
-            false
-        } else {
-            let reference = binding.session_ref()?;
-            let session = self.session(&reference)?.map(Box::new);
-            let key = session
-                .as_ref()
-                .map(|session| session.key.as_str())
-                .unwrap_or(&reference);
-            // A session whose host isn't registered (switched off in settings) isn't
-            // held by anything; the method itself answers for the missing host.
-            let host = match session.as_deref() {
-                Some(session) => self.host_for(session).ok(),
-                None => self.hosts.get(binding.harness()),
-            };
-            let sends = method == ops::SESSION_SEND && !provider_notice;
-            host.is_some_and(|host| {
-                host.held_classification(key) != host::HeldClassification::Attached
-                    && host.holder_managed(
-                        session
-                            .as_ref()
-                            .and_then(|session| session.content.as_ref()),
-                    )
-                    // Nothing of such a host is on its way back: the send is what starts it.
-                    && !(sends && host.program_waits())
-            })
-        };
+        let mut held_recovering = self.held_recovering(binding, method, provider_notice)?;
         if held_recovering {
-            if (method == ops::SESSION_SEND && !provider_notice)
+            let stored = (method == ops::SESSION_SEND && !provider_notice)
                 || recovery_reads::stored_read(method)
-                || recovery_reads::command_replay(method)
-            {
+                || recovery_reads::command_replay(method);
+            let answer = if stored {
                 let stored = self.stored_during_recovery(binding, method, &params, deadline);
-                return match Box::pin(stored).await {
+                Some(Box::pin(stored).await)
+            } else if method != ops::RUN_CANCEL && method != ops::SESSION_STOP_ALL {
+                Some(Err(recovery_reads::recovering()))
+            } else {
+                None
+            };
+            // What only the host can do waits for a server that is still being started.
+            if !recovery_reads::stored_read(method)
+                && matches!(&answer, Some(Err(refusal)) if recovery_reads::is_recovering(refusal))
+                && Box::pin(self.host_start_over(binding, deadline)).await?
+            {
+                held_recovering = self.held_recovering(binding, method, provider_notice)?;
+            }
+            if let Some(answer) = answer.filter(|_| held_recovering) {
+                return match answer {
                     // A host without its program isn't on its way back.
-                    Err(refusal) if program_refusal::host_may_be_missing(&refusal) => {
+                    Err(refusal) if !stored || program_refusal::host_may_be_missing(&refusal) => {
                         Err(self.explain_missing_program(binding, method, refusal).await)
                     }
                     answered => answered,
                 };
-            }
-            if method != ops::RUN_CANCEL && method != ops::SESSION_STOP_ALL {
-                let refusal = recovery_reads::recovering();
-                return Err(self.explain_missing_program(binding, method, refusal).await);
             }
         }
         if method != ops::ROLE_DESCRIBE
@@ -4489,7 +4524,11 @@ impl Runner {
                         description = with_persistent_reasoning(description);
                     }
                     if self.serves_sealed_history() {
-                        describe_sealed_history(&mut description);
+                        let own_signs = self.store.moved_signs().is_ok_and(|from| from.is_some());
+                        describe_sealed_history(&mut description, own_signs);
+                    }
+                    if self.serves_kept_parts(binding.harness()) {
+                        kept_part_ops::describe(&mut description);
                     }
                     description = self.describe_switched_rules(binding.harness(), description);
                     self.describe_spending_groups(&mut description);

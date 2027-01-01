@@ -1421,6 +1421,64 @@ async fn a_stopped_held_call_is_withdrawn_and_the_answer_recorded() {
     assert_eq!(record.outcome, Some(json!({"outcome": "cancelled"})));
 }
 
+/// The withdrawals that reached `aft`, each as its arguments.
+fn withdrawals(hosted: &Hosted) -> Vec<Value> {
+    let requests = hosted.provider.requests.lock().unwrap();
+    requests
+        .iter()
+        .filter(|(module, body)| module == "aft" && body["name"] == "tool.withdraw")
+        .map(|(_, body)| body["arguments"].clone())
+        .collect()
+}
+
+/// After a restart of the module the route of a held call is gone. A stop of its run still
+/// reaches the provider, and says whether a person stopped it.
+#[tokio::test]
+async fn a_stop_after_a_restart_withdraws_the_call_and_says_who_stopped_it() {
+    for person in [true, false] {
+        let hosted = hosted().await;
+        hosted.bash_answers(json!({"content": [{"type": "text", "text": "Waiting."}], "held": {"reason": "consent"}}));
+        hosted
+            .provider
+            .result_formats
+            .lock()
+            .unwrap()
+            .insert(("aft".into(), "bash".into()), "tool-result/v1".into());
+        let call = bash("call_19", json!({"command": "deploy"}));
+        let (runner, reference) = (hosted.runner.clone(), hosted.reference.clone());
+        hosted.earlier_run(call.clone(), move || {
+            runner
+                .tool_call_record(&reference, "msg_1/call_19")
+                .unwrap()
+                .is_some_and(|record| record.state == CallState::Held)
+        });
+        if person {
+            let session = hosted.runner.session(&hosted.reference).unwrap().unwrap();
+            let run = json!({"run_id": "stopped", "send_id": "send", "lineage": session.lineage,
+                "state": "cancelled", "cancel_requested": true, "stopped_by_person": true});
+            hosted
+                .runner
+                .store
+                .write(&hosted.reference, |tx| tx.put_run("stopped", &run))
+                .unwrap();
+        }
+        let cancelled = hosted
+            .call_on(&hosted.restarted(), ToolOp::Cancel, &call)
+            .await
+            .unwrap();
+        assert_eq!(cancelled, json!({"accepted": true}));
+        let sent = withdrawals(&hosted);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0]["call_key"], "msg_1/call_19");
+        let reason = if person {
+            json!("person_stopped")
+        } else {
+            Value::Null
+        };
+        assert_eq!(sent[0]["reason"], reason);
+    }
+}
+
 /// A withdrawal's answer decides how a stopped held call ends: the call ran
 /// (`completed`) and its result is its outcome; it had started, with no outcome known
 /// (`already_started`, `unknown`); or no answer came, which proves nothing about whether

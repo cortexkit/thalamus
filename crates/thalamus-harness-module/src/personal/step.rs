@@ -158,8 +158,11 @@ impl Asked {
                 .personal_model(reference, model, step.variant.clone())
                 .await?;
         }
-        self.live
-            .note_compacts(step.compacts || step.compacts_at.is_some());
+        let compacts = step.compacts || step.compacts_at.is_some();
+        // Pi can't say at how many tokens it compacts for a model whose size it doesn't know.
+        if compacts || step.context.is_some() {
+            self.live.note_compacts(compacts);
+        }
         let session = runner.session(reference)?.ok_or_else(unavailable)?;
         let guidance = session.launch.bootstrap.system.clone();
         let apps_own = |front: Vec<Value>| {

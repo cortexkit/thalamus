@@ -52,9 +52,11 @@ export async function createAsking(ctx: AskingHost, folder: string, onError: (er
     const known = conversations.get(conversation);
     if (known?.model === key) return known.session;
     if (known !== undefined) await end(conversation);
-    // A chat's subagents aren't in the person's list of chats, and neither is this one then.
+    // A chat's subagents aren't in the person's list of chats, and neither is this one then. So
+    // work that belongs to no chat goes under the folder's newest one.
+    const parent = chat ?? await newestChat(ctx, folder).catch(() => undefined);
     const { id } = await ctx.session.create({ title: TITLE, model, metadata: { [MARK]: Date.now() },
-      ...(chat === undefined ? { location: { directory: folder } } : { parentID: chat }) } as Parameters<AskingHost["session"]["create"]>[0]);
+      ...(parent === undefined ? { location: { directory: folder } } : { parentID: parent }) } as Parameters<AskingHost["session"]["create"]>[0]);
     own.add(id);
     conversations.set(conversation, { session: id, model: key });
     return id;
@@ -136,6 +138,11 @@ function failure(error: unknown, built: boolean): TaskResult {
     default:
       return failed("failed", "maybe", error);
   }
+}
+
+async function newestChat(ctx: AskingHost, folder: string): Promise<string | undefined> {
+  const { data } = await ctx.session.list({ directory: folder, parentID: null, archived: false, order: "desc", limit: 5 } as Parameters<AskingHost["session"]["list"]>[0]);
+  return data.find(({ metadata }) => metadata?.[MARK] === undefined)?.id;
 }
 
 // Removes the empty sessions of an OpenCode that died in the middle of a task.

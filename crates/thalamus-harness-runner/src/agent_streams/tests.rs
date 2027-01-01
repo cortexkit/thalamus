@@ -12,6 +12,29 @@ use super::*;
 use serde_json::{json, Value};
 use std::time::Duration;
 
+pub(super) fn capture_log(run: impl FnOnce()) -> String {
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Log {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    tracing::subscriber::with_default(subscriber, run);
+    let bytes = std::mem::take(&mut *log.0.lock().unwrap());
+    String::from_utf8(bytes).unwrap()
+}
+
 #[test]
 fn personal_change_with_the_same_reference_never_reaches_the_managed_stream_inbox() {
     let root = crate::tests::module_data_dir();

@@ -1,0 +1,32 @@
+[
+ {
+  "name": "part-under-both-names-counted-twice",
+  "file": "crates/thalamus-harness-runner/src/runner/kept_part_ops.rs",
+  "from": "current.union(legacy).count() as u64,",
+  "to": "(current.len() + legacy.len()) as u64,",
+  "tests": "kept_part",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ]
+ },
+ {
+  "name": "scan-brings-a-dropped-part-back",
+  "file": "crates/thalamus-harness-runner/src/runner/kept_part_ops.rs",
+  "from": "                    if before == cache.drops {",
+  "to": "                    if before <= cache.drops {",
+  "tests": "kept_part",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ]
+ },
+ {
+  "name": "discard-before-the-parts",
+  "file": "crates/thalamus-harness-runner/src/agent_streams/discard/fragments.rs",
+  "from": "        Ok(capability != FragmentCapability::Absent\n            && self",
+  "to": "        Ok(false && capability != FragmentCapability::Absent\n            && self",
+  "tests": "fragment",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ]
+ }
+]

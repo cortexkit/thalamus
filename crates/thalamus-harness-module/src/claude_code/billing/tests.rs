@@ -211,10 +211,7 @@ fn an_unsynced_folder_removal_keeps_the_billing_root_until_a_synced_retry() {
     home.billing
         .fail_session_directory_sync
         .store(true, Ordering::Relaxed);
-    let remove = || {
-        home.billing
-            .delete_when_ready(id, T + DELETE_AFTER_MS, false)
-    };
+    let remove = || home.billing.delete_when_ready(id, false);
     assert!(
         remove().is_err(),
         "a failed parent-directory sync must keep the billing root"
@@ -261,12 +258,11 @@ fn done_stamps_the_time_of_its_first_write() {
     assert_eq!(home.billing.retire(uuid::Uuid::new_v4(), T).unwrap(), None);
 }
 
-/// A done session's folder is deleted only once Astrocyte's acknowledgement lists it and
-/// an hour has passed since it became done: never without the acknowledgement, however
-/// long it waits, and not before the hour. Its entry goes with it; an active session is
-/// never deleted.
+/// A done session's folder is deleted as soon as Astrocyte's acknowledgement says that it read
+/// the session after it became done, and never without that. Its entry goes with it; an active
+/// session is never deleted.
 #[test]
-fn a_done_folder_is_deleted_only_after_the_ack_and_an_hour() {
+fn a_done_folder_is_deleted_once_astrocyte_read_it_to_the_end() {
     let home = Home::new();
     let (id, other, active) = (home.session(), home.session(), home.session());
     for (session, reference) in [(id, "runner/a"), (other, "runner/b"), (active, "runner/c")] {
@@ -276,45 +272,33 @@ fn a_done_folder_is_deleted_only_after_the_ack_and_an_hour() {
     }
     home.billing.retire(id, T).unwrap();
     home.billing.retire(other, T).unwrap();
-    // No acknowledgement file at all: kept, a month on as well.
-    for now in [T, T + DELETE_AFTER_MS, T + 30 * OVERDUE_MS] {
+    let waits = || {
         assert_eq!(
-            home.billing.delete_when_ready(id, now, false),
+            home.billing.delete_when_ready(id, false),
             Ok(Deletion::Waiting)
         );
-    }
-    // An acknowledgement of another session, or of another version, doesn't count.
+        assert!(home.session_folder(id).exists());
+    };
+    // No acknowledgement file at all.
+    waits();
+    // An acknowledgement of another session, of another version, or from before the session
+    // was done doesn't count.
     home.acknowledge(&[other]);
-    assert_eq!(
-        home.billing
-            .delete_when_ready(id, T + 2 * DELETE_AFTER_MS, false),
-        Ok(Deletion::Waiting)
-    );
+    waits();
     let acks = home.dir.path().join("astrocyte/acks/claude-code.json");
-    std::fs::write(
-        &acks,
-        json!({"version": 2, "read_through": [{"session": id.to_string(), "at_ms": T}]})
-            .to_string(),
-    )
-    .unwrap();
-    assert_eq!(
-        home.billing
-            .delete_when_ready(id, T + 2 * DELETE_AFTER_MS, false),
-        Ok(Deletion::Waiting)
-    );
-    assert!(home.session_folder(id).exists());
-    // Acknowledged, but the hour since it became done hasn't passed.
+    for (version, at_ms) in [(2, T), (1, T - 1)] {
+        std::fs::write(
+            &acks,
+            json!({"version": version, "read_through": [{"session": id.to_string(), "at_ms": at_ms}]})
+                .to_string(),
+        )
+        .unwrap();
+        waits();
+    }
+    // Acknowledged: the folder and the entry go, the others stay.
     home.acknowledge(&[id, other, active]);
     assert_eq!(
-        home.billing
-            .delete_when_ready(id, T + DELETE_AFTER_MS - 1, false),
-        Ok(Deletion::Waiting)
-    );
-    assert!(home.session_folder(id).exists());
-    // Acknowledged and an hour on: the folder and the entry go, the others stay.
-    assert_eq!(
-        home.billing
-            .delete_when_ready(id, T + DELETE_AFTER_MS, false),
+        home.billing.delete_when_ready(id, false),
         Ok(Deletion::Deleted)
     );
     assert!(!home.session_folder(id).exists());
@@ -328,21 +312,17 @@ fn a_done_folder_is_deleted_only_after_the_ack_and_an_hour() {
     assert_eq!(listed.len(), 2, "{listed:?}");
     // Asked again, a deleted session stays deleted.
     assert_eq!(
-        home.billing
-            .delete_when_ready(id, T + DELETE_AFTER_MS, false),
+        home.billing.delete_when_ready(id, false),
         Ok(Deletion::Deleted)
     );
     // An active session is never deleted, whatever Astrocyte says.
-    assert!(home
-        .billing
-        .delete_when_ready(active, T + 30 * OVERDUE_MS, false)
-        .is_err());
+    assert!(home.billing.delete_when_ready(active, false).is_err());
     assert!(home.session_folder(active).exists());
 }
 
 #[cfg(feature = "test-support")]
 #[test]
-fn the_test_reader_watermark_has_to_cover_a_done_sessions_grace_period() {
+fn the_test_reader_watermark_has_to_reach_the_end_of_a_session() {
     let mut home = Home::new();
     let watermark = home.dir.path().join("watermark");
     home.billing.test_reader_watermark = Some(watermark.clone());
@@ -353,21 +333,21 @@ fn the_test_reader_watermark_has_to_cover_a_done_sessions_grace_period() {
             .unwrap();
     }
     home.billing.retire(done, T).unwrap();
-    assert_eq!(home.billing.reader_ready(done, T, false), Ok(false));
-    std::fs::write(&watermark, (T + DELETE_AFTER_MS - 1).to_string()).unwrap();
-    assert_eq!(home.billing.reader_ready(done, T, false), Ok(false));
+    assert_eq!(home.billing.reader_ready(done, false), Ok(false));
+    std::fs::write(&watermark, (T - 1).to_string()).unwrap();
+    assert_eq!(home.billing.reader_ready(done, false), Ok(false));
     assert_eq!(
-        home.billing.delete_when_ready(done, T, false),
+        home.billing.delete_when_ready(done, false),
         Ok(Deletion::Waiting)
     );
-    std::fs::write(&watermark, (T + DELETE_AFTER_MS).to_string()).unwrap();
-    assert_eq!(home.billing.reader_ready(done, T, false), Ok(true));
+    std::fs::write(&watermark, T.to_string()).unwrap();
+    assert_eq!(home.billing.reader_ready(done, false), Ok(true));
     assert_eq!(
-        home.billing.delete_when_ready(done, T, false),
+        home.billing.delete_when_ready(done, false),
         Ok(Deletion::Deleted)
     );
     assert!(!home.session_folder(done).exists());
-    assert!(home.billing.delete_when_ready(active, T, false).is_err());
+    assert!(home.billing.delete_when_ready(active, false).is_err());
     assert!(home.session_folder(active).exists());
 }
 

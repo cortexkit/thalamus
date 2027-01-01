@@ -593,6 +593,10 @@ impl StandInHost {
                 .unwrap();
         }
     }
+    /// The host works on a turn, without storing anything for it.
+    pub fn start_turn(&self, session: &str) {
+        self.sessions.lock().unwrap().get_mut(session).unwrap().busy = true;
+    }
     /// The turn stops without an answer, as when the host's model call fails before
     /// anything is stored.
     pub fn stop_turn(&self, session: &str) {
@@ -1886,6 +1890,7 @@ pub fn binding_as(module: &str) -> Binding {
         role_versions: None,
         neutral_roles: false,
         spend_keys_exhausted: false,
+        person_app: false,
     };
     binding.set_folder("/tmp/project");
     binding

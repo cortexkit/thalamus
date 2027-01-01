@@ -68,6 +68,9 @@ impl Runner {
         self.store.cuts.gate.lift_hold(cut, reference);
         if returning {
             self.ask_for_returning(reference);
+        } else {
+            // A start passes over a chat that left, so since then no host has had this one.
+            self.recover_again(reference);
         }
     }
 

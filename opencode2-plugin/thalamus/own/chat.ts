@@ -58,6 +58,7 @@ const stale = () => failure(VIEW_STALE, "CortexKit can't match this chat's summa
 // All that a person sees of our summary in the chat. A model that reads the chat after this
 // plugin was removed gets the sentence, too, with the whole summary behind it.
 export const SUMMARIZED = "CortexKit summarized the messages above for the model. You can still read all of them here.";
+const NOT_NEEDED = "CortexKit no longer needs this compaction. The chat is unchanged.";
 const codeOf = (error: unknown) => (error as { code?: unknown } | null | undefined)?.code;
 const markerOf = (rows: readonly StoredRow[]) => (rows[0]?.type === "compaction" ? rows[0].id : null);
 
@@ -80,7 +81,8 @@ export type OwnOptions = {
 // `head` are the messages that go in front of a history that the app keeps.
 // While `away` is true, the chat's requests go out with OpenCode's own tools (./tools.ts).
 // `given_back` is when the answer was asked for that gave the history to the app.
-type Chat = { history: "app" | "view" | undefined; given_back?: number; guidance: string | undefined; head: PlanInsert[]; away?: boolean };
+// `running` says that a turn made a request and OpenCode hasn't reported its end.
+type Chat = { history: "app" | "view" | undefined; given_back?: number; guidance: string | undefined; head: PlanInsert[]; away?: boolean; running?: boolean };
 
 export function createOwnChats({ call, saved, clean = libraryClean, limits = async () => undefined, compacts = async () => false, waits, now = () => performance.now(), onError = () => {} }: OwnOptions) {
   const patience = createPatience(waits, now);
@@ -92,6 +94,8 @@ export function createOwnChats({ call, saved, clean = libraryClean, limits = asy
   // The chats that OpenCode was asked to compact, until it does. Its hook doesn't say whose
   // compaction it is.
   const wanted = new Set<string>();
+  // Markers that the module named while the chat's turn was still running.
+  const due = new Map<string, string>();
 
   function chatOf(session: string): Chat {
     let chat = chats.get(session);
@@ -121,17 +125,31 @@ export function createOwnChats({ call, saved, clean = libraryClean, limits = asy
     }
   }
 
-  // Tells the module about a request that has gone, and has OpenCode write the marker that
-  // the module may answer with. `queue` puts it after the turn that is running. A report
-  // that doesn't arrive is no fault: the next request tells the module where the chat is.
+  // Tells the module about a request that has gone. The module may answer with a marker that
+  // OpenCode should write. A report that doesn't arrive is no fault: the next request tells
+  // the module where the chat is.
   async function tell(ctx: Host, body: OwnRenderedBody) {
     const answer = await call("/own/step/rendered", body, REPORT_MS).catch(() => undefined);
     if (typeof answer?.marker !== "string" || answer.marker === "") return;
-    wanted.add(body.session_id);
+    due.set(body.session_id, answer.marker);
+    if (chats.get(body.session_id)?.running !== true) await writeMarker(ctx, body.session_id);
+  }
+
+  // Has OpenCode write the marker that is due. The person can have changed what looks after the
+  // chat while its turn was running, and OpenCode draws a compaction that can't be made as an
+  // error in the chat. So the module is asked first. It names a marker again that it still
+  // wants later.
+  async function writeMarker(ctx: Host, session: string) {
+    const id = due.get(session);
+    if (id === undefined) return;
+    due.delete(session);
+    const answer = await call("/own/marker", { session_id: session, asked: true }, REPORT_MS).catch(() => undefined);
+    if (!answer?.summary) return;
+    wanted.add(session);
     try {
-      await ctx.session.compact({ sessionID: body.session_id, id: answer.marker, delivery: "queue" } as Parameters<Host["session"]["compact"]>[0]);
+      await ctx.session.compact({ sessionID: session, id, delivery: "queue" } as Parameters<Host["session"]["compact"]>[0]);
     } catch (error) {
-      wanted.delete(body.session_id);
+      wanted.delete(session);
       throw error;
     }
   }
@@ -140,6 +158,7 @@ export function createOwnChats({ call, saved, clean = libraryClean, limits = asy
     const started = now();
     const session = event.sessionID;
     const chat = chatOf(session);
+    chat.running = true;
     const handed: readonly Message[] = event.messages;
     const route = `${event.model?.providerID ?? ""}/${event.model?.id ?? ""}`;
     const selection = `${route}@${event.model?.variant ?? "default"}`;
@@ -373,10 +392,13 @@ export function createOwnChats({ call, saved, clean = libraryClean, limits = asy
   // summary that a model writes and the person pays for.
   async function compaction(ctx: Host, event: SessionCompaction): Promise<void> {
     const asked = wanted.delete(event.sessionID);
-    const answer = await patience.ask("marker", (ms) => call("/own/marker", { session_id: event.sessionID, ...(asked ? { asked } : {}) }, ms))
+    const send = (ms: number) => call("/own/marker", { session_id: event.sessionID, ...(asked ? { asked } : {}) }, ms);
+    // OpenCode itself looks after a chat of the history "app", so there is nothing to wait for.
+    const answer = await (chats.get(event.sessionID)?.history === "app" ? patience.ask("marker", send) : patience.summary(send))
       .catch((error) => { onError(error); return undefined; });
     if (typeof answer?.summary !== "string" || answer.summary === "") {
-      if (asked) throw failure("cortexkit_marker_not_needed", "CortexKit no longer needs this compaction. The chat is unchanged.");
+      // OpenCode draws the error with its stack in the chat.
+      if (asked) throw Object.assign(failure("cortexkit_marker_not_needed", NOT_NEEDED), { stack: `Error: ${NOT_NEEDED}` });
       return;
     }
     const recent = await keptFrom(ctx, event.sessionID, answer.keep).catch((error) => { onError(error); return undefined; });
@@ -429,6 +451,12 @@ export function createOwnChats({ call, saved, clean = libraryClean, limits = asy
   return {
     context: contextOrApps,
     compaction,
+    // The chat's turn is over, so OpenCode can write a marker that is due.
+    async turnEnded(ctx: Host, session: string) {
+      const chat = chats.get(session);
+      if (chat) chat.running = false;
+      await writeMarker(ctx, session);
+    },
     // The module says that the chat's next request has something to ask for: a new view, or
     // another answer about who looks after its history.
     changed(session: string) {
@@ -449,6 +477,7 @@ export function createOwnChats({ call, saved, clean = libraryClean, limits = asy
     async forget(session: string) {
       chats.delete(session);
       wanted.delete(session);
+      due.delete(session);
       stitcher.forget(session);
       asks.forget(session);
       await saved.remove(session);

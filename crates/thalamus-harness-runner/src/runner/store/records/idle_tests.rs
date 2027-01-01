@@ -4,15 +4,7 @@ use rusqlite::{Connection, Transaction};
 use std::cell::Cell;
 
 fn previous_store() -> Connection {
-    let db = Connection::open_in_memory().unwrap();
-    for (name, chain) in crate::store_schema::CHAINS {
-        if name != "thalamus_idle_checks" {
-            for migration in chain {
-                db.execute_batch(migration.statements).unwrap();
-            }
-        }
-    }
-    db
+    crate::store_schema::in_memory(|name| name != "thalamus_idle_checks")
 }
 
 fn upgrade(db: &Connection) {

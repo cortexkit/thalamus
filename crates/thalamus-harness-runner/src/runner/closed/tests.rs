@@ -1123,9 +1123,12 @@ async fn tag_base_uses_the_move_checkpoint_and_does_not_invent_skipped_numbers()
         .unwrap();
     assert_eq!(
         late.messages[0].tag_base,
-        Some(20),
-        "the older line gave a higher tag before the move"
+        Some(3),
+        "the chat went on above the checkpoint, below what the moved line counted"
     );
+    let moved = rig.runner.closed_page(&history, 1, 1, 1 << 20, None);
+    let moved = moved.await.unwrap().messages.remove(0).entry;
+    assert!(moved.numbers_unknown, "another message has the number 20");
 }
 
 #[test]
@@ -1353,6 +1356,19 @@ async fn an_antigravity_call_answered_with_nothing_is_sealed_as_completed() {
         assert_eq!(tool.status, ToolStatus::Completed);
         assert_eq!(tool.output.as_ref().map(|output| output.as_str()), Some(""));
     }
+
+    // In a package, the step that stored the empty answer is the answer's place.
+    let page = chat.runner.in_use_page(&history, 1, 512, 1 << 20, None);
+    let messages = page.await.unwrap().messages;
+    let places: Vec<_> = messages[1].later.iter().collect();
+    let [place] = places[..] else {
+        panic!("one place expected")
+    };
+    assert_eq!(
+        (place.part.as_str(), place.call_id.as_str()),
+        ("quiet", "quiet")
+    );
+    assert_eq!((place.ordinal, place.index, place.slot), (3, 0, 0));
 }
 
 /// Antigravity keeps each answer to a reply's calls in a step of its own. An empty one among them
