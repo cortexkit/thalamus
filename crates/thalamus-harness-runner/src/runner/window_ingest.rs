@@ -1533,6 +1533,7 @@ fn person_run(
         first_reply: None,
         steers: vec![],
         cancel_requested: false,
+        stopped_by_person: false,
         started_at: Some(now),
         ended_at: None,
         structured_output: None,

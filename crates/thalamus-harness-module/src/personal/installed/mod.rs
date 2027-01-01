@@ -2,6 +2,7 @@ mod check;
 mod default_model;
 mod discovery;
 mod running;
+mod service;
 mod versions;
 
 pub(super) use check::{Check, Checks};

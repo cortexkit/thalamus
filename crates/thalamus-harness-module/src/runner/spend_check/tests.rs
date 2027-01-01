@@ -18,6 +18,10 @@ use tokio::time::Instant;
 mod account_release;
 #[path = "tests/claude_gate.rs"]
 mod claude_gate;
+#[path = "tests/declined.rs"]
+mod declined;
+#[path = "tests/first_step.rs"]
+mod first_step;
 #[path = "tests/refuse_limit.rs"]
 mod refuse_limit;
 #[path = "tests/reminder.rs"]
@@ -340,6 +344,11 @@ impl Rig {
     }
 
     async fn continuation(&self) -> Value {
+        self.continuation_of("two").await
+    }
+
+    /// Request `id` met the used-up limit of its account and goes to another one, on the same hold.
+    async fn continuation_of(&self, id: &str) -> Value {
         use cortexkit_role_routing::capabilities::ACCOUNT_CONTINUE;
         *self.fake.capabilities.lock().unwrap() = Some([ACCOUNT_CONTINUE.into()].into());
         self.ask(&json!({"op":"report","sequence":1,"report":{
@@ -352,7 +361,7 @@ impl Rig {
             "decision_id":"decision-b", "valid_until_ms":9_000_000,
             "budget_hold":{"hold_id":"hold-a","expires_at_ms":9_000_000}}),
         );
-        let mut moved = request("two");
+        let mut moved = request(id);
         moved["mode"] = json!("continue");
         self.ask(&moved).await
     }

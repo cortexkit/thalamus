@@ -30,6 +30,7 @@ pub(super) fn native_adopt_case(case: &str) -> bool {
             | "adopt_same_owner_readopts"
             | "adopt_send_id_reuse_names_plan"
             | "adopt_then_owner_sends"
+            | "adopt_while_a_change_waits"
             | "session_retention_adopt_policy"
     )
 }

@@ -209,7 +209,10 @@ async fn record_refusals(capture: &mut Capture, daemon: &Daemon) {
     let mut not_listed = loopback_list();
     not_listed.as_object_mut().unwrap().remove("claude-code");
     let mut update_required = loopback_list();
-    update_required["claude-code"]["versions"][0]["min_level"] = json!(HARNESS_LIST_LEVEL + 1);
+    let versions = update_required["claude-code"]["versions"].as_array_mut();
+    for version in versions.unwrap() {
+        version["min_level"] = json!(HARNESS_LIST_LEVEL + 1);
+    }
     let mut unsupported_platform = loopback_list();
     unsupported_platform["claude-code"]["versions"][0]["artifacts"]
         .as_object_mut()

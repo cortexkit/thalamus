@@ -132,6 +132,60 @@ async fn heads_start_does_not_expect_recovery_for_workers_sessions() {
     assert!(!rig.workers().wanted.load(SeqCst));
 }
 
+/// A new server can take many seconds to start. Whoever doesn't need it goes on meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_does_not_wait_for_a_new_server() {
+    let rig = Rig::new(false);
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let held = std::sync::Mutex::new(held);
+    let launches = Arc::new(AtomicUsize::new(0));
+    let count = launches.clone();
+    let launch = move || {
+        count.fetch_add(1, SeqCst);
+        let _ = held.lock().unwrap().recv();
+        Err(refusal("test_launch", "not a real server"))
+    };
+    assert!(rig.host.seams.launch.set(Box::new(launch)).is_ok());
+    let entry = json!({"harness": HARNESS, "session": "heads",
+        "host": {"id": "ses_heads", "native_id": "ses_heads",
+            "host": {"id": HARNESS, "harness": HARNESS}},
+        "project_root": "/synthetic", "lineage": "line", "lineage_no": 1, "last_activity": 10,
+        "owner": {"principal": {"kind": "reserved", "module_id": "prefrontal-core"}},
+        "key": "heads", "launch": {"session_ref": "ses_heads", "project_root": "/synthetic",
+            "open_id": uuid::Uuid::nil()},
+        "baseline": {"items": [], "tool_names": [], "accepted_generation": 0,
+            "applied_generation": 0, "rungs": {"tools": [], "system_text": []}},
+        "admission_send_id": "",
+        "content": {"harness": HARNESS, "session": "ses_heads", "server": rig.host.server_key()}});
+    serde_json::from_value::<crate::runner::SessionRecord>(entry.clone()).unwrap();
+    rig.runner
+        .store_for_test()
+        .write("ses_heads", |tx| tx.put_session(&entry, 10))
+        .unwrap();
+
+    let start = super::start(&rig.runner, &rig.host);
+    let _running = tokio::time::timeout(std::time::Duration::from_secs(20), start)
+        .await
+        .expect("the start waited for the new server");
+    rig.runner.recover().await.unwrap();
+    assert!(rig.runner.recovering_native(HARNESS, "ses_heads").unwrap());
+    assert!(
+        launches.load(SeqCst) <= 1,
+        "the chat asked for the server, too"
+    );
+
+    // Also a start that fails is over: the chat then asks its host itself.
+    drop(release);
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while launches.load(SeqCst) < 2 {
+            rig.runner.recover().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the chat wasn't recovered after the start");
+}
+
 #[tokio::test]
 async fn worker_endpoint_driver_and_health_do_not_replace_heads_host_services() {
     let rig = Rig::new(true);

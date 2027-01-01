@@ -2777,6 +2777,7 @@ async fn budget_pricing_reads_a_claude_code_step_from_the_journal_without_payer(
                 admission_id: "admission".into(),
                 expires_at_ms: u64::MAX,
                 owner: None,
+                first_step: None,
             });
             tx.put_run_state(&run.run_id, &run)
         })

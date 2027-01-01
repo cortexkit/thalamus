@@ -10,7 +10,8 @@ use cortexkit_role_llm_runner::tool_calls::{
 /// How many passes `run.tool_calls` makes while the session changes each time the lock
 /// is released for the harness to serve the run's messages, before it refuses the read as
 /// transient for the caller to ask again.
-const CALL_PASSES: usize = 3;
+const CALL_PASSES: u32 = 6;
+const CALL_PAUSE: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// The module a tool call went to: the session's native-tool registration that serves
 /// the call's tool name. The module's native-tool lane routes every call of a
@@ -1005,11 +1006,15 @@ impl Runner {
                 // The session changed while its lock was released for the harness to serve
                 // the run's messages. The page's only write, its cursor, comes after those
                 // reads, so the pass wrote nothing: it runs again from the start, under the
-                // lock. Past `CALL_PASSES` the stale refusal goes out as it is: transient,
-                // so the caller asks again.
+                // lock, after a moment, because a harness that stores several messages at once
+                // changes the session that often. Past `CALL_PASSES` the stale refusal goes
+                // out as it is: transient, so the caller asks again.
                 Err(refusal)
                     if super::io_phase::stale_refusal(&refusal) && passes < CALL_PASSES =>
                 {
+                    drop(guard.take());
+                    tokio::time::sleep(CALL_PAUSE * passes).await;
+                    guard = Some(self.lock(&session_ref).await);
                     passes += 1;
                 }
                 page => return page,
