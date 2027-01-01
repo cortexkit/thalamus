@@ -344,7 +344,8 @@ impl Endpoint {
     /// than [`crate::bridge::shim_v4::WORDS_WAIT`] for it.
     async fn before_words(&self, reference: &str, events: &Value) {
         if self.intake.starts_words(reference, events) {
-            let taken = self.take_in_before_words(reference);
+            // Boxed: the read's future is too large to move through a worker thread's stack.
+            let taken = Box::pin(self.take_in_before_words(reference));
             let _ = tokio::time::timeout(crate::bridge::shim_v4::WORDS_WAIT, taken).await;
         }
     }
