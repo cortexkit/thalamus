@@ -1429,7 +1429,39 @@ impl Subject {
             *instance.state.events.lock().unwrap() = Some(Arc::new(bus));
         }
         self.captures.lock().unwrap().launched(root);
+        self.host_back(root).await?;
         Ok(instance)
+    }
+
+    /// Waits for the OpenCode server that a start brings back for its recorded sessions. Until
+    /// then a session's head can't name the model's limits, so a case that compares two heads
+    /// around a refusal would see a change that the refusal didn't make.
+    async fn host_back(&self, root: &Path) -> Result<(), HarnessError> {
+        if self.host != Host::OpenCode2 {
+            return Ok(());
+        }
+        // Only a running server answers this, and it leaves no session behind. The scope is one of
+        // its own: a case counts on finding the epoch of the cases' scope as it left it.
+        let mut stamp = self.owner_stamp();
+        if let Some(scope) = &mut stamp.scope {
+            scope.scope_ref = "host-back".into();
+        }
+        let route = self.bound_root(root, "host-back", &stamp).await?;
+        for _ in 0..240 {
+            let asked = route
+                .request("session.upload_status", json!({"upload_id":"none"}))
+                .await;
+            let recovering = matches!(&asked,
+                Ok(cortexkit_role_llm_runner_conformance::Reply::Error(refusal))
+                    if refusal.detail.as_ref().is_some_and(|d| d["reason"] == "recovering"));
+            if !recovering {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        Err(error(
+            "the OpenCode server did not come back after the start",
+        ))
     }
     async fn bound(
         &self,
@@ -1637,6 +1669,7 @@ impl Harness for Subject {
             ),
         );
         self.captures.lock().unwrap().launched(root);
+        self.host_back(root).await?;
         Ok(held.instance)
     }
     async fn kill_at(
@@ -4494,6 +4527,7 @@ fn advertised_host(host: Host) -> BTreeSet<Capability> {
         Capability::SpendingUnsettled,
         Capability::FollowsFolder,
         Capability::OtherKeyAtLimit,
+        Capability::SelectedTurn,
     ]);
     // The kit selects cases before startup. The gateway and the configured
     // loopback providers add both cache groups to the live role description.

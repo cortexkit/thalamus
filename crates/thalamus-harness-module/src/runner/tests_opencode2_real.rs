@@ -10339,8 +10339,20 @@ fn process_cpu_us() -> u64 {
 
 /// One call to the rig's OpenCode 2 server API, through the server's holder as the module
 /// makes every call (a change carrying an op id of its own). A large body goes through a
-/// file.
+/// file. A chat can still be busy with the marker of an applied view when its turn is over, so
+/// a call that is refused for that is made again.
 fn server_api(rig: &Rig, method: &str, path: &str, body: Option<&Value>) -> Value {
+    let waits_until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let answer = server_api_once(rig, method, path, body);
+        if answer["_tag"] != "SessionBusyError" || std::time::Instant::now() > waits_until {
+            return answer;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
+fn server_api_once(rig: &Rig, method: &str, path: &str, body: Option<&Value>) -> Value {
     let Some(crate::opencode2::Reach::Held(endpoint)) =
         crate::opencode2::server_endpoint(&rig.root.join("opencode2-server").to_string_lossy())
     else {
