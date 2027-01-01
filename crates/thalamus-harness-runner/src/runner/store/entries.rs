@@ -490,7 +490,7 @@ impl BodyRead {
     /// chats, so a question to it waits for them and holds them up.
     ///
     /// [`HarnessContent::on_disk`]: super::harness_content::HarnessContent::on_disk
-    fn from_disk(&self, entries: &mut [Entry], mut wanted: Vec<usize>) -> Vec<usize> {
+    fn fill_from_disk(&self, entries: &mut [Entry], mut wanted: Vec<usize>) -> Vec<usize> {
         if wanted.is_empty() || super::super::recovery_reads::local_only() {
             return wanted;
         }
@@ -506,8 +506,8 @@ impl BodyRead {
         wanted
     }
 
-    /// [`Self::from_disk`] on a blocking thread.
-    async fn from_disk_later(
+    /// [`Self::fill_from_disk`] on a blocking thread.
+    async fn fill_from_disk_later(
         self: &std::sync::Arc<Self>,
         mut entries: Vec<Entry>,
         wanted: Vec<usize>,
@@ -521,7 +521,7 @@ impl BodyRead {
             return Ok((entries, wanted));
         }
         tokio::task::spawn_blocking(move || {
-            let wanted = read.from_disk(&mut entries, wanted);
+            let wanted = read.fill_from_disk(&mut entries, wanted);
             (entries, wanted)
         })
         .await
@@ -558,7 +558,7 @@ pub(crate) fn fill_bodies(
         return Ok(entries);
     };
     let wanted = read.wanted(&mut entries);
-    let wanted = read.from_disk(&mut entries, wanted);
+    let wanted = read.fill_from_disk(&mut entries, wanted);
     if wanted.is_empty() {
         return Ok(entries);
     }
@@ -610,7 +610,7 @@ async fn fill_bodies_with_run(
     };
     let wanted = read.wanted(&mut entries);
     let read = std::sync::Arc::new(read);
-    let (mut entries, wanted) = read.from_disk_later(entries, wanted).await?;
+    let (mut entries, wanted) = read.fill_from_disk_later(entries, wanted).await?;
     if wanted.is_empty() {
         return Ok(entries);
     }
@@ -671,7 +671,7 @@ pub(crate) async fn fill_each_later(
     };
     let wanted = read.wanted(&mut entries);
     let read = std::sync::Arc::new(read);
-    let (mut entries, wanted) = read.from_disk_later(entries, wanted).await?;
+    let (mut entries, wanted) = read.fill_from_disk_later(entries, wanted).await?;
     let mut found = if wanted.is_empty() {
         Default::default()
     } else {
