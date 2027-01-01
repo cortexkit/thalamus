@@ -8,6 +8,8 @@ use cortexkit_role_llm_runner::subscribe::{kinds, SubscribeFrom};
 use std::collections::HashMap;
 
 pub(super) mod call_times;
+#[cfg(test)]
+mod lanes_tests;
 mod ordered;
 #[cfg(test)]
 mod ordered_tests;
@@ -50,6 +52,24 @@ const SUBSCRIBE_BATCH: usize = 256;
 
 /// The refusal of a well-formed resume cursor the runner no longer holds. A subscriber
 /// drops it, attaches `live` and reads the session's head.
+/// Whether `lanes` of a subscribe request asks for the live words, too. Without the member a
+/// subscription has both lanes.
+fn follows_words(lanes: Option<&Value>) -> Result<bool, Refusal> {
+    let asked = match lanes {
+        None | Some(Value::Null) => return Ok(true),
+        Some(lanes) => lanes.as_array().map(|lanes| {
+            let names = lanes.iter().map(Value::as_str);
+            names.collect::<Vec<_>>()
+        }),
+    };
+    match asked.as_deref() {
+        Some([Some(kinds::CONTROL)]) => Ok(false),
+        Some([Some(kinds::CONTROL), Some(kinds::DISPLAY)])
+        | Some([Some(kinds::DISPLAY), Some(kinds::CONTROL)]) => Ok(true),
+        _ => Err(Refusal::invalid("lanes")),
+    }
+}
+
 fn cursor_expired() -> Refusal {
     Refusal::new(
         errors::CURSOR_EXPIRED,
@@ -238,8 +258,11 @@ pub struct Subscription {
     /// open subscriptions, not only its later ones.
     binding: Binding,
     check_parent_link: bool,
-    changes: tokio::sync::watch::Receiver<u64>,
-    display: tokio::sync::broadcast::Receiver<Value>,
+    changes: tokio::sync::watch::Receiver<store::Changes>,
+    /// The live words. `None` for a subscriber that asked for the control lane alone.
+    display: Option<tokio::sync::broadcast::Receiver<Value>>,
+    /// The change signal as the last page was read.
+    seen: store::Changes,
     attach: Vec<Value>,
     replay_through: Option<Cursor>,
     restart_gap: bool,
@@ -299,8 +322,12 @@ impl Runner {
         }
         self.admit_session(binding, ops::SESSION_SUBSCRIBE)?;
         if let Some(name) = params.as_object().and_then(|p| {
-            p.keys()
-                .find(|k| !matches!(k.as_str(), "from" | "limits" | "live_ids" | "block_order"))
+            p.keys().find(|k| {
+                !matches!(
+                    k.as_str(),
+                    "from" | "limits" | "live_ids" | "block_order" | "lanes"
+                )
+            })
         }) {
             return Err(Refusal::invalid(name.clone()));
         }
@@ -334,6 +361,9 @@ impl Runner {
             Some(Value::Bool(true)) if self.block_order_on(binding.harness()) => true,
             _ => return Err(Refusal::invalid("block_order")),
         };
+        // Without the words there is nothing that those two change.
+        let words = follows_words(params.get("lanes"))?;
+        let (live_ids, block_order) = (live_ids && words, block_order && words);
         let session_ref = binding.session_ref()?;
         let limits = params
             .get("limits")
@@ -437,12 +467,16 @@ impl Runner {
         };
         let mut states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
         let state = states.entry(session_ref.clone()).or_default();
-        let display = if block_order {
-            state.ordered_sender.subscribe()
-        } else {
-            state.sender.subscribe()
-        };
-        let mut attach = if block_order {
+        let display = words.then(|| {
+            if block_order {
+                state.ordered_sender.subscribe()
+            } else {
+                state.sender.subscribe()
+            }
+        });
+        let mut attach = if !words {
+            Vec::new()
+        } else if block_order {
             let mut frames = stored_snapshot;
             frames.extend(state.ordered_replay(live_ids, &pending_attach));
             if !frames.is_empty() {
@@ -454,13 +488,14 @@ impl Runner {
         };
         // The step in flight as it stands follows its replayed controls, opened by a
         // reset even when it has no live words yet (a reply whose calls are running, say).
-        if step.is_some() && attach.is_empty() {
+        if words && step.is_some() && attach.is_empty() {
             attach.push(json!({"type":"display_reset"}));
         }
         // Later than the end of any run that the replayed controls hold.
         let attach_order = state.next_order();
         let attach_through = last.clone().filter(|_| block_order && !attach.is_empty());
-        let restart_gap = requested_after
+        let restart_gap = words
+            && requested_after
             && after.as_ref().is_some_and(|after| {
                 self.restart_display_gaps
                     .get(&session_ref)
@@ -473,6 +508,7 @@ impl Runner {
             check_parent_link,
             changes,
             display,
+            seen: Default::default(),
             attach,
             replay_through: last,
             restart_gap,
@@ -513,7 +549,13 @@ impl Runner {
             if before != subscription.after {
                 continue;
             }
-            if subscription.changes.changed().await.is_err() {
+            let seen = subscription.seen;
+            let words = subscription.display.is_some();
+            let changed = subscription
+                .changes
+                .wait_for(|now| now.stored != seen.stored || (words && *now != seen))
+                .await;
+            if changed.is_err() {
                 return Err("the session's change signal closed".into());
             }
         }
@@ -617,7 +659,7 @@ impl Runner {
             return Err(Box::new(ReadRevoked(held.into())));
         }
         // Whatever the snapshot below misses raises the signal again ([`Self::events_follow`]).
-        subscription.changes.borrow_and_update();
+        subscription.seen = *subscription.changes.borrow_and_update();
         // Check the lineage and fetch its page in one snapshot so a concurrent prune
         // cannot remove events from a page that still sees the previous lineage.
         let page = self.store.snapshot(&subscription.session_ref, |tx| {
@@ -1071,8 +1113,10 @@ impl Runner {
         let mut block_frames = BTreeMap::new();
         let mut block_seals = BTreeMap::new();
         let mut attached_now = false;
-        let events_first =
-            replay_done && !awaits_words && (full || self.events_follow(subscription)?);
+        let events_first = subscription.display.is_some()
+            && replay_done
+            && !awaits_words
+            && (full || self.events_follow(subscription)?);
         // The control page may have been read before a stamp change committed. Check
         // under the same lock as the drain so new words cannot slip past that control.
         let states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
@@ -1108,8 +1152,8 @@ impl Runner {
                         )
                     }),
             );
-            loop {
-                match subscription.display.try_recv() {
+            while let Some(words) = &mut subscription.display {
+                match words.try_recv() {
                     Ok(mut event) => {
                         let order = take_order(&mut event);
                         // Text keyed by `live_id` goes only to a subscriber that asked for
@@ -3773,7 +3817,8 @@ impl Runner {
             tracing::info!(target: "thalamus-harness.display", session, mid, events,
                 "live text arrived after its message finished; readers get it from the transcript");
         }
-        self.store.window_changed(session);
+        // The controls of the batch raised the signal when they were stored.
+        self.store.words_changed(session);
         Ok(())
     }
 }

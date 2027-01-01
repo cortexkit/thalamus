@@ -519,6 +519,14 @@ const LINE_CHANGED_FROM: &str = "SELECT MIN(ordinal) FROM (
         AND NOT EXISTS(SELECT 1 FROM harness_runner_entry o WHERE o.session_ref=?1 AND o.lineage=?2
             AND o.ordinal=n.ordinal))";
 
+/// A session's change signal: how often what is stored of it changed, and how often only its live
+/// words did. A reader that doesn't follow the words needn't wake for them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Changes {
+    pub stored: u64,
+    pub words: u64,
+}
+
 #[derive(Clone)]
 pub struct Store {
     db: damage::MainDatabase,
@@ -540,7 +548,7 @@ pub struct Store {
     /// Readers of each session's harness store, from which host messages are read back.
     pub content: Arc<harness_content::ContentSources>,
     /// Per session: a counter bumped after each committed write that appended events.
-    signals: Arc<Mutex<HashMap<String, watch::Sender<u64>>>>,
+    signals: Arc<Mutex<HashMap<String, watch::Sender<Changes>>>>,
     native_sessions: Arc<Mutex<native_sessions::Index>>,
     refusal_health: Arc<Mutex<refusal_health::Index>>,
     /// What `own_signs.sql` decided for this store, once it was asked.
@@ -2213,24 +2221,24 @@ impl Store {
             .db
             .with_read(|conn| thalamus_harness::high_water::is_moved_reference(conn, reference))?)
     }
-    fn sender(&self, session_ref: &str) -> watch::Sender<u64> {
+    fn sender(&self, session_ref: &str) -> watch::Sender<Changes> {
         self.signals
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .entry(session_ref.to_owned())
-            .or_insert_with(|| watch::channel(0).0)
+            .or_insert_with(|| watch::channel(Changes::default()).0)
             .clone()
     }
     /// A receiver of `session_ref`'s change signal. It sees every bump made after it was
     /// created, so a reader that subscribes before reading never misses an append. It
     /// subscribes under the map's lock, so [`Store::forget_unread_signals`] never drops
     /// the sender between its lookup and the subscription.
-    pub fn changes(&self, session_ref: &str) -> watch::Receiver<u64> {
+    pub fn changes(&self, session_ref: &str) -> watch::Receiver<Changes> {
         self.signals
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .entry(session_ref.to_owned())
-            .or_insert_with(|| watch::channel(0).0)
+            .or_insert_with(|| watch::channel(Changes::default()).0)
             .subscribe()
     }
     /// Drop the change signal of each session `forget` names that no reader receives: a
@@ -2243,7 +2251,16 @@ impl Store {
     }
     pub(crate) fn window_changed(&self, session_ref: &str) {
         self.sender(session_ref)
-            .send_modify(|n| *n = n.wrapping_add(1));
+            .send_modify(|changes| changes.stored = changes.stored.wrapping_add(1));
+    }
+    #[cfg(test)]
+    pub(crate) fn event_reads(&self) -> u64 {
+        self.event_reads.load(Ordering::SeqCst)
+    }
+    /// Live words of the session changed, and nothing that is stored.
+    pub(crate) fn words_changed(&self, session_ref: &str) {
+        self.sender(session_ref)
+            .send_modify(|changes| changes.words = changes.words.wrapping_add(1));
     }
     /// Write transactions so far by the source line that opened each (reads through
     /// [`Store::read`] are not counted).
@@ -2628,7 +2645,7 @@ impl Store {
         // reads the events this write appended (or the lifetime it ended).
         if appended {
             self.sender(session_ref)
-                .send_modify(|n| *n = n.wrapping_add(1));
+                .send_modify(|changes| changes.stored = changes.stored.wrapping_add(1));
         }
         Ok(value)
     }
@@ -2824,7 +2841,7 @@ impl Store {
         }
         if appended {
             self.sender(session_ref)
-                .send_modify(|n| *n = n.wrapping_add(1));
+                .send_modify(|changes| changes.stored = changes.stored.wrapping_add(1));
         }
         Ok(value)
     }
