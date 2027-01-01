@@ -140,7 +140,7 @@ async fn app_harness_move_freeze_status_and_hold_rollback_together() {
             )
         })
         .unwrap();
-    assert!(call(&f, &owner, FREEZE, json!({}), "").await.is_err());
+    assert!(f.runner.test_hold_move_source(&owner).await.is_err());
     assert_eq!(saved(&f, &reference, &key)["state"], "accepted");
     assert!(f
         .store

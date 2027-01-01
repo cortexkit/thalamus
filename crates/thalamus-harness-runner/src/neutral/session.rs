@@ -156,7 +156,7 @@ pub struct Facts {
     /// The harness Setup names for the sessions the provider creates for this session's
     /// work (`child_harness`, W5.1), when the session's own host can't create them.
     pub child_harness: Option<String>,
-    /// Whether the session's host compacts by itself, which Setup says (`host_can_compact`).
+    /// Whether the session's host can compact it, which Setup says (`host_can_compact`).
     pub host_can_compact: bool,
     /// Whether every request of the session is planned behind its Setup, one after the other,
     /// as in a person's own app. Then a view that the provider hands over while Setup is open
@@ -3713,25 +3713,19 @@ impl Compaction {
         project(&entries)
     }
 
-    /// Full `session.entries` projection of an already checked, indexed message. The
-    /// same declaration gates and token counts apply without loading the other messages
-    /// in the model's current request.
-    pub(crate) fn full_read_entry(
+    /// `entry` with token counts, for a copy that outlives the harness's own. It keeps what the
+    /// provider's Setup must allow on a read (parts that the host leaves out, and the host's own
+    /// parts): this process knows that only after the chat's first step, and a read of the copy
+    /// applies it then.
+    pub(crate) fn whole_entry(
         &self,
-        session_ref: &str,
         entry: &Entry,
         model: Option<&ModelRef>,
         speaks_for: bool,
     ) -> Entry {
         let counting = model.map(|model| self.counts.counting(model));
-        self.with_read_entries(session_ref, std::slice::from_ref(entry), |entries| {
-            super::read::form(
-                &entries[0],
-                &cortexkit_role_compaction::read::Detail::Full,
-                counting.as_ref(),
-                speaks_for,
-            )
-        })
+        let full = cortexkit_role_compaction::read::Detail::Full;
+        super::read::form(entry, &full, counting.as_ref(), speaks_for)
     }
 
     /// Whether the session's provider reads whom an entry speaks for. It takes the session's

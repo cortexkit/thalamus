@@ -1,16 +1,16 @@
 [package]
 name = "thalamus-harness-archive"
-version = "0.1.10"
+version = "0.1.11"
 edition = "2021"
 license.workspace = true
 publish = false
 description = "A chat's closed messages, kept in Model Runner's sealed session format."
 
 [dependencies]
-broca-neutral = { git = "https://github.com/cortexkit/broca.git", rev = "49c5855c2666e99b0d8d4585b0fee4e6dcddd79c" }
-broca-protocol = { git = "https://github.com/cortexkit/broca.git", rev = "49c5855c2666e99b0d8d4585b0fee4e6dcddd79c" }
-broca-records = { git = "https://github.com/cortexkit/broca.git", rev = "49c5855c2666e99b0d8d4585b0fee4e6dcddd79c" }
-broca-session-store = { git = "https://github.com/cortexkit/broca.git", rev = "49c5855c2666e99b0d8d4585b0fee4e6dcddd79c" }
+broca-neutral = { git = "https://github.com/cortexkit/broca.git", rev = "7af7bddab09b227d645bd3a70b6eb8e8fb5c058c" }
+broca-protocol = { git = "https://github.com/cortexkit/broca.git", rev = "7af7bddab09b227d645bd3a70b6eb8e8fb5c058c" }
+broca-records = { git = "https://github.com/cortexkit/broca.git", rev = "7af7bddab09b227d645bd3a70b6eb8e8fb5c058c" }
+broca-session-store = { git = "https://github.com/cortexkit/broca.git", rev = "7af7bddab09b227d645bd3a70b6eb8e8fb5c058c" }
 cortexkit-compaction-view = { workspace = true }
 cortexkit-lease = "0.1.8"
 cortexkit-role-compaction = { workspace = true }
@@ -27,4 +27,4 @@ tempfile = { workspace = true }
 tokio = { workspace = true }
 
 [target.'cfg(windows)'.dev-dependencies]
-broca-owner-only = { git = "https://github.com/cortexkit/broca.git", rev = "49c5855c2666e99b0d8d4585b0fee4e6dcddd79c" }
+broca-owner-only = { git = "https://github.com/cortexkit/broca.git", rev = "7af7bddab09b227d645bd3a70b6eb8e8fb5c058c" }

@@ -141,7 +141,7 @@ test("a chat gets the tools and the guidance ahead of its first request, and the
     format: 1, app: { harness: "pi", version: PI_VERSION, pid: process.pid, uptime_ms: uptime }, plugin: VERSION, folder: pi.cwd,
     store: { sessions: join(pi.agentDir, "sessions"), config: pi.agentDir },
   } });
-  assert.deepEqual(pi.sent.find(({ method }) => method === "personal.open")!.params, { session_id: pi.manager.getSessionId(), file: pi.manager.getSessionFile() });
+  assert.deepEqual(pi.sent.find(({ method }) => method === "personal.open")!.params, { session_id: pi.manager.getSessionId(), file: pi.manager.getSessionFile(), compacts: true, first: true });
   const [first, second] = pi.requests;
   assert.match(first!.system, /\n\nUse the tools\.$/);
   // Pi keeps its own grep switched off; ours takes its place switched on.
@@ -320,7 +320,7 @@ test("a chat without a file gets the tools, and Pi looks after its history", asy
   pi.replies("hello");
   await pi.session.prompt("Hi");
   await settle();
-  assert.deepEqual(pi.sent.find(({ method }) => method === "personal.open")!.params, { session_id: pi.manager.getSessionId() });
+  assert.deepEqual(pi.sent.find(({ method }) => method === "personal.open")!.params, { session_id: pi.manager.getSessionId(), compacts: true, first: true });
   assert.ok(!pi.paths().includes("/own/step"));
   assert.match(pi.requests[0]!.system, /Use the tools\.$/);
 });

@@ -18,6 +18,19 @@ fn calls(value: &Value) -> impl Iterator<Item = &Value> {
     parts(value).filter_map(|part| part.get("functionCall"))
 }
 
+/// The texts of a model step that a reader sees, before they are cleaned.
+pub(crate) fn answers(value: &Value) -> impl Iterator<Item = &str> {
+    let parts = value["parts"]
+        .as_array()
+        .filter(|_| value["role"] == "model");
+    parts
+        .into_iter()
+        .flatten()
+        .filter(|part| part["thought"] != true)
+        .filter_map(|part| part["text"].as_str())
+        .map(crate::neutral::antigravity::next_turn::without_next_turn)
+}
+
 /// A reader sees the visible answer without echoed message numbers and without a turn that
 /// the model made up after it. Run this only on a verified copy, never on the native step
 /// used to replay a checkpoint.
