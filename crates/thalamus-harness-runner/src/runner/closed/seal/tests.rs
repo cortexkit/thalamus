@@ -13,7 +13,7 @@ const KEY: [u8; 32] = [7; 32];
 
 /// A vault that holds one key and can be locked.
 #[derive(Default)]
-pub(in crate::runner::closed) struct Vault(pub AtomicBool);
+pub(in crate::runner) struct Vault(pub AtomicBool);
 
 #[async_trait::async_trait]
 impl ClosedKeys for Arc<Vault> {
@@ -26,7 +26,7 @@ impl ClosedKeys for Arc<Vault> {
     }
 }
 
-pub(in crate::runner::closed) struct Sealed {
+pub(in crate::runner) struct Sealed {
     pub rig: Rig,
     pub folder: tempfile::TempDir,
     pub vault: Arc<Vault>,

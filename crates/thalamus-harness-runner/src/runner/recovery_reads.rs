@@ -33,6 +33,7 @@ pub(super) fn stored_read(method: &str) -> bool {
         ops::SESSION_HEAD
             | ops::SESSION_READ
             | ops::SESSION_HISTORY
+            | ops::SESSION_OUTLINE
             | ops::RUN_STATUS
             | ops::RUN_RESULT
             | ops::SESSION_SEND_STATUS
@@ -133,6 +134,7 @@ impl Runner {
                     ops::SESSION_HEAD => text(Box::pin(self.head(binding, params)).await?),
                     ops::SESSION_READ => Box::pin(self.read(binding, params)).await,
                     ops::SESSION_HISTORY => Box::pin(self.history(binding, params)).await,
+                    ops::SESSION_OUTLINE => Box::pin(self.outline(binding, params)).await,
                     ops::RUN_STATUS => text(Box::pin(self.run_status(binding, params)).await?),
                     ops::RUN_RESULT => text(Box::pin(self.run_result(binding, params)).await?),
                     ops::SESSION_SEND_STATUS | ops::SEND_STATUS => {
