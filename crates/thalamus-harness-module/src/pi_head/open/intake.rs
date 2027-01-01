@@ -237,6 +237,28 @@ fn unsent_reply(entry: &Value) -> bool {
         && message["content"].as_array().is_none_or(Vec::is_empty)
 }
 
+/// How far a read takes in Pi's journal.
+#[derive(Clone, Copy, PartialEq)]
+enum Until {
+    End,
+    /// Without the reply that the journal ends with, if it ends with one.
+    NewestReply,
+}
+
+/// Take the reply that `batch` ends with off it, with what follows it.
+fn leave_newest_reply(batch: &mut PathBatch) {
+    let is_reply = |found: &Found| found.entry["message"]["role"] == "assistant";
+    let before = |found: &Found| counted(&found.entry) && !is_reply(found);
+    let end = batch
+        .entries
+        .iter()
+        .rposition(before)
+        .map_or(0, |at| at + 1);
+    if batch.entries[end..].iter().any(is_reply) {
+        batch.entries.truncate(end);
+    }
+}
+
 fn id_of(entry: &Value) -> Option<&str> {
     entry["id"].as_str().filter(|id| !id.is_empty())
 }
@@ -493,6 +515,14 @@ impl Endpoint {
         self.take_in_for(reference, step, None).await
     }
 
+    /// [`Self::take_in`] before the first words of a reply. A short reply can stand in the journal
+    /// by then. It is left for the read after its words, because the runner drops the words of a
+    /// reply that is stored.
+    pub(super) async fn take_in_before_words(&self, reference: &str) -> Result<(), &'static str> {
+        self.take_in_until(reference, false, None, Until::NewestReply)
+            .await
+    }
+
     /// [`Self::take_in`] for the model request whose request id is `request`, which its
     /// step confirmation names: a retry of that same request then records nothing again
     /// ([`crate::runner::Runner::batch_read_at`]).
@@ -501,6 +531,17 @@ impl Endpoint {
         reference: &str,
         step: bool,
         request: Option<&str>,
+    ) -> Result<(), &'static str> {
+        self.take_in_until(reference, step, request, Until::End)
+            .await
+    }
+
+    async fn take_in_until(
+        &self,
+        reference: &str,
+        step: bool,
+        request: Option<&str>,
+        until: Until,
     ) -> Result<(), &'static str> {
         use crate::bridge::shim_v4::{SESSION_BUSY, STORE_BUSY};
         self.runner
@@ -520,7 +561,7 @@ impl Endpoint {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             let result = self
-                .take_in_once(reference, session, step, request, &mut reader)
+                .take_in_once(reference, session, step, request, until, &mut reader)
                 .await;
             reader
                 .journal
@@ -555,6 +596,7 @@ impl Endpoint {
         session: &str,
         step: bool,
         request: Option<&str>,
+        until: Until,
         reader: &mut Reader,
     ) -> Result<(), &'static str> {
         // Calls handed out from here on belong to steps this read doesn't show yet.
@@ -717,6 +759,10 @@ impl Endpoint {
             }
         }
         loop {
+            // With a prefix, the line already holds entries of this batch.
+            if until == Until::NewestReply && !batch.more && prefix == 0 {
+                leave_newest_reply(&mut batch);
+            }
             if !batch.entries.is_empty() {
                 after = Some(last_id(&batch)?);
             }

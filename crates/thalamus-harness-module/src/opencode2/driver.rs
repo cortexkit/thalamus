@@ -1171,6 +1171,7 @@ impl Driver {
             launched_at_ms,
             order,
             last,
+            Some(&self.schedule(native)),
             |id, mid| host.land(id, mid),
         )
         .await
@@ -1636,6 +1637,7 @@ pub(crate) async fn ingest(
         launched_at_ms,
         None,
         false,
+        None,
         land,
     )
     .await
@@ -1646,7 +1648,8 @@ pub(crate) async fn ingest(
 /// names its delivery, and `land` settles that receipt before the runner reads the
 /// message, so the run it belongs to knows its prompt arrived. Messages up to the first
 /// unfinished reply from the current server are stored; the rest wait for a later pass.
-/// An unfinished reply older than `launched_at_ms` is stored as abandoned. `read_at` is where the
+/// An unfinished reply older than `launched_at_ms` is stored as abandoned. A reply whose live words
+/// `schedule` holds is stored once they went out. `read_at` is where the
 /// runner's hand-outs of calls stood when the messages were read
 /// ([`Runner::batch_read_at`]). Answers what [`store_rows`] stored.
 #[allow(clippy::too_many_arguments)]
@@ -1659,6 +1662,7 @@ async fn ingest_ordered(
     launched_at_ms: Option<u64>,
     order: Option<&OpencodeOrder>,
     last: bool,
+    schedule: Option<&Schedule>,
     land: impl Fn(&str, &str) -> Result<(), crate::Error>,
 ) -> Result<Stored, crate::Error> {
     #[cfg(test)]
@@ -1674,6 +1678,7 @@ async fn ingest_ordered(
             launched_at_ms,
             order,
             last,
+            schedule,
             ..IntakeSource::default()
         },
     )
@@ -1741,6 +1746,7 @@ pub(crate) async fn store_rows(
             launched_at_ms,
             order: None,
             last: false,
+            schedule: None,
         },
     )
     .await
@@ -1753,6 +1759,8 @@ struct IntakeSource<'a> {
     launched_at_ms: Option<u64>,
     order: Option<&'a OpencodeOrder>,
     last: bool,
+    /// Whose live words may wait until the messages before their reply are stored.
+    schedule: Option<&'a Schedule>,
 }
 
 async fn store_rows_inner(
@@ -1768,6 +1776,7 @@ async fn store_rows_inner(
         launched_at_ms,
         order,
         last,
+        schedule,
     }: IntakeSource<'_>,
 ) -> Result<Stored, crate::Error> {
     for row in &fresh {
@@ -1876,6 +1885,18 @@ async fn store_rows_inner(
                 }
                 stopped_at = id.map(str::to_owned);
                 break;
+            }
+            let held = schedule.zip(id);
+            if let Some((schedule, id)) = held.filter(|(words, id)| words.holds_words(id)) {
+                wrote |= !messages.is_empty();
+                let before = Intake {
+                    observes: false,
+                    ..intake
+                };
+                before
+                    .store(std::mem::take(&mut messages), &mut abandoned, &mut pace)
+                    .await?;
+                schedule.let_words_go(id).await;
             }
             replies.push(row.clone());
         }
@@ -2682,6 +2703,13 @@ mod live {
             }
         }
 
+        /// What is queued now. Events from before a gap are gone, and [`Self::take`] tells of it.
+        pub(super) fn arrived(&self) -> Vec<Value> {
+            let mut waiting = self.waiting.lock().unwrap();
+            waiting.bytes = 0;
+            waiting.events.drain(..).collect()
+        }
+
         /// End the queue: its task stops, and what it held goes.
         pub(super) fn close(&self) {
             let mut waiting = self.waiting.lock().unwrap();
@@ -3030,8 +3058,7 @@ mod live {
                 forget(&mut replies, "queue_overflow");
             }
             while dropped || !events.is_empty() {
-                let later = events.iter().skip(1).position(starts_reply);
-                let rest = later.map(|at| events.split_off(at + 1));
+                let mut held = None;
                 let announced = events.first().and_then(|first| first[ANNOUNCED].as_u64());
                 if let Some(announced) = announced {
                     let Some(schedule) = driver.upgrade().map(|driver| driver.schedule(&native))
@@ -3039,9 +3066,13 @@ mod live {
                         return;
                     };
                     let since = tokio::time::Instant::now();
-                    let stored = schedule
-                        .read_up_to(announced, crate::bridge::shim_v4::WORDS_WAIT)
+                    let reply = events[0]["data"]["assistantMessageID"]
+                        .as_str()
+                        .unwrap_or_default();
+                    let (out, stored) = schedule
+                        .hold_words(reply, announced, crate::bridge::shim_v4::WORDS_WAIT)
                         .await;
+                    held = Some(out);
                     let waited = since.elapsed();
                     if !stored {
                         tracing::info!(target: "opencode2", session = %native,
@@ -3051,7 +3082,12 @@ mod live {
                             waited_ms = waited.as_millis() as u64,
                             "a reply's live text waited for the messages before it");
                     }
+                    // The reply may be stored as soon as its words went out, so what came
+                    // meanwhile goes with them.
+                    events.extend(queue.arrived());
                 }
+                let later = events.iter().skip(1).position(starts_reply);
+                let rest = later.map(|at| events.split_off(at + 1));
                 let (batch, lost) = batch(&mut replies, &events);
                 let gap = std::mem::take(&mut dropped) || lost;
                 events = rest.unwrap_or_default();
@@ -3071,6 +3107,7 @@ mod live {
                 if let Err(error) = runner.ingest_events(&reference, batch).await {
                     tracing::debug!(target: "opencode2", session = %native, error, "live frames were not taken");
                 }
+                drop(held);
             }
         }
     }

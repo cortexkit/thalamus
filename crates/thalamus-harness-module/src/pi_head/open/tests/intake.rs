@@ -339,6 +339,14 @@ async fn a_replys_first_words_wait_for_what_pi_wrote_before_it() {
     assert!(!stored("u2"));
     say("live-two", "Two").await.unwrap();
     assert!(stored("u2"));
+    // A short reply is in the journal by the time its words come. Their reader has to get them
+    // before the reply is stored.
+    let short = [user("u3", Some("u2"), "again"), reply("a3", "u3", "Three")];
+    pi_writes(&f, &key, &short);
+    say("live-three", "Three").await.unwrap();
+    assert!(stored("u3") && !stored("a3"));
+    f.endpoint.take_in(&key, false).await.unwrap();
+    assert!(stored("a3"));
 }
 
 async fn served(f: &Fixture, key: &str, core: &crate::runner::Binding) -> String {

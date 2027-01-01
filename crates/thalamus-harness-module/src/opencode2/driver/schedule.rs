@@ -163,6 +163,7 @@ pub(super) struct Schedule {
     /// How many changes the server announced, and how many of them a pass has read.
     announced: AtomicU64,
     read: tokio::sync::watch::Sender<u64>,
+    words: tokio::sync::watch::Sender<Words>,
     /// Keep the worker holder through debounce and backoff, not just the read.
     pending: Mutex<Option<super::super::idle::Activity>>,
     /// Until when the session's execution has just ended (see [`SETTLE`]).
@@ -172,6 +173,24 @@ pub(super) struct Schedule {
     started: AtomicBool,
     /// The session is no longer hosted: its task ends.
     closed: AtomicBool,
+}
+
+/// The live words of the newest reply, as they wait for the messages before it.
+#[derive(Default)]
+enum Words {
+    #[default]
+    Out,
+    Held(String),
+    LetGo(String),
+}
+
+/// Says when it's dropped that the words it was given for went out.
+pub(super) struct WordsOut(Arc<Schedule>);
+
+impl Drop for WordsOut {
+    fn drop(&mut self) {
+        self.0.words.send_replace(Words::Out);
+    }
 }
 
 impl Schedule {
@@ -192,12 +211,48 @@ impl Schedule {
         self.announced.load(Ordering::SeqCst)
     }
 
-    /// Wait until a pass has read the first `changes` changes, for at most `longest`. Answers
-    /// whether one has.
-    pub(super) async fn read_up_to(&self, changes: u64, longest: Duration) -> bool {
+    /// Hold the words of `reply` until the messages before it are stored: until a pass has read
+    /// the first `changes` changes, or comes to the reply itself. That takes at most `longest`.
+    /// Answers whether they are stored, and a guard to drop once the words went out.
+    pub(super) async fn hold_words(
+        self: &Arc<Self>,
+        reply: &str,
+        changes: u64,
+        longest: Duration,
+    ) -> (WordsOut, bool) {
+        self.words.send_replace(Words::Held(reply.to_owned()));
+        let out = WordsOut(self.clone());
         let mut read = self.read.subscribe();
-        let met = async { read.wait_for(|read| *read >= changes).await.is_ok() };
-        tokio::time::timeout(longest, met).await == Ok(true)
+        let mut words = self.words.subscribe();
+        let all_read = async { read.wait_for(|read| *read >= changes).await.is_ok() };
+        let let_go = async {
+            let go = |words: &Words| matches!(words, Words::LetGo(mid) if mid == reply);
+            words.wait_for(go).await.is_ok()
+        };
+        let met = async {
+            tokio::select! {
+                met = all_read => met,
+                met = let_go => met,
+            }
+        };
+        (out, tokio::time::timeout(longest, met).await == Ok(true))
+    }
+
+    /// Whether the words of `reply` are held until the messages before it are stored.
+    pub(super) fn holds_words(&self, reply: &str) -> bool {
+        matches!(&*self.words.borrow(), Words::Held(mid) if mid == reply)
+    }
+
+    /// The messages before `reply` are stored: let its held words go, and wait until they went
+    /// out, for a second at most. The runner drops the words of a reply that is stored, so a
+    /// short reply that is complete when a pass reads it would never stream. Readers get a
+    /// moment to take them.
+    pub(super) async fn let_words_go(&self, reply: &str) {
+        self.words.send_replace(Words::LetGo(reply.to_owned()));
+        let mut words = self.words.subscribe();
+        let out = words.wait_for(|words| !matches!(words, Words::LetGo(mid) if mid == reply));
+        let _ = tokio::time::timeout(Duration::from_secs(1), out).await;
+        tokio::time::sleep(DEBOUNCE).await;
     }
 
     /// The session's execution ended at `now`.
@@ -548,8 +603,8 @@ mod tests {
         );
     }
 
-    /// A reply's start waits for the pass that reads what was announced before it, and not
-    /// longer than it is told to: a pass that fails reads nothing.
+    /// A reply's words wait for the pass that reads what was announced before it, and not
+    /// longer than they are told to: a pass that fails reads nothing.
     #[tokio::test(start_paused = true)]
     async fn a_wait_ends_with_the_pass_that_read_the_change() {
         let waits = Duration::from_secs(3);
@@ -559,20 +614,49 @@ mod tests {
             Ok(Activity::Busy),
         ]);
         let schedule = &script.schedule;
+        let stored = |changes, longest| async move {
+            let (_out, stored) = schedule.hold_words("msg_a", changes, longest).await;
+            stored
+        };
         let started = Instant::now();
-        assert!(schedule.read_up_to(schedule.announced(), waits).await);
+        assert!(stored(schedule.announced(), waits).await);
         assert!(started.elapsed() <= DEBOUNCE * 2);
         // What is read already needs no wait.
-        assert!(schedule.read_up_to(1, Duration::ZERO).await);
+        assert!(stored(1, Duration::ZERO).await);
 
         schedule.changed(None);
         let started = Instant::now();
-        assert!(schedule.read_up_to(2, waits).await);
+        assert!(stored(2, waits).await);
         assert!(
             started.elapsed() >= BACKOFF_FIRST,
             "the failed pass counted"
         );
-        assert!(!schedule.read_up_to(3, waits).await);
+        assert!(!stored(3, waits).await);
+    }
+
+    /// A pass that comes to the reply lets its words go, and stores it only once they went out.
+    #[tokio::test(start_paused = true)]
+    async fn a_pass_lets_the_words_of_its_reply_go_first() {
+        let schedule = Arc::new(Schedule::default());
+        let words = {
+            let schedule = schedule.clone();
+            tokio::spawn(async move {
+                let waits = Duration::from_secs(3);
+                let (out, stored) = schedule.hold_words("msg_a", 1, waits).await;
+                let let_go = Instant::now();
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                drop(out);
+                (stored, let_go)
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(schedule.holds_words("msg_a"));
+        assert!(!schedule.holds_words("msg_b"));
+        let came = Instant::now();
+        schedule.let_words_go("msg_a").await;
+        assert_eq!(came.elapsed(), Duration::from_millis(40) + DEBOUNCE);
+        assert_eq!(words.await.unwrap(), (true, came));
+        assert!(!schedule.holds_words("msg_a"));
     }
 
     /// A burst of events starts one pass, and an event during a pass one more.
