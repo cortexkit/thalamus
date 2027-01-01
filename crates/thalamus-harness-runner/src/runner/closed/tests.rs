@@ -1129,6 +1129,36 @@ async fn tag_base_uses_the_move_checkpoint_and_does_not_invent_skipped_numbers()
     let moved = rig.runner.closed_page(&history, 1, 1, 1 << 20, None);
     let moved = moved.await.unwrap().messages.remove(0).entry;
     assert!(moved.numbers_unknown, "another message has the number 20");
+
+    // The first message after the cut has no number yet.
+    Arc::make_mut(&mut stored.views)
+        .moved
+        .as_mut()
+        .unwrap()
+        .through = mid(1);
+    rig.compaction()
+        .sessions
+        .store_for_test()
+        .put(&rig.key, &stored)
+        .unwrap();
+    rig.runner
+        .store
+        .write(&rig.key, |tx| {
+            tx.seed_message_numbers(
+                &session.lineage,
+                &[
+                    (mid(0), Some((1, 1))),
+                    (mid(1), Some((20, 20))),
+                    (mid(2), None),
+                    (mid(3), Some((3, 3))),
+                ],
+                true,
+            )
+        })
+        .unwrap();
+    let history = rig.runner.closed_history(&rig.key).await.unwrap();
+    let late = rig.runner.closed_page(&history, 4, 1, 1 << 20, None);
+    assert_eq!(late.await.unwrap().messages[0].tag_base, Some(2));
 }
 
 #[test]
