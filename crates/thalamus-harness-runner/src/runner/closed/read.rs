@@ -490,31 +490,44 @@ impl Runner {
             .session(session_ref)?
             .map(|session| session.excluded_message_ids)
             .unwrap_or_default();
-        let failed = |error: ArchiveError| unreadable(border, &error);
-        let members = Members {
-            display_facts: true,
-            media: MediaMode::MediaRefs,
-            ..Members::default()
-        };
-        let count = (ordinals.end - ordinals.start) as usize;
-        let span = Span::From(ordinals.start);
-        // Every message counts here, so that the span ends where `ordinals` does.
-        let (rows, ..) = self
-            .closed_span(session_ref, border, span, (count, usize::MAX), |row| {
-                if !row.closed.listed || left_out.contains(&row.closed.entry.mid) {
-                    return Ok(Some((0, None)));
+        let mut found = Vec::with_capacity((ordinals.end - ordinals.start) as usize);
+        let mut at = ordinals.start;
+        while at < ordinals.end {
+            let (reader, _, through) = self.closed_reader(session_ref, border, at).await?;
+            let count = (ordinals.end.min(through.ordinal + 1) - at) as usize;
+            let mut rows = blocking(move || async move { reader.rows(at, count).await })
+                .await
+                .map_err(|error| unreadable(&through, &error))?;
+            let Some(last) = rows.last().map(|row| row.closed.entry.ordinal) else {
+                break;
+            };
+            at = last + 1;
+            rows.retain(|row| row.closed.listed && !left_out.contains(&row.closed.entry.mid));
+            for row in &mut rows {
+                if row.open_run().is_some() {
+                    let ordinal = row.closed.entry.ordinal;
+                    let next = self.run_after(session_ref, border, ordinal).await?;
+                    row.set_next_run(next.as_deref());
                 }
-                let ordinal = row.closed.entry.ordinal;
-                let Some(mut raw) = served(&row, members).map_err(failed)? else {
-                    return Err(self.indescribable(session_ref, ordinal)?);
-                };
-                raw["message"] = Value::Null;
-                let raw = serde_json::from_value(raw)
-                    .map_err(|_| Refusal::transient("a sealed message can't be served"))?;
-                Ok(Some((0, Some((shown(row, None).map_err(failed)?, raw)))))
-            })
-            .await?;
-        Ok(rows.into_iter().flatten().collect())
+            }
+            // Long messages take a while to lay out, so that isn't done on the runtime either.
+            let laid_out =
+                blocking(move || async move { rows.into_iter().map(laid_out).collect() });
+            let laid_out: Vec<_> = laid_out
+                .await
+                .map_err(|error| unreadable(&through, &error))?;
+            for row in laid_out {
+                found.push(row.map_err(|ordinal| {
+                    match ordinal {
+                        Some(ordinal) => self
+                            .indescribable(session_ref, ordinal)
+                            .unwrap_or_else(|refusal| refusal),
+                        None => Refusal::transient("a sealed message can't be served"),
+                    }
+                })?);
+            }
+        }
+        Ok(found)
     }
 
     /// The refusal of closed message `ordinal`, which is over the limit of descriptors.
@@ -722,6 +735,27 @@ pub(in crate::runner) fn served(
 /// The entry of `row` on a page of `session.history` in display form.
 fn displayed(row: ClosedRow, limits: Option<&Limits>) -> Result<Value, ArchiveError> {
     Ok(json!(shown(row, limits)?))
+}
+
+/// `row` as both reads serve it, the raw one without its message. The refused row is named by its
+/// number when it is too large for descriptors.
+type LaidOut = Result<(DisplayEntry, ReadMessage), Option<u64>>;
+
+fn laid_out(row: ClosedRow) -> Result<LaidOut, ArchiveError> {
+    let members = Members {
+        display_facts: true,
+        media: MediaMode::MediaRefs,
+        ..Members::default()
+    };
+    let ordinal = row.closed.entry.ordinal;
+    let Some(mut raw) = served(&row, members)? else {
+        return Ok(Err(Some(ordinal)));
+    };
+    raw["message"] = Value::Null;
+    let Ok(raw) = serde_json::from_value(raw) else {
+        return Ok(Err(None));
+    };
+    Ok(Ok((shown(row, None)?, raw)))
 }
 
 fn shown(row: ClosedRow, limits: Option<&Limits>) -> Result<DisplayEntry, ArchiveError> {

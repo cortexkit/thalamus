@@ -163,7 +163,7 @@ async fn an_outline_lists_what_fits_and_counts_the_rest() {
 /// Nothing fits, so the answer would look through the whole chat.
 #[tokio::test]
 async fn an_outline_that_finds_nothing_ends_early() {
-    let mut chat = Sealed::new(160).await;
+    let mut chat = Sealed::new(360).await;
     chat.cut(10).await;
     chat.seal().await;
     let request = json!({"select": {"any": [{"calls": ["nobody's tool"]}]}});

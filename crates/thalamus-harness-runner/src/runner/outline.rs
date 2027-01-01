@@ -26,11 +26,16 @@ pub(super) use kept::Kept;
 
 /// How many messages are read from the chat for one answer. A reader that needs more goes on from
 /// what the answer covers.
-const READ_AT_MOST: usize = 400;
+const READ_AT_MOST: usize = 800;
+/// How many of them the harness can be asked for, which answers one question after the other.
+const ASKED_AT_MOST: usize = 400;
 /// How many messages one answer looks through when their facts are kept.
 const LOOK_THROUGH: usize = 20_000;
 /// How many messages are read together.
 const TOGETHER: u64 = 100;
+/// How many of these blocks are read side by side, once the first one didn't hold enough. Only
+/// sealed ones are: what takes the time there is decoding rows, which every processor can do.
+const SIDE_BY_SIDE: usize = 8;
 /// How many messages after a reply are looked at for the results of its calls.
 const RESULTS_WITHIN: u64 = 200;
 
@@ -46,6 +51,12 @@ struct Chat<'a> {
 }
 
 impl Chat<'_> {
+    /// Whether sealed files answer for all of `ordinals`.
+    fn is_sealed(&self, ordinals: &Range<u64>) -> bool {
+        let border = self.border.as_ref().map_or(0, |border| border.ordinal);
+        ordinals.end <= border + 1
+    }
+
     /// The part of `range` at its lower end that comes from one side of the border.
     fn lower(&self, range: Range<u64>) -> Range<u64> {
         let sealed = self.border.as_ref().map_or(0, |border| border.ordinal);
@@ -173,12 +184,8 @@ impl Runner {
         let fits = |message: &Message| request.select.as_ref().is_none_or(|one| one.fits(message));
         let limit = request.limit.unwrap_or(outline::DEFAULT_LIMIT) as usize;
         let settled = self.settled_before(chat)?;
-        let (mut facts, mut listed, mut read) = (Vec::new(), 0, 0);
-        while !left.is_empty()
-            && listed < limit
-            && read < READ_AT_MOST
-            && facts.len() < LOOK_THROUGH
-        {
+        let (mut facts, mut listed, mut read, mut asked) = (Vec::new(), 0, 0, 0);
+        while !left.is_empty() && listed < limit && facts.len() < LOOK_THROUGH {
             let next = if backward {
                 let side = chat.upper(left.clone());
                 // Blocks have the same bounds whoever asks, so that what is kept of one serves all.
@@ -198,12 +205,21 @@ impl Runner {
                 .get(chat.reference, chat.session, next.clone())
             {
                 Some(kept) => kept,
+                None if read >= READ_AT_MOST || asked >= ASKED_AT_MOST => break,
                 None => {
-                    read += (next.end - next.start) as usize;
-                    let found = self.outline_facts(chat, next.clone()).await?;
-                    self.outlines
-                        .keep(chat.reference, chat.session, settled, &found);
-                    found
+                    if !chat.is_sealed(&next) {
+                        asked += (next.end - next.start) as usize;
+                    }
+                    let most = if read == 0 { 1 } else { SIDE_BY_SIDE };
+                    let blocks = self.blocks_from(chat, next, &left, backward, most);
+                    let found = blocks.into_iter().map(|one| self.outline_facts(chat, one));
+                    let found = futures_util::future::try_join_all(found).await?;
+                    for facts in &found {
+                        read += facts.len();
+                        self.outlines
+                            .keep(chat.reference, chat.session, settled, facts);
+                    }
+                    found.into_iter().next().unwrap_or_default()
                 }
             };
             if backward {
@@ -218,6 +234,35 @@ impl Runner {
         let bounds = (chat.first < chat.end).then(|| Covered::new(chat.first, chat.end - 1));
         let version = (chat.session.history_version, chat.session.incarnation());
         answer(facts, request, bounds, version)
+    }
+
+    /// The blocks to read now: `next`, and when it is sealed also the ones that follow it on the way
+    /// through `left`, as long as they are sealed and their facts aren't at hand. At most `most`.
+    fn blocks_from(
+        &self,
+        chat: &Chat<'_>,
+        next: Range<u64>,
+        left: &Range<u64>,
+        backward: bool,
+        most: usize,
+    ) -> Vec<Range<u64>> {
+        let after = |last: &Range<u64>| {
+            if backward {
+                let start = last.start.saturating_sub(1) / TOGETHER * TOGETHER;
+                start.max(left.start)..last.start
+            } else {
+                last.end..left.end.min((last.end / TOGETHER + 1) * TOGETHER)
+            }
+        };
+        let missing = |block: &Range<u64>| {
+            let kept = self
+                .outlines
+                .get(chat.reference, chat.session, block.clone());
+            !block.is_empty() && chat.is_sealed(block) && kept.is_none()
+        };
+        let most = if chat.is_sealed(&next) { most } else { 1 };
+        let blocks = std::iter::successors(Some(next), |last| Some(after(last)).filter(missing));
+        blocks.take(most).collect()
     }
 
     /// The number from which on facts can still change: a run that goes on has its last message
