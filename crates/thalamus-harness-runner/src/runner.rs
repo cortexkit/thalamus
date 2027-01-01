@@ -1672,11 +1672,12 @@ fn harness_moves() -> cortexkit_role_llm_runner::harness_move::HarnessMove {
 /// runner writes and those it reads, and the operations of a move that leaves the sealed
 /// messages there. A chat then also goes to another runner and comes from one, as a package.
 /// The pairs of this runner's own harnesses stay in `within`. Pi takes a chat only this way.
-fn describe_sealed_history(description: &mut Value) {
+/// `own_signs` says whether an imported reply may keep its own section signs here.
+fn describe_sealed_history(description: &mut Value, own_signs: bool) {
     use cortexkit_role_llm_runner::harness_move::HarnessPair;
     use thalamus_harness_archive::{HARNESSES as STORE, MODEL_RUNNER};
     let reads = vec![STORE.to_owned(), MODEL_RUNNER.to_owned()];
-    let formats = closed::formats::readable(&reads);
+    let formats = closed::formats::readable(&reads, own_signs);
     let member = cortexkit_role_llm_runner::sealed::SealedHistory::new(STORE, reads);
     let member = member.with_formats(formats);
     description["sealed_history"] = json!(member);
@@ -2474,6 +2475,11 @@ pub struct SessionRecord {
     /// recognise such a reply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) signs_after: Option<u64>,
+    /// Whether a reply was stored that the older rule for section signs would change. The store
+    /// sets it with the message (`Tx::note_own_signs`), and only such a chat needs a reader that
+    /// keeps a reply as it is served.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) own_signs: bool,
 }
 
 struct RequestRoute {
@@ -4491,7 +4497,8 @@ impl Runner {
                         description = with_persistent_reasoning(description);
                     }
                     if self.serves_sealed_history() {
-                        describe_sealed_history(&mut description);
+                        let own_signs = self.store.moved_signs().is_ok_and(|from| from.is_some());
+                        describe_sealed_history(&mut description, own_signs);
                     }
                     description = self.describe_switched_rules(binding.harness(), description);
                     self.describe_spending_groups(&mut description);

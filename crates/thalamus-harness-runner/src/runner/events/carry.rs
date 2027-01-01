@@ -90,6 +90,7 @@ pub(crate) fn carry_concurrent_writes(
         history_version: _,
         serves_server_fallback: _,
         signs_after: _,
+        own_signs: _,
     } = stored;
     macro_rules! carry {
         ($($field:ident).+) => {
@@ -121,6 +122,7 @@ pub(crate) fn carry_concurrent_writes(
     carry!(changed_messages);
     // A step writes it, and a pass can run beside the step.
     carry!(signs_after);
+    carry!(own_signs);
     carry!(launch);
     carry!(project_root);
     carry!(frozen);

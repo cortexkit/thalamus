@@ -1029,7 +1029,7 @@ impl Runner {
         }
     }
 
-    async fn send_pass(
+    pub(super) async fn send_pass(
         &self,
         binding: &Binding,
         params: &Value,
@@ -2783,6 +2783,7 @@ impl Runner {
             serves_server_fallback: false,
             changed_messages: false,
             signs_after: None,
+            own_signs: false,
         };
         if head.is_some() {
             // Until the record is written, a refusal undoes the launch, so a refused start

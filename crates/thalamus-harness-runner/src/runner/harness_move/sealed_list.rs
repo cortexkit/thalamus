@@ -345,11 +345,15 @@ impl Mapper {
             return Ok(Vec::new());
         }
         let bodies: Vec<&Value> = rows.iter().map(|(_, row)| &**row).collect();
-        let mut entries: HashMap<String, Entry> =
-            map_rows(self.harness, &bodies, &Known::default(), 1)?
-                .into_iter()
-                .map(|entry| (entry.mid.clone(), entry))
-                .collect();
+        // The rows have the text that the source serves: what it has of section signs stays.
+        let served = Known {
+            signs_after: Some(0),
+            ..Known::default()
+        };
+        let mut entries: HashMap<String, Entry> = map_rows(self.harness, &bodies, &served, 1)?
+            .into_iter()
+            .map(|entry| (entry.mid.clone(), entry))
+            .collect();
         Ok(rows
             .iter()
             .map(|(ordinal, row)| {
@@ -409,6 +413,8 @@ pub struct Detail {
     tag: u64,
     /// The number of the message the source's view cuts at.
     pub(super) cut: u64,
+    /// What the destination's record says of section signs (`Store::moved_signs`).
+    signs: Option<u64>,
 }
 
 /// What the destination's rows say together, once the last one is in.
@@ -426,10 +432,16 @@ pub(super) struct Placed {
 impl Detail {
     /// `source` is the harness whose rows [`Self::source`] gets, `None` when the messages come
     /// from a package ([`Self::message`]).
-    pub(super) fn new(source: Option<&'static str>, destination: &'static str, tag: u64) -> Self {
+    pub(super) fn new(
+        source: Option<&'static str>,
+        destination: &'static str,
+        tag: u64,
+        signs: Option<u64>,
+    ) -> Self {
         Self {
             tag,
             cut: 0,
+            signs,
             harness: destination,
             rows: Vec::new(),
             shares: Vec::new(),
@@ -581,7 +593,11 @@ impl Detail {
     pub(super) fn place(&mut self) -> Result<Option<Placed>, Refusal> {
         let read = self.read.take()?;
         self.read_entries(read);
-        let mut entries = map_rows(self.harness, &self.rows, &Known::default(), 1)?;
+        let known = Known {
+            signs_after: self.signs,
+            ..Known::default()
+        };
+        let mut entries = map_rows(self.harness, &self.rows, &known, 1)?;
         if entries.len() != self.rows.len() {
             return Err(unavailable("a moved message isn't an entry of its harness"));
         }
@@ -716,6 +732,7 @@ impl Detail {
         let beside = beside::of(&rows, sources, &sends);
         spool.keep_beside(&beside).map_err(unavailable)?;
         let mut known = known(&self.rows, sends, numbering.owner.as_deref());
+        known.signs_after = self.signs;
         known.written_at = beside
             .into_iter()
             .map(|message| (message.mid, message.written_at))

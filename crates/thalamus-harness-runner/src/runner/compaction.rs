@@ -1496,6 +1496,7 @@ impl Runner {
                     .read(session_ref, |tx| tx.pi_api_sealed_messages(encrypted))
             },
         )?;
+        known.signs_after = session.signs_after;
         let codec = super::store::entry_codec::for_session(session)
             .map_err(|_| unavailable("the entry codec is unreadable"))?;
         let mut journal_mids = Vec::new();

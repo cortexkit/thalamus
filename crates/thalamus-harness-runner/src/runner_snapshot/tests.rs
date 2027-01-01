@@ -334,6 +334,36 @@ fn turn_end_stamp_snapshot_preserves_null_and_legacy_bytes() {
 
 /// A build from before sealed parts takes the snapshot versions 1 to 3 and refuses any other. It
 /// would take in a chat with sealed messages without them, so the version has to stop it.
+/// A chat takes its rule for section signs along only when a reply needs it: a receiver from before
+/// the rule refuses a chat that has the number.
+#[test]
+fn a_chats_rule_for_section_signs_travels_with_a_reply_that_has_one() {
+    let mut conn = store();
+    let tx = conn.transaction().unwrap();
+    let reference = seed(&tx, "pi");
+    let travels = |own_signs: bool| {
+        tx.execute(
+            "UPDATE harness_runner_session
+             SET record=json_set(json_remove(record,'$.own_signs'),'$.signs_after',4)
+             WHERE session_ref=?1",
+            [&reference],
+        )
+        .unwrap();
+        if own_signs {
+            Tx::detached(&tx, &reference).note_own_signs().unwrap();
+        }
+        let bytes = snapshot(&tx, &reference).unwrap();
+        let sent: Value = serde_json::from_slice(&bytes).unwrap();
+        decode(&bytes).unwrap();
+        sent["session"].clone()
+    };
+    let plain = travels(false);
+    assert!(plain.get("signs_after").is_none() && plain.get("own_signs").is_none());
+    let signed = travels(true);
+    assert_eq!(signed["signs_after"], 4);
+    assert_eq!(signed["own_signs"], true);
+}
+
 #[test]
 fn an_older_build_refuses_a_chat_whose_older_messages_are_sealed() {
     use crate::runner::store::closed_parts::carried::OwnPart;

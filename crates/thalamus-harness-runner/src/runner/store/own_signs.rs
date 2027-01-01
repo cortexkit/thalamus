@@ -8,20 +8,34 @@
 use super::{params, Error, Store, Tx};
 use crate::sqlite_integer::sql_i64;
 
+fn allowed(conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM harness_runner_own_signs)",
+        [],
+        |row| row.get(0),
+    )
+}
+
+/// What the record of a chat says that comes from another program. The source cleaned its replies
+/// already, each by the rule it was written under, so what they still have of section signs is
+/// their own.
+pub(crate) fn moved_signs(conn: &rusqlite::Connection) -> rusqlite::Result<Option<u64>> {
+    Ok(allowed(conn)?.then_some(0))
+}
+
 impl Store {
     /// Whether the version that an undo would go back to can read such replies (`own_signs.sql`).
     fn may_keep_own_signs(&self) -> Result<bool, Error> {
         if let Some(allowed) = self.own_signs.get() {
             return Ok(*allowed);
         }
-        let allowed = self.db.with_read(|conn| {
-            conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM harness_runner_own_signs)",
-                [],
-                |row| row.get(0),
-            )
-        })?;
+        let allowed = self.db.with_read(allowed)?;
         Ok(*self.own_signs.get_or_init(|| allowed))
+    }
+
+    /// [`moved_signs`] of this store.
+    pub(in crate::runner) fn moved_signs(&self) -> Result<Option<u64>, Error> {
+        Ok(self.may_keep_own_signs()?.then_some(0))
     }
 
     /// Let the replies after the newest message of `lineage` keep their own section signs, when
@@ -42,6 +56,29 @@ impl Store {
 }
 
 impl Tx<'_> {
+    pub(in crate::runner) fn has_own_signs(&self) -> rusqlite::Result<bool> {
+        let found = self
+            .tx
+            .prepare_cached(
+                "SELECT json_extract(record,'$.own_signs') IS 1 FROM harness_runner_session
+                 WHERE session_ref=?1",
+            )?
+            .query_row([self.session_ref], |row| row.get(0));
+        rusqlite::OptionalExtension::optional(found).map(Option::unwrap_or_default)
+    }
+
+    /// The chat has a reply that the older rule would change ([`SessionRecord::own_signs`]).
+    ///
+    /// [`SessionRecord::own_signs`]: crate::runner::SessionRecord
+    pub(crate) fn note_own_signs(&self) -> rusqlite::Result<()> {
+        self.change_session_record(
+            self.session_ref,
+            "UPDATE harness_runner_session SET record=json_set(record,'$.own_signs',json('true'))
+             WHERE session_ref=?1 AND json_extract(record,'$.own_signs') IS NOT 1",
+            &[],
+        )
+    }
+
     fn begin_own_signs(&self, lineage: &str) -> rusqlite::Result<Option<u64>> {
         let Some(session) = self.session::<crate::runner::SessionRecord>()? else {
             return Ok(None);

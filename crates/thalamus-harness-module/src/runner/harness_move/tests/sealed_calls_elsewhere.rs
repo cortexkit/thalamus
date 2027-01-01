@@ -1501,5 +1501,7 @@ async fn a_chat_without_a_compaction_provider_comes_without_a_list() {
     }
 }
 
+#[path = "sealed_signs.rs"]
+mod signs;
 #[path = "sealed_young.rs"]
 mod young;

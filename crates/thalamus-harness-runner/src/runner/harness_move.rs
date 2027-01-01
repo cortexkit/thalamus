@@ -1146,7 +1146,7 @@ impl Runner {
             floor,
             spool::Spool::memory(),
             border,
-        );
+        )?;
         let mut bytes = Vec::new();
         let mut translated = self
             .map_translation(
@@ -1474,7 +1474,7 @@ impl Runner {
             &target,
             &intent.route_name(),
             &intent.setup,
-            self.move_list(chat, intent.direction(), floor, messages, border),
+            self.move_list(chat, intent.direction(), floor, messages, border)?,
             intent.claude_project.as_deref().unwrap_or(&intent.folder),
             self.move_hosts.as_ref(),
         )?;
@@ -1631,12 +1631,13 @@ impl Runner {
         floor: u64,
         messages: spool::Spool,
         border: &Border,
-    ) -> MoveList {
+    ) -> Result<MoveList, Refusal> {
+        let signs = self.store.moved_signs()?;
         let list = MoveList::new(floor, messages);
         let (store, reference) = (self.store.clone(), chat.reference.to_owned());
         let lineage = chat.head.map(|head| head.session.lineage.clone());
         let last = border.mid.clone();
-        list.after_border(
+        Ok(list.after_border(
             border.ordinal,
             Box::new(move |mid| {
                 if mid == last {
@@ -1664,8 +1665,9 @@ impl Runner {
                     .find(|harness| chat.head.is_some() && *harness == chat.leaving.harness),
                 direction.target(),
                 border.tag_checkpoint,
+                signs,
             ),
-        )
+        ))
     }
 
     async fn map_translation<W: Write>(

@@ -295,7 +295,7 @@ mod native_sessions;
 pub(crate) mod number_fill;
 pub mod number_unknown;
 pub(crate) mod output_refs;
-mod own_signs;
+pub(crate) mod own_signs;
 #[cfg(any(test, feature = "test-seams"))]
 pub mod pause;
 // Payer records waiting for their row or for the payer store (`crate::payer`).
@@ -1025,6 +1025,11 @@ impl Tx<'_> {
             } else if let Some(boundary) = old.get("pi_seal_boundary") {
                 next["pi_seal_boundary"] = boundary.clone();
             }
+        }
+        // The intake sets this mark, and the pass that brought the message in writes its own copy
+        // of the record afterwards.
+        if old["own_signs"] == true {
+            next["own_signs"] = Value::from(true);
         }
         // The signed floor names an entry the line holds, in the same write that moves the
         // session to a line without its entry (a revert).

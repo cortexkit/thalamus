@@ -24,7 +24,7 @@ async fn a_measured_request_before_the_first_view_can_fit_after_a_restart() {
 
 /// A chat of three turns. With `dropped` its view leaves out the results of two calls, long
 /// before anything is summarized.
-async fn young(shape: Shape, dropped: bool) -> (World, Rig) {
+pub(super) async fn young(shape: Shape, dropped: bool) -> (World, Rig) {
     let rows = unlike_the_rigs(chat(shape, 3));
     let (world, mut rig) = around(uncut_source_of(shape, rows).await).await;
     if dropped {
@@ -127,7 +127,7 @@ fn uncut_view(list: &MoveList) -> View {
 }
 
 /// Install the first view of what was imported and start the new session.
-async fn start_whole(world: &mut World, rig: &Rig, imported: &Value) -> (Intent, View) {
+pub(super) async fn start_whole(world: &mut World, rig: &Rig, imported: &Value) -> (Intent, View) {
     let new = imported["session_ref_new"].as_str().unwrap();
     let (intent, ready) = rig.runner.test_staged_at(new).unwrap();
     let above = ready.unwrap().after_border.unwrap().resumes_above;
@@ -174,7 +174,7 @@ async fn goes_on(rig: &mut Rig, old: &Rig, case: &str) {
 }
 
 /// Summarize and cut off all but the newest messages.
-async fn close(rig: &mut Rig) {
+pub(super) async fn close(rig: &mut Rig) {
     let (system, tools) = surface();
     let ids = mids(rig);
     rig.version += 1;

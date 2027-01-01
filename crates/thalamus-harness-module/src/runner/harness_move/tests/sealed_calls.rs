@@ -2302,7 +2302,9 @@ async fn role_describe_advertises_sealed_history() {
         .await
         .unwrap();
     cortexkit_role_llm_runner::describe::check_describe(&answer).unwrap();
-    let readable = thalamus_harness_archive::readable_formats();
+    let mut readable = thalamus_harness_archive::readable_formats();
+    readable.push("reply-section-signs/v1".into());
+    readable.sort_unstable();
     assert_eq!(
         answer["sealed_history"],
         json!({"store": "thalamus-harness", "reads": ["thalamus-harness", "broca"],
@@ -2333,7 +2335,7 @@ fn record_describe(answer: &Value) {
         return;
     }
     let mut recorded: Value = serde_json::from_str(include_str!(
-        "../../../../test-vectors/thalamus-sealed-history-describe-v5.9/role-describe.json"
+        "../../../../test-vectors/thalamus-sealed-history-describe-v5.10/role-describe.json"
     ))
     .unwrap();
     assert_eq!(answer["implementation_version"], env!("CARGO_PKG_VERSION"));

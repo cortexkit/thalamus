@@ -513,6 +513,7 @@ impl Runner {
             serves_server_fallback: false,
             changed_messages: false,
             signs_after: Some(0),
+            own_signs: false,
             billing_owner: None,
             billing_owner_changed: false,
         }
