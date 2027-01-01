@@ -1599,8 +1599,7 @@ impl Runner {
     /// `limits` are the most messages and the most bytes of the page.
     async fn closed_read_page(
         &self,
-        session_ref: &str,
-        session: &SessionRecord,
+        (session_ref, session): (&str, &SessionRecord),
         mode: &ReadMode<'_>,
         limits: (usize, usize),
         asked: sealed_first::Asked,
@@ -1856,7 +1855,7 @@ impl Runner {
                             .await
                     }
                     None => {
-                        self.closed_read_page(chat.0, chat.1, &mode, limits, asked, border, members)
+                        self.closed_read_page(chat, &mode, limits, asked, border, members)
                             .await
                     }
                 };
