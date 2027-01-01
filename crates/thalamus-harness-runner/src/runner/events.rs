@@ -3065,7 +3065,9 @@ impl Runner {
                     .iter()
                     .zip(attribution)
                     .filter(|(row, a)| {
-                        a.as_deref() == Some(run.run_id.as_str()) && !run.kept_cut_reply(&row.id)
+                        a.as_deref() == Some(run.run_id.as_str())
+                            && !run.kept_cut_reply(&row.id)
+                            && !run.broken_off_by_restart(row)
                     })
                     .map(|(r, _)| r)
                     .collect();

@@ -400,6 +400,22 @@ impl RunRecord {
             == Some(mid)
     }
 
+    /// Whether `row` is the broken-off reply that stood last in the chat when a restart cut
+    /// this run. A host that is told to end while it writes can still store that reply before
+    /// the run is known to be cut (Pi, when its holder dies). The run goes on with another
+    /// reply, and until that one is stored this one must not end the run.
+    pub(super) fn broken_off_by_restart(&self, row: &super::read::Row) -> bool {
+        !self.cancel_requested
+            && self
+                .restart
+                .as_ref()
+                .is_some_and(|restart| restart.through.as_deref() == Some(&row.id))
+            && row
+                .error
+                .as_ref()
+                .is_some_and(|error| error["name"] == "MessageAbortedError")
+    }
+
     pub fn is_spend_paused(&self) -> bool {
         !self.terminal() && self.restart.as_ref().is_some_and(Restart::is_spend)
     }
@@ -2019,6 +2035,67 @@ mod tests {
         assert!(!f.runner.waits_for_restart(&reference).unwrap());
         assert!(fenced("cut-reply"));
         assert!(!fenced("resumed-reply"));
+    }
+
+    /// The reply that the restart broke off was stored before the run was cut, and the host
+    /// stands idle a moment before the resumed step's reply is stored.
+    #[tokio::test]
+    async fn a_resumed_run_waits_for_its_new_reply_behind_the_broken_off_one() {
+        for cancelled in [false, true] {
+            let f = fixture();
+            f.host.restart_waits_for_step.store(true, Ordering::SeqCst);
+            let (binding, reference, run) = started(&f).await;
+            // The dying host stores the reply, and the runner takes it in before it learns that
+            // the host is gone.
+            let native = thalamus_harness::SessionId(f.host.only());
+            crate::runner::host::Host::interrupt(&*f.host, "", &native)
+                .await
+                .unwrap();
+            f.host.start_turn(&native.0);
+            f.observe(&reference).await;
+            f.runner
+                .seal_session_restart(&reference, "host_exited")
+                .await
+                .unwrap();
+            let mut guard = Some(f.runner.lock(&reference).await);
+            assert!(f
+                .runner
+                .try_restart_turn(&reference, &mut guard)
+                .await
+                .unwrap());
+            drop(guard);
+            let trigger = f
+                .runner
+                .store
+                .read(&reference, |tx| {
+                    let run = tx.live_runs::<RunRecord>()?.pop().unwrap();
+                    Ok(run.restart.unwrap().trigger.unwrap())
+                })
+                .unwrap();
+            f.runner
+                .confirm_restart_step(&reference, &[&trigger])
+                .await
+                .unwrap();
+            let status = async || {
+                f.observe(&reference).await;
+                f.call(&binding, "run.status", json!({"run_id": run}))
+                    .await
+                    .unwrap()
+            };
+            f.host.stop_turn(&f.host.only());
+            if cancelled {
+                f.call(&binding, "run.cancel", json!({"run_id": run}))
+                    .await
+                    .unwrap();
+                assert_eq!(status().await["state"], "cancelled");
+                continue;
+            }
+            let waiting = status().await;
+            assert_eq!(waiting["state"], "active", "{waiting}");
+            f.host.answer(&f.host.only(), "the whole answer");
+            let ended = status().await;
+            assert_eq!(ended["state"], "completed", "{ended}");
+        }
     }
 
     /// OpenCode 2 ends a turn a restart cut with a failed `idle` row ("The operation was
