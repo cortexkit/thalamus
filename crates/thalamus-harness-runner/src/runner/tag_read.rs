@@ -645,6 +645,8 @@ impl Runner {
                     marks: false,
                     display_rows: false,
                     tool_media_refs: false,
+                    without_body: false,
+                    sealed_through: None,
                 },
             )
             .await?;

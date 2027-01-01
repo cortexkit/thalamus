@@ -15,7 +15,9 @@ use std::sync::Arc;
 use cortexkit_role_compaction::read::Entry;
 use cortexkit_role_llm_runner::display::{DisplayEntry, Limits};
 use cortexkit_role_llm_runner::history::HistoryEntry;
-use cortexkit_role_llm_runner::read::{descriptors::DESCRIPTOR_MESSAGE_MAX, MediaMode};
+use cortexkit_role_llm_runner::read::{
+    descriptors::DESCRIPTOR_MESSAGE_MAX, MediaMode, ReadMessage,
+};
 use cortexkit_role_llm_runner::{
     errors::{self, sealed_part_reasons as reasons},
     sealed::check_parts,
@@ -66,11 +68,13 @@ pub(in crate::runner) enum Form<'a> {
 
 /// Which closed messages a page covers.
 #[derive(Clone, Copy, Debug)]
-pub(in crate::runner) enum Span {
+pub(in crate::runner) enum Span<'a> {
     /// Message `from` and the ones after it.
     From(u64),
     /// The messages directly before `end`.
     Before(u64),
+    /// Exactly these messages, which ascend. One that no page shows refuses the page.
+    Only(&'a [u64]),
 }
 
 /// Closed rows in order. They cover the numbers from `first` up to, but not including, `next`.
@@ -148,24 +152,28 @@ impl Runner {
         border: &SealedThrough,
         end: u64,
         start: Start<'_>,
-    ) -> Result<Option<Span>, Refusal> {
+    ) -> Result<Option<Span<'static>>, Refusal> {
         Ok(match start {
             Start::Ordinal(from) => (from <= border.ordinal).then_some(Span::From(from)),
             // With nothing after the border yet, the newest messages are closed ones.
             Start::Tail => (end == border.ordinal + 1).then_some(Span::Before(end)),
             Start::After(mid) => {
-                let own = mid == border.mid
-                    || self
-                        .store
-                        .read(session_ref, |tx| tx.entry_ordinal(lineage, mid))?
-                        .is_some();
-                if own {
-                    None
+                let known = if mid == border.mid {
+                    Some(border.ordinal)
                 } else {
-                    self.closed_named(session_ref, border, Named::Mid(mid))
+                    self.store
+                        .read(session_ref, |tx| tx.entry_ordinal(lineage, mid))?
+                };
+                let after = match known {
+                    Some(ordinal) => Some(ordinal),
+                    None => self
+                        .closed_named(session_ref, border, Named::Mid(mid))
                         .await?
-                        .map(|row| Span::From(row.closed.entry.ordinal + 1))
-                }
+                        .map(|row| row.closed.entry.ordinal),
+                };
+                after
+                    .filter(|ordinal| *ordinal < border.ordinal)
+                    .map(|ordinal| Span::From(ordinal + 1))
             }
         })
     }
@@ -274,7 +282,7 @@ impl Runner {
         &self,
         session_ref: &str,
         border: &SealedThrough,
-        span: Span,
+        span: Span<'_>,
         (limit, cap): (usize, usize),
         mut keep: impl FnMut(ClosedRow) -> Result<Option<(usize, T)>, Refusal>,
     ) -> Result<(Vec<T>, u64, u64), Refusal> {
@@ -283,6 +291,10 @@ impl Runner {
             Span::Before(end) => {
                 let end = end.clamp(1, border.ordinal + 1);
                 (false, end, end)
+            }
+            Span::Only(ordinals) => {
+                let first = ordinals.first().copied().unwrap_or(1);
+                (true, first, first)
             }
         };
         let (mut kept, mut used) = (Vec::new(), 0);
@@ -367,11 +379,14 @@ impl Runner {
         let Some(session) = self.session(session_ref)? else {
             return Ok(None);
         };
-        let moved = self.store.read(session_ref, |tx| {
-            tx.moved_messages_at(&session.lineage, &[next])
+        let (moved, own) = self.store.read(session_ref, |tx| {
+            let moved = tx.moved_messages_at(&session.lineage, &[next])?;
+            Ok((moved, tx.entry_run(&session.lineage, next)?))
         })?;
         let beside = moved.into_values().next().and_then(|moved| moved.beside);
-        Ok(beside.and_then(|beside| Some(beside.facts.run?.run_id)))
+        Ok(beside
+            .and_then(|beside| Some(beside.facts.run?.run_id))
+            .or(own))
     }
 
     /// A page of closed rows. Messages that were never listed are left out, so it can
@@ -380,14 +395,24 @@ impl Runner {
         &self,
         session_ref: &str,
         border: &SealedThrough,
-        span: Span,
+        span: Span<'_>,
         (limit, cap): (usize, usize),
         form: Form<'_>,
     ) -> Result<ClosedRows, Refusal> {
+        if let Span::Only(ordinals) = span {
+            return self
+                .closed_rows_named(session_ref, border, ordinals, cap, form)
+                .await;
+        }
+        // A chat can leave a message out after it was sealed.
+        let left_out = self
+            .session(session_ref)?
+            .map(|session| session.excluded_message_ids)
+            .unwrap_or_default();
         let failed = |error: ArchiveError| unreadable(border, &error);
         let (rows, first, next) = self
             .closed_span(session_ref, border, span, (limit, cap), |row| {
-                if !row.closed.listed {
+                if !row.closed.listed || left_out.contains(&row.closed.entry.mid) {
                     return Ok(None);
                 }
                 let row = match form {
@@ -404,6 +429,92 @@ impl Runner {
             })
             .await?;
         Ok(ClosedRows { rows, first, next })
+    }
+
+    /// The closed messages `ordinals` as rows, until they would take more than `cap` bytes. The
+    /// first one always comes, and the page's `next` is the first one that didn't.
+    async fn closed_rows_named(
+        &self,
+        session_ref: &str,
+        border: &SealedThrough,
+        ordinals: &[u64],
+        cap: usize,
+        form: Form<'_>,
+    ) -> Result<ClosedRows, Refusal> {
+        let first = ordinals.first().copied().unwrap_or_default();
+        let (mut rows, mut used) = (Vec::new(), 0);
+        for together in neighbours(ordinals) {
+            let span = Span::From(together.start);
+            let count = (together.end - together.start) as usize;
+            let room = cap.saturating_sub(used);
+            let page =
+                Box::pin(self.closed_rows(session_ref, border, span, (count, room), form)).await;
+            let page = match page {
+                Err(refusal) if refusal.code == errors::REPLY_TOO_LARGE && !rows.is_empty() => {
+                    let next = together.start;
+                    return Ok(ClosedRows { rows, first, next });
+                }
+                page => page?,
+            };
+            let mut found = page.rows.into_iter().peekable();
+            for ordinal in together {
+                if ordinal >= page.next {
+                    let next = ordinal;
+                    return Ok(ClosedRows { rows, first, next });
+                }
+                let row = found
+                    .next_if(|row| row["ordinal"] == ordinal)
+                    .ok_or_else(crate::runner::history::unknown_ordinal)?;
+                let size = row.to_string().len() + 1;
+                if !rows.is_empty() && used + size > cap {
+                    let next = ordinal;
+                    return Ok(ClosedRows { rows, first, next });
+                }
+                used += size;
+                rows.push(row);
+            }
+        }
+        let next = ordinals.last().map_or(0, |last| last + 1);
+        Ok(ClosedRows { rows, first, next })
+    }
+
+    /// The closed messages `ordinals` that a page shows, oldest first: each with its display row,
+    /// and its raw row without the message itself.
+    pub(in crate::runner) async fn closed_range(
+        &self,
+        session_ref: &str,
+        border: &SealedThrough,
+        ordinals: std::ops::Range<u64>,
+    ) -> Result<Vec<(DisplayEntry, ReadMessage)>, Refusal> {
+        let left_out = self
+            .session(session_ref)?
+            .map(|session| session.excluded_message_ids)
+            .unwrap_or_default();
+        let failed = |error: ArchiveError| unreadable(border, &error);
+        let members = Members {
+            display_facts: true,
+            media: MediaMode::MediaRefs,
+            ..Members::default()
+        };
+        let count = (ordinals.end - ordinals.start) as usize;
+        let span = Span::From(ordinals.start);
+        // Every message counts here, so that the span ends where `ordinals` does.
+        let (rows, ..) = self
+            .closed_span(session_ref, border, span, (count, usize::MAX), |row| {
+                if !row.closed.listed || left_out.contains(&row.closed.entry.mid) {
+                    return Ok(Some((0, None)));
+                }
+                let ordinal = row.closed.entry.ordinal;
+                let Some(mut raw) = served(&row, members).map_err(failed)? else {
+                    return Err(self.indescribable(session_ref, ordinal)?);
+                };
+                raw["message"] = Value::Null;
+                let raw = serde_json::from_value(raw)
+                    .map_err(|_| Refusal::transient("a sealed message can't be served"))?;
+                Ok(Some((0, Some((shown(row, None).map_err(failed)?, raw)))))
+            })
+            .await?;
+        Ok(rows.into_iter().flatten().collect())
     }
 
     /// The refusal of closed message `ordinal`, which is over the limit of descriptors.
@@ -562,6 +673,18 @@ impl Runner {
     }
 }
 
+/// `ordinals`, which ascend, as runs of neighbours.
+fn neighbours(ordinals: &[u64]) -> Vec<std::ops::Range<u64>> {
+    let mut runs: Vec<std::ops::Range<u64>> = Vec::new();
+    for &ordinal in ordinals {
+        match runs.last_mut() {
+            Some(run) if run.end == ordinal => run.end += 1,
+            _ => runs.push(ordinal..ordinal + 1),
+        }
+    }
+    runs
+}
+
 /// The refusal of closed rows to a caller that didn't ask for their form.
 pub(in crate::runner) fn not_requested(border: &SealedThrough) -> Refusal {
     Refusal::new(
@@ -598,10 +721,14 @@ pub(in crate::runner) fn served(
 
 /// The entry of `row` on a page of `session.history` in display form.
 fn displayed(row: ClosedRow, limits: Option<&Limits>) -> Result<Value, ArchiveError> {
+    Ok(json!(shown(row, limits)?))
+}
+
+fn shown(row: ClosedRow, limits: Option<&Limits>) -> Result<DisplayEntry, ArchiveError> {
     let shown = display_row(&row, limits)?;
     let entry = row.closed.entry;
     let history = HistoryEntry::new(entry.ordinal, entry.mid, entry.written_at, row.message);
-    Ok(json!(DisplayEntry::from_history(&history, shown)))
+    Ok(DisplayEntry::from_history(&history, shown))
 }
 
 pub(in crate::runner) fn unreadable(through: &SealedThrough, error: &ArchiveError) -> Refusal {

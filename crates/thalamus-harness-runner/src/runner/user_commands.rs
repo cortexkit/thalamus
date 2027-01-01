@@ -244,6 +244,9 @@ impl Runner {
         // Pull tasks have a separate, non-queuing global cap.
         if session.ended_reason.is_some() || session.expired_at.is_some() {
             self.command_tasks.forget_session(session_ref);
+            if session.expired_at.is_some() {
+                self.outlines.drop_chat(session_ref);
+            }
             return Ok(());
         }
         self.offer_late_sources(session_ref, session);
@@ -257,6 +260,9 @@ impl Runner {
     ) -> Result<(), Refusal> {
         if session.ended_reason.is_some() || session.expired_at.is_some() {
             self.command_tasks.forget_session(session_ref);
+            if session.expired_at.is_some() {
+                self.outlines.drop_chat(session_ref);
+            }
             return Ok(());
         }
         let bind = if self.mode == super::RunnerMode::Personal {
