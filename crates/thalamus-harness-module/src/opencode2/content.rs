@@ -7,6 +7,7 @@ use std::{
 };
 
 mod on_disk;
+pub(super) use on_disk::{messages as messages_on_disk, page_before};
 
 /// OpenCode 2: messages from its server's database where the stored rows are the message that
 /// the runner took in, and otherwise as the server serves them over HTTP, which decodes its
@@ -466,6 +467,53 @@ mod tests {
         );
         let recovering = reader.recovery_messages(&["user", "reply"]).unwrap();
         assert_eq!(recovering, found);
+    }
+
+    /// The newest page is the one that the server would list, or none when the server has to say it.
+    #[test]
+    fn the_newest_page_is_read_without_the_server() {
+        let (_directory, reader) = with_a_split_reply();
+        let page_before =
+            |before, limit, bytes| page_before(&reader.server, "native", before, limit, bytes);
+        let page = |limit, bytes| page_before(None, limit, bytes);
+        let ids = |rows: &[Value]| -> Vec<String> {
+            let id = |row: &Value| row["id"].as_str().unwrap().to_owned();
+            rows.iter().map(id).collect()
+        };
+        assert!(
+            page(8, 1 << 20).is_none(),
+            "a message that can't be read went missing without a word"
+        );
+        let database = crate::opencode2::stored_media::database(&reader.server);
+        let connection = rusqlite::Connection::open(&database).unwrap();
+        connection
+            .execute_batch(
+                r#"DELETE FROM session_message WHERE id IN ('no model','of a later version');
+                INSERT INTO session_message VALUES('being written','native','assistant',5,
+                    '{"time":{"created":30},"agent":"build",
+                      "model":{"id":"one","providerID":"maker"},"content":[]}');"#,
+            )
+            .unwrap();
+        let (rows, cursors, bytes) = page(8, 1 << 20).unwrap();
+        assert_eq!(ids(&rows), ["being written", "reply", "user"]);
+        let read = reader.on_disk(&["being written", "reply", "user"]);
+        assert!(rows
+            .iter()
+            .all(|row| read[row["id"].as_str().unwrap()] == *row));
+        assert!(rows[0]["time"]["completed"].is_null());
+        assert!(cursors["next"].is_null(), "the chat has nothing before");
+        let (rows, cursors, _) = page(1, 1 << 20).unwrap();
+        assert_eq!(ids(&rows), ["being written"]);
+        assert_eq!(
+            cursors["next"],
+            super::super::fetch_budget::before("being written")
+        );
+        let (rows, _, _) = page_before(Some("being written"), 1, 1 << 20).unwrap();
+        assert_eq!(ids(&rows), ["reply"]);
+        assert!(page(8, bytes).is_some() && page(8, bytes - 1).is_none());
+        for unknown in ["user", "nobody's"] {
+            assert!(page_before(Some(unknown), 8, 1 << 20).is_none());
+        }
     }
 
     #[test]

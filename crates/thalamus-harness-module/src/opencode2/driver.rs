@@ -42,6 +42,8 @@ const PAGE: u32 = 100;
 /// stored, and an operation starts one on every call, so the first read asks for only a
 /// few messages; a later page asks for [`PAGE`].
 const FIRST_PAGE: u32 = 8;
+/// How long a pass waits for the server's word on whether the chat is at work.
+const ACTIVE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 /// The most messages one batch hands the runner, and how many an intake's first batch does.
 const BATCH: usize = 500;
 const FIRST_BATCH: usize = moved::BATCH;
@@ -850,6 +852,11 @@ impl Driver {
                 let bytes =
                     rows.iter().map(super::json_size).sum::<usize>() + super::json_size(&cursors);
                 Some((rows, cursors, bytes))
+            } else if let Some(page) = self
+                .page_on_disk(native, order, cursor.as_deref(), size, budget.bytes_left())
+                .await
+            {
+                Some(page)
             } else {
                 #[cfg(test)]
                 let _part = cost::part("list: page from the server");
@@ -1236,10 +1243,12 @@ impl Driver {
             runner.compaction_wrote(&reference);
         }
         let stored_at = started.elapsed();
-        let activity = match client.active(native).await {
-            Ok(true) => Activity::Busy,
-            Ok(false) => Activity::Idle,
-            Err(_) => Activity::Unknown,
+        // Everything is stored by now, so a server that is busy with the turns of its other
+        // chats doesn't hold this one up: the chat is looked at again a little later.
+        let activity = match tokio::time::timeout(ACTIVE_WAIT, client.active(native)).await {
+            Ok(Ok(true)) => Activity::Busy,
+            Ok(Ok(false)) => Activity::Idle,
+            Ok(Err(_)) | Err(_) => Activity::Unknown,
         };
         let ms = |from: std::time::Duration, to: std::time::Duration| {
             to.saturating_sub(from).as_millis() as u64
@@ -1320,6 +1329,46 @@ impl Driver {
         }
     }
 
+    /// The page of `native` that the server would list, from the server's database. The server
+    /// answers between the turns of its other chats; an event goes out only after its change is in
+    /// the database. A reply that is being written lacks its live words here, and a pass takes in
+    /// nothing of such a reply. `None` when the server has to be asked, as for a page forwards.
+    async fn page_on_disk(
+        &self,
+        native: &str,
+        order: &str,
+        cursor: Option<&str>,
+        limit: u32,
+        bytes: usize,
+    ) -> Option<(Vec<Value>, Value, usize)> {
+        #[cfg(test)]
+        let _part = cost::part("list: page from the database");
+        let before = match cursor {
+            _ if order != "desc" => return None,
+            Some(cursor) => Some(super::fetch_budget::is_before(cursor)?),
+            None => None,
+        };
+        let (server, native) = (self.host.server_key(), native.to_owned());
+        tokio::task::spawn_blocking(move || {
+            let before = before.as_deref();
+            super::content::page_before(&server, &native, before, limit as usize, bytes)
+        })
+        .await
+        .ok()?
+    }
+
+    /// Message `mid` from the server's database, unless the server may know more of it.
+    async fn finished_on_disk(&self, native: &str, mid: &str) -> Option<Value> {
+        let (server, native) = (self.host.server_key(), native.to_owned());
+        let mid = mid.to_owned();
+        let row = tokio::task::spawn_blocking(move || {
+            super::content::messages_on_disk(&server, &native, &[&mid]).remove(&mid)
+        });
+        row.await
+            .ok()?
+            .filter(|row| row["type"] != "assistant" || row["time"]["completed"].is_number())
+    }
+
     /// The messages OpenCode rewrote since `native`'s last pass, each as the server serves
     /// it now (`None` when it holds none by that id), for the host's kept transcript:
     /// those not among `fresh`, which the pass read anyway. An ascending pass does not
@@ -1347,9 +1396,15 @@ impl Driver {
                 }
                 continue;
             }
-            let Ok(row) = client.message(native, mid).await else {
-                self.keep_rewrites(native, mids);
-                return None;
+            let row = match self.finished_on_disk(native, mid).await {
+                Some(row) => Some(row),
+                None => match client.message(native, mid).await {
+                    Ok(row) => row,
+                    Err(_) => {
+                        self.keep_rewrites(native, mids);
+                        return None;
+                    }
+                },
             };
             rows.push((mid.clone(), row));
         }
@@ -3713,6 +3768,8 @@ mod history_intake_tests;
 mod live_order_tests;
 #[cfg(test)]
 mod marker_refused_tests;
+#[cfg(test)]
+mod newest_on_disk_tests;
 
 #[cfg(test)]
 mod rewrite_tests;
