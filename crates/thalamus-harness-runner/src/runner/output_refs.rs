@@ -1108,7 +1108,7 @@ impl Runner {
         })?;
         if output.is_empty() {
             let stored = |step: &str, sha256: &str| {
-                super::attachments::step_picture(reader.as_deref()?, step, 0, sha256)
+                super::attachments::step_picture(reader.as_deref()?, step, 0, sha256).ok()?
             };
             if let Some((mime, bytes)) = result_picture(rows, part, stored) {
                 target.content = bytes;

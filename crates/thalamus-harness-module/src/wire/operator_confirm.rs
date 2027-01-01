@@ -291,19 +291,6 @@ pub(super) fn summary(operation: &str, body: &[u8]) -> String {
             };
             format!("{action} missing harness data for {target} from saved chat records")
         }
-        harness_move::TRANSLATE => {
-            let action = if preview {
-                "Preview moving"
-            } else {
-                "Prepare to move"
-            };
-            let harness = match params["to"].as_str() {
-                Some("opencode2") => "OpenCode",
-                Some("claude-code") => "Claude Code",
-                _ => "another harness",
-            };
-            format!("{action} chat {} to {harness}", chat())
-        }
         harness_move::ABORT => format!("Cancel the unfinished move of chat {}", chat()),
         harness_move::RESET_DESTINATION => {
             format!("Erase the staged destination for chat {}", chat())

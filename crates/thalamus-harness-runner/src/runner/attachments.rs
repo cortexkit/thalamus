@@ -5,6 +5,7 @@ use crate::management::OpenModel;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use cortexkit_role_llm_runner::attachments as wire;
 use cortexkit_role_llm_runner::read::HeadInput;
+use thalamus_harness_archive::MediumBytes;
 
 pub(super) mod harness_copy;
 use super::store::uploads::Place;
@@ -402,23 +403,33 @@ impl Runner {
     }
 
     /// Resolve a byte-addressed attachment using the same index and original-upload
-    /// sources as `session.media_read`, without taking the session's management lock.
+    /// sources as `session.media_read`, without taking the session's management lock. The
+    /// bytes are [`MediumBytes::gone`] when the chat is known to have shown this medium and
+    /// nobody has its bytes any more. A digest that the chat doesn't know, and bytes that
+    /// can't be read at the moment, are refused.
     pub(super) async fn closed_media_bytes(
         &self,
         key: &str,
         session: &SessionRecord,
         sha256: &str,
-    ) -> Result<(String, Vec<u8>), Refusal> {
+    ) -> Result<(String, MediumBytes), Refusal> {
         let (source, mime, size) = self.media_source(key, session, sha256)?;
-        let bytes = self
+        let read = self
             .media_bytes(key, session, sha256, source, 0..size, &mut None)
-            .await?;
+            .await;
+        let bytes = match read {
+            Ok(bytes) => bytes,
+            Err(unknown) if unknown.code == errors::UNKNOWN_MEDIA => {
+                return Ok((mime, MediumBytes::gone(sha256, size)));
+            }
+            Err(refusal) => return Err(refusal),
+        };
         if cortexkit_role_llm_runner::content_digest::sha256_hex(&bytes) != sha256 {
             return Err(Refusal::transient(
                 "the stored media no longer matches its digest",
             ));
         }
-        Ok((mime, bytes))
+        Ok((mime, bytes.into()))
     }
 
     /// The bytes `range` of the media at `source`. `guard` holds the session's lock, or
@@ -456,9 +467,8 @@ impl Runner {
                     step_picture(reader.as_ref(), &mid, place, &digest)
                 })
                 .await
-                .ok()
-                .flatten();
-                match bytes {
+                .map_err(|error| Refusal::transient(&error.to_string()))?;
+                match bytes.map_err(|error| Refusal::transient(&error))? {
                     Some(bytes) => bytes
                         .get(start.min(end) as usize..end as usize)
                         .map(<[u8]>::to_vec)
@@ -588,27 +598,31 @@ enum Source {
 }
 
 /// The bytes of the picture at `place` of step `mid`, if they are still the ones the runner
-/// took in. The agent keeps some in files of its own, which can go or change.
+/// took in. The agent keeps some in files of its own, which can go or change: `None` then. An
+/// error means that they can't be read at the moment.
 pub fn step_picture(
     reader: &dyn super::store::harness_content::HarnessContent,
     mid: &str,
     place: usize,
     sha256: &str,
-) -> Option<Vec<u8>> {
-    let gone = |why: &str| {
+) -> Result<Option<Vec<u8>>, String> {
+    let lost = |why: &str| {
         tracing::warn!(target: "runner", mid, place, why, "a picture of the chat can't be read any more");
     };
     match reader.step_picture(mid, place) {
         Ok(Some(bytes)) => {
             if cortexkit_role_llm_runner::content_digest::sha256_hex(&bytes) == sha256 {
-                return Some(bytes);
+                return Ok(Some(bytes));
             }
-            gone("its bytes changed");
+            lost("its bytes changed");
         }
-        Ok(None) => gone("its bytes are gone"),
-        Err(error) => gone(&error),
+        Ok(None) => lost("its bytes are gone"),
+        Err(error) => {
+            lost(&error);
+            return Err(error);
+        }
     }
-    None
+    Ok(None)
 }
 
 /// The decoded bytes `[start, end)` of a `data:<mime>;base64,<data>` URL, decoding only

@@ -159,12 +159,26 @@ impl Lane {
                 None => json!({"pending": true}),
             },
         };
+        mark_harmless(&self.head.runner, &self.reference, key, &mut reply);
         if reply["pending"] != true && reply.get("step_asks").is_none() {
             if let Some(asks) = self.head.runner.step_asks(&self.reference) {
                 reply["step_asks"] = json!(asks);
             }
         }
         Ok(reply)
+    }
+}
+
+/// Says with a lost outcome that the tool that ran has no effects, so that the app may run the
+/// call again. Only the call's record knows: the app's list of the folder's tools can be older
+/// than the tool that ran.
+fn mark_harmless(runner: &Runner, reference: &str, key: &str, reply: &mut Value) {
+    if reply["result"]["outcome"] != "outcome_unknown" {
+        return;
+    }
+    let record = runner.tool_call_record(reference, key).ok().flatten();
+    if record.and_then(|call| call.execution_mode).as_deref() == Some("pure") {
+        reply["pure"] = json!(true);
     }
 }
 

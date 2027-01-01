@@ -80,6 +80,7 @@ async fn open(runner: &Runner, harness: &'static str, content: ContentLocator, e
             scope,
             plan: json!({"tool_items": [], "system_text_items": []}),
             provider_order: &[],
+            renew: false,
         })
         .await
         .unwrap();
@@ -746,7 +747,7 @@ async fn a_person_who_leaves_compaction_to_the_app_gets_only_messages_in_front()
     let answer = f.hand_over(view(2, None)).await;
     assert_eq!(answer["answer"], "accepted", "{answer}");
     f.reply("msg_2", "Hi.");
-    // Whether OpenCode compacts the chat makes no difference to what stands in front of it.
+    // OpenCode's own compaction makes no difference to what stands in front of the chat.
     for id in ["msg_3", "msg_4"] {
         f.user(id, "And now?");
         let step = f.step(id, compacts()).await.unwrap();
@@ -761,15 +762,69 @@ async fn a_person_who_leaves_compaction_to_the_app_gets_only_messages_in_front()
     assert_eq!(f.mc.calls_to("compaction.setup").len(), 1);
 }
 
+/// The person switches Magic Context off for a chat that it had summarized, and on again. OpenCode's
+/// requests start with our marker then, which holds the summary, so nothing gets longer.
 #[tokio::test]
-async fn an_app_that_never_compacts_leaves_the_chat_to_magic_context() {
+async fn a_chat_goes_on_from_its_marker_when_magic_context_is_switched_off() {
     let f = Fixture::new().await;
     f.managed();
     f.user("msg_1", "Hello.");
-    f.step("msg_1", json!({})).await.unwrap();
+    f.reply("msg_2", "Hi.");
+    f.user("msg_3", "What is left?");
+    f.step("msg_3", json!({})).await.unwrap();
+    f.view_after("msg_2");
+    let large = || json!({"model": "large"});
+    let step = f.step("msg_3", large()).await.unwrap();
+    assert_eq!(step["view_version"], 1, "{step}");
+    f.reply("msg_4", "Nothing.");
+    let wanted = f.wanted_marker("msg_4").await;
+    let asked = json!({"session_id": "ses_1", "asked": true});
+    let ours = f.answer("/own/marker", asked).await;
+    f.row(&wanted, "compaction", compacted(ours["checkpoint"].clone()));
+
+    let runner = &f.opened.runner;
+    let record = runner.session(&f.asked.reference).unwrap().unwrap();
+    let content = record.content.unwrap();
+    let off = json!({"answer": "host_compacts", "head": false});
+    *f.mc.setup_answer.lock().unwrap() = Some(off);
+    f.user("msg_5", "And now?");
+    open(runner, f.harness, content.clone(), 2).await;
+    let step = f.step("msg_5", large()).await.unwrap();
+    assert_eq!(step, json!({"history": "app", "guidance": null}));
+
+    *f.mc.setup_answer.lock().unwrap() = None;
+    f.reply("msg_6", "Now this.");
+    f.user("msg_7", "Go on.");
+    open(runner, f.harness, content, 3).await;
+    // The marker serves until Magic Context hands its view over, which it does at Setup.
+    let step = f.step("msg_7", large()).await.unwrap();
+    assert_eq!(step, json!({"history": "app", "guidance": null}));
+    let answer = f.hand_over(view(2, Some("msg_2"))).await;
+    assert_eq!(answer["answer"], "accepted", "{answer}");
+    let step = f.step("msg_7", large()).await.unwrap();
+    assert_eq!(step["view_version"], 2, "{step}");
+    assert_eq!(planned(&step["plan"]).first().unwrap().0, "msg_3", "{step}");
+}
+
+/// The person can always compact a chat by hand. So Setup says that the app can also when it does
+/// nothing by itself, and Magic Context may leave the chat to it.
+#[tokio::test]
+async fn setup_says_that_the_app_can_compact_whatever_it_does_by_itself() {
+    let f = Fixture::new().await;
+    f.managed();
+    f.user("msg_1", "Hello.");
+    let sized = json!({"context": 200_000});
+    f.step("msg_1", sized).await.unwrap();
     let setups = f.mc.calls_to("compaction.setup");
-    let said = setups[0]["params"].get("host_can_compact");
-    assert_eq!(said, None, "{setups:?}");
+    assert_eq!(setups[0]["params"]["host_can_compact"], true, "{setups:?}");
+    let person = &f.opened.apps.person;
+    assert_eq!(person.compacts(SESSION), Some(false));
+    f.step("msg_1", json!({"compacts": true})).await.unwrap();
+    assert_eq!(person.compacts(SESSION), Some(true));
+    // Opened again, before its first request.
+    person.closed(SESSION);
+    person.note_opening(SESSION, false);
+    assert_eq!(person.compacts(SESSION), Some(false));
 }
 
 #[test]

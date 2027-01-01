@@ -1386,13 +1386,13 @@ pub(crate) async fn check_restored_chat(
         .unwrap()
         .with_move_cursors(store.clone())
         .unwrap();
-    let status = Service::check_one_for_test(
+    let status = Box::pin(Service::check_one_for_test(
         store,
         door.clone(),
         Arc::new(RestoreResidence(here)),
         Arc::new(restorer),
         runner,
-    )
+    ))
     .await;
     assert!(status.failed.is_none(), "{status:?}");
     assert_eq!(status.chats["checking"], 0);

@@ -4,7 +4,7 @@ use super::*;
 use crate::runner::spend_check::{Answer, Question};
 use crate::runner::stand_in;
 use cortexkit_role_budget::{
-    decode_verdict_ask, VerdictAsk, BUDGET_RUN_APPROVAL_CAPABILITY,
+    decode_verdict_ask, VerdictAsk, BUDGET_RUN_APPROVAL_CAPABILITY, BUDGET_UNPRICED_CAPABILITY,
     BUDGET_UNPRICED_EXTEND_CAPABILITY,
 };
 use cortexkit_role_routing::capabilities::ACCOUNT_CONTINUE;
@@ -16,7 +16,10 @@ pub(super) fn owner_reads_unpriced(rig: &Rig, reads: bool) {
     let mut lists = rig.fake.budget_lists.lock().unwrap();
     lists.clear();
     if reads {
-        lists.insert(BUDGET_UNPRICED_EXTEND_CAPABILITY.into());
+        lists.extend([
+            BUDGET_UNPRICED_CAPABILITY.into(),
+            BUDGET_UNPRICED_EXTEND_CAPABILITY.into(),
+        ]);
     }
 }
 

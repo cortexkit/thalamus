@@ -1,0 +1,84 @@
+{
+  "first_ordinal": 1,
+  "head": {
+    "session": "00e01c18b76c0892",
+    "sub_index": 0,
+    "wal_seq": 4
+  },
+  "history_version": 0,
+  "incarnation": "inc_62544a2b0f084fcbbb946c11f852603c",
+  "input": {
+    "attachments": "unknown"
+  },
+  "last_ordinal": 1,
+  "last_run_error": {
+    "class": "permanent",
+    "provider_code": "spend_limit_reached",
+    "spend_limit": {
+      "limit": {
+        "limit_nanos": 80000,
+        "period": "month",
+        "reason": "declined",
+        "resets_at_ms": 2000000,
+        "scope": "overall",
+        "spent_nanos": 80000
+      }
+    }
+  },
+  "last_run_state": {
+    "awaits": {
+      "party": "nobody",
+      "since_ms": 1000000
+    },
+    "run_id": "run_3e23cafd5945de8e60b80dbb",
+    "state": "error"
+  },
+  "model": {
+    "model": "opus",
+    "provider": "anthropic"
+  },
+  "retention_policy": {
+    "archive_after_days": 0,
+    "backup": false,
+    "keep": "forever",
+    "request_dumps": false
+  },
+  "retention_state": {
+    "source": "runner"
+  },
+  "sender": {
+    "interrupt": true,
+    "modes": [
+      "tool_result",
+      "turn_system_cleared",
+      "steer",
+      "idle_start"
+    ],
+    "owner": true
+  },
+  "service_tier": "standard",
+  "updated_at": 1000000,
+  "usage": {
+    "by_model": [
+      {
+        "cache_write_tokens": 4,
+        "cached_input_tokens": 2,
+        "input_tokens": 11,
+        "model": "opus",
+        "output_tokens": 10,
+        "provider": "anthropic",
+        "reasoning_tokens": 3,
+        "steps": 1,
+        "unreported_steps": 0
+      }
+    ],
+    "cache_write_tokens": 4,
+    "cached_input_tokens": 2,
+    "input_tokens": 11,
+    "output_tokens": 10,
+    "reasoning_tokens": 3,
+    "since": "run_3e23cafd5945de8e60b80dbb",
+    "steps": 1,
+    "unreported_steps": 0
+  }
+}

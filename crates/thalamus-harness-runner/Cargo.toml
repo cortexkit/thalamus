@@ -1,6 +1,6 @@
 [package]
 name = "thalamus-harness-runner"
-version = "0.1.10"
+version = "0.1.11"
 edition = "2021"
 license.workspace = true
 publish = false
@@ -22,7 +22,7 @@ runner-crash-hooks = []
 test-seams = ["dep:tracing-subscriber"]
 
 [dependencies]
-broca-protocol = { git = "https://github.com/cortexkit/broca.git", rev = "49c5855c2666e99b0d8d4585b0fee4e6dcddd79c" }
+broca-protocol = { git = "https://github.com/cortexkit/broca.git", rev = "7af7bddab09b227d645bd3a70b6eb8e8fb5c058c" }
 cortexkit-causes = "=0.1.3"
 cortexkit-role-agent-data = { workspace = true }
 cortexkit-role-compaction = { workspace = true }
@@ -45,7 +45,7 @@ cortexkit-role-step-transform-provider = { workspace = true }
 cortexkit-paths = { workspace = true }
 # Inline events retain the content digest required by routing's durable reader.
 cortexkit-bus-client = "0.7"
-cortexkit-bus-naming = "=0.5.33"
+cortexkit-bus-naming = "=0.5.41"
 cortexkit-bus-nats = "=0.5.9"
 async-nats = "=0.50.0"
 futures-util = "0.3"
@@ -86,7 +86,7 @@ rustix = { version = "1", features = ["fs", "time"] }
 libc = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-broca-owner-only = { git = "https://github.com/cortexkit/broca.git", rev = "49c5855c2666e99b0d8d4585b0fee4e6dcddd79c" }
+broca-owner-only = { git = "https://github.com/cortexkit/broca.git", rev = "7af7bddab09b227d645bd3a70b6eb8e8fb5c058c" }
 
 [dev-dependencies]
 cortexkit-role-agent-data = { workspace = true, features = ["test-vectors"] }

@@ -29,6 +29,10 @@ const RETURNING: Duration = Duration::from_secs(90);
 /// The chats that an app has open now, by the runner's name for them.
 pub(super) struct Person {
     chats: Mutex<HashMap<String, Arc<Live>>>,
+    /// Whether the app compacts a chat by itself when it gets full, as it said when it opened
+    /// the chat. That is the person's own setting, and off for whoever used the earlier Magic
+    /// Context plugin.
+    compacts: Mutex<HashMap<String, bool>>,
     started: Instant,
 }
 
@@ -43,6 +47,7 @@ impl Person {
     pub(super) fn new() -> Arc<Self> {
         Arc::new(Self {
             chats: Mutex::default(),
+            compacts: Mutex::default(),
             started: Instant::now(),
         })
     }
@@ -72,6 +77,23 @@ impl Person {
             .clone())
     }
 
+    pub(super) fn note_opening(&self, session: &str, compacts: bool) {
+        self.compacts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(session.to_owned(), compacts);
+    }
+
+    /// Whether the app compacts the chat by itself, as far as it said. Its last request knows
+    /// better than the opening, because the person can have changed it since.
+    pub(super) fn compacts(&self, session: &str) -> Option<bool> {
+        let last = self.chat(session).and_then(|live| live.compacts());
+        last.or_else(|| {
+            let opened = self.compacts.lock().unwrap_or_else(|p| p.into_inner());
+            opened.get(session).copied()
+        })
+    }
+
     /// No app has the chat open any more, or its data moved.
     pub(super) fn closed(&self, session: &str) {
         self.chats().remove(session);
@@ -88,8 +110,10 @@ impl Host for Person {
         true
     }
 
-    fn compacts_by_itself(&self, session: &SessionId) -> bool {
-        self.chat(&session.0).is_some_and(|live| live.compacts())
+    /// Always when the person asks for it. What the app does by itself is another question
+    /// ([`Self::compacts`]).
+    fn can_compact(&self, _: &SessionId) -> bool {
+        true
     }
 
     fn waits_for_a_person(&self, session: &SessionId) -> bool {

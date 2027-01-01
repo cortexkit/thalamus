@@ -1,9 +1,8 @@
 //! Declarations read by Astrocyte for Pi journals outside Pi's own session root.
 
-use crate::billing_roots::{self, ResolveError, Source, DELETE_AFTER_MS, OVERDUE_MS};
+use crate::billing_roots::{self, Acknowledged, ResolveError, Source, OVERDUE_MS};
 use crate::runner::host::{Launch, PrivateHostPaths};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::fs;
 #[cfg(unix)]
 use std::fs::{DirBuilder, OpenOptions};
@@ -497,12 +496,11 @@ impl Billing {
     }
 
     /// Whether Astrocyte no longer needs the journal of `launch`, whose Pi has ended for
-    /// good ([`Self::finish`]): it acknowledged a read made since then, or isn't installed,
-    /// and the grace time has passed. True as well once the folder is gone.
+    /// good ([`Self::finish`]): it acknowledged a read made since then, or isn't installed.
+    /// True as well once the folder is gone.
     pub(super) fn reader_ready(
         &self,
         launch: &Launch,
-        now: u64,
         tracker_absent: bool,
     ) -> Result<bool, String> {
         let Some(paths) = &launch.private_host_paths else {
@@ -516,24 +514,23 @@ impl Billing {
             .iter()
             .find(|root| root.path == paths.session_dir);
         match root {
-            Some(root) => Ok(self.released(root, acks.as_ref(), now)),
+            Some(root) => Ok(self.released(root, acks.as_ref())),
             None => Ok(!self.check_path(&paths.session_dir)?),
         }
     }
 
     /// [`Root::released_by`], unless a test's reader answers in its place.
-    fn released(&self, root: &Root, acks: Option<&BTreeMap<String, u64>>, now: u64) -> bool {
+    fn released(&self, root: &Root, acks: Option<&Acknowledged>) -> bool {
         #[cfg(feature = "test-support")]
         if let Some(released) = self.released_by_test_reader(root) {
             return released;
         }
-        root.released_by(acks, now)
+        root.released_by(acks)
     }
 
     /// What the test reader's watermark says of `root`, when a test names one. It stands in
-    /// for the acknowledgement and for elapsed grace, as it does for Claude Code's sessions
-    /// (`claude_code::billing`): the conformance kit advances retention without the wall
-    /// clock.
+    /// for the acknowledgement, as it does for Claude Code's sessions
+    /// (`claude_code::billing`).
     #[cfg(feature = "test-support")]
     fn released_by_test_reader(&self, root: &Root) -> Option<bool> {
         let watermark = fs::read_to_string(self.test_reader_watermark.as_ref()?)
@@ -543,7 +540,7 @@ impl Billing {
             root.state == State::Done
                 && watermark
                     .zip(root.done_at_ms)
-                    .is_some_and(|(read, done)| read >= done.saturating_add(DELETE_AFTER_MS)),
+                    .is_some_and(|(read, done)| read >= done),
         )
     }
 
@@ -575,15 +572,16 @@ impl Billing {
         )
     }
 
-    /// Sweep past-due folders that no reader still needs, and report the ones kept. The
-    /// folders in `served` stay: the runner still serves their sessions' reads from the
-    /// journals in them, and has each deleted when it erases the session.
+    /// Sweep past-due folders that no reader still needs, and report the ones kept. Only the
+    /// folders in `unread` go: the caller looked, and the runner no longer serves their
+    /// sessions' reads from the journals in them. A chat can end after that look, and its folder
+    /// then stays until the next one.
     pub(super) fn maintain(
         &self,
         health: Option<&crate::health::Health>,
         now: u64,
         tracker_absent: bool,
-        served: &std::collections::BTreeSet<PathBuf>,
+        unread: &std::collections::BTreeSet<PathBuf>,
     ) {
         let acks = (!tracker_absent).then(|| self.acknowledged());
         let mut slot = self.source.lock();
@@ -609,8 +607,8 @@ impl Billing {
             let (State::Done, Some(done)) = (root.state, root.done_at_ms) else {
                 continue;
             };
-            if root.acknowledged_by(acks.as_ref()) {
-                if self.released(root, acks.as_ref(), now) && !served.contains(&root.path) {
+            if self.released(root, acks.as_ref()) {
+                if unread.contains(&root.path) {
                     if let Err(error) = self.remove(current, at) {
                         failures.push(error);
                     }
@@ -698,36 +696,8 @@ impl Billing {
             .map_err(|error| path_error(path, error))
     }
 
-    fn acknowledged(&self) -> BTreeMap<String, u64> {
-        let Some(path) = &self.acks else {
-            return BTreeMap::new();
-        };
-        let bytes = match fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return BTreeMap::new(),
-            Err(error) => {
-                tracing::debug!(target: "pi_hosted", %error, "Astrocyte's acknowledgement file can't be read; no Pi folder is deleted");
-                return BTreeMap::new();
-            }
-        };
-        parse_acks(&bytes)
-    }
-
-    /// Move the time each finished session ended back by `ms`, so that a test needn't wait
-    /// out the grace time.
-    #[cfg(all(test, unix))]
-    pub(super) fn backdate_done(&self, ms: u64) {
-        let mut slot = self.source.lock();
-        let current = self.loaded(&mut slot).unwrap();
-        let mut next = current.clone();
-        for done in next
-            .roots
-            .iter_mut()
-            .filter_map(|root| root.done_at_ms.as_mut())
-        {
-            *done -= ms;
-        }
-        self.replace(current, next).unwrap();
+    fn acknowledged(&self) -> Acknowledged {
+        billing_roots::acknowledged("Pi", self.acks.as_deref())
     }
 
     /// Read the declarations from disk again, as the next start of the module does.
@@ -774,59 +744,14 @@ fn path_error(path: &Path, error: ResolveError) -> String {
     }
 }
 
-fn parse_acks(bytes: &[u8]) -> BTreeMap<String, u64> {
-    #[derive(Deserialize)]
-    struct Acks {
-        version: u64,
-        read_through: Vec<ReadThrough>,
-    }
-
-    #[derive(Deserialize)]
-    struct ReadThrough {
-        session: String,
-        at_ms: u64,
-    }
-
-    match serde_json::from_slice::<Acks>(bytes) {
-        Ok(acks) if acks.version == 1 => {
-            let mut read = BTreeMap::<_, u64>::new();
-            for entry in acks.read_through {
-                read.entry(entry.session)
-                    .and_modify(|at| *at = (*at).max(entry.at_ms))
-                    .or_insert(entry.at_ms);
-            }
-            read
-        }
-        Ok(acks) => {
-            tracing::debug!(target: "pi_hosted", version = acks.version, "Astrocyte's acknowledgement file is another version; no Pi folder is deleted");
-            BTreeMap::new()
-        }
-        Err(error) => {
-            tracing::debug!(target: "pi_hosted", %error, "Astrocyte's acknowledgement file can't be decoded; no Pi folder is deleted");
-            BTreeMap::new()
-        }
-    }
-}
-
 impl Root {
-    /// Whether `acks` say that Astrocyte read the journal after its Pi had ended for good.
-    /// No `acks` at all means that Astrocyte isn't installed, and nothing waits for it.
-    fn acknowledged_by(&self, acks: Option<&BTreeMap<String, u64>>) -> bool {
-        self.done_at_ms.is_some_and(|done| {
-            acks.is_none_or(|acks| {
-                acks.get(&self.owner_session)
-                    .is_some_and(|at_ms| *at_ms >= done)
-            })
-        })
-    }
-
-    /// Whether the folder may go: read by Astrocyte, and past the grace time.
-    fn released_by(&self, acks: Option<&BTreeMap<String, u64>>, now: u64) -> bool {
+    /// Whether the folder may go: its Pi has ended for good, and Astrocyte read the journal
+    /// after that.
+    fn released_by(&self, acks: Option<&Acknowledged>) -> bool {
         self.state == State::Done
-            && self.acknowledged_by(acks)
             && self
                 .done_at_ms
-                .is_some_and(|done| now >= done.saturating_add(DELETE_AFTER_MS))
+                .is_some_and(|done| billing_roots::read_to_the_end(acks, &self.owner_session, done))
     }
 
     fn owned_by(&self, launch: &Launch) -> bool {

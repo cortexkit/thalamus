@@ -81,10 +81,7 @@ pub(crate) fn manifest_with_harnesses(
     harnesses: &[&str],
 ) -> ModuleManifest {
     // What a person can undo without having to install anything again.
-    let routine: Vec<String> = vec![
-        crate::runner::harness_move::TRANSLATE.into(),
-        crate::scenario_copy::OPERATION.into(),
-    ];
+    let routine: Vec<String> = vec![crate::scenario_copy::OPERATION.into()];
     // CortexKit's own desktop and phone apps, which the daemon recognizes, may confirm these
     // themselves. From a terminal the daemon always asks the person about a program that comes
     // or goes.
@@ -160,17 +157,8 @@ pub(crate) fn manifest_with_harnesses(
                     kind: ManagementOperationKind::Mutate,
                     description: Some("Check or repair the index of selected historical Pi replies that Pi hid after intake.".into()),
                 },
-                ManagementOperation {
-                    name: crate::runner::harness_move::TRANSLATE.into(),
-                    kind: ManagementOperationKind::Mutate,
-                    description: Some(
-                        "Used by an operator to prepare a chat's history for a move between OpenCode and Claude Code.".into(),
-                    ),
-                },
-                // A chat move started from the apps: prefrontal freezes the old chat,
-                // translates it, and for an OpenCode or Claude Code destination installs
-                // the first view; Magic Context reads the move list in pages. Prefrontal
-                // offers the move only when every one of these is declared here.
+                // A chat move started from the apps holds the source while the destination
+                // imports it and installs its first view. Magic Context reads the move list.
                 ManagementOperation {
                     name: crate::runner::harness_move::FREEZE.into(),
                     kind: ManagementOperationKind::Mutate,
@@ -274,11 +262,6 @@ pub(crate) fn manifest_with_harnesses(
         .expect("retention apply has a declared operation and a valid title")
         .operation_title(pi_repair::OPERATION, "Repair hidden Pi replies")
         .expect("hidden Pi reply repair has a declared operation and a valid title")
-        .operation_title(
-            crate::runner::harness_move::TRANSLATE,
-            "Move a chat between harnesses",
-        )
-        .expect("harness translation has a declared operation and a valid title")
         .operation_title(crate::runner::harness_move::FREEZE, "Freeze a chat before its move")
         .expect("harness move freeze has a declared operation and a valid title")
         .operation_title(crate::runner::harness_move::LIST_PAGE, "Read a chat move or import list")
@@ -1080,7 +1063,10 @@ fn held_compat(
     silent: &crate::holder_launch::compat::SilentHolders,
     config: Arc<crate::config::LaunchConfig>,
 ) -> crate::holder_launch::compat::Compat {
-    let mut compat = start_compat(root, config);
+    let phase_started = tokio::time::Instant::now();
+    let mut compat =
+        crate::holder_launch::digest::with_kept_files(root, || start_compat(root, config));
+    log_startup_phase("launch_files", phase_started);
     compat.silent = silent.clone();
     // This process serves the folder, so what it sees of a withdrawal is kept for its next
     // start.
@@ -3659,6 +3645,15 @@ async fn serve_control<R: AsyncRead + Unpin>(
                                 }
                             });
                         }
+                        continue;
+                    }
+                    // Older coordinators cancel the move on an ordinary method refusal.
+                    // Recognize the retired name without decoding its obsolete parameters.
+                    if own && !frame.header.flags.is_binary()
+                        && serde_json::from_slice::<serde_json::Value>(&frame.body)
+                            .is_ok_and(|body| body["method"] == "harness_move.translate")
+                    {
+                        send(tx, unserved_runner_method(&frame, "harness_move.translate")?).await?;
                         continue;
                     }
                     // Every operation this module serves is matched above; anything else
