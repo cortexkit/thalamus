@@ -120,6 +120,20 @@ async fn an_outline_says_what_the_rows_say() {
     }
 }
 
+/// A question can end between a reply and the results of its calls. What it says of the calls is
+/// kept for the next question too.
+#[tokio::test]
+async fn a_listed_reply_says_how_its_calls_ended_whatever_the_question_ends_at() {
+    let (chat, _) = chat().await;
+    let rows = from_rows(&chat).await;
+    for reply in rows.iter().filter(|row| !row.calls.is_empty()).take(3) {
+        let request = json!({"before_ordinal": reply.ordinal + 1, "limit": 1});
+        let page = ask(&chat, request).await.unwrap();
+        let listed = messages(&page);
+        assert_eq!(listed.last(), Some(reply));
+    }
+}
+
 #[tokio::test]
 async fn an_outline_lists_what_fits_and_counts_the_rest() {
     let (chat, _) = chat().await;
