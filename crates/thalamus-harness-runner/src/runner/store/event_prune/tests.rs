@@ -38,7 +38,7 @@ fn tool_row(db: &SqliteStore, session: &str, wal: i64, sub: i64) {
 }
 
 fn seed_backlog(f: &Fixture, session: &str, old: i64) {
-    legacy_rows(&f.store, session, 1, old + 10_000, 0);
+    legacy_rows(&f.store, session, 1, old + KEPT, 0);
     // Seed rows left by an earlier runner, with no in-memory prune work queued.
     f.store.with_conn_fenced(|tx| {
         tx.execute("INSERT INTO harness_runner_session(session_ref,record,updated_at)
@@ -140,9 +140,9 @@ fn event_prune_bounds_each_transaction_on_a_200k_prefix() {
     eprintln!("EVENT_PRUNE rows={total} batches={batches} longest_hold={longest:?}");
     assert_eq!((total, batches), (200_000, 391));
     let kept = positions(&f.store, SESSION);
-    assert_eq!(kept.len(), 10_000);
+    assert_eq!(kept.len(), KEPT as usize);
     assert_eq!(kept.first(), Some(&(old + 1, 0)));
-    assert_eq!(kept.last(), Some(&(old + 10_000, 0)));
+    assert_eq!(kept.last(), Some(&(old + KEPT, 0)));
 }
 
 async fn poll_first(f: &Fixture, from: Value) -> Vec<Value> {
@@ -187,7 +187,7 @@ async fn line_switch_queues_event_prune_without_changing_subscriptions_or_wal_po
         .unwrap();
     assert_eq!(anchor.sub_index, 1);
     let wal = anchor.wal_seq as i64;
-    legacy_rows(&f.store, &key, wal + 1, wal + 10_000, 0);
+    legacy_rows(&f.store, &key, wal + 1, wal + KEPT - 2, 0);
     tool_row(&f.store, &key, wal, 3);
 
     let from = json!(anchor.to_head());
@@ -218,7 +218,7 @@ async fn line_switch_queues_event_prune_without_changing_subscriptions_or_wal_po
         Some(&(wal, 1)),
         "pre-anchor rows survived the line-switch prune"
     );
-    assert_eq!(kept.len(), 10_003);
+    assert_eq!(kept.len(), KEPT as usize + 1);
     assert!(kept.contains(&(wal, 3)), "lost a post-anchor tool change");
     assert_eq!(poll_first(&f, json!("start")).await, start);
     assert_eq!(poll_first(&f, from).await, resume);
@@ -262,7 +262,7 @@ async fn same_line_event_prune_defers_during_a_step_and_keeps_its_live_replay_ta
     f.observe(&key).await;
     let store = &f.runner.store;
     let old_head = store.last_cursor(&key).unwrap().unwrap().wal_seq as i64;
-    legacy_rows(&f.store, &key, old_head + 1, old_head + 10_010, 0);
+    legacy_rows(&f.store, &key, old_head + 1, old_head + KEPT + 10, 0);
     let pending = json!({"started":true});
     let session = f.runner.session(&key).unwrap().unwrap();
     store
@@ -275,7 +275,7 @@ async fn same_line_event_prune_defers_during_a_step_and_keeps_its_live_replay_ta
         })
         .unwrap();
     // This tool change is older than the next anchor, but can replay with the step.
-    tool_row(&f.store, &key, old_head + 10_011, 1);
+    tool_row(&f.store, &key, old_head + KEPT + 11, 1);
     store.event_prune.pending.lock().unwrap().clear();
     store
         .write(&key, |tx| {
@@ -285,7 +285,7 @@ async fn same_line_event_prune_defers_during_a_step_and_keeps_its_live_replay_ta
         })
         .unwrap();
     let first = store.snapshot(&key, step_in_flight).unwrap();
-    assert_eq!(first, Some(((old_head + 10_011) as u64, 0)));
+    assert_eq!(first, Some(((old_head + KEPT + 11) as u64, 0)));
     let live = poll_first(&f, json!("live")).await;
     assert_eq!(live[0]["event"]["mid"], "pending-mid");
     let before = positions(&f.store, &key);
@@ -307,8 +307,64 @@ async fn same_line_event_prune_defers_during_a_step_and_keeps_its_live_replay_ta
     f.runner.prune_queued_events().await;
     let tail = positions(&f.store, &key);
     assert_eq!(tail.first(), Some(&(old_head + 13, 0)));
-    assert_eq!(tail.len(), 10_001);
-    assert!(tail.contains(&(old_head + 10_011, 1)));
+    assert_eq!(tail.len(), KEPT as usize + 1);
+    assert!(tail.contains(&(old_head + KEPT + 11, 1)));
     control(pending);
     assert_eq!(poll_first(&f, json!("live")).await, live);
+}
+
+#[tokio::test]
+async fn event_prune_keeps_the_newest_events_of_a_chat_whose_line_never_changes() {
+    let f = fixture();
+    let key = owner().session_ref().unwrap();
+    f.call(&owner(), "session.send", send("prompt", "first"))
+        .await
+        .unwrap();
+    f.handover_finished(&key).await;
+    f.host.answer(&f.host.only(), "reply");
+    f.observe(&key).await;
+    let store = &f.runner.store;
+    let lineage = f.runner.session(&key).unwrap().unwrap().lineage;
+    let anchor = store.lineage_cursor(&key, &lineage).unwrap().unwrap();
+    let place = |wal: i64| {
+        json!(crate::runner::Cursor {
+            wal_seq: wal as u64,
+            sub_index: 0,
+            ..anchor.clone()
+        }
+        .to_head())
+    };
+    let old_head = store.last_cursor(&key).unwrap().unwrap().wal_seq as i64;
+    let newest = old_head + 700 + KEPT;
+    legacy_rows(&f.store, &key, old_head + 1, newest, 0);
+    let live = poll_first(&f, json!("live")).await;
+
+    // Its first event queued the chat. From then on only the hourly look does.
+    store.event_prune.pending.lock().unwrap().clear();
+    f.runner.list_old_events_later();
+    let looks = std::mem::take(&mut *f.runner.sweep_cleanups.lock().unwrap());
+    assert_eq!(looks.len(), 1);
+    for look in looks {
+        look.await.unwrap();
+    }
+    f.runner.list_old_events_later();
+    assert!(f.runner.sweep_cleanups.lock().unwrap().is_empty());
+
+    let kept = positions(&f.store, &key);
+    assert_eq!(kept.len(), KEPT as usize + 1);
+    assert_eq!(kept[0], (anchor.wal_seq as i64, anchor.sub_index as i64));
+    assert_eq!(
+        (kept[1], *kept.last().unwrap()),
+        ((old_head + 701, 0), (newest, 0))
+    );
+    // A reader whose place is gone is told to read anew. All others go on as before.
+    let (binding, gone) = (owner(), json!({"from": place(old_head + 700)}));
+    let refused = f.runner.subscribe(&binding, &gone).await.unwrap_err();
+    assert_eq!(refused.code, "cursor_expired");
+    assert_eq!(
+        poll_first(&f, place(old_head + 701)).await[0]["cursor"],
+        place(old_head + 702)
+    );
+    assert_eq!(poll_first(&f, json!("live")).await, live);
+    assert!(!poll_first(&f, json!("start")).await.is_empty());
 }

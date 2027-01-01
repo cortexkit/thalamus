@@ -1,0 +1,112 @@
+[
+ {
+  "name": "prune-takes-the-anchor",
+  "file": "crates/thalamus-harness-runner/src/runner/store/event_prune.rs",
+  "from": "AND (wal_seq,sub_index)<>(?5,?6) LIMIT ?4)",
+  "to": "AND (wal_seq,sub_index)<>(?5,?6+1000000) LIMIT ?4)",
+  "tests": "event_prune",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ]
+ },
+ {
+  "name": "old-events-never-listed",
+  "file": "crates/thalamus-harness-runner/src/runner/store/event_prune.rs",
+  "from": "        if now < due.load(Ordering::Relaxed) {",
+  "to": "        if now >= due.load(Ordering::Relaxed) {",
+  "tests": "event_prune",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ]
+ },
+ {
+  "name": "anybody-drops-a-part",
+  "file": "crates/thalamus-harness-runner/src/runner/kept_part_ops.rs",
+  "from": "                if !binding.person_app && !session",
+  "to": "                if false && !binding.person_app && !session",
+  "tests": "kept_part",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ]
+ },
+ {
+  "name": "part-of-another-lifetime-served",
+  "file": "crates/thalamus-harness-runner/src/runner/kept_part_ops.rs",
+  "from": "Ok(Some(session)) if session.incarnation() == lifetime => Ok(()),",
+  "to": "Ok(Some(session)) if session.incarnation() == lifetime || !lifetime.is_empty() => Ok(()),",
+  "tests": "kept_part",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ]
+ },
+ {
+  "name": "part-under-both-names-counted-twice",
+  "file": "crates/thalamus-harness-runner/src/runner/kept_part_ops.rs",
+  "from": "current.union(legacy).count() as u64,",
+  "to": "(current.len() + legacy.len()) as u64,",
+  "tests": "kept_part",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ]
+ },
+ {
+  "name": "scan-brings-a-dropped-part-back",
+  "file": "crates/thalamus-harness-runner/src/runner/kept_part_ops.rs",
+  "from": "                    if before == cache.drops {",
+  "to": "                    if before <= cache.drops {",
+  "tests": "kept_part",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ]
+ },
+ {
+  "name": "failed-listing-waits-long",
+  "file": "crates/thalamus-harness-runner/src/runner/kept_part_ops.rs",
+  "from": "                } else {\n                    LIST_AGAIN\n                });",
+  "to": "                } else {\n                    REFRESH_COUNTS\n                });",
+  "tests": "kept_part",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ]
+ },
+ {
+  "name": "returned-chats-debt-stays",
+  "file": "crates/thalamus-harness-runner/src/agent_streams/discard/fragments.rs",
+  "from": "\"DELETE FROM harness_runner_fragment_delete WHERE session_ref=?1 AND linked=1\",",
+  "to": "\"DELETE FROM harness_runner_fragment_delete WHERE session_ref=?1 AND linked=7\",",
+  "tests": "fragment",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ]
+ },
+ {
+  "name": "one-deleted-answer-is-enough",
+  "file": "crates/thalamus-harness-runner/src/agent_streams/discard/fragments.rs",
+  "from": "                        if now < due {",
+  "to": "                        if now < due && false {",
+  "tests": "fragment",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ]
+ },
+ {
+  "name": "discard-before-the-parts",
+  "file": "crates/thalamus-harness-runner/src/agent_streams/discard/fragments.rs",
+  "from": "        Ok(capability != FragmentCapability::Absent\n            && self",
+  "to": "        Ok(false && capability != FragmentCapability::Absent\n            && self",
+  "tests": "fragment",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ]
+ },
+ {
+  "name": "refused-deletion-tried-at-once",
+  "file": "crates/thalamus-harness-runner/src/agent_streams/discard/fragments.rs",
+  "from": "                    .insert(debt.key.clone());",
+  "to": "                    .remove(&debt.key);",
+  "tests": "fragment",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ]
+ }
+]

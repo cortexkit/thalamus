@@ -1,3 +1,4 @@
+use super::service::{self, Service};
 use crate::personal::profiles::App;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -11,13 +12,19 @@ use std::{
 pub(super) struct Running {
     pid: u32,
     folder: Option<PathBuf>,
+    /// `window`, `server` (one that the person started by hand) or `service` (OpenCode's own
+    /// background server).
     kind: &'static str,
+    #[serde(flatten)]
+    service: Option<Service>,
 }
 
 pub(super) struct Snapshot {
     data: PathBuf,
     processes: BTreeMap<u32, Process>,
     managed: BTreeSet<u32>,
+    /// Which background servers work now or rest.
+    busy: BTreeMap<u32, bool>,
 }
 
 struct Process {
@@ -30,9 +37,59 @@ struct Process {
     arguments: Option<Vec<std::ffi::OsString>>,
 }
 
+impl Process {
+    /// Whether the command line has one of `words` as an argument.
+    fn has(&self, words: &[&str]) -> bool {
+        #[cfg(unix)]
+        {
+            let arguments = self.command.split_whitespace().skip(1);
+            arguments.into_iter().any(|arg| words.contains(&arg))
+        }
+        #[cfg(windows)]
+        {
+            let mut arguments = self.arguments.iter().flatten();
+            arguments.any(|arg| words.iter().any(|word| arg == word))
+        }
+    }
+}
+
 impl Snapshot {
+    /// `state` is the folder where OpenCode's background servers name themselves.
+    pub(super) async fn read(data: &Path, state: &Path) -> Option<Self> {
+        let mut found = Self::processes(data).await?;
+        let servers: BTreeSet<_> = found
+            .processes
+            .iter()
+            .filter(|(_, process)| process.has(&["--service"]))
+            .map(|(&pid, _)| pid)
+            .collect();
+        if !servers.is_empty() {
+            found.busy = service::busy(state, &servers).await;
+        }
+        Some(found)
+    }
+
+    /// What OpenCode's process `pid` is, and for its background server how it is ended.
+    fn opencode(&self, pid: u32, exe: &Path, program: &Path) -> (&'static str, Option<Service>) {
+        let process = &self.processes[&pid];
+        if !process.has(&["serve", "server"]) {
+            return ("window", None);
+        }
+        if !process.has(&["--service"]) {
+            return ("server", None);
+        }
+        // An update can have removed the file that the server was started from.
+        let program = if exe.is_absolute() && exe.is_file() {
+            exe
+        } else {
+            program
+        };
+        let service = Service::of(program, self.busy.get(&pid).copied());
+        ("service", Some(service))
+    }
+
     #[cfg(windows)]
-    pub(super) async fn read(data: &Path) -> Option<Self> {
+    async fn processes(data: &Path) -> Option<Self> {
         use thalamus_harness::process_identity::processes_of_current_user;
 
         let data = data.to_owned();
@@ -61,6 +118,7 @@ impl Snapshot {
                 data: data.canonicalize().unwrap_or(data),
                 processes,
                 managed,
+                busy: BTreeMap::new(),
             })
         })
         .await
@@ -68,7 +126,7 @@ impl Snapshot {
     }
 
     #[cfg(unix)]
-    pub(super) async fn read(data: &Path) -> Option<Self> {
+    async fn processes(data: &Path) -> Option<Self> {
         let uid = thalamus_harness::process_identity::current_uid().ok()?;
         let mut ps = tokio::process::Command::new("/bin/ps");
         ps.args(["-ww", "-ax", "-o", "uid=,pid=,ppid=,command="])
@@ -103,6 +161,7 @@ impl Snapshot {
             data: data.to_owned(),
             processes,
             managed,
+            busy: BTreeMap::new(),
         })
     }
 
@@ -136,20 +195,16 @@ impl Snapshot {
                 if !applies || exe.starts_with(&self.data) {
                     return None;
                 }
-                let kind = if app == App::Opencode2
-                    && arguments
-                        .iter()
-                        .any(|arg| arg == "serve" || arg == "server")
-                {
-                    "server"
-                } else {
-                    "window"
+                let (kind, service) = match app {
+                    App::Opencode2 => self.opencode(pid, &exe, &selected),
+                    App::Pi => ("window", None),
                 };
                 // Obtaining a running process's current directory would require reading its memory.
                 Some(Running {
                     pid,
                     folder: None,
                     kind,
+                    service,
                 })
             })
             .collect()
@@ -178,19 +233,15 @@ impl Snapshot {
                 if !applies || exe.starts_with(&self.data) {
                     return None;
                 }
-                let kind = if app == App::Opencode2
-                    && arguments
-                        .split_whitespace()
-                        .any(|arg| matches!(arg, "serve" | "server"))
-                {
-                    "server"
-                } else {
-                    "window"
+                let (kind, service) = match app {
+                    App::Opencode2 => self.opencode(pid, &exe, &program),
+                    App::Pi => ("window", None),
                 };
                 Some(Running {
                     pid,
                     folder: cwd(pid),
                     kind,
+                    service,
                 })
             })
             .collect()
@@ -266,6 +317,39 @@ fn windows_pi_entry(arguments: &[std::ffi::OsString]) -> bool {
         })
 }
 
+#[cfg(all(test, unix))]
+#[test]
+fn the_background_server_of_opencode_is_told_apart_and_says_how_it_ends() {
+    // Above every process number that a system gives, so that no real process is looked at.
+    let pids = [4_000_000_001_u32, 4_000_000_002, 4_000_000_003];
+    let commands = [
+        "/nowhere/opencode serve --service",
+        "/nowhere/opencode serve --port 4096",
+        "/nowhere/opencode",
+    ];
+    let processes = pids.into_iter().zip(commands).map(|(pid, command)| {
+        let command = command.to_owned();
+        (pid, Process { parent: 1, command })
+    });
+    let snapshot = Snapshot {
+        data: "/nowhere/module".into(),
+        processes: processes.collect(),
+        managed: BTreeSet::new(),
+        busy: [(pids[0], true)].into(),
+    };
+    let running = snapshot.app(App::Opencode2, Path::new("/nowhere/installed/opencode"));
+    assert_eq!(
+        serde_json::to_value(running).unwrap(),
+        serde_json::json!([
+            {"pid": pids[0], "folder": null, "kind": "service", "busy": true,
+             "stop": ["/nowhere/installed/opencode", "service", "stop"],
+             "start": ["/nowhere/installed/opencode", "service", "start"]},
+            {"pid": pids[1], "folder": null, "kind": "server"},
+            {"pid": pids[2], "folder": null, "kind": "window"},
+        ])
+    );
+}
+
 #[cfg(all(test, windows))]
 #[test]
 fn personal_windows_running_leaves_out_the_modules_process_tree_and_non_pi_nodes() {
@@ -305,6 +389,7 @@ fn personal_windows_running_leaves_out_the_modules_process_tree_and_non_pi_nodes
         ]
         .into(),
         managed: [pids[5]].into(),
+        busy: BTreeMap::new(),
     };
     let rows =
         |app| serde_json::to_value(s.app(app, Path::new(r"Q:\test\not-the-same.exe"))).unwrap();
@@ -320,7 +405,37 @@ fn personal_windows_running_leaves_out_the_modules_process_tree_and_non_pi_nodes
 
 #[cfg(unix)]
 fn exe(pid: u32) -> Option<PathBuf> {
-    fs::read_link(format!("/proc/{pid}/exe")).ok()
+    let file = fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    // Linux's mark for a program whose file was removed or replaced while it runs.
+    let path = file
+        .to_str()
+        .and_then(|file| file.strip_suffix(" (deleted)"));
+    Some(path.map(PathBuf::from).unwrap_or(file))
+}
+
+/// An app that updated itself while a window was open still runs from the file it replaced.
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn a_program_replaced_while_it_runs_keeps_its_path() {
+    let folder = tempfile::tempdir().unwrap();
+    let program = folder.path().canonicalize().unwrap().join("opencode");
+    // Another process writes it: a child that a test beside this one starts could otherwise
+    // inherit the open file, and Linux refuses to run a program that is open for writing.
+    let copied = std::process::Command::new("cp")
+        .arg("/bin/sleep")
+        .arg(&program)
+        .status()
+        .unwrap();
+    assert!(copied.success());
+    let mut running = std::process::Command::new(&program)
+        .arg("60")
+        .spawn()
+        .unwrap();
+    fs::remove_file(&program).unwrap();
+    let found = exe(running.id());
+    running.kill().unwrap();
+    running.wait().unwrap();
+    assert_eq!(found, Some(program));
 }
 
 #[cfg(unix)]

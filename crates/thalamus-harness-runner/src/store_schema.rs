@@ -25,6 +25,10 @@ const LEGACY_DISCARD_MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     statements: include_str!("agent_streams/discard/legacy.sql"),
 }];
+const FRAGMENT_DELETE_MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    statements: include_str!("agent_streams/discard/fragments.sql"),
+}];
 const RETIREMENT_ERASE_MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     statements: include_str!("runner/store/retirement_erase.sql"),
@@ -135,6 +139,10 @@ const BUDGET_RELEASE_RUN_MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     statements: include_str!("runner/store/budget_release_run.sql"),
 }];
+const BUDGET_RELEASE_UNUSED_MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    statements: include_str!("runner/store/budget_release_unused.sql"),
+}];
 const BUDGET_RELEASE_OWNER_MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     statements: include_str!("runner/store/budget_release_owner.sql"),
@@ -165,12 +173,17 @@ const AGENT_DATA_MIGRATIONS: &[Migration] = &[Migration {
 
 pub const LEGACY_LEDGER: &str = "harness_ledger";
 
+const OWN_SIGNS_MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    statements: include_str!("runner/store/own_signs.sql"),
+}];
+
 const HEAD_BACKUP_MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     statements: include_str!("agent_streams/backup.sql"),
 }];
 
-pub const CHAINS: [(&str, &[Migration]); 42] = [
+pub const CHAINS: [(&str, &[Migration]); 45] = [
     (
         thalamus_high_water::NAMESPACE,
         thalamus_high_water::MIGRATIONS,
@@ -185,6 +198,7 @@ pub const CHAINS: [(&str, &[Migration]); 42] = [
     ("thalamus_stream_discard", STREAM_DISCARD_MIGRATIONS),
     ("thalamus_media_boundary", MEDIA_BOUNDARY_MIGRATIONS),
     ("thalamus_legacy_discard", LEGACY_DISCARD_MIGRATIONS),
+    ("thalamus_fragment_delete", FRAGMENT_DELETE_MIGRATIONS),
     ("thalamus_tool_call_prune", TOOL_CALL_PRUNE_MIGRATIONS),
     ("thalamus_retirement_erase", RETIREMENT_ERASE_MIGRATIONS),
     (
@@ -245,7 +259,13 @@ pub const CHAINS: [(&str, &[Migration]); 42] = [
         LATE_DISPATCH_EPOCH_MIGRATIONS,
     ),
     ("thalamus_card_withdrawal", CARD_WITHDRAWAL_MIGRATIONS),
+    // Before the next one: its rule asks whether that one was applied by an earlier start.
+    ("thalamus_own_signs", OWN_SIGNS_MIGRATIONS),
     ("thalamus_head_backup", HEAD_BACKUP_MIGRATIONS),
+    (
+        "thalamus_budget_release_unused",
+        BUDGET_RELEASE_UNUSED_MIGRATIONS,
+    ),
 ];
 
 pub fn migrate(store: &SqliteStore) -> Result<(), VerifyError> {
@@ -295,4 +315,19 @@ pub fn migrate_main(store: &SqliteStore) -> Result<(), crate::Error> {
         .into(),
         VerifyError::Other(detail) => detail.into(),
     })
+}
+
+/// A database in memory with the chains that `takes` names, applied without the library that does
+/// it in a real store. The library keeps their versions in a table that one migration reads.
+#[cfg(any(test, feature = "test-seams"))]
+pub fn in_memory(takes: impl Fn(&str) -> bool) -> rusqlite::Connection {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch("CREATE TABLE cortexkit_schema_version (namespace TEXT, version INTEGER)")
+        .unwrap();
+    for (_, chain) in CHAINS.into_iter().filter(|(name, _)| takes(name)) {
+        for migration in chain {
+            db.execute_batch(migration.statements).unwrap();
+        }
+    }
+    db
 }

@@ -26,6 +26,7 @@ const ALLOWED: &[&str] = &[
     "LOCALAPPDATA",
     "XDG_CONFIG_HOME",
     "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
     // The plugin looks for the service there first.
     "XDG_RUNTIME_DIR",
     "OPENCODE_CONFIG_DIR",
@@ -122,6 +123,13 @@ impl Env {
             program_files: self.absolute("ProgramFiles"),
             data_home: self.absolute("XDG_DATA_HOME"),
         }
+    }
+
+    /// Where OpenCode keeps the files of its background servers.
+    fn opencode_state(&self) -> PathBuf {
+        self.absolute("XDG_STATE_HOME")
+            .unwrap_or_else(|| self.home().join(".local/state"))
+            .join("opencode")
     }
 
     fn paths(&self, app: App) -> (PathBuf, Option<PathBuf>) {
@@ -356,10 +364,11 @@ pub(in super::super) async fn apps(data: &Path, params: Value) -> Result<Value, 
     let input: Input = serde_json::from_value(if params.is_null() { json!({}) } else { params })
         .map_err(|_| invalid_request())?;
     input.env.validate()?;
+    let state = input.env.opencode_state();
     let (opencode, pi, running) = tokio::join!(
         discover(data, App::Opencode2, &input.env),
         discover(data, App::Pi, &input.env),
-        running::Snapshot::read(data),
+        running::Snapshot::read(data, &state),
     );
     let apps: Vec<_> = [(App::Opencode2, opencode), (App::Pi, pi)]
         .into_iter()

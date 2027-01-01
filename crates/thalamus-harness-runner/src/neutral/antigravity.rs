@@ -63,6 +63,102 @@ pub struct StepNames {
     prefix: String,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum StepIdStyle {
+    Plain,
+    AfterBorder,
+}
+
+/// A kept journal numbers the steps but does not store their runner IDs. Only
+/// one naming pattern in this chat is evidence for applying per-message facts.
+pub struct StepIdEvidence {
+    plain: StepNames,
+    prefixed: StepNames,
+    found: Option<StepIdStyle>,
+    ambiguous: bool,
+}
+
+impl StepIdEvidence {
+    pub fn new(conversation: uuid::Uuid) -> Self {
+        Self {
+            plain: StepNames::plain(),
+            prefixed: StepNames::after_border(conversation),
+            found: None,
+            ambiguous: false,
+        }
+    }
+
+    pub fn observe(&mut self, mid: &str) {
+        let style = if self.plain.index(mid).is_some() {
+            StepIdStyle::Plain
+        } else if self.prefixed.index(mid).is_some() {
+            StepIdStyle::AfterBorder
+        } else {
+            let foreign = mid
+                .strip_prefix("step-")
+                .and_then(|tail| tail.split_once('-'));
+            if foreign.is_some_and(|(prefix, index)| {
+                prefix.len() == 8
+                    && prefix.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    && index
+                        .parse::<i64>()
+                        .is_ok_and(|idx| idx >= 0 && idx.to_string() == index)
+            }) {
+                self.ambiguous = true;
+            }
+            return;
+        };
+        self.ambiguous |= self.found.is_some_and(|old| old != style);
+        self.found = Some(style);
+    }
+
+    pub fn names(self, attested: Option<StepIdStyle>) -> Option<StepNames> {
+        let style = if self.ambiguous {
+            attested
+        } else {
+            self.found.or(attested)
+        }?;
+        Some(match style {
+            StepIdStyle::Plain => self.plain,
+            StepIdStyle::AfterBorder => self.prefixed,
+        })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn kept_part_step_ids_need_one_matching_style_or_an_attestation() {
+    let conversation = "12345678-2222-4333-8444-555555555555".parse().unwrap();
+    let evidence = |ids: &[&str], attested| {
+        let mut evidence = StepIdEvidence::new(conversation);
+        for id in ids {
+            evidence.observe(id);
+        }
+        evidence.names(attested)
+    };
+    let plain = StepNames::plain();
+    let prefixed = StepNames::after_border(conversation);
+    assert_eq!(evidence(&[], None), None);
+    assert_eq!(
+        evidence(&["step-0", "other-message"], None),
+        Some(plain.clone())
+    );
+    assert_eq!(evidence(&["step-12345678-5"], None), Some(prefixed.clone()));
+    assert_eq!(evidence(&["step-0", "step-12345678-5"], None), None);
+    assert_eq!(
+        evidence(&["step-0", "step-12345678-5"], Some(StepIdStyle::Plain)),
+        Some(plain)
+    );
+    assert_eq!(
+        evidence(&["step-00000000-0", "step-12345678-5"], None),
+        None
+    );
+    assert_eq!(
+        evidence(&["step-00000000-0"], Some(StepIdStyle::AfterBorder)),
+        Some(prefixed)
+    );
+}
+
 impl StepNames {
     /// `step-<N>`: the names in a chat that began on Antigravity, or moved here whole.
     pub fn plain() -> Self {

@@ -1126,6 +1126,10 @@ impl Streaming {
         }
     }
 
+    pub(crate) fn note(&self, session: &str, change: super::Change) {
+        super::note_change_for_test(&self.store, session, change);
+    }
+
     /// Stop streaming: whatever the harness data gains from here on stays out of the
     /// streams.
     pub(crate) fn stop(&mut self) {
@@ -1386,13 +1390,13 @@ pub(crate) async fn check_restored_chat(
         .unwrap()
         .with_move_cursors(store.clone())
         .unwrap();
-    let status = Service::check_one_for_test(
+    let status = Box::pin(Service::check_one_for_test(
         store,
         door.clone(),
         Arc::new(RestoreResidence(here)),
         Arc::new(restorer),
         runner,
-    )
+    ))
     .await;
     assert!(status.failed.is_none(), "{status:?}");
     assert_eq!(status.chats["checking"], 0);

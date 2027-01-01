@@ -154,12 +154,14 @@ fn install_triggers(conn: &Connection) -> rusqlite::Result<()> {
     // this computer has to send on its own account doesn't move: bills for requests it made, and
     // events of what happened here. One that couldn't be marked as sent would hold up those of
     // every other session, for good after a move. Restore eligibility is also local:
-    // the restore records it even for a session that the backup held frozen.
+    // the restore records it even for a session that the backup held frozen. The local
+    // deletion queue also records proof for a closed copy before that copy is erased.
     let tables = conn
         .prepare(
             "SELECT m.name FROM main.sqlite_schema m, pragma_table_info(m.name) p
              WHERE m.type='table' AND p.name='session_ref' AND m.name NOT IN
               ('runner_move_freeze','runner_move_receive','harness_runner_stream_discard',
+               'harness_runner_fragment_delete',
                'harness_runner_restored_session',
               'harness_runner_agent_stream','harness_runner_agent_stream_id',
               'harness_runner_move_stream','harness_runner_move_stream_id',

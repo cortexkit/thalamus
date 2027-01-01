@@ -4,7 +4,7 @@ const HEAD: &[u8] = b"head";
 const HOUR: u64 = 3_600_000;
 const MINUTE: u64 = 60_000;
 
-async fn copies(rig: &Rig, legacy_exists: bool) -> String {
+pub(super) async fn copies(rig: &Rig, legacy_exists: bool) -> String {
     let old = ContainerNaming::Legacy.container(&rig.session);
     let door = Door::new(rig.door.clone());
     if legacy_exists {

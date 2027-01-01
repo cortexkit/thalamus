@@ -291,7 +291,8 @@ impl Step {
     ) -> rusqlite::Result<usize> {
         if let Some(hold) = &grant.hold {
             if !hold.same_reservation(&self.present.hold) {
-                tx.owe_budget_release(hold, scope)?;
+                // A candidate becomes the present grant before a step goes out on it.
+                tx.owe_unused_budget_release(hold, scope)?;
             }
         }
         self.present.release_grant(tx.tx, run, grant, now)
@@ -338,7 +339,7 @@ impl Step {
             grant.hold = None;
         }
         if let Some(hold) = &grant.hold {
-            tx.owe_budget_release(hold, run.scope.as_ref())?;
+            tx.owe_unused_budget_release(hold, run.scope.as_ref())?;
         }
         Ok(queued
             + self
@@ -412,7 +413,7 @@ impl Runner {
                         crate::routing::account_release::returned_abandoned_hold(
                             tx.tx, request, &hold,
                         )?;
-                        return tx.owe_budget_release(&hold, scope);
+                        return tx.owe_unused_budget_release(&hold, scope);
                     }
                     hold.admission_id.clone_from(&grant.id);
                     grant.hold = Some(hold);
@@ -969,6 +970,7 @@ impl Runner {
                                 hold.owner(),
                                 &hold.hold_id,
                                 None,
+                                true,
                                 deadline.saturating_duration_since(Instant::now()),
                             )
                             .await
@@ -1081,6 +1083,7 @@ impl Runner {
                                             ),
                                             admission_id: grant.id.clone(),
                                             owner: Some(owner),
+                                            first_step: None,
                                         })
                                 });
                                 self.commit_key_change(

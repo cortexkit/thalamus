@@ -113,6 +113,7 @@ struct Stored {
     thinking: Option<String>,
     /// The pictures that the step names, in stored order.
     pictures: Vec<pictures::Mark>,
+    external_prompt_images: usize,
 }
 
 /// The thinking of the model steps whose bodies were read last. Whoever reads a page of bodies
@@ -155,7 +156,7 @@ pub(super) struct Sent {
     pub pictures: Vec<pictures::Mark>,
 }
 
-pub(super) struct Journal {
+pub(crate) struct Journal {
     file: PathBuf,
     /// The saved copy of steps the agent may since have emptied.
     kept: PathBuf,
@@ -167,7 +168,7 @@ pub(super) struct Journal {
 
 impl Journal {
     /// The steps in `file`, whose ids in the chat are `names`.
-    pub fn new(file: PathBuf, decoder: Arc<Decoder>, names: StepNames) -> Self {
+    pub(super) fn new(file: PathBuf, decoder: Arc<Decoder>, names: StepNames) -> Self {
         Self {
             kept: kept::file(&file),
             file,
@@ -201,11 +202,13 @@ impl Journal {
         let read = |payload: &[u8]| -> Result<Stored, String> {
             let step = self.decoder.step(payload)?;
             let body = body(self.names.mid(idx), payload, &step)?;
+            let (pictures, external_prompt_images) = pictures::marks(&step, idx);
             Ok(Stored {
                 idx,
                 kind: step.number("type").unwrap_or_default(),
                 thinking: thinking(&step),
-                pictures: pictures::marks(&step, idx),
+                pictures,
+                external_prompt_images,
                 body,
             })
         };
@@ -580,6 +583,41 @@ impl Journal {
 
     pub fn page(&self, after: i64) -> Result<Vec<(i64, Value)>, String> {
         self.bodies(IN_ORDER, after, i64::MAX, PAGE)
+    }
+
+    /// Walk a rebuilt journal in display order. This cursor owns its database
+    /// and has no window to keep for the next request.
+    pub(crate) fn kept_part_rows(
+        &self,
+    ) -> Result<impl Iterator<Item = Result<(Value, usize), String>> + '_, String> {
+        let connection = self
+            .open()?
+            .ok_or("the part's journal has no steps table")?;
+        let saved = kept::Saved::new(&self.kept);
+        let mut after = -1;
+        let mut done = false;
+        Ok(std::iter::from_fn(move || {
+            while !done {
+                match self.select(&connection, &saved, IN_ORDER, after, i64::MAX, 1) {
+                    Ok(mut rows) => match rows.pop() {
+                        Some(step) => {
+                            after = step.idx;
+                            if !(discarded(&step.body)
+                                || step.body["kind"] == "model" && !written(&step.body))
+                            {
+                                return Some(Ok((step.body, step.external_prompt_images)));
+                            }
+                        }
+                        None => done = true,
+                    },
+                    Err(error) => {
+                        done = true;
+                        return Some(Err(error));
+                    }
+                }
+            }
+            None
+        }))
     }
 
     pub fn newest(&self, count: usize) -> Result<Vec<(i64, Value)>, String> {

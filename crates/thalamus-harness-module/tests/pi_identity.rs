@@ -6,6 +6,7 @@ use thalamus_harness_module::wire;
 /// `events_get` and `diagnostics.findings` flow operations), workdir scopes, routes that bind no project (a Pi
 /// head's folder comes from Pi), and the compaction provider's runner surface. The
 /// manifest also declares the internal agent-data move participant and offline doctor.
+/// It names the operator app, because a person deletes a kept part of a chat from there.
 /// Understanding personal scopes and confinement is independent of `personal_chats.enabled`.
 #[test]
 fn the_manifest_is_the_union_of_every_hosted_harness() {
@@ -23,6 +24,7 @@ fn the_manifest_is_the_union_of_every_hosted_harness() {
         cortexkit_role_agent_data::PROVIDES,
         "doctor/v1",
         subc_protocol::peer::PEER_BUILD_CAPABILITY,
+        subc_protocol::peer::OPERATOR_APP_CAPABILITY,
         subc_protocol::session::ACCEPTING_DRAIN_CAPABILITY,
     ];
     assert_eq!(

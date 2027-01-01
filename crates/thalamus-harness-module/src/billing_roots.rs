@@ -1,14 +1,64 @@
-//! Disk operations shared by the per-source billing manifests. Each source owns its
-//! entry schema, identity and acknowledgement rules.
+//! What the per-source billing manifests share: their disk operations, and when Astrocyte no
+//! longer needs a finished session's folder. Each source owns its entry schema and identity.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 pub const ROOTS: &str = "roots.json";
-pub const DELETE_AFTER_MS: u64 = 60 * 60 * 1000;
+/// How long after a session became done Astrocyte's acknowledgement may stay missing
+/// before the module's health names the session.
 pub const OVERDUE_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// The newest time at which Astrocyte acknowledged each session, as its file for one source
+/// lists them. Astrocyte acknowledges a session only after it read a `done` entry, then the
+/// session's files to their end, and committed what it found.
+pub(crate) type Acknowledged = BTreeMap<String, u64>;
+
+/// Read Astrocyte's acknowledgement file `path`. One that is missing, can't be read or isn't
+/// version 1 acknowledges nothing, so nothing is deleted on it.
+pub(crate) fn acknowledged(name: &str, path: Option<&Path>) -> Acknowledged {
+    #[derive(Deserialize)]
+    struct Acks {
+        version: u64,
+        read_through: Vec<Read>,
+    }
+    #[derive(Deserialize)]
+    struct Read {
+        session: String,
+        at_ms: u64,
+    }
+    let kept = |why: String| {
+        tracing::debug!(target: "billing", source = name, why, "Astrocyte's acknowledgement file isn't usable; no folder is deleted");
+        Acknowledged::new()
+    };
+    let bytes = match path.map(std::fs::read) {
+        None => return Acknowledged::new(),
+        Some(Err(error)) if error.kind() == io::ErrorKind::NotFound => return Acknowledged::new(),
+        Some(Err(error)) => return kept(error.to_string()),
+        Some(Ok(bytes)) => bytes,
+    };
+    match serde_json::from_slice::<Acks>(&bytes) {
+        Ok(acks) if acks.version == 1 => {
+            let mut read = Acknowledged::new();
+            for entry in acks.read_through {
+                let at = read.entry(entry.session).or_insert(entry.at_ms);
+                *at = (*at).max(entry.at_ms);
+            }
+            read
+        }
+        Ok(acks) => kept(format!("version {}", acks.version)),
+        Err(error) => kept(error.to_string()),
+    }
+}
+
+/// Whether Astrocyte has read `session` to its end after it became done at `done`. No
+/// acknowledgements at all mean that Astrocyte isn't installed, and nothing waits for it.
+pub(crate) fn read_to_the_end(acks: Option<&Acknowledged>, session: &str, done: u64) -> bool {
+    acks.is_none_or(|acks| acks.get(session).is_some_and(|at| *at >= done))
+}
 
 pub(crate) struct Source<D> {
     name: &'static str,

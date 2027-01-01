@@ -72,8 +72,7 @@ fn the_import_folder_is_broca_s_under_the_data_home() {
 
 #[cfg(unix)]
 #[test]
-fn the_broca_move_spool_resolves_the_data_home_but_not_its_descendants() {
-    use crate::runner::harness_move::spool::Spool;
+fn the_export_folder_resolves_the_data_home_but_not_its_descendants() {
     use std::{fs, os::unix::fs::symlink};
 
     let temp = crate::tests::module_data_dir();
@@ -85,18 +84,12 @@ fn the_broca_move_spool_resolves_the_data_home_but_not_its_descendants() {
     let folder = import_folder_in(&home).unwrap();
     assert_eq!(folder, volume.join("data/cortexkit/broca/import-sources"));
     ensure_folder(&folder).unwrap();
-    assert_eq!(
-        Spool::temporary(&folder).unwrap().message_count().unwrap(),
-        0
-    );
 
     let outside = temp.path().join("outside");
     fs::create_dir(&outside).unwrap();
     fs::remove_dir(&folder).unwrap();
     symlink(&outside, &folder).unwrap();
     assert_eq!(import_folder_in(&home).unwrap(), folder);
-    assert!(Spool::temporary(&folder).is_err());
-    assert_eq!(fs::read_dir(outside).unwrap().count(), 0);
 }
 
 #[test]
