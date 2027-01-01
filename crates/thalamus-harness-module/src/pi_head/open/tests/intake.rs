@@ -316,6 +316,39 @@ async fn pi_intake_rechecks_the_journal_without_cutting_a_runner_only_answer() {
 }
 
 /// Everything `session.read` serves for the session, read cold from the journal.
+/// A message that joined the turn is in Pi's journal before the next request goes out, but the
+/// module may not have read it yet when that request's words come.
+#[tokio::test]
+async fn a_replys_first_words_wait_for_what_pi_wrote_before_it() {
+    let f = fixture();
+    let session = "words-in-order";
+    let (key, _) = head(&f, session).await;
+    let stored = |mid: &str| f.endpoint.runner.message_stored(&key, mid).unwrap();
+    let say = |reply: &str, text: &str| {
+        let event = json!({"type": "text_delta", "live_id": reply, "part": "0", "delta": text});
+        let events = json!({"protocol_version": 4, "request_id": uuid::Uuid::new_v4(),
+            "session_id": session, "batch": [{"kind": "display", "event": event}]});
+        head_request(&f.endpoint, session, shim_v4::EVENTS, events)
+    };
+    pi_writes(&f, &key, &[user("u1", None, "hello")]);
+    say("live-one", "One").await.unwrap();
+    assert!(stored("u1"));
+    // While the same reply goes on, nothing is read for it again.
+    pi_writes(&f, &key, &[user("u2", Some("u1"), "more")]);
+    say("live-one", " more").await.unwrap();
+    assert!(!stored("u2"));
+    say("live-two", "Two").await.unwrap();
+    assert!(stored("u2"));
+    // A short reply is in the journal by the time its words come. Their reader has to get them
+    // before the reply is stored.
+    let short = [user("u3", Some("u2"), "again"), reply("a3", "u3", "Three")];
+    pi_writes(&f, &key, &short);
+    say("live-three", "Three").await.unwrap();
+    assert!(stored("u3") && !stored("a3"));
+    f.endpoint.take_in(&key, false).await.unwrap();
+    assert!(stored("a3"));
+}
+
 async fn served(f: &Fixture, key: &str, core: &crate::runner::Binding) -> String {
     f.endpoint.runner.forget_cached_bodies(key);
     call_as(&f.endpoint.runner, core, "session.read", json!({}))

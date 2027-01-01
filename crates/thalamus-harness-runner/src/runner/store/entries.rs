@@ -2238,6 +2238,25 @@ impl Tx<'_> {
             .query_row(params![self.session_ref, lineage, sql_i64(ordinal)?], |r| Ok((r.get(0)?, r.get(1)?))).optional()
     }
 
+    /// The run that message `ordinal` belongs to.
+    pub(crate) fn entry_run(
+        &self,
+        lineage: &str,
+        ordinal: u64,
+    ) -> rusqlite::Result<Option<String>> {
+        self.tx
+            .prepare_cached(
+                "SELECT run_id FROM harness_runner_entry
+                 WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3",
+            )?
+            .query_row(
+                params![self.session_ref, lineage, sql_i64(ordinal)?],
+                |row| row.get(0),
+            )
+            .optional()
+            .map(Option::flatten)
+    }
+
     pub fn entry_size(&self, lineage: &str, ordinal: u64) -> rusqlite::Result<Option<usize>> {
         self.tx.prepare_cached("SELECT raw_bytes FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3")?
             .query_row(params![self.session_ref,lineage,sql_i64(ordinal)?], |r| read_usize(r, 0)).optional()

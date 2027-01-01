@@ -1,5 +1,7 @@
 use cortexkit_role_harness::HarnessError;
-use cortexkit_role_llm_runner_conformance::{Reply, RouteFailure, RunnerRoute, SubscribeOutcome};
+use cortexkit_role_llm_runner_conformance::{
+    OpenSubscription, Reply, RouteFailure, RunnerRoute, SubscribeOutcome,
+};
 use serde_json::{json, Value};
 use std::{path::Path, sync::Arc, time::Duration};
 use subc_protocol::{Flags, Frame, FrameType, Priority};
@@ -297,6 +299,7 @@ impl Route {
                     Ok(frame) if frame.header.ty == FrameType::StreamData => {
                         serde_json::from_slice(&frame.body).map_err(failure)
                     }
+                    Ok(frame) if frame.header.ty == FrameType::StreamEnd => break,
                     Ok(frame) => Err(failure(format!(
                         "subscription ended with {:?}: {}",
                         frame.header.ty,
@@ -334,6 +337,56 @@ impl Drop for Recording {
         self.task.abort();
     }
 }
+
+/// How long a runner has to refuse a subscription or to send its first frame. It sends nothing of
+/// its own when it has accepted one that has no frames yet.
+const ACCEPTED_WITHIN: Duration = Duration::from_secs(2);
+
+/// A subscription over a connection of its own, which ends with this value.
+struct Open {
+    first: Option<Value>,
+    recording: Recording,
+}
+
+#[async_trait::async_trait]
+impl OpenSubscription for Open {
+    async fn next_frame(&mut self, wait: Duration) -> Result<Option<Value>, RouteFailure> {
+        if let Some(first) = self.first.take() {
+            return Ok(Some(first));
+        }
+        match timeout(wait, self.recording.events.recv()).await {
+            Err(_) | Ok(None) => Ok(None),
+            Ok(Some(frame)) => frame.map(Some),
+        }
+    }
+}
+impl Route {
+    /// Wait until no message was stored for half a second, for five seconds at most. A capture
+    /// from `live` begins with the step that runs, and a case compares several of them. It starts
+    /// once the provider has its held call, while the reply with that call can still be on its way
+    /// from the harness to the runner, so that the step changes between two captures.
+    async fn stands_still(&self) -> Result<(), RouteFailure> {
+        let mut before = None;
+        for _ in 0..10 {
+            let head = match self.request("session.head", json!({})).await? {
+                Reply::Response(head) => head,
+                // The subscription gets the same refusal.
+                _ => return Ok(()),
+            };
+            let now = (
+                head["history_version"].clone(),
+                head["last_ordinal"].clone(),
+            );
+            if before.as_ref() == Some(&now) {
+                return Ok(());
+            }
+            before = Some(now);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        Ok(())
+    }
+}
+
 #[async_trait::async_trait]
 impl RunnerRoute for Route {
     async fn request(&self, method: &str, params: Value) -> Result<Reply, RouteFailure> {
@@ -421,7 +474,25 @@ impl RunnerRoute for Route {
             refusal => Ok(refusal),
         }
     }
+    async fn open_subscription(
+        &self,
+        params: Value,
+    ) -> Result<Option<Box<dyn OpenSubscription>>, RouteFailure> {
+        let unopened = |error: HarnessError| failure(format!("{error:?}"));
+        let route = Route::open(&self.connection, self.open.clone()).await;
+        let recording = route.map_err(unopened)?.record(params).await;
+        let mut recording = recording.map_err(unopened)?;
+        let first = match timeout(ACCEPTED_WITHIN, recording.events.recv()).await {
+            Err(_) => None,
+            Ok(Some(frame)) => Some(frame?),
+            Ok(None) => return Err(failure("the subscription ended at once")),
+        };
+        Ok(Some(Box::new(Open { first, recording })))
+    }
     async fn subscribe(&self, params: Value) -> Result<SubscribeOutcome, RouteFailure> {
+        if params["from"] == "live" {
+            self.stands_still().await?;
+        }
         let mut stream = self.stream.lock().await;
         send(
             &mut stream,

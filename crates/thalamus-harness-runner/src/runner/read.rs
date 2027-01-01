@@ -6,7 +6,7 @@
 //! Pi image notes, or replace payloads with references.
 use super::call_identity::Dispatched;
 use super::closed::read::{not_requested, ClosedRows, Form, Members, Span, Start};
-use super::harness_move::border::{self, Wanted};
+use super::harness_move::border::{self, Border, Wanted};
 use super::*;
 use cortexkit_role_llm_runner::{
     read::{
@@ -21,10 +21,12 @@ use cortexkit_role_llm_runner::{
 use serde_json::value::RawValue;
 use thalamus_harness::contract::DeliveryId;
 
+mod by_number;
 pub(super) mod kept;
 mod moved;
 mod role;
 pub(super) mod sealed;
+pub(super) mod sealed_first;
 
 /// The transport frame limit a complete reply must fit, header included.
 pub const FRAME_LIMIT: u64 = cortexkit_role_llm_runner::TRANSPORT_FRAME_LIMIT as u64;
@@ -852,6 +854,15 @@ pub(super) fn loop_finished(last: &Row, latest_user: Option<&str>) -> bool {
         && latest_user.is_some_and(|mid| last.parent.as_deref() == Some(mid))
 }
 
+/// The messages of a page that no position chooses.
+#[derive(Clone, Copy)]
+enum Only<'a> {
+    /// The row that the caller has read and verified.
+    Checked(&'a super::store::entries::Entry),
+    /// Exactly these numbers, all of which the chat shows.
+    Named(&'a [u64]),
+}
+
 /// What a `session.read` asks for beside each entry, never inside its message: the
 /// writing run's rich UI stamp (`include_rich_ui`), the assistant's recorded method
 /// (`include_reply_method`) and the entry's display facts (`include_display_facts`).
@@ -873,6 +884,12 @@ pub struct ReadOptions {
     pub marks: bool,
     pub display_rows: bool,
     pub tool_media_refs: bool,
+    /// Leave the message itself out of each entry, for a reader that only takes the facts beside
+    /// it. Such an entry always fits a frame.
+    pub without_body: bool,
+    /// For a read that wants the sealed form first: the number up to which another page answers
+    /// from sealed files. This page has only later messages, and says so.
+    pub sealed_through: Option<u64>,
 }
 
 type ReadReplyMethods = std::sync::Mutex<BTreeMap<String, Option<super::reply_method::Recorded>>>;
@@ -1582,19 +1599,13 @@ impl Runner {
     /// `limits` are the most messages and the most bytes of the page.
     async fn closed_read_page(
         &self,
-        session_ref: &str,
-        session: &SessionRecord,
+        (session_ref, session): (&str, &SessionRecord),
         mode: &ReadMode<'_>,
         limits: (usize, usize),
-        include_sealed: bool,
+        asked: sealed_first::Asked,
+        border: &Border,
         members: Members,
     ) -> Result<Option<String>, Refusal> {
-        let first = self
-            .store
-            .snapshot(session_ref, |tx| tx.window_first(&session.lineage))?;
-        let Some(border) = self.border_of(session_ref, first)? else {
-            return Ok(None);
-        };
         let end = self
             .store
             .snapshot(session_ref, |tx| tx.entry_catalog(&session.lineage))?
@@ -1605,18 +1616,18 @@ impl Runner {
             ReadMode::After { mid, .. } => Start::After(mid),
         };
         let Some(span) = self
-            .closed_start(session_ref, &session.lineage, &border, end, start)
+            .closed_start(session_ref, &session.lineage, border, end, start)
             .await?
         else {
             return Ok(None);
         };
-        if !include_sealed {
-            return Err(not_requested(&border));
+        if !asked.include {
+            return Err(not_requested(border));
         }
         self.closed_page_of(
             session_ref,
             session,
-            &border,
+            border,
             span,
             limits,
             Form::Rows(members),
@@ -1627,6 +1638,7 @@ impl Runner {
                 if let Some(head) = self.store.last_cursor(session_ref)? {
                     answer["head"] = Value::Object(head.to_head());
                 }
+                sealed_first::say_in(answer, asked.through(Some(border)));
                 Ok(())
             },
         )
@@ -1642,8 +1654,8 @@ impl Runner {
         &self,
         session_ref: &str,
         session: &SessionRecord,
-        border: &border::Border,
-        span: Span,
+        border: &Border,
+        span: Span<'_>,
         (limit, mut cap): (usize, usize),
         form: Form<'_>,
         finish: impl Fn(&ClosedRows, &mut Value) -> Result<(), Refusal>,
@@ -1702,21 +1714,6 @@ impl Runner {
         }
     }
 
-    /// `params` without `include_sealed`, and whether it was asked. A runner without sealed
-    /// files refuses the member, as any member it doesn't know.
-    pub(super) fn include_sealed(&self, params: &Value) -> Result<(Value, bool), Refusal> {
-        let mut params = params.clone();
-        let asked = params
-            .as_object_mut()
-            .filter(|_| self.closed_files().is_some())
-            .and_then(|object| object.remove("include_sealed"));
-        match asked {
-            None => Ok((params, false)),
-            Some(Value::Bool(asked)) => Ok((params, asked)),
-            Some(_) => Err(Refusal::invalid("include_sealed")),
-        }
-    }
-
     pub async fn read(&self, binding: &Binding, params: &Value) -> Result<String, Refusal> {
         // A body carrying `tag` is the call-fixed tag selector (llm-runner `tag_read`),
         // never a page request.
@@ -1730,11 +1727,12 @@ impl Runner {
         if let Some(object) = params.as_object_mut() {
             object.remove("lineage_id");
         }
-        let (params, include_sealed) = self.include_sealed(&params)?;
+        let (params, asked) = self.sealed_asked(&params)?;
         let params = &params;
         let request: ReadRequest = decode_strict(
             params,
             &[
+                "ordinals",
                 "from_ordinal",
                 "after_mid",
                 "history_version",
@@ -1772,7 +1770,13 @@ impl Runner {
         } else {
             check_media_refs(request.media, declared)?;
         }
-        let mode = request.mode().map_err(Refusal::invalid)?;
+        let named = request.ordinals().map_err(Refusal::invalid)?;
+        let mode = match named {
+            Some(named) => ReadMode::Range {
+                from_ordinal: named[0],
+            },
+            None => request.mode().map_err(Refusal::invalid)?,
+        };
         let session_ref = binding.session_ref()?;
         for _ in 0..=3 {
             let mut _guard = Some(self.lock(&session_ref).await);
@@ -1791,12 +1795,16 @@ impl Runner {
                         None,
                     ));
                 }
-                return Ok(json!({
+                if named.is_some() {
+                    return Err(super::history::unknown_ordinal());
+                }
+                let mut page = json!({
                     "messages": [],
                     "history_version": version,
                     "incarnation": incarnation,
-                })
-                .to_string());
+                });
+                sealed_first::say_in(&mut page, asked.through(None));
+                return Ok(page.to_string());
             };
             // A cursor is bound to the history version it was read under: a cursor after a
             // message always carries one, and any read that names one is held to it.
@@ -1818,47 +1826,76 @@ impl Runner {
             // may have to wait for the host. Recheck the identity instead of holding
             // the lock during that I/O, as session.history does.
             drop(_guard.take());
-            let closed = self
-                .closed_read_page(
-                    &session_ref,
-                    &session,
-                    &mode,
-                    (limit, cap),
-                    include_sealed,
-                    Members {
-                        display_facts: request.include_display_facts,
-                        rich_ui: request.include_rich_ui,
-                        reply_method: request.include_reply_method,
-                        turn_end_word: request.include_turn_end_word,
-                        media: request.media.unwrap_or_default(),
-                        tool_media: tool_media_refs,
-                    },
-                )
-                .await;
-            let closed = match closed {
-                Ok(None) => None,
-                Ok(Some(page)) => Some(Ok(page)),
-                Err(refusal) => Some(Err(refusal)),
+            let members = Members {
+                display_facts: request.include_display_facts,
+                rich_ui: request.include_rich_ui,
+                reply_method: request.include_reply_method,
+                turn_end_word: request.include_turn_end_word,
+                media: request.media.unwrap_or_default(),
+                tool_media: tool_media_refs,
             };
+            let first = self
+                .store
+                .snapshot(&session_ref, |tx| tx.window_first(&session.lineage))?;
+            let ends = self.sealed_ends(&session_ref, &session, first, asked)?;
+            if let Some(named) = named {
+                let behind = ends.last().and_then(Option::as_ref);
+                self.check_named(&session_ref, &session, named, first, behind, asked)?;
+            }
+            let (mut closed, mut sealed_through) = (None, None);
+            for (at, border) in ends.iter().enumerate() {
+                sealed_through = asked.through(border.as_ref());
+                let Some(border) = border else {
+                    break;
+                };
+                let (chat, limits) = ((session_ref.as_str(), &session), (limit, cap));
+                let page = match named {
+                    Some(named) => {
+                        self.closed_named_page(chat, named, cap, asked, border, members)
+                            .await
+                    }
+                    None => {
+                        self.closed_read_page(chat, &mode, limits, asked, border, members)
+                            .await
+                    }
+                };
+                let harness_can = at + 1 < ends.len();
+                match page {
+                    Err(refusal) if harness_can && sealed_first::files_failed(&refusal) => {
+                        tracing::warn!(target: "closed", session = %session_ref, code = %refusal.code,
+                            detail = ?refusal.detail, "a page that the sealed files can't answer comes from the harness");
+                    }
+                    page => {
+                        closed = page.transpose();
+                        break;
+                    }
+                }
+            }
             let page = match closed {
                 Some(page) => page,
                 None => {
-                    self.page(
+                    let media = request.media.unwrap_or_default();
+                    let options = ReadOptions {
+                        neutral_roles: binding.neutral_roles,
+                        rich_ui: request.include_rich_ui,
+                        reply_method: request.include_reply_method,
+                        turn_end_word: request.include_turn_end_word,
+                        display_facts: request.include_display_facts,
+                        tool_media_refs,
+                        sealed_through,
+                        ..ReadOptions::default()
+                    };
+                    let limit = named.map_or(limit, <[u64]>::len);
+                    self.project_page(
                         &session_ref,
                         &session,
                         mode.clone(),
                         limit,
                         cap,
-                        request.media.unwrap_or_default(),
-                        ReadOptions {
-                            neutral_roles: binding.neutral_roles,
-                            rich_ui: request.include_rich_ui,
-                            reply_method: request.include_reply_method,
-                            turn_end_word: request.include_turn_end_word,
-                            display_facts: request.include_display_facts,
-                            tool_media_refs,
-                            ..ReadOptions::default()
-                        },
+                        media,
+                        options,
+                        None,
+                        named.map(Only::Named),
                     )
                     .await
                 }
@@ -1955,9 +1992,11 @@ impl Runner {
                 marks: false,
                 display_rows: false,
                 tool_media_refs: false,
+                without_body: false,
+                sealed_through: None,
             },
             None,
-            Some(stored),
+            Some(Only::Checked(stored)),
         )
         .await
     }
@@ -1973,8 +2012,13 @@ impl Runner {
         media: MediaMode,
         options: ReadOptions,
         mut display: Option<&mut super::history::DisplayRows<'_>>,
-        checked: Option<&super::store::entries::Entry>,
+        only: Option<Only<'_>>,
     ) -> Result<String, Refusal> {
+        let (checked, named) = match only {
+            Some(Only::Checked(entry)) => (Some(entry), None),
+            Some(Only::Named(ordinals)) => (None, Some(ordinals)),
+            None => (None, None),
+        };
         let started = std::time::Instant::now();
         // How long the page waited for message bodies the runner doesn't hold, and how long
         // its encoding took: the media records apart from the facts beside each message.
@@ -2121,8 +2165,10 @@ impl Runner {
                 }
             },
         };
-        let ordinals = if let Some(checked) = checked {
+        let mut ordinals = if let Some(checked) = checked {
             vec![checked.ordinal]
+        } else if let Some(named) = named {
+            named.to_vec()
         } else {
             self.store.snapshot(session_ref, |tx| {
                 tx.page_ordinals(
@@ -2133,6 +2179,13 @@ impl Runner {
                 )
             })?
         };
+        // The newest messages can reach back to sealed ones, which have another form.
+        ordinals.retain(|ordinal| {
+            options
+                .sealed_through
+                .is_none_or(|sealed| *ordinal > sealed)
+        });
+        let cap = cap.saturating_sub(options.sealed_through.map_or(0, |_| sealed_first::MEMBER));
         let block_orders = self.read_block_order_page(
             session_ref,
             session,
@@ -2407,7 +2460,11 @@ impl Runner {
                 attribution: None,
                 reasoning_summaries: Vec::new(),
                 file_names: Vec::new(),
-                message: exposed.as_deref().unwrap_or(&row.raw),
+                message: if options.without_body {
+                    RawValue::NULL
+                } else {
+                    exposed.as_deref().unwrap_or(&row.raw)
+                },
                 digest: found.as_ref().map(|found| found.digest.as_str()),
                 part_digests: found.as_ref().map(|found| {
                     found
@@ -2492,7 +2549,15 @@ impl Runner {
                     if !prefetched.contains_key(&index) {
                         let room = batch_room(cap.saturating_sub(bytes), stored_bytes, bytes);
                         let batch = body_batch(sizes.get(position..).unwrap_or_default(), room);
-                        if let (Some(&low), Some(&high)) = (batch.iter().min(), batch.iter().max())
+                        if named.is_some() {
+                            let asked = std::time::Instant::now();
+                            prefetched.extend(
+                                self.page_entries_at(session_ref, &session.lineage, &batch)
+                                    .await?,
+                            );
+                            bodies += asked.elapsed();
+                        } else if let (Some(&low), Some(&high)) =
+                            (batch.iter().min(), batch.iter().max())
                         {
                             #[cfg(any(test, feature = "test-seams"))]
                             super::tests_sweep_cost::count("a batch of bodies", 1);
@@ -2559,11 +2624,16 @@ impl Runner {
         loop {
             // Only a message that a page can serve is a reason to read on: behind the last one,
             // a reply left out of the chat (stopped, or cut off by a pause) can still have a row.
-            let next = picked
-                .last()
-                .map(|(index, _)| index + 1)
-                .or(start)
-                .filter(|next| start.is_some() && ordinals.iter().any(|at| *at >= *next as u64));
+            let next = match named {
+                Some(named) => named.get(picked.len()).map(|next| *next as usize),
+                None => picked
+                    .last()
+                    .map(|(index, _)| index + 1)
+                    .or(start)
+                    .filter(|next| {
+                        start.is_some() && ordinals.iter().any(|at| *at >= *next as u64)
+                    }),
+            };
             let mut page = format!(
                 "{{\"history_version\":{},\"incarnation\":{},\"messages\":[{}]",
                 session.history_version,
@@ -2575,12 +2645,14 @@ impl Runner {
                     .join(",")
             );
             if let Some(next) = next {
-                page.push_str(&format!(",\"next_from_ordinal\":{next}"));
+                let member = named.map_or("next_from_ordinal", |_| by_number::NEXT);
+                page.push_str(&format!(",\"{member}\":{next}"));
             }
             if let Some(head) = &head {
                 page.push_str(&format!(",\"head\":{}", Value::Object(head.to_head())));
             }
             page.push('}');
+            sealed_first::say(&mut page, options.sealed_through);
             let framed = crate::runner::runner_reply_body(&page)
                 .map_err(|_| Refusal::transient("a session.read page cannot be encoded"))?
                 .len() as u64
@@ -3758,6 +3830,9 @@ impl Runner {
             reply[super::plan_wait::WAITING_SEND] = waiting;
         }
         super::model_change::merge_model_change(&mut reply, model_change);
+        if let Some(through) = self.sealed_through(session_ref) {
+            reply["sealed_through"] = json!(through);
+        }
         reply
     }
 
