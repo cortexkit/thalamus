@@ -234,7 +234,7 @@ Settings for how the use of these programs is counted.
 
 ### `/payer/declare`
 
-The programs whose chats are announced to the usage count. It doesn't switch a program on or off. Default: all four, `["antigravity", "claude_code", "opencode", "pi"]`.
+The programs that report which account paid for each request. Spending Tracker waits up to ten minutes for that report before it records a request. The costs of the other programs are counted at once. Default: all four, `["antigravity", "claude_code", "opencode", "pi"]`.
 
 ## Behind a proxy
 

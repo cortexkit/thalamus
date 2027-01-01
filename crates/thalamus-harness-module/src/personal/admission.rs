@@ -20,6 +20,12 @@ pub(super) struct Open {
     pub(super) file: Option<PathBuf>,
     pub(super) parent_file: Option<PathBuf>,
     pub(super) parent: Option<String>,
+    /// Whether the app compacts the chat by itself when it gets full. Setup says it, and one can
+    /// go out before the chat's first request.
+    pub(super) compacts: Option<bool>,
+    /// Whether this process of the app opens the chat for the first time.
+    #[serde(default)]
+    pub(super) first: bool,
 }
 
 pub(super) fn unsupported() -> Refusal {

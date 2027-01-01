@@ -2,11 +2,11 @@
 //! `retention`): once a session expires, every read answers `expired` and Claude Code's
 //! process stops, while the session's folder, with Claude Code's session file in it, is
 //! kept for Astrocyte, which bills from it. The folder is deleted only once Astrocyte's
-//! acknowledgement lists the session and an hour has passed since the session became
-//! done, by whichever module run first finds both. They use the parent module's rig.
+//! acknowledgement says that it read the session after it became done, by whichever module
+//! run first finds that. They use the parent module's rig.
 use super::media::session_file;
 use super::*;
-use crate::claude_code::billing::DELETE_AFTER_MS;
+use crate::claude_code::billing::OVERDUE_MS;
 use std::time::Duration;
 
 /// The session as the module's billing roots file lists it, if it does.
@@ -115,9 +115,9 @@ async fn real_claude_code_keeps_an_expired_sessions_file_until_astrocyte_has_rea
     assert_eq!(cleanup_pending(&rig), [false, false, true]);
 
     // A module restart, Claude Code included. Without Astrocyte's acknowledgement the
-    // folder stays, also once the hour since the session became done has passed.
+    // folder stays, a day on as well.
     rig.restart().await;
-    rig.host.set_clock(Some(done_at + DELETE_AFTER_MS));
+    rig.host.set_clock(Some(done_at + OVERDUE_MS));
     for _ in 0..3 {
         rig.runner.sweep().await;
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -132,8 +132,8 @@ async fn real_claude_code_keeps_an_expired_sessions_file_until_astrocyte_has_rea
     assert_eq!(cleanup_pending(&rig), [false, false, true]);
     reads_expired(&rig, &binding, expired_at).await;
 
-    // Astrocyte acknowledges while the module is down. The next module run keeps the
-    // folder until the hour has passed, then deletes it with the session's entry.
+    // Astrocyte acknowledges while the module is down. The next module run deletes the
+    // folder with the session's entry.
     rig.host.shutdown().await;
     rig.watcher.abort();
     let acks = home.join("astrocyte/acks");
@@ -144,13 +144,7 @@ async fn real_claude_code_keeps_an_expired_sessions_file_until_astrocyte_has_rea
     )
     .unwrap();
     rig.restart().await;
-    rig.host.set_clock(Some(done_at + DELETE_AFTER_MS - 1));
-    for _ in 0..3 {
-        rig.runner.sweep().await;
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-    kept("acknowledged, within the hour");
-    rig.host.set_clock(Some(done_at + DELETE_AFTER_MS));
+    rig.host.set_clock(Some(done_at + OVERDUE_MS));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     while folder.exists() {
         assert!(

@@ -34,15 +34,14 @@ fn owed(rig: &Rig) -> Option<String> {
     work.map(|work| work.hold_id)
 }
 
-/// The question whether a limit applies by now: under the run's admission, on its sign-in, for
-/// no amount.
+/// The question whether a limit applies by now: under the run's admission, on its sign-in. The
+/// step's price isn't known, which is not the same as zero.
 fn assert_asks_for_a_limit(rig: &Rig, body: &Value) {
     let admission = rig.fake.account_requests()[0]["admission_id"].clone();
     assert_eq!(body["request_id"], admission);
     assert_eq!(body["credential_id"], "key-a");
-    assert_eq!(body["est_cost_nanos"], 0);
+    assert!(body.get("est_cost_nanos").is_none(), "{body}");
     assert!(body.get("hold_id").is_none());
-    assert!(body.get("run_id").is_none(), "{body}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -62,6 +61,7 @@ async fn a_paid_run_without_a_hold_asks_before_each_step_and_writes_nothing() {
     assert_eq!(calls.len(), 2);
     for call in &calls {
         assert_asks_for_a_limit(&rig, call);
+        assert_eq!(call["run_id"], rig.run, "a card can cover the turn");
     }
     assert!(rig.stored().budget_hold.is_none());
     // A title or a summary spends beside the run and is never asked about.
@@ -69,6 +69,25 @@ async fn a_paid_run_without_a_hold_asks_before_each_step_and_writes_nothing() {
     side.as_object_mut().unwrap().remove("step");
     assert_eq!(rig.ask(&side).await["choice"]["credential_id"], "key-a");
     assert_eq!(rig.calls("budget.verdict").len(), 2);
+}
+
+/// An owner from before questions without an amount is asked about zero, as it always was. Zero is
+/// no step of the run: with the run named, the person would be asked to allow $0.00.
+#[tokio::test(start_paused = true)]
+async fn an_owner_that_takes_only_amounts_is_asked_about_zero() {
+    let rig = paid(stand_in::owner()).await;
+    owner_reads_unpriced(&rig, false);
+    rig.fake
+        .budget_lists
+        .lock()
+        .unwrap()
+        .insert(cortexkit_role_budget::BUDGET_RUN_APPROVAL_CAPABILITY.into());
+    answers(&rig, allow_on("hold-late"));
+    assert_eq!(rig.main("one").await["choice"]["credential_id"], "key-a");
+    let [asked] = rig.calls("budget.verdict").try_into().unwrap();
+    assert_eq!(asked["est_cost_nanos"], 0);
+    assert!(asked.get("run_id").is_none(), "{asked}");
+    assert_eq!(rig.stored().budget_hold.unwrap().hold_id, "hold-late");
 }
 
 #[tokio::test(start_paused = true)]
@@ -86,6 +105,7 @@ async fn a_subscription_run_without_a_hold_asks_nothing() {
 #[tokio::test(start_paused = true)]
 async fn paid_credits_subscription_checks_before_sending_and_negotiates_the_plugin_mark() {
     let rig = Rig::start(stand_in::owner(), false, false).await;
+    owner_reads_unpriced(&rig, true);
     admit(&rig, "chatgpt");
     rig.fake.answer.lock().unwrap().as_mut().unwrap()["paid_credits"] = json!(true);
     let mut capable = request("marked");
@@ -155,8 +175,8 @@ async fn a_hold_whose_owner_names_no_end_is_taken() {
     assert!(hold.expires_at_ms > crate::now().0);
 }
 
-/// A run's first step has no price yet. The owner allowed it for no amount and gave the hold, so
-/// it isn't asked about the same step again. The next step without a price is asked about.
+/// A run's first step has no price yet. The owner allowed it and gave the hold, so it isn't asked
+/// about the same step again. The next step without a price is asked about.
 #[tokio::test(start_paused = true)]
 async fn a_first_step_that_finds_its_hold_is_asked_about_once() {
     let rig = paid(stand_in::owner()).await;
@@ -171,10 +191,10 @@ async fn a_first_step_that_finds_its_hold_is_asked_about_once() {
 }
 
 /// `call` as the Spending Tracker reads it: the body `name` of
-/// `test-vectors/thalamus-budget-bodies-v2`.
+/// `test-vectors/thalamus-budget-bodies-v4`.
 fn assert_sample(name: &str, call: &Value) {
     let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("test-vectors/thalamus-budget-bodies-v2/requests.json");
+        .join("test-vectors/thalamus-budget-bodies-v4/requests.json");
     let recorded: Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
     let mut body = call.clone();
     // The run's own ids differ in every run of a test.

@@ -466,6 +466,7 @@ async fn ended_after_a_pause(continues: bool) -> (stand_in::Fixture, String) {
                 expires_at_ms: 9_000_000,
                 admission_id: "earlier-admission".into(),
                 owner: None,
+                first_step: None,
             });
             tx.put_run_state(&run.run_id, &run)
         })

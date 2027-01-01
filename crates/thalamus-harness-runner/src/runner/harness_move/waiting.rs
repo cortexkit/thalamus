@@ -5,7 +5,7 @@
 //! the chat from being idle: it stays where it is until the move is aborted, or until the chat
 //! leaves the session, which ends it as never delivered (llm-runner §9.29.3).
 
-use super::{Refusal, Translate};
+use super::Refusal;
 use crate::runner::{
     events::mark_not_delivered,
     promote::runner_holds,
@@ -33,16 +33,6 @@ pub(super) enum Waiting {
 }
 
 impl Waiting {
-    /// The rule for `request`. Only an import, which names its move, has a border and works on
-    /// a held chat.
-    pub(super) fn in_translation(request: &Translate, hold: Option<&str>) -> Self {
-        if request.border.is_some() && hold.is_some() {
-            Self::MayStay
-        } else {
-            Self::Holds
-        }
-    }
-
     /// The ids of the chat's messages that don't keep it from being idle.
     pub(super) fn beside(
         self,

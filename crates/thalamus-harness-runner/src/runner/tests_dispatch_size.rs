@@ -18,8 +18,12 @@ fn future_size<A, B, C, F: std::future::Future>(_: impl FnOnce(A, B, C) -> F) ->
 #[test]
 fn a_requests_future_is_smaller_than_its_largest_operations() {
     let dispatch = future_size(Runner::dispatch);
+    // A send boxes the pass that does its work, so its own future says nothing here.
+    let send = future_size(|runner: &'static Runner, binding, params| {
+        runner.send_pass(binding, params, false, false)
+    });
     for (method, size) in [
-        ("session.send", future_size(Runner::send)),
+        ("session.send", send),
         (HOST_START_EXTENSION, future_size(Runner::host_start)),
         ("session.stop_all", future_size(Runner::stop_all)),
     ] {

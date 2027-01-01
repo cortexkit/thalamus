@@ -1,0 +1,82 @@
+[
+ {
+  "name": "number-twice-not-found",
+  "file": "crates/thalamus-harness-runner/src/runner/closed.rs",
+  "from": "            unknown = from\n                .and_then(|at| line.mapped(at))",
+  "to": "            unknown = from\n                .filter(|_| false)\n                .and_then(|at| line.mapped(at))",
+  "tests": "translated_tests",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ]
+ },
+ {
+  "name": "whole-moved-stretch-loses-numbers",
+  "file": "crates/thalamus-harness-runner/src/runner/closed.rs",
+  "from": "        (self.from..=self.cut).contains(&at)",
+  "to": "        (1..=self.cut).contains(&at)",
+  "tests": "translated_tests",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ]
+ },
+ {
+  "name": "page-after-the-cut-starts-too-high",
+  "file": "crates/thalamus-harness-runner/src/runner/closed.rs",
+  "from": "                if first > unknown.cut && counted",
+  "to": "                if first > unknown.cut && false && counted",
+  "tests": "closed::",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ]
+ },
+ {
+  "name": "number-at-the-checkpoint-counts-as-twice",
+  "file": "crates/thalamus-harness-runner/src/runner/store/number_fill.rs",
+  "from": "            if read_u64(row, 1)? <= checkpoint {",
+  "to": "            if read_u64(row, 1)? < checkpoint {",
+  "tests": "closed::",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ]
+ },
+ {
+  "name": "broken-off-reply-ends-the-run",
+  "file": "crates/thalamus-harness-runner/src/runner/events.rs",
+  "from": "                            && !run.broken_off_by_restart(row)",
+  "to": "                            && !(false && run.broken_off_by_restart(row))",
+  "tests": "a_resumed_run_waits",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ]
+ },
+ {
+  "name": "cancelled-run-waits-for-a-reply",
+  "file": "crates/thalamus-harness-runner/src/runner/restart.rs",
+  "from": "        !self.cancel_requested\n            && self\n                .restart\n                .as_ref()\n                .is_some_and(|restart| restart.through",
+  "to": "        (!self.cancel_requested || true)\n            && self\n                .restart\n                .as_ref()\n                .is_some_and(|restart| restart.through",
+  "tests": "a_resumed_run_waits",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ]
+ },
+ {
+  "name": "calls-read-gives-up-early",
+  "file": "crates/thalamus-harness-runner/src/runner/tool_calls.rs",
+  "from": "const CALL_PASSES: u32 = 6;",
+  "to": "const CALL_PASSES: u32 = 1;",
+  "tests": "tool_calls",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ]
+ },
+ {
+  "name": "left-out-parts-missing-from-the-sealed-copy",
+  "file": "crates/thalamus-harness-runner/src/neutral/session.rs",
+  "from": "        super::read::form(entry, &full, counting.as_ref(), speaks_for)",
+  "to": "        let entry = super::omissions_as_declared(std::slice::from_ref(entry), false);\n        super::read::form(&entry[0], &full, counting.as_ref(), speaks_for)",
+  "tests": "closed::",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ]
+ }
+]

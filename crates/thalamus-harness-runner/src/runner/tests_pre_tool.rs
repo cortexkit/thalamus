@@ -423,13 +423,25 @@ async fn a_rewrite_the_tool_cannot_take_is_not_sent() {
 /// read-only call is sent once more as it was sent before, with the final arguments.
 #[tokio::test]
 async fn a_restart_after_the_call_went_out_asks_no_hook_again() {
+    for in_catalog in [false, true] {
+        restarted_after_the_call_went_out(in_catalog).await;
+    }
+}
+
+/// When the plan's catalog calls a tool read-only, the manifest can't overrule it: that can be
+/// newer than the plan.
+async fn restarted_after_the_call_went_out(in_catalog: bool) {
+    use subc_protocol::manifest::ExecutionMode;
     crate::head_tools::set_thread_wait_slice_for_test(Duration::from_millis(300));
     let mut rig = Rig::with(vec![item("rules", "mutate", "refuse")], |f, _| {
-        *f.provider.execution_modes.lock().unwrap() = vec![(
-            "aft".into(),
-            "bash".into(),
-            subc_protocol::manifest::ExecutionMode::Pure,
-        )];
+        let manifest = if in_catalog {
+            let mut modes = f.provider.catalog_modes.lock().unwrap();
+            modes.insert(("aft".into(), "bash".into()), "pure".into());
+            ExecutionMode::Mutating
+        } else {
+            ExecutionMode::Pure
+        };
+        *f.provider.execution_modes.lock().unwrap() = vec![("aft".into(), "bash".into(), manifest)];
     })
     .await;
     rig.answers("mutate", mutate());

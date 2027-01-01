@@ -1,7 +1,8 @@
 use super::spend_wait::{self, UncheckedAsk, UncheckedPause};
+use super::store::HeldStepUsage;
 use super::*;
 use crate::routing::BudgetAnswer;
-use crate::routing::{Relay, RoutingSpendDenial, VERDICT_WAIT};
+use crate::routing::{PricedRequest, Relay, RoutingSpendDenial, VERDICT_WAIT};
 use cortexkit_role_budget::{
     decode_verdict_ask, Kind, SpendLimitReached, UnpricedVerdictRequest, Verdict, VerdictAsk,
     VerdictRequest, MAX_NANOS,
@@ -59,6 +60,10 @@ pub struct Checks {
     /// A model reply recorded after a key switch still belongs to the admission that sent it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) key_retirements: BTreeMap<u64, String>,
+    /// The hold whose first step was asked about and hasn't been let through yet, so nothing was
+    /// sent under it. Builds that don't know the member never say it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unsent_on: Option<String>,
 }
 
 /// The first step checked under a hold. Routing placed the hold for that step, after
@@ -247,8 +252,9 @@ pub struct StepCheck {
     pub estimate: Option<NonZeroU64>,
     pub questions: BTreeMap<String, VerdictRequest>,
     /// The step's price was unknown when the step was first checked, so the budget owner is
-    /// asked without an estimate. Decided once, so that a retry repeats it. Not set on a
-    /// hold's first step, on one known to cost nothing, or by builds that never asked.
+    /// asked without an estimate. Decided once, so that a retry repeats it. Not set on one
+    /// known to cost nothing, by builds that never asked, or on a hold's first step, unless that
+    /// step grew far beyond what the hold was made for.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unpriced: bool,
     /// Older builds require an estimate in `questions` and ignore this member, so a
@@ -522,7 +528,7 @@ impl Runner {
                     wait.deadline_ms,
                 ));
             }
-        } else if run.refuses_limit {
+        } else if run.refuses_limit || super::spend_limit::declined(pause.as_ref().limit()) {
             let pause = pause.as_ref();
             self.end_at_spend_limit_in(tx, run, pause.limit(), pause.origin_causes())?;
             return Ok(Stop::RunEnded);
@@ -902,14 +908,26 @@ impl Runner {
             .spend_checks
             .as_ref()
             .is_some_and(|checks| checks.is_later_on(&hold.hold_id, ordinal));
+        // An earlier attempt of the run's first request can have gone out on the sign-in that its
+        // price was made for. On another one, the whole request is still to be asked about.
+        let on_this_hold = run
+            .spend_checks
+            .as_ref()
+            .and_then(|checks| checks.hold_start.as_ref())
+            .is_some_and(|start| start.hold_id == hold.hold_id);
+        let first_unpriced = hold.first_step == Some(PricedRequest::NOTHING)
+            && !later_on_hold
+            && stored.is_none_or(|step| step.estimate.is_none());
         let (revision, question) = if let Some(question) = stored
             .and_then(|step| step.question(&request_id))
             .filter(|_| !record_placement)
         {
             (revision, Some(question))
         } else if !record_placement
-            && stored
-                .is_some_and(|step| step.estimate.is_none() && !(step.unpriced && later_on_hold))
+            && !first_unpriced
+            && stored.is_some_and(|step| {
+                step.estimate.is_none() && !(step.unpriced && (later_on_hold || on_this_hold))
+            })
             && run.spend_checks.as_ref().is_some_and(|checks| {
                 checks.credential_id.as_deref() == Some(credential_id)
                     && checks
@@ -923,23 +941,39 @@ impl Runner {
                 choice: None,
             });
         } else {
-            let (estimate, unpriced) = if let Some(step) = stored {
-                (step.estimate, step.unpriced)
+            let (estimate, unpriced) = if let Some(step) = stored.filter(|_| !first_unpriced) {
+                (
+                    step.estimate,
+                    step.unpriced && (later_on_hold || on_this_hold),
+                )
             } else {
-                let price = match previous {
-                    Some(previous) => {
-                        self.price_held_step(
-                            &previous,
-                            deadline.saturating_duration_since(Instant::now()),
-                        )
-                        .await
+                let placed = hold.first_step.filter(|_| !later_on_hold);
+                let mut outgrew = first_unpriced;
+                let priced_by = match (previous, placed) {
+                    (Some(previous), _) => Some(previous),
+                    // The hold already reserves the price of the placement.
+                    (None, Some(priced)) => {
+                        let added = self.first_request_outgrew(session, &run, priced);
+                        let added = Box::pin(added).await;
+                        outgrew |= added.is_some();
+                        added
+                            .zip(run.model.as_ref())
+                            .map(|(added, model)| HeldStepUsage::of_input(model, added))
                     }
                     // The preceding step may not have been stored yet.
+                    (None, None) => None,
+                };
+                let left = deadline.saturating_duration_since(Instant::now());
+                // Such a request must not go out unasked because its price took all the time.
+                let left = if outgrew { left / 2 } else { left };
+                let price = match priced_by {
+                    Some(usage) => self.price_held_step(&usage, left).await,
                     None => None,
                 };
+                // Without a price, the hold still covers no more than what it was made for.
                 (
                     price.and_then(NonZeroU64::new),
-                    price.is_none() && later_on_hold,
+                    price.is_none() && (later_on_hold || outgrew),
                 )
             };
             self.store
@@ -965,7 +999,7 @@ impl Runner {
                                     credential_id,
                                     attribution,
                                     estimate.map(NonZeroU64::get),
-                                    unpriced && later_on_hold,
+                                    unpriced,
                                 )
                             });
                     let state = run.spend_checks.get_or_insert_with(Checks::default);
@@ -993,8 +1027,16 @@ impl Runner {
                         unpriced_questions: BTreeMap::new(),
                         reminder,
                     });
+                    if first_unpriced {
+                        step.estimate = estimate;
+                    }
+                    step.unpriced = unpriced;
                     if let Some(question) = &question {
                         step.save(question.clone());
+                    }
+                    // An earlier attempt can have gone out before the whole request was asked about.
+                    if stored.is_none() && !later_on_hold && !first_unpriced {
+                        state.unsent_on = question.is_some().then(|| hold_id.clone());
                     }
                     let revision = state.revision;
                     tx.put_run_state(run_id, &run)?;
@@ -1009,6 +1051,25 @@ impl Runner {
             });
         };
         let checked = || {
+            let first = run.spend_checks.as_ref();
+            if !later_on_hold && (stored.is_none() || first.is_some_and(|c| c.unsent_on.is_some()))
+            {
+                let sent = self.store.write(session, |tx| {
+                    let mut run = match self.spend_current(tx, run_id, revision)? {
+                        Ok(run) => run,
+                        Err(stop) => return Ok(Err(stop)),
+                    };
+                    if run
+                        .spend_checks
+                        .as_mut()
+                        .is_some_and(|checks| checks.unsent_on.take().is_some())
+                    {
+                        tx.put_run_state(run_id, &run)?;
+                    }
+                    Ok(Ok(()))
+                });
+                sent.map_err(check_store_error)??;
+            }
             self.store
                 .snapshot(session, |tx| {
                     Ok(self.spend_current(tx, run_id, revision)?.map(|_| Checked {

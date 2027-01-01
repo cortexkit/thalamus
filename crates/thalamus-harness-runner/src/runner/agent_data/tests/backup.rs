@@ -275,6 +275,84 @@ async fn head_backup_permanent_stop_survives_runner_restart() {
     unchanged_history(&stopped, &fine);
 }
 
+/// What an app reads while a chat's new messages aren't backed up from this computer, for each
+/// state and its end. Compared with the published set, or written into the folder that
+/// `THALAMUS_HEAD_BACKUP_SAMPLES` names.
+#[tokio::test(start_paused = true)]
+async fn head_backup_samples_are_what_an_app_reads_in_each_state() {
+    const EPOCH_MS: u64 = 1_798_800_000_000;
+    const VECTORS: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../thalamus-harness-module/test-vectors/thalamus-head-backup-v1"
+    );
+    let (mut f, binding, _) = idle().await;
+    let door = Arc::new(StandInDoor::uploading());
+    let origin = tokio::time::Instant::now();
+    let driver_at = |f: &Fixture| {
+        let mut driver = drive(f, &door);
+        driver.anchor_backup_clock(origin, EPOCH_MS);
+        driver
+    };
+    let mut samples = std::collections::BTreeMap::new();
+    macro_rules! sample {
+        ($name:literal) => {
+            let mut head = head(&f, &binding).await;
+            head["incarnation"] = json!("inc_00000000000000000000000000000001");
+            let text = serde_json::to_string_pretty(&head).unwrap() + "\n";
+            samples.insert(concat!($name, ".head.json"), text);
+        };
+    }
+    let mut driver = driver_at(&f);
+    driver.settle().await;
+    sample!("01-backed-up");
+
+    append(&f);
+    advance(30).await;
+    for seconds in [0, 900] {
+        advance(seconds).await;
+        refuse(&door, "unavailable");
+        driver.round().await;
+    }
+    sample!("02-behind");
+    driver.settle().await;
+    sample!("03-backed-up-again");
+
+    append(&f);
+    advance(30).await;
+    refuse(&door, "lease_held_elsewhere");
+    driver.round().await;
+    sample!("04-elsewhere");
+    advance(300).await;
+    refuse(&door, "container_handed_off");
+    driver.round().await;
+    sample!("05-elsewhere-for-another-cause");
+    advance(300).await;
+    driver.settle().await;
+    sample!("06-backed-up-again");
+
+    append(&f);
+    advance(30).await;
+    refuse(&door, "record_too_large");
+    driver.round().await;
+    sample!("07-stopped");
+    // A refusal that doesn't end by itself is asked about again at the next start only.
+    drop(driver);
+    f.restart();
+    driver_at(&f).settle().await;
+    sample!("08-backed-up-again");
+
+    if let Some(out) = std::env::var_os("THALAMUS_HEAD_BACKUP_SAMPLES") {
+        for (name, text) in &samples {
+            std::fs::write(std::path::Path::new(&out).join(name), text).unwrap();
+        }
+        return;
+    }
+    for (name, text) in &samples {
+        let published = std::fs::read_to_string(std::path::Path::new(VECTORS).join(name)).unwrap();
+        assert_eq!(&published, text, "{name}");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn head_backup_is_absent_during_a_move_and_when_the_chat_is_not_backed_up() {
     let (f, binding, reference) = idle_export().await;
