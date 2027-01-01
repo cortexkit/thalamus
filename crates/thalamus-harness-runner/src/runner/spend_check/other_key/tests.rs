@@ -6,7 +6,9 @@ use std::collections::BTreeSet;
 const EXPIRES: u64 = 4_000_000_000_000;
 
 fn grant(key: &str, method: Option<&str>, hold: bool, credits: bool) -> Value {
-    let mut reply = json!({"account":{"account_id":key,"credential_id":key}});
+    // Every account answer names a decision, also one to a question without any.
+    let mut reply = json!({"account":{"account_id":key,"credential_id":key},
+        "reason":{"decision_id":format!("acd_{key}")}});
     if let Some(method) = method {
         reply["account"]["method"] = json!(method);
     }
@@ -242,6 +244,53 @@ async fn spending_key_switches_plugin_steps_and_keeps_each_question_separate() {
         // The turn goes on, but it is over for the first key's account.
         let ended = ended_admissions(&fake).await;
         assert_eq!(ended, [(a.admission_id.clone(), run.clone())]);
+    }
+}
+
+/// The search repeats the decision that the run was started under, and nothing of the decision
+/// that the account answer names by itself: Routing refuses a search with that one.
+#[tokio::test(start_paused = true)]
+async fn spending_key_search_names_only_the_runs_own_decision() {
+    for decision in [None, Some("dec_1")] {
+        let f = stand_in::fixture();
+        let owner = stand_in::owner();
+        let fake = fake();
+        attach(&f, &fake, true);
+        let named = |key: &str| {
+            let mut answer = grant(key, Some("apikey"), true, false);
+            if let Some(decision) = decision {
+                answer["reason"]["decision_id"] = json!(decision);
+            }
+            answer
+        };
+        *fake.answer.lock().unwrap() = Ok(named("a"));
+        let mut params = json!({"prompt":"a model step", "send_id":"first",
+            "model":{"provider":"anthropic","model":"opus"}});
+        if let Some(decision) = decision {
+            params["route_decision_id"] = json!(decision);
+        }
+        f.call(&owner, "session.send", params).await.unwrap();
+        let session = owner.session_ref().unwrap();
+        f.handover_finished(&session).await;
+        f.observe(&session).await;
+        step(&f, &session, "one").await;
+        let granted = named("b");
+        fake.account_script
+            .lock()
+            .unwrap()
+            .push_back(Box::new(move || Ok(granted)));
+        fake.verdict_script
+            .lock()
+            .unwrap()
+            .push_back(Ok(refusal("sign_in", "a")));
+        let answer = step(&f, &session, "two").await;
+        assert_eq!(answer["choice"]["credential_id"], "b", "{answer}");
+        let search = searches(&fake);
+        assert_eq!(search.len(), 1, "{decision:?}");
+        assert_eq!(
+            search[0].get("decision_id").and_then(Value::as_str),
+            decision
+        );
     }
 }
 
