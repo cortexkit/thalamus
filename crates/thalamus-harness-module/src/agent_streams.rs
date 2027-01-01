@@ -5,5 +5,6 @@
 pub use thalamus_harness_runner::agent_streams::*;
 
 pub mod command;
+pub mod kept_part_file;
 #[cfg(test)]
 pub(crate) mod round_trip;

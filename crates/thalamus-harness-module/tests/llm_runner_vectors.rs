@@ -74,7 +74,7 @@ fn role_describe_reply_is_pinned() {
                 "session.output_refs", "session.output_ref_read", "role.describe", "session.baseline", "session.send", "session.send_status", "send.status", "session.read", "session.history", "session.head", "run.result", "run.status", "run.cancel", "session.retract", "session.subscribe", "run.tool_calls", "session.user_command", "session.user_command_status", "session.upload_begin", "session.upload_append", "session.upload_status", "session.upload_commit", "session.media_read", "session.adopt", "session.refresh", "session.refresh_policy", "session.flush_prefix"
             ], "stability": "alpha"}],
             "implementation_version": env!("CARGO_PKG_VERSION"),
-            "capabilities": ["output_refs", "app_readers", "sender_succession", "read_display_facts", "call_identity", "transcript_reads", "host_history", "history_display", "client_message_id", "run_ops", "run_status", "held_calls", "run_cancel", "run_cancel_by_interrupt", "queue", "steer", "interrupt", "retract", "streaming", "live_events", "run_cause", "plans", "system_text_default", "retention", "delivery_order", "send_status", "run_tool_calls", "run_usage", "turn_directives", "interrupt_reason", "user_commands", "attachments", "adopt", "session_usage", "head_sender", "session_change", "refresh_relaunch", "rich_ui_stamp", "finish_reason", "message_senders", "message_marks", "serves", "agent-data/v1", "harness_move", "ordered_hook_phases", "causes"],
+            "capabilities": ["output_refs", "app_readers", "sender_succession", "read_display_facts", "call_identity", "transcript_reads", "host_history", "history_display", "client_message_id", "run_ops", "run_status", "held_calls", "run_cancel", "run_cancel_by_interrupt", "queue", "steer", "interrupt", "retract", "streaming", "live_events", "run_cause", "subscribe_lanes", "plans", "system_text_default", "retention", "delivery_order", "send_status", "run_tool_calls", "run_usage", "turn_directives", "interrupt_reason", "user_commands", "attachments", "adopt", "session_usage", "head_sender", "session_change", "refresh_relaunch", "rich_ui_stamp", "finish_reason", "message_senders", "message_marks", "serves", "agent-data/v1", "harness_move", "ordered_hook_phases", "causes"],
             "harness_move": {"format": "harness-move/v1", "exports": [], "imports": [], "within": [
                 {"from": "opencode2", "to": "claude-code"},
                 {"from": "claude-code", "to": "opencode2"},
@@ -182,7 +182,13 @@ fn role_describe_documentation_lists_actual_ops_and_groups() {
         assert_eq!(strings(&recorded["majors"][0]["ops"]), ops, "{harness}");
         let mut capabilities = strings(&base["capabilities"]);
         // The published descriptions predate these groups.
-        let later = ["causes", "answer_check", "head_backup", "run_cause"];
+        let later = [
+            "causes",
+            "answer_check",
+            "head_backup",
+            "run_cause",
+            "subscribe_lanes",
+        ];
         capabilities.retain(|name| !later.contains(&name.as_str()));
         capabilities.extend(extra_groups.iter().cloned());
         assert_eq!(

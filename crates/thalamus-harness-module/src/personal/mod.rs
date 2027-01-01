@@ -37,7 +37,7 @@ use std::{
     sync::Arc,
 };
 use tokio::{
-    sync::{oneshot, watch},
+    sync::{oneshot, watch, Notify},
     task::{JoinHandle, JoinSet},
     time::Instant,
 };
@@ -45,9 +45,13 @@ use tokio::{
 pub(crate) const SCOPE_CAPABILITY: &str = "scope-personal/v1";
 pub(crate) const CONFINED_CAPABILITY: &str = "peer-confined/v1";
 
+const STOPPING: &str = "The personal chat runner is stopping.";
+
 #[derive(Clone, Default)]
 enum State {
     Opening,
+    /// Nobody has asked for personal chats on this computer yet, so there is no store.
+    Unused,
     #[default]
     Off,
     Refused(String),
@@ -55,11 +59,20 @@ enum State {
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct Access(watch::Sender<State>, Option<Arc<PathBuf>>);
+pub(crate) struct Access(
+    watch::Sender<State>,
+    Option<Arc<PathBuf>>,
+    /// The first question that needs the store.
+    Arc<Notify>,
+);
 
 impl Access {
     pub(crate) fn opening(root: PathBuf) -> Self {
-        Self(watch::channel(State::Opening).0, Some(Arc::new(root)))
+        Self(
+            watch::channel(State::Opening).0,
+            Some(Arc::new(root)),
+            Arc::default(),
+        )
     }
 
     pub(crate) async fn describe_apps(
@@ -74,6 +87,30 @@ impl Access {
         self.0.send_replace(State::Off);
     }
 
+    /// The personal chats, opened now if nobody has asked for them before.
+    pub(crate) async fn wanted(&self) -> Result<Arc<Apps>, Refusal> {
+        let mut state = self.0.subscribe();
+        let unused = state
+            .wait_for(|state| !matches!(state, State::Opening))
+            .await
+            .is_ok_and(|state| matches!(*state, State::Unused));
+        if unused {
+            self.2.notify_one();
+        }
+        self.opened().await
+    }
+
+    /// The personal chats once they are open. Waits while nobody asks for them.
+    pub(crate) async fn opened(&self) -> Result<Arc<Apps>, Refusal> {
+        let mut state = self.0.subscribe();
+        let _ = state
+            .wait_for(|state| !matches!(state, State::Unused | State::Opening))
+            .await;
+        drop(state);
+        self.apps().await
+    }
+
+    /// The personal chats, refused as switched off while nobody has asked for them.
     pub(crate) async fn apps(&self) -> Result<Arc<Apps>, Refusal> {
         let mut state = self.0.subscribe();
         let state = state
@@ -81,7 +118,7 @@ impl Access {
             .await;
         match state.as_deref() {
             Ok(State::Ready(apps)) => Ok(apps.clone()),
-            Ok(State::Off) => Err(Refusal::new(
+            Ok(State::Off | State::Unused) => Err(Refusal::new(
                 "personal_chats_off",
                 "Personal chats are switched off.",
                 None,
@@ -93,6 +130,9 @@ impl Access {
         }
     }
 
+    /// Open the personal chats and serve them. With `when_asked`, a computer where nobody has
+    /// used them stays without a store until [`Self::wanted`].
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn start(
         &self,
         root: PathBuf,
@@ -101,11 +141,24 @@ impl Access {
         health: Arc<Health>,
         drain: Arc<crate::drain::Drain>,
         choices: Choices,
+        when_asked: bool,
     ) -> Task {
         let upgrade = Arc::new(upgrade.for_another_runner());
         let access = self.clone();
-        let (stop, ending) = oneshot::channel();
+        let (stop, mut ending) = oneshot::channel();
         let task = tokio::spawn(async move {
+            if when_asked && !store::exists(&root) {
+                access.0.send_replace(State::Unused);
+                tokio::select! {
+                    () = access.2.notified() => {}
+                    _ = &mut ending => {
+                        access.0.send_replace(State::Refused(STOPPING.into()));
+                        return;
+                    }
+                }
+                tracing::info!(target: "personal", "a person's own app is used for the first time: opening its chats");
+                access.0.send_replace(State::Opening);
+            }
             let opened = tokio::task::spawn_blocking(move || {
                 Opened::open(&root, connection, upgrade, choices)
             })
@@ -258,9 +311,7 @@ impl Opened {
         let _ = ending.await;
         self.runner.stop_waiting_for_providers();
         self.runner.close_steer_replays();
-        access.0.send_replace(State::Refused(
-            "The personal chat runner is stopping.".into(),
-        ));
+        access.0.send_replace(State::Refused(STOPPING.into()));
         watcher.abort();
         drop(jobs);
         // Seal run endings, not history. There are no managed hosts to stop or hand over.

@@ -12,8 +12,18 @@ use thalamus_high_water::HighWater;
 /// that a program must read to open it.
 pub(crate) const NUMBER: u64 = 1;
 
+const FOLDER: &str = "personal";
+const FILE: &str = "personal.db";
+
+/// Whether this computer has a personal store. One that can't be looked at counts: opening it
+/// says what is wrong.
+pub(super) fn exists(root: &Path) -> bool {
+    let found = fs::symlink_metadata(root.join(FOLDER).join(FILE));
+    !found.is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+}
+
 pub(crate) fn open(root: &Path) -> Result<(Arc<SqliteStore>, SharedLedger, Arc<HighWater>), Error> {
-    let folder = root.join("personal");
+    let folder = root.join(FOLDER);
     match private_fs::create_dir(&folder) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -31,7 +41,7 @@ pub(crate) fn open(root: &Path) -> Result<(Arc<SqliteStore>, SharedLedger, Arc<H
     #[cfg(windows)]
     broca_owner_only::repair(&folder)?;
 
-    let path = folder.join("personal.db");
+    let path = folder.join(FILE);
     match fs::symlink_metadata(&path) {
         Ok(metadata) => {
             if !private_fs::regular(&metadata) {

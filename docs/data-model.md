@@ -75,14 +75,15 @@ restored from an older copy has its dead lines back, and they are deleted again.
 large backlog is deleted offline with `reclaim-lines`
 ([module surface](module-surface.md#34-deleting-dead-history-lines-offline)).
 
-Separate maintenance prunes runner events and tool changes before the current line's
-stream anchor. It keeps the newest 10,000 runner events and the tool changes in that
-tail so a live attach can still replay a step's start. The prune is not journaled:
-an older snapshot can bring back pre-anchor rows that start and resume still cannot
-reach, and startup will prune them again where the anchor still holds. A snapshot
-taken after pruning does not bring back deleted rows. If restore recovery moves a
-session to a line with no anchor, pruning skips that session and `start` replays
-only what the snapshot still holds. The restore epoch invalidates earlier cursors.
+Separate maintenance prunes a session's old runner events. It keeps the newest 20,000 and
+the tool changes among them, which is about a day of a busy agent's chat, and the event that
+began the current line, however old that is. A subscriber that comes back with an older cursor
+is refused `cursor_expired` and reads the session anew. It runs at startup, after a change of
+the line and once an hour. The prune is not journaled: an older snapshot can bring rows back,
+and the next pass prunes them again. A snapshot taken after pruning does not bring back
+deleted rows. If restore recovery moves a session to a line with no first event, pruning skips
+that session and `start` replays only what the snapshot still holds. The restore epoch
+invalidates earlier cursors.
 
 ## 2. Migration chains
 
@@ -103,6 +104,7 @@ versions as JSON, without opening a store.
 | `thalamus_limits_word` | `thalamus-harness-runner` | [Last word about model-spending limits](../crates/thalamus-harness-runner/src/routing/limits_word.rs), with the last definite catalog answer about an owner that knows that word. This is local to the runner, not to any chat. |
 | `thalamus_agent_data` | `thalamus-harness-module` | Agent moves: [cuts, freezes and first replies](../crates/thalamus-harness-module/src/agent_data/schema.sql), [receiver staging and import intent](../crates/thalamus-harness-module/src/agent_data/receive/schema.sql), [pending runner records with their display facts and media](../crates/thalamus-harness-module/src/runner_snapshot/pending.sql), and [session-ref stream cursors](../crates/thalamus-harness-module/src/agent_streams/session_ref.sql) |
 | `thalamus_stream_discard` | `thalamus-harness-module` | [Head stream discard state](../crates/thalamus-harness-module/src/agent_streams/discard.sql) |
+| `thalamus_fragment_delete` | `thalamus-harness-runner` | [Pending Engram deletions](../crates/thalamus-harness-runner/src/agent_streams/discard/fragments.sql), keyed by container and chat lifetime. Ownership confirmation and retries are stored separately from stream discard so a rollback can still discard a stream without losing the fragment deletion. |
 | `thalamus_media_boundary` | `thalamus-harness-module` | [First entry ordinal whose image descriptors include dimensions](../crates/thalamus-harness-module/src/runner/store/media_boundary.sql). Independent of the typed session record so older writers do not erase it. |
 | `thalamus_legacy_discard` | `thalamus-harness-module` | [Cleanup state for superseded head stream containers](../crates/thalamus-harness-module/src/agent_streams/discard/legacy.sql). |
 | `thalamus_tool_call_prune` | `thalamus-harness-module` | [Tool-call tombstone expiry index](../crates/thalamus-harness-module/src/runner/store/tool_call_prune.sql). |
@@ -142,6 +144,10 @@ versions as JSON, without opening a store.
 An import also skips and counts a deleted destination that an older build left without a
 count, but only if no live session, import claim or move still holds the route. The
 stored replies to past installs are not used to reconstruct old deletion counts.
+
+Replaying removals onto a backup that predates `thalamus_fragment_delete` does not recreate pending Engram deletion rows.
+Replaying the deletion of unused source history from a backup taken before the explicit release cannot recreate its kept-part deletion if Engram has not already accepted it.
+A chat deleted while an older runner that did not record fragment deletions was running leaves no deletion of its kept parts behind.
 
 Version 1 of the first three chains reproduces the schema of the squash point: the 59 chains as builds `d298bf681`
 through `fed625f31` record them (`fed625f31` is the placed release of that chain set). An
@@ -242,7 +248,7 @@ deliberately. Raising a chain version also raises the rollback floor (§5).
 
 ### Personal chats
 
-With `personal_chats.enabled` set in the deployment file (off by default), the module
+Once a person's own OpenCode 2 or Pi has asked for it, the module
 opens `<module data folder>/personal/personal.db`. This private SQLite store has its own
 writer lease, namespace, delivery ledger and high-water state. It uses the same runner
 migration chains as `store.db`, but neither runner can see sessions in the other's database,

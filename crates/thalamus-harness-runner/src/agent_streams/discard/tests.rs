@@ -6,6 +6,7 @@ use crate::runner::stand_in::{self, Fixture};
 use serde_json::json;
 use std::{collections::VecDeque, sync::atomic::Ordering::SeqCst};
 
+mod fragments;
 mod legacy;
 
 const AGENT: &str = "agent_retired_head";
@@ -42,12 +43,12 @@ impl producer::Hosts for Hosts {
     }
 }
 
-struct Heads(Option<Head>);
+struct Heads(Vec<Head>);
 
 #[async_trait::async_trait]
 impl producer::Heads for Heads {
     async fn heads(&self) -> Result<Vec<Head>, crate::Error> {
-        Ok(self.0.iter().cloned().collect())
+        Ok(self.0.clone())
     }
 }
 
@@ -58,11 +59,67 @@ struct RecordingDoor {
     cover_started: Notify,
     cover_finished: Notify,
     finish_cover: Option<Notify>,
+    fragments: tokio::sync::watch::Sender<super::super::door::FragmentCapability>,
+    fragment_actions: Mutex<Vec<(String, Value)>>,
+    normal_calls: Mutex<Option<Vec<(String, Value)>>>,
+    fragment_activity: Notify,
+    finish_bind: Mutex<Option<Arc<Notify>>>,
+    bind_replies: Mutex<VecDeque<Result<Value, DoorError>>>,
+    delete_replies: Mutex<VecDeque<Result<Value, DoorError>>>,
+    finish_delete: Mutex<Option<Arc<Notify>>>,
 }
 
 #[async_trait::async_trait]
 impl Transport for RecordingDoor {
+    fn fragment_capability(&self) -> super::super::door::FragmentCapability {
+        self.fragments.borrow().clone()
+    }
+
+    async fn fragment_capability_changed(&self, seen: &super::super::door::FragmentCapability) {
+        let _ = self
+            .fragments
+            .subscribe()
+            .wait_for(|current| current != seen)
+            .await;
+    }
+
     async fn call(&self, method: &str, params: Value) -> Result<Value, DoorError> {
+        use super::super::door::{FRAGMENT_BIND, FRAGMENT_DELETE};
+        if method != FRAGMENT_BIND {
+            if let Some(calls) = &mut *self.normal_calls.lock().unwrap() {
+                calls.push((method.into(), params.clone()));
+            }
+        }
+        if matches!(
+            method,
+            FRAGMENT_BIND | FRAGMENT_DELETE | "session.admit" | "session.discard"
+        ) {
+            self.fragment_actions
+                .lock()
+                .unwrap()
+                .push((method.into(), params.clone()));
+            self.fragment_activity.notify_one();
+        }
+        if let Some(replies) = match method {
+            FRAGMENT_BIND => Some(&self.bind_replies),
+            FRAGMENT_DELETE => Some(&self.delete_replies),
+            _ => None,
+        } {
+            let finish = if method == FRAGMENT_DELETE {
+                &self.finish_delete
+            } else {
+                &self.finish_bind
+            };
+            let finish = finish.lock().unwrap().take();
+            if let Some(finish) = finish {
+                finish.notified().await;
+            }
+            return replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| Ok(json!({"accepted":true})));
+        }
         if matches!(method, "session.offsets" | "session.discard") {
             let container = params["sessionRef"].as_str().unwrap();
             assert_eq!(params, json!({"sessionRef": container}));
@@ -237,6 +294,17 @@ impl Rig {
                 cover_started: Notify::new(),
                 cover_finished: Notify::new(),
                 finish_cover: stall_cover.then(Notify::new),
+                fragments: tokio::sync::watch::channel(
+                    super::super::door::FragmentCapability::Absent,
+                )
+                .0,
+                fragment_actions: Mutex::default(),
+                normal_calls: Mutex::default(),
+                fragment_activity: Notify::new(),
+                finish_bind: Mutex::default(),
+                bind_replies: Mutex::default(),
+                delete_replies: Mutex::default(),
+                finish_delete: Mutex::default(),
             }),
             resolver: Arc::new(Resolve {
                 responses: Mutex::new(replies.into_iter().collect()),
@@ -262,7 +330,7 @@ impl Rig {
         producer::spawn(producer::Parts {
             store: self.runner.store.clone(),
             door: self.door.clone(),
-            heads: Arc::new(Heads(head)),
+            heads: Arc::new(Heads(head.into_iter().collect())),
             hosts: Arc::new(Hosts),
             pacing: Pacing::default(),
             restored: false,
@@ -282,6 +350,7 @@ impl Rig {
             cover: producer.cover.clone(),
             clock: Arc::new(move || clock.load(SeqCst)),
             warning: Arc::default(),
+            fragment_refusals: Default::default(),
         }
     }
 

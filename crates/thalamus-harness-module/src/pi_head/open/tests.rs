@@ -1288,6 +1288,7 @@ async fn pi_media_step_refusal_ends_with_the_named_limit() {
         role_versions: None,
         neutral_roles: false,
         spend_keys_exhausted: false,
+        person_app: false,
     };
     let plan = head_plan(false, false, false);
     let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
@@ -2376,6 +2377,7 @@ async fn real_pi_head_attaches_runs_plan_tools_and_takes_a_delivery() {
         role_versions: None,
         neutral_roles: false,
         spend_keys_exhausted: false,
+        person_app: false,
     };
     let call = |method: &'static str, params: Value| {
         let runner = f.endpoint.runner.clone();
@@ -3250,6 +3252,7 @@ async fn a_delivered_user_message_starts_once_its_landing_names_the_sender() {
         role_versions: None,
         neutral_roles: false,
         spend_keys_exhausted: false,
+        person_app: false,
     };
     let call = |method: &'static str, params: Value| {
         let runner = f.endpoint.runner.clone();
@@ -4718,6 +4721,7 @@ pub(crate) fn head_binding(session: &str, module: &str) -> crate::runner::Bindin
         role_versions: None,
         neutral_roles: false,
         spend_keys_exhausted: false,
+        person_app: false,
     }
 }
 
@@ -5256,6 +5260,7 @@ async fn real_pi_head_applies_a_plan_change_at_the_next_run() {
         role_versions: None,
         neutral_roles: false,
         spend_keys_exhausted: false,
+        person_app: false,
     };
     let call = |method: &'static str, params: Value| {
         let runner = f.endpoint.runner.clone();
@@ -5880,6 +5885,7 @@ async fn real_pi_head_applies_a_deferred_plan_change_when_the_model_changes() {
         role_versions: None,
         neutral_roles: false,
         spend_keys_exhausted: false,
+        person_app: false,
     };
     let call = |method: &'static str, params: Value| {
         let runner = f.endpoint.runner.clone();
@@ -6112,6 +6118,7 @@ async fn real_pi_head_passes_sent_prompts_through_pre_user_once() {
         role_versions: None,
         neutral_roles: false,
         spend_keys_exhausted: false,
+        person_app: false,
     };
     let call = |method: &'static str, params: Value| {
         let runner = f.endpoint.runner.clone();
