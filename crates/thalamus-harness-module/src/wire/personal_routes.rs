@@ -16,6 +16,7 @@ const CHAT_OPS: &[&str] = &[
     ops::SESSION_HEAD,
     ops::SESSION_READ,
     ops::SESSION_HISTORY,
+    ops::SESSION_OUTLINE,
     ops::SESSION_PLAN_VIEW,
     ops::SESSION_SUBSCRIBE,
     ops::SESSION_SEND,

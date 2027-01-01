@@ -101,6 +101,7 @@ mod model_unavailable;
 pub mod move_hosts;
 mod notices;
 pub mod outbox;
+mod outline;
 mod output_refs;
 pub mod pi_attach;
 pub mod pi_model;
@@ -393,6 +394,7 @@ pub const GROUPS: &[&str] = &[
     groups::LIVE_EVENTS,
     groups::RUN_CAUSE,
     groups::SUBSCRIBE_LANES,
+    groups::SESSION_OUTLINE,
     groups::PLANS,
     // A preset-less `system_text` item is forwarded unchanged when its provider declares
     // `system-text-default/v1` in the daemon catalog, and refused by name otherwise.
@@ -448,6 +450,7 @@ pub const OPS: &[&str] = &[
     ops::SEND_STATUS,
     ops::SESSION_READ,
     ops::SESSION_HISTORY,
+    ops::SESSION_OUTLINE,
     ops::SESSION_HEAD,
     ops::RUN_RESULT,
     ops::RUN_STATUS,
@@ -559,6 +562,7 @@ pub const GROUPS_PI: &[&str] = &[
     groups::LIVE_EVENTS,
     groups::RUN_CAUSE,
     groups::SUBSCRIBE_LANES,
+    groups::SESSION_OUTLINE,
     groups::LIVE_IDS,
     // A sent user message's row names its sender from its `message_started` on: the
     // runner holds that start until Pi has stored the message and the extension has
@@ -798,6 +802,7 @@ pub const OPS_PI: &[&str] = &[
     ops::SESSION_HEAD,
     ops::SESSION_RELEASE,
     ops::SESSION_HISTORY,
+    ops::SESSION_OUTLINE,
     ops::SESSION_SUBSCRIBE,
     ops::RUN_CANCEL,
     ops::SESSION_REFRESH,
@@ -876,6 +881,7 @@ pub const GROUPS_OPENCODE2: &[&str] = &[
     groups::LIVE_EVENTS,
     groups::RUN_CAUSE,
     groups::SUBSCRIBE_LANES,
+    groups::SESSION_OUTLINE,
     // A user message stored from a module's send names that module on its display row.
     // The module lands each delivery before handing its message to the runner, and a
     // stored message's start goes out only once it is stored, so the row is readable
@@ -1021,6 +1027,7 @@ pub const OPS_OPENCODE2: &[&str] = &[
     ops::SESSION_READ,
     ops::SESSION_PLAN_VIEW,
     ops::SESSION_HISTORY,
+    ops::SESSION_OUTLINE,
     ops::SESSION_HEAD,
     ops::SESSION_RELEASE,
     ops::RUN_RESULT,
@@ -1160,6 +1167,7 @@ pub const GROUPS_CLAUDE_CODE: &[&str] = &[
     groups::LIVE_EVENTS,
     groups::RUN_CAUSE,
     groups::SUBSCRIBE_LANES,
+    groups::SESSION_OUTLINE,
     // A user message stored from a module's send names that module on its display row:
     // the host lands each delivery before handing its message to the runner, so the row
     // is readable with its sender when `message_started` arrives.
@@ -1276,6 +1284,7 @@ pub const OPS_CLAUDE_CODE: &[&str] = &[
     ops::SESSION_READ,
     ops::SESSION_PLAN_VIEW,
     ops::SESSION_HISTORY,
+    ops::SESSION_OUTLINE,
     ops::SESSION_HEAD,
     ops::SESSION_RELEASE,
     ops::RUN_RESULT,
@@ -1438,6 +1447,7 @@ pub const GROUPS_ANTIGRAVITY: &[&str] = &[
     groups::LIVE_EVENTS,
     groups::RUN_CAUSE,
     groups::SUBSCRIBE_LANES,
+    groups::SESSION_OUTLINE,
     groups::MESSAGE_SENDERS,
     // A run's calls are rebuilt at each read from the agent's stored steps, joined to the
     // tool server's records (`runner::tool_calls`).
@@ -1513,6 +1523,7 @@ pub const OPS_ANTIGRAVITY: &[&str] = &[
     ops::SESSION_READ,
     ops::SESSION_PLAN_VIEW,
     ops::SESSION_HISTORY,
+    ops::SESSION_OUTLINE,
     ops::SESSION_HEAD,
     ops::SESSION_SUBSCRIBE,
     ops::SESSION_REFRESH,
@@ -1711,6 +1722,7 @@ fn describe_sealed_history(description: &mut Value, own_signs: bool) {
     }
     if let Some(groups) = description["capabilities"].as_array_mut() {
         groups.push(json!(groups::SEALED_HISTORY));
+        groups.push(json!(groups::SEALED_FIRST));
     }
     if let Some(ops) = description["majors"][0]["ops"].as_array_mut() {
         ops.extend(harness_move::calls::SERVED.iter().map(|op| json!(op)));
@@ -2951,6 +2963,8 @@ pub struct Runner {
     /// The tool order each Pi head reported for its installed plan, repopulated on attach.
     pi_tool_orders: Mutex<BTreeMap<String, plan_view::PiToolOrder>>,
     late_landing_proofs: std::sync::atomic::AtomicU64,
+    /// The facts that `session.outline` was answered with.
+    outlines: outline::Kept,
     history_read_retries: std::sync::atomic::AtomicU64,
     history_changing_refusals: std::sync::atomic::AtomicU64,
     /// [`TURN_SYSTEM_CLEARED`] as this runner applies it: the constant, unless a unit test
@@ -3481,6 +3495,7 @@ impl Runner {
             lifecycle,
             pi_tool_orders: Mutex::default(),
             late_landing_proofs: std::sync::atomic::AtomicU64::new(0),
+            outlines: outline::Kept::default(),
             history_read_retries: std::sync::atomic::AtomicU64::new(0),
             history_changing_refusals: std::sync::atomic::AtomicU64::new(0),
             turn_system_cleared: std::sync::atomic::AtomicBool::new(TURN_SYSTEM_CLEARED),
@@ -3952,6 +3967,7 @@ impl Runner {
             ops::SESSION_HEAD
             | ops::SESSION_READ
             | ops::SESSION_HISTORY
+            | ops::SESSION_OUTLINE
             | ops::SESSION_PLAN_VIEW
             | ops::SESSION_SEND_STATUS
             | ops::SEND_STATUS
@@ -4698,6 +4714,7 @@ impl Runner {
                 Box::pin(async move { self.plan_view(binding, &params).await })
             }
             ops::SESSION_HISTORY => Box::pin(async move { self.history(binding, &params).await }),
+            ops::SESSION_OUTLINE => Box::pin(async move { self.outline(binding, &params).await }),
             HOST_START_EXTENSION => {
                 Box::pin(async move { text(Box::pin(self.host_start(binding, &params)).await?) })
             }

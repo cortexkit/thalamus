@@ -28,6 +28,7 @@ const GROUPS_NOT_DECLARED: &[(&str, &str, &str)] = &[
     ("fork_tools", "OPCA", WITH_THE_HOST),
     ("restart_survival", "OPCA", WITH_THE_HOST),
     ("sealed_history", "OPCA", WITH_THE_HOST),
+    ("sealed_first", "OPCA", WITH_THE_HOST),
     (
         "kept_items",
         "OPCA",

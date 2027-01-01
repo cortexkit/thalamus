@@ -23,7 +23,7 @@ use thalamus_harness_archive::{
 };
 
 #[cfg(test)]
-pub(super) mod tests;
+pub(in crate::runner) mod tests;
 #[cfg(test)]
 mod translated_tests;
 
