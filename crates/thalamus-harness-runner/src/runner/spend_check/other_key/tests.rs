@@ -294,72 +294,149 @@ async fn spending_key_search_names_only_the_runs_own_decision() {
     }
 }
 
+/// The budget owner allows a key without a limit without placing a hold. The run goes on with it,
+/// and each later step asks again, because the person can set a limit at any time.
 #[tokio::test(start_paused = true)]
-async fn spending_key_bare_allow_returns_the_candidate_and_keeps_searching() {
+async fn spending_key_goes_on_with_a_key_that_has_no_limit() {
     let f = stand_in::fixture();
     let owner = stand_in::owner();
     let fake = fake();
     attach(&f, &fake, true);
-    let (session, _) = start(&f, &owner, false).await;
-    assert_eq!(
-        step(&f, &session, "one").await["choice"]["credential_id"],
-        "a"
-    );
-    {
-        let mut routes = fake.account_script.lock().unwrap();
-        routes.push_back(Box::new(|| Ok(grant("b", Some("apikey"), false, false))));
-        routes.push_back(Box::new(|| Ok(grant("c", Some("apikey"), true, false))));
-        routes.push_back(Box::new(|| Err(json!({"code":"no_other_key"}))));
-    }
-    fake.verdict_script.lock().unwrap().extend([
-        Ok(refusal("sign_in", "a")),
-        Ok(json!({"decision":"allow"})),
-        Ok(refusal("sign_in", "c")),
-        Ok(json!({"decision":"allow"})),
-    ]);
-
-    let answer = step(&f, &session, "two").await;
-    assert_eq!(
-        answer["choice"]["credential_id"],
-        "a",
-        "{answer}; calls: {:?}",
-        fake.calls.lock().unwrap()
-    );
+    let (session, run) = start(&f, &owner, false).await;
+    step(&f, &session, "one").await;
+    let first = f.runner.admitted_run(&session).unwrap().unwrap();
+    let first = first.budget_hold.unwrap();
+    let bare = || Ok(json!({"decision":"allow"}));
+    let asks = |answer: Result<Value, CallFailure>| {
+        fake.verdict_script.lock().unwrap().push_back(answer);
+    };
+    let payer = |answer: Value| answer["choice"]["credential_id"].clone();
+    fake.account_script
+        .lock()
+        .unwrap()
+        .push_back(Box::new(|| Ok(grant("b", Some("apikey"), false, false))));
+    asks(Ok(refusal("sign_in", "a")));
+    asks(bare());
+    assert_eq!(payer(step(&f, &session, "two").await), "b");
     let search = searches(&fake);
-    assert_eq!(search.len(), 3);
-    assert_eq!(search[0]["other_key"]["limited_keys"], json!(["a"]));
-    assert_eq!(search[1]["other_key"]["limited_keys"], json!(["a", "b"]));
+    assert_eq!(search.len(), 1);
+    let admission = &search[0]["admission_id"];
+    let current = f.runner.admitted_run(&session).unwrap().unwrap();
+    assert!(current.budget_hold.is_none());
+    let owed = f.runner.store.next_budget_release().unwrap().unwrap();
+    assert_eq!(owed.hold_id, first.hold_id);
     assert_eq!(
-        search[2]["other_key"]["limited_keys"],
-        json!(["a", "b", "c"])
+        ended_admissions(&fake).await,
+        [(first.admission_id.clone(), run.clone())]
     );
-    let verdicts = questions(&fake, "budget.verdict");
-    assert_eq!(
-        verdicts
-            .iter()
-            .map(|ask| ask["credential_id"].as_str().unwrap())
-            .collect::<Vec<_>>(),
-        ["a", "b", "c", "a"]
-    );
-    assert!(verdicts[1].get("hold_id").is_none());
-    assert_eq!(verdicts[1]["request_id"], search[0]["admission_id"]);
-    assert_ne!(verdicts[2]["request_id"], search[1]["admission_id"]);
-    assert_eq!(verdicts[1]["card"], "never");
-    assert_ne!(verdicts[3]["card"], "never");
-    assert_ne!(verdicts[0]["request_id"], verdicts[3]["request_id"]);
 
-    let calls = fake.calls.lock().unwrap();
-    let returned = calls
-        .iter()
-        .position(|(_, op, body)| {
-            op == "route.account_release" && body["admission_id"] == search[0]["admission_id"]
+    // The host sends the step again, also after a restart: nothing is asked a second time.
+    assert_eq!(payer(step(&f, &session, "two").await), "b");
+    let f = reopen(f, &fake).await;
+    assert_eq!(payer(step(&f, &session, "two").await), "b");
+    assert_eq!(questions(&fake, "budget.verdict").len(), 2);
+
+    // The next step asks about the new admission, and a limit that the person sets now counts.
+    asks(bare());
+    assert_eq!(payer(step(&f, &session, "three").await), "b");
+    asks(Ok(
+        json!({"decision":"allow","hold_id":"hold-b","hold_expires_at_ms":EXPIRES}),
+    ));
+    assert_eq!(payer(step(&f, &session, "four").await), "b");
+    let asked = questions(&fake, "budget.verdict");
+    for question in &asked[1..] {
+        assert_eq!(question["credential_id"], "b");
+        assert_eq!(&question["request_id"], admission);
+        assert!(question.get("hold_id").is_none());
+    }
+    let current = f.runner.admitted_run(&session).unwrap().unwrap();
+    let hold = current.budget_hold.unwrap();
+    assert_eq!(
+        (hold.hold_id.as_str(), &json!(hold.admission_id)),
+        ("hold-b", admission)
+    );
+    assert_eq!(current.run_id, run);
+    assert!(questions(&fake, "route.account_release").is_empty());
+
+    // That limit is reached, too.
+    fake.account_script
+        .lock()
+        .unwrap()
+        .push_back(Box::new(|| Ok(grant("c", Some("apikey"), false, false))));
+    asks(Ok(refusal("sign_in", "b")));
+    asks(bare());
+    assert_eq!(payer(step(&f, &session, "five").await), "c");
+    let search = searches(&fake);
+    assert_eq!(search.len(), 2);
+    assert_eq!(
+        search[1]["other_key"]["admission_id"],
+        search[0]["admission_id"]
+    );
+    assert_eq!(search[1]["other_key"]["limited_keys"], json!(["b"]));
+}
+
+/// The budget owner answers the step on the new key only after the run was paused for that answer.
+/// The run goes on with this key by itself, whether the answer places a hold or not.
+#[tokio::test(start_paused = true)]
+async fn spending_key_found_before_a_wait_is_used_after_it() {
+    for has_limit in [true, false] {
+        let f = stand_in::fixture();
+        let owner = stand_in::owner();
+        let fake = fake();
+        attach(&f, &fake, true);
+        let (session, run) = start(&f, &owner, false).await;
+        step(&f, &session, "one").await;
+        fake.account_script
+            .lock()
+            .unwrap()
+            .push_back(Box::new(|| Ok(grant("b", Some("apikey"), false, false))));
+        let mut allow = json!({"decision":"allow"});
+        if has_limit {
+            allow["hold_id"] = json!("hold-b");
+            allow["hold_expires_at_ms"] = json!(EXPIRES);
+        }
+        fake.verdict_script.lock().unwrap().extend([
+            Ok(refusal("sign_in", "a")),
+            Err(CallFailure::Unreachable),
+            Ok(allow.clone()),
+        ]);
+        let waits = step(&f, &session, "two").await;
+        assert_eq!(waits["refused"]["routing_code"], spend_wait::UNAVAILABLE);
+        f.clock.fetch_add(10_000, Ordering::SeqCst);
+        f.runner.schedule_spend_reask(&session).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let run = f.runner.admitted_run(&session).unwrap().unwrap();
+                if run.spend_stop().is_none() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
         })
-        .unwrap();
-    let tried_next = calls
-        .iter()
-        .position(|(_, op, body)| op == "route.account_for" && *body == search[1])
-        .unwrap();
-    assert!(returned < tried_next);
+        .await
+        .expect("the answer ends the wait");
+
+        // The host starts the paused step again under a name of its own.
+        f.runner
+            .store
+            .write(&session, |tx| {
+                let mut current = tx.run_state::<RunRecord>(&run)?.unwrap();
+                let restart = current.restart.as_mut().unwrap();
+                restart.go_on_with_held_step();
+                tx.put_run_state(&run, &current)
+            })
+            .unwrap();
+        fake.verdict_script.lock().unwrap().push_back(Ok(allow));
+        let goes_on = step(&f, &session, "two again").await;
+        assert_eq!(goes_on["choice"]["credential_id"], "b", "{goes_on}");
+        assert_eq!(searches(&fake).len(), 1);
+        // An allowed step on a hold isn't asked about again. Without one, each request asks.
+        let asked = questions(&fake, "budget.verdict").len();
+        assert_eq!(asked, if has_limit { 3 } else { 4 });
+        let current = f.runner.admitted_run(&session).unwrap().unwrap();
+        assert_eq!(current.run_id, run);
+        assert_eq!(current.budget_hold.is_some(), has_limit);
+    }
 }
 
 /// Routing leaves out the keys that the question names as used up. If it grants one of them
@@ -1207,62 +1284,74 @@ async fn spending_key_late_old_bill_keeps_the_old_admission() {
 
 #[tokio::test(start_paused = true)]
 async fn spending_key_gateway_answer_names_the_new_choice_and_step_token() {
-    let f = stand_in::fixture_for(host::CLAUDE_CODE);
-    let mut owner = stand_in::owner();
-    owner.identity.harness = host::CLAUDE_CODE.into();
-    let fake = fake();
-    attach(&f, &fake, true);
-    let (session, run) = start(&f, &owner, false).await;
-    let first = f
-        .runner
-        .admit_claude_main(
-            &session,
-            &run,
-            "first",
-            "anthropic",
-            "opus",
-            None,
-            false,
-            std::future::pending(),
-        )
-        .await;
-    assert_eq!(first.credential_id(), Some("a"));
-    let Answer::Forward {
-        step_token: Some(first),
-    } = f
-        .runner
-        .check_claude_spend(&session, &run, "first", Some("a"))
-        .await
-    else {
-        panic!("the first step's hold already covered it");
-    };
-    fake.verdict_script
-        .lock()
-        .unwrap()
-        .push_back(Ok(refusal("sign_in", "a")));
-    fake.account_script
-        .lock()
-        .unwrap()
-        .push_back(Box::new(|| Ok(grant("b", Some("apikey"), true, false))));
-    let second = f
-        .runner
-        .check_claude_spend(&session, &run, "second", Some("a"))
-        .await;
-    let Answer::Switched {
-        step_token: Some(token),
-        selection,
-    } = &second
-    else {
-        panic!("gateway must load the new choice: {second:?}");
-    };
-    assert_eq!(selection.choice.credential_id, "b");
-    assert_ne!(token, &first);
-    let again = f
-        .runner
-        .check_claude_spend(&session, &run, "second", Some("a"))
-        .await;
-    assert_eq!(again, second);
-    assert_eq!(questions(&fake, "budget.verdict").len(), 2);
+    for has_limit in [true, false] {
+        let f = stand_in::fixture_for(host::CLAUDE_CODE);
+        let mut owner = stand_in::owner();
+        owner.identity.harness = host::CLAUDE_CODE.into();
+        let fake = fake();
+        attach(&f, &fake, true);
+        let (session, run) = start(&f, &owner, false).await;
+        let first = f
+            .runner
+            .admit_claude_main(
+                &session,
+                &run,
+                "first",
+                "anthropic",
+                "opus",
+                None,
+                false,
+                std::future::pending(),
+            )
+            .await;
+        assert_eq!(first.credential_id(), Some("a"));
+        let Answer::Forward {
+            step_token: Some(first),
+        } = f
+            .runner
+            .check_claude_spend(&session, &run, "first", Some("a"))
+            .await
+        else {
+            panic!("the first step's hold already covered it");
+        };
+        fake.verdict_script
+            .lock()
+            .unwrap()
+            .push_back(Ok(refusal("sign_in", "a")));
+        fake.account_script
+            .lock()
+            .unwrap()
+            .push_back(Box::new(move || {
+                Ok(grant("b", Some("apikey"), has_limit, false))
+            }));
+        if !has_limit {
+            fake.verdict_script
+                .lock()
+                .unwrap()
+                .push_back(Ok(json!({"decision":"allow"})));
+        }
+        let second = f
+            .runner
+            .check_claude_spend(&session, &run, "second", Some("a"))
+            .await;
+        let Answer::Switched {
+            step_token: token,
+            selection,
+        } = &second
+        else {
+            panic!("gateway must load the new choice: {second:?}");
+        };
+        assert_eq!(selection.choice.credential_id, "b");
+        // The token leads the step's bill to its hold.
+        assert_eq!(token.is_some(), has_limit);
+        assert_ne!(token.as_ref(), Some(&first));
+        let again = f
+            .runner
+            .check_claude_spend(&session, &run, "second", Some("a"))
+            .await;
+        assert_eq!(again, second);
+        assert_eq!(questions(&fake, "budget.verdict").len(), 2);
+    }
 }
 
 #[tokio::test(start_paused = true)]

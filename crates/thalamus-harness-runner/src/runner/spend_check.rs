@@ -617,6 +617,11 @@ impl Runner {
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let mut revision = revision;
         if let Some(credential_id) = credential_id {
+            let switched =
+                self.repeated_unheld_switch(session, run_id, revision, credential_id, &step)?;
+            if switched.is_some() {
+                return Ok(switched);
+            }
             let found = self
                 .find_limit(
                     session,
@@ -706,12 +711,26 @@ impl Runner {
                 .read()
                 .unwrap_or_else(|p| p.into_inner())
                 .clone();
+            let revision = run.spend_revision();
+            let choice = self.repeated_unheld_switch(
+                session,
+                run_id,
+                revision,
+                credential_id,
+                messages_digest,
+            )?;
+            if choice.is_some() {
+                return Ok(Checked {
+                    step_token: None,
+                    choice,
+                });
+            }
             let deadline = Instant::now() + VERDICT_WAIT;
             let found = self
                 .find_limit(
                     session,
                     run_id,
-                    run.spend_revision(),
+                    revision,
                     credential_id,
                     messages_digest,
                     None,
