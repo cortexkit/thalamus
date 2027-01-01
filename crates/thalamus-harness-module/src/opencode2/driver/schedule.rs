@@ -14,7 +14,7 @@
 //! found the runner too busy to take its messages is only retried: that says nothing
 //! about the messages, so it never makes the session stuck.
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 use tokio::time::{Duration, Instant};
@@ -160,6 +160,9 @@ pub(super) struct Schedule {
     wake: Notify,
     /// A change the server announced that no pass has started to read yet.
     changed: AtomicBool,
+    /// How many changes the server announced, and how many of them a pass has read.
+    announced: AtomicU64,
+    read: tokio::sync::watch::Sender<u64>,
     /// Keep the worker holder through debounce and backoff, not just the read.
     pending: Mutex<Option<super::super::idle::Activity>>,
     /// Until when the session's execution has just ended (see [`SETTLE`]).
@@ -178,9 +181,23 @@ impl Schedule {
         if activity.is_some() {
             *self.pending.lock().unwrap() = activity;
         }
+        self.announced.fetch_add(1, Ordering::SeqCst);
         self.changed.store(true, Ordering::SeqCst);
         self.wake.notify_one();
         !self.started.swap(true, Ordering::SeqCst)
+    }
+
+    /// How many changes the server has announced so far.
+    pub(super) fn announced(&self) -> u64 {
+        self.announced.load(Ordering::SeqCst)
+    }
+
+    /// Wait until a pass has read the first `changes` changes, for at most `longest`. Answers
+    /// whether one has.
+    pub(super) async fn read_up_to(&self, changes: u64, longest: Duration) -> bool {
+        let mut read = self.read.subscribe();
+        let met = async { read.wait_for(|read| *read >= changes).await.is_ok() };
+        tokio::time::timeout(longest, met).await == Ok(true)
     }
 
     /// The session's execution ended at `now`.
@@ -261,9 +278,13 @@ where
                 working = pending.take();
             }
         }
+        let announced = schedule.announced();
         let Some(outcome) = pass().await else {
             return;
         };
+        if outcome.is_ok() {
+            schedule.read.send_replace(announced);
+        }
         let now = Instant::now();
         recheck = match outcome {
             Ok(Activity::Idle) | Err(Failure::Parked { .. }) => {
@@ -525,6 +546,33 @@ mod tests {
             "{settled} then {}",
             busy.passes()
         );
+    }
+
+    /// A reply's start waits for the pass that reads what was announced before it, and not
+    /// longer than it is told to: a pass that fails reads nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_ends_with_the_pass_that_read_the_change() {
+        let waits = Duration::from_secs(3);
+        let script = Script::start(vec![
+            Ok(Activity::Busy),
+            Err(Failure::Read("connection reset".into())),
+            Ok(Activity::Busy),
+        ]);
+        let schedule = &script.schedule;
+        let started = Instant::now();
+        assert!(schedule.read_up_to(schedule.announced(), waits).await);
+        assert!(started.elapsed() <= DEBOUNCE * 2);
+        // What is read already needs no wait.
+        assert!(schedule.read_up_to(1, Duration::ZERO).await);
+
+        schedule.changed(None);
+        let started = Instant::now();
+        assert!(schedule.read_up_to(2, waits).await);
+        assert!(
+            started.elapsed() >= BACKOFF_FIRST,
+            "the failed pass counted"
+        );
+        assert!(!schedule.read_up_to(3, waits).await);
     }
 
     /// A burst of events starts one pass, and an event during a pass one more.

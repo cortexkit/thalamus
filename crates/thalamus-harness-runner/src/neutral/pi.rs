@@ -435,9 +435,31 @@ fn usage(message: &Value) -> Option<StepUsage> {
     }
     let known = |n: u64| Some(n).filter(|&n| n > 0);
     let mut usage = StepUsage::new();
-    usage.prompt_tokens = known(input + cache_read + cache_write);
+    let sent = input + cache_read + cache_write;
+    usage.prompt_tokens = known(sent);
     usage.cache_read_tokens = known(cache_read);
     usage.cache_write_tokens = known(cache_write);
+    // A provider that runs the tool loop itself reports one reply with the counts of all its
+    // requests added up. The size of the conversation, reply included, then stands beside them.
+    // Some providers work that number out from a configured limit, so it counts only when it
+    // came from the server. The reply is taken off, because readers add `output_tokens`, unless
+    // that leaves less than half: `output` is added up, too, and holds thinking that the
+    // conversation doesn't keep.
+    let from_server = match &counts["contextTokensSource"] {
+        Value::Null => message["api"] == "antigravity-acp",
+        source => source == "server",
+    };
+    let request = known(read("contextTokens"))
+        .filter(|_| from_server)
+        .map(|whole| match whole.saturating_sub(output) {
+            request if request >= whole / 2 => request,
+            _ => whole,
+        });
+    if request.is_some_and(|request| request < sent) {
+        usage.prompt_tokens = request;
+        usage.cache_read_tokens = None;
+        usage.cache_write_tokens = None;
+    }
     usage.output_tokens = known(output);
     usage.reasoning_tokens = known(read("reasoning"));
     Some(usage)
