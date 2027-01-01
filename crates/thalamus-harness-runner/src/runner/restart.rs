@@ -501,6 +501,7 @@ impl Runner {
             indeterminate_calls(tx, run, now, self.shutdown_tools.fenced())?;
         let looped = restart.too_many_cuts();
         let has_unknown = !restart.indeterminate_tool_calls.is_empty();
+        eprintln!("ZZ seal {reason} unknown={:?} looped={looped}", restart.indeterminate_tool_calls);
         run.restart = Some(restart);
         if has_unknown {
             end(tx, run, now, "interrupted", Some(reason))

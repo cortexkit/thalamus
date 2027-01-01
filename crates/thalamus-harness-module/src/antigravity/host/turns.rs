@@ -634,6 +634,7 @@ impl AntigravityHost {
             && error.is_none()
             && !turn.live.stopping.load(Ordering::Acquire)
             && !turn.live.gate.submitted();
+        eprintln!("ZZ turn over ending={ending:?} error={error:?} cut={cut} stopping={} submitted={}", turn.live.stopping.load(Ordering::Acquire), turn.live.gate.submitted());
         turn.cut.store(cut, Ordering::Release);
         // A module that stops has already handed the run to the runner as cut.
         let sealed = self.runner().is_some_and(|runner| {
