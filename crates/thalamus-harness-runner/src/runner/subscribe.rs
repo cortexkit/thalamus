@@ -9,6 +9,7 @@ use cortexkit_role_llm_runner::subscribe::{kinds, SubscribeFrom};
 use std::collections::HashMap;
 
 pub(super) mod call_times;
+mod in_flight;
 #[cfg(test)]
 mod lanes_tests;
 mod ordered;
@@ -392,16 +393,16 @@ impl Runner {
         // Register before reading the position so an intervening commit still wakes us.
         let changes = self.store.changes(&session_ref);
         // Read before the head, so the head is at or past every control of the step.
-        let flight = if matches!(from, SubscribeFrom::Live) {
-            self.store.snapshot(&session_ref, flight)?
-        } else {
-            None
-        };
-        let step = flight.as_ref().map(|(start, _)| *start);
+        let flight = self.store.snapshot(&session_ref, flight)?;
         let stored_snapshot = match flight.as_ref().filter(|_| block_order) {
             Some((_, mid)) => self.stored_block_snapshot(&session_ref, mid)?,
             None => Vec::new(),
         };
+        let stored_words = match flight.as_ref().filter(|_| words && !block_order) {
+            Some((_, mid)) => self.stored_words(&session_ref, mid)?,
+            None => Vec::new(),
+        };
+        let in_flight = flight.is_some();
         let pending_attach = if block_order {
             self.store.snapshot(&session_ref, |tx| {
                 let mut stored = std::collections::BTreeSet::new();
@@ -423,8 +424,8 @@ impl Runner {
             // controls, up to the head (runner contract §7, attach replay): a reader that
             // opens a session mid-step learns of the reply being written and of the calls
             // already running, which no later event repeats until each call finishes.
-            (SubscribeFrom::Live, _) => match step {
-                Some((wal_seq, sub_index)) => Some(just_before(&Cursor {
+            (SubscribeFrom::Live, _) => match flight {
+                Some(((wal_seq, sub_index), _)) => Some(just_before(&Cursor {
                     epoch: self.store.epoch(),
                     wal_seq,
                     sub_index,
@@ -482,9 +483,11 @@ impl Runner {
         };
         // The step in flight as it stands follows its replayed controls, opened by a
         // reset even when it has no live words yet (a reply whose calls are running, say).
-        if words && step.is_some() && attach.is_empty() {
+        if words && in_flight && attach.is_empty() {
             attach.push(json!({"type":"display_reset"}));
         }
+        // Words of the next reply can be there already. They follow the stored one's.
+        attach.splice(attach.len().min(1)..attach.len().min(1), stored_words);
         // Later than the end of any run that the replayed controls hold.
         let attach_order = state.next_order();
         let attach_through = last.clone().filter(|_| block_order && !attach.is_empty());
@@ -1136,14 +1139,17 @@ impl Runner {
             displays.extend(
                 std::mem::take(&mut subscription.attach)
                     .into_iter()
-                    .filter(|event| {
-                        subscription.block_order || event["mid"].as_str().is_none_or(active)
-                    })
-                    .map(|event| {
-                        (
-                            subscription.attach_order,
-                            json!({"kind":"display","event":event}),
-                        )
+                    .filter_map(|mut event| {
+                        let stored = in_flight::was_stored(&mut event);
+                        let shown = stored
+                            || subscription.block_order
+                            || event["mid"].as_str().is_none_or(active);
+                        shown.then(|| {
+                            (
+                                subscription.attach_order,
+                                json!({"kind":"display","event":event}),
+                            )
+                        })
                     }),
             );
             while let Some(words) = &mut subscription.display {

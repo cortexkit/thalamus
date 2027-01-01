@@ -80,6 +80,29 @@ pub(super) async fn ask_to_end(module: &Module, binding: &Binding) {
     .unwrap_or_else(|_| panic!("the agent didn't end: {agent:?}"));
 }
 
+/// Wait until the agent's file has the result of a tool call. A run ends with a cut that comes
+/// before that.
+async fn result_stored(module: &Module, binding: &Binding) {
+    let session = session_of(module, binding);
+    let stored = async {
+        loop {
+            let rows = session.journal.newest(4).unwrap();
+            let mut parts = rows.iter().filter_map(|(_, row)| row["parts"].as_array());
+            if parts.any(|parts| {
+                parts
+                    .iter()
+                    .any(|part| part["functionResponse"].is_object())
+            }) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), stored)
+        .await
+        .expect("the agent never stored the result");
+}
+
 /// One life of the module, on a runtime of its own so that it can end without a word.
 pub(super) struct Life {
     pub module: Module,
@@ -561,6 +584,7 @@ async fn real_antigravity_a_waiting_steer_joins_the_resumed_run() {
         steer(&life.module, &binding, "steer", FIRST).await;
         tools.add_permits(1);
         reached(&gate).await;
+        result_stored(&life.module, &binding).await;
         let life = if matches!(how, How::Agent | How::Asked) {
             let life = life.cut(&rig, &binding, how, None).await;
             *life.module.host.steer_gate.lock().unwrap() = None;
