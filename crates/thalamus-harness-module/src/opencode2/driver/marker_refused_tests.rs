@@ -52,10 +52,11 @@ async fn a_refused_marker_read_with_the_final_reply_does_not_fail_the_turn() {
     );
 
     let host = f.host.clone();
+    let hosted = driver.native.clone();
     let server = super::super::prompt_tests::server_replying(12, false, false, move |request| {
         // The server still lists the session as active: its drain hasn't settled yet.
         if request.starts_with("GET /api/session/active ") {
-            return (200, json!({"data": {"ses_test_driver": {}}}));
+            return (200, json!({"data": {(hosted.as_str()): {}}}));
         }
         if request.contains("/message?") {
             return (

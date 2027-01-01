@@ -5,6 +5,7 @@ use crate::runner::{plan::HeadPlanSource, plan_notes::RunStart, ModelRequest, Ru
 use hyper::StatusCode;
 use rand::RngCore;
 use std::path::Path;
+use thalamus_harness_runner::on_heap;
 
 pub(crate) mod intake;
 mod model_offers;
@@ -849,7 +850,7 @@ impl Endpoint {
                         .pi_fork_routing(reference, fork_session, &value)
                         .await);
                 }
-                return self.runner.try_route_account_reply(reference, &value).await;
+                return on_heap(|| self.runner.try_route_account_reply(reference, &value)).await;
             }
             shim_v4::PI_FORK_TAKE => return Ok(self.runner.pi_fork_take(reference, &value).await),
             shim_v4::PI_FORK_ANSWER => return Ok(self.runner.pi_fork_answer(reference, &value)),
@@ -877,26 +878,30 @@ impl Endpoint {
                 let form = self
                     .runner
                     .reported_plan_note_form(reference, value["model"].as_str());
-                let mut discover = self
-                    .runner
-                    .run_start_reconcile(reference, route.as_deref(), form, RunStart::Host)
-                    .await
-                    .map_err(|_| "shim_unavailable")?;
-                match self.runner.predicted_first(reference).await {
+                let route = route.as_deref();
+                let mut discover = on_heap(|| {
+                    let start = RunStart::Host;
+                    self.runner
+                        .run_start_reconcile(reference, route, form, start)
+                })
+                .await
+                .map_err(|_| "shim_unavailable")?;
+                match on_heap(|| self.runner.predicted_first(reference)).await {
                     Ok(first) => {
-                        discover |= self
-                            .runner
-                            .reconcile_on_first_change(reference, &first, RunStart::Host, false)
-                            .await
-                            .map_err(|_| "shim_unavailable")?;
+                        discover |= on_heap(|| {
+                            let start = RunStart::Host;
+                            self.runner
+                                .reconcile_on_first_change(reference, &first, start, false)
+                        })
+                        .await
+                        .map_err(|_| "shim_unavailable")?;
                         // Kept for the next run even when no model request asks the module
                         // first (a session that needn't): a request that does replaces it
                         // with what it actually rendered. Not while the run owes a plan
                         // note: keeping a request for the run ends its owing, and the note
                         // goes out with the run's first request, which asks for it.
                         if !self.runner.owes_plan_note(reference, form) {
-                            self.runner
-                                .record_request_first(reference, first)
+                            on_heap(|| self.runner.record_request_first(reference, first))
                                 .await
                                 .map_err(|_| "shim_unavailable")?;
                         }
@@ -908,8 +913,7 @@ impl Endpoint {
                     }
                 }
                 let offered = if discover {
-                    self.runner
-                        .discover_run_start_surface(reference)
+                    on_heap(|| self.runner.discover_run_start_surface(reference))
                         .await
                         .map_err(|_| "shim_unavailable")?
                 } else {
@@ -917,7 +921,7 @@ impl Endpoint {
                 };
                 let mut surface = match offered {
                     Some(surface) => Ok(surface),
-                    None => self.runner.run_start_surface(reference).await,
+                    None => on_heap(|| self.runner.run_start_surface(reference)).await,
                 }
                 .map_err(|_| "shim_unavailable")
                 .and_then(|mut surface| {
@@ -970,7 +974,7 @@ impl Endpoint {
                 return Ok(surface);
             }
             shim_v4::PI_SURFACE_CONFIRM => {
-                return self.confirm_surface(reference, session, &value).await
+                return on_heap(|| self.confirm_surface(reference, session, &value)).await
             }
             shim_v4::PI_SURFACE_DIVERGED => {
                 self.runner
@@ -1000,9 +1004,8 @@ impl Endpoint {
                     .ok_or("session_missing")?;
                 if path == shim_v4::PI_TOOLS_EXECUTE {
                     if record.launch.private_host_paths.is_some() {
-                        if let Some(answer) =
-                            self.gate_submit_execute(reference, session, &value).await?
-                        {
+                        let gate = on_heap(|| self.gate_submit_execute(reference, session, &value));
+                        if let Some(answer) = gate.await? {
                             return Ok(answer);
                         }
                     }
@@ -1014,7 +1017,7 @@ impl Endpoint {
                             super::structured::key(session, &value).ok_or("unmatched_call_key")?;
                         // Pi writes the response before calling tools, so the gate
                         // counts the reply that actually made this call.
-                        self.take_in(reference, false).await?;
+                        on_heap(|| self.take_in(reference, false)).await?;
                         if self.runner.pi_tool_at_step_limit(reference, mid, max)? {
                             return Ok(tool_refused_at_step_limit());
                         }
@@ -1022,21 +1025,17 @@ impl Endpoint {
                     self.read_later(reference);
                 }
                 let host: Arc<dyn crate::runner::host::Host> = self.host.clone();
-                let mut answer = self
-                    .tools
-                    .call_after_structured_gate(
-                        crate::native_tools::NoticeTarget::Host(host, record.key),
-                        reference,
-                        session,
-                        match path {
-                            shim_v4::PI_TOOLS_EXECUTE => crate::head_tools::ToolOp::Execute,
-                            shim_v4::PI_TOOLS_WAIT => crate::head_tools::ToolOp::Wait,
-                            _ => crate::head_tools::ToolOp::Cancel,
-                        },
-                        &value,
-                        None,
-                    )
-                    .await?;
+                let op = match path {
+                    shim_v4::PI_TOOLS_EXECUTE => crate::head_tools::ToolOp::Execute,
+                    shim_v4::PI_TOOLS_WAIT => crate::head_tools::ToolOp::Wait,
+                    _ => crate::head_tools::ToolOp::Cancel,
+                };
+                let target = crate::native_tools::NoticeTarget::Host(host, record.key);
+                let mut answer = on_heap(|| {
+                    self.tools
+                        .call_after_structured_gate(target, reference, session, op, &value, None)
+                })
+                .await?;
                 // A call that has settled is followed by a model request: its answer says
                 // when that request has something to ask the module for, as OpenCode 2's
                 // does (`runner::step_asks`). `fresh`: this module instance has answered no
@@ -1123,7 +1122,7 @@ impl Endpoint {
             }
             shim_v4::PI_STEP_FAILED => {
                 let message = value["error"].as_str().ok_or("invalid_request")?;
-                return Box::pin(self.failed_model_step(reference, message)).await;
+                return on_heap(|| self.failed_model_step(reference, message)).await;
             }
             // The extension couldn't render the session's compaction view: answered at
             // once with whether to plan the step again. The report applies to the session
@@ -1181,7 +1180,7 @@ impl Endpoint {
             shim_v4::PI_MARKER => {
                 // The marker's cut is checked against the entries the runner holds, so
                 // what Pi wrote this turn is taken in first.
-                self.take_in(reference, false).await?;
+                on_heap(|| self.take_in(reference, false)).await?;
                 return Ok(self
                     .runner
                     .compaction_marker(reference)
@@ -1204,14 +1203,14 @@ impl Endpoint {
             // stored entry can start or end a run too: a prompt's entry starts its run, a
             // final answer's entry ends it.
             shim_v4::PI_WROTE => {
-                self.take_in(reference, false).await?;
+                on_heap(|| self.take_in(reference, false)).await?;
                 return Ok(json!({}));
             }
             shim_v4::EVENTS => {
-                self.before_words(reference, &value).await;
-                return self.transport.request(reference, path, value).await;
+                on_heap(|| self.before_words(reference, &value)).await;
+                return on_heap(|| self.transport.request(reference, path, value)).await;
             }
-            _ => return self.transport.request(reference, path, value).await,
+            _ => return on_heap(|| self.transport.request(reference, path, value)).await,
         }
         let record = self
             .runner
@@ -1227,7 +1226,7 @@ impl Endpoint {
             .map_err(|_| "not_admitted")?;
         loop {
             tokio::select! {
-                result = self.transport.request(reference, path, value.clone()) => return result,
+                result = on_heap(|| self.transport.request(reference, path, value.clone())) => return result,
                 changed = changes.changed() => { changed.map_err(|_| "not_admitted")?; }
             }
         }
@@ -1273,18 +1272,18 @@ impl Endpoint {
         // While an adopted Pi's handoffs are still being settled the request waits instead
         // (`503 recovering`), as every other request of that Pi does.
         let request_id = value["request_id"].as_str();
-        match self.take_in_for(reference, false, request_id).await {
+        match on_heap(|| self.take_in_for(reference, false, request_id)).await {
             Ok(()) => {}
             Err(crate::pi_head::RECOVERING) => return Err(crate::pi_head::RECOVERING),
             Err(reason) => return Ok(json!({"refused": reason})),
         }
         phases.mark("bring_in");
         if value.get("ask").is_some() {
-            return Ok(self.runner.answer_media_step_wire(reference, value).await);
+            return Ok(on_heap(|| self.runner.answer_media_step_wire(reference, value)).await);
         }
         // Before anything is planned for the request: with another model come its limits,
         // its cache and what it can read of the history.
-        let trial = match Box::pin(self.model_of_request(reference, value)).await? {
+        let trial = match on_heap(|| self.model_of_request(reference, value)).await? {
             ModelRequest::Superseded => return Ok(json!({"superseded": true})),
             request => request == ModelRequest::Provisional,
         };
@@ -1338,7 +1337,7 @@ impl Endpoint {
         }
         {
             // A refused continuation did not send a request or any of its steers.
-            match self.take_in_for(reference, true, request_id).await {
+            match on_heap(|| self.take_in_for(reference, true, request_id)).await {
                 Ok(()) => {}
                 Err(crate::pi_head::RECOVERING) => return Err(crate::pi_head::RECOVERING),
                 Err(reason) => return Ok(json!({"refused": reason})),
@@ -1382,7 +1381,7 @@ impl Endpoint {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(reference.to_owned());
-        let planned = self.compaction_step(reference, value).await;
+        let planned = on_heap(|| self.compaction_step(reference, value)).await;
         let waits = self.runner.take_step_waits(reference);
         let set_up = waits.setup_ms.is_some();
         phases.provider(waits);
