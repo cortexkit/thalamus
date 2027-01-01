@@ -520,8 +520,8 @@ Before reverting to a build without `thalamus_import_deletion`, leave the curren
 running until re-imports and releases of never-started imports finish, then retry the
 check. Completed imports do not prevent rollback.
 
-A same-computer harness switch is a separate cut, created by `harness_move.translate`,
-not an `agent-data/v1` computer move. Abort an unconsumed translation with
+A same-computer harness switch starts by freezing the source and sealing its closed
+messages. It is not an `agent-data/v1` computer move. Abort an unfinished switch with
 `harness_move.abort`; do not prepare or abort it through `agent-data`. Scoped
 `harness.host_start` commits the switch. Abort an unconsumed move to Pi before rolling back to
 a build that can't move chats there: such a build doesn't find the move's record. After that, finish destination adoption and
@@ -536,8 +536,8 @@ the Subconscious prompt. The prompt names the operation and its target. A
 decline or unavailable prompt leaves that request undone. `restore-agents`
 first asks about previewing the restore and, if there is data to rebuild, asks
 again before writing. `retention-apply` asks separately for each batch. At Open
-the daemon can approve translation and `scenario.copy` without prompting; at
-Balanced and Locked they still prompt. At Locked the daemon refuses restore,
+the daemon can approve `scenario.copy` without prompting; at
+Balanced and Locked it still prompts. At Locked the daemon refuses restore,
 retention apply, terminal abort and destination reset without prompting. The
 session-bound module routes for a chat's move do not need terminal confirmation.
 

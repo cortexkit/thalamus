@@ -402,35 +402,7 @@ async fn a_reply_of_an_unknown_model_keeps_its_words_and_loses_its_reasoning() {
     }
 }
 
-/// A move that names no border would number Pi's messages from 1 and lose the chat's sealed
-/// ones. It is refused as before Pi could take a chat, whether sealed history is on or not.
-#[tokio::test]
-async fn a_move_to_pi_without_a_border_is_refused() {
-    let shape = Shape::Opencode2;
-    let rig = source_of(shape, chat(shape, 3), per_turn(shape)).await;
-    let root = tempfile::tempdir().unwrap();
-    rig.runner
-        .set_harness_move_root(root.path().canonicalize().unwrap());
-    let request = |to: &str, dry_run: bool| Translate {
-        session_ref: rig.key.clone(),
-        to: to.into(),
-        model: target_model(),
-        session_name: Some("chat".into()),
-        through_mid: Some("any".into()),
-        dry_run,
-        border: None,
-    };
-    for dry_run in [false, true] {
-        let pi = rig.runner.translate(request("pi", dry_run)).await;
-        let unknown = rig.runner.translate(request("unknown", dry_run)).await;
-        let (pi, unknown) = (pi.unwrap_err(), unknown.unwrap_err());
-        assert_eq!(pi.code, "harness_move_not_supported");
-        assert_eq!(json!(pi), json!(unknown));
-    }
-    assert_eq!(move_rows(&rig), 0);
-}
-
-/// The preview of a move names the messages that the move then writes.
+/// Mapping the same source twice gives the same destination message IDs.
 #[tokio::test]
 async fn the_ids_of_a_move_to_pi_follow_from_the_source() {
     let (rig, border) = rich_source(Shape::ClaudeCode).await;

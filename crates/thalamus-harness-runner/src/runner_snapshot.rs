@@ -137,7 +137,7 @@ pub(crate) fn snapshot_with_parts(
 ) -> Result<Vec<u8>, Error> {
     let raw =
         session::read(tx, session_ref)?.ok_or_else(|| refuse("session_not_found", session_ref))?;
-    let record = session::portable(&raw);
+    let record = session::traveling(&raw);
     session::check_identity(session_ref, &record)?;
     let host = record["session"].as_str().unwrap_or_default().to_owned();
     validate::idle(tx, session_ref, &raw)?;

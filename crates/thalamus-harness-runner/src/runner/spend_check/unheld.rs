@@ -2,8 +2,16 @@
 //!
 //! No hold doesn't mean that no limit applies. The person may have set the first one while the
 //! run was already at work, or the budget owner didn't answer in time when routing asked it. So
-//! each main step asks the owner again, without an amount, until it answers with a hold. The
-//! run's steps are checked on that hold from then on.
+//! each main step asks the owner again, until it answers with a hold. The run's steps are checked
+//! on that hold from then on.
+//!
+//! What the step will cost isn't known here, and the question leaves it out. An owner that takes
+//! only amounts is asked about zero: it gives its hold, too, but it lets this step pass at a limit
+//! that is already reached.
+//!
+//! When the key's own limit is reached, another key may have room. The search for one starts from
+//! the hold of the present key, so the run gets a hold for zero first. The step is then checked
+//! on it, and that check looks for the other key before anybody is asked.
 
 use super::*;
 use crate::routing::PlacedHold;
@@ -42,10 +50,21 @@ impl Runner {
         }) else {
             return Ok(None);
         };
-        let mut question =
-            VerdictRequest::new(&admission_id, Kind::Model, 0).with_credential_id(credential_id);
-        (question.agent_id, question.project_id) = run.spending_attribution();
-        let question = Question::Priced(question);
+        let (agent, project) = run.spending_attribution();
+        let for_zero = {
+            let mut question = VerdictRequest::new(&admission_id, Kind::Model, 0)
+                .with_credential_id(credential_id);
+            (question.agent_id, question.project_id) = (agent.clone(), project.clone());
+            Question::Priced(question)
+        };
+        let question = if relay.takes_unpriced(deadline).await {
+            let mut question = UnpricedVerdictRequest::new(&admission_id, Kind::Model)
+                .with_credential_id(credential_id);
+            (question.agent_id, question.project_id) = (agent, project);
+            Question::Unpriced(question)
+        } else {
+            for_zero.clone()
+        };
         if run
             .restart
             .as_ref()
@@ -54,16 +73,49 @@ impl Runner {
         {
             return Ok(None);
         }
-        let answer = relay
-            .budget_verdict(
-                run.scope.as_ref(),
-                (session, run_id),
-                &question,
-                None,
-                reminder || run.refuses_limit || run.provisional_model_step().is_some(),
-                deadline,
-            )
-            .await;
+        let quiet = reminder || run.refuses_limit || run.provisional_model_step().is_some();
+        let ask = async |question: &Question, quiet: bool| {
+            relay
+                .budget_verdict(
+                    run.scope.as_ref(),
+                    (session, run_id),
+                    question,
+                    None,
+                    quiet,
+                    deadline,
+                )
+                .await
+        };
+        // Nobody is asked before another key was looked for.
+        let looks = question.is_unpriced()
+            && self.looks_for_another_key(&run, reminder)
+            && relay.can_switch_key(session, run_id, &admission_id, credential_id);
+        let mut answer = ask(&question, quiet || looks).await;
+        let mut step_checked = true;
+        if let (true, BudgetAnswer::Verdict(refused @ Verdict::Refuse { .. }, _)) = (looks, &answer)
+        {
+            let held = if refused.is_own_key_limit(credential_id) {
+                Some(ask(&for_zero, true).await).filter(|held| {
+                    matches!(
+                        held,
+                        BudgetAnswer::Verdict(
+                            Verdict::Allow {
+                                hold_id: Some(_),
+                                ..
+                            },
+                            _
+                        )
+                    )
+                })
+            } else {
+                None
+            };
+            if let Some(held) = held {
+                (answer, step_checked) = (held, false);
+            } else if !quiet {
+                answer = ask(&question, false).await;
+            }
+        }
         let unsettled = match &answer {
             BudgetAnswer::Unsettled { retry_pause } => {
                 Some(spend_wait::Unsettled::owner(*retry_pause))
@@ -83,9 +135,10 @@ impl Runner {
                     expires_at_ms: hold_expires_at_ms.unwrap_or_else(unknown_hold_end),
                     admission_id,
                     owner: Some(owner),
+                    first_step: None,
                 };
                 return self
-                    .take_hold(session, &run, revision, &hold, credential_id)
+                    .take_hold(session, &run, revision, &hold, credential_id, step_checked)
                     .map(Some);
             }
             BudgetAnswer::Verdict(Verdict::Refuse { limit, .. }, _) => {
@@ -175,8 +228,7 @@ impl Runner {
             .map_err(check_store_error)?
     }
 
-    /// Put the run on `hold`, which the owner placed for no amount: the step in hand is already
-    /// checked on it like a later one.
+    /// Put the run on `hold`. With `step_checked`, the owner placed it for the step in hand.
     fn take_hold(
         &self,
         session: &str,
@@ -184,6 +236,7 @@ impl Runner {
         revision: u64,
         hold: &PlacedHold,
         credential_id: &str,
+        step_checked: bool,
     ) -> Result<u64, Stop> {
         self.store
             .write(session, |tx| {
@@ -216,12 +269,12 @@ impl Runner {
                     Some(hold),
                     credential_id,
                 )?;
-                // The owner has just allowed this step for no amount. It is asked about again only
-                // when its price is known: without one, the second answer would say nothing new.
+                // A step that the owner has just allowed is asked about again only when its price
+                // is known: without one, the second answer would say nothing new.
                 let checks = run.spend_checks.get_or_insert_with(Checks::default);
                 checks.hold_start = Some(HoldStart {
                     hold_id: hold.hold_id.clone(),
-                    ordinal: checks.ordinal.saturating_add(1),
+                    ordinal: checks.ordinal.saturating_add(u64::from(step_checked)),
                 });
                 let revision = checks.revision;
                 tx.put_run_state(&run.run_id, &run)?;

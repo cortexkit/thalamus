@@ -9,7 +9,12 @@
 //! can be committed, [`compare`] maps the staged messages once more, from the bytes the
 //! destination will read, and holds them against the list.
 
-use super::{beside, mapping::Source, spool::Spool, unavailable, Refusal, CLAUDE_CODE};
+use super::{
+    beside,
+    mapping::{CallIds, Source},
+    spool::Spool,
+    unavailable, Refusal, CLAUDE_CODE,
+};
 use crate::neutral::reply_text::Cleaning;
 use crate::neutral::{self, mapping::map_numbered_rows, Known};
 use crate::runner::closed::Bodies;
@@ -148,7 +153,11 @@ struct OriginPart {
 enum Kind {
     Text,
     Reasoning,
-    Tool { call: String, finished: bool },
+    Tool {
+        call: String,
+        renamed: Option<String>,
+        finished: bool,
+    },
     Other,
 }
 
@@ -161,6 +170,7 @@ fn words(text: &str) -> Option<String> {
 
 impl Origin {
     fn new(ordinal: u64, entry: &Entry) -> Self {
+        let mut ids = CallIds::default();
         let parts = entry
             .parts
             .iter()
@@ -176,10 +186,13 @@ impl Origin {
                         (Kind::Reasoning, text.as_deref().and_then(words), Vec::new())
                     }
                     PartBody::Tool(tool) => (
-                        Kind::Tool {
-                            call: tool.call_id.clone(),
-                            finished: finished(&tool.status),
-                        },
+                        origin_call(
+                            &mut ids,
+                            &entry.mid,
+                            &part.id,
+                            &tool.call_id,
+                            finished(&tool.status),
+                        ),
                         // A failed call stored without an error reads as `null`.
                         tool.output
                             .as_deref()
@@ -212,6 +225,7 @@ impl Origin {
     /// it out. Reasoning that stood only beside the message isn't: the source's
     /// `session.entries` has no such part, and only apps may learn of it.
     fn packaged(entry: &package::Entry) -> Self {
+        let mut ids = CallIds::default();
         let parts = entry
             .parts
             .iter()
@@ -228,10 +242,13 @@ impl Origin {
                         reasoning.omitted,
                     ),
                     package::Part::Tool(tool) => (
-                        Kind::Tool {
-                            call: tool.call_id.clone(),
-                            finished: tool.status != package::ToolStatus::Running,
-                        },
+                        origin_call(
+                            &mut ids,
+                            &entry.source_mid,
+                            part.id(),
+                            &tool.call_id,
+                            tool.status != package::ToolStatus::Running,
+                        ),
                         packaged_output(tool).and_then(words),
                         tool.attachments
                             .iter()
@@ -263,6 +280,24 @@ impl Origin {
 
     fn listed(&self, parts: Vec<SourcePart>) -> SourceEntry {
         SourceEntry::new(EntryRef::new(self.ordinal, self.mid.clone()), parts)
+    }
+}
+
+fn origin_call<'a>(
+    ids: &mut CallIds<'a>,
+    mid: &str,
+    part: &str,
+    call: &'a str,
+    finished: bool,
+) -> Kind {
+    let renamed = match ids.id(mid, part, call) {
+        std::borrow::Cow::Owned(id) => Some(id),
+        std::borrow::Cow::Borrowed(_) => None,
+    };
+    Kind::Tool {
+        call: call.to_owned(),
+        renamed,
+        finished,
     }
 }
 
@@ -310,11 +345,15 @@ impl Mapper {
             return Ok(Vec::new());
         }
         let bodies: Vec<&Value> = rows.iter().map(|(_, row)| &**row).collect();
-        let mut entries: HashMap<String, Entry> =
-            map_rows(self.harness, &bodies, &Known::default(), 1)?
-                .into_iter()
-                .map(|entry| (entry.mid.clone(), entry))
-                .collect();
+        // The rows have the text that the source serves: what it has of section signs stays.
+        let served = Known {
+            signs_after: Some(0),
+            ..Known::default()
+        };
+        let mut entries: HashMap<String, Entry> = map_rows(self.harness, &bodies, &served, 1)?
+            .into_iter()
+            .map(|entry| (entry.mid.clone(), entry))
+            .collect();
         Ok(rows
             .iter()
             .map(|(ordinal, row)| {
@@ -374,6 +413,8 @@ pub struct Detail {
     tag: u64,
     /// The number of the message the source's view cuts at.
     pub(super) cut: u64,
+    /// What the destination's record says of section signs (`Store::moved_signs`).
+    signs: Option<u64>,
 }
 
 /// What the destination's rows say together, once the last one is in.
@@ -391,10 +432,16 @@ pub(super) struct Placed {
 impl Detail {
     /// `source` is the harness whose rows [`Self::source`] gets, `None` when the messages come
     /// from a package ([`Self::message`]).
-    pub(super) fn new(source: Option<&'static str>, destination: &'static str, tag: u64) -> Self {
+    pub(super) fn new(
+        source: Option<&'static str>,
+        destination: &'static str,
+        tag: u64,
+        signs: Option<u64>,
+    ) -> Self {
         Self {
             tag,
             cut: 0,
+            signs,
             harness: destination,
             rows: Vec::new(),
             shares: Vec::new(),
@@ -546,7 +593,11 @@ impl Detail {
     pub(super) fn place(&mut self) -> Result<Option<Placed>, Refusal> {
         let read = self.read.take()?;
         self.read_entries(read);
-        let mut entries = map_rows(self.harness, &self.rows, &Known::default(), 1)?;
+        let known = Known {
+            signs_after: self.signs,
+            ..Known::default()
+        };
+        let mut entries = map_rows(self.harness, &self.rows, &known, 1)?;
         if entries.len() != self.rows.len() {
             return Err(unavailable("a moved message isn't an entry of its harness"));
         }
@@ -681,6 +732,7 @@ impl Detail {
         let beside = beside::of(&rows, sources, &sends);
         spool.keep_beside(&beside).map_err(unavailable)?;
         let mut known = known(&self.rows, sends, numbering.owner.as_deref());
+        known.signs_after = self.signs;
         known.written_at = beside
             .into_iter()
             .map(|message| (message.mid, message.written_at))
@@ -1054,6 +1106,7 @@ impl OriginPart {
             (
                 Kind::Tool {
                     call,
+                    renamed,
                     finished: done,
                 },
                 PartBody::Tool(tool),
@@ -1076,7 +1129,7 @@ impl OriginPart {
                         .iter()
                         .all(|id| attachments.contains(id.as_str())),
                 };
-                tool.call_id == *call
+                (tool.call_id == *call || renamed.as_ref() == Some(&tool.call_id))
                     && named
                     && (!done
                         || finished(&tool.status)

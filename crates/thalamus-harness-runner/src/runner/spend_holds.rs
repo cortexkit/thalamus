@@ -1,5 +1,5 @@
 use super::*;
-use crate::routing::{PlacedHold, Relay, SelectionFence};
+use crate::routing::{PlacedHold, PricedRequest, Relay, SelectionFence};
 use std::time::Duration;
 
 #[cfg(test)]
@@ -101,7 +101,7 @@ impl Runner {
                         if !fence.is_some_and(|fence| fence.model_trial) {
                             Self::end_changed_budget_owner_in(tx, &mut current, self.now())?;
                         }
-                        tx.owe_budget_release(losing, scope)?;
+                        tx.owe_unused_budget_release(losing, scope)?;
                         return Ok((None, true));
                     }
                 }
@@ -122,8 +122,13 @@ impl Runner {
                     return Ok((revision, false));
                 }
                 let Some(credential) = credential.filter(|_| live) else {
+                    // The caller refuses the step, so nothing goes out on this hold.
                     if let Some(losing) = next.filter(|hold| !owns(hold)) {
-                        tx.owe_budget_release(losing, scope)?;
+                        if current.is_some() {
+                            tx.owe_unused_budget_release(losing, scope)?;
+                        } else {
+                            tx.owe_budget_release(losing, scope)?;
+                        }
                     }
                     return Ok((None, false));
                 };
@@ -222,6 +227,17 @@ pub(super) fn install_selection_hold(
     if keep && checks.credential_id.as_deref() == Some(credential) {
         return Ok(learned_owner);
     }
+    // The router priced the first request for the sign-in it had chosen then. For another one the
+    // hold covers nothing of it.
+    if keep && checks.credential_id.is_some() {
+        if let Some(priced) = run
+            .budget_hold
+            .as_mut()
+            .and_then(|hold| hold.first_step.as_mut())
+        {
+            *priced = PricedRequest::NOTHING;
+        }
+    }
     checks.revision = checks
         .revision
         .checked_add(1)
@@ -254,6 +270,7 @@ pub(super) async fn release_once(
                 &work.owner,
                 &work.hold_id,
                 work.ended_run_id.as_deref(),
+                work.nothing_sent,
                 remaining,
             )
             .await;
@@ -319,6 +336,7 @@ impl Runner {
                     .unwrap_or_else(unknown_hold_end),
                 admission_id: late.request_id.clone(),
                 owner: Some(late.owner.clone()),
+                first_step: None,
             });
         if !asks && hold.is_none() {
             return Ok(());
@@ -336,7 +354,11 @@ impl Runner {
             if let Some(hold) =
                 hold.filter(|hold| own.is_none_or(|own| !own.same_reservation(hold)))
             {
-                tx.owe_budget_release(&hold, late.scope.as_ref())?;
+                if run.is_some() {
+                    tx.owe_unused_budget_release(&hold, late.scope.as_ref())?;
+                } else {
+                    tx.owe_budget_release(&hold, late.scope.as_ref())?;
+                }
             }
             Ok(())
         })

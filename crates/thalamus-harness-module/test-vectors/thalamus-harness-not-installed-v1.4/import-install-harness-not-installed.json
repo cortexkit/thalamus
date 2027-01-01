@@ -1,0 +1,9 @@
+{
+  "code": "harness_not_installed",
+  "detail": {
+    "subject": {
+      "harness": "opencode2"
+    }
+  },
+  "message": "OpenCode isn't installed on this computer"
+}

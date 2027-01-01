@@ -195,14 +195,19 @@ pub(super) fn delivered_notice_texts(
         .filter(|line| line.ends_with('\n'))
     {
         let row: Value = serde_json::from_str(line).map_err(error)?;
-        if row["type"] != "user" || row["message"]["role"] != "user" {
+        // A notice that joins a running turn is stored as that turn's queued command.
+        let (uuid, content) = if row["attachment"]["type"] == "queued_command" {
+            (
+                &row["attachment"]["source_uuid"],
+                &row["attachment"]["prompt"],
+            )
+        } else if row["type"] == "user" && row["message"]["role"] == "user" {
+            (&row["uuid"], &row["message"]["content"])
+        } else {
             continue;
-        }
-        if let Some(id) = row["uuid"].as_str().and_then(|uuid| by_uuid.get(uuid)) {
-            result.insert(
-                (*id).to_owned(),
-                super::native::content_text(&row["message"]["content"]),
-            );
+        };
+        if let Some(id) = uuid.as_str().and_then(|uuid| by_uuid.get(uuid)) {
+            result.insert((*id).to_owned(), super::native::content_text(content));
         }
     }
     Ok(result)

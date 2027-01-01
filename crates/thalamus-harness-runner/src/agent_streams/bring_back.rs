@@ -807,8 +807,25 @@ impl Service {
         runner: &Arc<Runner>,
     ) -> Status {
         let worker = Worker::new(store, door, residence, restorer, runner);
-        assert_eq!(worker.step().await.unwrap(), Some(0));
-        worker.report(&rows(&worker.store).unwrap());
+        for _ in 0..200 {
+            assert_eq!(worker.step().await.unwrap(), Some(0));
+            let rows = rows(&worker.store).unwrap();
+            worker.report(&rows);
+            let Some(row) = rows.iter().find(|row| row.state == CHECK) else {
+                break;
+            };
+            if let Some(code) = &row.code {
+                eprintln!("RESTORE_CHECK_WAITS {code}: {:?}", row.reason);
+                break;
+            }
+            // A chat with a running program can be at work at this moment, and the check then
+            // takes a pause. The test doesn't wait it out.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let again = worker.store.with_conn_fenced(|tx| {
+                tx.execute("UPDATE harness_runner_bring_back SET due_at_ms=0", [])
+            });
+            again.unwrap();
+        }
         let status = worker.status.lock().unwrap().clone();
         status
     }

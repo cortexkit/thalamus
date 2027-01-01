@@ -225,10 +225,6 @@ impl ExportFile {
         self.staged = PathBuf::new();
         Ok(())
     }
-
-    pub(super) fn reopen(&self) -> std::io::Result<std::fs::File> {
-        crate::private_fs::open_regular(&self.staged)
-    }
 }
 
 impl Drop for ExportFile {

@@ -10,13 +10,7 @@ use sha2::{Digest, Sha256};
 const NATIVE: &str = "01943ceb-2d00-7c40-a85f-6cec297e80f7";
 
 fn store() -> Connection {
-    let conn = Connection::open_in_memory().unwrap();
-    for (_, migrations) in crate::store_schema::CHAINS {
-        for migration in migrations {
-            conn.execute_batch(migration.statements).unwrap();
-        }
-    }
-    let mut conn = conn;
+    let mut conn = crate::store_schema::in_memory(|_| true);
     let tx = conn.transaction().unwrap();
     // As in a store that has erased a session before, like nearly every one in use.
     Tx::detached(&tx, "").install_retention_fences().unwrap();
@@ -145,44 +139,31 @@ fn seed(tx: &Transaction<'_>, harness: &str) -> String {
     reference
 }
 
-/// A move that leaves older messages behind looks each message's sends up on their own. It must
-/// find what the visit of the whole chat finds, at the source and in a chat that was moved
-/// before.
 #[test]
-fn the_sends_of_the_moved_messages_are_those_of_the_whole_visit() {
-    let compare = |tx: &Connection, reference: &str| {
-        let mut whole = BTreeMap::<String, Vec<(String, bool)>>::new();
-        display::visit_translation(
-            tx,
-            reference,
-            true,
-            false,
-            |kind, id, value, replace, element| {
-                if kind == "message" {
-                    let kept = whole.entry(id.to_owned()).or_default();
-                    if replace {
-                        kept.clear();
-                    }
-                    kept.push((value, element));
-                }
-                Ok(())
-            },
-        )
-        .unwrap();
+fn a_move_collects_only_the_sends_of_its_selected_messages() {
+    let assert_sends = |tx: &Connection, reference: &str| {
         let moved = |mids: &[&str]| {
-            let mut found = BTreeMap::<String, Vec<(String, bool)>>::new();
+            let mut found = BTreeMap::<String, Vec<Value>>::new();
             display::visit_moved(tx, reference, mids.iter().copied(), |id, value, element| {
-                found
-                    .entry(id.to_owned())
-                    .or_default()
-                    .push((value, element));
+                let mut value: Value = serde_json::from_str(&value).unwrap();
+                let sends = found.entry(id.to_owned()).or_default();
+                if element {
+                    sends.push(value);
+                } else {
+                    sends.append(value.as_array_mut().unwrap());
+                }
                 Ok(())
             })
             .unwrap();
             found
         };
-        assert!(!whole.is_empty());
-        assert_eq!(moved(&["before-cut", "reply", "user"]), whole);
+        let sends = moved(&["before-cut", "reply", "user"]);
+        assert_eq!(sends.keys().collect::<Vec<_>>(), &["user"]);
+        let [send] = sends["user"].as_slice() else {
+            panic!("expected one send: {sends:?}")
+        };
+        assert_eq!(send["send_id"], "send-1");
+        assert_eq!(send["sender"], "agent-a");
         assert_eq!(moved(&["reply"]), BTreeMap::new(), "nothing of another");
     };
     let mut source = store();
@@ -194,7 +175,7 @@ fn the_sends_of_the_moved_messages_are_those_of_the_whole_visit() {
     ] {
         source.execute(sql, [&reference]).unwrap();
     }
-    compare(&source, &reference);
+    assert_sends(&source, &reference);
     let bytes = snapshot(&source, &reference).unwrap();
 
     let mut receiver = store();
@@ -210,7 +191,7 @@ fn the_sends_of_the_moved_messages_are_those_of_the_whole_visit() {
             [&reference],
         )
         .unwrap();
-    compare(&target, &reference);
+    assert_sends(&target, &reference);
 }
 
 #[test]
@@ -353,6 +334,36 @@ fn turn_end_stamp_snapshot_preserves_null_and_legacy_bytes() {
 
 /// A build from before sealed parts takes the snapshot versions 1 to 3 and refuses any other. It
 /// would take in a chat with sealed messages without them, so the version has to stop it.
+/// A chat takes its rule for section signs along only when a reply needs it: a receiver from before
+/// the rule refuses a chat that has the number.
+#[test]
+fn a_chats_rule_for_section_signs_travels_with_a_reply_that_has_one() {
+    let mut conn = store();
+    let tx = conn.transaction().unwrap();
+    let reference = seed(&tx, "pi");
+    let travels = |own_signs: bool| {
+        tx.execute(
+            "UPDATE harness_runner_session
+             SET record=json_set(json_remove(record,'$.own_signs'),'$.signs_after',4)
+             WHERE session_ref=?1",
+            [&reference],
+        )
+        .unwrap();
+        if own_signs {
+            Tx::detached(&tx, &reference).note_own_signs().unwrap();
+        }
+        let bytes = snapshot(&tx, &reference).unwrap();
+        let sent: Value = serde_json::from_slice(&bytes).unwrap();
+        decode(&bytes).unwrap();
+        sent["session"].clone()
+    };
+    let plain = travels(false);
+    assert!(plain.get("signs_after").is_none() && plain.get("own_signs").is_none());
+    let signed = travels(true);
+    assert_eq!(signed["signs_after"], 4);
+    assert_eq!(signed["own_signs"], true);
+}
+
 #[test]
 fn an_older_build_refuses_a_chat_whose_older_messages_are_sealed() {
     use crate::runner::store::closed_parts::carried::OwnPart;
