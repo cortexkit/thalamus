@@ -1,7 +1,7 @@
 # `role.describe` for OpenCode 2
 
-New in v5.8: the group `head_backup`: `session.head` says when a chat's new messages aren't
-being backed up from this computer. Everything else is unchanged from v5.7.
+New in v5.10: the format `reply-section-signs/v1` among those that the OpenCode 2 and broca
+stores can read. Everything else is unchanged from v5.9.
 
 `role-describe.json` names the stores and formats the module reads, and the harnesses
 it can move within this runner and to or from another runner.
