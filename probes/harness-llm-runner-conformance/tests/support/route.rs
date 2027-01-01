@@ -360,6 +360,33 @@ impl OpenSubscription for Open {
         }
     }
 }
+impl Route {
+    /// Wait until no message was stored for half a second, for five seconds at most. A capture
+    /// from `live` begins with the step that runs, and a case compares several of them. It starts
+    /// once the provider has its held call, while the reply with that call can still be on its way
+    /// from the harness to the runner, so that the step changes between two captures.
+    async fn stands_still(&self) -> Result<(), RouteFailure> {
+        let mut before = None;
+        for _ in 0..10 {
+            let head = match self.request("session.head", json!({})).await? {
+                Reply::Response(head) => head,
+                // The subscription gets the same refusal.
+                _ => return Ok(()),
+            };
+            let now = (
+                head["history_version"].clone(),
+                head["last_ordinal"].clone(),
+            );
+            if before.as_ref() == Some(&now) {
+                return Ok(());
+            }
+            before = Some(now);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        Ok(())
+    }
+}
+
 #[async_trait::async_trait]
 impl RunnerRoute for Route {
     async fn request(&self, method: &str, params: Value) -> Result<Reply, RouteFailure> {
@@ -463,6 +490,9 @@ impl RunnerRoute for Route {
         Ok(Some(Box::new(Open { first, recording })))
     }
     async fn subscribe(&self, params: Value) -> Result<SubscribeOutcome, RouteFailure> {
+        if params["from"] == "live" {
+            self.stands_still().await?;
+        }
         let mut stream = self.stream.lock().await;
         send(
             &mut stream,
