@@ -45,7 +45,7 @@ function build(service: ReturnType<typeof stubModule>, hasUI = true) {
     switchTo(id: string) { session = id; window.start(ctx, link); }, finished: () => events.get("agent_end")?.({}, ctx),
     answering: () => events.get("message_start")?.({ message: { role: "assistant" } }, ctx),
     panel: () => footer, previews, notices, stderr,
-    answer: (go: boolean) => { if (go) component?.handleInput("\t"); component?.handleInput("\r"); },
+    answer: (go: boolean) => { if (!go) component?.handleInput("\t"); component?.handleInput("\r"); },
     run: async (name: string, args = "") => { await handlers.get(name)?.(args, ctx); },
     close: () => { component?.handleInput("\x1b"); window.stop(); void link.stop(); },
   };

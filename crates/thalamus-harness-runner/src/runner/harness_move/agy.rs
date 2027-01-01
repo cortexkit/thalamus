@@ -17,7 +17,7 @@ use super::{
 use crate::neutral::antigravity::StepNames;
 use crate::runner::move_hosts::{AntigravityCall, AntigravityMedia, AntigravityStep};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::io::{self, Write};
 
 /// The name the agent gives a plan tool of the module's MCP server.
@@ -93,7 +93,7 @@ impl<W: Write> Steps<W> {
         &mut self,
         source: Source,
         body: Option<&Value>,
-        rides: BTreeMap<String, String>,
+        rides: crate::runner::request_rides::ResultRides,
         cuts: &SourceCuts,
     ) -> Result<(), String> {
         if let Some(mapping) = self.mapping.as_mut() {
@@ -623,6 +623,7 @@ fn bare_body(mid: &str, step: &AntigravityStep) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     fn source(mid: &str, ordinal: u64) -> Source {
         Source {

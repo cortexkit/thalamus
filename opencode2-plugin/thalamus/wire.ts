@@ -108,7 +108,9 @@ export type PlanNote = { after: string; texts: string[] };
 // kept request, so the module delivers no send with a tool result at this request: its
 // text would follow a result the model was already sent without it.
 export type SurfaceBody = {
-  session_id: string; step?: true; at_ms?: number; model?: string; provider?: string; variant?: string; newest?: string;
+  // `own_signs`: this plugin can render replies that keep their own section signs (the plan's
+  // `signs_above`). One that a running program loaded before an update can't.
+  session_id: string; step?: true; own_signs?: true; at_ms?: number; model?: string; provider?: string; variant?: string; newest?: string;
   // IDs of hidden restart prompts carried by the unfiltered native request.
   restart_triggers?: string[];
   held?: import("./stitch.ts").Held; after_tool?: true; fresh_results?: boolean;

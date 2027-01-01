@@ -8,7 +8,7 @@ use serde_json::Value;
 use std::sync::Arc;
 use tokio::time::Instant;
 
-fn durable_relay(rig: &Rig, reuse: bool) -> Arc<Relay> {
+pub(super) fn durable_relay(rig: &Rig, reuse: bool) -> Arc<Relay> {
     let relay = Relay::open(rig.fake.clone(), rig.f.store.clone(), None).unwrap();
     rig.f.runner.set_routing(relay.clone());
     rig.f.runner.set_account_reuse(reuse);

@@ -11,11 +11,15 @@ const REQUEST_MS = 120_000;
 // How long a cancel may take, which nobody waits for.
 const CANCEL_MS = 10_000;
 // How long a call goes on asking while the module is away. An update restarts it, and the
-// call's key lets it find the running call again. A call that never left ends much sooner,
-// because then CortexKit is most likely not running.
+// call's key lets it find the running call again. A call that never left ends sooner, but
+// not before a restart is over (about 15 seconds): the app's own tools would take the place of
+// CortexKit's in the next request, and the model would believe that CortexKit's are gone.
 const OUTAGE_MS = 60_000;
-const NOT_RUNNING_MS = 2_000;
+const NOT_RUNNING_MS = 20_000;
 const PAUSE_MS = 250;
+// How long to wait before a call that met a restart is sent again. A module that is about to
+// stop answers at once, so there is no hurry.
+const RESTART_PAUSE_MS = 1_000;
 
 // The app's answer to a question and, when it is a no, the error the app gave with it. The
 // app may end the model's step on that error, so the tool has to end with the very same.
@@ -47,7 +51,48 @@ export const STOPPED = "cancelled";
 const stoppedError = () => Object.assign(new Error(STOPPED), { code: STOPPED });
 
 // Runs the call to its end. It throws `STOPPED` when the person stops it.
-export async function runCall({ call, key, tool, args, limitMs, reading, signal, ask, withdraw, now, onError }: Running): Promise<Ended> {
+//
+// A restart can cut a call off. One without effects then runs once more, with all of its time,
+// so that the model gets its answer and not the riddle whether anything happened. The module
+// says whether it had none, because this app's own list of tools can be older than the tool that
+// ran. A call that came while the module was stopping surely didn't run, so it's sent again
+// whatever its tool does, until the restart is over. A call that asked the person something
+// isn't: the person would be asked the same again.
+export async function runCall(running: Running): Promise<Ended> {
+  let asked = false;
+  const ask: Running["ask"] = (question) => { asked = true; return running.ask(question); };
+  let repeats = true;
+  let since: number | undefined;
+  let key = running.key;
+  for (let again = 1; ; again += 1) {
+    const ended = await runOnce({ ...running, key, ask });
+    if (asked) return ended;
+    if (metRestart(ended.reply)) {
+      since ??= running.now();
+      if (running.now() - since >= OUTAGE_MS) return ended;
+      await new Promise((resolve) => setTimeout(resolve, RESTART_PAUSE_MS));
+    } else if (repeats && harmless(ended.reply) && cutOff(ended.reply)) repeats = false;
+    else return ended;
+    key = { ...running.key, call_key: `${running.key.call_key}/again${again === 1 ? "" : again}` };
+  }
+}
+
+// Whether the call came too late for a module that was stopping, which didn't send it on.
+const metRestart = (reply: Ended["reply"]) => {
+  const { code, detail } = ((typeof reply === "object" && reply.result) || {}) as { code?: string; detail?: { reason?: unknown } | null };
+  return code === "call_not_run" && detail?.reason === "restart";
+};
+
+// Whether the module says that the call it lost the answer of had no effects.
+export const harmless = (reply: Ended["reply"]) => typeof reply === "object" && reply.pure === true;
+
+// Whether the call lost its answer for another reason than that it took too long.
+const cutOff = (reply: Ended["reply"]) => typeof reply === "object" && reply.result?.outcome === "outcome_unknown" && reply.result.code !== "deadline_exceeded";
+
+// What the model hears of a call without effects whose answer is lost for good.
+export const NOTHING_CHANGED = "This call ended without an answer. It changed nothing, so you can call it again.";
+
+async function runOnce({ call, key, tool, args, limitMs, reading, signal, ask, withdraw, now, onError }: Running): Promise<Ended> {
   if (signal?.aborted) throw stoppedError();
   const stopped = new Promise<never>((_, reject) => signal?.addEventListener("abort", () => reject(stoppedError()), { once: true }));
   stopped.catch(() => {});
@@ -85,11 +130,13 @@ export async function runCall({ call, key, tool, args, limitMs, reading, signal,
     close();
     withdraw(id);
   };
-  const cancel = () => {
+  const cancel = (reason?: "person_stopped") => {
     takeBack();
-    void call("/own/tools/cancel", key, CANCEL_MS).catch(onError);
+    void call("/own/tools/cancel", { ...key, ...(reason && { reason }) }, CANCEL_MS).catch(onError);
   };
-  signal?.addEventListener("abort", cancel, { once: true });
+  // Only a person stops a turn in their own app.
+  const stop = () => cancel("person_stopped");
+  signal?.addEventListener("abort", stop, { once: true });
   // The app's no counts only once the provider has heard it and ended the call on its side.
   let refused: { error: unknown } | undefined;
   let answered: string | undefined;
@@ -133,6 +180,6 @@ export async function runCall({ call, key, tool, args, limitMs, reading, signal,
     onError(error);
     return { reply: left ? "unknown" : "away", ...(refused === undefined ? {} : { refused }) };
   } finally {
-    signal?.removeEventListener("abort", cancel);
+    signal?.removeEventListener("abort", stop);
   }
 }
