@@ -2616,6 +2616,11 @@ from another session, an earlier history line or before a store restore is
 caller may no longer read the session, or the chat went to live
 [elsewhere](#a-chat-that-lives-elsewhere).
 
+With `lanes: ["control"]` a reader follows a chat without its live words: it gets every
+control event and none of the display lane, and it isn't woken for words either. An attach in
+the middle of a step still replays that step's control events. A `display_gap` ends such a
+stream when it can't go on, for example after an undo.
+
 With `block_order: true` each block of a reply is announced with its position before its
 words, and words wait until every block up to theirs has started. When a reply's words
 waited more than half a second, the runner logs one line at the reply's end (target
