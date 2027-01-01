@@ -35,6 +35,9 @@ pub(crate) struct Present {
 struct Engine {
     provider: String,
     model: String,
+    /// The caller's routing decision, when the run was started under one and its account was
+    /// asked for with it. An account answer names a decision of its own in any case, and that one
+    /// doesn't belong here.
     decision_id: Option<String>,
     head_turn: bool,
     tier: ServiceTier,
@@ -196,6 +199,9 @@ pub(crate) struct Grant {
     pub(crate) id: String,
     pub(crate) choice: Choice,
     pub(crate) hold: Option<PlacedHold>,
+    /// The decision that this answer names, as every account answer does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    decision_id: Option<String>,
     decision_lease_until_ms: Option<u64>,
 }
 
@@ -237,7 +243,10 @@ fn grant(body: &Value, request: &Value) -> Option<Grant> {
             provider: account["provider"].as_str().map(str::to_owned),
         },
         hold: PlacedHold::from_answer(body, id).ok()?,
-        decision_lease_until_ms: body["pin"]["lease_valid_until_ms"].as_u64(),
+        decision_id: body["reason"]["decision_id"].as_str().map(str::to_owned),
+        decision_lease_until_ms: request["decision_id"]
+            .as_str()
+            .and_then(|_| body["pin"]["lease_valid_until_ms"].as_u64()),
     })
 }
 
@@ -321,7 +330,7 @@ impl Relay {
     pub(crate) fn spending_key(
         &self,
         session: &str,
-        run: &str,
+        run: &crate::runner::RunRecord,
         hold: &PlacedHold,
         credential: &str,
         tier: ServiceTier,
@@ -329,10 +338,12 @@ impl Relay {
     ) -> Option<Present> {
         let admissions = self.admissions.lock().unwrap_or_else(|p| p.into_inner());
         let current = admissions
-            .get(&(session.into(), run.into()))?
+            .get(&(session.into(), run.run_id.clone()))?
             .held
             .iter()
             .find(|a| a.id == hold.admission_id && !a.side && !a.awaiting_model_request)?;
+        // An answer to a question with the run's decision repeats it.
+        let decision = run.route_decision_id.as_ref();
         // The runner only sends requested_account for a side question. A pin that belongs
         // to Routing is enforced by Routing when it considers this admission as the source.
         if current.account.credential_id != credential || !current.account.is_spending_key() {
@@ -347,7 +358,9 @@ impl Relay {
             engine: Engine {
                 provider: current.provider.clone(),
                 model: current.model.clone(),
-                decision_id: current.decision_id.clone(),
+                decision_id: decision
+                    .filter(|decision| current.decision_id.as_ref() == Some(decision))
+                    .cloned(),
                 head_turn: current.head_turn,
                 tier,
                 initial_input_bytes: None,
@@ -455,7 +468,7 @@ impl Relay {
                 gateway_attempt: None,
                 head_turn: present.engine.head_turn,
                 account: grant.choice.clone(),
-                decision_id: present.engine.decision_id.clone(),
+                decision_id: grant.decision_id.clone(),
                 decision_lease_until_ms: grant.decision_lease_until_ms,
                 run: run.into(),
                 session: Some(session.into()),

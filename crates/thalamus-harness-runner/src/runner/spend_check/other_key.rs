@@ -580,7 +580,7 @@ impl Runner {
             .and_then(|(hold, credential)| {
                 relay.spending_key(
                     session,
-                    &run.run_id,
+                    run,
                     hold,
                     credential,
                     run.applied_tier.unwrap_or(run.requested_tier),
