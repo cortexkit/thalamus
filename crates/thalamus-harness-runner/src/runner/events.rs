@@ -1696,7 +1696,7 @@ impl Runner {
                             false,
                         ))
                         .await
-                        .map_err(|refusal| refusal.message)?
+                        .map_err(super::io_phase::passed_on)?
                         {
                             continue;
                         }
@@ -1856,7 +1856,7 @@ impl Runner {
                 }
                 if !Box::pin(self.run_start_preflight(session_ref, guard, &session, send, false))
                     .await
-                    .map_err(|refusal| refusal.message)?
+                    .map_err(super::io_phase::passed_on)?
                 {
                     continue;
                 }
@@ -3967,7 +3967,7 @@ impl Runner {
                 // can safely leave the generation pending until the next run starts.
                 self.apply_no_surface_at_start(session_ref, no_surface_generation, Some(run_id))
                     .await
-                    .map_err(|error| error.message)?;
+                    .map_err(super::io_phase::passed_on)?;
             }
         }
         let stop_host = idle_abandoned && !session.head;

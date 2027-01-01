@@ -105,6 +105,44 @@ async fn spend_check_first_step_does_not_get_another_minute_after_restart() {
     );
 }
 
+/// A chat can change while routing is asked about a message that waits for its start. The runner
+/// looks at the chat again then, and a reader isn't refused for it.
+#[tokio::test(start_paused = true)]
+async fn a_chat_that_changes_during_the_question_before_a_start_stays_readable() {
+    let f = stand_in::fixture();
+    let fake = Fake::new();
+    let answer = fake.answer.lock().unwrap().clone();
+    outage(&fake);
+    attach(&f, &fake);
+    let owner = stand_in::owner();
+    let session = owner.session_ref().unwrap();
+    let send = json!({"send_id":"first", "route_decision_id":"held-decision", "prompt":"hello",
+        "model":{"provider":"anthropic","model":"opus"}});
+    let reply = f.call(&owner, "session.send", send).await.unwrap();
+    assert_eq!(reply["send_awaits"]["reason"], REASON);
+    let (runner, changed) = (f.runner.clone(), session.clone());
+    let then = answer.clone();
+    let meanwhile = move || {
+        let write = |tx: &mut crate::runner::store::Tx<'_>| {
+            let mut state = tx.transport()?.1;
+            state["changed"] = json!("meanwhile");
+            tx.put_transport(&state)
+        };
+        runner.store.write(&changed, write).unwrap();
+        then
+    };
+    let script = &fake.account_script;
+    script.lock().unwrap().push_back(Box::new(meanwhile));
+    *fake.answer.lock().unwrap() = answer;
+    tick(&f, 10_000);
+    f.observe(&session).await;
+    assert!(script.lock().unwrap().is_empty(), "routing was asked");
+    f.runner.observed(&session).unwrap();
+    f.observe(&session).await;
+    let run = reply["run_id"].as_str().unwrap();
+    assert_eq!(status(&f, &owner, run).await["state"], "active");
+}
+
 #[tokio::test(start_paused = true)]
 async fn spend_check_preflight_retries_the_same_admission_after_restart() {
     let mut f = stand_in::fixture();
