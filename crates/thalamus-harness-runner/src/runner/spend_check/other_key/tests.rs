@@ -28,6 +28,10 @@ fn refusal(scope: &str, id: &str) -> Value {
     json!({"decision":"refuse", "limit":limit(scope,id)})
 }
 
+fn invalid_search(field: &str) -> Value {
+    json!({"code":"invalid_request", "detail":{"field":field}})
+}
+
 fn attach(f: &stand_in::Fixture, fake: &Arc<Fake>, on: bool) {
     f.runner
         .set_routing(Relay::open(fake.clone(), f.store.clone(), None).unwrap());
@@ -289,6 +293,8 @@ async fn spending_key_bare_allow_returns_the_candidate_and_keeps_searching() {
         ["a", "b", "c", "a"]
     );
     assert!(verdicts[1].get("hold_id").is_none());
+    assert_eq!(verdicts[1]["request_id"], search[0]["admission_id"]);
+    assert_ne!(verdicts[2]["request_id"], search[1]["admission_id"]);
     assert_eq!(verdicts[1]["card"], "never");
     assert_ne!(verdicts[3]["card"], "never");
     assert_ne!(verdicts[0]["request_id"], verdicts[3]["request_id"]);
@@ -363,6 +369,8 @@ async fn spending_key_never_tries_a_refused_key_again() {
 async fn spending_key_wider_limit_or_no_key_asks_the_present_key_once() {
     for reason in [
         "no_other_key",
+        // What AI Model Routing 0.1.6 to 0.1.9 say to a run without a decision.
+        "older_router",
         "first_wider",
         "other_sign_in",
         "spare_wider",
@@ -379,6 +387,11 @@ async fn spending_key_wider_limit_or_no_key_asks_the_present_key_once() {
                 .lock()
                 .unwrap()
                 .push_back(Box::new(|| Err(json!({"code":"no_other_key"})))),
+            "older_router" => fake
+                .account_script
+                .lock()
+                .unwrap()
+                .push_back(Box::new(|| Err(invalid_search("other_key.admission_id")))),
             "spare_wider" => fake
                 .account_script
                 .lock()
@@ -407,7 +420,7 @@ async fn spending_key_wider_limit_or_no_key_asks_the_present_key_once() {
         );
         assert_eq!(
             searches(&fake).len(),
-            usize::from(matches!(reason, "no_other_key" | "spare_wider"))
+            usize::from(!matches!(reason, "first_wider" | "other_sign_in"))
         );
         step(&f, &session, "three").await;
         let asks = questions(&fake, "budget.verdict");
@@ -1270,9 +1283,10 @@ async fn spending_key_unrelated_routing_refusal_is_terminal_without_a_final_ques
         .lock()
         .unwrap()
         .push_back(Ok(refusal("sign_in", "a")));
-    fake.account_script.lock().unwrap().push_back(Box::new(|| {
-        Err(json!({"code":"invalid_request","detail":{"field":"other_key.admission_id"}}))
-    }));
+    fake.account_script
+        .lock()
+        .unwrap()
+        .push_back(Box::new(|| Err(invalid_search("other_key.limited_keys"))));
     step(&f, &session, "two").await;
     let result = f
         .call(&owner, "run.result", json!({"run_id":run}))
