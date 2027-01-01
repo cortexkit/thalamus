@@ -52,8 +52,79 @@ const PROGRAM: &str = "program";
 const LAYOUTS: &str = "layouts";
 const START_TEXT: &str = "start_text";
 
+/// A kept part can be from a program that isn't installed. Use only its embedded
+/// step layout and do not cache it beside the module's installed chats.
+pub(crate) fn kept_part_journal(
+    file: PathBuf,
+    facts: &Map<String, Value>,
+    native: &str,
+    names: StepNames,
+) -> Result<history::Journal, String> {
+    let program = facts.get(PROGRAM).and_then(Value::as_str);
+    let valid_id = facts
+        .get(CONVERSATION)
+        .and_then(Value::as_str)
+        .and_then(|id| uuid::Uuid::parse_str(id).ok())
+        .filter(|id| uuid::Uuid::parse_str(native).ok() == Some(*id));
+    let decoder = program.and_then(|program| {
+        let layout = facts.get(LAYOUTS)?.get(program)?.as_str()?;
+        super::layouts::checked(layout.as_bytes(), program)
+    });
+    valid_id.ok_or("the journal names another conversation")?;
+    let decoder = decoder.ok_or("the part has no readable step layout")?;
+    Ok(history::Journal::new(file, Arc::new(decoder), names))
+}
+
 /// The agent file that holds the plan text a chat started with is gone.
 pub(crate) const NO_START_TEXT: &str = "agent_stream_start_text_missing";
+
+#[cfg(test)]
+pub(crate) fn kept_part_test_journal(root: &Path, id: Uuid) -> (Source, Arc<dyn JournalRules>) {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+
+    let fixture: Value =
+        serde_json::from_str(include_str!("history/agent-1.5.29-steps.json")).unwrap();
+    let decode = |value: &Value| STANDARD.decode(value.as_str().unwrap()).unwrap();
+    let descriptors: Vec<_> = fixture["descriptors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(decode)
+        .collect();
+    let decoder = Decoder::from_binary(&descriptors.join(&0)).unwrap();
+    let folder = root.join(id.to_string());
+    let file = history::path(&process::home(&folder), id);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    process::write_start_text(&folder, id, "Test instructions.").unwrap();
+    let program = Program {
+        executable: std::path::PathBuf::new(),
+        version: "1.5.29".into(),
+        sha256: "1f".repeat(32),
+    };
+    Layouts::new(root)
+        .save(&program.sha256, &program.version, &decoder)
+        .unwrap();
+    let database = rusqlite::Connection::open(&file).unwrap();
+    database
+        .execute_batch("CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_payload BLOB NOT NULL)")
+        .unwrap();
+    for (index, key) in ["prompt", "call", "success"].into_iter().enumerate() {
+        database
+            .execute(
+                "INSERT INTO steps VALUES (?1,?2)",
+                (index as i64, decode(&fixture[key])),
+            )
+            .unwrap();
+    }
+    let source = Source::Journal {
+        file,
+        native: id.to_string(),
+        program,
+    };
+    let rules = Arc::new(Rules::open(&source).unwrap());
+    (source, rules)
+}
 
 struct Rules {
     /// The chat's folder and database, and its conversation's id.

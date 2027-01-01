@@ -337,7 +337,15 @@ pub(super) async fn enqueue(
                     return Err(not_attached());
                 }
             }
-            let apps = access.apps().await.map_err(|refusal| {
+            // A request from an app or its installer opens the personal chats if nobody has used
+            // them yet. One about a chat that has to exist already doesn't.
+            let opened = match &operation {
+                Operation::Task(_) | Operation::MagicContext(CHAT_LIST_DROP | LIST_PAGE) => {
+                    access.apps().await
+                }
+                _ => access.wanted().await,
+            };
+            let apps = opened.map_err(|refusal| {
                 if refusal.code == "personal_chats_off" {
                     refusal
                 } else {

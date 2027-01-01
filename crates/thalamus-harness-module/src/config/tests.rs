@@ -220,7 +220,7 @@ fn pi_sign_in_plugins_are_deployment_paths_in_order() {
 }
 
 #[test]
-fn personal_chats_default_off_and_changing_the_deployment_requires_restart() {
+fn personal_chats_open_when_asked_unless_the_deployment_says_otherwise() {
     let default = resolve(&json!({"format":2}), Settings::default());
     let disabled = resolve(
         &json!({"format":2,"personal_chats":{"enabled":false}}),
@@ -230,11 +230,12 @@ fn personal_chats_default_off_and_changing_the_deployment_requires_restart() {
         &json!({"format":2,"personal_chats":{"enabled":true}}),
         Settings::default(),
     );
-    assert!(!default.personal_chats_enabled && !disabled.personal_chats_enabled);
-    assert!(enabled.personal_chats_enabled);
+    assert_eq!(default.personal_chats, None);
+    assert_eq!(disabled.personal_chats, Some(false));
+    assert_eq!(enabled.personal_chats, Some(true));
     #[cfg(not(windows))]
     {
-        assert!(default.same_settings(&disabled));
+        assert!(!default.same_settings(&disabled));
         assert!(!default.same_settings(&enabled));
     }
     assert!(Deployment::parse(br#"{"format":2,"personal_chats":{"enabled":"true"}}"#).is_err());

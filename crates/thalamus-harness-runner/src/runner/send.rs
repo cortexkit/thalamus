@@ -2743,6 +2743,7 @@ impl Runner {
             retention,
             retention_policy: retention_policy.map(super::retention::FrozenPolicy::starter),
             released: None,
+            release_kept_history: false,
             hold: None,
             last_activity: now,
             parked: false,
