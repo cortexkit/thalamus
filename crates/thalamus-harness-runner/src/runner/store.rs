@@ -295,6 +295,7 @@ mod native_sessions;
 pub(crate) mod number_fill;
 pub mod number_unknown;
 pub(crate) mod output_refs;
+pub(crate) mod own_signs;
 #[cfg(any(test, feature = "test-seams"))]
 pub mod pause;
 // Payer records waiting for their row or for the payer store (`crate::payer`).
@@ -542,6 +543,8 @@ pub struct Store {
     signals: Arc<Mutex<HashMap<String, watch::Sender<u64>>>>,
     native_sessions: Arc<Mutex<native_sessions::Index>>,
     refusal_health: Arc<Mutex<refusal_health::Index>>,
+    /// What `own_signs.sql` decided for this store, once it was asked.
+    own_signs: Arc<std::sync::OnceLock<bool>>,
     session_facts: Arc<Mutex<session_facts::Cache>>,
     imported: Arc<std::sync::RwLock<std::collections::HashSet<String>>>,
     /// How many times the event log was read, so tests can prove an idle subscription
@@ -554,6 +557,8 @@ pub struct Store {
     pub(crate) lines_changed: Arc<dead_lines::Changed>,
     /// Sessions whose event log may hold rows no current subscription can read.
     pub(super) event_prune: Arc<event_prune::Queue>,
+    /// When chats at rest are next asked for old answers ([`request_answers`]).
+    pub(super) step_answers_due: Arc<std::sync::atomic::AtomicU64>,
     /// Sessions written since the watcher's sweep last took them ([`Written`]).
     pub written: Arc<Written>,
     #[cfg(any(test, feature = "test-seams"))]
@@ -1020,6 +1025,11 @@ impl Tx<'_> {
             } else if let Some(boundary) = old.get("pi_seal_boundary") {
                 next["pi_seal_boundary"] = boundary.clone();
             }
+        }
+        // The intake sets this mark, and the pass that brought the message in writes its own copy
+        // of the record afterwards.
+        if old["own_signs"] == true {
+            next["own_signs"] = Value::from(true);
         }
         // The signed floor names an entry the line holds, in the same write that moves the
         // session to a line without its entry (a revert).
@@ -2034,6 +2044,7 @@ impl Store {
             signals: Arc::default(),
             native_sessions,
             refusal_health,
+            own_signs: Default::default(),
             session_facts: Default::default(),
             imported: Arc::new(std::sync::RwLock::new(imported.into_iter().collect())),
             routing: Arc::default(),
@@ -2057,6 +2068,7 @@ impl Store {
             block_order_display_end_timeouts: Arc::default(),
             lines_changed: Arc::default(),
             event_prune: Arc::default(),
+            step_answers_due: Arc::default(),
             written: Arc::default(),
             #[cfg(any(test, feature = "test-seams"))]
             write_transactions: Arc::default(),

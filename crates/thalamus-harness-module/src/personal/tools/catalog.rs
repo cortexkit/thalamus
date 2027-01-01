@@ -18,9 +18,21 @@ type Folder = Arc<sync::Mutex<Option<Entry>>>;
 type FolderKey = (PathBuf, &'static str);
 
 struct Entry {
-    fresh_until: Instant,
+    asked_at: Instant,
     providers: Providers,
     answer: Value,
+}
+
+impl Entry {
+    fn is_fresh(&self) -> bool {
+        self.asked_at.elapsed() < FRESH_FOR
+    }
+
+    /// Whether an app that connected at `since` gets this answer. One that the person just
+    /// started keeps the tools for as long as it runs, so it gets what is true now.
+    fn serves(&self, since: Instant) -> bool {
+        self.asked_at >= since && self.is_fresh()
+    }
 }
 
 #[derive(Default)]
@@ -36,6 +48,7 @@ impl Tools {
         connection: Arc<scopes::Connection>,
         folder: PathBuf,
         profile: &Profile,
+        since: Instant,
     ) -> Result<Value, Refusal> {
         let harness = profile.app.harness();
         let entry = self.catalogs.entry((folder.clone(), harness));
@@ -54,10 +67,11 @@ impl Tools {
         };
         if let Some(entry) = entry
             .as_ref()
-            .filter(|entry| entry.fresh_until > Instant::now() && entry.providers == providers)
+            .filter(|entry| entry.serves(since) && entry.providers == providers)
         {
             return Ok(told(entry.answer.clone()));
         }
+        let now = Instant::now();
         let order: Vec<_> = providers.iter().map(|(id, _)| id.clone()).collect();
         let answer = if order.is_empty() {
             json!({"tools": [], "missing": []})
@@ -89,7 +103,7 @@ impl Tools {
             self.catalogs.merge(&order, &main, subagent.as_ref())
         };
         *entry = Some(Entry {
-            fresh_until: Instant::now() + FRESH_FOR,
+            asked_at: now,
             providers,
             answer: answer.clone(),
         });
@@ -146,12 +160,11 @@ fn installed(catalog: &Value, order: &[String]) -> Providers {
 impl Cache {
     fn entry(&self, key: FolderKey) -> Folder {
         let mut folders = self.folders.lock().unwrap();
-        let now = Instant::now();
         folders.retain(|_, entry| {
             Arc::strong_count(entry) > 1
                 || entry
                     .try_lock()
-                    .is_ok_and(|entry| entry.as_ref().is_some_and(|entry| entry.fresh_until > now))
+                    .is_ok_and(|entry| entry.as_ref().is_some_and(Entry::is_fresh))
         });
         folders.entry(key).or_default().clone()
     }
@@ -269,13 +282,15 @@ mod tests {
                 (
                     "aft".into(),
                     vec![
-                        json!({"name":"read", "description":"Keep  this text.", "input_schema":{"type":"object","properties":{"path":{"type":"string"}}}, "capabilities":["aft:stands_in.read/v1"],
+                        json!({"name":"read", "description":"Keep  this text.", "input_schema":{"type":"object","properties":{"path":{"type":"string"}}}, "capabilities":["aft:stands_in.read/v1"], "execution_mode":"pure",
                             "_meta":{"cortexkit/harness-display":{"output_schema":{"type":"string"}}}}),
                     ],
                 ),
                 (
                     "magic-context".into(),
-                    vec![json!({"name":"ctx_reduce", "description":"Keep a note."})],
+                    vec![
+                        json!({"name":"ctx_reduce", "description":"Keep a note.", "execution_mode":"mutating"}),
+                    ],
                 ),
             ],
             missing: Vec::new(),
@@ -307,6 +322,21 @@ mod tests {
             *cache.collisions.lock().unwrap(),
             BTreeSet::from(["read".into()])
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_app_that_just_started_gets_a_new_list_and_one_that_asks_again_the_kept_one() {
+        let entry = Entry {
+            asked_at: Instant::now(),
+            providers: Vec::new(),
+            answer: Value::Null,
+        };
+        let running = Instant::now();
+        assert!(entry.serves(running));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(entry.serves(running) && !entry.serves(Instant::now()));
+        tokio::time::advance(FRESH_FOR).await;
+        assert!(!entry.serves(running));
     }
 
     #[test]

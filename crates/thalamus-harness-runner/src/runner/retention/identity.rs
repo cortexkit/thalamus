@@ -71,6 +71,7 @@ pub(super) fn forget_session_content(session: &mut SessionRecord) {
         imported_calls: _,
         serves_server_fallback: _,
         signs_after: _,
+        own_signs: _,
         changed_messages: _,
         hold: _,
     } = session;
@@ -153,6 +154,7 @@ pub(super) fn forget_send_content(send: &mut SendRecord) {
         send_awaits: _,
         wait_for_account: _,
         refuses_limit: _,
+        prompt_bytes: _,
         changed_by: _,
         client_message_id: _,
         route_decision_id: _,

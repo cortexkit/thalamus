@@ -113,6 +113,7 @@ impl Runner {
                 expires_at_ms: hold_expires_at_ms.unwrap_or_else(unknown_hold_end),
                 admission_id: request_id,
                 owner: Some(owner),
+                first_step: None,
             })),
             BudgetAnswer::Verdict(Verdict::Refuse { .. } | Verdict::Pending { .. }, _) => {
                 WarmSpend::Refused

@@ -13,8 +13,9 @@
 //! one can have, goes on only then, too.
 use super::*;
 use crate::native_tools::tool_routes;
-use cortexkit_role_llm_runner::stop_all::{
-    self as contract, outcomes, ProviderStop, RunnerStop, StopAllReply,
+use cortexkit_role_llm_runner::{
+    run::cancel_reason::PERSON_STOPPED,
+    stop_all::{self as contract, outcomes, ProviderStop, RunnerStop, StopAllReply},
 };
 use cortexkit_role_tool_provider::{
     ops::TOOL_STOP_SESSION, PROVIDES as TOOL_PROVIDER, STOP_SESSION_V1,
@@ -203,7 +204,8 @@ impl Runner {
         }
         self.cancel_history_intake(&session_ref);
         if let Some(run_id) = &ending {
-            let params = json!({"run_id": run_id, "at": "now"});
+            // Only a program that a person told to stop everything sends this request.
+            let params = json!({"run_id": run_id, "at": "now", "reason": PERSON_STOPPED});
             match self.self_ref.upgrade() {
                 // The Stop counts against the budget too. It runs as a task of its own, so
                 // a host slow to stop never holds the reply past the budget, and a Stop the

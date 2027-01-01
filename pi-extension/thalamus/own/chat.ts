@@ -326,7 +326,9 @@ export function createOwnChats({ call, open, saved, helpers, clean = libraryClea
     // the view's cut. Undefined when Pi has to make it by itself.
     async compaction(manager: Asker["sessionManager"], tokensBefore: number) {
       const session = manager.getSessionId();
-      const marker = await patience.ask("marker", (ms) => call("/own/marker", { session_id: session }, ms))
+      const send = (ms: number) => call("/own/marker", { session_id: session }, ms);
+      // Pi itself looks after a chat of the history "app", so there is nothing to wait for.
+      const marker = await (chats.get(session)?.history === "app" ? patience.ask("marker", send) : patience.summary(send))
         .catch((error) => { onError(error); return undefined; });
       if (!marker?.summary) return undefined;
       const kept = afterMarker(manager, marker)?.kept;

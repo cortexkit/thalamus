@@ -88,6 +88,10 @@ mod routing_rig;
 mod real_approval;
 
 #[cfg(all(target_os = "linux", feature = "real-routing"))]
+#[path = "restart_survival_real/real_first_step.rs"]
+mod real_first_step;
+
+#[cfg(all(target_os = "linux", feature = "real-routing"))]
 #[path = "restart_survival_real/real_outage.rs"]
 mod real_outage;
 

@@ -100,6 +100,21 @@ async fn a_promoted_send_is_handed_over_although_the_session_changed_meanwhile()
     assert_eq!(user_rows_saying(&f, "Send this now"), 1);
 }
 
+/// The chat can change while a send looks at it, which its sender needn't hear of.
+#[tokio::test]
+async fn a_send_looks_again_when_the_session_changed_meanwhile() {
+    let f = fixture();
+    f.host.delivered_steers.store(true, Ordering::SeqCst);
+    running(&f).await;
+    f.runner.throw_away_looks(2);
+    let mut steer = send("And this", "second");
+    steer["delivery"] = json!(["steer"]);
+    let taken = f.call(&owner(), "session.send", steer).await;
+    assert!(taken.is_ok(), "{taken:?}");
+    assert_eq!(f.runner.throw_away_looks(0), 0);
+    assert_eq!(user_rows_saying(&f, "And this"), 1);
+}
+
 /// A queued send promoted during a run goes to the host as a steer of that run at once,
 /// without waiting for the turn to end, and settles as an ordinary steer of that run
 /// does. A repeat of the same request answers the first answer without acting again,

@@ -234,6 +234,7 @@ async fn own_chat_list_records_its_wire_examples() {
             },
             plan: json!({"tool_items":[],"system_text_items":[]}),
             provider_order: &[],
+            renew: false,
         })
         .await
         .unwrap();

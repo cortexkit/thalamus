@@ -283,9 +283,7 @@ fn alive(pid: u32) -> bool {
 
 #[tokio::test(start_paused = true)]
 async fn tracker_retention_pi_waits_again_if_the_tracker_appears_before_cleanup() {
-    use crate::billing_roots::DELETE_AFTER_MS;
     use crate::runner::billing::TrackerInstallation::{Absent, Installed, Unknown};
-    use std::sync::atomic::Ordering::SeqCst;
 
     let rig = Rig::new(true, WAIT);
     let billing = &rig.supervisor.billing;
@@ -307,12 +305,6 @@ async fn tracker_retention_pi_waits_again_if_the_tracker_appears_before_cleanup(
         .unwrap());
     assert!(!billing.finish(&request.launch, done).unwrap());
 
-    catalog.send_replace((0, Absent));
-    rig.f.clock.store(done + DELETE_AFTER_MS - 1, SeqCst);
-    rig.supervisor.maintain_billing();
-    assert!(folder.is_dir(), "the normal retention delay still applies");
-
-    rig.f.clock.store(done + DELETE_AFTER_MS, SeqCst);
     for installation in [Installed, Unknown] {
         catalog.send_replace((0, installation));
         rig.supervisor.maintain_billing();

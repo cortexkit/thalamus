@@ -188,6 +188,9 @@ pub fn run(args: Vec<std::ffi::OsString>, user_path: &Path) -> i32 {
             return 1;
         }
     };
+    // The running module gives this command a few seconds during an update, and reading the
+    // hosts' program files anew can take longer on a slow disk.
+    crate::holder_launch::digest::use_kept_files(root);
     let mut compat = crate::wire::start_compat(root, std::sync::Arc::new(config));
     // A sign-in plugin update is applied in place on a server whose launch facts the
     // module recorded beside its holder record, as at a real start (`wire::start_compat`):

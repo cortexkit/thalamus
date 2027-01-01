@@ -601,6 +601,28 @@ fn clean_reply_text(profile: &str, message: &mut Value, clean: impl Fn(&str) -> 
     }
 }
 
+/// Whether `served`, a model reply as it is served under the newer rule for section signs, has one
+/// that the older rule would take out.
+pub(crate) fn has_own_signs(profile: &str, served: &Value) -> bool {
+    let found = std::cell::Cell::new(false);
+    let look = |text: &str| {
+        let now = Cleaning::CopiedNumbers.clean(text);
+        if Cleaning::EverySign.clean(&now) != now {
+            found.set(true);
+        }
+        now
+    };
+    if profile == crate::compaction::GEMINI_SERIALIZER_PROFILE {
+        // These bodies are cleaned where they are shown.
+        super::entry_codec::gemini_answers(served).for_each(|text| {
+            look(text);
+        });
+    } else {
+        clean_reply_text(profile, &mut served.clone(), look);
+    }
+    found.get()
+}
+
 /// A model reply's served form as the earlier cleaning rule gave it
 /// ([`EARLIER_CLEANING_PLAN`]). Never served: it exists to recognise a stored digest.
 pub(crate) fn served_cleaned_before(profile: &str, message: &Value) -> Result<Value, String> {

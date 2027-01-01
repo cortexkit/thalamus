@@ -16,6 +16,7 @@ impl Rig {
                     hold_id: format!("hold-{admission_id}"),
                     expires_at_ms: 10_000_000,
                     owner: None,
+                    first_step: None,
                 });
                 tx.put_run_state(run_id, &run)
             })
