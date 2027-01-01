@@ -120,6 +120,8 @@ impl PromotionPlace {
 #[derive(Default)]
 pub(in crate::pi_head) struct Intake {
     readers: Mutex<BTreeMap<String, Shared>>,
+    /// Of each session, the reply whose words came last, by its `live_id`.
+    speaking: Mutex<BTreeMap<String, String>>,
     #[cfg(test)]
     pub(super) submit_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     /// How many store writes took entries in, for the test that a long catch-up is
@@ -168,6 +170,23 @@ impl Intake {
     /// Forget `reference`'s place in its journal: its Pi attached again.
     pub(super) fn forget(&self, reference: &str) {
         self.readers.lock().unwrap().remove(reference);
+        self.speaking.lock().unwrap().remove(reference);
+    }
+
+    /// Whether `events` hold the first words of a reply. Pi streams a reply's words under its
+    /// `live_id`, until the reply is stored.
+    pub(super) fn starts_words(&self, reference: &str, events: &Value) -> bool {
+        let frames = events["batch"].as_array();
+        let newest = frames.into_iter().flatten().rev().find_map(|frame| {
+            let words = frame["kind"] == "display";
+            words.then(|| frame["event"]["live_id"].as_str()).flatten()
+        });
+        let Some(newest) = newest else {
+            return false;
+        };
+        let mut speaking = self.speaking.lock().unwrap();
+        let before = speaking.insert(reference.to_owned(), newest.to_owned());
+        before.as_deref() != Some(newest)
     }
 
     pub(in crate::pi_head) fn aborted(

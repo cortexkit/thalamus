@@ -2639,6 +2639,11 @@ from another session, an earlier history line or before a store restore is
 caller may no longer read the session, or the chat went to live
 [elsewhere](#a-chat-that-lives-elsewhere).
 
+A reply's words come after the events of the messages before it, also when one of those joined
+the turn just before. When the host or the store is too busy to have them stored within three
+seconds, the words go first. An attach during a step starts with the words of the step's reply so
+far, whether the host has stored the reply already or not.
+
 With `lanes: ["control"]` a reader follows a chat without its live words: it gets every
 control event and none of the display lane, and it isn't woken for words either. An attach in
 the middle of a step still replays that step's control events. A `display_gap` ends such a

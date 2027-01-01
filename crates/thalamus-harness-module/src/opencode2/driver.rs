@@ -382,10 +382,14 @@ impl Driver {
                 queue
             }
         };
+        let mut slim = live::slim(event);
+        if live::starts_reply(event) {
+            slim[live::ANNOUNCED] = self.schedule(native).announced().into();
+        }
         #[cfg(test)]
-        let events = self.late_starts.reorder(live::slim(event));
+        let events = self.late_starts.reorder(slim);
         #[cfg(not(test))]
-        let events = [live::slim(event)];
+        let events = [slim];
         for event in events {
             if queue.push(event) {
                 // The event stream itself is intact. Only the live projection fell behind;
@@ -2567,6 +2571,13 @@ mod live {
             .is_some_and(|kind| TYPES.contains(&kind))
     }
 
+    pub(super) fn starts_reply(event: &Value) -> bool {
+        event["type"] == "session.step.started"
+    }
+
+    /// On a reply's start: how many changes the server had announced by then.
+    pub(super) const ANNOUNCED: &str = "announced";
+
     pub(super) fn ends_display(kind: &str) -> bool {
         matches!(kind, "session.step.ended" | "session.step.failed")
     }
@@ -3006,30 +3017,51 @@ mod live {
 
     /// Turn `native`'s events into live frames and hand them to the runner in order, as
     /// many at once as have arrived, with a display gap when streamed text was dropped or
-    /// lost while the stream was down.
+    /// lost while the stream was down. A reply's start waits until the runner has stored the
+    /// messages before it: a message that joined the turn is read from the server a moment after
+    /// its event, and readers would otherwise see it appear above words they already have.
     pub(super) async fn follow(driver: Weak<Driver>, native: String, queue: Arc<Queue>) {
         let mut replies: HashMap<String, Reply> = HashMap::new();
-        while let Some((events, dropped)) = queue.take().await {
+        while let Some((mut events, mut dropped)) = queue.take().await {
             if dropped {
                 forget(&mut replies, "queue_overflow");
             }
-            let (batch, lost) = batch(&mut replies, &events);
-            let gap = dropped || lost;
-            if batch.is_empty() && !gap {
-                continue;
-            }
-            let Some(driver) = driver.upgrade() else {
-                return;
-            };
-            let (Some(runner), Some((_, reference))) =
-                (driver.runner.upgrade(), driver.host.hosted(&native))
-            else {
-                continue;
-            };
-            drop(driver);
-            let batch = crate::bridge::shim_v4::EventBatch { batch, gap };
-            if let Err(error) = runner.ingest_events(&reference, batch).await {
-                tracing::debug!(target: "opencode2", session = %native, error, "live frames were not taken");
+            while dropped || !events.is_empty() {
+                let later = events.iter().skip(1).position(starts_reply);
+                let rest = later.map(|at| events.split_off(at + 1));
+                let announced = events.first().and_then(|first| first[ANNOUNCED].as_u64());
+                if let Some(announced) = announced {
+                    let Some(schedule) = driver.upgrade().map(|driver| driver.schedule(&native))
+                    else {
+                        return;
+                    };
+                    if !schedule
+                        .read_up_to(announced, crate::bridge::shim_v4::WORDS_WAIT)
+                        .await
+                    {
+                        tracing::info!(target: "opencode2", session = %native,
+                            "a reply's live text goes ahead of messages that aren't stored yet");
+                    }
+                }
+                let (batch, lost) = batch(&mut replies, &events);
+                let gap = std::mem::take(&mut dropped) || lost;
+                events = rest.unwrap_or_default();
+                if batch.is_empty() && !gap {
+                    continue;
+                }
+                let Some(driver) = driver.upgrade() else {
+                    return;
+                };
+                let (Some(runner), Some((_, reference))) =
+                    (driver.runner.upgrade(), driver.host.hosted(&native))
+                else {
+                    continue;
+                };
+                drop(driver);
+                let batch = crate::bridge::shim_v4::EventBatch { batch, gap };
+                if let Err(error) = runner.ingest_events(&reference, batch).await {
+                    tracing::debug!(target: "opencode2", session = %native, error, "live frames were not taken");
+                }
             }
         }
     }
@@ -3624,6 +3656,8 @@ impl TestDriver {
 
 #[cfg(test)]
 mod history_intake_tests;
+#[cfg(test)]
+mod live_order_tests;
 #[cfg(test)]
 mod marker_refused_tests;
 
