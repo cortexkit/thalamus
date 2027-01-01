@@ -32,6 +32,7 @@ fn old_rows(conn: &Connection) -> Vec<(String, u32, i64)> {
                                   'thalamus_routing_admissions', 'thalamus_agent_data',
                                   'thalamus_stream_discard', 'thalamus_media_boundary',
                                   'thalamus_legacy_discard', 'thalamus_tool_call_prune',
+                                  'thalamus_fragment_delete',
                                   'thalamus_retirement_erase', 'thalamus_delivery_session_index',
                                   'thalamus_import', 'thalamus_budget_release', 'thalamus_held_steps',
                                   'thalamus_payer_pending_run', 'thalamus_block_order',
@@ -47,7 +48,8 @@ fn old_rows(conn: &Connection) -> Vec<(String, u32, i64)> {
                                   'thalamus_restored_sessions', 'thalamus_budget_release_run',
                                   'thalamus_routing_paid_credits', 'thalamus_limits_word',
                                   'thalamus_budget_release_owner', 'thalamus_late_dispatch_epoch',
-                                  'thalamus_card_withdrawal', 'thalamus_head_backup')
+                                  'thalamus_card_withdrawal', 'thalamus_head_backup',
+                                  'thalamus_own_signs', 'thalamus_budget_release_unused')
          ORDER BY namespace, version",
     )
     .unwrap()
@@ -112,6 +114,7 @@ fn new_chains() -> BTreeMap<String, u32> {
         ("thalamus_stream_discard".into(), 1),
         ("thalamus_media_boundary".into(), 1),
         ("thalamus_legacy_discard".into(), 1),
+        ("thalamus_fragment_delete".into(), 1),
         ("thalamus_tool_call_prune".into(), 1),
         ("thalamus_retirement_erase".into(), 1),
         ("thalamus_delivery_session_index".into(), 1),
@@ -126,6 +129,7 @@ fn new_chains() -> BTreeMap<String, u32> {
         ("thalamus_import_deletion".into(), 1),
         ("thalamus_restored_sessions".into(), 1),
         ("thalamus_budget_release_run".into(), 1),
+        ("thalamus_budget_release_unused".into(), 1),
         ("thalamus_routing_paid_credits".into(), 1),
         ("thalamus_limits_word".into(), 1),
         ("thalamus_budget_release_owner".into(), 1),
@@ -133,6 +137,7 @@ fn new_chains() -> BTreeMap<String, u32> {
         ("thalamus_late_dispatch_epoch".into(), 1),
         ("thalamus_card_withdrawal".into(), 1),
         ("thalamus_head_backup".into(), 1),
+        ("thalamus_own_signs".into(), 1),
         ("thalamus_call_recovery".into(), 1),
         ("thalamus_idle_checks".into(), 1),
         ("thalamus_closed_parts".into(), 1),
@@ -773,6 +778,8 @@ fn a_previous_store_upgrades_to_an_indexed_delivery_retirement_lookup() {
     previous.remove("thalamus_late_dispatch_epoch");
     previous.remove("thalamus_card_withdrawal");
     previous.remove("thalamus_head_backup");
+    previous.remove("thalamus_budget_release_unused");
+    previous.remove("thalamus_own_signs");
     previous.remove("thalamus_call_recovery");
     previous.remove("thalamus_idle_checks");
     previous.remove("thalamus_closed_parts");
@@ -857,6 +864,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
             name.contains("harness_runner_routing_admissions")
                 || name.starts_with("harness_runner_legacy_discard")
                 || name.starts_with("harness_runner_stream_discard")
+                || name.starts_with("harness_runner_fragment_delete")
                 || name.starts_with("harness_runner_held_step")
                 || name.starts_with("harness_runner_card_withdrawal")
                 || name.ends_with("_late_dispatch_epoch")
@@ -891,6 +899,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
                         | "harness_runner_move_stream"
                         | "harness_runner_move_stream_id"
                         | "harness_runner_open_turn_note"
+                        | "harness_runner_own_signs"
                         | "harness_runner_payer_pending_run"
                         | "harness_runner_pending_import"
                         | "harness_runner_restored_session"
@@ -922,6 +931,8 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
             "harness_runner_closed_part_collect",
             "harness_runner_closed_part_locator",
             "harness_runner_closed_session_part",
+            "harness_runner_fragment_delete_due",
+            "harness_runner_fragment_delete_session",
             "harness_runner_held_step_number",
             "harness_runner_held_step_ref",
             "harness_runner_legacy_discard_attempted",
@@ -962,6 +973,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
             "harness_runner_client_message",
             "harness_runner_closed_part",
             "harness_runner_closed_session",
+            "harness_runner_fragment_delete",
             "harness_runner_head_backup",
             "harness_runner_held_step",
             "harness_runner_imported_display",
@@ -975,6 +987,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
             "harness_runner_move_stream",
             "harness_runner_move_stream_id",
             "harness_runner_moved_message",
+            "harness_runner_own_signs",
             "harness_runner_payer_pending_run",
             "harness_runner_pending_import",
             "harness_runner_post_tool",

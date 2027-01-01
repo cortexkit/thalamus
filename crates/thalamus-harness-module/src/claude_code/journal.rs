@@ -48,7 +48,7 @@ use crate::runner::harness_move::transcript::MOVED_PIECES;
 use crate::runner::DispatchMark;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -311,6 +311,11 @@ pub struct EntryRef {
     /// `.<n>` for the n-th repeat of an identical earlier message. It equals `mid` for an
     /// entry still keyed by its content hash.
     pub hash_mid: String,
+}
+
+pub(crate) struct KeptPartRow {
+    pub body: Value,
+    pub tool_names: BTreeMap<String, String>,
 }
 
 /// The entry a message of a model request is ([`Journal::known`]): its id, its ordinal
@@ -911,9 +916,15 @@ impl Journal {
     /// out of the session's model requests ([`image_note::Notes::for_session`]).
     pub fn for_session(path: impl Into<PathBuf>, rules: u32) -> Self {
         let path = path.into();
-        let image_notes = image_note::Notes::for_session(&path, rules);
+        Self::for_kept_part(path.clone(), &path, rules)
+    }
+
+    /// Read the private rebuilt file, but recognize image paths by the original session folder.
+    pub(crate) fn for_kept_part(path: PathBuf, original_file: &Path, rules: u32) -> Self {
+        let image_notes = image_note::Notes::for_session(original_file, rules);
         let note_marks = image_notes.clone().or_else(|| {
-            super::process::session_folder(&path).map(|folder| image_note::Notes::new(&folder))
+            super::process::session_folder(original_file)
+                .map(|folder| image_note::Notes::new(&folder))
         });
         Self {
             image_notes,
@@ -3019,12 +3030,46 @@ impl Journal {
         Ok(out)
     }
 
+    /// Walk the settled entries and the visible end of the last turn without
+    /// retaining their bodies in memory.
+    pub(crate) fn kept_part_rows(
+        &self,
+    ) -> Result<impl Iterator<Item = Result<KeptPartRow, JournalError>> + '_, JournalError> {
+        let history = self.history(true)?;
+        let mut file = self.open()?;
+        Ok((0..history.len()).map(move |at| {
+            let mut tool_names = BTreeMap::new();
+            let body = self.transcript_row_with(&mut file, &history.entry(at), |message| {
+                for block in message["content"].as_array().into_iter().flatten() {
+                    if block["type"] == "tool_use" {
+                        if let (Some(id), Some(name)) =
+                            (block["id"].as_str(), block["name"].as_str())
+                        {
+                            tool_names.insert(id.into(), name.into());
+                        }
+                    }
+                }
+            })?;
+            Ok(KeptPartRow { body, tool_names })
+        }))
+    }
+
     /// [`Self::transcript`]'s row for `entry`.
     fn transcript_row(&self, file: &mut File, entry: &EntryRef) -> Result<Value, JournalError> {
+        self.transcript_row_with(file, entry, |_| {})
+    }
+
+    fn transcript_row_with(
+        &self,
+        file: &mut File,
+        entry: &EntryRef,
+        stored: impl FnOnce(&Value),
+    ) -> Result<Value, JournalError> {
         let hash = unhex(&entry.body_hash).ok_or_else(|| {
             JournalError::Unresolved(format!("entry {} names no hash", entry.mid))
         })?;
         let message = self.read_message(file, &hash)?;
+        stored(&message);
         let mut created = None;
         let mut assistant = None;
         if entry.role == "assistant" {
@@ -3362,11 +3407,6 @@ impl Journal {
             }
         }
         Ok(format!("{{{}}}", out.join(",")).into_bytes())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn marker_body_reads(&self) -> u64 {
-        self.wire_reads.load(std::sync::atomic::Ordering::Relaxed) as u64
     }
 
     /// The line at `span`, as the file holds it.

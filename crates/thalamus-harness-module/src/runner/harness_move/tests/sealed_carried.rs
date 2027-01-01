@@ -948,7 +948,7 @@ async fn a_part_that_is_not_in_place_yet_may_be_asked_for_again_for_ten_minutes(
 
 /// Where the requests and answers of these moves are kept for other modules.
 fn samples() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("test-vectors/thalamus-sealed-part-moves-v1-pretag")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("test-vectors/thalamus-sealed-part-moves-v1.1-pretag")
 }
 
 /// Compare `sample` with the kept files, or write them when `THALAMUS_SEALED_PART_SAMPLES_DIR`

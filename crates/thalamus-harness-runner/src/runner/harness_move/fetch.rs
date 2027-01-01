@@ -81,9 +81,9 @@ impl From<PageError> for Refusal {
     fn from(error: PageError) -> Self {
         match error {
             PageError::Refused { code, message } => match code.as_str() {
-                errors::HARNESS_MOVE_PACKAGE_GONE | errors::HARNESS_MOVE_NOT_PERMITTED => {
-                    Refusal::new(&code, &message, None)
-                }
+                errors::HARNESS_MOVE_PACKAGE_GONE
+                | errors::HARNESS_MOVE_NOT_PERMITTED
+                | errors::HARNESS_MOVE_MEDIA_GONE => Refusal::new(&code, &message, None),
                 // The announced size reaches further than the package.
                 errors::INVALID_PARAMS => invalid("size_mismatch"),
                 _ => away(&format!("{code}: {message}")),
@@ -183,7 +183,14 @@ async fn fetch_all(
             };
             // The digest names the file, so it has to be one.
             let file = into.join(digest_name(&medium.sha256)?);
-            whole.read(route, file).await?;
+            whole.read(route, file).await.map_err(|refusal| {
+                // No harness here stores a message without the bytes that it shows.
+                if refusal.code == errors::HARNESS_MOVE_MEDIA_GONE {
+                    package::media_gone(&medium.sha256)
+                } else {
+                    refusal
+                }
+            })?;
         }
     }
     Ok(Fetched {

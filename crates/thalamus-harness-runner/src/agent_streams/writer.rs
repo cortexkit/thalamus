@@ -322,11 +322,12 @@ impl<T: Transport + ?Sized> Writer<T> {
         self.rewind(cursor, expected).await
     }
 
-    /// Engram lost admitted bytes it hadn't uploaded: its end `at` is below ours. Check
-    /// Engram's digest there against the hash state recorded for that end, and stand the
-    /// cursor there, so the next pass derives the missing frames again from the harness
-    /// data. Stops by name if `at` is no frame end this stream recorded, or the digests
-    /// disagree; never admits at a guessed offset.
+    /// Engram lost admitted bytes: its end `at` is below ours. Check Engram's digest there
+    /// against the hash state recorded for that end, and stand the cursor there, so the next
+    /// pass derives the missing frames again from the harness data. Stops by name if the
+    /// digests disagree. An end that isn't recorded any more (after a repair of Engram's
+    /// database, or without a cloud copy) is found by reading back what Engram has left; never
+    /// admits at a guessed offset.
     pub(crate) async fn rewind(&self, cursor: &mut Cursor, at: u64) -> Outcome {
         let Some(entry) = cursor
             .unconfirmed
@@ -334,13 +335,9 @@ impl<T: Transport + ?Sized> Writer<T> {
             .find(|entry| entry.end == at)
             .cloned()
         else {
-            return Outcome::stop(
-                "agent_stream_engram_end_unknown",
-                format!(
-                    "Engram's end {at} is below ours ({}) and is no frame end this stream recorded",
-                    cursor.end
-                ),
-            );
+            tracing::warn!(target: "agent_streams", session = %cursor.session_ref, from = cursor.end, to = at,
+                "Engram holds less of a stream than it ever reported; reading back what is left");
+            return Outcome::Reread;
         };
         let theirs = match self.door.digest(&cursor.container, Some(at)).await {
             Ok(digest) => digest,

@@ -147,6 +147,7 @@ async fn stopped_fork_pi_reports_during_wind_down_without_admitting_work() {
                     expires_at_ms: u64::MAX,
                     admission_id: "cut-admission".into(),
                     owner: None,
+                    first_step: None,
                 });
                 tx.put_fork_ask(&fork_id, "cut", &ask)
             })

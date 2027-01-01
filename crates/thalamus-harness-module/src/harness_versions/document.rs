@@ -139,8 +139,9 @@ impl Document {
             })
     }
 
-    /// The version an install takes: the named default, and for OpenCode the newest one that
-    /// this build can run. Labels do not depend on install eligibility.
+    /// The version an install takes: the named default, or the newest one that this build knows
+    /// when the default needs a newer build. For OpenCode always the newest one that this build
+    /// can run. Labels do not depend on install eligibility.
     pub fn eligible_default(
         &self,
         harness: Harness,
@@ -155,14 +156,15 @@ impl Document {
             .harnesses
             .get(harness)
             .ok_or(DefaultRefusal::NotListed)?;
-        if harness == Harness::OpenCode {
-            return versions.newest_offered(platform);
-        }
         let entry = versions
             .find(&versions.default)
             .expect("validated list default");
+        if harness == Harness::OpenCode {
+            return versions.newest_offered(harness, platform);
+        }
         if entry.min_level > HARNESS_LIST_LEVEL {
-            return Err(DefaultRefusal::UpdateRequired);
+            let known = versions.newest_offered(harness, platform);
+            return known.or(Err(DefaultRefusal::UpdateRequired));
         }
         entry.eligible(harness, platform)
     }
@@ -282,9 +284,14 @@ impl HarnessList {
         self.versions.iter().find(|entry| entry.version == version)
     }
 
-    /// The newest OpenCode that the list has for a build of this level. A version that needs a
-    /// newer CortexKit has a later level, so it doesn't take a working OpenCode from this one.
-    fn newest_offered(&self, platform: &str) -> Result<EligibleDefault<'_>, DefaultRefusal> {
+    /// The newest version of `harness` that the list has for a build of this level. A version that
+    /// needs a newer CortexKit has a later level, so it doesn't take a working one from this build.
+    fn newest_offered(
+        &self,
+        harness: Harness,
+        platform: &str,
+    ) -> Result<EligibleDefault<'_>, DefaultRefusal> {
+        let opencode = harness == Harness::OpenCode;
         let newer_level = |entry: &Entry| entry.min_level > HARNESS_LIST_LEVEL;
         // OpenCode is installed only together with its sign-in plugins, so an entry without
         // them offers nothing. What an entry of a later level has isn't read.
@@ -292,7 +299,7 @@ impl HarnessList {
             .versions
             .iter()
             .filter(|entry| matches!(entry.label, EntryLabel::Verified))
-            .filter(|entry| entry.sign_ins.is_some() || newer_level(entry))
+            .filter(|entry| !opencode || entry.sign_ins.is_some() || newer_level(entry))
             .peekable();
         if offers.peek().is_none() {
             return Err(DefaultRefusal::NotListed);
@@ -300,9 +307,10 @@ impl HarnessList {
         let mut refusal = DefaultRefusal::UpdateRequired;
         let mut newest: Option<EligibleDefault<'_>> = None;
         for entry in offers.filter(|entry| {
-            !newer_level(entry) && thalamus_harness_opencode::host::runs(&entry.version)
+            !newer_level(entry)
+                && (!opencode || thalamus_harness_opencode::host::runs(&entry.version))
         }) {
-            match entry.eligible(Harness::OpenCode, platform) {
+            match entry.eligible(harness, platform) {
                 Ok(found) => {
                     if !newest.as_ref().is_some_and(|newest| {
                         compare_versions(found.version, newest.version) != Some(Ordering::Greater)

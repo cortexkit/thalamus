@@ -108,6 +108,22 @@ impl MovedMessage {
 }
 
 impl Tx<'_> {
+    /// What a switch kept beside one message, by its primary key.
+    pub(crate) fn moved_beside(&self, mid: &str) -> rusqlite::Result<Option<Beside>> {
+        use rusqlite::OptionalExtension as _;
+        self.tx
+            .prepare_cached(
+                "SELECT beside FROM harness_runner_moved_message WHERE session_ref=?1 AND mid=?2",
+            )?
+            .query_row(params![self.session_ref, mid], |row| {
+                row.get::<_, Option<String>>(0)
+            })
+            .optional()?
+            .flatten()
+            .map(|text| super::decode(&text))
+            .transpose()
+    }
+
     /// Whether a change of harness brought any message into this session. Every other session
     /// pays this one lookup and nothing more.
     fn has_moved_messages(&self) -> rusqlite::Result<bool> {

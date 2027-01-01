@@ -203,6 +203,28 @@ impl Tx<'_> {
             .optional()
     }
 
+    /// The first of the newest rows up to `ordinal` that hold a number above `checkpoint`.
+    /// Reads only those and the one before them.
+    pub(in crate::runner) fn numbered_above(
+        &self,
+        ordinal: u64,
+        checkpoint: u64,
+    ) -> rusqlite::Result<Option<u64>> {
+        let mut query = self.tx.prepare_cached(
+            "SELECT ordinal, high FROM harness_runner_message_numbers
+             WHERE session_ref=?1 AND ordinal<=?2 AND low IS NOT NULL ORDER BY ordinal DESC",
+        )?;
+        let mut rows = query.query(params![self.session_ref, sql_i64(ordinal)?])?;
+        let mut first = None;
+        while let Some(row) = rows.next()? {
+            if read_u64(row, 1)? <= checkpoint {
+                break;
+            }
+            first = Some(read_u64(row, 0)?);
+        }
+        Ok(first)
+    }
+
     /// The ordinal of the first message line `lineage` holds.
     fn first_entry_ordinal(&self, lineage: &str) -> rusqlite::Result<Option<u64>> {
         self.tx.query_row(

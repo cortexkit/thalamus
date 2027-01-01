@@ -98,6 +98,7 @@ pub(super) async fn enqueue(
             role_versions,
             neutral_roles,
             spend_keys_exhausted: false,
+            person_app: false,
         };
         let chat_callback = match runner.personal_callback(&binding) {
             Ok(Some(identity))

@@ -12,6 +12,29 @@ use super::*;
 use serde_json::{json, Value};
 use std::time::Duration;
 
+pub(super) fn capture_log(run: impl FnOnce()) -> String {
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Log {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    tracing::subscriber::with_default(subscriber, run);
+    let bytes = std::mem::take(&mut *log.0.lock().unwrap());
+    String::from_utf8(bytes).unwrap()
+}
+
 #[test]
 fn personal_change_with_the_same_reference_never_reaches_the_managed_stream_inbox() {
     let root = crate::tests::module_data_dir();
@@ -923,6 +946,60 @@ async fn backup_waits_before_retrying_engram_restore_recovery() {
     tokio::time::advance(Duration::from_secs(1)).await;
     driver.settle().await;
     assert_eq!(rig.replay("s1").file, std::fs::read(path).unwrap());
+}
+
+/// Engram's database was repaired, and it holds less of the chat than any end that the producer
+/// remembers. The producer reads back what is left, and sends the rest again.
+#[tokio::test]
+async fn a_stream_goes_on_when_engram_holds_less_than_any_end_it_remembers() {
+    for cloud in [false, true] {
+        for keep_first in [false, true] {
+            let door = || match cloud {
+                true => StandInDoor::uploading(),
+                false => StandInDoor::without_backup(),
+            };
+            let container = container_ref("s1");
+
+            let rig = rig(door());
+            let path = rig.file_head("s1", "s1.jsonl", 1);
+            let mut driver = rig.driver(pacing(), false);
+            let mut ends = Vec::new();
+            for line in ["{\"a\":1}", "{\"b\":2}", "{\"c\":3}"] {
+                append(&path, &[line]);
+                driver.settle().await;
+                ends.push(rig.stored("s1").end);
+            }
+            let left = if keep_first { ends[0] } else { 0 };
+            rig.door.fall_back(&container, left);
+            append(&path, &["{\"d\":4}"]);
+            driver.settle().await;
+            assert_eq!(driver.stopped("s1"), None, "{cloud} {keep_first}");
+            assert_eq!(rig.replay("s1").file, std::fs::read(&path).unwrap());
+
+            let (rig, db) = record_rig_with(door(), "s1");
+            let mut driver = rig.driver(pacing(), false);
+            let mut ends = Vec::new();
+            for n in 1..=3 {
+                db.put(
+                    &format!("msg_{n}"),
+                    "user",
+                    n,
+                    10 + n,
+                    r#"{"text":"sample"}"#,
+                );
+                note(&rig.store, "s1", Change::Finished);
+                driver.settle().await;
+                ends.push(rig.stored("s1").end);
+            }
+            let left = if keep_first { ends[0] } else { 0 };
+            rig.door.fall_back(&container, left);
+            db.put("msg_4", "user", 4, 14, r#"{"text":"sample"}"#);
+            note(&rig.store, "s1", Change::Finished);
+            driver.settle().await;
+            assert_eq!(driver.stopped("s1"), None, "{cloud} {keep_first}");
+            assert_eq!(rig.replay("s1").records, db.expected());
+        }
+    }
 }
 
 /// Engram loses admitted bytes its cloud copy didn't hold. The producer checks Engram's

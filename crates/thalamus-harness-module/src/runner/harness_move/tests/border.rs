@@ -328,9 +328,10 @@ async fn harness_move_after_a_border_is_the_tail_of_the_whole_move() {
     for (shape, direction) in DIRECTIONS {
         let case = format!("{shape:?} to {}", direction.target());
         let turn = per_turn(shape);
+        let all = uncut_source_of(shape, chat(shape, turns(shape))).await;
+        let whole = moved(&all, direction, None).await.unwrap();
         let rig = source_of(shape, chat(shape, turns(shape)), 2 * turn).await;
         let border = border(&rig, 4 * turn as u64);
-        let whole = moved(&rig, direction, None).await.unwrap();
         let bodies = rig.host.messages.load(Ordering::Relaxed);
         let tail = moved(&rig, direction, Some(&border)).await.unwrap();
         let used = turns(shape) * turn - border.ordinal as usize;
@@ -479,16 +480,10 @@ async fn harness_move_refuses_a_misplaced_border_before_it_writes_anything() {
         ("after the cut", at(results + 3), "border_past_cut"),
     ];
     for (case, border, reason) in cases {
-        let request = Translate {
-            session_ref: rig.key.clone(),
-            to: OPENCODE2.into(),
-            model: target_model(),
-            session_name: None,
-            through_mid: Some(rows.last().unwrap()["id"].as_str().unwrap().into()),
-            dry_run: false,
-            border: Some(border),
-        };
-        let refusal = rig.runner.translate(request).await.unwrap_err();
+        let refusal = moved(&rig, Direction::ToOpenCode, Some(&border))
+            .await
+            .err()
+            .unwrap();
         assert_eq!(refusal.code, "harness_move_package_invalid", "{case}");
         assert_eq!(refusal.detail, Some(json!({"reason": reason})), "{case}");
         assert_eq!(move_rows(&rig), 0, "{case}");
@@ -515,34 +510,20 @@ async fn harness_move_keeps_the_recorded_border_across_a_restart() {
     let mut rig = source_of(shape, chat(shape, turns(shape)), 2 * turn).await;
     let recorded = border(&rig, 4 * turn as u64);
     let later = border(&rig, 5 * turn as u64);
-    let request = |border: Option<&Border>| Translate {
+    let request = |border: &Border| MoveFixture {
         session_ref: rig.key.clone(),
         to: OPENCODE2.into(),
         model: target_model(),
         session_name: None,
         through_mid: None,
-        dry_run: false,
-        border: border.cloned(),
+        border: Some(border.clone()),
     };
-    let (again, none, other) = (
-        request(Some(&recorded)),
-        request(None),
-        request(Some(&later)),
-    );
-    rig.runner
-        .freeze_translation(Direction::ToOpenCode, &again)
-        .unwrap();
+    let (again, other) = (request(&recorded), request(&later));
+    record_sealed(&rig.runner, Direction::ToOpenCode, &again).unwrap();
     rig.restart();
-    for request in [&none, &again] {
-        let (_, intent, _, _) = rig
-            .runner
-            .freeze_translation(Direction::ToOpenCode, request)
-            .unwrap();
-        assert_eq!(intent.border.as_ref(), Some(&recorded));
-    }
-    let refusal = rig
-        .runner
-        .freeze_translation(Direction::ToOpenCode, &other)
+    let (_, intent, _, _) = record_sealed(&rig.runner, Direction::ToOpenCode, &again).unwrap();
+    assert_eq!(intent.border.as_ref(), Some(&recorded));
+    let refusal = record_sealed(&rig.runner, Direction::ToOpenCode, &other)
         .err()
         .unwrap();
     assert_eq!(refusal.detail, Some(json!({"reason": "sealed_mismatch"})));
@@ -551,40 +532,11 @@ async fn harness_move_keeps_the_recorded_border_across_a_restart() {
         .runner
         .store
         .read(&rig.key, |tx| {
-            tx.tx
-                .query_row("SELECT request FROM runner_move_reply", [], |row| {
-                    row.get(0)
-                })
-        })
-        .unwrap();
-    assert!(!stored.contains("border"), "{stored}");
-}
-
-#[tokio::test]
-async fn harness_move_without_a_border_records_none() {
-    let shape = Shape::ClaudeCode;
-    let turn = per_turn(shape);
-    let rig = source_of(shape, chat(shape, 3), turn).await;
-    rig.runner
-        .freeze_translation(
-            Direction::ToOpenCode,
-            &Translate {
-                session_ref: rig.key.clone(),
-                to: OPENCODE2.into(),
-                model: target_model(),
-                session_name: None,
-                through_mid: None,
-                dry_run: false,
-                border: None,
-            },
-        )
-        .unwrap();
-    let stored: String = rig
-        .runner
-        .store
-        .read(&rig.key, |tx| {
-            tx.tx
-                .query_row("SELECT reply FROM runner_move_reply", [], |row| row.get(0))
+            tx.tx.query_row(
+                "SELECT request FROM runner_move_reply WHERE op='harness_move.translate.opencode2'",
+                [],
+                |row| row.get(0),
+            )
         })
         .unwrap();
     assert!(!stored.contains("border"), "{stored}");

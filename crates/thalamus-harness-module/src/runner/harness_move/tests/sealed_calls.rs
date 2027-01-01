@@ -1137,10 +1137,6 @@ async fn assert_only_answers_what_was(rig: &Rig) {
     for (method, params) in [
         (FREEZE, json!({})),
         (FREEZE, freeze_request("again", "again", OPENCODE2, None)),
-        (
-            TRANSLATE,
-            json!({"to": OPENCODE2, "model": model(OPENCODE2)}),
-        ),
     ] {
         let refused = call(&rig.runner, &owner, method, params).await.unwrap_err();
         assert_eq!(refused.code, "session_left", "{method}");
@@ -1599,6 +1595,16 @@ async fn a_freeze_holds_nothing_while_it_seals() {
 }
 
 #[tokio::test]
+async fn sealed_freeze_refuses_the_current_harness_without_holding_the_chat() {
+    let (_world, rig) = usual(Shape::Opencode2).await;
+    let refusal = freeze(&rig.runner, &owner_of(&rig), "same-program", OPENCODE2)
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code, "harness_move_unsupported");
+    rig.runner.check_move_intake(&rig.key).unwrap();
+}
+
+#[tokio::test]
 async fn a_freeze_belongs_to_one_move_and_one_key() {
     let (mut world, mut rig) = usual(Shape::Opencode2).await;
     let owner = owner_of(&rig);
@@ -1670,26 +1676,40 @@ async fn an_export_asked_for_again_while_it_runs_gives_the_same_package() {
         .unwrap();
 }
 
-/// A chat that never moved can go without sealed files. One that depends on them can't.
 #[tokio::test]
-async fn a_chat_that_cannot_be_sealed_moves_only_when_it_never_did() {
+async fn a_locked_vault_refuses_both_freezes_without_holding_either_chat() {
+    async fn assert_accepts_a_notice(rig: &Rig, owner: &Binding) {
+        let accepted = dispatch(
+            &rig.runner,
+            owner,
+            "session.send",
+            json!({
+                "prompt":"Still taking messages", "send_id":"while-locked", "notice":true,
+                "delivery":["tool_result", "steer"],
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(accepted["state"], "pending");
+    }
+
     let (system, tools) = surface();
     let (mut world, mut first) = usual(Shape::Opencode2).await;
     world.vault.locked.store(true, Ordering::SeqCst);
     let owner = owner_of(&first);
-    let answer = freeze(&first.runner, &owner, "locked", CLAUDE_CODE)
-        .await
-        .unwrap();
-    assert!(answer.get("sealed").is_none(), "{answer}");
-    assert_eq!(answer["idle"], true);
-    let no_parts = json!({"move_id": "locked", "through_mid": answer["through"]["mid"],
-        "reader": "thalamus-harness", "request_key": "e", "sealed": true});
-    let refused = call(&first.runner, &owner, "harness_move.export", no_parts)
+    let refused = freeze(&first.runner, &owner, "one", CLAUDE_CODE)
         .await
         .unwrap_err();
     assert_eq!(refused.code, "sealed_history_unavailable");
-    let abort = json!({"move_id": "locked", "request_key": "a"});
-    call(&first.runner, &owner, ABORT, abort).await.unwrap();
+    assert_eq!(refused.detail, Some(json!({"reason": "key_unavailable"})));
+    first.runner.check_move_intake(&first.key).unwrap();
+    assert!(first
+        .runner
+        .store
+        .read(&first.key, |tx| state::hold_at_source(tx.tx, &first.key))
+        .unwrap()
+        .is_none());
+    assert_accepts_a_notice(&first, &owner).await;
 
     world.vault.locked.store(false, Ordering::SeqCst);
     first.runner = world.runner();
@@ -1720,17 +1740,48 @@ async fn a_chat_that_cannot_be_sealed_moves_only_when_it_never_did() {
         .unwrap_err();
     assert_eq!(refused.code, "sealed_history_unavailable");
     assert_eq!(refused.detail, Some(json!({"reason": "key_unavailable"})));
-    // The hold stays until the coordinator aborts.
-    second.runner = world.runner();
-    assert!(second.runner.check_move_intake(&second.key).is_err());
-    let abort = json!({"move_id": "two", "request_key": "a"});
-    call(&second.runner, &owner, ABORT, abort).await.unwrap();
     second.runner.check_move_intake(&second.key).unwrap();
+    assert!(second
+        .runner
+        .store
+        .read(&second.key, |tx| state::hold_at_source(tx.tx, &second.key))
+        .unwrap()
+        .is_none());
+    assert_accepts_a_notice(&second, &owner).await;
+    world.vault.locked.store(false, Ordering::SeqCst);
+    second.runner = world.runner();
+    let answer = freeze(&second.runner, &owner, "two", OPENCODE2)
+        .await
+        .unwrap();
+    assert_eq!(answer["idle"], true);
+    assert!(answer["sealed"].is_object());
+}
+
+/// The free space that a change of program needs.
+const FLOOR: u64 = 512 * 1024 * 1024;
+
+/// A later summary leaves more to seal while the chat is already held for its move.
+#[tokio::test]
+async fn sealed_freeze_lets_go_of_a_held_chat_when_the_disk_has_filled_up() {
+    let (mut world, mut rig) = usual(Shape::Opencode2).await;
+    let owner = owner_of(&rig);
+    freeze(&rig.runner, &owner, "one", CLAUDE_CODE)
+        .await
+        .unwrap();
+    assert!(rig.runner.check_move_intake(&rig.key).is_err());
+    rig.hand_over(1).await;
+
+    world.available_archive_bytes = Some(FLOOR - 1);
+    rig.runner = world.runner();
+    let request = freeze_request("one", "one/again", CLAUDE_CODE, None);
+    let refused = until_idle(&rig.runner, &owner, request).await.unwrap_err();
+    assert_eq!(refused.detail.unwrap()["reason"], "not_enough_space");
+    rig.runner.check_move_intake(&rig.key).unwrap();
+    assert!(state_of(&rig).is_none());
 }
 
 #[tokio::test]
 async fn sealed_freeze_refuses_low_archive_space_before_holding_the_chat() {
-    const FLOOR: u64 = 512 * 1024 * 1024;
     let (mut world, mut rig) = usual(Shape::Opencode2).await;
     world.available_archive_bytes = Some(FLOOR - 1);
     rig.runner = world.runner();
@@ -1759,6 +1810,11 @@ async fn sealed_freeze_refuses_low_archive_space_before_holding_the_chat() {
     let sealed = &metrics["components"]["sealed_history"];
     assert_eq!(sealed["ready"], false);
     assert!(sealed["reason"].as_str().unwrap().contains("5 GiB"));
+    assert_eq!(
+        sealed["chats"],
+        json!({"total": 0, "waiting": 0, "refused": 0}),
+        "the move was refused before the job heard of the chat"
+    );
 
     world.available_archive_bytes = Some(FLOOR);
     rig.runner = world.runner();
@@ -1768,6 +1824,11 @@ async fn sealed_freeze_refuses_low_archive_space_before_holding_the_chat() {
     assert_eq!(answer["idle"], true);
     let parts = sealed_parts(&answer);
     assert!(!parts.is_empty());
+    let health = crate::health::Health::default();
+    health.runner(&rig.runner);
+    let (_, _, metrics) = health.report();
+    let chats = &metrics["components"]["sealed_history"]["chats"];
+    assert_eq!((&chats["total"], &chats["refused"]), (&json!(1), &json!(0)));
     call(
         &rig.runner,
         &owner,
@@ -1834,7 +1895,9 @@ async fn sealed_chat_reopened_without_an_archive_keeps_its_live_messages() {
     let refused = freeze(&second.runner, &owner, "after-rollback", OPENCODE2)
         .await
         .unwrap_err();
-    assert_eq!(refused.code, "invalid_request");
+    assert_eq!(refused.code, "sealed_history_unavailable");
+    assert_eq!(refused.detail, Some(json!({"reason":"unsupported"})));
+    second.runner.check_move_intake(&second.key).unwrap();
 
     second.runner = world.runner();
     assert_eq!(
@@ -2233,13 +2296,16 @@ async fn a_left_sessions_retention_clock_stands_still() {
 
 #[tokio::test]
 async fn role_describe_advertises_sealed_history() {
-    let (_world, rig) = usual(Shape::Opencode2).await;
+    let (world, rig) = usual(Shape::Opencode2).await;
+    crate::agent_streams::kept_part_file::attach_without_backup(&rig.runner, &world.root());
     let owner = owner_of(&rig);
     let answer = dispatch(&rig.runner, &owner, "role.describe", json!({}))
         .await
         .unwrap();
     cortexkit_role_llm_runner::describe::check_describe(&answer).unwrap();
-    let readable = thalamus_harness_archive::readable_formats();
+    let mut readable = thalamus_harness_archive::readable_formats();
+    readable.push("reply-section-signs/v1".into());
+    readable.sort_unstable();
     assert_eq!(
         answer["sealed_history"],
         json!({"store": "thalamus-harness", "reads": ["thalamus-harness", "broca"],
@@ -2256,6 +2322,7 @@ async fn role_describe_advertises_sealed_history() {
         record_describe(&answer);
     })
     .await;
+    rig.runner.stop_kept_parts();
 }
 
 /// A release changes the implementation version, not the shape of the recorded answer.
@@ -2270,7 +2337,7 @@ fn record_describe(answer: &Value) {
         return;
     }
     let mut recorded: Value = serde_json::from_str(include_str!(
-        "../../../../test-vectors/thalamus-sealed-history-describe-v5.8/role-describe.json"
+        "../../../../test-vectors/thalamus-sealed-history-describe-v5.13/role-describe.json"
     ))
     .unwrap();
     assert_eq!(answer["implementation_version"], env!("CARGO_PKG_VERSION"));

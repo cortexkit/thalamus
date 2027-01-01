@@ -599,10 +599,17 @@ async fn real_opencode2_the_watcher_retries_an_ending_on_the_attached_replacemen
     )
     .await;
     assert!(watcher.is_none(), "only the host watcher should run");
-    let pid = running
-        .server_pid()
-        .await
-        .expect("the replacement is attached");
+    // The replacement starts beside the module.
+    let pid = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        loop {
+            if let Some(pid) = running.server_pid().await {
+                return pid;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the replacement is attached");
     assert!(
         ending_recorded(&rig),
         "the first ending attempt was not held"
