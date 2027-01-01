@@ -2296,7 +2296,8 @@ async fn a_left_sessions_retention_clock_stands_still() {
 
 #[tokio::test]
 async fn role_describe_advertises_sealed_history() {
-    let (_world, rig) = usual(Shape::Opencode2).await;
+    let (world, rig) = usual(Shape::Opencode2).await;
+    crate::agent_streams::kept_part_file::attach_without_backup(&rig.runner, &world.root());
     let owner = owner_of(&rig);
     let answer = dispatch(&rig.runner, &owner, "role.describe", json!({}))
         .await
@@ -2321,6 +2322,7 @@ async fn role_describe_advertises_sealed_history() {
         record_describe(&answer);
     })
     .await;
+    rig.runner.stop_kept_parts();
 }
 
 /// A release changes the implementation version, not the shape of the recorded answer.
@@ -2335,7 +2337,7 @@ fn record_describe(answer: &Value) {
         return;
     }
     let mut recorded: Value = serde_json::from_str(include_str!(
-        "../../../../test-vectors/thalamus-sealed-history-describe-v5.12/role-describe.json"
+        "../../../../test-vectors/thalamus-sealed-history-describe-v5.13/role-describe.json"
     ))
     .unwrap();
     assert_eq!(answer["implementation_version"], env!("CARGO_PKG_VERSION"));

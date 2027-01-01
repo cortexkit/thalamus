@@ -701,6 +701,64 @@ fn decode<T: DeserializeOwned>(text: &str) -> rusqlite::Result<T> {
     })
 }
 
+pub(crate) struct FragmentSession {
+    pub(crate) harness: String,
+    session: String,
+    lineage: String,
+    incarnation: Option<String>,
+    expired: bool,
+}
+
+impl FragmentSession {
+    pub(crate) fn incarnation(self) -> String {
+        self.incarnation
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| super::legacy_incarnation(&self.session, &self.lineage))
+    }
+}
+
+pub(crate) fn fragment_session(
+    conn: &rusqlite::Connection,
+    session_ref: &str,
+) -> rusqlite::Result<Option<FragmentSession>> {
+    // The stream and discard workers don't need the session's shared record parts.
+    conn.prepare_cached(
+        "SELECT json_extract(record,'$.harness'), json_extract(record,'$.session'),
+                json_extract(record,'$.lineage'), json_extract(record,'$.incarnation'),
+                json_extract(record,'$.expired_at') IS NOT NULL
+         FROM harness_runner_session WHERE session_ref=?1",
+    )?
+    .query_row([session_ref], |row| {
+        Ok(FragmentSession {
+            harness: row.get(0)?,
+            session: row.get(1)?,
+            lineage: row.get(2)?,
+            incarnation: row.get(3)?,
+            expired: row.get(4)?,
+        })
+    })
+    .optional()
+}
+
+pub(crate) fn fragment_binding(
+    conn: &rusqlite::Connection,
+    session_ref: &str,
+) -> rusqlite::Result<Option<(FragmentSession, Option<u64>)>> {
+    let Some(record) = fragment_session(conn, session_ref)?.filter(|r| !r.expired) else {
+        return Ok(None);
+    };
+    // The index preserves the host's written time across moves. Activity and store update
+    // times can be much newer than the messages already held in the backup.
+    let first = conn
+        .prepare_cached(
+            "SELECT written_at FROM harness_runner_message_index WHERE session_ref=?1
+             ORDER BY ordinal LIMIT 1",
+        )?
+        .query_row([session_ref], |row| read_u64(row, 0))
+        .optional()?;
+    Ok(Some((record, first)))
+}
+
 pub(crate) mod user_commands;
 
 impl<'a> Tx<'a> {

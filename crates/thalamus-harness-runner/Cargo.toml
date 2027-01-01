@@ -1,6 +1,6 @@
 [package]
 name = "thalamus-harness-runner"
-version = "0.1.11"
+version = "0.1.12"
 edition = "2021"
 license.workspace = true
 publish = false
@@ -77,7 +77,7 @@ jsonschema = { version = "=0.58.6", default-features = false }
 # zone is accepted the same on every platform the module runs on.
 # Log capture for the test-only code a test-seams build compiles.
 tracing-subscriber = { version = "0.3", optional = true }
-jiff = { version = "0.2.39", default-features = false, features = ["std", "tzdb-bundle-always"] }
+jiff = { version = "0.2.39", default-features = false, features = ["std", "tzdb-bundle-always", "tz-system"] }
 
 [target.'cfg(unix)'.dependencies]
 # Directory-relative blob reads, and the process CPU clock for test measurements.

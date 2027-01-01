@@ -1547,6 +1547,13 @@ impl Runner {
         session_ref: &str,
     ) -> Result<Option<SessionRecord>, Refusal> {
         self.observed(session_ref)?;
+        self.unobserved_readable_snapshot(session_ref)
+    }
+
+    pub(super) fn unobserved_readable_snapshot(
+        &self,
+        session_ref: &str,
+    ) -> Result<Option<SessionRecord>, Refusal> {
         let Some(session) = self.session(session_ref)? else {
             return Ok(None);
         };
@@ -3721,7 +3728,12 @@ impl Runner {
         self.put_model_change(&session_ref, &current, None, &mut model_change)?;
         drop(_guard.take());
         Ok(self
-            .whole_head(&session_ref, head, waiting, model_change)
+            .whole_head(
+                &session_ref,
+                head.with_kept_parts(self.kept_part_count(&session_ref, &current.incarnation())),
+                waiting,
+                model_change,
+            )
             .await)
     }
 

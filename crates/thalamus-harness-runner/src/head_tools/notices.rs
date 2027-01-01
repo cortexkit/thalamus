@@ -157,6 +157,7 @@ impl NoticeSender for RunnerNotices {
                 role_versions: None,
                 neutral_roles: false,
                 spend_keys_exhausted: false,
+                person_app: false,
             };
             if binding.session_ref().ok().as_deref() != Some(self.reference.as_str()) {
                 return false;

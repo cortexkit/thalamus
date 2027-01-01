@@ -123,6 +123,7 @@ impl Runner {
         runner.end_forks_for_arrival()?;
         // The check whether the agent was deleted, saved when an earlier stay of the chat on
         // this computer ended. It would delete the backup of the chat that arrives.
+        crate::agent_streams::discard::cancel_unconfirmed(tx, key)?;
         tx.execute(
             "DELETE FROM harness_runner_stream_discard WHERE session_ref=?1",
             [key],

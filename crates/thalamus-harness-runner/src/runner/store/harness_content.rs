@@ -422,6 +422,34 @@ pub struct PiFound {
     pub last_edit: Option<Value>,
 }
 
+impl PiFound {
+    pub fn is_message(entry: &Value) -> bool {
+        matches!(
+            entry["type"].as_str(),
+            Some("message" | "custom_message" | "branch_summary")
+        )
+    }
+
+    /// Apply the last active-path edit and the same cleaning a stored read uses.
+    pub fn served(self) -> Result<Value, String> {
+        serve_pi_entry(self.entry, self.last_edit.as_ref())
+    }
+}
+
+fn serve_pi_entry(mut entry: Value, last_edit: Option<&Value>) -> Result<Value, String> {
+    use cortexkit_role_llm_runner::serializer_profile::{pi_served_body, PiEdit};
+    let edit = match last_edit {
+        None => PiEdit::None,
+        Some(edit) if edit["replacement"].is_null() => PiEdit::Removed,
+        Some(edit) => PiEdit::Replaced(&edit["replacement"]),
+    };
+    // The delivery mark was removed before runner intake applied any edit.
+    super::entry_codec::pi_delivery::unmark_entry(&mut entry);
+    omit_pi_tool_display(&mut entry);
+    pi_served_body(&entry, edit)
+        .map_err(|error| format!("Pi entry {} unreadable: {error}", entry["id"]))
+}
+
 /// Why a Pi journal read failed.
 pub enum PiReadError {
     /// `serve` refused an entry, for this reason.
@@ -1263,7 +1291,6 @@ impl HarnessContent for PiJournal {
     }
 
     fn messages(&self, mids: &[&str]) -> Result<HashMap<String, Value>, String> {
-        use cortexkit_role_llm_runner::serializer_profile::{pi_served_body, PiEdit};
         #[cfg(any(test, feature = "test-seams"))]
         if !mids.is_empty() {
             check_history_read(&self.native)?;
@@ -1276,19 +1303,7 @@ impl HarnessContent for PiJournal {
             .map_err(|error| format!("harness store unreadable: {error}"))?;
         let mut out = HashMap::with_capacity(found.len());
         for (id, found) in found {
-            let edit = match &found.last_edit {
-                None => PiEdit::None,
-                Some(edit) if edit["replacement"].is_null() => PiEdit::Removed,
-                Some(edit) => PiEdit::Replaced(&edit["replacement"]),
-            };
-            // Served as the runner stored it: without the module's command mark, which
-            // goes before any edit applies (`window_ingest::pi_served`).
-            let mut entry = found.entry;
-            super::entry_codec::pi_delivery::unmark_entry(&mut entry);
-            omit_pi_tool_display(&mut entry);
-            let served = pi_served_body(&entry, edit)
-                .map_err(|error| format!("Pi entry {id} unreadable: {error}"))?;
-            out.insert(id, served);
+            out.insert(id, found.served()?);
         }
         Ok(out)
     }
@@ -1302,26 +1317,11 @@ impl PiJournal {
         after: Option<&str>,
         total: usize,
     ) -> Result<Option<Vec<Row>>, String> {
-        use cortexkit_role_llm_runner::serializer_profile::{pi_served_body, PiEdit};
         #[cfg(any(test, feature = "test-seams"))]
         check_history_read(&self.native)?;
-        let serve = |mut entry: Value, last_edit: Option<&Value>| {
-            let message = matches!(
-                entry["type"].as_str(),
-                Some("message" | "custom_message" | "branch_summary")
-            );
-            let served = if message {
-                let edit = match last_edit {
-                    None => PiEdit::None,
-                    Some(edit) if edit["replacement"].is_null() => PiEdit::Removed,
-                    Some(edit) => PiEdit::Replaced(&edit["replacement"]),
-                };
-                // Served as the runner stored it: without the module's command mark, which
-                // goes before any edit applies (`window_ingest::pi_served`).
-                super::entry_codec::pi_delivery::unmark_entry(&mut entry);
-                omit_pi_tool_display(&mut entry);
-                pi_served_body(&entry, edit)
-                    .map_err(|error| format!("Pi entry {} unreadable: {error}", entry["id"]))?
+        let serve = |entry: Value, last_edit: Option<&Value>| {
+            let served = if PiFound::is_message(&entry) {
+                serve_pi_entry(entry, last_edit)?
             } else {
                 entry
             };

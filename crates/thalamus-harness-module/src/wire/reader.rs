@@ -2,7 +2,7 @@
 use cortexkit_role_llm_runner::SESSION_NEUTRAL_ROLES_CAPABILITY as NEUTRAL_ROLES;
 use serde_json::Value;
 use std::collections::BTreeMap;
-use subc_protocol::{scope::ScopeStamp, RouteTarget};
+use subc_protocol::{peer::RouteBindPeer, scope::ScopeStamp, Principal, RouteTarget};
 
 // Replace this with the confined member of subc_protocol's RouteBindBody when published.
 #[derive(Clone, Copy, Debug, serde::Deserialize)]
@@ -52,6 +52,7 @@ pub(super) struct Reader {
     pub(crate) has_scope: bool,
     pub confined: Option<Confined>,
     pub spend_keys_exhausted: bool,
+    pub person_app: bool,
 }
 
 impl Reader {
@@ -70,6 +71,7 @@ impl Reader {
         let reader = Self {
             personal,
             app,
+            person_app: is_person_app(body, target),
             has_scope,
             confined: if app && trial_is_unconfined() {
                 Some(Confined::No)
@@ -92,6 +94,22 @@ impl Reader {
     }
 }
 
+fn is_person_app(body: &Value, target: &RouteTarget) -> bool {
+    if !matches!(target, RouteTarget::ManagementSurface { .. })
+        || !body["identity"]["session"]
+            .as_str()
+            .is_some_and(|session| !session.is_empty())
+    {
+        return false;
+    }
+    // Connected Devices opens session routes on behalf of paired devices.
+    let paired = matches!(serde_json::from_value(body["principal"].clone()),
+        Ok(Principal::Reserved { module_id }) if module_id == "callosum");
+    paired
+        || serde_json::from_value::<RouteBindPeer>(body.clone())
+            .is_ok_and(|peer| peer.operator_app.is_some())
+}
+
 #[cfg(test)]
 fn reader(bind: &Value) -> Reader {
     Reader::from_bind(
@@ -101,6 +119,23 @@ fn reader(bind: &Value) -> Reader {
         },
     )
     .0
+}
+
+#[test]
+fn kept_part_person_app_comes_only_from_daemon_session_bind_facts() {
+    use serde_json::json;
+
+    let mut bind =
+        json!({"identity":{"harness":"pi","session":"chat"}, "principal":{"kind":"direct"}});
+    assert!(!reader(&bind).person_app);
+    bind["operator_app"] = json!({"app":"the-desktop", "pid":42});
+    assert!(reader(&bind).person_app);
+    bind["operator_app"]["pid"] = json!("bogus");
+    assert!(!reader(&bind).person_app);
+    bind["principal"] = json!({"kind":"reserved", "module_id":"callosum"});
+    assert!(reader(&bind).person_app);
+    bind["identity"]["session"] = json!("");
+    assert!(!reader(&bind).person_app);
 }
 
 #[test]

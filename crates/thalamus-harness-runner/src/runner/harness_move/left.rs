@@ -42,7 +42,10 @@ impl Runner {
         reference: &str,
         method: &str,
     ) -> Result<(), Refusal> {
-        if ANSWERED.contains(&method) || self.store.cuts.gate.check(reference).is_ok() {
+        if ANSWERED.contains(&method)
+            || crate::runner::kept_part_ops::OPS.contains(&method)
+            || self.store.cuts.gate.check(reference).is_ok()
+        {
             return Ok(());
         }
         let (left, sealed) = self.store.read(reference, |tx| {
@@ -243,9 +246,12 @@ impl Runner {
         if session.expired_at.is_some() {
             return Ok(());
         }
-        if session.released.is_none() {
+        if !session.release_kept_history || session.released.is_none() {
             let now = self.now();
-            session.released = Some(Released::new(now, now.max(session.last_activity)));
+            session.release_kept_history = true;
+            session
+                .released
+                .get_or_insert_with(|| Released::new(now, now.max(session.last_activity)));
             self.store
                 .write_harness_release(reference, |tx| tx.put_session(&session, now))?;
             self.wake.notify_one();

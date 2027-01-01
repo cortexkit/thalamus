@@ -116,6 +116,8 @@ pub(crate) fn manifest_with_harnesses(
                 // Asks the daemon to say on a phone's route whether that phone proved that it
                 // runs the released app (`paired_device`).
                 subc_protocol::peer::PEER_BUILD_CAPABILITY.into(),
+                // A kept-part deletion may come directly from an app the daemon recognizes.
+                subc_protocol::peer::OPERATOR_APP_CAPABILITY.into(),
                 // A restart waits until Claude Code and Antigravity have finished their step.
                 subc_protocol::session::ACCEPTING_DRAIN_CAPABILITY.into(),
             ],
@@ -860,6 +862,18 @@ pub(crate) fn open_runner(
         connection_file_path.to_path_buf(),
         Some(root),
     )?;
+    let kept_parts_door = Arc::new(crate::agent_streams::live::SubcDoor::with_upgrade(
+        connection_file_path.to_path_buf(),
+        nonce,
+        runner.daemon_upgrade.clone(),
+    ));
+    runner.start_kept_parts(
+        root,
+        crate::agent_streams::door::Door::new(kept_parts_door),
+        Box::new(crate::agent_streams::kept_part_file::Service(
+            Arc::downgrade(&runner),
+        )),
+    );
     // Nothing below fails. What outlives the runner starts only here, so an attempt that
     // failed above leaves nothing running beside the next one.
     crate::native_tools::late_events::start(
@@ -2051,6 +2065,7 @@ async fn run_inner(
     serving.send_replace(Serving::Unavailable);
     if let Some(runner) = &runner {
         runner.stop_import_conversions();
+        runner.stop_kept_parts();
     }
     drop(producer);
     drop(recovery_jobs);
@@ -3296,6 +3311,7 @@ async fn serve_control<R: AsyncRead + Unpin>(
                                 role_versions: None,
                                 neutral_roles: false,
                                 spend_keys_exhausted: false,
+                                person_app: false,
                             })
                         });
                         let route = match crate::runner::harness_move::admit(operation, principal, scoped, move_binding.as_ref()) {
@@ -3364,6 +3380,7 @@ async fn serve_control<R: AsyncRead + Unpin>(
                                 role_versions: None,
                                 neutral_roles: false,
                                 spend_keys_exhausted: false,
+                                person_app: false,
                             })
                         });
                         let (runner, egress) = (serving.clone(), tx.clone());
@@ -3583,6 +3600,7 @@ async fn serve_control<R: AsyncRead + Unpin>(
                             role_versions: reader.and_then(|r| r.role_versions.clone()),
                             neutral_roles: reader.is_some_and(|r| r.neutral_roles),
                             spend_keys_exhausted: reader.is_some_and(|r| r.spend_keys_exhausted),
+                            person_app: reader.is_some_and(|r| r.person_app),
                         };
                         let egress = tx.clone();
                         let waited = serving.clone();

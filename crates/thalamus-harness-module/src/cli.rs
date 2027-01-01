@@ -1024,6 +1024,7 @@ mod tests {
                     ("thalamus-personal-notices", 1_u32),
                     ("thalamus_media_boundary", 1_u32),
                     ("thalamus_legacy_discard", 1_u32),
+                    ("thalamus_fragment_delete", 1_u32),
                     ("thalamus_tool_call_prune", 1_u32),
                     ("thalamus_retirement_erase", 1_u32),
                     ("thalamus_delivery_session_index", 1_u32),

@@ -1,7 +1,7 @@
 # The llm-runner surface
 
 The `thalamus-harness` module serves the CortexKit `llm-runner/v1` role, as defined by
-`cortexkit-role-llm-runner` (pinned at `=0.10.117` in `Cargo.toml`), for OpenCode 2,
+`cortexkit-role-llm-runner` (pinned at `=0.10.126` in `Cargo.toml`), for OpenCode 2,
 Pi, Claude Code, and Antigravity sessions. This document says what it declares to each harness's
 sessions and how this runner behaves where the contract leaves a choice; the contract
 crate defines every op, member and code.
@@ -96,7 +96,7 @@ the files can't be read just now, and Agent Coordination then offers no move to 
 runner. `reply-section-signs/v1` among them stands for the text of imported replies: the
 runner keeps each as the source served it. A chat needs it when one of its replies has a
 section sign of its own ("§ 433 BGB"), which a runner without the name would take out. `exports` and `imports` name OpenCode 2, Claude Code, Pi and Antigravity
-([recorded answer](../crates/thalamus-harness-module/test-vectors/thalamus-sealed-history-describe-v5.12/)).
+([recorded answer](../crates/thalamus-harness-module/test-vectors/thalamus-sealed-history-describe-v5.13/)).
 It lists `harness_move.freeze`, `harness_move.export`,
 `harness_move.import`, `harness_move.abort`, `harness_move.package_page`,
 `harness_move.media_page`, `harness_move.release_package`, `sealed_history.leave`,
@@ -2581,6 +2581,28 @@ The versioned `session-plan-view-v1` sample set in
 request params and wire reply bodies for OpenCode 2 and Claude Code, including a
 pending change, its application, and the no-plan and not-ready refusals. Its README
 describes provenance and deliberately absent fields; `SHA256SUMS` pins every file.
+
+### Earlier messages kept aside
+
+After a restore, Backup and Restore can keep earlier messages when a gap makes it
+impossible to join them to the chat. The four hosted harnesses declare `kept_parts`.
+`session.head` shows a locally cached count when known and nonzero; it never waits
+for Backup and Restore. The count is refreshed every ten minutes and when a list
+finds a different count. `session.kept_parts` asks for the current list and says
+which parts can be read. Only parts bound to that chat's lifetime are listed,
+counted, saved, read or dropped. After a chat moves to a different harness, the parts
+stay with the old session, even though its head no longer answers.
+
+To save a part, ask `session.kept_part_file` for a Markdown document. It contains
+only what a person could see in the chat and ends with a notice that messages are
+missing. Once it is ready, read it in pages of at most 131,072 bytes with
+`session.kept_part_read` and verify the whole file against the reported SHA-256
+before saving it. `session.kept_part_drop` deletes the part and its prepared file,
+not the chat. Only the owner or a recognized app of the person that can read the
+session may do that. An operation interrupted by a restart of Backup and Restore
+can be retried from the beginning. A file for a deleted chat is `kept_part_gone`,
+even if it was ready earlier. The runner does not offer these operations on personal
+app sessions.
 
 ## Subscriptions
 

@@ -225,6 +225,22 @@ backup is from still uses it, and without an answer the module asks again. The d
 the store and repeated until Engram takes it. An agent's stream is discarded only after
 Agents and Projects has confirmed twice that the agent is deleted.
 
+When Engram advertises `session-fragments/v1`, the producer names each chat to Engram
+(`session.fragment_bind`) once per Engram process and chat lifetime. It sends the chat's
+incarnation, harness, session reference, and the first indexed message's time (or the time of
+the bind for an empty chat), never a title or message content. Binds run one at a time beside
+the producer and retry with backoff; a stream write never waits for a bind. Each fragment
+operation uses the Engram process that advertised support, even when it needs multiple calls.
+
+Deleting a chat or explicitly releasing its unused source history after a harness move
+also records the deletion of its held fragments (`session.fragment_delete`),
+under the same ownership and agent-confirmation rules as stream discard. A capable Engram
+accepts the fragment deletion before the module discards the same container. An older Engram
+can still discard the stream; the fragment deletion waits for a version that supports it.
+If Engram permanently refuses the fragment call, the stream discard can continue and the
+fragment deletion is tried again after Engram restarts. A fragment deletion does not hold
+the lock that serializes stream discard with sealed-part sends.
+
 An OpenCode 2 stream names the server version that began it. When another version writes
 on, the stream says so in a `record_remove` frame without ids that holds `host_version`.
 
@@ -730,6 +746,7 @@ The store's folder, which the daemon's storage descriptor names; by default
 | `harnesses/` | The programs that `harness.install` installed, and in `opencode-sign-ins/` the sign-in plugins for a person's own OpenCode. |
 | `provider-auth/` | Owner-only state of the sign-in plugins of an OpenCode or a Pi without a section in the deployment file. |
 | `config.json` | Deployment state (optional); user settings live outside the data folder. |
+| `kept-parts/` | Owner-only temporary work and Markdown files prepared from earlier parts held by Backup and Restore. The library clears the directory on the first file use after startup. If opening it fails, only the file feature is unavailable and the next use retries. Prepared files expire one hour after the last read. |
 | `host-supervisor/` | This build's pinned executable, on platforms that need one. |
 | `logs/` | The module's log files. |
 | `opencode2-server/`, `opencode2-worker-server/`, `hosts/` | Private state for the heads and optional workers servers, and their process records, which name their holders as owners. |
