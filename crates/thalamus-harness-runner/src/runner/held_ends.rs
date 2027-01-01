@@ -75,6 +75,13 @@ pub enum HeldHost {
 }
 
 impl HeldHost {
+    pub(super) fn harness(&self) -> &'static str {
+        match self {
+            Self::Opencode2 | Self::Opencode2Server { .. } => crate::runner::host::OPENCODE2,
+            Self::PiHead(_) => crate::runner::host::PI,
+        }
+    }
+
     pub(super) fn runs(&self, session: &SessionRecord) -> bool {
         self.runs_on(&session.harness, session.content.as_ref())
     }

@@ -154,7 +154,7 @@ impl Runner {
     /// alone until [`Self::host_started`].
     fn awaits_host_start(&self, session_ref: &str, session: &SessionRecord) -> bool {
         let mut state = self.recovery.lock().unwrap_or_else(|p| p.into_inner());
-        let starting = state.starting.iter().any(|host| host.runs(session));
+        let starting = state.starts_host_of(&session.harness, Some(session));
         if starting {
             state.awaits_start.insert(session_ref.to_owned());
         }

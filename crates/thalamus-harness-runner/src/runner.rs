@@ -4304,50 +4304,34 @@ impl Runner {
                 .dispatch_method_boxed(binding, method, params, deadline, provider_notice)
                 .await;
         }
-        let held_recovering = if method == ops::ROLE_DESCRIBE {
-            false
-        } else {
-            let reference = binding.session_ref()?;
-            let session = self.session(&reference)?.map(Box::new);
-            let key = session
-                .as_ref()
-                .map(|session| session.key.as_str())
-                .unwrap_or(&reference);
-            // A session whose host isn't registered (switched off in settings) isn't
-            // held by anything; the method itself answers for the missing host.
-            let host = match session.as_deref() {
-                Some(session) => self.host_for(session).ok(),
-                None => self.hosts.get(binding.harness()),
-            };
-            let sends = method == ops::SESSION_SEND && !provider_notice;
-            host.is_some_and(|host| {
-                host.held_classification(key) != host::HeldClassification::Attached
-                    && host.holder_managed(
-                        session
-                            .as_ref()
-                            .and_then(|session| session.content.as_ref()),
-                    )
-                    // Nothing of such a host is on its way back: the send is what starts it.
-                    && !(sends && host.program_waits())
-            })
-        };
+        let mut held_recovering = self.held_recovering(binding, method, provider_notice)?;
         if held_recovering {
-            if (method == ops::SESSION_SEND && !provider_notice)
+            let stored = (method == ops::SESSION_SEND && !provider_notice)
                 || recovery_reads::stored_read(method)
-                || recovery_reads::command_replay(method)
-            {
+                || recovery_reads::command_replay(method);
+            let answer = if stored {
                 let stored = self.stored_during_recovery(binding, method, &params, deadline);
-                return match Box::pin(stored).await {
+                Some(Box::pin(stored).await)
+            } else if method != ops::RUN_CANCEL && method != ops::SESSION_STOP_ALL {
+                Some(Err(recovery_reads::recovering()))
+            } else {
+                None
+            };
+            // What only the host can do waits for a server that is still being started.
+            if !recovery_reads::stored_read(method)
+                && matches!(&answer, Some(Err(refusal)) if recovery_reads::is_recovering(refusal))
+                && Box::pin(self.host_start_over(binding, deadline)).await?
+            {
+                held_recovering = self.held_recovering(binding, method, provider_notice)?;
+            }
+            if let Some(answer) = answer.filter(|_| held_recovering) {
+                return match answer {
                     // A host without its program isn't on its way back.
-                    Err(refusal) if program_refusal::host_may_be_missing(&refusal) => {
+                    Err(refusal) if !stored || program_refusal::host_may_be_missing(&refusal) => {
                         Err(self.explain_missing_program(binding, method, refusal).await)
                     }
                     answered => answered,
                 };
-            }
-            if method != ops::RUN_CANCEL && method != ops::SESSION_STOP_ALL {
-                let refusal = recovery_reads::recovering();
-                return Err(self.explain_missing_program(binding, method, refusal).await);
             }
         }
         if method != ops::ROLE_DESCRIBE

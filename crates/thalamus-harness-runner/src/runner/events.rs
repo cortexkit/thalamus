@@ -144,6 +144,15 @@ impl Recovery {
     fn has_work(&self) -> bool {
         self.scan_needed() || !self.pending.is_empty()
     }
+
+    /// Whether the host that runs `session` is being started. A chat without a record is about
+    /// to choose among the hosts of its `harness`.
+    pub(super) fn starts_host_of(&self, harness: &str, session: Option<&SessionRecord>) -> bool {
+        self.starting.iter().any(|host| match session {
+            Some(session) => host.runs(session),
+            None => host.harness() == harness,
+        })
+    }
 }
 
 struct RecoveryRetry {
