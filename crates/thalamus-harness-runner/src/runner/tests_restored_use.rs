@@ -554,6 +554,10 @@ async fn marked_head() -> (Fixture, Binding) {
     host_is_ahead(&f);
     lose_power(&mut f, None);
     f.runner.set_harness_move_root(f._dir.path().to_path_buf());
+    f.runner.set_closed_files(closed::files::ClosedFiles::new(
+        f._dir.path(),
+        Arc::new(super::retention::release_expect_tests::NoKeys),
+    ));
     f.runner.recover().await.unwrap();
     assert!(record(&f).restore_recovery);
     (f, binding)
@@ -561,7 +565,10 @@ async fn marked_head() -> (Fixture, Binding) {
 
 /// Freeze the chat for a switch to another harness.
 async fn freeze(f: &Fixture, binding: Binding) {
-    let body = json!({"method": harness_move::FREEZE, "params": {}}).to_string();
+    let params = json!({"move_id": "switch", "request_key": "switch/freeze",
+        "sealed": {"to": {"harness": crate::payer::CLAUDE_CODE,
+            "model": {"provider": "anthropic", "model": "claude-haiku-5-5"}}}});
+    let body = json!({"method": harness_move::FREEZE, "params": params}).to_string();
     let answer = Box::pin(harness_move::serve_route(
         &f.runner,
         harness_move::app::Route::Session(Box::new(binding)),
@@ -569,7 +576,7 @@ async fn freeze(f: &Fixture, binding: Binding) {
     ))
     .await
     .unwrap();
-    assert_eq!(answer["frozen"], true, "{answer}");
+    assert_eq!(answer["idle"], true, "{answer}");
 }
 
 /// Freezing a chat for a switch to another harness closes it to the writes its recovery

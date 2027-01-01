@@ -576,7 +576,7 @@ async fn a_stop_while_waiting_on_custody_withdraws_the_call() {
     let call = rig.start("bash", "msg/call-1", false);
     rig.sent("bash").await;
     tokio::time::sleep(Duration::from_secs(1)).await;
-    rig.lane.cancel("msg/call-1").await;
+    rig.lane.cancel("msg/call-1", Stop::Other).await;
     let outcome = tokio::time::timeout(Duration::from_secs(20), call)
         .await
         .expect("the stopped call never ended")

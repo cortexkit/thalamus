@@ -21,6 +21,7 @@ mod stored;
 pub use broca_neutral::{Medium, MediumBytes, NeutralMessage, ResultForm, ResultItem, ResultPlace};
 pub use broca_records::floor::{SESSIONS_FORMAT, SESSIONS_FORMAT_NAME};
 pub use broca_session_store::keys::DeploymentKey;
+pub use broca_session_store::session::format_number;
 pub use cortexkit_role_llm_runner::sealed::{SealedPart, SealedThrough};
 pub use reader::{
     display_row, open_part, part_folders, part_formats, part_name, read_row, readable_formats,

@@ -70,7 +70,6 @@ const GROUPS_NOT_DECLARED: &[(&str, &str, &str)] = &[
     ("dispatch_attribution", "OPCA", NOBODY_ASKS),
     ("head_fallback", "OPCA", NOBODY_ASKS),
     ("input_token_cap", "OPCA", NOBODY_ASKS),
-    ("run_cause", "OPCA", NOBODY_ASKS),
     ("step_liveness", "OPCA", NOBODY_ASKS),
     (
         "sender_attribution",
@@ -101,6 +100,11 @@ const GROUPS_NOT_DECLARED: &[(&str, &str, &str)] = &[
         "adopt_open",
         "OPCA",
         "a head is opened by harness.host_start",
+    ),
+    (
+        "kept_parts",
+        "OPCA",
+        "the operations for a chat's kept earlier parts aren't built yet",
     ),
     (
         "archive_prunes_reasoning",

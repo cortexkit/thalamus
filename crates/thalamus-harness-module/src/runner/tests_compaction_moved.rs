@@ -116,6 +116,12 @@ async fn moved_head(
         "/api/experimental/session/import",
         Some(&json!({"info": info, "messages": copied})),
     );
+    // OpenCode can store the messages and still answer that the session is busy. The repeat then
+    // finds them there.
+    let imported = match imported["_tag"] == "ConflictError" {
+        true => server_api(rig, "GET", &format!("/api/session/{moved_id}"), None),
+        false => imported,
+    };
     assert_eq!(imported["data"]["id"], json!(moved_id), "{imported}");
     let moved = rig.binding(moved_id);
     let started = rig

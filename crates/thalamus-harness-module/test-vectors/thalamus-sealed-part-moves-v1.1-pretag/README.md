@@ -5,6 +5,9 @@ computer, as this module sends and takes them. The chat's session is one referen
 (`pi-session`), and the part that holds its older messages is another (`thalamus-sealed-part`,
 whose `ref` is the part's `locator`).
 
+New in v1.1: `prepare` names the sealed part's format `broca-sessions/23` instead of `/26`. That is
+the newest format that the module itself writes; what it reads goes further.
+
 They follow agent-data 0.5.3 and the runner contract 0.10.78, section 9.31.7, neither of which is
 published yet. A later folder replaces this one when they are; the files here don't change.
 

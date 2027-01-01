@@ -254,16 +254,63 @@ fn piece(harness: &str, row: &Value, share: &Share, told: &Told) -> EntryFacts {
         }
         None => false,
     });
-    // The facts have one item for each call, in the calls' order.
-    let carried: Vec<bool> = told
+    // The facts follow the calls by position. If the destination renamed a call, its
+    // facts name the new id but still say which runner gave the call its original key.
+    let carried: Vec<_> = told
         .calls
         .iter()
-        .map(|(part, _)| at(part).is_some())
+        .map(|(part, _)| {
+            let to = share.parts.iter().find(|carried| carried.part == *part)?;
+            at(part)?;
+            let id = if harness == OPENCODE2 {
+                to.to
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|index| row["content"][index]["id"].as_str())
+            } else {
+                Some(to.to.as_str())
+            };
+            Some(id)
+        })
+        .collect();
+    let repeated =
+        |ids: &[&str], id: &str| ids.iter().filter(|known| **known == id).nth(1).is_some();
+    let ids: Vec<_> = told
+        .facts
+        .tool_calls
+        .iter()
+        .map(|call| call.tool_call_id.as_str())
         .collect();
     let mut kept = carried.iter().copied();
-    facts.tool_calls.retain(|_| kept.next().unwrap_or(false));
+    facts.tool_calls.retain_mut(|call| {
+        let Some(id) = kept.next().flatten() else {
+            return false;
+        };
+        if let Some(id) =
+            id.filter(|id| *id != call.tool_call_id && repeated(&ids, &call.tool_call_id))
+        {
+            call.tool_call_id = id.to_owned();
+        }
+        true
+    });
+    let ids: Vec<_> = told
+        .facts
+        .tool_times
+        .iter()
+        .map(|time| time.tool_call_id.as_str())
+        .collect();
     let mut kept = carried.iter().copied();
-    facts.tool_times.retain(|_| kept.next().unwrap_or(false));
+    facts.tool_times.retain_mut(|time| {
+        let Some(id) = kept.next().flatten() else {
+            return false;
+        };
+        if let Some(id) =
+            id.filter(|id| *id != time.tool_call_id && repeated(&ids, &time.tool_call_id))
+        {
+            time.tool_call_id = id.to_owned();
+        }
+        true
+    });
     // Antigravity gives the agent a name of its own for each of the plan's tools, and a read
     // says beside the call which tool it is.
     if harness == ANTIGRAVITY {
@@ -368,13 +415,13 @@ fn place_notices(
                     let position = positions(OPENCODE2, &rows.rows[row]).get(to).copied()?;
                     return Some((row, position));
                 }
-                let (_, id) = self::told(sources, named.0)?
+                self::told(sources, named.0)?
                     .calls
                     .iter()
                     .find(|(part, _)| part == named.1)?;
                 // A model can use a call's id again later: the first result after the call is its.
                 (row + 1..rows.rows.len()).find_map(|at| {
-                    let found = results[at].iter().find(|(call, _)| call == id)?;
+                    let found = results[at].iter().find(|(call, _)| *call == to)?;
                     Some((at, found.1))
                 })
             })();
