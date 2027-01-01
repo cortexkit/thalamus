@@ -2266,9 +2266,10 @@ change `history_version`. It is lower than the summary's end while the files are
 and 0 when nothing is sealed or the files can't be read; the harness's own rows then stand in.
 
 `session.outline` says what a chat holds without its words: for each message who wrote it, how
-much text and how many files it has, which tools it called and how the calls ended, and which run
-it belongs to. A reader that shows few of many messages finds them this way (`select`) and gets
-the others as counts (`stretches`). It then reads just those with `session.read` and `ordinals`:
+much text and how many files and thoughts it has, which tools it called and how the calls ended,
+and which run it belongs to. A reader that shows few of many messages finds them this way
+(`select`) and gets the others as counts (`stretches`), also of their thoughts and of the messages
+that a module sent. It then reads just those with `session.read` and `ordinals`:
 1 to 200 numbers in ascending order, in place of any other position. The rows are the ones that an
 ordinary read serves. `next_ordinal` names the first number of the list that the page left out,
 because `max_bytes` was reached or because the next message isn't sealed while the page's are. A

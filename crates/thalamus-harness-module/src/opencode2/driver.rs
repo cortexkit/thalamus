@@ -3349,14 +3349,17 @@ mod live {
                 event(kind, data)
             };
             let ended = json!({"type": REPLY_ENDED, "data": {"assistantMessageID": "msg_a"}});
+            let started = json!({"assistantMessageID": "msg_a"});
+            let started = event("session.step.started", started);
+            // `tracing` turns a log line off for good when a thread without a listener writes it
+            // for the first time while this test listens. So it's written once before.
+            let mut before = HashMap::new();
+            frames(&mut before, &started);
+            frames(&mut before, &text("session.text.started", None));
+            frames(&mut before, &text("session.text.delta", Some("a")));
+            frames(&mut before, &ended);
             tracing::subscriber::with_default(subscriber, || {
-                frames(
-                    &mut replies,
-                    &event(
-                        "session.step.started",
-                        json!({"assistantMessageID": "msg_a"}),
-                    ),
-                );
+                frames(&mut replies, &started);
                 frames(&mut replies, &text("session.text.delta", Some("a")));
                 frames(&mut replies, &text("session.text.delta", Some("b")));
                 frames(&mut replies, &text("session.text.started", None));
@@ -3622,7 +3625,11 @@ impl TestDriver {
             },
             &root,
         ));
-        let native = "ses_test_driver".to_owned();
+        // Some of a pass's test state is kept by the chat's name for the whole process.
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        let count = COUNT.fetch_add(1, Ordering::Relaxed);
+        let native = format!("ses_test_driver_{count}");
         host.attached.lock().unwrap().insert(
             "test-driver".into(),
             super::Attached {

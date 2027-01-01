@@ -439,7 +439,8 @@ impl Runner {
         guard: &'a mut Option<super::session_lock::SessionGuard>,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
-            let observation = self.observe_locked_inner(session_ref, guard, false);
+            let observation =
+                crate::on_heap(|| self.observe_locked_inner(session_ref, guard, false));
             if self.follows_folder() {
                 super::follows_folder::NO_FOLDER_STARTS
                     .scope((), observation)
@@ -472,7 +473,8 @@ impl Runner {
     ) {
         const TRIES: usize = 5;
         for _ in 0..TRIES {
-            let look = self.observe_locked_inner(session_ref, guard, holds_send_gate);
+            let look =
+                crate::on_heap(|| self.observe_locked_inner(session_ref, guard, holds_send_gate));
             if !look.await {
                 break;
             }
@@ -489,8 +491,7 @@ impl Runner {
         if super::recovery_reads::local_only() || self.has_moving_index(session_ref) {
             return false;
         }
-        match self
-            .observe_inner(session_ref, false, guard, holds_send_gate)
+        match crate::on_heap(|| self.observe_inner(session_ref, false, guard, holds_send_gate))
             .await
         {
             Ok(_) => {

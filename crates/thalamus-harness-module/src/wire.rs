@@ -19,6 +19,7 @@ use subc_protocol::{
 };
 use subc_transport::{authenticate_client, connection_file, read_frame, write_frame};
 use thalamus_harness::ledger::{HoldLimit, Ledger};
+use thalamus_harness_runner::on_heap;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
@@ -1287,14 +1288,6 @@ pub async fn run_started(
         )
     })
     .await
-}
-
-/// `future`'s result as a future on the heap. A module start is one deep chain of large
-/// futures, which together can fill the stack of the thread that runs them. A function of its
-/// own, so that the caller's stack frame has no room set aside for the whole future.
-#[inline(never)]
-fn on_heap<F: std::future::Future>(future: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
-    Box::pin(future())
 }
 
 pub(crate) fn log_startup_phase(phase: &'static str, started: tokio::time::Instant) {

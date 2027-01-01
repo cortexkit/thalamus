@@ -10,9 +10,17 @@ use crate::runner::compaction::rig::Shape;
 
 /// A chat of 80 turns, five messages each, sealed up to its newest 60 messages. Its replies call
 /// two tools each, and the harness keeps the results in messages of their own. Every third call
-/// failed.
+/// failed. Every second reply was thought about, and the provider kept some of the thoughts to
+/// itself.
 async fn chat() -> (Sealed, u64) {
     let mut messages = Shape::Pi.turns(0, 80, 2, 1_000);
+    let replies = messages.iter_mut().map(|entry| &mut entry["message"]);
+    let replies = replies.filter(|message| message["role"] == "assistant");
+    for (number, reply) in replies.step_by(2).enumerate() {
+        let words = if number % 4 == 0 { " " } else { "Two steps." };
+        let parts = reply["content"].as_array_mut().unwrap();
+        parts.insert(0, json!({"type": "thinking", "thinking": words}));
+    }
     let results = messages.iter_mut().map(|entry| &mut entry["message"]);
     let results = results.filter(|message| message["role"] == "toolResult");
     for failed in results.step_by(3) {
@@ -115,6 +123,9 @@ async fn an_outline_says_what_the_rows_say() {
     assert!(called.count() > 50);
     let failed = rows.iter().flat_map(|row| &row.calls);
     assert!(failed.map(|calls| calls.failed).sum::<u64>() > 50);
+    let thoughts: Vec<u64> = rows.iter().map(|row| row.thoughts).collect();
+    let (before, after) = thoughts.split_at(sealed as usize);
+    assert!(before.contains(&1) && after.contains(&1), "{thoughts:?}");
     // The second time the facts are at hand, and the harness isn't asked.
     for again in [false, true] {
         for backward in [false, true] {
