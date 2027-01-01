@@ -331,6 +331,35 @@ fn pi_billing_takes_back_that_a_chat_that_never_started_has_ended() {
     assert_eq!(rig.file()["roots"][0]["done_at_ms"], Value::Null);
 }
 
+/// A start ends the folder of a chat in the archive. The chat can come back before the folder is
+/// deleted: the same Pi session goes on in it, and another one doesn't get it.
+#[test]
+fn pi_billing_lets_a_chat_go_on_that_came_back_from_the_archive_after_a_start() {
+    let rig = Rig::new();
+    let mut chat = rig.launch("chat", OWNER);
+    rig.declare(&chat).unwrap();
+    rig.billing.bind(&chat, "native", false).unwrap();
+    let journal = dir(&chat).join(JOURNAL);
+    fs::write(&journal, b"{\"type\":\"session\",\"id\":\"native\"}\n").unwrap();
+
+    let restarted = Billing::new(&rig.billing.data);
+    restarted.reconcile(&Default::default(), AT).unwrap();
+    assert_eq!(rig.file()["roots"][0]["state"], "done");
+    let declare =
+        |launch: &Launch| restarted.declare(launch.private_host_paths.as_ref().unwrap(), launch);
+    for native in [None, Some("another")] {
+        chat.native_id = native.map(|id| serde_json::from_value(json!(id)).unwrap());
+        assert!(matches!(declare(&chat), Err(DeclareError::Taken)));
+    }
+    chat.native_id = Some(serde_json::from_value(json!("native")).unwrap());
+    declare(&chat).unwrap();
+    let root = &rig.file()["roots"][0];
+    assert_eq!(root["state"], "active");
+    assert_eq!(root["done_at_ms"], Value::Null);
+    restarted.maintain(None, AT + DELETE_AFTER_MS, true, &Default::default());
+    assert!(journal.exists());
+}
+
 /// A released chat's journal is read by the chat's readers until the runner erases the
 /// chat. So the sweep leaves it alone however long ago Astrocyte let go of it, and the
 /// runner learns that Astrocyte did by asking.
