@@ -1908,15 +1908,15 @@ impl Runner {
     ) -> HashMap<String, Value> {
         let wanted: Vec<&str> = mids.iter().map(String::as_str).collect();
         let indexed = self.store.read(session_ref, |tx| {
-            let entries = tx.entry_indexes_by_mid(&session.lineage, &wanted)?;
-            Ok((tx.content_reader()?, entries))
+            let taken_in = tx.entry_digests(&session.lineage, &wanted)?;
+            Ok((tx.content_reader()?, taken_in))
         });
-        let Ok((reader, entries)) = indexed else {
+        let Ok((reader, taken_in)) = indexed else {
             return HashMap::new();
         };
         let replies = session.replies();
         let read = tokio::task::spawn_blocking(move || {
-            crate::runner::store::entries::unchanged_on_disk(&*reader, replies, &entries)
+            crate::runner::store::entries::unchanged_on_disk(&*reader, replies, &taken_in)
         });
         read.await.unwrap_or_default()
     }

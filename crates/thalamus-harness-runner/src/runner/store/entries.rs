@@ -352,24 +352,31 @@ impl StepNotes {
     }
 }
 
-/// The messages of `entries` as the harness's own files hold them
-/// ([`HarnessContent::on_disk`]), without those that changed since they were taken in.
+/// A message's place in its chat, and the digest that it was taken in under.
+pub(crate) struct TakenIn {
+    pub mid: String,
+    pub ordinal: u64,
+    pub digest: String,
+}
+
+/// The messages of `taken_in` as the harness's own files hold them
+/// ([`HarnessContent::on_disk`]), without those that changed since.
 ///
 /// [`HarnessContent::on_disk`]: super::harness_content::HarnessContent::on_disk
 pub(crate) fn unchanged_on_disk(
     reader: &dyn super::harness_content::HarnessContent,
     replies: Replies,
-    entries: &[Entry],
+    taken_in: &[TakenIn],
 ) -> std::collections::HashMap<String, serde_json::Value> {
-    let mids: Vec<&str> = entries.iter().map(|entry| entry.mid.as_str()).collect();
+    let mids: Vec<&str> = taken_in.iter().map(|entry| entry.mid.as_str()).collect();
     let mut found = reader.on_disk(&mids);
-    for entry in entries {
+    for entry in taken_in {
         let unchanged = found.get(&entry.mid).is_some_and(|message| {
             let served = super::harness_content::served_if_unchanged(
                 reader.profile(),
                 replies.at(entry.ordinal),
                 message,
-                &entry.entry_digest,
+                &entry.digest,
             );
             matches!(served, Ok(Some(_)))
         });
@@ -886,7 +893,13 @@ mod recovery_body_tests {
         assert_eq!(asked(), ["older", "absent"]);
         assert!(whole(&fill_bodies(entries(), Some(read)).unwrap()));
         assert_eq!(asked(), ["older", "absent"]);
-        let on_disk = unchanged_on_disk(&*running, Replies::AS_WRITTEN, &entries());
+        let taken_in = digests.iter().map(|(ordinal, mid, digest)| TakenIn {
+            mid: mid.to_string(),
+            ordinal: *ordinal,
+            digest: digest.clone(),
+        });
+        let taken_in: Vec<_> = taken_in.collect();
+        let on_disk = unchanged_on_disk(&*running, Replies::AS_WRITTEN, &taken_in);
         assert_eq!(on_disk.keys().collect::<Vec<_>>(), ["same"]);
     }
 
@@ -2283,6 +2296,30 @@ impl Tx<'_> {
             {
                 found.push(entry);
             }
+        }
+        Ok(found)
+    }
+
+    /// What `mids` were taken in as. A mid the store doesn't hold is left out.
+    pub(crate) fn entry_digests(
+        &self,
+        lineage: &str,
+        mids: &[&str],
+    ) -> rusqlite::Result<Vec<TakenIn>> {
+        let mut query = self.tx.prepare_cached(
+            "SELECT mid,ordinal,entry_digest FROM harness_runner_entry
+             WHERE session_ref=?1 AND lineage=?2 AND mid=?3",
+        )?;
+        let mut found = Vec::with_capacity(mids.len());
+        for mid in mids {
+            let entry = query.query_row(params![self.session_ref, lineage, mid], |row| {
+                Ok(TakenIn {
+                    mid: row.get(0)?,
+                    ordinal: read_u64(row, 1)?,
+                    digest: row.get(2)?,
+                })
+            });
+            found.extend(entry.optional()?);
         }
         Ok(found)
     }
