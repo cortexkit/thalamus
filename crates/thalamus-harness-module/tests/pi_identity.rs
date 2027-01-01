@@ -20,6 +20,7 @@ fn the_manifest_is_the_union_of_every_hosted_harness() {
         subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY,
         "scope-personal/v1",
         "peer-confined/v1",
+        cortexkit_role_llm_runner::SESSION_READ_DIRECT_CAPABILITY,
         cortexkit_role_compaction::COMPACTION_RUNNER_PROVIDES,
         cortexkit_role_agent_data::PROVIDES,
         "doctor/v1",
