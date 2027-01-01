@@ -3427,8 +3427,9 @@ impl LlmRunnerSubject for Subject {
     }
 
     async fn release_account_wait(&self, session: &str) -> Result<bool, HarnessError> {
-        // A limit ends for the runner once it has seen it: an open pool it never knew to be
-        // blocked proves nothing, and it then waits for the limit's own time.
+        // Lift the limit only after the runner asked routing about it once. A runner that hears
+        // "blocked" and then "open" goes on at once. One that only ever hears "open" can't tell
+        // whether routing knows of the limit yet, so it waits until the limit's own reset time.
         for _ in 0..100 {
             {
                 let mut state = self.model.shared.0.lock().unwrap();

@@ -2395,8 +2395,8 @@ impl Runner {
         session.baseline = pending.baseline.clone();
         session.baseline.accepted_generation = generations.0;
         session.baseline.applied_generation = generations.1;
-        // A fold makes the prefix anew, so what is absent from it is absent from the plan in
-        // force, too.
+        // This change builds the whole start of the request anew, so the items that are absent
+        // from it are the ones that are absent from the plan in force.
         let absent = session.baseline.absent_items.clone();
         let effective = EffectiveBaseline::new(
             pending.generation,

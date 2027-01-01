@@ -272,7 +272,7 @@ pub(super) fn answer(shared: &Shared, body: &Value) -> Result<Value, Value> {
         Some("route.pool_block") => match state.routing.account_limits.get(model).copied() {
             Some(reset) => {
                 state.routing.limits_looked_at.insert(model.to_owned());
-                // Check the fixture again on the next sweep, rather than waiting until its reset.
+                // The runner asks again in a second, rather than waiting until the reset.
                 Ok(json!({"blocked":true,"retry_after_secs":1,"resets_at_ms":reset}))
             }
             None => Ok(json!({"blocked":false})),
