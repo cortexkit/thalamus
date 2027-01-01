@@ -112,3 +112,23 @@ fn spending_key_reads_every_recorded_router_variant() {
         }
     }
 }
+
+/// AI Model Routing 0.1.6 to 0.1.9 refuse the search of a run without a decision like a wrong
+/// one. With a decision the same refusal is an error of this runner.
+#[test]
+fn spending_key_an_older_routers_refusal_counts_as_no_key_only_without_a_decision() {
+    let refused = || {
+        Err(CallFailure::Refused(json!({"code":"invalid_request",
+            "detail":{"field":"other_key.admission_id"}})))
+    };
+    let mut question = json!({"admission_id":"new", "other_key":{"admission_id":"present"}});
+    assert!(matches!(
+        read_answer(refused(), &question, "router"),
+        Search::NoKey { exhausted: false }
+    ));
+    question["decision_id"] = json!("dec_1");
+    assert!(matches!(
+        read_answer(refused(), &question, "router"),
+        Search::Ended(_)
+    ));
+}

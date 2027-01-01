@@ -253,6 +253,14 @@ fn read_answer(reply: Result<Value, CallFailure>, question: &Value, module: &str
                 Some("no_other_key") => Search::NoKey {
                     exhausted: detail["keys_exhausted"] == true,
                 },
+                // AI Model Routing 0.1.6 to 0.1.9 refuse every search of a run that began
+                // without a decision. The person is asked about the cost then.
+                Some("invalid_request")
+                    if detail["field"] == "other_key.admission_id"
+                        && question.get("decision_id").is_none() =>
+                {
+                    Search::NoKey { exhausted: false }
+                }
                 Some(cortexkit_role_budget::SPEND_LIMIT_REACHED) => {
                     match spend_limit_detail(detail, module) {
                         Some((mut limit, _)) => {

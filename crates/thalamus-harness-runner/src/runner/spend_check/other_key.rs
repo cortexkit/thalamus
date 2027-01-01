@@ -157,8 +157,14 @@ impl Step {
 
     fn candidate(&self, run: &str, grant: Box<Grant>) -> Phase {
         let credential = &grant.choice.credential_id;
+        // Without a hold in the grant this question places one. The budget owner finds the
+        // hold that a bill belongs to by this id, and the bill names the admission.
+        let id = match &grant.hold {
+            Some(_) => verdict_id(&grant.id, run, self.ordinal, credential),
+            None => grant.id.clone(),
+        };
         let ask = self.original.clone().for_key(
-            verdict_id(&grant.id, run, self.ordinal, credential),
+            id,
             credential,
             grant.hold.as_ref().map(|hold| hold.hold_id.as_str()),
         );
