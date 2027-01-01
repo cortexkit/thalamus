@@ -1255,6 +1255,8 @@ pub(crate) struct DispatchFacts {
     pub deadline_ms: u64,
     /// The session's scope the call runs under.
     pub scope: crate::management::SessionScope,
+    /// What the tool says of repeating a lost call, if its provider says it in the catalog.
+    pub execution_mode: Option<cortexkit_role_tool_provider::reply_custody::ExecutionMode>,
 }
 #[derive(Debug, Hash, PartialEq, Eq)]
 struct CatalogCacheKey {
@@ -3633,6 +3635,7 @@ impl Lane {
                 schema_pin: tool.schema_pin().encode().ok()?,
                 deadline_ms: OwnerLane::deadline(tool, args),
                 scope: entry.scope.clone(),
+                execution_mode: tool.execution_mode.clone(),
             })
         })
     }

@@ -856,10 +856,17 @@ impl HeadTools {
                 return Ok(Sent::Not(Some(reply)));
             }
         };
-        let mode = self
-            .execution_mode(&starting.session, &facts.module_id, &tool)
-            .await;
-        let pure_call = mode == Some(ExecutionMode::Pure);
+        // The plan's own catalog decides, since a manifest can't name the tools that depend on
+        // the chat.
+        let mode: Option<String> = match facts.execution_mode.clone() {
+            Some(mode) => Some(mode.into()),
+            None => self
+                .execution_mode(&starting.session, &facts.module_id, &tool)
+                .await
+                .and_then(|mode| serde_json::to_value(mode).ok())
+                .and_then(|mode| mode.as_str().map(str::to_owned)),
+        };
+        let pure_call = mode.as_deref() == Some("pure");
         let (changes, loop_ticket) = match checked {
             Some(checked) => (checked.changes, checked.loop_ticket),
             None => match self.begin_loop_call(reference, &tool, &args, starting.step()) {
@@ -898,9 +905,7 @@ impl HeadTools {
             schema_pin: facts.schema_pin.clone(),
             args_digest: starting.args_digest.clone(),
             args: (pure_call || args != *asked_args).then(|| args.clone()),
-            execution_mode: mode
-                .and_then(|mode| serde_json::to_value(mode).ok())
-                .and_then(|mode| mode.as_str().map(str::to_owned)),
+            execution_mode: mode,
             scope: serde_json::to_string(&facts.scope).expect("a scope is JSON"),
             deadline_at: crate::now().0 + deadline_ms + RELAY_MARGIN_MS,
             state: CallState::Dispatched,
@@ -2307,8 +2312,8 @@ impl HeadTools {
     }
 
     /// The execution mode `module` declared for `tool` in the daemon's catalog, as read
-    /// once for the session's lane: a call records it when it is sent, and only a call of
-    /// a `pure` tool is ever sent again. `None` when the daemon declares none or can't be
+    /// once for the session's lane, for a tool whose plan catalog names none: a call records
+    /// it when it is sent, and only a call of a `pure` tool is ever sent again. `None` when the daemon declares none or can't be
     /// read, which counts as mutating. A failed read is not kept, so the next call asks
     /// the daemon again rather than counting every later call as mutating.
     async fn execution_mode(
