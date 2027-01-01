@@ -598,6 +598,52 @@ async fn block_order_attach_reannounces_stored_survivors_but_a_new_draft_resets_
     assert_eq!(stamps(&rebuilt), vec![("display_reset", None)]);
 }
 
+/// Claude Code stores a reply before its tools run, and its live words are gone then. A reader
+/// that attaches while a tool runs still gets the step as it stands.
+#[tokio::test]
+async fn an_attach_while_a_tool_runs_has_the_stored_replys_words() {
+    let (f, owner) = ready(crate::runner::host::CLAUDE_CODE).await;
+    let reference = owner.session_ref().unwrap();
+    let content = json!([{"type": "text", "text": "Let me look."},
+        {"type": "tool_use", "name": "read", "id": "call_1", "input": {}}]);
+    let reply = json!({"id": REPLY, "role": "assistant", "content": content});
+    store_native(&f, &owner, reply).await;
+    hold_claude_call_in_flight(&f, &reference, "call_1");
+    let last = f.runner.store.last_cursor(&reference).unwrap().unwrap();
+    for from in [json!("live"), json!("start"), json!(last.to_head())] {
+        let mut attach = ordered(&f, &owner, json!({ "from": from })).await;
+        // The replay from the start has run records, too, which aren't events.
+        let frames = f.runner.poll(&mut attach).unwrap();
+        let snapshot: Vec<_> = frames.iter().map(|frame| &frame["event"]).collect();
+        let at = snapshot
+            .iter()
+            .position(|event| event["type"] == "display_reset")
+            .expect("the snapshot of a step in flight opens with a reset");
+        let started = |event: &&Value| event["type"] == "tool_started";
+        // A reader that goes on from its cursor has the controls already.
+        let goes_on = from.is_object();
+        assert!(
+            goes_on || snapshot[..at].iter().any(started),
+            "{snapshot:?}"
+        );
+        let [words] = &snapshot[at + 1..] else {
+            panic!("not just the reply's words: {snapshot:?}");
+        };
+        assert_eq!(words["type"], "text_delta");
+        assert_eq!(
+            (&words["mid"], &words["delta"]),
+            (&json!(REPLY), &json!("Let me look."))
+        );
+    }
+    let request = serde_json::from_value(json!({"from": "live", "lanes": ["control"]})).unwrap();
+    let mut control = f.runner.subscribe(&owner, &request).await.unwrap();
+    let quiet = f.runner.poll(&mut control).unwrap();
+    assert!(
+        quiet.iter().all(|frame| frame["kind"] == "control"),
+        "{quiet:?}"
+    );
+}
+
 #[test]
 fn block_order_ambiguous_deletion_keeps_position_and_reordering_is_unrepairable() {
     use crate::runner::block_order::{reconcile, Block};

@@ -101,6 +101,10 @@ pub fn pi_route(path: &str) -> bool {
 pub const WATCH: &str = "/bridge/v4/shim/watch";
 pub const RIDE: &str = "/bridge/v4/shim/ride";
 pub const EVENTS: &str = "/bridge/v4/shim/events";
+/// How long a reply's first words wait for the messages before it to be stored. That takes
+/// milliseconds unless the host or the store is busy, and words late by more than this would look
+/// like a chat that stands still.
+pub const WORDS_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 /// A message the person typed into the host, passed through the session's `pre_user`
 /// hooks before the host stores it.
 pub const PRE_USER: &str = "/bridge/v4/shim/pre_user";

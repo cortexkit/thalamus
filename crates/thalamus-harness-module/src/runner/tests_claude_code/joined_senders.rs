@@ -104,6 +104,15 @@ async fn an_unanswered_notice_stays_a_notice_beside_the_persons_message() {
             ("typed".into(), TYPED.into(), false),
         ]
     );
+    // The notice alone gives the message its sender, so the outline says that it is a notice and
+    // that two messages were joined in it.
+    let outline = rig.call("session.outline", json!({})).await;
+    let listed = &outline["entries"][0];
+    assert_eq!(
+        (&listed["notice"], &listed["joined"]),
+        (&json!(true), &json!(2)),
+        "{outline}"
+    );
 }
 
 /// Versions up to 0.1.5 left the first send at the message that was gone.

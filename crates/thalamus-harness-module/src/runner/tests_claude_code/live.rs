@@ -1143,7 +1143,7 @@ async fn an_answer_is_stored_and_its_call_started_while_the_call_runs() {
         &mut attached,
         &mut replayed,
         "the attach's replay",
-        |seen| seen.iter().any(|event| event["type"] == "display_reset"),
+        |seen| seen.iter().any(|event| event["type"] == "text_delta"),
     )
     .await;
     let kinds: Vec<&str> = replayed
@@ -1156,11 +1156,14 @@ async fn an_answer_is_stored_and_its_call_started_while_the_call_runs() {
             "message_started",
             "tool_started",
             "message_finished",
-            "display_reset"
+            "display_reset",
+            "text_delta"
         ],
         "{replayed:#?}"
     );
     assert_eq!(replayed[1], started, "{replayed:#?}");
+    // The step isn't over while its call runs, so its stored words come with it.
+    assert_eq!(replayed[4]["delta"], "Calling echo.", "{replayed:#?}");
     // The call returns: Claude Code writes its result and sends the request carrying it.
     let answer =
         json!({"role":"assistant","content":[{"type":"text","text":"Calling echo."},call]});

@@ -13,7 +13,7 @@ const KEY: [u8; 32] = [7; 32];
 
 /// A vault that holds one key and can be locked.
 #[derive(Default)]
-pub(in crate::runner::closed) struct Vault(pub AtomicBool);
+pub(in crate::runner) struct Vault(pub AtomicBool);
 
 #[async_trait::async_trait]
 impl ClosedKeys for Arc<Vault> {
@@ -26,7 +26,7 @@ impl ClosedKeys for Arc<Vault> {
     }
 }
 
-pub(in crate::runner::closed) struct Sealed {
+pub(in crate::runner) struct Sealed {
     pub rig: Rig,
     pub folder: tempfile::TempDir,
     pub vault: Arc<Vault>,
@@ -36,7 +36,12 @@ impl Sealed {
     /// An agent's own chat of `turns` turns with tool calls, whose files go to a temporary
     /// folder.
     pub async fn new(turns: usize) -> Self {
-        let mut rig = Rig::new(Shape::Pi, Shape::Pi.turns(0, turns, 2, 1_000)).await;
+        Self::of(Shape::Pi.turns(0, turns, 2, 1_000)).await
+    }
+
+    /// A chat of Pi with these `messages`.
+    pub async fn of(messages: Vec<serde_json::Value>) -> Self {
+        let mut rig = Rig::new(Shape::Pi, messages).await;
         rig.index();
         rig.rewrite(|session| {
             session.owner.principal = subc_protocol::Principal::Reserved {
@@ -508,16 +513,7 @@ async fn a_chat_in_a_long_turn_lets_the_resting_ones_go_first() {
     let session = runner.session(&key).unwrap().unwrap();
     let written = runner.store.write(other, |tx| tx.put_session(&session, 0));
     written.unwrap();
-    let mut run: crate::runner::RunRecord = serde_json::from_value(serde_json::json!({
-        "run_id": "long-turn", "lineage": session.lineage, "send_id": "long-turn-send",
-        "state": "active", "started_at": 1000,
-    }))
-    .unwrap();
-    let save = |run: &crate::runner::RunRecord| {
-        let saved = runner.store.write(&key, |tx| tx.put_run(&run.run_id, run));
-        saved.unwrap();
-    };
-    save(&run);
+    long_turn(&chat, "active");
     // The job tries again once its pause for the key is over.
     tokio::time::sleep(RETRY + PATIENCE * 3).await;
     assert_eq!(runner.seals.queue().active.as_deref(), Some(key.as_str()));
@@ -539,10 +535,49 @@ async fn a_chat_in_a_long_turn_lets_the_resting_ones_go_first() {
     .expect("the resting chat had its turn");
     assert_eq!(chat.part().through(), None, "the busy chat still waits");
 
-    run.state = "completed".into();
-    save(&run);
+    long_turn(&chat, "completed");
     chat.wait_for_sealing().await;
     chat.holds(cut).await;
+}
+
+/// The job has the lock that the clean-up needs while it waits for a turn. A turn that stands for
+/// days at a used-up limit must not keep the replaced files of every chat for as long.
+#[tokio::test(start_paused = true)]
+async fn replaced_files_go_also_while_the_job_waits_for_a_long_turn() {
+    let mut chat = Sealed::new(12).await;
+    chat.cut(20).await;
+    chat.seal().await;
+    let later = crate::now().0 + REPLACED_KEPT_MS;
+    let runner = chat.rig.runner.clone();
+    let key = chat.rig.key.clone();
+    let border = chat.cut(5).await;
+    long_turn(&chat, "active");
+    runner.queue_sealing(&key, false);
+    tokio::time::sleep(PATIENCE * 3).await;
+    assert_eq!(runner.seals.queue().active.as_deref(), Some(key.as_str()));
+    assert!(!runner.store.collectable_parts(later).unwrap().is_empty());
+
+    tokio::time::timeout(PATIENCE * 3, runner.collect_replaced(later))
+        .await
+        .expect("the clean-up had its turn");
+    assert!(runner.store.collectable_parts(later).unwrap().is_empty());
+
+    long_turn(&chat, "completed");
+    chat.wait_for_sealing().await;
+    chat.holds(border).await;
+}
+
+/// Save a run of `chat` in `state`.
+fn long_turn(chat: &Sealed, state: &str) {
+    let (runner, key) = (&chat.rig.runner, &chat.rig.key);
+    let session = runner.session(key).unwrap().unwrap();
+    let run: crate::runner::RunRecord = serde_json::from_value(serde_json::json!({
+        "run_id": "long-turn", "lineage": session.lineage, "send_id": "long-turn-send",
+        "state": state, "started_at": 1000,
+    }))
+    .unwrap();
+    let saved = runner.store.write(key, |tx| tx.put_run(&run.run_id, &run));
+    saved.unwrap();
 }
 
 /// A chat with closed messages that aren't sealed yet, and the border that they end at.
