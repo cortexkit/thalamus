@@ -47,6 +47,8 @@ const MEMBERS: &[Member] = &[
     Member::new::<Vec<usize>>(&["change", "replayed_notes"], false),
     LEFT_OUT,
     STOPPED,
+    SIGNS_AFTER,
+    OWN_SIGNS,
 ];
 
 /// What the session leaves out of the messages in the harness's own store. It travels whole
@@ -61,6 +63,15 @@ const LEFT_OUT: Member =
 /// would show them and number the messages after them otherwise.
 const STOPPED: Member =
     Member::new::<std::collections::BTreeSet<String>>(&["stopped_message_ids"], false);
+
+/// From which message on the replies keep their own section signs. It travels only when one of them
+/// has any: the harness's files have a reply as the model wrote it, so without the number the chat
+/// would show it otherwise on the other computer, and its compaction provider would take it for
+/// changed. A receiver from before this member refuses such a chat. Any other chat gets a number of
+/// its own there.
+const SIGNS_AFTER: Member = Member::new::<Option<u64>>(&["signs_after"], false);
+
+const OWN_SIGNS: Member = Member::new::<bool>(&["own_signs"], false);
 
 const MEDIA_SIZE_BOUNDARY: Member = Member::new::<u64>(&["media_size_boundary"], false);
 
@@ -106,6 +117,15 @@ pub(super) fn portable(record: &Value) -> Map<String, Value> {
             path
         };
         set(&mut copy, path, field(record, from));
+    }
+    copy
+}
+
+/// What of `record` goes to another computer.
+pub(super) fn traveling(record: &Value) -> Map<String, Value> {
+    let mut copy = portable(record);
+    if record["own_signs"] != true {
+        set(&mut copy, SIGNS_AFTER.path, None);
     }
     copy
 }

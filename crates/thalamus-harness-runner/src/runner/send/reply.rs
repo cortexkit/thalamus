@@ -48,6 +48,9 @@ pub(in crate::runner) fn project(
         {
             reply = reply.with_submission_id(Runner::submission_id(send));
         }
+        // Senders repeat a message that a limit kept back. This one would only put the cost
+        // that the person refused in front of them again, so the answer says so.
+        reply.detail = run.and_then(RunRecord::declined_cost).cloned();
         if send.first {
             reply = reply.with_baseline(baseline.clone());
         }

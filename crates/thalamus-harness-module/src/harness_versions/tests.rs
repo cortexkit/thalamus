@@ -360,6 +360,25 @@ fn a_signed_list_can_name_a_future_antigravity_platform() {
     );
 }
 
+/// A default that needs a newer build doesn't stop this one from installing what it knows.
+#[test]
+fn a_default_of_a_later_level_leaves_the_newest_known_version_to_this_build() {
+    let mut value = json_fixture();
+    let versions = value["harnesses"]["claude-code"]["versions"]
+        .as_array_mut()
+        .unwrap();
+    let default = versions[0].clone();
+    versions[0]["min_level"] = json!(HARNESS_LIST_LEVEL + 1);
+    for version in ["2.0.9", "2.0.10"] {
+        let mut older = default.clone();
+        older["version"] = json!(version);
+        versions.push(older);
+    }
+    let document = parse_changed(&value).unwrap();
+    let install = document.eligible_default(Harness::ClaudeCode, "linux-x64", stamp(ISSUED));
+    assert_eq!(install.unwrap().version, "2.0.10");
+}
+
 #[test]
 fn ineligible_defaults_do_not_fall_back_or_disable_another_harness() {
     use Harness::{Antigravity, ClaudeCode};
@@ -371,9 +390,15 @@ fn ineligible_defaults_do_not_fall_back_or_disable_another_harness() {
         ("platform", DefaultRefusal::UnsupportedPlatform),
     ] {
         let mut value = json_fixture();
-        let cc = &mut value["harnesses"]["claude-code"]["versions"][0];
+        let versions = &mut value["harnesses"]["claude-code"]["versions"];
+        if omit == "level" {
+            for version in versions.as_array_mut().unwrap() {
+                version["min_level"] = json!(9_007_199_254_740_991_u64);
+            }
+        }
+        let cc = &mut versions[0];
         match omit {
-            "level" => cc["min_level"] = json!(9_007_199_254_740_991_u64),
+            "level" => {}
             "artifacts" => {
                 cc.as_object_mut().unwrap().remove("artifacts");
             }

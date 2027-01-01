@@ -20,6 +20,8 @@ pub struct Fixture {
     /// Every `tool.yield` and `tool.withdraw` request for the call, as it arrived.
     pub yields: Vec<Value>,
     pub withdrawals: Vec<Value>,
+    /// The provider is one from before `arguments.reason` and refuses a withdrawal with it.
+    refuses_reason: bool,
     /// The log position of the first yield answer the provider sent.
     pub answered_at: Option<u64>,
     /// The interim text the call is handed back with ([`interim`]).
@@ -73,6 +75,7 @@ pub fn install(shared: &Shared, session: &str, root: PathBuf, arguments: &Value,
             call_key: None,
             yields: Vec::new(),
             withdrawals: Vec::new(),
+            refuses_reason: false,
             answered_at: None,
             interim: INTERIM.to_owned(),
         },
@@ -185,13 +188,29 @@ pub fn answer(shared: &Shared, request: &Value) -> Value {
     json!({"answer": "accepted"})
 }
 
-/// Keep a `tool.withdraw` `request` for a fixture's call. The provider's answer is the
-/// one it gives every other request, so the fixture changes nothing about a withdrawal.
-pub fn withdrawn(shared: &Shared, request: &Value) {
+/// Make the provider of the call made with `arguments` refuse a withdrawal that gives a
+/// reason. False when no such call is installed.
+pub fn refuse_reason(shared: &Shared, arguments: &Value) -> bool {
     let mut state = shared.0.lock().unwrap();
-    if let Some(fixture) = by_call_key(&mut state, request) {
-        fixture.withdrawals.push(request.clone());
+    let fixture = state.call_yields.get_mut(&arguments.to_string());
+    fixture
+        .map(|fixture| fixture.refuses_reason = true)
+        .is_some()
+}
+
+/// Keep a `tool.withdraw` `request` for a fixture's call and answer it: with nothing, as the
+/// provider answers every other request, or with the refusal of [`refuse_reason`].
+pub fn withdrawn(shared: &Shared, request: &Value) -> Value {
+    let mut state = shared.0.lock().unwrap();
+    let Some(fixture) = by_call_key(&mut state, request) else {
+        return json!({});
+    };
+    fixture.withdrawals.push(request.clone());
+    if fixture.refuses_reason && request["arguments"].get("reason").is_some() {
+        return json!({"code": "invalid_request", "message": "unknown field `reason`",
+            "detail": {"field": cortexkit_role_tool_provider::withdraw::REASON_FIELD}});
     }
+    json!({})
 }
 
 #[cfg(test)]
@@ -238,6 +257,31 @@ mod tests {
         assert_eq!(ending(&state, &key), Some(true));
         assert_eq!(state.call_yields[&key].yields, vec![request]);
         assert_eq!(state.call_yields[&key].answered_at, Some(1));
+    }
+
+    #[test]
+    fn a_provider_from_before_the_reason_refuses_only_a_withdrawal_with_one() {
+        let shared: Shared = Arc::default();
+        let arguments = json!({"marker": "withdrawn"});
+        assert!(!refuse_reason(&shared, &arguments));
+        let root = tempfile::tempdir().unwrap();
+        let session = "cf-run_cancel_withdraw_x-1";
+        install(&shared, session, root.path().into(), &arguments, false);
+        received(
+            &mut shared.0.lock().unwrap(),
+            &arguments.to_string(),
+            &json!({"native_call": {"call_key": "msg/call-1"}}),
+        );
+        let bare = json!({"name": "tool.withdraw", "arguments": {"call_key": "msg/call-1"}});
+        let mut told = bare.clone();
+        told["arguments"]["reason"] = json!("person_stopped");
+        assert_eq!(withdrawn(&shared, &told), json!({}));
+        assert!(refuse_reason(&shared, &arguments));
+        let refusal = withdrawn(&shared, &told);
+        assert_eq!(refusal["detail"]["field"], "arguments.reason", "{refusal}");
+        assert_eq!(withdrawn(&shared, &bare), json!({}));
+        let kept = &shared.0.lock().unwrap().call_yields[&arguments.to_string()].withdrawals;
+        assert_eq!(*kept, [told.clone(), told, bare]);
     }
 
     #[test]

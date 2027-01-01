@@ -1353,6 +1353,19 @@ async fn an_antigravity_call_answered_with_nothing_is_sealed_as_completed() {
         assert_eq!(tool.status, ToolStatus::Completed);
         assert_eq!(tool.output.as_ref().map(|output| output.as_str()), Some(""));
     }
+
+    // In a package, the step that stored the empty answer is the answer's place.
+    let page = chat.runner.in_use_page(&history, 1, 512, 1 << 20, None);
+    let messages = page.await.unwrap().messages;
+    let places: Vec<_> = messages[1].later.iter().collect();
+    let [place] = places[..] else {
+        panic!("one place expected")
+    };
+    assert_eq!(
+        (place.part.as_str(), place.call_id.as_str()),
+        ("quiet", "quiet")
+    );
+    assert_eq!((place.ordinal, place.index, place.slot), (3, 0, 0));
 }
 
 /// Antigravity keeps each answer to a reply's calls in a step of its own. An empty one among them

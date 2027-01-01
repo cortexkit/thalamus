@@ -61,7 +61,7 @@ pub enum HeldExit {
 }
 
 /// Which sessions run on one held host.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HeldHost {
     /// All OpenCode 2 sessions, when disabling the harness rather than one server.
     Opencode2,
@@ -75,6 +75,13 @@ pub enum HeldHost {
 }
 
 impl HeldHost {
+    pub(super) fn harness(&self) -> &'static str {
+        match self {
+            Self::Opencode2 | Self::Opencode2Server { .. } => crate::runner::host::OPENCODE2,
+            Self::PiHead(_) => crate::runner::host::PI,
+        }
+    }
+
     pub(super) fn runs(&self, session: &SessionRecord) -> bool {
         self.runs_on(&session.harness, session.content.as_ref())
     }
@@ -761,6 +768,7 @@ fn hand_over_withdrawn(
                     first_reply: None,
                     steers: vec![],
                     cancel_requested: false,
+                    stopped_by_person: false,
                     started_at: None,
                     ended_at: None,
                     structured_output: None,

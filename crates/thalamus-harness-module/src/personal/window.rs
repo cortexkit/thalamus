@@ -28,11 +28,13 @@ pub(super) enum Fault {
     Refused(Box<ErrorBody>),
 }
 
-/// `scope` is the chat's own one, which lives while the app has the chat open.
+/// `scope` is the chat's own one, which lives while the app has the chat open. `compacts` says
+/// whether the app compacts the chat by itself, as far as it is known.
 pub(super) async fn answer(
     connection_file: &Path,
     harness: &str,
     scope: Option<Scope>,
+    compacts: Option<bool>,
     method: &str,
     params: &Value,
 ) -> Result<Value, Refusal> {
@@ -41,7 +43,7 @@ pub(super) async fn answer(
             STATUS => Ok(no_status("not_started")),
             _ => Err(Refusal::new(
                 "not_started",
-                "This chat hasn't used CortexKit yet.",
+                "Send a message in this chat first. Then try again.",
                 None,
             )),
         };
@@ -58,7 +60,13 @@ pub(super) async fn answer(
         Err(Fault::Away)
     };
     match method {
-        STATUS => Ok(status(answer)),
+        STATUS => {
+            let mut status = status(answer);
+            if let Some(compacts) = compacts {
+                status["app_compacts"] = json!(compacts);
+            }
+            Ok(status)
+        }
         _ => answer.map_err(refusal),
     }
 }
@@ -246,7 +254,8 @@ mod tests {
     async fn a_chat_without_cortexkit_or_without_its_memory_says_so() {
         let nowhere = Path::new("/nowhere/connection.json");
         let ask = |scope, method| async move {
-            answer(nowhere, "pi", scope, method, &json!({"command": "flush"})).await
+            let flush = json!({"command": "flush"});
+            answer(nowhere, "pi", scope, Some(false), method, &flush).await
         };
         let none = ask(None, STATUS).await.unwrap();
         assert_eq!(
@@ -259,6 +268,7 @@ mod tests {
         for scope in [alone, scope(None)] {
             let status = ask(Some(scope.clone()), STATUS).await.unwrap();
             assert_eq!(status["reason"], "no_memory");
+            assert_eq!(status["app_compacts"], false);
             assert_eq!(
                 ask(Some(scope), PREVIEW).await.unwrap_err().code,
                 "no_memory"

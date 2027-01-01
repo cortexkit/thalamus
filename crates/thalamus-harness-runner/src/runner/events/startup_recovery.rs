@@ -7,11 +7,15 @@ use super::*;
 /// harness data are still being brought back.
 const MOVE_IN_PROGRESS: &str = "session_moving";
 
-/// Whether recovery failed only because it has to wait for that.
-fn moving(error: &Error) -> bool {
+/// The recovery failure reason for a session whose host is being started
+/// ([`Runner::host_starting`]).
+const HOST_STARTING: &str = "host_starting";
+
+/// Whether recovery failed for `reason`.
+fn failed_for(error: &Error, reason: &str) -> bool {
     error
         .downcast_ref::<crate::runner::recovery::Failure>()
-        .is_some_and(|failure| failure.reason == MOVE_IN_PROGRESS)
+        .is_some_and(|failure| failure.reason == reason)
 }
 
 impl Runner {
@@ -85,24 +89,26 @@ impl Runner {
                 let Some(session_ref) = next else {
                     break;
                 };
-                {
+                let asked_for = {
                     let mut state = self.recovery.lock().unwrap_or_else(|p| p.into_inner());
                     let Recovery {
                         priority, pending, ..
                     } = &mut *state;
+                    let asked_for = priority.contains(&session_ref);
                     priority.retain(|key| key != &session_ref && pending.contains(key));
                     state.active.insert(session_ref.clone());
-                }
+                    asked_for
+                };
                 tried = true;
                 jobs.push(async move {
                     let result = self.recover_session(&session_ref).await;
-                    (session_ref, result)
+                    (session_ref, asked_for, result)
                 });
             }
             if jobs.is_empty() && queue_deadline.is_none() {
                 break;
             }
-            let (session_ref, result) = tokio::select! {
+            let (session_ref, asked_for, result) = tokio::select! {
                 result = jobs.next(), if !jobs.is_empty() => result.expect("recovery jobs checked nonempty"),
                 _ = self.recovery_priority.notified() => continue,
                 _ = queues_changed => continue,
@@ -114,8 +120,21 @@ impl Runner {
                 .active
                 .remove(&session_ref);
             if let Err(error) = result {
+                if failed_for(&error, HOST_STARTING) {
+                    // It stays pending without a retry of its own: `host_started` makes it due.
+                    if asked_for {
+                        let mut state = self.recovery.lock().unwrap_or_else(|p| p.into_inner());
+                        // The start can be over already.
+                        if state.awaits_start.contains(&session_ref) {
+                            state.asked_for.push(session_ref);
+                        } else {
+                            state.priority.push_back(session_ref);
+                        }
+                    }
+                    continue;
+                }
                 self.defer_recovery(&session_ref, &error);
-                if moving(&error) {
+                if failed_for(&error, MOVE_IN_PROGRESS) {
                     tracing::debug!(target: "runner", session_ref = %session_ref,
                         "session recovery waits for the session's move, or for its harness data");
                 } else {
@@ -129,6 +148,17 @@ impl Runner {
             self.recovery_changed.notify_waiters();
         }
         Ok(tried)
+    }
+
+    /// Whether the session's host is still being started. The passes then leave the session
+    /// alone until [`Self::host_started`].
+    fn awaits_host_start(&self, session_ref: &str, session: &SessionRecord) -> bool {
+        let mut state = self.recovery.lock().unwrap_or_else(|p| p.into_inner());
+        let starting = state.starts_host_of(&session.harness, Some(session));
+        if starting {
+            state.awaits_start.insert(session_ref.to_owned());
+        }
+        starting
     }
 
     /// Recover a session whose harness data came back, without the pause that its earlier
@@ -215,6 +245,11 @@ impl Runner {
         }
         if session.ended_reason.is_some() {
             return Ok(());
+        }
+        // The start of a new process first ends what the one before left open, which
+        // everything below goes by.
+        if self.awaits_host_start(session_ref, &session) {
+            return Err(super::recovery::Failure::transient(HOST_STARTING).into());
         }
         if self.resume_after_restart() {
             if matches!(

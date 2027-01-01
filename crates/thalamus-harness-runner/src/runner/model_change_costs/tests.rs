@@ -9,15 +9,15 @@ use crate::runner::{
 const OLD: &str = "claude-opus-5-5";
 const NEW: &str = "other-model";
 
-struct Rig {
-    f: Fixture,
+pub(in crate::runner) struct Rig {
+    pub(in crate::runner) f: Fixture,
     owner: Binding,
-    reference: String,
-    run: String,
+    pub(in crate::runner) reference: String,
+    pub(in crate::runner) run: String,
 }
 
 impl Rig {
-    async fn start(harness: &'static str) -> Self {
+    pub(in crate::runner) async fn start(harness: &'static str) -> Self {
         Self::start_with_send_model(harness, false).await
     }
 
@@ -84,7 +84,7 @@ impl Rig {
         rig
     }
 
-    fn session(&self) -> SessionRecord {
+    pub(in crate::runner) fn session(&self) -> SessionRecord {
         self.f.runner.session(&self.reference).unwrap().unwrap()
     }
 
@@ -144,7 +144,7 @@ impl Rig {
             - 1
     }
 
-    fn append_opencode(&self, mid: &str, run: Option<&str>) -> u64 {
+    pub(in crate::runner) fn append_opencode(&self, mid: &str, run: Option<&str>) -> u64 {
         self.append(
             mid,
             crate::compaction::OPENCODE2_SERIALIZER_PROFILE,
