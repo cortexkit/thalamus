@@ -264,15 +264,27 @@ impl Client {
 
     /// Whether the session is executing now: the server lists only active sessions.
     pub async fn active(&self, session: &str) -> Result<bool, ClientError> {
+        Ok(self.all_active().await?.contains_key(session))
+    }
+
+    /// Whether any session is executing now.
+    pub async fn any_active(&self) -> Result<bool, ClientError> {
+        Ok(!self.all_active().await?.is_empty())
+    }
+
+    async fn all_active(&self) -> Result<serde_json::Map<String, Value>, ClientError> {
         let reply = self
             .http
             .json("GET", "/api/session/active", None, BUDGET)
             .await?
             .ok_or(ClientError::InvalidResponse)?;
-        let active = reply["data"]
-            .as_object()
-            .ok_or(ClientError::InvalidResponse)?;
-        Ok(active.contains_key(session))
+        match reply {
+            Value::Object(mut reply) => match reply.remove("data") {
+                Some(Value::Object(active)) => Ok(active),
+                _ => Err(ClientError::InvalidResponse),
+            },
+            _ => Err(ClientError::InvalidResponse),
+        }
     }
 
     /// The answer at `path` (a `GET` answering JSON of at most 1 MiB) exactly as the server

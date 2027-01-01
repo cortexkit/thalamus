@@ -59,6 +59,7 @@ export async function setupOwn(ctx: Host, { dial, env = process.env, log = () =>
     return parent.catch((error) => { onError(error); return undefined; });
   };
 
+  const compacts = remembered(60_000, () => compactsByItself(folder, store, env));
   const link = createLink({
     dial: dial(folder),
     attach: () => {
@@ -68,7 +69,8 @@ export async function setupOwn(ctx: Host, { dial, env = process.env, log = () =>
     },
     chat: async (session) => {
       const parent = await parentOf(session);
-      return parent === undefined ? {} : { parent };
+      const alone = await compacts().catch((error) => { onError(error); return undefined; });
+      return { ...(parent === undefined ? {} : { parent }), ...(alone === undefined ? {} : { compacts: alone }) };
     },
     say,
     asked: async (method, params) => {
@@ -92,7 +94,7 @@ export async function setupOwn(ctx: Host, { dial, env = process.env, log = () =>
   }
   const chats = createOwnChats({
     call: link.call, saved: createSavedViews(await viewsFolder(data, "opencode2", store.database)), onError,
-    limits: modelLimits(ctx), compacts: remembered(60_000, () => compactsByItself(folder, store, env)),
+    limits: modelLimits(ctx), compacts,
   });
   const questions = createQuestions(ctx);
   const tools = createOwnTools({ call: link.call, kept: await keptTools(data, "opencode2", folder), questions, settled: chats.toolSettled, away: chats.left, onError,
@@ -157,6 +159,7 @@ export async function setupOwn(ctx: Host, { dial, env = process.env, log = () =>
     else if ("undone_to" in change) chats.changed(session);
     // Only requests open a chat with the module, and one without any has nothing to tell.
     else if (!chats.knows(session)) return;
+    else void chats.turnEnded(ctx, session).catch(onError);
     await link.request("personal.changed", { session_id: session, ...change }, 10_000);
   }, onError);
 

@@ -1,6 +1,6 @@
 use super::*;
 
-fn send(id: &str) -> Value {
+pub(super) fn send(id: &str) -> Value {
     json!({"send_id":id, "prompt":id, "model":{"provider":"anthropic","model":"opus"}})
 }
 
@@ -423,7 +423,7 @@ async fn wait_and_absence_keep_the_same_pause_even_after_a_refusing_steer() {
 
 const VECTORS: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/test-vectors/thalamus-refused-spend-limit-v1"
+    "/test-vectors/thalamus-refused-spend-limit-v1.1"
 );
 
 /// What the sender of a message with `on_spend_limit: "refuse"` reads, compared with the

@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { SessionContext, StoredRow } from "../host.ts";
+import { createPatience } from "../own/patience.ts";
 import { createOwnChats, SUMMARIZED, VIEW_STALE } from "../own/chat.ts";
 import { replaceFile } from "../own/replace.ts";
 import { createSavedViews } from "../own/saved.ts";
@@ -544,7 +545,22 @@ test("a marker that the module waits for is written once, after the turn", async
   await send(chats, app);
   app.tool("a", "b");
   await send(chats, app);
-  assert.deepEqual(app.compacted, [{ sessionID: CHAT, id: "msg_marker1", delivery: "queue" }]);
+  assert.deepEqual(app.compacted, []);
+  await chats.turnEnded({ session: app.session } as never, CHAT);
+  const marker = (id: string) => ({ sessionID: CHAT, id, delivery: "queue" });
+  assert.deepEqual(app.compacted, [marker("msg_marker1")]);
+  await chats.turnEnded({ session: app.session } as never, CHAT);
+  assert.equal(app.compacted.length, 1);
+
+  // The person switched Magic Context off during the turn, so the module no longer wants it.
+  module.wants = "msg_marker2";
+  app.prompt("next");
+  await send(chats, app);
+  module.away = true;
+  await chats.turnEnded({ session: app.session } as never, CHAT);
+  module.away = false;
+  await chats.turnEnded({ session: app.session } as never, CHAT);
+  assert.equal(app.compacted.length, 1);
 });
 
 test("the app's compaction shows a sentence, and the model gets the module's summary with what follows it", async () => {
@@ -571,6 +587,52 @@ test("the app's compaction shows a sentence, and the model gets the module's sum
   assert.equal(await compaction(), undefined);
 });
 
+test("the summary of a compaction waits out a restart of the service, and no longer", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let at = 0;
+  let asked = 0;
+  let back = 3;
+  const patience = createPatience({ marker: 2_000 }, () => at);
+  const ask = async () => {
+    if (asked++ < back) throw Object.assign(new Error("the service is away"), { unsent: true });
+    return "ours";
+  };
+  const pass = async () => {
+    await new Promise(setImmediate);
+    at += 500;
+    t.mock.timers.tick(500);
+    await new Promise(setImmediate);
+  };
+  const summary = patience.summary(ask);
+  for (let i = 0; i < 3; i += 1) await pass();
+  assert.deepEqual([await summary, asked], ["ours", 4]);
+
+  [asked, back] = [0, Infinity];
+  const lost = assert.rejects(patience.summary(ask), /away/);
+  for (let i = 0; i < 4; i += 1) await pass();
+  await lost;
+  assert.equal(asked, 4);
+
+  // The service may be at work on this one, and has had all of its time.
+  asked = 0;
+  await assert.rejects(patience.summary(async () => { asked += 1; throw new Error("no answer"); }), /no answer/);
+  assert.equal(asked, 1);
+
+  // Switched off stays switched off, so the app's own summary needn't wait.
+  asked = 0;
+  await assert.rejects(patience.summary(async () => { asked += 1; throw Object.assign(new Error("switched off"), { code: "personal_chats_off", unsent: true }); }), /switched off/);
+  assert.equal(asked, 1);
+
+  // The restart came while the service was reading the summary.
+  asked = 0;
+  const cut = patience.summary(async () => {
+    if (asked++ === 0) throw Object.assign(new Error("the route closed"), { code: "route_closed", cut: true });
+    return "ours";
+  });
+  await pass();
+  assert.deepEqual([await cut, asked], ["ours", 2]);
+});
+
 test("a compaction whose messages can't be read still holds the whole summary", async () => {
   const { app, module, chats, errors } = await setup();
   talked(app, module);
@@ -586,9 +648,11 @@ test("a compaction that only the module wanted never becomes a summary that a mo
   talked(app, module);
   module.wants = "msg_marker1";
   await send(chats, app);
+  await chats.turnEnded({ session: app.session } as never, CHAT);
   const compaction = () => fake<Parameters<typeof chats.compaction>[1]>({ sessionID: CHAT });
   module.away = true;
-  await assert.rejects(chats.compaction({ session: app.session }, compaction()), { code: "cortexkit_marker_not_needed" });
+  // OpenCode shows the error with its stack.
+  await assert.rejects(chats.compaction({ session: app.session }, compaction()), { code: "cortexkit_marker_not_needed", stack: "Error: CortexKit no longer needs this compaction. The chat is unchanged." });
   // The next compaction is left to OpenCode again.
   await chats.compaction({ session: app.session }, compaction());
 });

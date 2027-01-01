@@ -656,6 +656,355 @@ async fn a_call_whose_result_was_counted_with_its_pictures_can_be_sealed() {
     }
 }
 
+const REUSED_CALL_ID: &str = "call_reused";
+const PICTURE: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a0ioAAAAASUVORK5CYII=";
+
+async fn chat_with_equal_call_ids() -> (World, Rig, String, String) {
+    let shape = Shape::Opencode2;
+    let turn = per_turn(shape);
+    let mut rows = chat(shape, 9);
+    for (at, label) in [(1, "sealed"), (8 * turn + 1, "live")] {
+        let parts = rows[at]["content"].as_array_mut().unwrap();
+        let template = parts.iter().find(|part| part["type"] == "tool").unwrap();
+        let mut calls = Vec::new();
+        for (nth, words) in ["first", "second"].into_iter().enumerate() {
+            let mut call = template.clone();
+            call["id"] = json!(REUSED_CALL_ID);
+            call["time"] =
+                json!({"created":11 + 10 * nth,"ran":12 + 10 * nth,"completed":13 + 10 * nth});
+            call["state"]["content"] =
+                json!([{"type":"text","text":format!("{label} {words} result")}]);
+            if nth == 1 {
+                call["state"]["content"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({
+                        "type":"file","mime":"image/png","data":PICTURE,"source":{"type":"inline"}
+                    }));
+            }
+            calls.push(call);
+        }
+        *parts = calls;
+    }
+    let (world, rig) = world(shape, rows, 2 * turn).await;
+    let (sealed, live) = {
+        let rows = rig.host.rows.lock().unwrap();
+        (row_id(&rows[1]), row_id(&rows[8 * turn + 1]))
+    };
+    let key = format!("{live}/{REUSED_CALL_ID}");
+    let landing = json!({"mid":live,"part":1,"call_key":key,
+        "rendered":"Look again.","entry_mid":"ride-entry","entry":"{}","at":5});
+    delivered(
+        &world,
+        &rig,
+        &live,
+        "room-module",
+        "ride",
+        json!({
+            "delivery":"tool_result","delivered":{"as":"step","ref":key},
+            "ordered":{"modes":["tool_result"],"sender":"room-module","dedupe_key":"ride",
+                "landed_as":"tool_result","tool_result":landing}
+        }),
+    );
+    rig.runner
+        .store
+        .write(&rig.key, |tx| {
+            tx.tx.execute(
+                "UPDATE harness_runner_entry SET role='assistant' WHERE session_ref=?1 AND mid=?2",
+                rusqlite::params![rig.key, live],
+            ).map(drop)
+        })
+        .unwrap();
+    for key in [&key, &format!("{sealed}/{REUSED_CALL_ID}")] {
+        called(&rig, key, 6);
+        assert!(rig
+            .runner
+            .settle_cut_tool_call_for_test(
+                &rig.key,
+                key,
+                "incarnation",
+                1,
+                &json!({"outcome":"completed","result":"ok"}),
+                cortexkit_role_llm_runner::tool_result_limit::ResultCut::new(1, 2),
+            )
+            .unwrap());
+    }
+    (world, rig, sealed, key)
+}
+
+fn assert_equal_call_ids_moved(reading: &Reading, key: &str, case: &str) -> String {
+    let parts: Vec<_> = reading
+        .shown
+        .iter()
+        .flat_map(|row| row["row"]["parts"].as_array().into_iter().flatten())
+        .collect();
+    let calls: Vec<_> = parts
+        .iter()
+        .filter(|part| part["call_key"] == key)
+        .collect();
+    let [first, second] = calls[..] else {
+        panic!("{case}: {calls:?}")
+    };
+    assert_eq!(first["tool_call_id"], REUSED_CALL_ID, "{case}");
+    let id = second["tool_call_id"].as_str().unwrap();
+    assert_ne!(id, REUSED_CALL_ID, "{case}");
+    assert!(id.starts_with("call_") && id.len() == 29, "{case}: {id}");
+    assert!(id
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')));
+    for (call, started, finished) in [(first, 12, 13), (second, 22, 23)] {
+        assert_eq!(call["call_carrier"], "thalamus-harness", "{case}");
+        assert_eq!(call["started_at"], started, "{case}: {call}");
+        assert_eq!(call["finished_at"], finished, "{case}: {call}");
+    }
+    let times: Vec<_> = reading
+        .rows
+        .iter()
+        .flat_map(|row| row["tool_times"].as_array().into_iter().flatten())
+        .filter(|time| time["call_key"] == key)
+        .map(|time| {
+            (
+                time["tool_call_id"].as_str().unwrap(),
+                time["started_at"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(times, [(REUSED_CALL_ID, 12), (id, 22)], "{case}");
+    for (call, words, pictures) in [(REUSED_CALL_ID, "first", 0), (id, "second", 1)] {
+        let part = parts
+            .iter()
+            .find(|part| {
+                part["tool_call_id"] == call
+                    && part.to_string().contains(&format!("live {words} result"))
+            })
+            .unwrap_or_else(|| panic!("{case}: no {words} result for {call}: {parts:?}"));
+        assert_eq!(
+            part["files"].as_array().map_or(0, Vec::len),
+            pictures,
+            "{case}: {part}"
+        );
+        assert!(
+            part["cut"].is_null(),
+            "{case}: a shared key doesn't name a counted result: {part}"
+        );
+        assert_eq!(
+            part.to_string().contains("Look again."),
+            words == "second",
+            "{case}: the note rode on the second result: {part}"
+        );
+    }
+    let note = reading
+        .rows
+        .iter()
+        .find_map(|row| {
+            let note = row["notices"]
+                .as_array()?
+                .iter()
+                .find(|note| note["send_id"] == "ride")?;
+            let at = note["part"].as_u64()? as usize;
+            let raw = &row["message"];
+            let stored = raw.get("message").unwrap_or(raw);
+            Some((
+                note,
+                stored["content"].get(at).unwrap_or(&stored["parts"][at]),
+                stored,
+            ))
+        })
+        .unwrap_or_else(|| panic!("{case}: the notice did not move"));
+    assert_eq!(note.0["call_key"], key, "{case}");
+    let ids = [
+        &note.1["id"],
+        &note.1["tool_use_id"],
+        &note.1["functionResponse"]["id"],
+        &note.2["toolCallId"],
+    ];
+    assert!(ids.into_iter().any(|known| known == id), "{case}: {note:?}");
+    id.to_owned()
+}
+
+#[tokio::test]
+async fn replies_with_equal_call_ids_move_with_both_results_and_their_facts() {
+    let (system, tools) = surface();
+    for to in [CLAUDE_CODE, PI, ANTIGRAVITY] {
+        let (mut world, mut first, sealed, key) = chat_with_equal_call_ids().await;
+        let moved = move_chat(&mut world, &mut first, "out", to).await;
+        let border = border_of(&moved.frozen);
+        let files = ClosedFiles::new(&world.root().join("closed-history"), world.vault.clone());
+        let archived = sealed_parts(&moved.frozen);
+        let reader = files.reader(&archived[0]).await.unwrap();
+        let archived = reader.page(2, 1).await.unwrap();
+        let archived = &archived[0];
+        assert_eq!(archived.entry.mid, sealed);
+        let original_key = format!("{sealed}/{REUSED_CALL_ID}");
+        let times = archived.facts["tool_times"].as_array().unwrap();
+        assert_eq!(times[0]["call_key"], original_key);
+        assert_eq!(times[1]["call_key"], format!("{original_key}~2"));
+        assert_eq!(times[0]["started_at"], 12);
+        assert_eq!(times[1]["started_at"], 22);
+        let counted: Vec<_> = archived
+            .result_forms
+            .iter()
+            .filter(|form| form.cut.is_some())
+            .collect();
+        // The count is kept under the key that both results share, so nobody knows whose it is.
+        assert_eq!(counted.len(), 0);
+        let mut second = match to {
+            CLAUDE_CODE => chat_at(
+                &world,
+                &first,
+                Shape::ClaudeCode,
+                &moved.intent,
+                &moved.view,
+            ),
+            PI => chat_at(&world, &first, Shape::Pi, &moved.intent, &moved.view),
+            _ => {
+                let steps = world.moves.antigravity.lock().unwrap()[&moved.intent.id].clone();
+                assert!(border > 0);
+                let names = StepNames::after_border(moved.intent.id);
+                let steps: Vec<crate::runner::move_hosts::AntigravityStep> = steps
+                    .into_iter()
+                    .map(|step| serde_json::from_value(step).unwrap())
+                    .collect();
+                let rows = steps
+                    .iter()
+                    .enumerate()
+                    .map(|(at, step)| agy::body(&names.mid(at as i64), step))
+                    .collect();
+                let rig = chat_on(
+                    &world,
+                    &first,
+                    (Shape::Pi, ANTIGRAVITY),
+                    rows,
+                    &moved.intent,
+                    &moved.view,
+                );
+                keep_moved_step_pictures(&rig, &names, &steps);
+                rig
+            }
+        };
+        if to == ANTIGRAVITY {
+            world.antigravity = Some((second.key.clone(), second.host.clone()));
+            second.runner = world.runner();
+        }
+        second.step(&system, &tools).await;
+        let read = reading(&second, border + 1).await;
+        let new_id = assert_equal_call_ids_moved(&read, &key, to);
+        let closed = closed_messages(&second.runner, &owner_of(&second), border).await;
+        let (_, _, old) = closed
+            .iter()
+            .find(|(_, mid, _)| mid == &sealed)
+            .unwrap_or_else(|| panic!("{to}: the sealed reply is missing"));
+        assert!(
+            old.contains("sealed first result") && old.contains("sealed second result"),
+            "{to}: {old}"
+        );
+        if to == CLAUDE_CODE {
+            take_turns(&mut second, 1).await;
+            let back = move_chat(&mut world, &mut second, "back", OPENCODE2).await;
+            assert_eq!(border_of(&back.frozen), border);
+            let mut third = chat_at(&world, &second, Shape::Opencode2, &back.intent, &back.view);
+            third.step(&system, &tools).await;
+            let read = reading(&third, border + 1).await;
+            assert_eq!(assert_equal_call_ids_moved(&read, &key, OPENCODE2), new_id);
+            let closed = closed_messages(&third.runner, &owner_of(&third), border).await;
+            assert!(closed.iter().any(|(_, mid, row)| mid == &sealed
+                && row.contains("sealed first result")
+                && row.contains("sealed second result")));
+        }
+    }
+}
+
+fn keep_moved_step_pictures(
+    rig: &Rig,
+    names: &StepNames,
+    steps: &[crate::runner::move_hosts::AntigravityStep],
+) {
+    use crate::runner::{
+        move_hosts::AntigravityStep,
+        step_pictures::{Held, Owner, StepPictures},
+    };
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    let session = rig.runner.session(&rig.key).unwrap().unwrap();
+    for (at, step) in steps.iter().enumerate() {
+        let mid = names.mid(at as i64);
+        let mut bare = step.clone();
+        let (owner, media) = match &mut bare {
+            AntigravityStep::Prompt { media, .. } => (Owner::Person, std::mem::take(media)),
+            AntigravityStep::Tool { media, .. } => (Owner::Tool, std::mem::take(media)),
+            AntigravityStep::Model { .. } => continue,
+        };
+        let held: Vec<_> = media
+            .into_iter()
+            .map(|item| Held {
+                mime: item.mime,
+                bytes: STANDARD.decode(item.data).unwrap(),
+                line: None,
+            })
+            .collect();
+        let Some(pictures) = StepPictures::of(&agy::body(&mid, &bare), owner, &held) else {
+            continue;
+        };
+        rig.runner
+            .store
+            .write(&rig.key, |tx| {
+                let entry = tx.entry_index_by_mid(&session.lineage, &mid)?.unwrap();
+                tx.put_step_pictures(&mid, &entry.entry_digest, &pictures)
+            })
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_moved_reply_seals_both_calls_with_the_same_carried_key() {
+    let (system, tools) = surface();
+    let (mut world, mut first, _, key) = chat_with_equal_call_ids().await;
+    let moved = move_chat(&mut world, &mut first, "out", CLAUDE_CODE).await;
+    let used = border_of(&moved.frozen) + 1;
+    let mut second = chat_at(
+        &world,
+        &first,
+        Shape::ClaudeCode,
+        &moved.intent,
+        &moved.view,
+    );
+    second.step(&system, &tools).await;
+    let read = reading(&second, used).await;
+    let reply = read
+        .rows
+        .iter()
+        .find(|row| {
+            row["tool_times"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|time| time["call_key"] == key)
+        })
+        .unwrap();
+    let at = reply["ordinal"].as_u64().unwrap();
+
+    take_turns(&mut second, 4).await;
+    second.hand_over(4).await;
+    second.step(&system, &tools).await;
+    let back = move_chat(&mut world, &mut second, "back", OPENCODE2).await;
+    let parts = sealed_parts(&back.frozen);
+    let part = parts
+        .iter()
+        .find(|part| part.first <= at && at < part.through.ordinal)
+        .unwrap();
+    let files = ClosedFiles::new(&world.root().join("closed-history"), world.vault.clone());
+    let reader = files.reader(part).await.unwrap();
+    let closed = reader.page(at, 2).await.unwrap();
+    let times = closed[0].facts["tool_times"].as_array().unwrap();
+    assert_eq!(times[0]["call_key"], key);
+    assert_eq!(times[1]["call_key"], format!("{key}~2"));
+    assert_eq!(times[1]["started_at"], 22);
+    let notice = &closed[1].facts["notices"][0];
+    assert_eq!(notice["call_key"], format!("{key}~2"));
+    assert_eq!(notice["part"], 1);
+}
+
 /// The rows are the staged session's: nothing of them is left after an abort, and an undo takes
 /// the rows of the messages it removes.
 #[tokio::test]
