@@ -137,6 +137,7 @@ impl Fixture {
                 scope,
                 plan: json!({"tool_items":[],"system_text_items":[]}),
                 provider_order: &[],
+                renew: false,
             })
             .await
             .unwrap();
@@ -382,6 +383,7 @@ async fn personal_pi_keeps_native_tool_details_out_of_index_standing_and_compact
             },
             plan: json!({"tool_items":[],"system_text_items":[]}),
             provider_order: &[],
+            renew: false,
         })
         .await
         .unwrap();

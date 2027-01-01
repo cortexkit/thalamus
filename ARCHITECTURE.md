@@ -88,8 +88,8 @@ wiring are in `crates/thalamus-harness-module/`. `src/` paths below are in one o
   it. The host answers what those rows mean (`src/agent_streams/journal.rs`).
   `agent_streams.restore` remains the operator-only operation for rebuilding missing
   harness data. See [agent moves](docs/module-surface.md#agent-moves). Separately,
-  `harness_move` (`src/runner/harness_move/`) switches an idle OpenCode 2 or Claude Code
-  head to another harness on the same computer.
+  a chat can switch harnesses on the same computer. The source freezes, closed messages
+  stay in sealed history, and the destination imports only the messages still in use.
 - **Compaction** (`src/neutral/`, `src/runner/compaction.rs`): the runner's side of the
   compaction contract.
 - **Tool lane** (`src/head_tools.rs`, `src/native_tools.rs`): runs plan tool calls
@@ -477,7 +477,9 @@ the [data model](docs/data-model.md) and [deploy and roll back](docs/deploy-and-
   installed hosts: the Pi attach endpoint, after registering every hosted Pi head an
   earlier instance left under its holder as recovering (its attach waits, `503 recovering`,
   until its holder is adopted), then OpenCode 2, whose server is adopted from its holder
-  when one was left, then Claude Code's MCP server and gateway. An OpenCode 2 server
+  when one was left, then Claude Code's MCP server and gateway. An OpenCode 2 server that
+  has to be started anew starts in the background: only its own chats wait for it, and they
+  take up none of the places for recovering chats meanwhile. An OpenCode 2 server
   found ended (a stop that ended the hosts, a crash, a lost holder) has its end recorded
   beside its holder record first (`holders/opencode2.ending` for heads or
   `holders/opencode2-workers.ending` for workers, since the next server's holder

@@ -15,9 +15,16 @@ use super::super::Runner;
 /// How long an answer waits for the names. They can need a key from the vault, once for each start.
 const WAIT: Duration = Duration::from_secs(2);
 
-/// What this version reads in the parts of `stores`.
-pub(in crate::runner) fn readable(stores: &[String]) -> Formats {
-    let names = readable_formats();
+/// An import keeps a reply's text as the source served it, with the section signs that are the
+/// text's own. A runner from before this takes them out.
+const REPLY_SIGNS: &str = "reply-section-signs/v1";
+
+/// What this version reads in the parts of `stores`, and `own_signs` whether it keeps the section
+/// signs of an imported reply.
+pub(in crate::runner) fn readable(stores: &[String], own_signs: bool) -> Formats {
+    let mut names = readable_formats();
+    names.extend(own_signs.then(|| REPLY_SIGNS.to_owned()));
+    names.sort_unstable();
     let stores = stores.iter().map(|store| (store.clone(), names.clone()));
     stores.collect()
 }
@@ -43,16 +50,22 @@ impl Runner {
         let Some(files) = self.closed_files() else {
             return Ok(None);
         };
-        let closed = self.store.read(reference, |tx| tx.closed_session());
+        let read = self.store.read(reference, |tx| {
+            Ok((tx.closed_session()?, tx.has_own_signs()?))
+        });
+        let (closed, own_signs) = read.map_err(|error| error.to_string())?;
         let mut parts = Vec::new();
-        if let Some(closed) = closed.map_err(|error| error.to_string())? {
+        if let Some(closed) = closed {
             if closed.part.damaged.is_some() {
                 return Ok(None);
             }
             parts = closed.earlier;
             parts.extend(closed.part.reference);
         }
-        let mut formats = Formats::from([(HARNESSES.to_owned(), written_formats())]);
+        let mut needed = written_formats();
+        needed.extend(own_signs.then(|| REPLY_SIGNS.to_owned()));
+        needed.sort_unstable();
+        let mut formats = Formats::from([(HARNESSES.to_owned(), needed)]);
         for part in &parts {
             let names = files.formats(part).await;
             let list = formats.entry(part.store.clone()).or_default();

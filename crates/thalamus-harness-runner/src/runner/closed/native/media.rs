@@ -4,7 +4,8 @@ use super::{
 };
 use crate::{neutral::media::decode, runner::media_limits::anthropic_bytes};
 use cortexkit_role_compaction::part::{AttachmentItem, FileMedia, PartBody};
-use thalamus_harness_archive::Medium;
+use cortexkit_role_llm_runner::errors;
+use thalamus_harness_archive::{Medium, MediumBytes};
 
 fn at<'a>(content: &'a Value, part: &str) -> Option<&'a Value> {
     content.as_array()?.get(part.parse::<usize>().ok()?)
@@ -119,8 +120,8 @@ async fn load(
             .or_else(|| native["data"].as_str())
             .and_then(decode)
     };
-    let bytes = match bytes {
-        Some(bytes) => bytes,
+    let bytes: MediumBytes = match bytes {
+        Some(bytes) => bytes.into(),
         None => {
             let sha256 = [native, &native["data"], &native["uri"], &native["source"]]
                 .into_iter()
@@ -129,20 +130,25 @@ async fn load(
             let (mime, bytes) = runner
                 .closed_media_bytes(reference, session, sha256)
                 .await
-                .map_err(|_| missing())?;
+                .map_err(|refusal| match refusal.code.as_ref() {
+                    // Tried again later: a message that is stored without its picture never
+                    // gets it back.
+                    errors::TRANSIENT => refusal,
+                    _ => missing(),
+                })?;
             if mime != file.mime {
                 return Err(missing());
             }
             bytes
         }
     };
-    if file.mime.is_empty() || file.size.is_some_and(|size| size != bytes.len() as u64) {
+    if file.mime.is_empty() || file.size.is_some_and(|size| size != bytes.size()) {
         return Err(missing());
     }
     Ok(Medium {
         part: part.into(),
         attachment: attachment.map(str::to_owned),
         mime: file.mime.clone(),
-        bytes: bytes.into(),
+        bytes,
     })
 }

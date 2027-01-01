@@ -29,14 +29,17 @@ fn thinking_steps() -> Vec<Value> {
 }
 
 /// The started chat on `to`, whichever of the four it is.
-fn started(world: &mut World, source: &Rig, to: &'static str, moved: &Moved) -> Rig {
+pub(super) fn started(world: &mut World, source: &Rig, to: &'static str, moved: &Moved) -> Rig {
     let shape = match to {
         OPENCODE2 => Shape::Opencode2,
         CLAUDE_CODE => Shape::ClaudeCode,
         PI => Shape::Pi,
         _ => {
             let steps = world.moves.antigravity.lock().unwrap()[&moved.intent.id].clone();
-            let names = StepNames::after_border(moved.intent.id);
+            let names = match &moved.intent.border {
+                Some(border) if border.ordinal > 0 => StepNames::after_border(moved.intent.id),
+                _ => StepNames::plain(),
+            };
             let rows = steps.iter().enumerate().map(|(at, step)| {
                 let media = step["media"].clone();
                 let step = serde_json::from_value(step.clone()).unwrap();

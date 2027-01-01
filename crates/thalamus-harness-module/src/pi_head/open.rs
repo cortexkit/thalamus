@@ -1562,13 +1562,17 @@ impl Endpoint {
             .to_owned();
         match self
             .runner
-            .compaction_step(
+            .compaction_step_with_thinking_mode(
                 reference,
                 &digest,
                 Some((&system, &surface["tools"])),
                 value["at_ms"].as_u64(),
                 // The extension confirms an install at the run's start, before any request.
                 None,
+                crate::runner::compaction::RequestFacts {
+                    own_signs: value["own_signs"] == true,
+                    ..Default::default()
+                },
             )
             .await
         {

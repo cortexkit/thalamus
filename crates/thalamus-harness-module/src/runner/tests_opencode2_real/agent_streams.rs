@@ -526,7 +526,8 @@ async fn opencode_move_with_backup(
     if named {
         // The module starts again while the chat is away. That start passes over the closed
         // copy, so OpenCode's host learns of the chat only when it returns.
-        source.restart().await;
+        // Apart from the scenario, whose stack frame is large already.
+        Box::pin(source.restart()).await;
         source_host = source.running.host().clone();
         takes_back(&source);
     }
@@ -603,7 +604,15 @@ async fn opencode_move_with_backup(
         };
         if story == RestoreStory::WasOpen {
             use_opencode_backup(&mut source, &backup).await;
-            check_restored_chat(&source.runner, &from, &door, importer(&source), story).await;
+            // Apart from the scenario, whose stack frame is large already.
+            Box::pin(check_restored_chat(
+                &source.runner,
+                &from,
+                &door,
+                importer(&source),
+                story,
+            ))
+            .await;
             let inventory = TestInventory {
                 roots: vec![test_root(from.project_root().unwrap(), "bound")],
                 resolves: "the-project",
@@ -656,7 +665,15 @@ async fn opencode_move_with_backup(
         assert_eq!(said, whole_chat(&receiver.runner, &to).await);
         if story == RestoreStory::WasClosed {
             use_opencode_backup(&mut source, &backup).await;
-            check_restored_chat(&source.runner, &from, &door, importer(&source), story).await;
+            // Apart from the scenario, whose stack frame is large already.
+            Box::pin(check_restored_chat(
+                &source.runner,
+                &from,
+                &door,
+                importer(&source),
+                story,
+            ))
+            .await;
             assert_eq!(whole_chat(&source.runner, &from).await, said);
         }
         return;

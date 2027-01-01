@@ -1114,6 +1114,19 @@ fn pins_inline_media(version: &str) -> bool {
     since(version, (2, 6, 0))
 }
 
+/// OpenCode's trial features that must stay off even once a release turns them on by itself:
+/// `tool_updates` keeps a chat's first list of tools and adds its own messages about changes
+/// after the plugin's last look at a request, `full_codemode` replaces the tools, and
+/// `home_memory` runs a daily session of its own.
+#[cfg(any(test, target_os = "linux", target_os = "macos", windows))]
+fn pinned_trials(version: &str) -> &'static [&'static str] {
+    if since(version, (2, 7, 0)) {
+        &["tool_updates", "full_codemode", "home_memory"]
+    } else {
+        &[]
+    }
+}
+
 #[cfg(any(test, target_os = "linux", target_os = "macos", windows))]
 fn disable_automations(settings: &mut serde_json::Value, version: &str) {
     settings["experimental"] = serde_json::json!({"automations": false});
@@ -1149,6 +1162,9 @@ fn launch_settings(
         // it in OpenCode also lowers max_tokens before the context hook runs.
         settings["experimental"]["media_blob"] = serde_json::json!(false);
         settings["plugins"] = serde_json::json!(["-opencode.provider.claude-context-caps"]);
+    }
+    for trial in pinned_trials(version) {
+        settings["experimental"][*trial] = serde_json::json!(false);
     }
     let Some(launch) = bridge else {
         return Ok(settings);
@@ -1459,12 +1475,15 @@ fn plugin_environment(command: &mut std::process::Command, config: &HostConfig, 
             // Environment flags win over the config. OpenCode keeps the last value for
             // a named flag and prefers that value to aliases and the `all` wildcard.
             "OPENCODE_FLAGS" => {
-                let pinned = if pins_inline_media(version) {
-                    "-automations,-media_blob"
-                } else {
-                    "-automations"
-                };
-                command.env(name, format!("{value},{pinned}"));
+                let mut flags = format!("{value},-automations");
+                if pins_inline_media(version) {
+                    flags.push_str(",-media_blob");
+                }
+                for trial in pinned_trials(version) {
+                    flags.push_str(",-");
+                    flags.push_str(trial);
+                }
+                command.env(name, flags);
             }
             _ => {
                 command.env(name, value);

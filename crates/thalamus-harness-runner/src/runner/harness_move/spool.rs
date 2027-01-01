@@ -5,85 +5,24 @@ use super::{
     result_cuts::CarriedCut,
     transcript::{MoveRow, Position},
 };
-use crate::runner::store::{
-    kept_calls::{self, KeptCall},
-    moved_messages::MovedMessage,
-};
+use crate::runner::store::{kept_calls, moved_messages::MovedMessage};
 use crate::runner_snapshot::display::Delivery;
 use crate::sqlite_integer::{optional_sql_i64, read_optional_u64, read_u64, sql_i64};
 use cortexkit_role_llm_runner::tool_result_limit::ResultCut;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{ser::SerializeSeq, Serialize, Serializer};
-use std::{
-    collections::BTreeMap,
-    io::{self, Write},
-    path::Path,
-    time::Instant,
-};
+use std::{collections::BTreeMap, io, path::Path, time::Instant};
 
 const LIST_ROWS: &str = "FROM moves WHERE source_entry IS NOT NULL OR entry IS NOT NULL";
 /// Counted results written to the destination per store write.
 const CUT_PAGE: usize = 128;
-/// The kind under which the spool keeps the run of a source message.
-const RUN: &str = "run";
-
 pub struct Spool {
     db: Connection,
-    temporary: Option<tempfile::NamedTempFile>,
     deadline: Option<Instant>,
 }
 
 fn io_error(error: rusqlite::Error) -> io::Error {
     io::Error::other(error)
-}
-
-fn guard_temp_cleanup(file: &mut tempfile::NamedTempFile) {
-    match crate::private_fs::regular_file_at(file.path()) {
-        Ok(true) => (),
-        Ok(false) => file.disable_cleanup(true),
-        Err(error) => {
-            tracing::warn!(path = %file.path().display(), %error, "could not remove private move spool");
-            file.disable_cleanup(true);
-        }
-    }
-}
-
-impl Drop for Spool {
-    fn drop(&mut self) {
-        if let Some(file) = &mut self.temporary {
-            guard_temp_cleanup(file);
-        }
-    }
-}
-
-#[cfg(all(test, unix))]
-#[test]
-fn dropping_a_move_spool_does_not_unlink_through_a_replaced_parent() {
-    use std::{fs, os::unix::fs::symlink};
-
-    let root = crate::tests::module_data_dir();
-    let folder = root.path().join("staging");
-    let outside = root.path().join("outside");
-    fs::create_dir(&folder).unwrap();
-    fs::create_dir(&outside).unwrap();
-    let spool = Spool::temporary(&folder).unwrap();
-    let name = spool
-        .temporary
-        .as_ref()
-        .unwrap()
-        .path()
-        .file_name()
-        .unwrap();
-    let foreign = outside.join(name);
-    fs::write(&foreign, b"unrelated data").unwrap();
-    fs::rename(&folder, root.path().join("original")).unwrap();
-    symlink(&outside, &folder).unwrap();
-
-    drop(spool);
-    assert_eq!(
-        fs::read(&foreign).expect("foreign spool was removed"),
-        b"unrelated data"
-    );
 }
 
 /// The JSON list of a message's sends in the form that a build from before `changed_by` reads.
@@ -125,14 +64,13 @@ impl Spool {
                 CHECK((result_mid IS NULL) = (result_part IS NULL))) WITHOUT ROWID;
             CREATE TABLE beside(seq INTEGER PRIMARY KEY, mid TEXT NOT NULL, written_at INTEGER NOT NULL, facts TEXT);
             BEGIN;").map_err(io_error)?;
-        Ok(Self {
-            db,
-            temporary: None,
-            deadline: None,
-        })
+        Ok(Self { db, deadline: None })
     }
 
     pub fn create(path: &Path, deadline: Instant) -> io::Result<Self> {
+        if let Some(parent) = path.parent() {
+            crate::private_fs::directory_chain(parent)?;
+        }
         drop(crate::private_fs::create_file(path)?);
         let mut spool = Self::initialize(Self::open(path, true)?)?;
         spool.deadline = Some(deadline);
@@ -142,32 +80,10 @@ impl Spool {
     pub fn read(path: &Path) -> io::Result<Self> {
         Ok(Self {
             db: Self::open(path, false)?,
-            temporary: None,
             deadline: None,
         })
     }
 
-    pub fn temporary(folder: &Path) -> io::Result<Self> {
-        if !crate::private_fs::directory_chain(folder)? {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("{} is missing", folder.display()),
-            ));
-        }
-        let mut file = crate::private_fs::temp_file_in(folder)?;
-        match Self::open(file.path(), true).and_then(Self::initialize) {
-            Ok(mut spool) => {
-                spool.temporary = Some(file);
-                Ok(spool)
-            }
-            Err(error) => {
-                guard_temp_cleanup(&mut file);
-                Err(error)
-            }
-        }
-    }
-
-    #[cfg(any(test, feature = "test-seams"))]
     pub fn memory() -> Self {
         Self::initialize(Connection::open_in_memory().unwrap()).unwrap()
     }
@@ -346,107 +262,6 @@ impl Spool {
         Ok(())
     }
 
-    pub fn deferred_drops(&self, mut write: impl FnMut(&str) -> io::Result<()>) -> io::Result<()> {
-        let mut statement = self
-            .db
-            .prepare_cached("SELECT mid FROM deferred WHERE NOT merged ORDER BY seq")
-            .map_err(io_error)?;
-        let mut rows = statement.query([]).map_err(io_error)?;
-        while let Some(row) = rows.next().map_err(io_error)? {
-            let mid: String = row.get(0).map_err(io_error)?;
-            write(&mid)?;
-        }
-        Ok(())
-    }
-
-    /// Source messages carried by the export, including folded rows but not idle placeholders.
-    pub fn carried_source_page(&self, after: i64) -> io::Result<Vec<(i64, String)>> {
-        let mut statement = self
-            .db
-            .prepare_cached(
-                "SELECT seq, source_mid FROM moves WHERE seq>?1 AND source_mid IS NOT NULL
-                 AND (entry IS NOT NULL OR merged_into IS NOT NULL) ORDER BY seq LIMIT ?2",
-            )
-            .map_err(io_error)?;
-        let limit = sql_i64(super::SOURCE_PAGE).map_err(io_error)?;
-        let rows = statement
-            .query_map(params![after, limit], |row| Ok((row.get(0)?, row.get(1)?)))
-            .map_err(io_error)?;
-        rows.collect::<Result<_, _>>().map_err(io_error)
-    }
-
-    pub fn write_source_map(
-        &self,
-        mut out: impl Write,
-        source: &serde_json::Value,
-        reply_method_enabled: bool,
-        turn_end_stamps: bool,
-    ) -> io::Result<()> {
-        out.write_all(b"{\"source\":")?;
-        serde_json::to_writer(&mut out, source)?;
-        out.write_all(b",\"rows\":[")?;
-        let mut statement = self
-            .db
-            .prepare(
-                "SELECT row.source_entry, row.source_mid, row.entry, row.mid, carrier.mid, fact.value, stamp.value
-              FROM moves AS row LEFT JOIN moves AS carrier ON carrier.entry=row.merged_into
-              LEFT JOIN facts AS fact ON ?1 AND fact.kind='reply_method'
-                AND fact.source=row.source_mid AND row.entry IS NOT NULL AND row.merged_into IS NULL
-              LEFT JOIN facts AS stamp ON ?2 AND stamp.kind='turn_end_word'
-                AND stamp.source=row.source_mid AND row.entry IS NOT NULL AND row.merged_into IS NULL
-              WHERE row.source_entry IS NOT NULL ORDER BY row.seq",
-            )
-            .map_err(io_error)?;
-        let mut rows = statement
-            .query([reply_method_enabled, turn_end_stamps])
-            .map_err(io_error)?;
-        let mut first = true;
-        while let Some(row) = rows.next().map_err(io_error)? {
-            self.check_deadline()?;
-            let source_entry = read_u64(row, 0).map_err(io_error)?;
-            let source_mid: String = row.get(1).map_err(io_error)?;
-            let entry = read_optional_u64(row, 2).map_err(io_error)?;
-            let mid: String = row.get(3).map_err(io_error)?;
-            let merged_into: Option<String> = row.get(4).map_err(io_error)?;
-            let reply_method = row
-                .get::<_, Option<String>>(5)
-                .map_err(io_error)?
-                .map(|value| serde_json::from_str::<String>(&value))
-                .transpose()?
-                .as_deref()
-                .and_then(crate::runner::reply_method::known);
-            let dropped;
-            let id = if entry.is_some() {
-                Some(mid.as_str())
-            } else if merged_into.is_none() {
-                dropped = super::broca::dropped_id(&source_mid);
-                Some(dropped.as_str())
-            } else {
-                None
-            };
-            if !std::mem::replace(&mut first, false) {
-                out.write_all(b",")?;
-            }
-            serde_json::to_writer(
-                &mut out,
-                &super::broca::MapRow {
-                    id,
-                    source_mid: &source_mid,
-                    source_entry,
-                    merged_into: merged_into.as_deref(),
-                    reply_method,
-                    turn_end_word: row
-                        .get::<_, Option<String>>(6)
-                        .map_err(io_error)?
-                        .as_deref()
-                        .and_then(crate::runner_snapshot::display::decode_stamp),
-                },
-            )?;
-        }
-        out.write_all(b"]}")?;
-        out.flush()
-    }
-
     pub fn identify(&self, hash: &str) -> io::Result<String> {
         let count = self.db.query_row("INSERT INTO repeats VALUES (?1,0) ON CONFLICT(hash) DO UPDATE SET count=count+1 RETURNING count",
             [hash], |row| read_u64(row, 0)).map_err(io_error)?;
@@ -485,7 +300,11 @@ impl Spool {
         self.db.execute_batch("COMMIT;").map_err(io_error)
     }
 
-    pub fn matches(&self, ready: &super::Ready) -> io::Result<bool> {
+    pub(super) fn matches(
+        &self,
+        ready: &super::Ready,
+        after: &super::AfterBorder,
+    ) -> io::Result<bool> {
         let (floor, newest): (u64, String) = self
             .db
             .query_row("SELECT floor,newest FROM tail", [], |r| {
@@ -493,163 +312,18 @@ impl Spool {
             })
             .map_err(io_error)?;
         let newest = serde_json::from_str::<Option<Position>>(&newest)?;
-        if let Some(after) = &ready.after_border {
-            let held: bool = self
-                .db
+        let cut_matches = if after.marker.is_some() {
+            self.db
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM moves WHERE mid=?1 AND entry IS NOT NULL)",
                     [&ready.cut],
                     |row| row.get(0),
                 )
-                .map_err(io_error)?;
-            return Ok(floor == ready.tag_floor
-                && newest.as_ref() == Some(&ready.tail)
-                && if after.marker.is_some() {
-                    held
-                } else {
-                    ready.cut == after.border.mid
-                });
-        }
-        let Some(cut) = ready.tail.ordinal.checked_sub(1) else {
-            return Ok(false);
+                .map_err(io_error)?
+        } else {
+            ready.cut == after.border.mid
         };
-        let at: Option<String> = self
-            .db
-            .query_row(
-                "SELECT mid FROM moves WHERE entry=?1",
-                [sql_i64(cut).map_err(io_error)?],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(io_error)?;
-        Ok(floor == ready.tag_floor
-            && newest.as_ref() == Some(&ready.tail)
-            && at.as_deref() == Some(ready.cut.as_str()))
-    }
-
-    pub fn collect_facts(
-        &self,
-        tx: &Connection,
-        reference: &str,
-        reply_method_enabled: bool,
-        turn_end_stamps: bool,
-    ) -> rusqlite::Result<()> {
-        self.db.execute_batch("BEGIN")?;
-        crate::runner_snapshot::display::visit_translation(
-            tx,
-            reference,
-            reply_method_enabled,
-            turn_end_stamps,
-            |kind, id, value, replace, element| {
-                self.check_deadline()
-                    .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-                if value.len() > crate::runner_snapshot::display::FACT_BYTES {
-                    return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
-                        io::Error::other("display fact exceeds the move byte limit"),
-                    )));
-                }
-                if replace {
-                    self.db
-                        .prepare_cached("DELETE FROM facts WHERE kind=?1 AND source=?2")?
-                        .execute(params![kind, id])?;
-                }
-                self.db
-                    .prepare_cached(
-                        "INSERT INTO facts(kind,source,value,element) VALUES (?,?,?,?)",
-                    )?
-                    .execute(params![kind, id, value, element])?;
-                Ok(())
-            },
-        )?;
-        self.db.execute_batch("COMMIT")
-    }
-
-    /// The run that each of the source's messages on line `lineage` belongs to. A message that an
-    /// earlier change of harness brought with its facts beside it has its run there, as a read
-    /// serves it.
-    ///
-    /// The runs go into the rows of the session that takes the messages in
-    /// ([`Self::runs`]), not into its display facts. So a build that reads only display facts
-    /// passes these over.
-    pub(super) fn collect_runs(
-        &self,
-        tx: &Connection,
-        reference: &str,
-        lineage: &str,
-    ) -> rusqlite::Result<()> {
-        self.db.execute_batch("BEGIN")?;
-        let mut insert = self
-            .db
-            .prepare_cached("INSERT INTO facts(kind,source,value,element) VALUES (?1,?2,?3,0)")?;
-        let mut query = tx.prepare(
-            "SELECT e.mid, CASE WHEN m.beside IS NULL THEN e.run_id
-                           ELSE json_extract(m.beside,'$.facts.run.run_id') END
-             FROM harness_runner_entry e LEFT JOIN harness_runner_moved_message m
-               ON m.session_ref=e.session_ref AND m.mid=e.mid
-             WHERE e.session_ref=?1 AND e.lineage=?2 ORDER BY e.ordinal",
-        )?;
-        let mut rows = query.query([reference, lineage])?;
-        while let Some(row) = rows.next()? {
-            self.check_deadline()
-                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-            if let Some(run) = row.get::<_, Option<String>>(1)? {
-                insert.execute(params![RUN, row.get::<_, String>(0)?, run])?;
-            }
-        }
-        self.db.execute_batch("COMMIT")
-    }
-
-    /// The run of each destination message that has one, in the destination's order: the run
-    /// of the source message it was made from.
-    ///
-    /// Where several source messages became one, the message whose id the row took decides, and
-    /// where that one has no run, the first of the others that has. A row that names no
-    /// source message, such as the results of a reply's calls, belongs to the row before it. So
-    /// the newest row of a run here is made from the end of that run there, and a read marks it as
-    /// the run's final one.
-    pub fn runs(&self) -> io::Result<Vec<(String, String)>> {
-        struct Row {
-            mid: String,
-            added: bool,
-            run: Option<String>,
-        }
-        let mut statement = self
-            .db
-            .prepare(
-                "SELECT row.entry, row.merged_into, row.mid, row.source_mid IS NULL, fact.value
-                 FROM moves AS row LEFT JOIN facts AS fact
-                   ON fact.kind=?1 AND fact.source=row.source_mid
-                 WHERE row.entry IS NOT NULL OR row.merged_into IS NOT NULL ORDER BY row.seq",
-            )
-            .map_err(io_error)?;
-        let mut found = statement.query([RUN]).map_err(io_error)?;
-        let mut rows = BTreeMap::<u64, Row>::new();
-        let mut merged = BTreeMap::<u64, String>::new();
-        while let Some(row) = found.next().map_err(io_error)? {
-            let run: Option<String> = row.get(4).map_err(io_error)?;
-            if let Some(entry) = read_optional_u64(row, 0).map_err(io_error)? {
-                let row = Row {
-                    mid: row.get(2).map_err(io_error)?,
-                    added: row.get(3).map_err(io_error)?,
-                    run,
-                };
-                rows.insert(entry, row);
-            } else if let (Some(into), Some(run)) =
-                (read_optional_u64(row, 1).map_err(io_error)?, run)
-            {
-                merged.entry(into).or_insert(run);
-            }
-        }
-        let mut runs = Vec::new();
-        let mut before: Option<String> = None;
-        for (entry, row) in rows {
-            let own = row.run.or_else(|| merged.remove(&entry));
-            before = if row.added { own.or(before) } else { own };
-            if let Some(run) = &before {
-                runs.push((row.mid, run.clone()));
-            }
-        }
-        Ok(runs)
+        Ok(floor == ready.tag_floor && newest.as_ref() == Some(&ready.tail) && cut_matches)
     }
 
     /// The sends that wrote the source messages `moved`. Reading those of the chat's closed
@@ -678,27 +352,7 @@ impl Spool {
         self.db.execute_batch("COMMIT")
     }
 
-    /// Keep what the source serves for `calls`, the calls of its message `mid`. The destination's
-    /// reply made from that message gets them ([`Self::publish_display`]).
-    pub(super) fn keep_calls(&self, mid: &str, calls: &[KeptCall]) -> io::Result<()> {
-        if calls.is_empty() {
-            return Ok(());
-        }
-        self.check_deadline()?;
-        let value = serde_json::to_string(calls)?;
-        if value.len() > crate::runner_snapshot::display::FACT_BYTES {
-            return Err(io::Error::other(
-                "the facts of a message's calls exceed the move byte limit",
-            ));
-        }
-        self.db
-            .prepare_cached("INSERT INTO facts(kind,source,value,element) VALUES (?1,?2,?3,0)")
-            .and_then(|mut insert| insert.execute(params![kept_calls::KIND, mid, value]))
-            .map(drop)
-            .map_err(io_error)
-    }
-
-    /// The sends that wrote source message `mid`, in their order.
+    /// The sends that wrote the source message `mid`.
     pub(super) fn deliveries(&self, mid: &str) -> io::Result<Vec<Delivery>> {
         let mut statement = self
             .db
@@ -796,37 +450,6 @@ impl Spool {
             Ok(())
         })?;
         Ok(facts)
-    }
-
-    pub fn collect_reply_methods(&self, tx: &Connection, reference: &str) -> rusqlite::Result<()> {
-        self.db.execute_batch("BEGIN")?;
-        let mut insert = self.db.prepare_cached(
-            "INSERT INTO facts(kind,source,value,element) VALUES ('reply_method',?1,?2,0)",
-        )?;
-        use crate::runner_snapshot::display::{encode_method, visit_reply_methods};
-
-        visit_reply_methods(tx, reference, |mid, method| {
-            self.check_deadline()
-                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-            insert.execute(params![mid, encode_method(method)?])?;
-            Ok(())
-        })?;
-        self.db.execute_batch("COMMIT")
-    }
-
-    pub fn collect_turn_end_words(&self, tx: &Connection, reference: &str) -> rusqlite::Result<()> {
-        use crate::runner_snapshot::display::{encode_stamp, visit_turn_end_words};
-        self.db.execute_batch("BEGIN")?;
-        let mut insert = self.db.prepare_cached(
-            "INSERT INTO facts(kind,source,value,element) VALUES ('turn_end_word',?1,?2,0)",
-        )?;
-        visit_turn_end_words(tx, reference, |mid, word| {
-            self.check_deadline()
-                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-            insert.execute(params![mid, encode_stamp(word)?])?;
-            Ok(())
-        })?;
-        self.db.execute_batch("COMMIT")
     }
 
     pub fn publish_display(

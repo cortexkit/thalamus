@@ -168,6 +168,9 @@ export type StepHeld = {
   signs?: true;
 };
 export type StepBody = {
+  // This extension can render replies that keep their own section signs (the plan's
+  // `signs_above`). One that a running Pi loaded before an update can't.
+  own_signs?: true;
   at_ms: number; model?: string; held?: StepHeld; restart_trigger?: string;
   // The model and thinking level that Pi read for this step, in Pi's own names.
   selected?: { provider: string; model: string; level?: string };

@@ -34,7 +34,7 @@ settings_object!(PersonalApp {
     #[serde(deserialize_with = "unique_keys", skip_serializing_if = "BTreeMap::is_empty")]
     projects: BTreeMap<String, PersonalProject> = BTreeMap::new() => |_: &BTreeMap<String, PersonalProject>| optional_titled(
         by_id(optional(PersonalProject::schema(), "Choices for one project.")),
-        "Single projects",
+        "Settings for single projects",
         "Choose something else for a single project, by its project ID.",
     ),
 });
@@ -57,7 +57,7 @@ fn guidance() -> Value {
 fn skip_marks() -> Value {
     ordinary(optional_titled(
         lines("Text that marks an agent."),
-        "Agents without memory guidance",
+        "Marks that skip the memory guidance",
         "Leave the guidance out for an agent whose own text holds one of these marks.",
     ))
 }

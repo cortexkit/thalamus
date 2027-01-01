@@ -208,7 +208,7 @@ impl Relay {
         let selection = match answer {
             Ok(Ok(mut answer)) => {
                 let Ok(budget_hold) =
-                    PlacedHold::from_answer(&answer, hold_placement_id(&question))
+                    PlacedHold::from_answer(&answer, hold_placement_id(&question), None)
                 else {
                     counters.malformed.fetch_add(1, Ordering::Relaxed);
                     return Some(Selection::of(Admission::Unavailable("malformed")));

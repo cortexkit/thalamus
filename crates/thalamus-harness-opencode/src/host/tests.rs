@@ -846,6 +846,18 @@ fn launch_pins_inline_media_and_catalog_window_from_2_6_on() {
 }
 
 #[test]
+fn launch_keeps_trial_features_off_that_change_requests() {
+    let before = launch_settings(None, "2.6.7").unwrap();
+    assert!(before["experimental"].get("tool_updates").is_none());
+    for version in ["2.7.0", "2.10.0"] {
+        let settings = launch_settings(None, version).unwrap();
+        for trial in ["tool_updates", "full_codemode", "home_memory"] {
+            assert_eq!(settings["experimental"][trial], false, "{version} {trial}");
+        }
+    }
+}
+
+#[test]
 fn persistent_reasoning_needs_a_driver_from_2_6_on() {
     for (version, sends) in [
         ("2.5.1", false),

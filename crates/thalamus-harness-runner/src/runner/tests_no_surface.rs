@@ -477,6 +477,11 @@ async fn no_surface_a_run_that_brings_the_change_into_effect_is_checked_for_its_
     let policy = cortexkit_role_llm_runner::rungs::ON_HISTORY_REBUILD;
     let reply = refresh(&f, plan, policy, 1).await;
     assert_eq!(reply["applies_from_next_run"], true, "{reply}");
+    // The start itself takes the check, because a short run can be over before the change is
+    // applied. A longer one is looked at again then.
+    let waiting = f.runner.session(&reference).unwrap().unwrap();
+    let check = answer_check::at_start(&waiting).map(|check| check.tool.as_str());
+    assert_eq!(check, Some("bash"));
     start(&f, &reference, "second").await;
     let started = f
         .runner

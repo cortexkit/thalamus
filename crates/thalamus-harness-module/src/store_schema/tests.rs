@@ -47,7 +47,8 @@ fn old_rows(conn: &Connection) -> Vec<(String, u32, i64)> {
                                   'thalamus_restored_sessions', 'thalamus_budget_release_run',
                                   'thalamus_routing_paid_credits', 'thalamus_limits_word',
                                   'thalamus_budget_release_owner', 'thalamus_late_dispatch_epoch',
-                                  'thalamus_card_withdrawal', 'thalamus_head_backup')
+                                  'thalamus_card_withdrawal', 'thalamus_head_backup',
+                                  'thalamus_own_signs', 'thalamus_budget_release_unused')
          ORDER BY namespace, version",
     )
     .unwrap()
@@ -126,6 +127,7 @@ fn new_chains() -> BTreeMap<String, u32> {
         ("thalamus_import_deletion".into(), 1),
         ("thalamus_restored_sessions".into(), 1),
         ("thalamus_budget_release_run".into(), 1),
+        ("thalamus_budget_release_unused".into(), 1),
         ("thalamus_routing_paid_credits".into(), 1),
         ("thalamus_limits_word".into(), 1),
         ("thalamus_budget_release_owner".into(), 1),
@@ -133,6 +135,7 @@ fn new_chains() -> BTreeMap<String, u32> {
         ("thalamus_late_dispatch_epoch".into(), 1),
         ("thalamus_card_withdrawal".into(), 1),
         ("thalamus_head_backup".into(), 1),
+        ("thalamus_own_signs".into(), 1),
         ("thalamus_call_recovery".into(), 1),
         ("thalamus_idle_checks".into(), 1),
         ("thalamus_closed_parts".into(), 1),
@@ -773,6 +776,8 @@ fn a_previous_store_upgrades_to_an_indexed_delivery_retirement_lookup() {
     previous.remove("thalamus_late_dispatch_epoch");
     previous.remove("thalamus_card_withdrawal");
     previous.remove("thalamus_head_backup");
+    previous.remove("thalamus_budget_release_unused");
+    previous.remove("thalamus_own_signs");
     previous.remove("thalamus_call_recovery");
     previous.remove("thalamus_idle_checks");
     previous.remove("thalamus_closed_parts");
@@ -891,6 +896,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
                         | "harness_runner_move_stream"
                         | "harness_runner_move_stream_id"
                         | "harness_runner_open_turn_note"
+                        | "harness_runner_own_signs"
                         | "harness_runner_payer_pending_run"
                         | "harness_runner_pending_import"
                         | "harness_runner_restored_session"
@@ -975,6 +981,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
             "harness_runner_move_stream",
             "harness_runner_move_stream_id",
             "harness_runner_moved_message",
+            "harness_runner_own_signs",
             "harness_runner_payer_pending_run",
             "harness_runner_pending_import",
             "harness_runner_post_tool",

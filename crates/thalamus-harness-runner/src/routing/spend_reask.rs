@@ -492,7 +492,9 @@ impl Relay {
                 answer["reason"]["decision_id"].as_str().map(str::to_owned),
             )
         };
-        let hold = PlacedHold::from_answer(&answer, id).ok()?;
+        // The person approved the price of the request as it was when the question was asked.
+        let asked = crate::runner::request_size::RequestSize::tokens_named_in(&question);
+        let hold = PlacedHold::from_answer(&answer, id, asked).ok()?;
         Some(Reasked::Chosen(Box::new(ReaskedChoice {
             question: std::cell::Cell::new(pending),
             admitted: Admitted {
