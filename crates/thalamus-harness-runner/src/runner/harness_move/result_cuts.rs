@@ -17,7 +17,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 /// The counts recorded for the results one source message holds, by where the source's
-/// adapter finds each result in that message: an OpenCode 2 tool item's call id, or a
+/// adapter finds each result in that message: an OpenCode 2 tool item's part, or a
 /// Claude Code result block's display part key.
 pub type SourceCuts = BTreeMap<String, Bound>;
 
@@ -65,21 +65,19 @@ pub(super) fn has_finished_tools(message: &Value) -> bool {
 }
 
 /// The counts recorded for the finished results OpenCode 2 message `message` holds in its
-/// tool items, by call id. Each call is looked up under the keys `keys` serves it by, in
-/// the order every other projection of the call tries them (an imported call's carrier
-/// key first). A result the provider ran itself has none. `Err` names a call id two of
-/// the message's items share while its call has counts: the two results would be one
-/// call to the destination, so neither can be told apart.
+/// tool items, by part. As in other reads, the first key tried is the one the call's original
+/// runner gave it. A result the provider ran itself has no runner count.
 pub(super) fn opencode_cuts(
     tx: &store::Tx<'_>,
     keys: &call_identity::CallKeys,
     message: &Value,
 ) -> rusqlite::Result<Result<SourceCuts, String>> {
-    let items: Vec<&Value> = message["content"]
+    let items: Vec<_> = message["content"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|item| item["type"] == "tool")
+        .enumerate()
+        .filter(|(_, item)| item["type"] == "tool")
         .collect();
     let keyed = keys.of_message(&call_identity::index_of(tx), message)?;
     if keyed.len() != items.len() {
@@ -88,9 +86,8 @@ pub(super) fn opencode_cuts(
         ));
     }
     let mut found = SourceCuts::new();
-    let mut seen = BTreeMap::<&str, usize>::new();
-    for (item, (call_id, keyed)) in items.into_iter().zip(&keyed) {
-        *seen.entry(call_id.as_str()).or_default() += 1;
+    let uses = key_uses(keyed.iter().filter_map(|(_, key)| key.as_ref()))?;
+    for ((position, item), (_, keyed)) in items.into_iter().zip(&keyed) {
         let Some(keyed) = keyed.as_ref() else {
             continue;
         };
@@ -99,20 +96,37 @@ pub(super) fn opencode_cuts(
         }
         let mut key = None;
         let cut = keyed.recorded(|candidate| {
+            // A count under a shared key doesn't say which result was cut. Leave out
+            // that count rather than guess; both stored results still move.
+            if uses[candidate] != 1 {
+                return Ok(None);
+            }
             Ok(tx
                 .result_cut(candidate)?
                 .inspect(|_| key = Some(candidate.to_owned())))
         })?;
         if let (Some(cut), Some(call_key)) = (cut, key) {
-            found.insert(call_id.clone(), Bound { call_key, cut });
+            found.insert(position.to_string(), Bound { call_key, cut });
         }
     }
-    if let Some(call) = found.keys().find(|call| seen[call.as_str()] > 1) {
-        return Ok(Err(format!(
-            "the source message holds two tool results for call {call}, one with recorded cut counts"
-        )));
-    }
     Ok(Ok(found))
+}
+
+/// How many calls in one reply could find a count under each key they try.
+pub(in crate::runner) fn key_uses<'a>(
+    keys: impl Iterator<Item = &'a call_identity::Keyed>,
+) -> rusqlite::Result<BTreeMap<String, usize>> {
+    let mut uses = BTreeMap::new();
+    for keys in keys {
+        let mut tried = std::collections::BTreeSet::new();
+        keys.recorded::<()>(|key| {
+            if tried.insert(key.to_owned()) {
+                *uses.entry(key.to_owned()).or_default() += 1;
+            }
+            Ok(None)
+        })?;
+    }
+    Ok(uses)
 }
 
 /// The counts a Claude Code source's intake bound to stored message `mid`'s result parts,

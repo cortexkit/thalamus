@@ -110,12 +110,22 @@ async fn restored_move_foreign_source_reopens_after_restart_and_seals_again() {
         let owner = owner_of(&rig);
         let abort = request(id, "after-restore");
         rig.runner = restore(&world);
+        let recovers = |runner: &Runner| {
+            let status = runner.recovery_status();
+            let mut pending = status["pending"].as_array().unwrap().iter();
+            pending.any(|entry| entry["session_ref"] == rig.key)
+        };
+        // A start leaves a chat that left alone.
+        rig.runner.recover().await.unwrap();
+        assert!(!recovers(&rig.runner));
         assert_eq!(
             call(&rig.runner, &owner, ABORT, abort.clone())
                 .await
                 .unwrap(),
             json!({"lifted": "left"})
         );
+        // Its host doesn't have the chat either, until a recovery hands it over.
+        assert!(recovers(&rig.runner));
         assert!(rows(&world).is_empty());
         assert!(find(&world.root(), "package.jsonl").is_empty());
         if restart {

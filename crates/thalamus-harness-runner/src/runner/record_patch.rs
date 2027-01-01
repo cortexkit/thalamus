@@ -40,7 +40,7 @@ macro_rules! session_members {
                 lineage_generation, host_model, render_tags, awaiting_adopt, history_intake_open, incarnation,
                 ended_reason, relaunch_failure, tool_result_step, turn_notes, head,
                 hosted_since, step_items, user_grants, imported_calls, excluded_message_ids,
-                stopped_message_ids, serves_server_fallback, changed_messages, signs_after, live_folder],
+                stopped_message_ids, serves_server_fallback, changed_messages, signs_after, own_signs, live_folder],
             launch: [session_ref, project_root, model, variant, bootstrap, selections, scope,
                 native_id, open_id, no_tools, submit, agent, host_text_rules, private_host_paths,
                 owner_session, owner_principal],

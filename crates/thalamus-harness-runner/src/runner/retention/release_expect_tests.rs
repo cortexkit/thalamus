@@ -187,7 +187,7 @@ async fn release_expect_exact_idle_head_releases() {
 }
 
 /// A vault that holds no key: nothing is sealed, and the head names the formats all the same.
-struct NoKeys;
+pub(crate) struct NoKeys;
 
 #[async_trait::async_trait]
 impl crate::runner::closed::files::ClosedKeys for NoKeys {

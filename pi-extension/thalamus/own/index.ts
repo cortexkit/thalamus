@@ -112,6 +112,11 @@ export function setupOwn(pi: ExtensionAPI, { dial, env = process.env, pi: runnin
     const session = manager.getSessionId();
     const store = storeOf(host.agentDir, manager.getSessionDir());
     const data = dataFolder(env);
+    const reserve = () => {
+      const compaction = pi.getSettings().compaction as { enabled?: boolean; reserveTokens?: unknown } | undefined;
+      if (compaction?.enabled === false) return undefined;
+      return typeof compaction?.reserveTokens === "number" ? compaction.reserveTokens : RESERVE;
+    };
     const link = createLink({
       dial: dial(ctx.cwd),
       attach: () => {
@@ -124,7 +129,7 @@ export function setupOwn(pi: ExtensionAPI, { dial, env = process.env, pi: runnin
       chat: () => {
         const file = manager.getSessionFile();
         const parent = manager.getHeader()?.parentSession;
-        return { ...(file === undefined ? {} : { file }), ...(parent === undefined ? {} : { parent_file: parent }) };
+        return { ...(file === undefined ? {} : { file }), ...(parent === undefined ? {} : { parent_file: parent }), compacts: reserve() !== undefined };
       },
       say,
       asked: async (method, params) => {
@@ -146,11 +151,7 @@ export function setupOwn(pi: ExtensionAPI, { dial, env = process.env, pi: runnin
     const chats = createOwnChats({
       call: link.call, open: link.open, saved: createSavedViews(await viewsFolder(data, "pi", store.sessions)),
       helpers: async () => ({ toMessages: host.toMessages }), effort: () => pi.getThinkingLevel(),
-      reserve: () => {
-        const compaction = pi.getSettings().compaction as { enabled?: boolean; reserveTokens?: unknown } | undefined;
-        if (compaction?.enabled === false) return undefined;
-        return typeof compaction?.reserveTokens === "number" ? compaction.reserveTokens : RESERVE;
-      },
+      reserve,
       ...(waits ? { waits } : {}), onError,
     });
     const begun = manager.getBranch().some((entry) => entry.type === "message" && entry.message.role === "user");

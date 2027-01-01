@@ -43,7 +43,8 @@ function overlay(ctx: ExtensionContext, content: (width: number) => Line[], conf
   return ctx.ui.custom<boolean>((tui, theme, keys, done) => {
     let offset = 0;
     let maxOffset = 0;
-    let go = false;
+    // As in OpenCode: the person has just typed the command.
+    let go = true;
     mounted?.(() => tui.requestRender());
     return {
       render(width) {

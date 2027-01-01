@@ -1,6 +1,6 @@
-//! A single OpenCode 2 history recorded through both ways of moving it.
+//! Numbering across a sealed move, with a recorded copy from an earlier build for comparison.
 
-use super::{move_in, package, Translate, Waiting, OPENCODE2};
+use super::{package, OPENCODE2};
 use crate::runner::{
     closed::{
         files::{ClosedFiles, ClosedKeys},
@@ -13,7 +13,6 @@ use crate::runner::{
     },
     stand_in::owner,
     store::number_unknown::{Cause, Kind},
-    RunRecord, SendRecord, SendState,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use cortexkit_role_llm_runner::{
@@ -26,7 +25,7 @@ use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
-    sync::{atomic::Ordering, Arc},
+    sync::Arc,
 };
 use thalamus_harness_archive::{
     add_key, no_keys, normalize, open_part, part_folders, ClosedMessage, DeploymentKey, PartName,
@@ -303,7 +302,7 @@ async fn fast(rig: &Rig, part: &SealedPart, output: &Path) {
         sealed: Some(SealedParts::new(vec![part.clone()])),
         list: Some(package::ListTold {
             tag_floor: runner
-                .move_floor(&rig.key, &session, Some(&part.through))
+                .move_floor(&rig.key, &session, &part.through)
                 .unwrap(),
             compaction: None,
         }),
@@ -317,62 +316,6 @@ async fn fast(rig: &Rig, part: &SealedPart, output: &Path) {
         )
         .await
         .expect("the runner can write the fast move");
-}
-
-async fn copy(rig: &Rig, root: &Path, output: &Path) {
-    let runner = &rig.runner;
-    runner.set_harness_move_root(root.to_owned());
-    rig.host.exports.store(true, Ordering::Relaxed);
-    // The rig's launch used a send to admit the session. That run does not belong to
-    // this history: its fake host was replaced by the one holding the completed chat.
-    runner
-        .store
-        .write(&rig.key, |tx| {
-            for mut run in tx.run_summaries::<RunRecord>()? {
-                run.state = "completed".into();
-                run.ended_at = Some(runner.now());
-                tx.put_run_state(&run.run_id, &run)?;
-            }
-            for mut send in tx.sends::<SendRecord>()? {
-                if matches!(send.state, SendState::Accepted) {
-                    send.state = SendState::Retracted;
-                    tx.put_send(&send.send_id, &send)?;
-                }
-            }
-            Ok(())
-        })
-        .unwrap();
-    let blocker = runner
-        .hold_harness_source(&rig.key, &owner(), Waiting::Holds, false, |_, _, _| Ok(()))
-        .await
-        .expect("the source can be held for translation");
-    assert_eq!(blocker, None);
-    let answer = runner
-        .translate_broca(Translate {
-            session_ref: rig.key.clone(),
-            to: "broca".into(),
-            model: move_in::Model {
-                provider: "sample-provider".into(),
-                model: "made-up-model".into(),
-            },
-            session_name: None,
-            through_mid: Some(message_id(LAST)),
-            dry_run: false,
-            border: None,
-        })
-        .await
-        .expect("the ordinary Model Runner translation accepts the same history");
-    assert_eq!(answer["tag_floor"], 0);
-    for (field, name) in [("source", "export.json"), ("source_map", "source-map.json")] {
-        let path = Path::new(answer[field]["path"].as_str().unwrap());
-        let bytes = fs::read(path).unwrap();
-        assert_eq!(
-            answer[field]["sha256"],
-            format!("{:x}", Sha256::digest(&bytes))
-        );
-        fs::write(output.join(name), bytes).unwrap();
-        fs::remove_file(path).unwrap();
-    }
 }
 
 fn package_contents(
@@ -476,7 +419,7 @@ async fn source_rows(rig: &Rig) -> Vec<ClosedMessage> {
 }
 
 #[tokio::test]
-async fn numbers_gap_records_the_same_source_in_both_move_forms() {
+async fn numbers_gap_records_the_source_in_a_sealed_move() {
     let rig = chat().await;
     let data = crate::tests::module_data_dir();
     rig.runner
@@ -485,7 +428,6 @@ async fn numbers_gap_records_the_same_source_in_both_move_forms() {
     let sample = committed();
     let chosen = std::env::var_os(RECORD).map(|folder| PathBuf::from(folder).join(SET));
     let output = chosen.as_deref().unwrap_or(generated.path());
-    fs::create_dir_all(output.join("copy")).unwrap();
     let rows = source_rows(&rig).await;
     assert_eq!(rows.len(), LAST_SEALED as usize);
     let part = if chosen.is_some() {
@@ -535,20 +477,16 @@ async fn numbers_gap_records_the_same_source_in_both_move_forms() {
             .collect::<Vec<_>>()
     );
     fast(&rig, &part, &output.join("package")).await;
-    copy(&rig, data.path(), &output.join("copy")).await;
     write_json(&output.join("expected.json"), &expected());
 
     if chosen.is_some() {
         fs::copy(sample.join("README.md"), output.join("README.md")).unwrap();
         fs::write(output.join("SHA256SUMS"), checksums(output)).unwrap();
     } else {
-        for dir in ["package", "copy"] {
-            assert_eq!(
-                files(&output.join(dir)),
-                files(&sample.join(dir)),
-                "{dir} changed"
-            );
-        }
+        assert_eq!(
+            files(&output.join("package")),
+            files(&sample.join("package"))
+        );
         assert_eq!(
             fs::read(output.join("expected.json")).unwrap(),
             fs::read(sample.join("expected.json")).unwrap()

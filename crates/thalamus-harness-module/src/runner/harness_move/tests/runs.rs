@@ -13,7 +13,7 @@ const NEXT: &str = "run_after_the_move";
 async fn source_with_runs(shape: Shape) -> Rig {
     let turn = per_turn(shape);
     let rows = chat(shape, 3);
-    let rig = source_of(shape, rows.clone(), turn).await;
+    let rig = uncut_source_of(shape, rows.clone()).await;
     let lineage = rig.runner.session(&rig.key).unwrap().unwrap().lineage;
     let record = json!({"run_id":RECORDED,"send_id":"typed","lineage":lineage,
         "state":"completed"});
@@ -88,8 +88,14 @@ pub(super) async fn started(shape: Shape, moved: &Output) -> Rig {
     session.lineage = lineage.into();
     let list = &moved.finished.list;
     let newest = list.newest.clone().unwrap();
-    let checkpoint = list.tag_floor;
-    let runs = list.messages.runs().unwrap();
+    let settled = moved.finished.after_border.as_ref().unwrap();
+    let checkpoint = settled.checkpoint;
+    let after = AfterBorder {
+        border: Border::new(0, "", 0),
+        marker: settled.marker.clone(),
+        resumes_above: settled.high.max(list.tag_floor),
+    };
+    let messages = list.messages.beside().unwrap();
     rig.runner
         .store
         .write(&rig.key, |tx| {
@@ -114,16 +120,20 @@ pub(super) async fn started(shape: Shape, moved: &Output) -> Rig {
                     lineage,
                     last_activity: 1,
                     moved: Moved {
-                        through: moved.finished.cut.as_ref().unwrap().mid.clone(),
+                        through: moved
+                            .finished
+                            .cut
+                            .as_ref()
+                            .map_or_else(String::new, |cut| cut.mid.clone()),
                         checkpoint,
                     },
-                    move_in_tag_floor: Some(checkpoint),
+                    move_in_tag_floor: Some(after.resumes_above),
                     newest: &newest.mid,
                     ordinal: newest.ordinal,
-                    numbers: None,
-                    border: None,
-                    messages: &[],
-                    runs: &runs,
+                    numbers: settled.numbers,
+                    border: Some(after),
+                    messages: &messages,
+                    runs: &[],
                 },
             )
             .unwrap();
@@ -214,7 +224,7 @@ fn assert_carried(
 /// Every direction names the run of each message it writes, also of the results that become
 /// messages of their own.
 #[tokio::test]
-async fn harness_move_without_a_border_names_the_run_of_every_message() {
+async fn sealed_import_names_the_run_of_every_active_message() {
     for (shape, direction) in DIRECTIONS {
         let case = format!("{shape:?} to {}", direction.target());
         let rig = source_with_runs(shape).await;
@@ -226,10 +236,14 @@ async fn harness_move_without_a_border_names_the_run_of_every_message() {
         );
         assert_ends(&case, &before);
         let moved = moved(&rig, direction, None).await.unwrap();
-        let runs = moved.finished.list.messages.runs().unwrap();
+        let messages = moved.finished.list.messages.beside().unwrap();
         let run_of = |mid: &str| {
-            let found = runs.iter().find(|(own, _)| own == mid);
-            found.map(|(_, run)| run.clone())
+            messages
+                .iter()
+                .find(|message| message.mid == mid)
+                .and_then(|message| message.beside.as_ref())
+                .and_then(|beside| beside.facts.run.as_ref())
+                .map(|run| run.run_id.clone())
         };
         assert_carried(&case, &moved.list, &before, run_of);
         let rows = moved.rows.iter();
@@ -345,10 +359,7 @@ async fn an_aborted_move_leaves_no_runs_behind() {
     let written = f.runner.entry_runs(reference);
     let run = written.last().unwrap().1.clone();
     assert!(run.is_some(), "the source's answer has a run");
-    let (head, intent, _, _) = f
-        .runner
-        .freeze_translation(Direction::ToClaude, &request)
-        .unwrap();
+    let (head, intent, _, _) = record_sealed(&f.runner, Direction::ToClaude, &request).unwrap();
     let files = Files::new(f._dir.path(), &intent, hosts());
     let ready = f
         .runner
@@ -384,11 +395,31 @@ async fn an_aborted_move_leaves_no_runs_behind() {
             })
             .unwrap()
     };
-    let rows = staged().unwrap()["tables"]["harness_runner_mid_owner"]["rows"].take();
-    let newest = rows.as_array().unwrap().last().unwrap().clone();
-    assert_eq!(newest, json!([ready.tail.mid, run, null]), "{rows}");
+    let snapshot = staged().unwrap();
+    let table = &snapshot["tables"]["harness_runner_moved_message"];
+    let index = |name| {
+        table["columns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|column| column == name)
+            .unwrap()
+    };
+    let mid = index("mid");
+    let beside = index("beside");
+    let rows = table["rows"].as_array().unwrap();
+    let run_of = |row: &Value| {
+        let facts: Value = serde_json::from_str(row[beside].as_str().unwrap_or("null")).unwrap();
+        facts["facts"]["run"]["run_id"].as_str().map(str::to_owned)
+    };
+    let newest = rows.iter().find(|row| row[mid] == ready.tail.mid).unwrap();
+    assert_eq!(run_of(newest), run, "{rows:?}");
     let with_a_run = written.iter().filter(|(_, run)| run.is_some()).count();
-    assert_eq!(rows.as_array().unwrap().len(), with_a_run, "{rows}");
+    assert_eq!(
+        rows.iter().filter(|row| run_of(row).is_some()).count(),
+        with_a_run,
+        "{rows:?}"
+    );
     assert_eq!(owners(), 0, "the destination hasn't started");
 
     let abort = Abort {
