@@ -162,9 +162,16 @@ impl Billing {
         let current = self.loaded(&mut slot).map_err(DeclareError::Unavailable)?;
         let folder = self.check_path(path).map_err(|_| DeclareError::Taken)?;
         let existing = current.roots.iter().position(|root| &root.path == path);
+        let mut goes_on = false;
         if let Some(at) = existing {
             let root = &current.roots[at];
-            if root.state == State::Done || !root.owned_by(launch) {
+            // The start of this module ends the folder of a chat that went to the archive. When
+            // the chat comes back before the folder is deleted, the same Pi session goes on in it.
+            // Another session has to wait until the old journal is read and deleted.
+            let native = launch.native_id.as_ref().map(|id| id.0.as_str());
+            goes_on =
+                root.state == State::Done && native.is_some() && root.session.as_deref() == native;
+            if !root.owned_by(launch) || root.state == State::Done && !goes_on {
                 return Err(DeclareError::Taken);
             }
         }
@@ -205,9 +212,13 @@ impl Billing {
             }
         }
         if let Some(at) = existing {
-            if imported_through_bytes > current.roots[at].imported_through_bytes {
+            if goes_on || imported_through_bytes > current.roots[at].imported_through_bytes {
                 let mut next = current.clone();
-                next.roots[at].imported_through_bytes = imported_through_bytes;
+                let root = &mut next.roots[at];
+                root.imported_through_bytes =
+                    imported_through_bytes.max(root.imported_through_bytes);
+                root.state = State::Active;
+                root.done_at_ms = None;
                 return self
                     .replace(current, next)
                     .map_err(DeclareError::Unavailable);
