@@ -4352,9 +4352,22 @@ impl LlmRunnerSubject for Subject {
                 .copied();
             observation
         };
-        observation.notices =
-            native::provider_notices(&root, session, self.host, &self.native_read_grants).await?;
-        Ok(observation)
+        // The module lets go of a notice's words once the program has taken them, and the program
+        // stores them a moment later.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            observation.notices =
+                native::provider_notices(&root, session, self.host, &self.native_read_grants)
+                    .await?;
+            let between = observation
+                .notices
+                .iter()
+                .any(|notice| notice["text"] == "");
+            if !between || std::time::Instant::now() > until {
+                return Ok(observation);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
     }
     /// The module's store rows for the session, and how many plan fetches (`tool.catalog`
     /// requests) the tools provider has received in all.
