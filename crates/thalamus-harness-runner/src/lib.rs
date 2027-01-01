@@ -73,3 +73,11 @@ pub mod test_seams;
 use test_assembly::{RunnerAssembly, StoreAssembly};
 #[cfg(any(test, feature = "test-seams"))]
 pub mod tests;
+
+/// `future`'s result as a future on the heap. The calls of the runner and its hosts are deep chains
+/// of large futures, which together can fill the stack of the thread that runs them. A function of
+/// its own, so that the caller's stack frame has no room set aside for the whole future.
+#[inline(never)]
+pub fn on_heap<F: std::future::Future>(future: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+    Box::pin(future())
+}

@@ -560,9 +560,10 @@ impl Endpoint {
         let settled_retry = self.host.settled_retry(reference);
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
-            let result = self
-                .take_in_once(reference, session, step, request, until, &mut reader)
-                .await;
+            let result = on_heap(|| {
+                self.take_in_once(reference, session, step, request, until, &mut reader)
+            })
+            .await;
             reader
                 .journal
                 .lock()
@@ -573,7 +574,7 @@ impl Endpoint {
                     drop(reader);
                     if settled_retry.is_some_and(|(rpc, generation)| rpc.ingested_retry(generation))
                     {
-                        self.stored_by_pi(reference, false).await;
+                        on_heap(|| self.stored_by_pi(reference, false)).await;
                     }
                     return Ok(());
                 }
@@ -798,7 +799,7 @@ impl Endpoint {
                         turn.user = turn.user.or(prompt);
                         turn.take(&found.entry, found.last_edit.as_ref());
                         *reader.turn.lock().unwrap() = turn.clone();
-                        self.stored_by_pi(reference, true).await;
+                        on_heap(|| self.stored_by_pi(reference, true)).await;
                     }
                     continue;
                 }
@@ -821,8 +822,9 @@ impl Endpoint {
                         // The entries before it are stored first, so that the reply is
                         // counted under its own run and at its own place. Nothing observes
                         // the run in between: it ends only once the runner has the usage.
-                        stored |= self
-                            .store_entries(
+                        let page = promoted_page(std::mem::take(&mut promotion_mids));
+                        stored |= on_heap(|| {
+                            self.store_entries(
                                 reference,
                                 session,
                                 std::mem::take(&mut entries),
@@ -835,10 +837,11 @@ impl Endpoint {
                                 &reader.turn,
                                 &mut turn,
                                 &reader.replay,
-                                promoted_page(std::mem::take(&mut promotion_mids)).as_ref(),
+                                page.as_ref(),
                                 false,
                             )
-                            .await?;
+                        })
+                        .await?;
                         let run = promotion
                             .as_ref()
                             .filter(|_| promoted)
@@ -864,7 +867,7 @@ impl Endpoint {
                                 .stop_is_open(reference)
                                 .map_err(|_| "shim_unavailable")?
                             {
-                                self.stored_by_pi(reference, true).await;
+                                on_heap(|| self.stored_by_pi(reference, true)).await;
                             }
                             continue;
                         }
@@ -883,8 +886,8 @@ impl Endpoint {
             if let Some(page) = &page_promotion {
                 promotion_cost::record(&reader.cost_path, 0, page.mids.len(), true);
             }
-            stored |= self
-                .store_entries(
+            stored |= on_heap(|| {
+                self.store_entries(
                     reference,
                     session,
                     entries,
@@ -900,7 +903,8 @@ impl Endpoint {
                     page_promotion.as_ref(),
                     true,
                 )
-                .await?;
+            })
+            .await?;
             if !batch.more {
                 break;
             }
@@ -1218,7 +1222,7 @@ impl Endpoint {
                     refusal: None,
                 };
                 self.runner.batch_read_at(reference, batch, read_at).await?;
-                self.stored_by_pi(reference, false).await;
+                on_heap(|| self.stored_by_pi(reference, false)).await;
             }
             return Ok(false);
         }
