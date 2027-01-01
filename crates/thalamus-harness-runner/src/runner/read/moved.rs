@@ -49,17 +49,7 @@ pub(super) fn answer(entry: &mut Entry<'_>, beside: &Beside, options: ReadOption
     }
     entry.client_message_id = facts.client_message_id;
     entry.notices = facts.notices;
-    entry.tool_times = facts
-        .tool_times
-        .into_iter()
-        .map(|time| DisplayToolTime {
-            reason: beside
-                .incomplete_calls
-                .contains(&time.tool_call_id)
-                .then(|| INCOMPLETE.to_owned()),
-            time,
-        })
-        .collect();
+    entry.tool_times = tool_times(beside, facts.tool_times);
     entry.host_parts = facts.host_parts;
     entry.model_fallback = facts.model_fallback;
     entry.reply_model = facts.reply_model;
@@ -81,4 +71,21 @@ pub(super) fn answer(entry: &mut Entry<'_>, beside: &Beside, options: ReadOption
     } else {
         entry.host_frame = Some(frames.remove(0));
     }
+}
+
+/// A read and an export use the same call facts, including the incomplete-arguments reason.
+pub(super) fn tool_times(
+    beside: &Beside,
+    times: Vec<cortexkit_role_llm_runner::read::ToolTime>,
+) -> Vec<DisplayToolTime> {
+    times
+        .into_iter()
+        .map(|time| DisplayToolTime {
+            reason: beside
+                .incomplete_calls
+                .contains(&time.tool_call_id)
+                .then(|| INCOMPLETE.to_owned()),
+            time,
+        })
+        .collect()
 }

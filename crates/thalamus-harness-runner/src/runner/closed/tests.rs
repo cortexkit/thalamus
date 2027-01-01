@@ -1123,9 +1123,42 @@ async fn tag_base_uses_the_move_checkpoint_and_does_not_invent_skipped_numbers()
         .unwrap();
     assert_eq!(
         late.messages[0].tag_base,
-        Some(20),
-        "the older line gave a higher tag before the move"
+        Some(3),
+        "the chat went on above the checkpoint, below what the moved line counted"
     );
+    let moved = rig.runner.closed_page(&history, 1, 1, 1 << 20, None);
+    let moved = moved.await.unwrap().messages.remove(0).entry;
+    assert!(moved.numbers_unknown, "another message has the number 20");
+
+    // The first message after the cut has no number yet.
+    Arc::make_mut(&mut stored.views)
+        .moved
+        .as_mut()
+        .unwrap()
+        .through = mid(1);
+    rig.compaction()
+        .sessions
+        .store_for_test()
+        .put(&rig.key, &stored)
+        .unwrap();
+    rig.runner
+        .store
+        .write(&rig.key, |tx| {
+            tx.seed_message_numbers(
+                &session.lineage,
+                &[
+                    (mid(0), Some((1, 1))),
+                    (mid(1), Some((20, 20))),
+                    (mid(2), None),
+                    (mid(3), Some((3, 3))),
+                ],
+                true,
+            )
+        })
+        .unwrap();
+    let history = rig.runner.closed_history(&rig.key).await.unwrap();
+    let late = rig.runner.closed_page(&history, 4, 1, 1 << 20, None);
+    assert_eq!(late.await.unwrap().messages[0].tag_base, Some(2));
 }
 
 #[test]
@@ -1353,6 +1386,19 @@ async fn an_antigravity_call_answered_with_nothing_is_sealed_as_completed() {
         assert_eq!(tool.status, ToolStatus::Completed);
         assert_eq!(tool.output.as_ref().map(|output| output.as_str()), Some(""));
     }
+
+    // In a package, the step that stored the empty answer is the answer's place.
+    let page = chat.runner.in_use_page(&history, 1, 512, 1 << 20, None);
+    let messages = page.await.unwrap().messages;
+    let places: Vec<_> = messages[1].later.iter().collect();
+    let [place] = places[..] else {
+        panic!("one place expected")
+    };
+    assert_eq!(
+        (place.part.as_str(), place.call_id.as_str()),
+        ("quiet", "quiet")
+    );
+    assert_eq!((place.ordinal, place.index, place.slot), (3, 0, 0));
 }
 
 /// Antigravity keeps each answer to a reply's calls in a step of its own. An empty one among them
@@ -1414,4 +1460,64 @@ async fn an_empty_answer_among_others_has_its_place_in_the_sealed_file() {
     let data = tempfile::tempdir().unwrap();
     let part = samples::seal(data.path(), ANTIGRAVITY, &messages).await;
     assert_eq!(part.through.ordinal, 6);
+}
+
+/// The provider's connection broke while a reply was writing a call, so OpenCode leaves the call
+/// out of every later request. The chat is sealed after a start, before its first step told what
+/// the compaction provider can read.
+#[tokio::test]
+async fn a_reply_that_broke_off_is_sealed_whole_before_the_provider_is_set_up() {
+    let broke = json!({"type":"provider.transport","message":"broke off"});
+    let rows = vec![
+        json!({"id":mid(0),"type":"user","time":{"created":1},"text":"sample"}),
+        json!({"id":mid(1),"type":"assistant","time":{"created":2,"completed":3},
+            "finish":"error","error":broke,"content":[
+                {"type":"text","text":"I start with"},
+                {"type":"tool","id":"call_broken","name":"patch","executed":false,
+                    "time":{"created":2,"completed":3},
+                    "state":{"status":"error","input":{},"error":broke}}]}),
+        json!({"id":mid(2),"type":"user","time":{"created":4},"text":"sample"}),
+    ];
+    let chat = Chat::new(OPENCODE2, rows).await;
+    let mut entries = chat.entries().await;
+    entries[1]
+        .parts
+        .iter_mut()
+        .for_each(|part| part.omitted = true);
+    let whole = entries[1].parts.clone();
+    let lineage = chat
+        .runner
+        .session(&chat.reference)
+        .unwrap()
+        .unwrap()
+        .lineage;
+    chat.runner
+        .store
+        .write(&chat.reference, |tx| {
+            crate::neutral::store::seed_omitted_parts(tx.tx, &chat.reference, &entries)?;
+            // A part that is left out takes no number.
+            let numbers = [
+                (mid(0), Some((1, 1))),
+                (mid(1), None),
+                (mid(2), Some((2, 2))),
+            ];
+            tx.seed_message_numbers(&lineage, &numbers, true)
+        })
+        .unwrap();
+    assert!(
+        chat.entries().await[1].parts.is_empty(),
+        "nothing is declared"
+    );
+
+    let history = chat.runner.closed_history(&chat.reference).await.unwrap();
+    let page = chat.runner.closed_page(&history, 1, 3, 1 << 20, None);
+    let messages = page.await.unwrap().messages;
+    let parts = messages[1].entry.parts.iter();
+    let parts: Vec<_> = parts.map(|part| (&part.digest, part.omitted)).collect();
+    let whole: Vec<_> = whole.iter().map(|part| (&part.digest, true)).collect();
+    assert_eq!(parts, whole);
+    // Writing reads each message back and compares it.
+    let data = tempfile::tempdir().unwrap();
+    let part = samples::seal(data.path(), OPENCODE2, &messages).await;
+    assert_eq!(part.through.ordinal, 3);
 }

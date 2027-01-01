@@ -89,8 +89,8 @@ pub(crate) fn carry_concurrent_writes(
         // Kept by the store's session transaction, whatever a writer's copy holds.
         history_version: _,
         serves_server_fallback: _,
-        // Written with the record, or at a step, which nothing else runs beside.
         signs_after: _,
+        own_signs: _,
     } = stored;
     macro_rules! carry {
         ($($field:ident).+) => {
@@ -120,6 +120,9 @@ pub(crate) fn carry_concurrent_writes(
     carry!(step_items);
     carry!(user_grants);
     carry!(changed_messages);
+    // A step writes it, and a pass can run beside the step.
+    carry!(signs_after);
+    carry!(own_signs);
     carry!(launch);
     carry!(project_root);
     carry!(frozen);

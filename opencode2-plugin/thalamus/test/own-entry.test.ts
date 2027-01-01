@@ -74,7 +74,7 @@ async function app({ plugins = [] as Listed[], env = {} as NodeJS.ProcessEnv, se
     integration: { connection: { active: async () => ({ type: "env", name: "ANTHROPIC_API_KEY" }) } },
   });
   const stop = await setupOwn(ctx, {
-    env: { XDG_DATA_HOME: home, ...env },
+    env: { XDG_DATA_HOME: home, XDG_CONFIG_HOME: join(home, "config"), ...env },
     dial: () => async (asked): Promise<Route> => {
       if (away()) throw Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" });
       ask = asked;
@@ -149,7 +149,7 @@ test("the module hears whose call runs a subagent's chat", async () => {
   const own = await app({ answer: serve, sessions: { ses_child: { parentID: "ses_1" } } });
   for (const session of ["ses_1", "ses_child"]) await own.request(session);
   assert.deepEqual(own.sent.filter(({ method }) => method === "personal.open").map(({ params }) => params),
-    [{ session_id: "ses_1" }, { session_id: "ses_child", parent: "ses_1" }]);
+    [{ session_id: "ses_1", compacts: true, first: true }, { session_id: "ses_child", parent: "ses_1", compacts: true, first: true }]);
   await own.stop!();
 });
 

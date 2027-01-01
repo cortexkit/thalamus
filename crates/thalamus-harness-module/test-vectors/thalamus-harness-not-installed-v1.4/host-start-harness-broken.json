@@ -1,0 +1,9 @@
+{
+  "code": "harness_broken",
+  "detail": {
+    "subject": {
+      "harness": "claude-code"
+    }
+  },
+  "message": "Exits while reading café"
+}

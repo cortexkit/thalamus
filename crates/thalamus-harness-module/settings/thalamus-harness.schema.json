@@ -3,7 +3,7 @@
   "description": "Thalamus (Third-Party Harnesses) settings.",
   "properties": {
     "antigravity": {
-      "description": "Configure how CortexKit runs Antigravity sessions.",
+      "description": "How CortexKit runs chats in Antigravity.",
       "properties": {
         "enabled": {
           "default": true,
@@ -18,8 +18,8 @@
         },
         "fork_tools": {
           "default": true,
-          "description": "Let quick questions that opt in use read-only tools.",
-          "title": "Quick-question tools",
+          "description": "A quick question may look things up with tools that change nothing, when the app asks for that.",
+          "title": "Tools for quick questions",
           "type": "boolean",
           "x-ck-apply": "module_restart",
           "x-ck-layers": [
@@ -43,8 +43,8 @@
     },
     "carry_containment": {
       "default": true,
-      "description": "Keep hosts running across a module restart when the daemon supports carrying them.",
-      "title": "Keep hosts across restarts",
+      "description": "Answers in OpenCode 2 and Pi go on while Third-Party Harnesses restarts or is updated.",
+      "title": "Keep chats running during an update",
       "type": "boolean",
       "x-ck-apply": "module_restart",
       "x-ck-layers": [
@@ -53,7 +53,7 @@
       "x-ck-level": "expert"
     },
     "claude_code": {
-      "description": "Configure how CortexKit runs Claude Code sessions.",
+      "description": "How CortexKit runs chats in Claude Code.",
       "properties": {
         "enabled": {
           "default": true,
@@ -68,8 +68,8 @@
         },
         "fork_tools": {
           "default": true,
-          "description": "Let quick questions that opt in use read-only tools.",
-          "title": "Quick-question tools",
+          "description": "A quick question may look things up with tools that change nothing, when the app asks for that.",
+          "title": "Tools for quick questions",
           "type": "boolean",
           "x-ck-apply": "module_restart",
           "x-ck-layers": [
@@ -92,14 +92,14 @@
       "x-ck-level": "simple"
     },
     "opencode2": {
-      "description": "Configure how CortexKit runs OpenCode 2 sessions.",
+      "description": "How CortexKit runs chats in OpenCode 2.",
       "properties": {
         "drain_max_minutes": {
           "default": 10,
-          "description": "Wait from 0 to 60 minutes for a host kept across restarts to finish work before replacement; 0 replaces it immediately.",
+          "description": "How long an update waits for answers that are being written. From 0 to 60; 0 restarts at once.",
           "maximum": 60,
           "minimum": 0,
-          "title": "Host drain time",
+          "title": "Longest wait before a restart (minutes)",
           "type": "integer",
           "x-ck-apply": "module_restart",
           "x-ck-layers": [
@@ -123,7 +123,7 @@
           "x-ck-level": "simple"
         },
         "enabled_providers": {
-          "description": "Enable only these OpenCode providers, or omit this setting to use installed logins and launcher defaults.",
+          "description": "Offer only the models of these providers. Without this setting, OpenCode 2 offers every provider that it can sign in to.",
           "items": {
             "description": "OpenCode provider ID.",
             "pattern": "^[a-z0-9][a-z0-9-]*$",
@@ -134,7 +134,7 @@
             ],
             "x-ck-required": false
           },
-          "title": "Enabled providers",
+          "title": "AI providers in OpenCode 2",
           "type": "array",
           "uniqueItems": true,
           "x-ck-apply": "module_restart",
@@ -150,7 +150,7 @@
         },
         "env": {
           "default": {},
-          "description": "Add environment variables for this host; CortexKit's host values take precedence.",
+          "description": "The program starts with these variables. Where CortexKit sets the same one, CortexKit's value counts.",
           "patternProperties": {
             "^[A-Z][A-Z0-9_]*$": {
               "description": "Environment variable value.",
@@ -177,8 +177,8 @@
         },
         "fork_tools": {
           "default": true,
-          "description": "Let quick questions that opt in use read-only tools.",
-          "title": "Quick-question tools",
+          "description": "A quick question may look things up with tools that change nothing, when the app asks for that.",
+          "title": "Tools for quick questions",
           "type": "boolean",
           "x-ck-apply": "module_restart",
           "x-ck-layers": [
@@ -192,8 +192,8 @@
         },
         "worker_server": {
           "default": false,
-          "description": "Use a separate OpenCode 2 server for new worker sessions.",
-          "title": "Separate server for workers",
+          "description": "New workers run in an OpenCode 2 of their own, so that they don't slow down your Fonsos.",
+          "title": "Separate OpenCode 2 for workers",
           "type": "boolean",
           "x-ck-apply": "module_restart",
           "x-ck-layers": [
@@ -216,7 +216,7 @@
       "x-ck-level": "simple"
     },
     "payer": {
-      "description": "Configure session declarations for the billing feed.",
+      "description": "How the use of your chat programs is counted.",
       "properties": {
         "declare": {
           "default": [
@@ -225,7 +225,7 @@
             "opencode",
             "pi"
           ],
-          "description": "Choose which hosts send session declarations to the billing feed.",
+          "description": "Spending Tracker waits up to ten minutes to hear which account paid. Costs of other programs count at once.",
           "items": {
             "description": "Host whose sessions are declared.",
             "enum": [
@@ -241,7 +241,7 @@
             ],
             "x-ck-required": false
           },
-          "title": "Declared billing hosts",
+          "title": "Programs that report which account pays",
           "type": "array",
           "uniqueItems": true,
           "x-ck-apply": "module_restart",
@@ -250,7 +250,7 @@
           ]
         }
       },
-      "title": "Session billing declarations",
+      "title": "Counting costs",
       "type": "object",
       "unevaluatedProperties": false,
       "x-ck-apply": "module_restart",
@@ -312,7 +312,7 @@
                 "x-ck-required": false
               },
               "maxItems": 64,
-              "title": "Agents without memory guidance",
+              "title": "Marks that skip the memory guidance",
               "type": "array",
               "uniqueItems": true,
               "x-ck-apply": "live",
@@ -352,7 +352,7 @@
                         "x-ck-required": false
                       },
                       "maxItems": 64,
-                      "title": "Agents without memory guidance",
+                      "title": "Marks that skip the memory guidance",
                       "type": "array",
                       "uniqueItems": true,
                       "x-ck-apply": "live",
@@ -372,7 +372,7 @@
                   "x-ck-required": false
                 }
               },
-              "title": "Single projects",
+              "title": "Settings for single projects",
               "type": "object",
               "unevaluatedProperties": false,
               "x-ck-apply": "live",
@@ -401,14 +401,14 @@
       "x-ck-level": "advanced"
     },
     "pi": {
-      "description": "Configure how CortexKit runs Pi sessions.",
+      "description": "How CortexKit runs chats in Pi.",
       "properties": {
         "drain_max_minutes": {
           "default": 10,
-          "description": "Wait from 0 to 60 minutes for a host kept across restarts to finish work before replacement; 0 replaces it immediately.",
+          "description": "How long an update waits for answers that are being written. From 0 to 60; 0 restarts at once.",
           "maximum": 60,
           "minimum": 0,
-          "title": "Host drain time",
+          "title": "Longest wait before a restart (minutes)",
           "type": "integer",
           "x-ck-apply": "module_restart",
           "x-ck-layers": [
@@ -433,7 +433,7 @@
         },
         "env": {
           "default": {},
-          "description": "Add environment variables for this host; CortexKit's host values take precedence.",
+          "description": "The program starts with these variables. Where CortexKit sets the same one, CortexKit's value counts.",
           "patternProperties": {
             "^[A-Z][A-Z0-9_]*$": {
               "description": "Environment variable value.",
@@ -460,8 +460,8 @@
         },
         "fork_tools": {
           "default": true,
-          "description": "Let quick questions that opt in use read-only tools.",
-          "title": "Quick-question tools",
+          "description": "A quick question may look things up with tools that change nothing, when the app asks for that.",
+          "title": "Tools for quick questions",
           "type": "boolean",
           "x-ck-apply": "module_restart",
           "x-ck-layers": [
@@ -475,10 +475,10 @@
         },
         "idle_stop_minutes": {
           "default": 2,
-          "description": "Stop an on-demand Pi with no active run or waiting message after 1 to 4,294,967,295 idle minutes.",
+          "description": "A Pi that has had nothing to do for this long is stopped. It starts again with the next message. At least 1.",
           "maximum": 4294967295,
           "minimum": 1,
-          "title": "Pi idle timeout",
+          "title": "Stop an idle Pi after (minutes)",
           "type": "integer",
           "x-ck-apply": "module_restart",
           "x-ck-layers": [
@@ -492,10 +492,10 @@
         },
         "sessions_max": {
           "default": 6,
-          "description": "Allow from 1 to 4,294,967,295 on-demand Pi processes at once.",
+          "description": "How many Pi chats keep a running Pi. Above this, the one idle the longest stops until its next message. At least 1.",
           "maximum": 4294967295,
           "minimum": 1,
-          "title": "Concurrent Pi sessions",
+          "title": "Most Pi programs at once",
           "type": "integer",
           "x-ck-apply": "module_restart",
           "x-ck-layers": [

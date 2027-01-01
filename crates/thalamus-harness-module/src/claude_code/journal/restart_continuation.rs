@@ -319,6 +319,11 @@ mod tests {
                 assert_eq!(history.len(), 1, "{case}");
                 assert_eq!(history.mid(0), original_hash, "{case}");
                 assert_eq!(reader.restart_exclusions(), [resume_uuid], "{case}");
+                // Whoever reads the chat without its host finds the message by the same name.
+                let content = crate::claude_code::content::claude_code_journal(&file, 0);
+                content.leave_out([resume_uuid.to_owned()].into());
+                let found = content.transcript_rows(&[&original_hash], usize::MAX);
+                assert_eq!(found.unwrap().len(), 1, "{case}");
             } else {
                 assert!(reader.restart_exclusions().is_empty(), "{case}");
             }

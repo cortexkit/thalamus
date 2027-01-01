@@ -23,10 +23,17 @@ pub(crate) fn claude_code_journal(file: &std::path::Path, rules: u32) -> Arc<dyn
     Arc::new(ClaudeCodeJournal {
         file: file.to_owned(),
         rules,
-        journal: Mutex::new(crate::claude_code::journal::Journal::for_session(
-            file, rules,
-        )),
+        journal: Mutex::new(journal_of(file, rules)),
     })
+}
+
+/// The session file read by the same rules as its host reads it, so that both give a message the
+/// same name. That holds for the last message of a turn that a restart cut, too: Claude Code sends
+/// it with words of its own behind it from then on
+/// ([`crate::claude_code::journal::restart_continuation`]).
+fn journal_of(file: &std::path::Path, rules: u32) -> crate::claude_code::journal::Journal {
+    crate::claude_code::journal::Journal::for_session(file, rules)
+        .recognizing_restart_continuations(true)
 }
 
 impl HarnessContent for ClaudeCodeJournal {
@@ -34,12 +41,11 @@ impl HarnessContent for ClaudeCodeJournal {
         true
     }
     fn leave_out(&self, excluded: BTreeSet<String>) {
-        use crate::claude_code::journal::Journal;
         let Ok(mut journal) = self.journal.lock() else {
             return;
         };
         if !journal.leave_out(excluded.iter().cloned()) {
-            *journal = Journal::for_session(&self.file, self.rules).leaving_out(excluded);
+            *journal = journal_of(&self.file, self.rules).leaving_out(excluded);
         }
     }
     #[cfg(test)]
