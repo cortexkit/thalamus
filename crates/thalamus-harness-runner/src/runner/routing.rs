@@ -1227,17 +1227,20 @@ impl Runner {
                 && continuation.is_none()
                 && trial.is_none()
             {
-                if let Some((checks, hold)) =
-                    run.spend_checks.as_ref().zip(run.budget_hold.as_ref())
-                {
-                    if checks.other_key.as_deref().is_some_and(|step| {
+                if let Some(checks) = run.spend_checks.as_ref() {
+                    let search = checks.other_key.as_deref().filter(|step| {
                         step.ordinal() == checks.ordinal && step.holds_route(provider, model, key)
-                    }) {
-                        let selected = checks.credential_id.as_deref().and_then(|credential| {
+                    });
+                    let unheld = search.and_then(|step| step.unheld_switch(run));
+                    if search.is_some() && (unheld.is_some() || run.budget_hold.is_some()) {
+                        let held = run.budget_hold.as_ref().and_then(|hold| {
+                            Some((hold.admission_id.as_str(), checks.credential_id.as_deref()?))
+                        });
+                        let selected = held.or(unheld).and_then(|(admission, credential)| {
                             relay.allowed_choice(
                                 session,
                                 &run.run_id,
-                                &hold.admission_id,
+                                admission,
                                 credential,
                                 candidates,
                             )

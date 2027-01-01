@@ -121,7 +121,7 @@ enum Phase {
 
 pub(in crate::runner) enum Progress {
     Ready {
-        choice: Option<Choice>,
+        choice: Option<SwitchedKey>,
         question: Box<Question>,
         revision: u64,
     },
@@ -223,12 +223,24 @@ impl Step {
         else {
             return None;
         };
-        (run.budget_hold.as_ref()?.admission_id == *admission
+        (holds_or_needs_none(run, admission)
             && (asked == self.present.choice.credential_id || asked == choice.credential_id))
             .then(|| SwitchedKey {
                 choice: choice.clone(),
                 admission_id: admission.clone(),
             })
+    }
+
+    /// The admission and the key of a finished search whose key has no limit, so the run has no
+    /// hold that names them.
+    pub(in crate::runner) fn unheld_switch(&self, run: &RunRecord) -> Option<(&str, &str)> {
+        match &self.phase {
+            Phase::Ready {
+                choice: Some(choice),
+                admission,
+            } if run.budget_hold.is_none() => Some((admission, &choice.credential_id)),
+            _ => None,
+        }
     }
 
     pub(in crate::runner) fn release_candidate(
@@ -336,7 +348,40 @@ impl Step {
     }
 }
 
+/// Whether the run is on `admission`: by its hold, or without one when no limit applies to the key.
+fn holds_or_needs_none(run: &RunRecord, admission: &str) -> bool {
+    run.budget_hold
+        .as_ref()
+        .is_none_or(|hold| hold.admission_id == admission)
+}
+
 impl Runner {
+    /// The key of a step that a search already put on a key without a limit, when its request comes
+    /// again. The host can still name the first key, whose admission is over.
+    pub(super) fn repeated_unheld_switch(
+        &self,
+        session: &str,
+        run_id: &str,
+        revision: u64,
+        credential_id: &str,
+        key: &str,
+    ) -> Result<Option<SwitchedKey>, Stop> {
+        let run = self
+            .store
+            .snapshot(session, |tx| self.spend_current(tx, run_id, revision))
+            .map_err(check_store_error)??;
+        if run.budget_hold.is_some() {
+            return Ok(None);
+        }
+        Ok(run.spend_checks.as_ref().and_then(|checks| {
+            checks
+                .other_key
+                .as_deref()
+                .filter(|search| search.ordinal == checks.ordinal && search.key == key)
+                .and_then(|search| search.completed_switch(&run, credential_id))
+        }))
+    }
+
     pub(crate) fn record_spending_key_hold(
         &self,
         session: &str,
@@ -399,7 +444,13 @@ impl Runner {
         relay.commit_other_key_effect(|| {
             self.store.write(session, |tx| {
                 if let Some(mut current) = tx.run_state::<RunRecord>(run)? {
-                    if current.budget_hold.as_ref().is_some_and(|hold| hold.admission_id == grant.id) {
+                    if current.budget_hold.as_ref().is_some_and(|hold| hold.admission_id == grant.id)
+                        || current
+                            .spend_checks
+                            .as_ref()
+                            .and_then(|checks| checks.other_key.as_deref()?.unheld_switch(&current))
+                            .is_some_and(|(admission, _)| admission == grant.id)
+                    {
                         return Ok((true, 0));
                     }
                     if !current.terminal() && !current.cancel_requested {
@@ -485,23 +536,22 @@ impl Runner {
                     }
                 };
                 let pause = match progress {
-                    Progress::Ready { choice, .. } => {
-                        let selection =
-                            choice.zip(run.budget_hold.as_ref()).map(|(choice, hold)| {
-                                SwitchedKey {
-                                    choice,
-                                    admission_id: hold.admission_id.clone(),
-                                }
-                            });
-                        let step_token = step_token.map(|token| match &selection {
-                            Some(selection) => placement_token(
-                                session,
-                                run_id,
-                                &selection.admission_id,
-                                &selection.choice.credential_id,
-                            ),
-                            None => token,
-                        });
+                    Progress::Ready {
+                        choice: selection, ..
+                    } => {
+                        // The token leads a bill to its hold.
+                        let step_token =
+                            step_token
+                                .filter(|_| run.budget_hold.is_some())
+                                .map(|token| match &selection {
+                                    Some(selection) => placement_token(
+                                        session,
+                                        run_id,
+                                        &selection.admission_id,
+                                        &selection.choice.credential_id,
+                                    ),
+                                    None => token,
+                                });
                         return Ok(Ok(Checked {
                             step_token,
                             choice: selection,
@@ -655,10 +705,11 @@ impl Runner {
                                 _ => &step.present.hold.admission_id,
                             };
                             step.ordinal == ordinal
-                                && current
-                                    .budget_hold
-                                    .as_ref()
-                                    .is_some_and(|hold| &hold.admission_id == admission)
+                                && (step.unheld_switch(current).is_some()
+                                    || current
+                                        .budget_hold
+                                        .as_ref()
+                                        .is_some_and(|hold| &hold.admission_id == admission))
                         })
                 })
         }))
@@ -819,25 +870,20 @@ impl Runner {
                 }))
             };
             match &step.phase {
-                Phase::Ready { choice, .. } => {
+                Phase::Ready { choice, admission } => {
                     return Ok(Progress::Ready {
-                        choice: choice.clone(),
+                        choice: choice.clone().map(|choice| SwitchedKey {
+                            choice,
+                            admission_id: admission.clone(),
+                        }),
                         revision: run.spend_revision(),
                         question: Box::new(match choice {
-                            Some(choice) => {
-                                let hold = run.budget_hold.as_ref().ok_or(Stop::RunEnded)?;
-                                step.original.for_key(
-                                    verdict_id(
-                                        &hold.admission_id,
-                                        run_id,
-                                        ordinal,
-                                        &choice.credential_id,
-                                    ),
-                                    &choice.credential_id,
-                                    Some(&hold.hold_id),
-                                )
-                            }
-                            None => step.original,
+                            Some(choice) => step.original.clone().for_key(
+                                verdict_id(admission, run_id, ordinal, &choice.credential_id),
+                                &choice.credential_id,
+                                run.budget_hold.as_ref().map(|hold| hold.hold_id.as_str()),
+                            ),
+                            None => step.original.clone(),
                         }),
                     })
                 }
@@ -1008,11 +1054,12 @@ impl Runner {
                     let answer = relay
                         .key_verdict(run.scope.as_ref(), (session, run_id), ask, bound, deadline)
                         .await;
-                    if candidate.is_some_and(|grant| {
-                        !matches!(&answer, BudgetAnswer::Verdict(Verdict::Allow { hold_id, .. }, _)
-                            if grant.hold.is_some() || hold_id.as_ref().is_some_and(|id| !id.is_empty()))
-                    }) && relay.key_router_changed(&step.present, deadline).await {
-                        self.abandon_key_search(relay, session, &run, step, deadline).await?;
+                    if candidate.is_some()
+                        && !matches!(&answer, BudgetAnswer::Verdict(Verdict::Allow { .. }, _))
+                        && relay.key_router_changed(&step.present, deadline).await
+                    {
+                        self.abandon_key_search(relay, session, &run, step, deadline)
+                            .await?;
                         continue;
                     }
                     match answer {
@@ -1024,6 +1071,8 @@ impl Runner {
                             owner,
                         ) => {
                             if let Some(grant) = candidate {
+                                // No limit applies to a key that is allowed without a hold, so
+                                // the run goes on without one. Its later steps ask again.
                                 let hold = grant.hold.clone().or_else(|| {
                                     hold_id
                                         .filter(|id| !id.is_empty())
@@ -1037,20 +1086,10 @@ impl Runner {
                                             first_step: None,
                                         })
                                 });
-                                if let Some(hold) = hold {
-                                    self.commit_key_change(
-                                        relay, session, &run, &step, grant, ask, hold,
-                                    )?;
-                                    continue;
-                                }
-                                // An allow without a reservation cannot move the run to
-                                // this key. Give back its admission before trying another.
-                                step.limited.push(grant.choice.credential_id.clone());
-                                (
-                                    self.after_unusable_key(relay, session, &run, &step, deadline)
-                                        .await,
-                                    candidate.cloned(),
-                                )
+                                self.commit_key_change(
+                                    relay, session, &run, &step, grant, ask, hold,
+                                )?;
+                                continue;
                             } else {
                                 (
                                     Phase::Ready {
@@ -1162,7 +1201,7 @@ impl Runner {
         step: &Step,
         grant: &Grant,
         question: &Question,
-        hold: PlacedHold,
+        hold: Option<PlacedHold>,
     ) -> Result<(), Stop> {
         let run_id = &asked.run_id;
         let choice = relay.other_key_choice(session, run_id, &step.present, grant, hold.clone());
@@ -1190,44 +1229,48 @@ impl Runner {
                             super::super::spend_holds::install_selection_hold(
                                 tx,
                                 current,
-                                Some(&hold),
+                                hold.as_ref(),
                                 &grant.choice.credential_id,
                             )?;
                             let checks = current.spend_checks.as_mut().expect("active search");
                             let search = checks.other_key.as_mut().expect("active search");
                             search.phase = Phase::Ready {
                                 choice: Some(grant.choice.clone()),
-                                admission: hold.admission_id.clone(),
+                                admission: grant.id.clone(),
                             };
                             search.sequence += 1;
                             checks
                                 .key_retirements
                                 .insert(step.ordinal, step.present.hold.admission_id.clone());
-                            checks.hold_start = Some(HoldStart {
+                            checks.hold_start = hold.as_ref().map(|hold| HoldStart {
                                 hold_id: hold.hold_id.clone(),
                                 ordinal: step.ordinal,
                             });
-                            let token = placement_token(
-                                session,
-                                run_id,
-                                &hold.admission_id,
-                                &grant.choice.credential_id,
-                            );
-                            checks.claude_placements.insert(
-                                token,
-                                ClaudePlacement {
-                                    admission_id: hold.admission_id.clone(),
-                                    credential_id: grant.choice.credential_id.clone(),
-                                },
-                            );
+                            if hold.is_some() {
+                                let credential = &grant.choice.credential_id;
+                                checks.claude_placements.insert(
+                                    placement_token(session, run_id, &grant.id, credential),
+                                    ClaudePlacement {
+                                        admission_id: grant.id.clone(),
+                                        credential_id: credential.clone(),
+                                    },
+                                );
+                            }
+                            // A step that resumes looks for its question under the id that every
+                            // step on a hold has. The one asked here can name the admission.
                             if let Some(checked) = checks.steps.get_mut(&step.key) {
-                                checked.save(question.clone().on_hold(&hold.hold_id));
+                                let credential = &grant.choice.credential_id;
+                                checked.save(question.clone().for_key(
+                                    verdict_id(&grant.id, run_id, step.ordinal, credential),
+                                    credential,
+                                    hold.as_ref().map(|hold| hold.hold_id.as_str()),
+                                ));
                             }
                             tx.put_run_state(run_id, current)?;
                             Ok((true, queued))
                         } else {
                             let mut grant = grant.clone();
-                            grant.hold = Some(hold);
+                            grant.hold = hold;
                             let queued =
                                 step.release(tx, run_id, asked.scope.as_ref(), &grant, self.now())?;
                             Ok((false, queued))

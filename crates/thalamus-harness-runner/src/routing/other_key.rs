@@ -455,7 +455,7 @@ impl Relay {
         run: &str,
         present: &Present,
         grant: &Grant,
-        hold: PlacedHold,
+        hold: Option<PlacedHold>,
     ) -> ReaskedChoice {
         ReaskedChoice {
             admitted: Admitted {
@@ -479,7 +479,7 @@ impl Relay {
             },
             question: Default::default(),
             continuation: None,
-            hold: Some(hold),
+            hold,
             limits: None,
         }
     }
