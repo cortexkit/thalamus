@@ -134,6 +134,9 @@ impl Runner {
         .map_err(unavailable)?;
         self.store.cuts.gate.thaw(cut, [reference]);
         self.store.cuts.gate.lift_hold(cut, reference);
+        if aborting {
+            self.recover_again(reference);
+        }
         Ok(())
     }
 }
