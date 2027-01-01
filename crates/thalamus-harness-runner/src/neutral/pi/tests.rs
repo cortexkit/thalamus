@@ -395,3 +395,33 @@ fn a_notice_after_the_closing_row_sends_the_closed_call_again() {
     assert_eq!(closed.status, ToolStatus::Error);
     assert_eq!(closed.output_bytes, Some("No result provided".len() as u64));
 }
+
+#[test]
+fn a_reply_with_the_counts_of_a_whole_turn_has_the_size_of_the_conversation() {
+    let counts = json!({"input": 1_200, "output": 449, "cacheRead": 2_836_798, "cacheWrite": 0});
+    let size = |api: &str, more: Value| {
+        let mut usage = counts.clone();
+        let more = more.as_object().unwrap().clone();
+        usage.as_object_mut().unwrap().extend(more);
+        let usage = super::usage(&json!({"api": api, "usage": usage})).unwrap();
+        (usage.prompt_tokens, usage.cache_read_tokens)
+    };
+    let sum = (Some(2_837_998), Some(2_836_798));
+    let whole = (Some(209_000), None);
+    let said = |source: &str| json!({"contextTokens": 209_449, "contextTokensSource": source});
+    assert_eq!(size("other", said("server")), whole);
+    assert_eq!(
+        size("antigravity-acp", json!({"contextTokens": 209_449})),
+        whole
+    );
+    let mut long = said("server");
+    long["output"] = json!(180_000);
+    assert_eq!(size("other", long), (Some(209_449), None));
+    // A number that the provider worked out itself can be far too small.
+    assert_eq!(size("other", json!({"contextTokens": 209_449})), sum);
+    assert_eq!(size("antigravity-acp", said("estimate")), sum);
+    assert_eq!(size("other", said("estimate")), sum);
+    assert_eq!(size("antigravity-acp", json!({})), sum);
+    let more = json!({"contextTokens": 3_000_000, "contextTokensSource": "server"});
+    assert_eq!(size("other", more), sum);
+}
