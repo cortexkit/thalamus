@@ -393,12 +393,7 @@ impl Runner {
         // Register before reading the position so an intervening commit still wakes us.
         let changes = self.store.changes(&session_ref);
         // Read before the head, so the head is at or past every control of the step.
-        let flight = if matches!(from, SubscribeFrom::Live) {
-            self.store.snapshot(&session_ref, flight)?
-        } else {
-            None
-        };
-        let step = flight.as_ref().map(|(start, _)| *start);
+        let flight = self.store.snapshot(&session_ref, flight)?;
         let stored_snapshot = match flight.as_ref().filter(|_| block_order) {
             Some((_, mid)) => self.stored_block_snapshot(&session_ref, mid)?,
             None => Vec::new(),
@@ -407,6 +402,7 @@ impl Runner {
             Some((_, mid)) => self.stored_words(&session_ref, mid)?,
             None => Vec::new(),
         };
+        let in_flight = flight.is_some();
         let pending_attach = if block_order {
             self.store.snapshot(&session_ref, |tx| {
                 let mut stored = std::collections::BTreeSet::new();
@@ -428,8 +424,8 @@ impl Runner {
             // controls, up to the head (runner contract §7, attach replay): a reader that
             // opens a session mid-step learns of the reply being written and of the calls
             // already running, which no later event repeats until each call finishes.
-            (SubscribeFrom::Live, _) => match step {
-                Some((wal_seq, sub_index)) => Some(just_before(&Cursor {
+            (SubscribeFrom::Live, _) => match flight {
+                Some(((wal_seq, sub_index), _)) => Some(just_before(&Cursor {
                     epoch: self.store.epoch(),
                     wal_seq,
                     sub_index,
@@ -487,7 +483,7 @@ impl Runner {
         };
         // The step in flight as it stands follows its replayed controls, opened by a
         // reset even when it has no live words yet (a reply whose calls are running, say).
-        if words && step.is_some() && attach.is_empty() {
+        if words && in_flight && attach.is_empty() {
             attach.push(json!({"type":"display_reset"}));
         }
         // Words of the next reply can be there already. They follow the stored one's.
