@@ -400,6 +400,22 @@ impl RunRecord {
             == Some(mid)
     }
 
+    /// Whether `row` is the broken-off reply that stood last in the chat when a restart cut
+    /// this run. A host that is told to end while it writes can still store that reply before
+    /// the run is known to be cut (Pi, when its holder dies). The run goes on with another
+    /// reply, and until that one is stored this one must not end the run.
+    pub(super) fn broken_off_by_restart(&self, row: &super::read::Row) -> bool {
+        !self.cancel_requested
+            && self
+                .restart
+                .as_ref()
+                .is_some_and(|restart| restart.through.as_deref() == Some(&row.id))
+            && row
+                .error
+                .as_ref()
+                .is_some_and(|error| error["name"] == "MessageAbortedError")
+    }
+
     pub fn is_spend_paused(&self) -> bool {
         !self.terminal() && self.restart.as_ref().is_some_and(Restart::is_spend)
     }
@@ -1733,6 +1749,33 @@ pub(super) fn fences_new_call(
         .is_some_and(|excluded| excluded.contains(step)))
 }
 
+/// `run` as it is stored when it ended with its host: with the tool calls named whose outcome
+/// nobody knows. `None` when it leaves none, or they are named already.
+pub(super) fn with_open_calls(
+    tx: &store::Tx<'_>,
+    run: &RunRecord,
+    now: u64,
+) -> rusqlite::Result<Option<RunRecord>> {
+    let ended = run.state == "interrupted" && run.reason.as_deref() == Some(super::HOST_EXITED);
+    let named = |restart: &Restart| !restart.indeterminate_tool_calls.is_empty();
+    if !ended || run.restart.as_ref().is_some_and(named) {
+        return Ok(None);
+    }
+    // `run` comes from a pass that reads its runs without their calls.
+    let Some(stored) = tx.run::<RunRecord>(&run.run_id)? else {
+        return Ok(None);
+    };
+    let calls = indeterminate_calls(tx, &stored, now, false)?;
+    if calls.is_empty() {
+        return Ok(None);
+    }
+    let mut run = run.clone();
+    let mut restart = Restart::cut(run.restart.as_ref(), None, now);
+    restart.indeterminate_tool_calls = calls;
+    run.restart = Some(restart);
+    Ok(Some(run))
+}
+
 fn indeterminate_calls(
     tx: &store::Tx<'_>,
     run: &RunRecord,
@@ -1994,6 +2037,67 @@ mod tests {
         assert!(!fenced("resumed-reply"));
     }
 
+    /// The reply that the restart broke off was stored before the run was cut, and the host
+    /// stands idle a moment before the resumed step's reply is stored.
+    #[tokio::test]
+    async fn a_resumed_run_waits_for_its_new_reply_behind_the_broken_off_one() {
+        for cancelled in [false, true] {
+            let f = fixture();
+            f.host.restart_waits_for_step.store(true, Ordering::SeqCst);
+            let (binding, reference, run) = started(&f).await;
+            // The dying host stores the reply, and the runner takes it in before it learns that
+            // the host is gone.
+            let native = thalamus_harness::SessionId(f.host.only());
+            crate::runner::host::Host::interrupt(&*f.host, "", &native)
+                .await
+                .unwrap();
+            f.host.start_turn(&native.0);
+            f.observe(&reference).await;
+            f.runner
+                .seal_session_restart(&reference, "host_exited")
+                .await
+                .unwrap();
+            let mut guard = Some(f.runner.lock(&reference).await);
+            assert!(f
+                .runner
+                .try_restart_turn(&reference, &mut guard)
+                .await
+                .unwrap());
+            drop(guard);
+            let trigger = f
+                .runner
+                .store
+                .read(&reference, |tx| {
+                    let run = tx.live_runs::<RunRecord>()?.pop().unwrap();
+                    Ok(run.restart.unwrap().trigger.unwrap())
+                })
+                .unwrap();
+            f.runner
+                .confirm_restart_step(&reference, &[&trigger])
+                .await
+                .unwrap();
+            let status = async || {
+                f.observe(&reference).await;
+                f.call(&binding, "run.status", json!({"run_id": run}))
+                    .await
+                    .unwrap()
+            };
+            f.host.stop_turn(&f.host.only());
+            if cancelled {
+                f.call(&binding, "run.cancel", json!({"run_id": run}))
+                    .await
+                    .unwrap();
+                assert_eq!(status().await["state"], "cancelled");
+                continue;
+            }
+            let waiting = status().await;
+            assert_eq!(waiting["state"], "active", "{waiting}");
+            f.host.answer(&f.host.only(), "the whole answer");
+            let ended = status().await;
+            assert_eq!(ended["state"], "completed", "{ended}");
+        }
+    }
+
     /// OpenCode 2 ends a turn a restart cut with a failed `idle` row ("The operation was
     /// aborted."), kept under the run's original prompt. Once the run's resumed step has
     /// started, that failure belongs to the cut turn and must not end the run; a failure
@@ -2183,6 +2287,51 @@ mod tests {
         let debts = f.runner.waiting_notices().unwrap();
         assert_eq!(debts.len(), 1);
         assert_eq!(debts[0].call_key, held.call_key);
+    }
+
+    /// Antigravity's agent can answer its prompt before it goes, so an ordinary pass sees the
+    /// ended host first, and not the code that seals a cut.
+    #[tokio::test]
+    async fn a_run_that_ends_with_its_host_names_the_call_that_it_leaves_open() {
+        use store::tool_call_records::{CallState, ToolCallRecord};
+        let f = fixture();
+        let (binding, reference, run) = started(&f).await;
+        let call = ToolCallRecord {
+            call_key: "step/call-open".into(),
+            tool_call_id: "call-open".into(),
+            incarnation: "this-module".into(),
+            provider: "aft".into(),
+            tool_route: None,
+            tool: "bash".into(),
+            schema_pin: "test-pin".into(),
+            args_digest: "args".into(),
+            args: Some(json!({})),
+            execution_mode: Some("mutating".into()),
+            scope: "{}".into(),
+            deadline_at: f.runner.now() + 100_000,
+            state: CallState::Dispatched,
+            outcome: None,
+            provider_key: "step/call-open".into(),
+            dispatches: 1,
+            withdrawal: None,
+            pre_tool: None,
+        };
+        assert!(f.runner.record_tool_call(&reference, &call).unwrap());
+        for session in f.host.sessions.lock().unwrap().values_mut() {
+            session.ended = true;
+        }
+        f.observe(&reference).await;
+        let status = f
+            .call(&binding, "run.status", json!({"run_id": run}))
+            .await
+            .unwrap();
+        assert_eq!(status["state"], "interrupted", "{status}");
+        assert_eq!(status["reason"], "host_exited", "{status}");
+        assert_eq!(
+            status["indeterminate_tool_calls"],
+            json!(["call-open"]),
+            "{status}"
+        );
     }
 
     /// A host finds in its own history that the cut step made a call it holds no result

@@ -5,11 +5,15 @@
 //! serves them, under the session's scope.
 use crate::bridge::shim_v4::Transport;
 use crate::management::SharedLedger;
-use crate::native_tools::{CallIdentity, Lane, LanePlan, NoticeTarget, OfferedTools, Outcome};
+use crate::native_tools::{
+    CallIdentity, Lane, LanePlan, NoticeTarget, OfferedTools, Outcome, Stop,
+};
 use crate::runner::in_force::RunHooks;
 use crate::runner::post_tool::{CallHooks, Called, ResultHooks};
 use crate::runner::{Runner, SessionRecord, HOST_TOOLS};
-use cortexkit_role_tool_provider::catalog::CatalogTool;
+use cortexkit_role_tool_provider::{
+    catalog::CatalogTool, withdraw::withdraw_reasons::PERSON_STOPPED,
+};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -385,9 +389,27 @@ impl HeadTools {
         }
     }
 
+    /// Who is behind the host's cancel of a call. CortexKit stops the runs of the chats that
+    /// it hosts, so the run's record says it. A person stops their own app themselves, and the
+    /// app says so in its request.
+    pub fn who_stops(&self, reference: &str, value: &Value) -> Stop {
+        if self.runner.is_personal() {
+            return Stop::by_person(value["reason"] == PERSON_STOPPED);
+        }
+        Stop::by_person(
+            self.runner
+                .is_stopped_by_person(reference, value["call_key"].as_str())
+                .unwrap_or_else(|error| {
+                    tracing::warn!(target: "head_tools", session = %reference, %error,
+                    "couldn't read who stopped the run");
+                    false
+                }),
+        )
+    }
+
     /// Stop the call sent as `key` for session `session`, in the lane it was sent in. A
     /// call not running here has nothing to stop.
-    pub(super) async fn cancel_running(&self, session: &str, key: &str) {
+    pub(super) async fn cancel_running(&self, session: &str, key: &str, stop: Stop) {
         let lane = self
             .calling
             .lock()
@@ -395,7 +417,7 @@ impl HeadTools {
             .get(&(session.to_owned(), key.to_owned()))
             .cloned();
         if let Some(lane) = lane {
-            lane.cancel(key).await;
+            lane.cancel(key, stop).await;
         }
     }
 
@@ -695,7 +717,8 @@ impl HeadTools {
                 self.runner.plan_call_cancelled(reference, key);
                 // The lane the call runs in knows it by its key; after a plan change that
                 // is no longer the session's lane.
-                self.cancel_running(session, key).await;
+                self.cancel_running(session, key, self.who_stops(reference, value))
+                    .await;
                 return Ok(json!({"accepted": true}));
             }
             ToolOp::Wait => {

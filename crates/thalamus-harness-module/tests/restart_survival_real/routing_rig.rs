@@ -162,7 +162,7 @@ pub(super) async fn start_routing(rig: &Rig, before: &ProcessIdentity, view: Opt
 
 pub(super) fn start_route_relay(root: &Path, module: &str) -> Mock {
     let mut child = Command::new("python3")
-        .arg(relay_script())
+        .arg(relay_script(root))
         .arg("serve")
         .arg(root)
         .arg(module)
@@ -193,7 +193,7 @@ pub(super) fn relay_module(root: &Path, modules: &mut Value, module_id: &str, re
         &launch,
         format!(
             "#!/bin/sh\nexec python3 {} launch {} {relay} {} \"$@\"\n",
-            quote(&relay_script()),
+            quote(&relay_script(root)),
             quote(root),
             quote(real),
         )
@@ -203,17 +203,22 @@ pub(super) fn relay_module(root: &Path, modules: &mut Value, module_id: &str, re
     module["program"] = json!(launch);
 }
 
-fn relay_script() -> PathBuf {
-    repo().join("probes/routing-linux/relay.py")
+fn relay_script(root: &Path) -> PathBuf {
+    if root.join("first-step-trial").is_file() {
+        repo().join("crates/thalamus-harness-module/tests/fixtures/first_step_wire.py")
+    } else {
+        repo().join("probes/routing-linux/relay.py")
+    }
 }
 
 fn start_model(root: &Path) -> Mock {
-    let mut child = Command::new("python3")
-        .arg(repo().join("probes/routing-linux/model.py"))
-        .arg(root)
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut command = Command::new("python3");
+    if root.join("first-step-trial").is_file() {
+        command.arg(relay_script(root)).arg("model");
+    } else {
+        command.arg(repo().join("probes/routing-linux/model.py"));
+    }
+    let mut child = command.arg(root).stdout(Stdio::piped()).spawn().unwrap();
     let mut port = String::new();
     std::io::BufReader::new(child.stdout.take().unwrap())
         .read_line(&mut port)

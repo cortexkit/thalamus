@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use broca_session_store::session::ImportMedia;
 use cortexkit_role_llm_runner::tool_result_limit::ResultCut;
 use serde::Deserialize;
 
@@ -85,13 +86,13 @@ impl From<Message> for ClosedMessage {
 /// The records of a row in the order in which they are written, each in its stored form, and the
 /// digests of its files.
 fn stored(row: Row) -> Value {
-    let (mut records, mut media) = (Vec::new(), Vec::new());
+    let (mut records, mut media) = (Vec::new(), ImportMedia::default());
     row.into_records("sample", &mut records, &mut media)
         .unwrap();
     let records = records.iter().map(
         |record| json!({"name": record.name(), "body": STANDARD.encode(record.encode_body())}),
     );
-    let media = media.iter().map(|medium| {
+    let media = media.brought.iter().map(|medium| {
         let bytes = crate::MediumBytes::from(medium.bytes.clone());
         json!({"block": medium.block, "part": medium.part, "sha256": bytes.sha256()})
     });

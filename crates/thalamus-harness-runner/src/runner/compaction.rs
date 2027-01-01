@@ -64,6 +64,9 @@ pub struct RequestFacts<'a> {
     /// The account the request goes out on, where the host chooses it before the step
     /// ([`super::host::Host::names_request_accounts`]).
     pub account: Option<&'a str>,
+    /// The host renders replies that keep their own section signs. A program that was carried
+    /// over an update can still run a plugin that takes every sign out.
+    pub own_signs: bool,
 }
 
 /// What the runner remembers of a session's previous model request. Before each request
@@ -401,7 +404,7 @@ impl Runner {
         // clock that can prove the cache expired (`cache_policy`).
         let detects_cache_expiry = self.lists_cache_provider(&session.harness, &model.provider);
         let detects_account_change = self.host_for(session)?.names_request_accounts();
-        let host_can_compact = self.host_for(session)?.compacts_by_itself(&handle.id);
+        let host_can_compact = self.host_for(session)?.can_compact(&handle.id);
         let child_harness = self.child_harness(&session.harness).map(str::to_owned);
         Ok(Some((
             Facts {
@@ -1493,6 +1496,7 @@ impl Runner {
                     .read(session_ref, |tx| tx.pi_api_sealed_messages(encrypted))
             },
         )?;
+        known.signs_after = session.signs_after;
         let codec = super::store::entry_codec::for_session(session)
             .map_err(|_| unavailable("the entry codec is unreadable"))?;
         let mut journal_mids = Vec::new();
@@ -2451,7 +2455,11 @@ impl Runner {
         offered: Option<u64>,
         request: RequestFacts<'_>,
     ) -> Result<Option<StepPlan>, Refusal> {
-        let RequestFacts { thinking, account } = request;
+        let RequestFacts {
+            thinking,
+            account,
+            own_signs,
+        } = request;
         let _move_activity =
             self.move_activity(session_ref, crate::agent_data::freeze::Work::Compaction)?;
         let preview = self.take_plan_note_preview(session_ref);
@@ -2584,6 +2592,13 @@ impl Runner {
                 Err(refusal) => return Err(refuse(self, refusal)),
             };
         facts.fills = fills;
+        if own_signs && session.signs_after.is_none() {
+            // The stored messages are all that this request carries, and the next reply is still
+            // unwritten.
+            let newest = self.store.begin_own_signs(session_ref, &session.lineage)?;
+            session.signs_after = newest;
+            facts.signs_after = newest;
+        }
         let notes = notes::Notes::read(
             self,
             session_ref,

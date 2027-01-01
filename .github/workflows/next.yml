@@ -2,7 +2,8 @@ name: CI
 
 on:
   push:
-    branches: [main, 'train/**']
+    branches: ['ci-all-*']
+
   pull_request:
   workflow_call:
   # A run can end without executing a single step when no runner is ever assigned,
@@ -205,7 +206,7 @@ jobs:
         uses: actions/checkout@v5
         with:
           repository: cortexkit/subconscious
-          ref: 3b63c1ac6b5a083d48a67972d653aa97fc97804d
+          ref: 1873219f3e96731a524d5b4258d8f1ee584891e0
           path: subconscious
           persist-credentials: false
 

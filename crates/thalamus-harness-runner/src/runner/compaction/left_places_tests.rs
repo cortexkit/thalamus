@@ -11,13 +11,7 @@ use super::*;
 const LINE: (&str, u64) = ("line", 1);
 
 fn store() -> Connection {
-    let db = Connection::open_in_memory().unwrap();
-    for (_, chain) in crate::store_schema::CHAINS {
-        for migration in chain {
-            db.execute_batch(migration.statements).unwrap();
-        }
-    }
-    db
+    crate::store_schema::in_memory(|_| true)
 }
 
 fn add(db: &Connection, lineage: &str, ordinal: u64, mid: &str) {

@@ -31,6 +31,7 @@ async function setup({ mode = "tui", hasUI = true, kept }: { mode?: string; hasU
   const executed: unknown[] = [];
   const answers: OwnAnswer[] = [];
   const paths: string[] = [];
+  const cancels: unknown[] = [];
   const settled: (string | undefined)[] = [];
   const dialogs: { title: string; signal: AbortSignal; decide(yes: boolean): void }[] = [];
   const state = { question: undefined as OwnQuestion | undefined, away: false, ends: () => {}, kept };
@@ -39,7 +40,7 @@ async function setup({ mode = "tui", hasUI = true, kept }: { mode?: string; hasU
     paths.push(path);
     if (state.away) throw unsent("away");
     if (path === "/own/tools") return { tools: TOOLS };
-    if (path === "/own/tools/cancel") return {};
+    if (path === "/own/tools/cancel") { cancels.push((body as { reason?: string }).reason); return {}; }
     if (path === "/own/tools/execute") {
       executed.push(body);
       return state.question === undefined ? done("ran") : { pending: true, question: state.question };
@@ -52,7 +53,14 @@ async function setup({ mode = "tui", hasUI = true, kept }: { mode?: string; hasU
     return done("ended without an answer");
   }) as OwnCall;
   const tools = createOwnTools({ call, loadSchema: () => loadPiSchema({ entry: PI_CLI }), settled: (_, waits) => settled.push(waits), kept: { read: async () => state.kept, write: async (next) => { state.kept = [...next]; } } });
-  await tools.start({ registerTool: ((tool: ToolDefinition) => void registered.set(tool.name, tool)) as never });
+  let active: string[] = [];
+  await tools.start({
+    registerTool: ((tool: ToolDefinition) => {
+      registered.set(tool.name, tool);
+      if (!active.includes(tool.name)) active.push(tool.name);
+    }) as never,
+    getActiveTools: () => active, setActiveTools: (names: string[]) => { active = names; },
+  });
   const entry = { id: "e1", parentId: null, type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "call_1" }] } };
   const ctx = fake<Parameters<ToolDefinition["execute"]>[4]>({
     mode, hasUI, sessionManager: { getSessionId: () => "s1", getLeafId: () => "e1", getEntry: () => entry },
@@ -63,7 +71,7 @@ async function setup({ mode = "tui", hasUI = true, kept }: { mode?: string; hasU
   });
   const stop = new AbortController();
   const run = (name: string, params: unknown = {}) => registered.get(name)!.execute("call_1", params as never, stop.signal, undefined, ctx);
-  return { registered, executed, answers, paths, settled, dialogs, state, stop, run };
+  return { registered, active: () => active, executed, answers, paths, cancels, settled, dialogs, state, stop, run };
 }
 const text = (result: Awaited<ReturnType<ToolDefinition["execute"]>>) => (result.content[0] as { text: string }).text;
 const outside: OwnQuestion = { id: "q1", message: "Read a file outside the project: /x/a", permission: "external_directory", patterns: ["/x/a"], always: ["/x/a"], exception: true };
@@ -75,6 +83,13 @@ test("a tool with a role takes the place of Pi's own, and one that Pi has no cou
   assert.equal(text(await run("bash", { command: "ls" })), "ran");
   assert.deepEqual(executed, [{ session_id: "s1", call_id: "call_1", call_key: "s1/e1/call_1", tool: "bash", args: { command: "ls" } }]);
   assert.deepEqual(settled, [undefined]);
+  assert.deepEqual(state.kept, TOOLS);
+});
+
+test("a folder whose tools changed since the last start has the new ones as soon as the module names them", async () => {
+  const { active, state } = await setup({ kept: [...TOOLS.filter(({ name }) => name !== "bash"), { name: "ctx_search" }] });
+  await until(() => active().includes("bash"));
+  assert.deepEqual(active().toSorted(), ["aft_search", "bash", "read"]);
   assert.deepEqual(state.kept, TOOLS);
 });
 
@@ -122,14 +137,14 @@ test("a dialog that nobody waits for any more closes, and its answer goes nowher
   assert.ok(taken.dialogs[0]!.signal.aborted);
   assert.deepEqual(taken.answers, []);
 
-  const { state, dialogs, answers, stop, paths, settled, run } = await setup();
+  const { state, dialogs, answers, stop, paths, cancels, settled, run } = await setup();
   state.question = outside;
   const halted = run("read");
   await until(() => dialogs.length === 1);
   stop.abort();
   await assert.rejects(halted, { code: "cancelled" });
   assert.ok(dialogs[0]!.signal.aborted);
-  assert.deepEqual([answers, paths.at(-1), settled], [[], "/own/tools/cancel", ["tool_answer_unknown"]]);
+  assert.deepEqual([answers, paths.at(-1), cancels, settled], [[], "/own/tools/cancel", ["person_stopped"], ["tool_answer_unknown"]]);
 });
 
 test("the tools stay offered while CortexKit is away, and a call says that nothing was done", async () => {

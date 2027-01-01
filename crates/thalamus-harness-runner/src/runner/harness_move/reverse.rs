@@ -30,7 +30,6 @@ pub struct Transcript<'a, W> {
     /// only once the last one is in.
     held: Vec<Value>,
     wrote_row: bool,
-    broca: bool,
 }
 
 struct Pending {
@@ -93,24 +92,7 @@ impl<'a, W: Write> Transcript<'a, W> {
             pending: None,
             held: Vec::new(),
             wrote_row: false,
-            broca: false,
         })
-    }
-
-    pub fn for_broca(mut self) -> Self {
-        self.broca = true;
-        self
-    }
-
-    /// Whether this export carries recorded tool-result cut counts. A Model Runner export
-    /// carries none: only an OpenCode 2 import's destination reads them.
-    pub fn carries_cuts(&self) -> bool {
-        !self.broca
-    }
-
-    /// Whether the rows go to Model Runner instead of a session of this runner.
-    pub(super) fn is_for_broca(&self) -> bool {
-        self.broca
     }
 
     pub fn push(&mut self, source: Source, row: Option<&Value>) -> io::Result<()> {
@@ -128,11 +110,6 @@ impl<'a, W: Write> Transcript<'a, W> {
         row: Option<&Value>,
         cuts: &SourceCuts,
     ) -> io::Result<()> {
-        // Model Runner's map only names compaction entries; a runner-only row needs
-        // neither a map row nor an exported placeholder for it to point to.
-        if self.broca && source.ordinal.is_none() {
-            return Ok(());
-        }
         let Some(row) = row.filter(|row| row["type"] == "message") else {
             if !cuts.is_empty() {
                 return Err(unmatched_cut(&source.mid));
@@ -363,14 +340,13 @@ impl<'a, W: Write> Transcript<'a, W> {
         }
         // OpenCode refuses an empty list on errors and renders any text in
         // it in addition to the error message. Keep only actual attachments.
-        // Model Runner consumes the original export shape, including [].
         let mut parts = result_parts(content, !is_error);
-        if parts.is_empty() && !is_error && !self.broca {
+        if parts.is_empty() && !is_error {
             // An empty list on one finished call makes OpenCode refuse the whole import. Our
             // OpenCode plugin stores an empty text for such an answer, too.
             parts.push(json!({"type":"text","text":""}));
         }
-        if self.broca || !is_error || !parts.is_empty() {
+        if !is_error || !parts.is_empty() {
             part["state"]["content"] = json!(parts);
         }
         if self.list.detailed() {
@@ -405,9 +381,6 @@ impl<'a, W: Write> Transcript<'a, W> {
         if self.pending.is_some() {
             self.list.messages.defer(source, merged)?;
         } else {
-            if self.broca {
-                write_dropped_row(&mut self.out, &mut self.wrote_row, &source.mid)?;
-            }
             self.list.missing(source, None)?;
         }
         Ok(())
@@ -448,8 +421,7 @@ impl<'a, W: Write> Transcript<'a, W> {
             return Ok(None);
         };
         // Message ids are unique across the server's sessions. Namespace a
-        // content id by its source, not the new native id, so a dry run gives the
-        // same ids as the real move.
+        // content id by its source, not the new native id, so retries give the same ids.
         let mut hash = Sha256::new();
         hash.update(self.source_ref);
         hash.update(b"\0");
@@ -492,11 +464,6 @@ impl<'a, W: Write> Transcript<'a, W> {
             return self.list.messages.flush_deferred(Some(ordinal));
         }
         write_row(&mut self.out, &mut self.wrote_row, row)?;
-        if self.broca {
-            self.list
-                .messages
-                .deferred_drops(|mid| write_dropped_row(&mut self.out, &mut self.wrote_row, mid))?;
-        }
         let ordinal = self.list.newest.as_ref().expect("just numbered").ordinal;
         self.list.messages.flush_deferred(Some(ordinal))
     }
@@ -555,21 +522,12 @@ impl<'a, W: Write> Transcript<'a, W> {
             let mut mapped = [entry];
             crate::neutral::number(checkpoint, &mut mapped);
             newest.digest = Some(mapped[0].digest.clone());
-            if let Some(cut) = self
-                .cut
-                .as_ref()
-                .filter(|_| !self.broca && !self.list.detailed())
-            {
+            if let Some(cut) = self.cut.as_ref().filter(|_| !self.list.detailed()) {
                 let marker = self.marker(&cut.mid, checkpoint, &pending.row["time"]["created"]);
                 write_row(&mut self.out, &mut self.wrote_row, marker)?;
             }
             tail_source = pending.source;
-            if !self.broca
-                || pending.role != Role::Assistant
-                || super::broca::has_text(blocks(&pending.row["content"]))
-            {
-                tail_role = Some(pending.role);
-            }
+            tail_role = Some(pending.role);
             tail_has_tools = pending.has_tools;
             self.write_pending(pending.row, pending.shares)?;
         }
@@ -581,15 +539,9 @@ impl<'a, W: Write> Transcript<'a, W> {
                 after_border = Some(settled);
             }
         }
-        // OpenCode 2's import takes the folder at the top level. Model Runner reads the file as
-        // OpenCode 2's own export answer, which holds exactly `info` and `messages`.
-        if self.broca {
-            self.out.write_all(b"]}")?;
-        } else {
-            self.out.write_all(b"],\"location\":")?;
-            serde_json::to_writer(&mut self.out, &json!({"directory":self.folder}))?;
-            self.out.write_all(b"}")?;
-        }
+        self.out.write_all(b"],\"location\":")?;
+        serde_json::to_writer(&mut self.out, &json!({"directory":self.folder}))?;
+        self.out.write_all(b"}")?;
         self.out.flush()?;
         self.list
             .messages
@@ -621,14 +573,6 @@ fn write_row(out: &mut impl Write, wrote_row: &mut bool, row: Value) -> io::Resu
         super::SOURCE_PAGE_BYTES,
     )?;
     Ok(())
-}
-
-fn write_dropped_row(out: &mut impl Write, wrote_row: &mut bool, mid: &str) -> io::Result<()> {
-    write_row(
-        out,
-        wrote_row,
-        json!({"type":"idle","id":super::broca::dropped_id(mid)}),
-    )
 }
 
 #[test]

@@ -549,6 +549,56 @@ async fn results_come_back_from_wherever_the_harness_stored_them() {
     }
 }
 
+/// A message is sealed also when nobody has the bytes of its picture any more. It reads back with
+/// the same words about the picture, and the part goes on growing.
+#[tokio::test]
+async fn a_picture_without_its_bytes_reads_back_as_gone() {
+    let shown = |ordinal: u64, bytes: MediumBytes| {
+        let file = FileMedia::inline("image/gif", None);
+        let parts = vec![Part::new("picture", PartBody::File(file))];
+        let mut message = row(ordinal, 0, Role::User, parts);
+        message.media.push(Medium {
+            part: "picture".into(),
+            attachment: None,
+            mime: "image/gif".into(),
+            bytes,
+        });
+        message
+    };
+    let sha256 = "ab".repeat(32);
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(dir.path());
+    let first = shown(1, MediumBytes::gone(sha256.as_str(), 43));
+    let mut writer = store.create_part(name("gone"), 1, 0).await.unwrap();
+    writer.begin_step(vec![first.entry.mid.clone()]).unwrap();
+    writer.append_page(vec![first]).await.unwrap();
+    writer.seal(5_000).await.unwrap();
+    drop(writer);
+    let second = row(
+        2,
+        0,
+        Role::User,
+        vec![Part::new(
+            "words",
+            PartBody::Text {
+                text: "and later words".into(),
+            },
+        )],
+    );
+    let mut writer = store.open_writer(name("gone"), 1, 0).await.unwrap();
+    writer.begin_step(vec![second.entry.mid.clone()]).unwrap();
+    writer.append_page(vec![second]).await.unwrap();
+    let part = writer.seal(5_001).await.unwrap();
+    drop(writer);
+    let reader = store.open_reader(&part).await.unwrap();
+    let read = reader.page(1, 2).await.unwrap();
+    assert_eq!(read.len(), 2);
+    let medium = &read[0].media[0].bytes;
+    assert!(medium.is_gone());
+    assert_eq!((medium.sha256(), medium.size()), (sha256.clone(), 43));
+    assert!(reader.medium(&sha256).await.unwrap().is_none());
+}
+
 #[tokio::test]
 async fn one_picture_in_a_file_and_a_result_round_trips() {
     // One-pixel GIF, made for this test.
