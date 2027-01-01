@@ -582,6 +582,19 @@ impl Relay {
         }
     }
 
+    /// Whether the budget owner takes a question that names no amount. Not knowing it counts as no.
+    pub(crate) async fn takes_unpriced(&self, deadline: Instant) -> bool {
+        let asked = async {
+            let owner = self.provider.discover_budget().await?;
+            self.provider
+                .lists_capability(&owner, BUDGET_UNPRICED_CAPABILITY)
+                .await
+        };
+        tokio::time::timeout_at(deadline.min(Instant::now() + VERDICT_WAIT), asked)
+            .await
+            .is_ok_and(|answer| answer.unwrap_or(false))
+    }
+
     /// Whether the budget owner's approvals can cover a whole run. Not knowing it costs the
     /// person at most one more question, so it counts as no.
     async fn approves_runs(&self, module: &str) -> bool {

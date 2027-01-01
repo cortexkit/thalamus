@@ -1635,7 +1635,15 @@ the preceding held step's recorded usage.
 - **The price is known to be zero** when the catalog states rates and they come to zero
   for the recorded usage. The step costs nothing, so it goes out without a question.
 
-A question is saved before it is sent. A retry, a re-ask and a restarted module repeat
+A run on a sign-in that is paid by use can have no hold, because no limit applied when it
+started. Thalamus then asks before every main step, without `hold_id`, whether a limit applies
+by now. What the step will cost isn't known, so the question has no `est_cost_nanos` where the
+owner lists `budget-unpriced/v1`. A limit that the person set meanwhile and that is already
+reached stops that very step. An `allow` with a hold covers the step, and the later steps are
+checked on that hold. An owner that doesn't list it is asked for zero: it gives its hold, too,
+but the step in hand goes out even when the limit is reached.
+
+A question on a hold is saved before it is sent. A retry, a re-ask and a restarted module repeat
 it unchanged, so a question never gains or loses its estimate.
 
 A budget owner that lists `budget-run-approval/v1` can let one approval cover a whole run.
@@ -1664,10 +1672,11 @@ pause as follows:
   `spend_limit` and `awaits` members show the same pause.
 
 While paused, Thalamus repeats the question that stopped the step. A routing pause asks
-routing again. A budget-verdict pause asks the budget owner again. The first timed
-re-ask is due after 30 seconds. Later timed waits double, up to five minutes. A newly
-reported limit reset can make an earlier re-ask due. A new module process asks without
-waiting for the old process's timer. No answer leaves the run paused.
+routing again. A budget-verdict pause asks the budget owner again. While an approval card is open, the first re-ask is due after 3
+seconds and the waits grow slowly, up to 15 seconds. Otherwise the first one is due after 30
+seconds and later ones after a minute each. A newly reported limit reset can make an earlier
+re-ask due. A new module process asks without waiting for the old process's timer. No answer
+leaves the run paused.
 
 An allow from the budget owner, or an account chosen by routing, moves the run into the
 ordinary [restart recovery path](#runs-cut-by-a-restart). The runner resumes the stopped
