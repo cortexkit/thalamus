@@ -2335,7 +2335,7 @@ fn record_describe(answer: &Value) {
         return;
     }
     let mut recorded: Value = serde_json::from_str(include_str!(
-        "../../../../test-vectors/thalamus-sealed-history-describe-v5.10/role-describe.json"
+        "../../../../test-vectors/thalamus-sealed-history-describe-v5.12/role-describe.json"
     ))
     .unwrap();
     assert_eq!(answer["implementation_version"], env!("CARGO_PKG_VERSION"));
