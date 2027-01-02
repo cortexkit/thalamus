@@ -2823,8 +2823,8 @@ impl Runner {
             .collect())
     }
 
-    /// The media of `stored` whose bytes its descriptor record names, each with its place in the
-    /// message.
+    /// The payloads that the descriptor record of `stored` names, each with its place in the
+    /// message: its media among them.
     fn recorded_media(
         &self,
         session_ref: &str,
