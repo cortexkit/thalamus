@@ -957,6 +957,11 @@ impl Runner {
         let (mut runs, mut stored_runs) = self.store.read(session_ref, |tx| {
             tx.live_runs_with_rows_on::<RunRecord>(&session.lineage)
         })?;
+        // A host whose program ended can have set its run aside to go on later while this pass
+        // asked for its state. It says that it is idle then, which mustn't end the run.
+        if runs.iter().any(|run| run.goes_on_later(resume)) {
+            return Ok(host::HostState::Busy);
+        }
         self.kick_observed_model_change(session_ref, &session, &runs);
         // Before any landing below is read: a steer that becomes a run of its own must
         // land on that run, not on the stopped one it was handed into.

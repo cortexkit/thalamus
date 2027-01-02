@@ -9,6 +9,7 @@ use std::collections::{hash_map::Entry, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::SystemTime;
 
 // Pi 1.8.0 through 1.12.0 write these entry types under the version 3 header.
@@ -47,6 +48,7 @@ pub fn list(hosts: &dyn MoveHosts, location: &Path, after: Cursor<'_>, limit: us
     else {
         return Page::empty(location, State::Unreadable);
     };
+    forget_others(location, &candidates);
     let mut candidates: Vec<_> = candidates
         .into_values()
         .filter(|candidate| {
@@ -55,12 +57,54 @@ pub fn list(hosts: &dyn MoveHosts, location: &Path, after: Cursor<'_>, limit: us
         .collect();
     candidates.sort_unstable_by(|a, b| a.row.key().cmp(&b.row.key()));
     let has_more = candidates.len() > limit;
-    let rows = candidates
-        .into_iter()
-        .take(limit)
-        .map(Candidate::finish)
-        .collect();
-    Page::new(location, skipped, rows, has_more)
+    candidates.truncate(limit);
+    finish(&mut candidates);
+    let rows = candidates.into_iter().map(|candidate| candidate.row);
+    Page::new(location, skipped, rows.collect(), has_more)
+}
+
+/// Read the candidates' journals, a few at a time: a person's chats can be gigabytes.
+fn finish(candidates: &mut [Candidate]) {
+    const READERS: usize = 4;
+
+    let waiting = Mutex::new(candidates.iter_mut());
+    let next = || {
+        waiting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .next()
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..READERS {
+            scope.spawn(|| {
+                while let Some(candidate) = next() {
+                    candidate.finish();
+                }
+            });
+        }
+    });
+}
+
+/// What was found in a journal that had this size and was last written at this time.
+struct Known {
+    size: u64,
+    modified: SystemTime,
+    journal: JournalCheck,
+}
+
+/// The journals read so far. The list is asked for each time somebody opens the page on which
+/// chats are taken over, and only the journals that changed are read again.
+static KNOWN: Mutex<Option<HashMap<PathBuf, Known>>> = Mutex::new(None);
+
+fn known<T>(act: impl FnOnce(&mut HashMap<PathBuf, Known>) -> T) -> T {
+    let mut known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
+    act(known.get_or_insert_default())
+}
+
+/// Forget the journals of `location` that are gone.
+fn forget_others(location: &Path, candidates: &HashMap<String, Candidate>) {
+    let there: HashSet<&Path> = candidates.values().map(|found| &*found.path).collect();
+    known(|known| known.retain(|path, _| !path.starts_with(location) || there.contains(&**path)));
 }
 
 /// The chats below the folders, each by its id.
@@ -240,18 +284,40 @@ impl Candidate {
         }))
     }
 
-    fn finish(mut self) -> Session {
-        let journal = if self.version == Some(3) && self.size.is_none() {
-            JournalCheck::refused(Code::Unreadable)
-        } else {
-            classify_journal(
-                &self.path,
-                &self.row.session,
-                self.version,
-                self.size.unwrap_or_default(),
-                Some(&self.row.title),
-            )
-        };
+    fn journal(&self) -> JournalCheck {
+        if self.version == Some(3) && self.size.is_none() {
+            return JournalCheck::refused(Code::Unreadable);
+        }
+        let stamp = self.size.zip(self.modified);
+        let read_before = known(|known| {
+            let of_now = |known: &&Known| Some((known.size, known.modified)) == stamp;
+            let known = known.get(&self.path).filter(of_now)?;
+            Some(known.journal.clone())
+        });
+        if let Some(journal) = read_before {
+            return journal;
+        }
+        let journal = classify_journal(
+            &self.path,
+            &self.row.session,
+            self.version,
+            self.size.unwrap_or_default(),
+            Some(&self.row.title),
+        );
+        let unreadable = Some(Unsupported::whole_session(Code::Unreadable));
+        if let Some((size, modified)) = stamp.filter(|_| journal.unsupported != unreadable) {
+            let found = Known {
+                size,
+                modified,
+                journal: journal.clone(),
+            };
+            known(|known| known.insert(self.path.clone(), found));
+        }
+        journal
+    }
+
+    fn finish(&mut self) {
+        let journal = self.journal();
         self.row.message_count = journal.message_count;
         self.row.title = journal
             .title
@@ -263,7 +329,6 @@ impl Candidate {
         {
             self.row.refuse(unsupported);
         }
-        self.row
     }
 }
 
