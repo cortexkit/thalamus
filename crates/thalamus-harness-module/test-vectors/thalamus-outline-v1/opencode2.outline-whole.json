@@ -1,0 +1,338 @@
+{
+  "reply": {
+    "covered": {
+      "from": 1,
+      "through": 24
+    },
+    "entries": [
+      {
+        "at": 1000,
+        "mid": "msg_00000000",
+        "ordinal": 1,
+        "role": "user",
+        "text_bytes": 300,
+        "type": "message"
+      },
+      {
+        "at": 1001,
+        "calls": [
+          {
+            "count": 1,
+            "name": "bash"
+          }
+        ],
+        "done_at": 1002,
+        "mid": "msg_00000001",
+        "ordinal": 2,
+        "role": "assistant",
+        "text_bytes": 400,
+        "thoughts": 1,
+        "type": "message"
+      },
+      {
+        "at": 1002,
+        "calls": [
+          {
+            "count": 1,
+            "name": "bash"
+          }
+        ],
+        "done_at": 1003,
+        "mid": "msg_00000002",
+        "ordinal": 3,
+        "role": "assistant",
+        "text_bytes": 399,
+        "thoughts": 1,
+        "type": "message"
+      },
+      {
+        "at": 1003,
+        "mid": "msg_00000003",
+        "ordinal": 4,
+        "role": "user",
+        "text_bytes": 300,
+        "type": "message"
+      },
+      {
+        "at": 1004,
+        "calls": [
+          {
+            "count": 1,
+            "name": "bash"
+          }
+        ],
+        "done_at": 1005,
+        "mid": "msg_00000004",
+        "ordinal": 5,
+        "role": "assistant",
+        "text_bytes": 400,
+        "thoughts": 1,
+        "type": "message"
+      },
+      {
+        "at": 1005,
+        "calls": [
+          {
+            "count": 1,
+            "name": "bash"
+          }
+        ],
+        "done_at": 1006,
+        "mid": "msg_00000005",
+        "ordinal": 6,
+        "role": "assistant",
+        "text_bytes": 400,
+        "thoughts": 1,
+        "type": "message"
+      },
+      {
+        "at": 1006,
+        "mid": "msg_00000006",
+        "ordinal": 7,
+        "role": "user",
+        "text_bytes": 300,
+        "type": "message"
+      },
+      {
+        "at": 1007,
+        "calls": [
+          {
+            "count": 1,
+            "name": "bash"
+          }
+        ],
+        "done_at": 1008,
+        "mid": "msg_00000007",
+        "ordinal": 8,
+        "role": "assistant",
+        "text_bytes": 399,
+        "thoughts": 1,
+        "type": "message"
+      },
+      {
+        "at": 1008,
+        "calls": [
+          {
+            "count": 1,
+            "name": "bash"
+          }
+        ],
+        "done_at": 1009,
+        "mid": "msg_00000008",
+        "ordinal": 9,
+        "role": "assistant",
+        "text_bytes": 400,
+        "thoughts": 1,
+        "type": "message"
+      },
+      {
+        "at": 1009,
+        "mid": "msg_00000009",
+        "ordinal": 10,
+        "role": "user",
+        "text_bytes": 300,
+        "type": "message"
+      },
+      {
+        "at": 1010,
+        "calls": [
+          {
+            "count": 1,
+            "name": "bash"
+          }
+        ],
+        "done_at": 1011,
+        "mid": "msg_00000010",
+        "ordinal": 11,
+        "role": "assistant",
+        "text_bytes": 400,
+        "thoughts": 1,
+        "type": "message"
+      },
+      {
+        "at": 1011,
+        "calls": [
+          {
+            "count": 1,
+            "name": "bash"
+          }
+        ],
+        "done_at": 1012,
+        "mid": "msg_00000011",
+        "ordinal": 12,
+        "role": "assistant",
+        "text_bytes": 400,
+        "thoughts": 1,
+        "type": "message"
+      },
+      {
+        "at": 1012,
+        "mid": "msg_00000012",
+        "ordinal": 13,
+        "role": "user",
+        "text_bytes": 300,
+        "type": "message"
+      },
+      {
+        "at": 1013,
+        "calls": [
+          {
+            "count": 1,
+            "name": "bash"
+          }
+        ],
+        "done_at": 1014,
+        "mid": "msg_00000013",
+        "ordinal": 14,
+        "role": "assistant",
+        "text_bytes": 400,
+        "thoughts": 1,
+        "type": "message"
+      },
+      {
+        "at": 1014,
+        "calls": [
+          {
+            "count": 1,
+            "name": "bash"
+          }
+        ],
+        "done_at": 1015,
+        "mid": "msg_00000014",
+        "ordinal": 15,
+        "role": "assistant",
+        "text_bytes": 400,
+        "thoughts": 1,
+        "type": "message"
+      },
+      {
+        "at": 1015,
+        "mid": "msg_00000015",
+        "ordinal": 16,
+        "role": "user",
+        "text_bytes": 300,
+        "type": "message"
+      },
+      {
+        "at": 1016,
+        "calls": [
+          {
+            "count": 1,
+            "name": "bash"
+          }
+        ],
+        "done_at": 1017,
+        "mid": "msg_00000016",
+        "ordinal": 17,
+        "role": "assistant",
+        "text_bytes": 400,
+        "thoughts": 1,
+        "type": "message"
+      },
+      {
+        "at": 1017,
+        "calls": [
+          {
+            "count": 1,
+            "name": "bash"
+          }
+        ],
+        "done_at": 1018,
+        "mid": "msg_00000017",
+        "ordinal": 18,
+        "role": "assistant",
+        "text_bytes": 400,
+        "thoughts": 1,
+        "type": "message"
+      },
+      {
+        "at": 1018,
+        "mid": "msg_00000018",
+        "ordinal": 19,
+        "role": "user",
+        "text_bytes": 300,
+        "type": "message"
+      },
+      {
+        "at": 1019,
+        "calls": [
+          {
+            "count": 1,
+            "name": "bash"
+          }
+        ],
+        "done_at": 1020,
+        "mid": "msg_00000019",
+        "ordinal": 20,
+        "role": "assistant",
+        "text_bytes": 400,
+        "thoughts": 1,
+        "type": "message"
+      },
+      {
+        "at": 1020,
+        "calls": [
+          {
+            "count": 1,
+            "name": "bash"
+          }
+        ],
+        "done_at": 1021,
+        "mid": "msg_00000020",
+        "ordinal": 21,
+        "role": "assistant",
+        "text_bytes": 400,
+        "thoughts": 1,
+        "type": "message"
+      },
+      {
+        "at": 1021,
+        "mid": "msg_00000021",
+        "ordinal": 22,
+        "role": "user",
+        "text_bytes": 300,
+        "type": "message"
+      },
+      {
+        "at": 1022,
+        "calls": [
+          {
+            "count": 1,
+            "name": "bash"
+          }
+        ],
+        "done_at": 1023,
+        "mid": "msg_00000022",
+        "ordinal": 23,
+        "role": "assistant",
+        "text_bytes": 400,
+        "thoughts": 1,
+        "type": "message"
+      },
+      {
+        "at": 1023,
+        "calls": [
+          {
+            "count": 1,
+            "name": "bash"
+          }
+        ],
+        "done_at": 1024,
+        "mid": "msg_00000023",
+        "ordinal": 24,
+        "role": "assistant",
+        "text_bytes": 400,
+        "thoughts": 1,
+        "type": "message"
+      }
+    ],
+    "history_version": 2,
+    "incarnation": "inc_53c9a6d873224befa9670751dd65344d",
+    "newer": false,
+    "older": false
+  },
+  "request": {
+    "from_ordinal": 1,
+    "limit": 200
+  }
+}

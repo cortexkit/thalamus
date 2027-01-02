@@ -1,0 +1,75 @@
+[
+ {
+  "name": "a-new-processes-answer-hides-the-stop",
+  "file": "crates/thalamus-harness-module/src/claude_code/journal.rs",
+  "from": "self.stops.host_answered(&self.user_stretch);",
+  "to": "",
+  "tests": "stopped",
+  "pkgs": [
+   "thalamus-harness-module"
+  ]
+ },
+ {
+  "name": "an-older-versions-stop-changes-sent-requests",
+  "file": "crates/thalamus-harness-module/src/claude_code/journal/stopped.rs",
+  "from": "self.left_out.contains(&also_in_a_new_process(&row.uuid))",
+  "to": "self.left_out.contains(&row.uuid)",
+  "tests": "stopped",
+  "pkgs": [
+   "thalamus-harness-module"
+  ]
+ },
+ {
+  "name": "the-stop-is-looked-for-in-the-newest-message-only",
+  "file": "crates/thalamus-harness-module/src/claude_code/journal/stopped.rs",
+  "from": "if self.stops_in(&self.user_stretch).is_none() {",
+  "to": "if false && self.stops_in(&self.user_stretch).is_none() {",
+  "tests": "stopped",
+  "pkgs": [
+   "thalamus-harness-module"
+  ]
+ },
+ {
+  "name": "a-page-takes-every-payload-for-media",
+  "file": "crates/thalamus-harness-runner/src/runner/store/media.rs",
+  "from": "Ok(Some(payloads.into_iter().filter(media).collect()))",
+  "to": "let _ = media; Ok(Some(payloads))",
+  "tests": "media",
+  "pkgs": [
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ]
+ },
+ {
+  "name": "a-page-trusts-the-record-of-an-uncleaned-reply",
+  "file": "crates/thalamus-harness-runner/src/runner/store/media.rs",
+  "from": "if self.replies()?.is_cleaned() && !self.replies_resealed()? {\n            return Ok(None);",
+  "to": "if false {\n            return Ok(None);",
+  "tests": "media clean reseal",
+  "pkgs": [
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ]
+ },
+ {
+  "name": "a-pages-frame-is-measured-without-its-envelope",
+  "file": "crates/thalamus-harness-runner/src/runner.rs",
+  "from": "(REPLY_OPENS.len() + text.len() + REPLY_ENDS.len()) as u64 + read::FRAME_HEADER",
+  "to": "text.len() as u64",
+  "tests": "frame page too_large",
+  "pkgs": [
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ]
+ },
+ {
+  "name": "the-stream-never-hears-that-a-turn-ended",
+  "file": "crates/thalamus-harness-module/src/opencode2/driver.rs",
+  "from": "if handed_over && activity == Activity::Idle {",
+  "to": "if handed_over && activity == Activity::Idle && !removed && removed {",
+  "tests": "opencode2",
+  "pkgs": [
+   "thalamus-harness-module"
+  ]
+ }
+]

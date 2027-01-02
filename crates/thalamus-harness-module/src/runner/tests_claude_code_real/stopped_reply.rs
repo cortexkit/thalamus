@@ -41,7 +41,20 @@ fn said(body: &Value) -> Vec<String> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs the pinned Claude Code in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_leaves_a_stopped_answer_out_of_the_chat() {
-    let mut rig = Rig::start("real-claude-code-stopped-reply").await;
+    stop_at_each_point("real-claude-code-stopped-reply", false).await;
+}
+
+/// The person comes back later: the chat's program has ended meanwhile. The new one begins by
+/// writing an answer of its own behind the stop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the pinned Claude Code in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_leaves_a_stopped_answer_out_when_its_program_has_ended() {
+    stop_at_each_point("real-claude-code-stopped-then-ended", true).await;
+}
+
+/// Stop an answer at each of [`POINTS`] and go on with the chat, `later` in a new program.
+async fn stop_at_each_point(name: &str, later: bool) {
+    let mut rig = Rig::start(name).await;
     let mut routed = rig.route_through_gateway().await;
     let mut failures = Vec::new();
     for (point, after, kept) in POINTS {
@@ -115,7 +128,7 @@ async fn real_claude_code_leaves_a_stopped_answer_out_of_the_chat() {
         }
         // The second time in a chat of a new process, with the file read from its start.
         for (n, prompt) in [(3, "third question"), (4, "fourth question")] {
-            if n == 4 && point == "text" {
+            if (n == 3 && later) || (n == 4 && point == "text") {
                 rig.restart().await;
                 routed = rig.route_through_gateway().await;
             }
@@ -152,6 +165,9 @@ async fn real_claude_code_leaves_a_stopped_answer_out_of_the_chat() {
                     "user: tool_result",
                 ]);
             }
+            if later {
+                expected.push("assistant: No response requested.");
+            }
             expected.push("user: third question");
             if n == 4 {
                 expected.extend(["assistant: thinking|Answer 3.", "user: fourth question"]);
@@ -176,9 +192,9 @@ async fn real_claude_code_leaves_a_stopped_answer_out_of_the_chat() {
             failures.push(format!("{point}: the chat reads {read}"));
         }
         let messages = read["messages"].as_array().map_or(0, Vec::len);
-        // The seven that were said, Claude Code's own note of the effort, and an answer that
-        // stayed with its call's result.
-        if messages != if kept { 10 } else { 8 } {
+        // The seven that were said, Claude Code's own note of the effort, an answer that stayed
+        // with its call's result, and the answer a new program wrote.
+        if messages != if kept { 10 } else { 8 } + usize::from(later) {
             failures.push(format!(
                 "{point}: the chat holds {messages} messages: {read}"
             ));
