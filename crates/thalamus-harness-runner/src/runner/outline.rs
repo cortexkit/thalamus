@@ -36,6 +36,8 @@ const TOGETHER: u64 = if cfg!(test) { 7 } else { 100 };
 /// How many of these blocks are read side by side, once the first one didn't hold enough. Only
 /// sealed ones are: what takes the time there is decoding rows, which every processor can do.
 const SIDE_BY_SIDE: usize = 8;
+/// An outline that takes this long is logged: a reader waits for it before it can show a page.
+const SLOW: std::time::Duration = std::time::Duration::from_millis(50);
 /// How many messages after a reply are looked at for the results of its calls.
 const RESULTS_WITHIN: u64 = 200;
 
@@ -184,6 +186,7 @@ impl Runner {
         let fits = |message: &Message| request.select.as_ref().is_none_or(|one| one.fits(message));
         let limit = request.limit.unwrap_or(outline::DEFAULT_LIMIT) as usize;
         let settled = self.settled_before(chat)?;
+        let started = std::time::Instant::now();
         let (mut facts, mut listed, mut read, mut asked) = (Vec::new(), 0, 0, 0);
         while !left.is_empty() && listed < limit && facts.len() < LOOK_THROUGH {
             let next = if backward {
@@ -230,6 +233,12 @@ impl Runner {
                 .filter(|fact| matches!(fact, Fact::Message(message) if fits(message)))
                 .count();
             facts.extend(found);
+        }
+        let took = started.elapsed();
+        if took >= SLOW {
+            tracing::info!(target: "runner", session = %chat.reference, messages = facts.len(),
+                listed, read, from_harness = asked, elapsed_ms = took.as_millis() as u64,
+                "the outline of a chat was slow to build");
         }
         let bounds = (chat.first < chat.end).then(|| Covered::new(chat.first, chat.end - 1));
         let version = (chat.session.history_version, chat.session.incarnation());

@@ -124,6 +124,11 @@ async fn real_claude_code_marks_interrupt_parts_and_rewrites_history_in_place_du
 ) {
     let mut rig = Rig::start("real-claude-code-host-parts").await;
     let binding = rig.binding("cc-host-parts");
+    // A chat that keeps Claude Code's sentence about a stop, as older versions did.
+    crate::runner::KEEPS_STOPPED_REPLIES
+        .lock()
+        .unwrap()
+        .insert(binding.session_ref().unwrap());
     let first = rig.turn(&binding, json!({"prompt":"[[script:plain]] before the stop", "send_id":"cc-before", "model":model(), "plan":plan()})).await;
     assert_eq!(first["state"], "completed", "{first}");
     let run = rig

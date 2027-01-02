@@ -34,6 +34,7 @@ use crate::agent_data::parts::hold::Turn;
 use crate::runner::store::closed_parts::ClosedPart;
 use crate::runner::{Refusal, Runner};
 use cortexkit_role_llm_runner::errors::sealed_part_reasons as reasons;
+use cortexkit_role_llm_runner::sealed::SealBlocked;
 
 /// How many messages one sealed step holds. The files name every message again with each
 /// step, and closing a step reads it whole.
@@ -90,6 +91,17 @@ pub struct Progress {
     pub refused: usize,
 }
 
+/// Why the job gave up on a chat.
+#[derive(Clone)]
+struct GivenUp {
+    /// A contract reason.
+    reason: &'static str,
+    /// The message that can't be sealed, where it is one.
+    message: Option<u64>,
+    /// For the log: it can hold what a library said about the chat's content.
+    why: String,
+}
+
 #[derive(Default)]
 struct Queue {
     seen: HashSet<String>,
@@ -102,9 +114,8 @@ struct Queue {
     worker: bool,
     /// The key couldn't be read at the last try. Logged when it changes, not at each try.
     locked: bool,
-    /// Why a chat can't be sealed, as a contract reason and in words. Asked for again only
-    /// after a restart.
-    refused: HashMap<String, (&'static str, String)>,
+    /// The chats that can't be sealed. Each is tried again only after a restart.
+    refused: HashMap<String, GivenUp>,
     /// How many tries in a row failed for a reason that can pass.
     failed: HashMap<String, u32>,
     /// Chats whose part broke and was started again since the start, so that a chat whose files
@@ -220,14 +231,14 @@ impl Seals {
         self.queue()
             .refused
             .get(reference)
-            .map(|(_, why)| why.clone())
+            .map(|given_up| given_up.why.clone())
     }
 
     /// Why a change of harness shouldn't wait for the job any longer, as a contract reason.
     fn unable(&self, reference: &str) -> Option<&'static str> {
         let queue = self.queue();
-        if let Some((reason, _)) = queue.refused.get(reference) {
-            return Some(reason);
+        if let Some(given_up) = queue.refused.get(reference) {
+            return Some(given_up.reason);
         }
         if queue.locked {
             return Some(reasons::KEY_UNAVAILABLE);
@@ -277,8 +288,8 @@ enum Stop {
     Undone(String),
     /// The files don't hold what the harness holds, or can't be read.
     Broken(String),
-    /// A message that can't be sealed.
-    Never(String),
+    /// The chat can't be sealed, because of this message where it is one.
+    Never(Option<u64>, String),
 }
 
 /// What became of a try to start a chat's part again.
@@ -298,10 +309,8 @@ impl From<Refusal> for Stop {
             // The harness's own copy of a message can't be read or placed.
             "closed_message_unavailable" => {
                 let detail = refusal.detail.unwrap_or_default();
-                Self::Never(format!(
-                    "message {}: {}",
-                    detail["ordinal"], refusal.message
-                ))
+                let why = format!("message {}: {}", detail["ordinal"], refusal.message);
+                Self::Never(detail["ordinal"].as_u64(), why)
             }
             _ => Self::Later(refusal.message),
         }
@@ -314,7 +323,9 @@ impl From<ArchiveError> for Stop {
             ArchiveError::KeyUnavailable => Self::Locked,
             ArchiveError::Fenced | ArchiveError::Io(_) => Self::Later(error.to_string()),
             ArchiveError::Unreadable(_) | ArchiveError::Part(_) => Self::Broken(error.to_string()),
-            ArchiveError::Unsupported { .. } => Self::Never(error.to_string()),
+            ArchiveError::Unsupported { ordinal, .. } => {
+                Self::Never(Some(ordinal), error.to_string())
+            }
         }
     }
 }
@@ -552,13 +563,13 @@ impl Runner {
                             return None;
                         }
                         Restart::Refused => {
-                            self.stop_sealing(reference, reasons::DAMAGED, why);
+                            self.stop_sealing(reference, reasons::DAMAGED, None, why);
                             return None;
                         }
                     }
                 }
-                Stop::Never(why) => {
-                    self.stop_sealing(reference, reasons::UNSUPPORTED, why);
+                Stop::Never(message, why) => {
+                    self.stop_sealing(reference, reasons::UNSUPPORTED, message, why);
                     return None;
                 }
             }
@@ -578,13 +589,54 @@ impl Runner {
         });
     }
 
-    fn stop_sealing(&self, reference: &str, reason: &'static str, why: String) {
+    fn stop_sealing(
+        &self,
+        reference: &str,
+        reason: &'static str,
+        message: Option<u64>,
+        why: String,
+    ) {
         tracing::warn!(target: "closed", session = reference, %why,
             "a chat's closed messages can't be sealed; the chat goes on without");
+        let given_up = GivenUp {
+            reason,
+            message,
+            why,
+        };
         self.seals
             .queue()
             .refused
-            .insert(reference.to_owned(), (reason, why));
+            .insert(reference.to_owned(), given_up);
+    }
+
+    /// What `session.head` says when a change of harness would be refused now because the chat
+    /// can't be sealed, and time alone doesn't change that (llm-runner `sealed_history.blocked`).
+    /// `None` promises nothing: nobody may have looked yet.
+    pub(in crate::runner) async fn seal_blocked(&self, reference: &str) -> Option<SealBlocked> {
+        let given_up = self.seals.queue().refused.get(reference).cloned();
+        let damaged = || {
+            let closed = self.store.read(reference, |tx| tx.closed_session());
+            matches!(closed, Ok(Some(closed)) if closed.part.damaged.is_some())
+        };
+        // Any other chat would have to be looked through to tell.
+        if given_up.is_none() && !damaged() {
+            return None;
+        }
+        let (reason, message) = match self.sealed_now(reference).await.ok()? {
+            // The chat can have changed since, so that what is sealed is enough.
+            ForMove::Behind { .. } => {
+                let given_up = given_up?;
+                (given_up.reason, given_up.message)
+            }
+            ForMove::Unable(reason) => (reason, None),
+            ForMove::Sealed(_) | ForMove::Nothing | ForMove::LowSpace { .. } => return None,
+        };
+        let about = match message {
+            Some(message) => format!("message {message} can't be sealed"),
+            None => "the chat's sealed messages can't be used".to_owned(),
+        };
+        let message = format!("{about}; the log of Third-Party Harnesses says why");
+        Some(SealBlocked::new(reason).with_message(message))
     }
 
     /// Delete the chat's part and forget it, so that the next try starts at the first message.
@@ -927,6 +979,7 @@ impl Runner {
                 return Ok(Some(at));
             }
             return Err(Stop::Never(
+                Some(at),
                 "the end of an unknown stretch splits a tool call".into(),
             ));
         }
@@ -940,6 +993,7 @@ impl Runner {
                 Some(true) => start -= 1,
                 Some(false) if history.unknown.is_some_and(|unknown| unknown.holds(start)) => {
                     return Err(Stop::Never(
+                        Some(start),
                         "the cut leaves an unknown stretch in use".into(),
                     ));
                 }
@@ -994,7 +1048,8 @@ impl Runner {
             .store
             .read(reference, |tx| tx.border())
             .map_err(|error| {
-                Stop::Never(format!("the chat's recorded border can't be read: {error}"))
+                let why = format!("the chat's recorded border can't be read: {error}");
+                Stop::Never(None, why)
             })?;
         let (first, tag_before) =
             border.map_or((1, 0), |border| (border.ordinal + 1, border.tag_checkpoint));
