@@ -238,10 +238,17 @@ impl Runner {
         // ops keep their own rules.
         let mut method = method;
         if let Some(readers) = &session.readers {
-            // These two are admitted exactly as a read of the session is (llm-runner
-            // `attachments` and `session_outline`), and `app_readers::admit` knows neither.
+            // A carrier on the session's scope may ask for output references, too. So whoever
+            // isn't among the readers goes on to the rules below.
+            let of_references = matches!(
+                method,
+                ops::SESSION_OUTPUT_REFS | ops::SESSION_OUTPUT_REF_READ
+            );
+            // These are admitted exactly as a read of the session is (llm-runner `attachments`,
+            // `session_outline` and `output_refs`).
             let read = match method {
                 ops::SESSION_MEDIA_READ | ops::SESSION_OUTLINE => ops::SESSION_READ,
+                _ if of_references => ops::SESSION_READ,
                 method => method,
             };
             let of_run = RUN_READ_OPS.contains(&method);
@@ -273,16 +280,14 @@ impl Runner {
                     facts,
                 )
                 .map_err(Refusal::invalid)?;
-                if !admitted {
+                if !admitted && !of_references {
                     tracing::info!(target: "runner", method, caller = %module,
                         "session read refused: caller is not among the plan's readers");
                     return Err(Refusal::not_owner(None));
                 }
-                if facts.opened_run
-                    || !provider.is_some_and(|provider| {
-                        crate::module_identity::same_module(provider, module)
-                    })
-                {
+                let of_provider = provider
+                    .is_some_and(|provider| crate::module_identity::same_module(provider, module));
+                if admitted && (facts.opened_run || !of_provider) {
                     return window();
                 }
                 if of_run {

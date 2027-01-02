@@ -2260,7 +2260,7 @@ async fn an_ordered_start_checks_its_decision_before_delivery() {
         .await
         .unwrap();
     assert_eq!(control["state"], "not_delivered", "control: {control}");
-    assert_eq!(control["reason"], "routing_refused", "control: {control}");
+    assert_eq!(control["reason"], "start_refused", "control: {control}");
     assert_eq!(calls(), 1);
     let mut ordered = common;
     ordered["send_id"] = json!("ordered");

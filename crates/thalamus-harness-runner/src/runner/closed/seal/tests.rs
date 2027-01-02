@@ -41,7 +41,12 @@ impl Sealed {
 
     /// A chat of Pi with these `messages`.
     pub async fn of(messages: Vec<serde_json::Value>) -> Self {
-        let mut rig = Rig::new(Shape::Pi, messages).await;
+        Self::on(Shape::Pi, messages).await
+    }
+
+    /// A chat of the program that `shape` plays with these `messages`.
+    pub async fn on(shape: Shape, messages: Vec<serde_json::Value>) -> Self {
+        let mut rig = Rig::new(shape, messages).await;
         rig.index();
         rig.rewrite(|session| {
             session.owner.principal = subc_protocol::Principal::Reserved {
