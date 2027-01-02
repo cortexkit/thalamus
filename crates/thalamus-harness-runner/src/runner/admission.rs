@@ -2,7 +2,7 @@
 //! senders and readers, the session's compaction provider, and this module's own app
 //! reader.
 use super::*;
-use cortexkit_role_llm_runner::app_readers::ReadAdmission;
+use cortexkit_role_llm_runner::app_readers::{self, ReadAdmission};
 
 /// The `role_versions` entry every provider's read route must declare for this role.
 pub const RUNNER_ROLE: &str = "llm-runner";
@@ -19,18 +19,6 @@ const PROVIDER_OPS: &[&str] = &[
     ops::SESSION_OUTLINE,
     ops::SESSION_MEDIA_READ,
     ops::SESSION_HEAD,
-];
-
-/// The session reads a plan's `readers` list governs (llm-runner `app_readers`);
-/// `role.describe` is admitted before any session check.
-const APP_READ_OPS: &[&str] = &[
-    ops::SESSION_HEAD,
-    ops::SESSION_READ,
-    ops::SESSION_PLAN_VIEW,
-    ops::SESSION_HISTORY,
-    ops::SESSION_OUTLINE,
-    ops::RUN_STATUS,
-    ops::SESSION_SUBSCRIBE,
 ];
 
 /// The answers about one run. A run id is no secret, since every run event carries it, and
@@ -231,21 +219,21 @@ impl Runner {
                 Err(Refusal::not_owner(Some(&session.owner)))
             };
         }
-        // A plan naming readers decides its six session reads and the answers about a run
+        // A plan naming readers decides the reads of its session and the answers about a run
         // (llm-runner `app_readers`): only the listed modules besides the owner, admitted
         // above, and the compaction provider, whose own check below still applies.
         // Thalamus's own app reader is one more module here, read only when listed. Other
         // ops keep their own rules.
         let mut method = method;
         if let Some(readers) = &session.readers {
-            // These two are admitted exactly as a read of the session is (llm-runner
-            // `attachments` and `session_outline`), and `app_readers::admit` knows neither.
-            let read = match method {
-                ops::SESSION_MEDIA_READ | ops::SESSION_OUTLINE => ops::SESSION_READ,
-                method => method,
-            };
+            // A carrier on the session's scope may ask for output references, too. So whoever
+            // isn't among the readers goes on to the rules below.
+            let of_references = matches!(
+                method,
+                ops::SESSION_OUTPUT_REFS | ops::SESSION_OUTPUT_REF_READ
+            );
             let of_run = RUN_READ_OPS.contains(&method);
-            if APP_READ_OPS.contains(&read) || of_run {
+            if app_readers::SESSION_READS.contains(&method) || of_run {
                 let provider = session.provider.as_deref();
                 let mut plan = json!({"readers": readers,
                     "compaction_item": provider.map(|provider| json!({"provider": provider}))});
@@ -264,25 +252,23 @@ impl Runner {
                     }
                 }
                 // The owner was admitted above, so no caller is the owner here.
-                let admitted = cortexkit_role_llm_runner::app_readers::admit(
+                let admitted = app_readers::admit(
                     plan.as_object().expect("plan is an object"),
                     None,
                     caller,
                     "",
-                    read,
+                    method,
                     facts,
                 )
                 .map_err(Refusal::invalid)?;
-                if !admitted {
+                if !admitted && !of_references {
                     tracing::info!(target: "runner", method, caller = %module,
                         "session read refused: caller is not among the plan's readers");
                     return Err(Refusal::not_owner(None));
                 }
-                if facts.opened_run
-                    || !provider.is_some_and(|provider| {
-                        crate::module_identity::same_module(provider, module)
-                    })
-                {
+                let of_provider = provider
+                    .is_some_and(|provider| crate::module_identity::same_module(provider, module));
+                if admitted && (facts.opened_run || !of_provider) {
                     return window();
                 }
                 if of_run {

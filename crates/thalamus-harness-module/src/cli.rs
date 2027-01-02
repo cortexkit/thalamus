@@ -1041,6 +1041,7 @@ mod tests {
                     ("thalamus_budget_release_unused", 1_u32),
                     ("thalamus_own_signs", 1_u32),
                     ("thalamus_call_recovery", 1_u32),
+                    ("thalamus_late_calls", 1_u32),
                     ("thalamus_idle_checks", 1_u32),
                     ("thalamus_closed_parts", 1_u32),
                     ("thalamus_client_messages", 1_u32),
