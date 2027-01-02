@@ -166,6 +166,7 @@ fn install_triggers(conn: &Connection) -> rusqlite::Result<()> {
               'harness_runner_agent_stream','harness_runner_agent_stream_id',
               'harness_runner_move_stream','harness_runner_move_stream_id',
               'harness_runner_journal_position','harness_runner_bring_back',
+              'harness_runner_fetched',
               'harness_runner_stream_version','harness_event_body',
               'harness_runner_payer_report','harness_runner_payer_awaiting',
               'harness_runner_payer_pending_run')",

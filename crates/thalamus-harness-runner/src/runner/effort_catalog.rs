@@ -444,6 +444,12 @@ fn catalog_provider<'a>(provider: &'a str, model: &str) -> &'a str {
     }
 }
 
+/// The provider and model that the session's latest request named.
+fn last_route(session: &SessionRecord) -> Option<(&str, &str)> {
+    let mark = session.change.last_request.as_ref()?;
+    mark.route.as_deref()?.split_once('/')
+}
+
 fn serving_route<'a>(
     session: &'a SessionRecord,
     run: Option<&'a RunRecord>,
@@ -968,13 +974,7 @@ impl Runner {
         if session.harness == super::host::PI {
             // Pi reports its new run's route before the runner necessarily
             // observes the previous run's end.
-            if let Some((provider, model)) = session
-                .change
-                .last_request
-                .as_ref()
-                .and_then(|mark| mark.route.as_deref())
-                .and_then(|route| route.split_once('/'))
-            {
+            if let Some((provider, model)) = last_route(session) {
                 return session.serving_facts_for(&self.served_provider(provider), model);
             }
         } else if let Some(run_id) = run_id {
@@ -994,6 +994,25 @@ impl Runner {
         fallback.and_then(|(provider, model)| {
             session.serving_facts_for(&self.served_provider(provider), model)
         })
+    }
+
+    /// The facts of the model that the session's latest request went to, whichever run it was
+    /// of. They need no read of the store beside `session`.
+    pub(super) fn latest_serving_facts<'a>(
+        &self,
+        reference: &str,
+        session: &'a SessionRecord,
+    ) -> Option<&'a ServingFacts> {
+        if session.harness == super::host::PI {
+            let (provider, model) = last_route(session)?;
+            return session.serving_facts_for(&self.served_provider(provider), model);
+        }
+        let starts = self.media_starts.0.lock().unwrap();
+        let state = starts.get(reference)?;
+        let (_, provider, model) = state.actual.as_ref()?;
+        (state.lineage == session.lineage)
+            .then(|| session.serving_facts_for(provider, model))
+            .flatten()
     }
 
     /// Whether the run `session_ref`'s next request belongs to froze

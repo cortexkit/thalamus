@@ -439,9 +439,18 @@ async fn a_chat_that_comes_back_on_its_own_computer_keeps_every_row() {
     let mut before = rig.records("pattern");
     assert!(before.remove("harness_runner_bring_back").is_some());
     assert!(before.contains_key("harness_runner_session"));
+    rig.f
+        .runner
+        .set_harness_move_root(rig.f._dir.path().to_path_buf());
+    let fetched_at = rig.f.runner.now() as i64;
     assert_eq!(rig.work(&rig.worker()).await, None);
     assert!(rig.whole("pattern"));
-    assert_eq!(rig.records("pattern"), before);
+    let mut after = rig.records("pattern");
+    assert_eq!(after.remove("harness_runner_fetched"), Some(vec![format!(
+        "[Text({:?}), Text(\"pi\"), Text(\"pattern.jsonl\"), Text(\"native-pattern\"), Integer({fetched_at})]",
+        reference("pattern"),
+    )]));
+    assert_eq!(after, before);
 }
 
 /// A line of a Pi session file.

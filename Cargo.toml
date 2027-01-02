@@ -78,7 +78,7 @@ subc-client-rs = "=0.52.49"
 subc-config = "=0.2.21"
 subc-jsonc = "=0.1.9"
 subc-os = "=0.1.105"
-cortexkit-role-tool-provider = "=0.15.50"
+cortexkit-role-tool-provider = "=0.15.51"
 # The documents and answers of `restore`, shared with `ck` and the backup service.
 cortexkit-restore = "=0.1.9"
 cortexkit-role-step-transform-provider = "=0.6.4"
