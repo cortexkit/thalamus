@@ -5,8 +5,8 @@ use serde_json::json;
 use super::*;
 use crate::runner::stand_in::{fixture, owner, Fixture};
 
-/// A chat with a taken message, whose next two messages OpenCode has stored: one more message and
-/// its reply. OpenCode's server is at `address`.
+/// A chat whose first message the runner holds, and whose next two only OpenCode has stored: one
+/// more message and its reply. OpenCode's server is at `address`.
 async fn chat_with_new_messages(
     fixture: &Fixture,
     address: std::net::SocketAddr,
