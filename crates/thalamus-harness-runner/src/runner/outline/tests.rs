@@ -33,17 +33,8 @@ async fn chat() -> (Sealed, u64) {
     (chat, sealed)
 }
 
-fn owner(chat: &Sealed) -> Binding {
-    let mut owner = chat.rig.provider.clone();
-    owner.role_versions = None;
-    owner.principal = Some(subc_protocol::Principal::Reserved {
-        module_id: "prefrontal".into(),
-    });
-    owner
-}
-
 async fn ask(chat: &Sealed, params: Value) -> Result<OutlinePage, Refusal> {
-    let page = chat.rig.runner.outline(&owner(chat), &params).await?;
+    let page = chat.rig.runner.outline(&chat.owner(), &params).await?;
     let page: OutlinePage = serde_json::from_str(&page).unwrap();
     let request: OutlineRequest = serde_json::from_value(params).unwrap();
     page.check(&request).unwrap();
@@ -52,7 +43,7 @@ async fn ask(chat: &Sealed, params: Value) -> Result<OutlinePage, Refusal> {
 
 /// Every message as a reader finds it out from the rows: `session.history` and `session.read`.
 async fn from_rows(chat: &Sealed) -> Vec<Message> {
-    let (runner, owner) = (&chat.rig.runner, owner(chat));
+    let (runner, owner) = (&chat.rig.runner, chat.owner());
     let (mut shown, mut raw) = (Vec::new(), Vec::new());
     let mut next = Some(1);
     while let Some(at) = next {
@@ -326,7 +317,7 @@ async fn the_published_samples_are_what_an_outline_answers() {
         let mut chat = Sealed::on(shape, rows).await;
         chat.cut(kept).await;
         chat.seal().await;
-        let (runner, owner) = (&chat.rig.runner, owner(&chat));
+        let (runner, owner) = (&chat.rig.runner, chat.owner());
         let mut add = |name: &str, request: &Value, reply: &str| {
             let reply: Value = serde_json::from_str(reply).unwrap();
             let both = json!({"request": request, "reply": reply});

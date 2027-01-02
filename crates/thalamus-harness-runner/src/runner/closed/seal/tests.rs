@@ -85,6 +85,16 @@ impl Sealed {
         border
     }
 
+    /// The route of the coordinator that owns the chat.
+    pub fn owner(&self) -> crate::runner::Binding {
+        let mut owner = self.rig.provider.clone();
+        owner.role_versions = None;
+        owner.principal = Some(subc_protocol::Principal::Reserved {
+            module_id: "prefrontal".into(),
+        });
+        owner
+    }
+
     pub async fn seal(&self) {
         self.rig.runner.queue_sealing(&self.rig.key, true);
         self.wait_for_sealing().await;
@@ -636,6 +646,59 @@ async fn a_harness_that_cannot_be_read_now_is_asked_again() {
     chat.holds(cut).await;
 }
 
+/// Whoever offers a change of harness can say beforehand that this chat can't make one. Only
+/// what time alone doesn't change is said, and then the change is refused for the same reason.
+#[tokio::test]
+async fn the_chats_head_says_that_it_cannot_be_sealed() {
+    let (mut chat, _) = unsealed().await;
+    let key = chat.rig.key.clone();
+    let blocked = async |chat: &Sealed| {
+        let head = chat.rig.runner.head(&chat.owner(), &json!({})).await;
+        let head = head.unwrap();
+        let blocked = head.get("seal_blocked").cloned();
+        if let Some(blocked) = &blocked {
+            let name = format!(
+                "head-seal-blocked-{}.json",
+                blocked["reason"].as_str().unwrap()
+            );
+            crate::runner::tests::record_host_parity_sample(&name, &head);
+        }
+        let refused = match chat.rig.runner.sealed_for_move(&key).await.unwrap() {
+            ForMove::Unable(reason) if reason != reasons::KEY_UNAVAILABLE => json!(reason),
+            _ => json!(null),
+        };
+        let said = blocked
+            .as_ref()
+            .map_or(json!(null), |it| it["reason"].clone());
+        assert_eq!(said, refused);
+        blocked
+    };
+    // The vault gives no key now, but may in a minute.
+    chat.vault.0.store(true, Ordering::SeqCst);
+    assert_eq!(blocked(&chat).await, None);
+
+    let why = "a call's result is \"words of the chat\"".to_owned();
+    let runner = &chat.rig.runner;
+    runner.stop_sealing(&key, reasons::UNSUPPORTED, Some(7), why);
+    let said = json!({"reason": "unsupported",
+        "message": "message 7 can't be sealed; the log of Third-Party Harnesses says why"});
+    assert_eq!(blocked(&chat).await, Some(said));
+
+    // The next version may be able to, so each start looks again.
+    chat.vault.0.store(false, Ordering::SeqCst);
+    chat.restart();
+    chat.seal().await;
+    assert_eq!(blocked(&chat).await, None);
+
+    let part = chat.part().part;
+    let marked = (chat.rig.runner.store).write(&key, |tx| {
+        tx.damage_closed_part(&part, "a file is cut short", 1)
+    });
+    marked.unwrap();
+    let said = blocked(&chat).await.unwrap();
+    assert_eq!(said["reason"], "damaged");
+}
+
 fn files_below(folder: &std::path::Path) -> usize {
     let entries = std::fs::read_dir(folder).unwrap();
     entries
@@ -838,7 +901,7 @@ async fn a_write_that_is_full_ends_at_a_whole_turn() {
         .read_to(&hold, &history, (at, border), limit, None)
         .await;
     assert!(
-        matches!(&refused, Err(Stop::Never(why)) if why.contains("byte limit")),
+        matches!(&refused, Err(Stop::Never(_, why)) if why.contains("byte limit")),
         "{:?}",
         refused.map(|(messages, _)| messages.len())
     );
@@ -1028,7 +1091,7 @@ async fn a_border_that_cannot_be_read_starts_no_part_at_message_1() {
         .unwrap();
     let refused = runner.closed_part(key);
     assert!(
-        matches!(&refused, Err(Stop::Never(why)) if why.contains("border")),
+        matches!(&refused, Err(Stop::Never(_, why)) if why.contains("border")),
         "{refused:?}"
     );
     let part = runner.store.read(key, |tx| tx.closed_session()).unwrap();
