@@ -50,6 +50,7 @@ mod attachments;
 mod catalog_compat;
 mod drain;
 pub mod driver;
+mod ended_turns;
 pub mod endpoint;
 mod fetch_budget;
 mod learned_models;
@@ -1028,7 +1029,7 @@ pub struct Opencode2Host {
     /// `idle` row that ends the turn, which the runner never stores, so the host reports it
     /// as how the run's turn ended ([`Host::turn_ending`]). Kept by the driver from the rows
     /// its passes read ([`driver::turn_ends`]); memory only, the newest few per session.
-    ended_turns: Mutex<HashMap<String, Vec<EndedTurn>>>,
+    ended_turns: Mutex<HashMap<String, Vec<ended_turns::EndedTurn>>>,
     /// Per session, the ids of the compaction markers the runner asked OpenCode for, newest
     /// last. OpenCode runs such a marker only once the turn is over, in the same drain, so
     /// when the module refuses it (its view was dropped meanwhile) the drain fails after
@@ -1045,36 +1046,9 @@ pub struct Opencode2Host {
     unresolved: unresolved::Unresolveds,
 }
 
-/// The most ended turns [`Opencode2Host::ended_turns`] keeps per session. Only the turn
-/// of a run still active is ever asked about, which is one of the newest.
-const ENDED_TURNS_KEPT: usize = 8;
-
 /// The most marker ids [`Opencode2Host::asked_markers`] keeps per session. The runner
 /// asks for one marker at a time, so only the newest ever runs.
 const ASKED_MARKERS_KEPT: usize = 8;
-
-/// A turn OpenCode failed or interrupted itself ([`Opencode2Host::ended_turns`]).
-struct EndedTurn {
-    /// The ids that may name the turn as the runner reads a run's newest prompt: the row
-    /// that opened the turn, and the model or folder switch rows written during it, which
-    /// the runner stores in the user role.
-    prompts: Vec<String>,
-    /// How the turn's `idle` row says it ended.
-    ended: driver::IdleEnding,
-    /// Whether the runner has the messages that were read with that row.
-    stored: bool,
-}
-
-/// The newest turn among `kept` of `session` that the prompt `latest_user` names.
-fn ended_turn<'a>(
-    kept: &'a HashMap<String, Vec<EndedTurn>>,
-    session: &SessionId,
-    latest_user: Option<&str>,
-) -> Option<&'a EndedTurn> {
-    let latest_user = latest_user?;
-    let mut turns = kept.get(&session.0)?.iter().rev();
-    turns.find(|turn| turn.prompts.iter().any(|id| id == latest_user))
-}
 
 /// A session head's `input` facts for a model taking the input kinds `input`, or unknown
 /// when the server listed none. Images and PDF documents are the attachment types the
@@ -2049,11 +2023,6 @@ impl Opencode2Host {
         }
     }
 
-    /// Whether the host keeps an ended turn of `native` ([`Self::ended_turns`]).
-    pub(crate) fn keeps_ended_turns(&self, native: &str) -> bool {
-        self.ended_turns.lock().unwrap().contains_key(native)
-    }
-
     /// Record that the runner asked OpenCode for a compaction marker of `native` under
     /// message id `id` ([`Self::asked_markers`]).
     pub(crate) fn marker_asked(&self, native: &str, id: &str) {
@@ -2075,42 +2044,6 @@ impl Opencode2Host {
             .unwrap()
             .get(native)
             .is_some_and(|ids| ids.iter().any(|known| known == id))
-    }
-
-    /// Take how turns of `native` ended, as a driver pass read them: for each turn, the
-    /// ids that may name it ([`EndedTurn::prompts`]) and, when its last word is a failed
-    /// or interrupted `idle` row, how that row says it ended. Such a turn is kept in place
-    /// of what was kept for any of its ids; a turn that ended otherwise, or went on after
-    /// such a row, drops it.
-    pub(crate) fn turns_ended(
-        &self,
-        native: &str,
-        ends: Vec<(Vec<String>, Option<driver::IdleEnding>)>,
-    ) {
-        let mut kept = self.ended_turns.lock().unwrap();
-        let mut turns = kept.remove(native).unwrap_or_default();
-        for (prompts, ended) in ends {
-            turns.retain(|turn| !turn.prompts.iter().any(|id| prompts.contains(id)));
-            if let Some(ended) = ended {
-                turns.push(EndedTurn {
-                    prompts,
-                    ended,
-                    stored: false,
-                });
-            }
-        }
-        let over = turns.len().saturating_sub(ENDED_TURNS_KEPT);
-        turns.drain(..over);
-        if !turns.is_empty() {
-            kept.insert(native.to_owned(), turns);
-        }
-    }
-
-    /// The runner has every message read with the ends that [`Self::turns_ended`] took.
-    pub(crate) fn turns_stored(&self, native: &str) {
-        if let Some(turns) = self.ended_turns.lock().unwrap().get_mut(native) {
-            turns.iter_mut().for_each(|turn| turn.stored = true);
-        }
     }
 
     pub fn ledger(&self) -> SharedLedger {
@@ -4183,19 +4116,11 @@ impl Host for Opencode2Host {
         latest_user: Option<&str>,
     ) -> Option<crate::runner::host::TurnEnding> {
         self.session(key).filter(|attached| attached == session)?;
-        let kept = self.ended_turns.lock().unwrap();
-        let turn = ended_turn(&kept, session, latest_user)?;
-        Some(match &turn.ended {
-            driver::IdleEnding::Failed(error) => crate::runner::host::TurnEnding::Failed(Box::new(
-                crate::runner::read::host_error(&crate::runner::read::opencode2_error(error)),
-            )),
-            driver::IdleEnding::Interrupted => crate::runner::host::TurnEnding::Interrupted,
-        })
+        self.turn_ended_as(session, latest_user)
     }
 
     fn turn_end_waits(&self, session: &SessionId, latest_user: Option<&str>) -> bool {
-        let kept = self.ended_turns.lock().unwrap();
-        ended_turn(&kept, session, latest_user).is_some_and(|turn| !turn.stored)
+        self.ended_turn_waits(session, latest_user)
     }
 
     /// The same answer as [`Host::local_turn_ending`], for a caller that asks this way.
