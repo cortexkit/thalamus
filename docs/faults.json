@@ -1,0 +1,52 @@
+[
+ {
+  "name": "a-run-ends-before-a-steer-its-host-took-in",
+  "file": "crates/thalamus-harness-runner/src/runner/events.rs",
+  "from": "ending != \"completed\" || !unread_steers.contains(&run.run_id)",
+  "to": "ending != \"completed\" || unread_steers.len() < 1_000",
+  "tests": "does_not_end_with_the_answer",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ]
+ },
+ {
+  "name": "a-steer-that-is-read-still-holds-its-run",
+  "file": "crates/thalamus-harness-runner/src/runner/events.rs",
+  "from": "if self.message_stored(session_ref, &ids.message_id.0)? {",
+  "to": "if self.message_stored(session_ref, &ids.message_id.0)? && ids.message_id.0.is_empty() {",
+  "tests": "follows_folder",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ]
+ },
+ {
+  "name": "a-closed-home-counts-as-unknown",
+  "file": "crates/thalamus-harness-runner/src/agent_streams/bring_back.rs",
+  "from": ".is_some_and(|home| !path.starts_with(home))",
+  "to": ".is_some_and(|home| path.starts_with(home))",
+  "tests": "residence_checks",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ]
+ },
+ {
+  "name": "an-unreadable-chat-of-no-agent-isnt-listed",
+  "file": "crates/thalamus-harness-runner/src/agent_streams/bring_back.rs",
+  "from": "                        (session, WAITING, record.last_activity)\n                    });",
+  "to": "                        continue\n                    });",
+  "tests": "bring_back",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ]
+ },
+ {
+  "name": "a-windows-folder-has-no-name-elsewhere",
+  "file": "crates/thalamus-harness-runner/src/agent_data/receive/folder.rs",
+  "from": "(of_windows && c == '\\\\')",
+  "to": "(of_windows && c == '|')",
+  "tests": "folder",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ]
+ }
+]

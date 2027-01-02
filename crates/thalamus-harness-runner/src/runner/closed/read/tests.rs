@@ -258,16 +258,6 @@ async fn cross(chat: &mut Sealed, border: &Border) {
     chat.rig.step(&system, &tools).await;
 }
 
-/// The coordinator's own route to the chat.
-fn owner(chat: &Sealed) -> crate::runner::Binding {
-    let mut owner = chat.rig.provider.clone();
-    owner.role_versions = None;
-    owner.principal = Some(subc_protocol::Principal::Reserved {
-        module_id: "prefrontal".into(),
-    });
-    owner
-}
-
 fn numbers(page: &Value) -> Vec<u64> {
     let rows = page["messages"].as_array().unwrap().iter();
     rows.map(|row| row["ordinal"].as_u64().unwrap()).collect()
@@ -302,7 +292,7 @@ async fn a_page_keeps_to_the_bytes_asked_for_whatever_is_around_its_rows() {
 #[tokio::test]
 async fn a_moved_chats_pages_run_across_the_border() {
     let (mut chat, border) = sealed().await;
-    let owner = owner(&chat);
+    let owner = chat.owner();
     let ask = async |chat: &Sealed, history: bool, params: Value| -> Result<Value, Refusal> {
         let runner = &chat.rig.runner;
         let page = if history {

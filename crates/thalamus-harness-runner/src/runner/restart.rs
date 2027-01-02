@@ -420,6 +420,12 @@ impl RunRecord {
         !self.terminal() && self.restart.as_ref().is_some_and(Restart::is_spend)
     }
 
+    /// Whether the run was stopped before a step that goes out again later: for the answer about
+    /// a spending limit or, where stopped runs are resumed, after a restart.
+    pub(super) fn goes_on_later(&self, resumes: bool) -> bool {
+        self.is_spend_paused() || (resumes && self.is_waiting_for_restart())
+    }
+
     pub fn is_waiting_for_restart(&self) -> bool {
         self.restart.as_ref().is_some_and(Restart::awaits_restart)
     }
@@ -445,7 +451,7 @@ impl Runner {
         Ok(tx
             .live_runs_on::<RunRecord>(&session.lineage)?
             .iter()
-            .any(|run| run.is_spend_paused() || (resume && run.is_waiting_for_restart())))
+            .any(|run| run.goes_on_later(resume)))
     }
 
     pub fn resume_after_restart(&self) -> bool {
@@ -771,9 +777,7 @@ impl Runner {
         let resumes = self.resume_after_restart();
         self.store.snapshot(reference, |tx| {
             let runs = tx.live_runs::<RunRecord>()?;
-            Ok(runs
-                .iter()
-                .any(|run| run.is_spend_paused() || (resumes && run.is_waiting_for_restart())))
+            Ok(runs.iter().any(|run| run.goes_on_later(resumes)))
         })
     }
 
@@ -1984,6 +1988,27 @@ mod tests {
             .tool_call_record(&reference, "msg_cut/call_1")
             .unwrap()
             .is_none());
+    }
+
+    /// The program ends and its run is set aside to go on while a look asks the host for its
+    /// state. The answer comes after that and says idle.
+    #[tokio::test]
+    async fn a_look_that_began_before_the_cut_does_not_end_the_run() {
+        let f = fixture();
+        let (_, reference, _) = started(&f).await;
+        let (asked, at_host) = tokio::sync::oneshot::channel();
+        let (answer, answered) = tokio::sync::oneshot::channel();
+        *f.host.pause_next_state.lock().unwrap() = Some((asked, answered));
+        let cut = async {
+            at_host.await.unwrap();
+            let sealed = f.runner.seal_session_restart(&reference, "host_exited");
+            sealed.await.unwrap();
+            f.host.stop_turn(&f.host.only());
+            f.host.program_ended.store(true, Ordering::SeqCst);
+            answer.send(()).unwrap();
+        };
+        tokio::join!(f.observe(&reference), cut);
+        assert!(f.runner.waits_for_restart(&reference).unwrap());
     }
 
     #[tokio::test]
