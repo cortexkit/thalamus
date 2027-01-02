@@ -369,5 +369,5 @@ async fn the_published_samples_are_what_an_outline_answers() {
 
 const VECTORS: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../thalamus-harness-module/test-vectors/thalamus-outline-v1"
+    "/../thalamus-harness-module/test-vectors/thalamus-outline-v1.1"
 );

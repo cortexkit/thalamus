@@ -325,7 +325,7 @@
         "at": 1029,
         "mid": "msg_00000029",
         "ordinal": 30,
-        "role": "user",
+        "role": "tool",
         "text_bytes": 0,
         "type": "message"
       },
@@ -356,7 +356,7 @@
         "at": 1032,
         "mid": "msg_00000032",
         "ordinal": 33,
-        "role": "user",
+        "role": "tool",
         "text_bytes": 0,
         "type": "message"
       },
@@ -379,7 +379,7 @@
         "at": 1034,
         "mid": "msg_00000034",
         "ordinal": 35,
-        "role": "user",
+        "role": "tool",
         "text_bytes": 0,
         "type": "message"
       },
@@ -410,7 +410,7 @@
         "at": 1037,
         "mid": "msg_00000037",
         "ordinal": 38,
-        "role": "user",
+        "role": "tool",
         "text_bytes": 0,
         "type": "message"
       },
@@ -433,13 +433,13 @@
         "at": 1039,
         "mid": "msg_00000039",
         "ordinal": 40,
-        "role": "user",
+        "role": "tool",
         "text_bytes": 0,
         "type": "message"
       }
     ],
     "history_version": 1,
-    "incarnation": "inc_1ca56601f89843eb93ee682a1584fb5f",
+    "incarnation": "inc_c8976677fe0b489eb13a6cd1076ab7f0",
     "newer": false,
     "older": false
   },

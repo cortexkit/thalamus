@@ -1,7 +1,7 @@
 {
   "reply": {
     "history_version": 1,
-    "incarnation": "inc_1ca56601f89843eb93ee682a1584fb5f",
+    "incarnation": "inc_c8976677fe0b489eb13a6cd1076ab7f0",
     "messages": [
       {
         "message": {
@@ -100,7 +100,7 @@
         "written_at": 1025
       }
     ],
-    "next_ordinal": 30,
+    "next_ordinal": 31,
     "row_shape": "broca",
     "sealed_through": 28
   },
@@ -113,13 +113,8 @@
       16,
       21,
       26,
-      30,
       31,
-      33,
-      35,
-      36,
-      38,
-      40
+      36
     ],
     "sealed_first": true
   }

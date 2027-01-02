@@ -1,4 +1,4 @@
-# thalamus-outline-v1
+# thalamus-outline-v1.1
 
 What `session.outline` says about a chat, and the messages that a reader then asks for by number
 (`session.read` with `ordinals`).
@@ -18,9 +18,12 @@ the program. Each file holds the `request` and the `reply`.
 OpenCode 2 keeps a tool's result in the reply that called it. Pi and Claude Code keep it in a
 message of its own, so the same turn has more messages there.
 
+Version 1.1: Claude Code keeps its results in messages with the role `user`. The outline lists one
+that holds nothing else with the role `tool`, as the other programs do. Its row keeps `user`.
+
 To compare the live bodies with these files and check the sums, from the repository root:
 
 ```sh
 cargo test --locked -p thalamus-harness-runner the_published_samples_are_what_an_outline_answers
-(cd crates/thalamus-harness-module/test-vectors/thalamus-outline-v1 && sha256sum -c SHA256SUMS)
+(cd crates/thalamus-harness-module/test-vectors/thalamus-outline-v1.1 && sha256sum -c SHA256SUMS)
 ```
