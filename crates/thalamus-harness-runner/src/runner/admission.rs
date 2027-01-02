@@ -45,7 +45,7 @@ pub(super) const NAMES_ITS_SUBJECT: &[&str] =
 
 /// The ops that read a session's state rather than act on it. A non-owner refused one
 /// of these learns only that it was refused, never who owns the session.
-const READ_OPS: &[&str] = &[
+pub(super) const READ_OPS: &[&str] = &[
     ops::SESSION_OUTPUT_REFS,
     ops::SESSION_OUTPUT_REF_READ,
     ops::SESSION_READ,
@@ -238,12 +238,11 @@ impl Runner {
         // ops keep their own rules.
         let mut method = method;
         if let Some(readers) = &session.readers {
-            // A media read is admitted exactly as a read of the session is
-            // (llm-runner `attachments`).
-            let read = if method == ops::SESSION_MEDIA_READ {
-                ops::SESSION_READ
-            } else {
-                method
+            // These two are admitted exactly as a read of the session is (llm-runner
+            // `attachments` and `session_outline`), and `app_readers::admit` knows neither.
+            let read = match method {
+                ops::SESSION_MEDIA_READ | ops::SESSION_OUTLINE => ops::SESSION_READ,
+                method => method,
             };
             let of_run = RUN_READ_OPS.contains(&method);
             if APP_READ_OPS.contains(&read) || of_run {

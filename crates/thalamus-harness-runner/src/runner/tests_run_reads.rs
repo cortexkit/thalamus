@@ -125,6 +125,31 @@ fn hold(f: &Fixture) {
     *f.host.held_classification.lock().unwrap() = host::HeldClassification::Unknown;
 }
 
+/// A module that the plan names reads everything there is to read of the session, and one that it
+/// doesn't name nothing. The reads left out here have rules of their own.
+#[tokio::test]
+async fn every_read_of_a_session_is_for_the_readers_that_its_plan_names() {
+    let own_rule = [
+        ops::SESSION_OUTPUT_REFS,
+        ops::SESSION_OUTPUT_REF_READ,
+        ops::SEND_STATUS,
+        ops::SESSION_SEND_STATUS,
+    ];
+    let (f, own, _) = two_runs(Some(json!(["listed"]))).await;
+    let reads = crate::runner::admission::READ_OPS.iter().copied();
+    for method in reads.filter(|method| !own_rule.contains(method)) {
+        for (name, reads) in [("listed", true), ("stranger", false)] {
+            let caller = binding_as(name);
+            // A subscription isn't an answer, so it has a way of its own in.
+            let admitted = match method {
+                ops::SESSION_SUBSCRIBE => f.runner.admit_session(&caller, method).is_ok(),
+                _ => admits(&f, &caller, method, &own).await,
+            };
+            assert_eq!(admitted, reads, "{method} for the {name}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn with_readers_a_runs_answers_go_to_the_sessions_readers_and_the_sender_that_opened_it() {
     let (f, own, steered) = two_runs(Some(json!(["listed"]))).await;
