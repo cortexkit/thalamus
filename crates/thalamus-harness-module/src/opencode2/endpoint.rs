@@ -22,12 +22,13 @@
 mod kept_texts;
 
 pub(crate) use self::kept_texts::rows_page;
+use self::kept_texts::KeptTexts;
 #[cfg(test)]
 use self::kept_texts::ROWS_PAGE_BYTES;
-use self::kept_texts::{decodes_to, same_message, KeptTexts};
 use super::Opencode2Host;
 use crate::bridge::shim_v4::{self, Transport};
 use crate::runner::request_rides::RidePlan;
+#[cfg(test)]
 use crate::runner::store::harness_content::Row;
 use crate::runner::{ModelRequest, Runner};
 use hyper::StatusCode;
@@ -1955,116 +1956,6 @@ impl Endpoint {
             .await
             .map(|_| ())
             .map_err(|error| bring_in_failure(&error))
-    }
-
-    /// Each of `rows`, the runner's rows below compaction marker `marker` of OpenCode
-    /// session `native`, as the JSON text OpenCode wrote for it. The runner holds its rows
-    /// decoded, and a decoded object keeps no key order, while the plugin must rebuild
-    /// each message with exactly the bytes OpenCode built it with before the marker, or the
-    /// request after the marker rewrites the model provider's prompt cache. A text read
-    /// before is used again while it still decodes to the runner's row, so a request
-    /// asks the server nothing once the texts are kept; a row not read yet, or one
-    /// OpenCode rewrote since, is read again. Only the current marker's rows are kept, and
-    /// only for sessions the module still hosts.
-    async fn row_texts(
-        &self,
-        native: &str,
-        marker: &str,
-        rows: &[Row],
-    ) -> Result<Vec<String>, &'static str> {
-        use futures_util::StreamExt as _;
-        let lock = || self.row_texts.lock().unwrap_or_else(|p| p.into_inner());
-        let hosted: std::collections::HashSet<String> = self
-            .host
-            .hosted_sessions()
-            .into_iter()
-            .map(|(_, _, native)| native)
-            .collect();
-        let mut kept = {
-            let mut all = lock();
-            all.retain(|session, _| hosted.contains(session));
-            all.remove(native)
-                .filter(|kept| kept.marker == marker)
-                .unwrap_or_default()
-        };
-        let mut texts = kept.reuse(rows);
-        let mut matched = true;
-        let mut missing: Vec<usize> = (0..rows.len()).filter(|&at| texts[at].is_none()).collect();
-        if !missing.is_empty() {
-            // OpenCode answers between the turns of all its chats, one message at a time, and a
-            // model request waits here. So its database is read first.
-            let (server, session) = (self.host.server_key(), native.to_owned());
-            let wanted: Vec<(usize, Row)> =
-                missing.iter().map(|&at| (at, rows[at].clone())).collect();
-            let read = tokio::task::spawn_blocking(move || {
-                let mids: Vec<&str> = wanted
-                    .iter()
-                    .filter_map(|(_, row)| row["id"].as_str())
-                    .collect();
-                let mut found = super::content::texts_on_disk(&server, &session, &mids);
-                let of_row = |(at, row): &(usize, Row)| {
-                    let text = found.remove(row["id"].as_str()?)?;
-                    // One that was rewritten since the runner read it is asked for below.
-                    decodes_to(&text, row).then_some((*at, text))
-                };
-                wanted.iter().filter_map(of_row).collect::<Vec<_>>()
-            });
-            for (at, text) in read.await.unwrap_or_default() {
-                texts[at] = Some(text);
-            }
-            missing.retain(|&at| texts[at].is_none());
-        }
-        if !missing.is_empty() {
-            let client = self.host.client().await.map_err(|_| "shim_unavailable")?;
-            let mids: Vec<String> = missing
-                .iter()
-                .map(|&at| rows[at]["id"].as_str().unwrap_or_default().to_owned())
-                .collect();
-            let reads = mids.into_iter().map(|mid| {
-                let client = client.clone();
-                async move { client.message_text(native, &mid).await }
-            });
-            let read: Vec<_> = futures_util::stream::iter(reads)
-                .buffered(8)
-                .collect()
-                .await;
-            #[cfg(test)]
-            {
-                *ROW_TEXT_READS
-                    .lock()
-                    .unwrap()
-                    .entry(native.to_owned())
-                    .or_default() += read.len() as u64;
-            }
-            for (at, text) in missing.into_iter().zip(read) {
-                let text = text
-                    .map_err(|_| "shim_unavailable")?
-                    .ok_or("shim_unavailable")?;
-                let decoded: Value = serde_json::from_str(&text).map_err(|_| "shim_unavailable")?;
-                if decoded["id"] != rows[at]["id"] {
-                    return Err("shim_unavailable");
-                }
-                // OpenCode rewrote the row since the runner last read it: what it serves
-                // now is what it would build the request from without the marker, and the
-                // runner reads the rewrite at its next pass.
-                if !same_message(&decoded, &rows[at]) {
-                    matched = false;
-                    tracing::warn!(target: "opencode2", session = %native, message_id = %rows[at]["id"],
-                        "a row below the compaction marker differs from the runner's copy");
-                }
-                texts[at] = Some(text);
-            }
-        }
-        let texts: Vec<String> = texts.into_iter().map(Option::unwrap_or_default).collect();
-        kept.marker = marker.to_owned();
-        kept.texts = rows
-            .iter()
-            .zip(&texts)
-            .filter_map(|(row, text)| Some((row["id"].as_str()?.to_owned(), text.clone())))
-            .collect();
-        kept.remember(rows, matched);
-        lock().insert(native.to_owned(), kept);
-        Ok(texts)
     }
 
     /// Apply the run limits to a request's surface, or refuse a step past the limit or
