@@ -406,3 +406,49 @@ impl Tx<'_> {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::StoreAssembly;
+    use serde_json::json;
+
+    /// Replies stored before a chat began to clean its replies keep the descriptor record of
+    /// their uncleaned form until the reseal pass moves them. What such a record names isn't
+    /// taken for the media of the reply that a page shows.
+    #[test]
+    fn a_record_from_before_the_replies_were_cleaned_names_no_media() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, _ledger) = crate::tests::open(&dir.path().join("store.db"));
+        let store = super::super::Store::open(db).unwrap();
+        for (reference, cleaned) in [("cleaned", true), ("as-written", false)] {
+            store
+                .write(reference, |tx| {
+                    tx.put_session(&json!({"lineage": "lin", "render_tags": cleaned}), 1)?;
+                    tx.tx.execute(
+                        "INSERT INTO harness_runner_entry_media
+                            (session_ref, lineage, ordinal, digest, parts, payloads)
+                         VALUES (?1, 'lin', 3, 'digest', '[]', '[]')",
+                        [reference],
+                    )?;
+                    tx.unmark_replies_resealed()
+                })
+                .unwrap();
+        }
+        let named = |reference: &str| {
+            store
+                .read(reference, |tx| {
+                    Ok((
+                        tx.replies()?.is_cleaned(),
+                        tx.recorded_media("lin", 3)?.is_some(),
+                    ))
+                })
+                .unwrap()
+        };
+        assert_eq!(named("cleaned"), (true, false));
+        assert_eq!(named("as-written"), (false, true));
+        store
+            .write("cleaned", |tx| tx.mark_replies_resealed())
+            .unwrap();
+        assert_eq!(named("cleaned"), (true, true), "the pass moved its replies");
+    }
+}
