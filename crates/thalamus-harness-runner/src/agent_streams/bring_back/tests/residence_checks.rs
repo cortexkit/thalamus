@@ -342,6 +342,13 @@ async fn a_chat_in_a_home_that_is_closed_to_this_user_comes_back_as_a_missing_on
         eprintln!("skipped: this user may look into every folder");
         return;
     }
+    // Only a home that isn't this user's own counts as gone, and some build servers keep their
+    // temporary folder in the home.
+    if std::env::home_dir().is_some_and(|own| home.starts_with(own)) {
+        close(0o700);
+        eprintln!("skipped: the temporary folder is in this user's home");
+        return;
+    }
     let listed = rig.start(true);
     let state = rig.row("chat").map(|row| row.state);
     let refused = rig.send("chat").await;
