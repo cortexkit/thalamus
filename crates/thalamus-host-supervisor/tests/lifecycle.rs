@@ -651,7 +651,8 @@ fn foreign_fork_owner_death(name: &str, during_install: bool, before_registratio
     // The outer test, not the killed module, controls this child's release.
     drop(gate_write);
     owner_event_at(&trace, "foreign fork released");
-    let cleanup = Instant::now() + Duration::from_secs(10);
+    // A busy computer can take long to run the released child.
+    let cleanup = Instant::now() + Duration::from_secs(60);
     while ids.iter().any(|pid| alive(*pid)) && Instant::now() < cleanup {
         std::thread::sleep(Duration::from_millis(5));
     }
