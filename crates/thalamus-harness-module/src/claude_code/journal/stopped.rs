@@ -14,6 +14,10 @@
 //! | later | the unfinished answer, then one user message: the marker, the next prompt |
 //! | after a call of the answer ran | the answer, then one user message: the call's result, the marker, the next prompt |
 //!
+//! When the chat's process has ended before the next prompt, the new one first writes an answer
+//! of its own, "No response requested.", behind the marker. It sends that too, so the marker's
+//! message ends before it and the next prompt is a message of its own.
+//!
 //! The chat has neither the unfinished answer nor the marker, and the model isn't told of the
 //! stop. The runner decides that for each stop when it ends the run, and keeps the answer's
 //! message id and the marker row's uuid with the session. Stops it decided nothing about, like
@@ -72,6 +76,9 @@ pub(super) struct Stops {
     rows: HashMap<u64, Row>,
     /// Interrupt rows that stay, as the runner said while this reader was open.
     stay: HashSet<String>,
+    /// The user rows with a left-out marker that a new process wrote its own answer behind,
+    /// until the model answers.
+    answered_by_host: Vec<Span>,
     /// What the messages holding a left-out marker stand for, by the hash Claude Code gives
     /// them.
     messages: HashMap<Hash, Vec<Part>>,
@@ -103,6 +110,28 @@ impl Stops {
             .is_some_and(|row| self.left_out.contains(&row.uuid))
     }
 
+    /// A new process wrote an answer of its own behind the user rows `rows`.
+    ///
+    /// Only a stop that was decided by a version that knows this counts
+    /// ([`also_in_a_new_process`]). An older one sent the model what the stop left again once the
+    /// module had restarted, and taking it out now would change requests whose start the provider
+    /// has cached.
+    pub(super) fn host_answered(&mut self, rows: &[Span]) {
+        let decided = |span: &Span| {
+            self.rows
+                .get(&span.offset)
+                .is_some_and(|row| self.left_out.contains(&also_in_a_new_process(&row.uuid)))
+        };
+        if rows.iter().any(decided) {
+            self.answered_by_host = rows.to_vec();
+        }
+    }
+
+    /// The model answered: every user row before is settled.
+    pub(super) fn model_answered(&mut self) {
+        self.answered_by_host.clear();
+    }
+
     /// The messages of the chat that message `hash` of a request, with message `after` after
     /// it, stands for, when a stop decided that: none for an unfinished answer. `None` for
     /// any other message.
@@ -122,6 +151,12 @@ impl Stops {
     pub(super) fn any(&self) -> bool {
         !self.messages.is_empty()
     }
+}
+
+/// What the chat's list of left-out ids holds beside marker row `marker` when the stop is taken
+/// out also where a new process answered it. An older version finds no row by this name.
+pub(crate) fn also_in_a_new_process(marker: &str) -> String {
+    format!("{marker}/new-process")
 }
 
 impl Journal {
@@ -232,12 +267,17 @@ impl Journal {
             return;
         }
         let Ok(path) = &self.latest else { return };
+        let role = |hash| self.index.message(hash).map(|message| message.role);
+        let mut path = &path[..];
+        if self.stops_in(&self.user_stretch).is_none() {
+            // The marker's message stands before the new process's own answer.
+            let answer = path
+                .iter()
+                .rposition(|hash| role(hash) == Some("assistant"));
+            path = &path[..answer.unwrap_or(0)];
+        }
         // Claude Code can send an effort control after the prompt.
-        let Some(at) = path.iter().rposition(|hash| {
-            self.index
-                .message(hash)
-                .is_none_or(|message| message.role != "system")
-        }) else {
+        let Some(at) = path.iter().rposition(|hash| role(hash) != Some("system")) else {
             return;
         };
         let (whole, before) = (path[at], at.checked_sub(1).map(|at| path[at]));
@@ -274,7 +314,20 @@ impl Journal {
     /// A left-out marker stands among the newest user rows, so the message made of them holds
     /// it.
     pub(crate) fn stop_is_open(&self) -> bool {
-        self.user_stretch.iter().any(|span| self.stops.marks(span))
+        self.stopped_rows().is_some()
+    }
+
+    /// The newest user rows that hold a left-out marker, which the model hasn't answered yet.
+    fn stopped_rows(&self) -> Option<&[Span]> {
+        self.stops_in(&self.user_stretch)
+            .or_else(|| self.stops_in(&self.stops.answered_by_host))
+    }
+
+    /// `rows`, when a left-out marker is among them.
+    fn stops_in<'a>(&self, rows: &'a [Span]) -> Option<&'a [Span]> {
+        rows.iter()
+            .any(|span| self.stops.marks(span))
+            .then_some(rows)
     }
 
     /// The hash the chat knows a request's message by.
@@ -329,9 +382,10 @@ impl Journal {
         &self,
         whole: &Hash,
     ) -> Result<Option<(bool, Vec<(Part, Option<Span>)>)>, JournalError> {
+        let stretch = self.stopped_rows().unwrap_or_default();
         let mut file = self.open()?;
-        let mut rows = Vec::with_capacity(self.user_stretch.len());
-        for span in &self.user_stretch {
+        let mut rows = Vec::with_capacity(stretch.len());
+        for span in stretch {
             let line = self.read_line(&mut file, *span)?;
             rows.push((*span, as_blocks(&line["message"]["content"])));
         }

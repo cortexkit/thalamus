@@ -76,12 +76,15 @@ impl ClaudeCodeHost {
                 left_out.push(mid);
             }
         }
-        let quiet = runner
-            .leave_out_stop_note(&session.reference, &stop.marker)
-            .await?;
+        // The marker last: a stop counts as decided once the chat's list has it.
+        let later = stopped::also_in_a_new_process(&stop.marker);
+        let mut quiet = true;
+        for id in [&later, &stop.marker] {
+            quiet &= runner.leave_out_stop_note(&session.reference, id).await?;
+        }
         let mut journal = session.journal.lock().await;
         if quiet {
-            left_out.push(stop.marker);
+            left_out.extend([later, stop.marker]);
         } else {
             journal.keep_stop(stop.marker);
         }
