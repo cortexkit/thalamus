@@ -1139,6 +1139,13 @@ pub trait Host: std::any::Any + Send + Sync {
     ) -> Option<TurnEnding> {
         None
     }
+    /// Whether the end that [`Host::local_turn_ending`] reports came with messages that the
+    /// runner doesn't have yet. Those say first how the run ended: an answer given with
+    /// `submit_result` completes it, and the host reports that turn as failed. So the runner
+    /// leaves the run open until they are stored. It must not block either.
+    fn turn_end_waits(&self, _session: &SessionId, _latest_user: Option<&str>) -> bool {
+        false
+    }
     /// The calls of the session's newest run that this host's own gate refused unrun
     /// because the run's last allowed step made them (`stop_when.max_steps`), by call key,
     /// as the gate recorded each refusal. A host whose stored messages hold a refused

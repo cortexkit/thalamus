@@ -127,6 +127,9 @@ pub struct Driver {
     pub(crate) skip_reply_checks: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     retake_pause: Mutex<Option<provisional::RetakePause>>,
+    /// Holds the next pass right before it hands over the messages it read.
+    #[cfg(test)]
+    hand_over_pause: Mutex<Option<provisional::RetakePause>>,
     /// For tests: `true` keeps the event stream down (it is left, and not connected
     /// again until this is `false`), and how many times it connected.
     #[cfg(test)]
@@ -231,6 +234,8 @@ impl Driver {
             skip_reply_checks: Default::default(),
             #[cfg(test)]
             retake_pause: Default::default(),
+            #[cfg(test)]
+            hand_over_pause: Default::default(),
             live: Mutex::new(HashMap::new()),
             #[cfg(test)]
             stream_down: tokio::sync::watch::channel(false).0,
@@ -1161,7 +1166,8 @@ impl Driver {
         // stores; the host keeps how each turn read here ended, to answer how a run's turn
         // ended (`Host::turn_ending`). Noted before the rows are handed over, while
         // `survivor` still ends the turn of the stored messages, and only when the rows
-        // read changed since the last pass handed them over.
+        // read changed since the last pass handed them over. Until the rows are stored, the
+        // host says that the end waits (`Host::turn_end_waits`).
         if !unchanged {
             self.note_turn_ends(&runner, native, &reference, survivor.as_deref(), &fresh);
         }
@@ -1177,6 +1183,14 @@ impl Driver {
                 crate::runner::store::harness_content::omit_opencode2_retry(row);
             }
         }
+        #[cfg(test)]
+        {
+            let pause = self.hand_over_pause.lock().unwrap().take();
+            if let Some(pause) = pause {
+                pause.published.send(()).unwrap();
+                pause.resume.await.unwrap();
+            }
+        }
         let host = self.host.clone();
         let last = record.history_intake_open && next_catch_up.is_none();
         let stored_now = ingest_ordered(
@@ -1190,6 +1204,7 @@ impl Driver {
             last,
             Some(&self.schedule(native)),
             |id, mid| host.land(id, mid),
+            || host.turns_stored(native),
         )
         .await
         .map_err(|error| handing_failure(error.to_string(), oldest))?;
@@ -1713,6 +1728,7 @@ pub(crate) async fn ingest(
         false,
         None,
         land,
+        || (),
     )
     .await
 }
@@ -1725,7 +1741,8 @@ pub(crate) async fn ingest(
 /// An unfinished reply older than `launched_at_ms` is stored as abandoned. A reply whose live words
 /// `schedule` holds is stored once they went out. `read_at` is where the
 /// runner's hand-outs of calls stood when the messages were read
-/// ([`Runner::batch_read_at`]). Answers what [`store_rows`] stored.
+/// ([`Runner::batch_read_at`]). `taken_in` is called once the messages are stored, before the
+/// runner looks at the session's runs. Answers what [`store_rows`] stored.
 #[allow(clippy::too_many_arguments)]
 async fn ingest_ordered(
     runner: &Arc<Runner>,
@@ -1738,6 +1755,7 @@ async fn ingest_ordered(
     last: bool,
     schedule: Option<&Schedule>,
     land: impl Fn(&str, &str) -> Result<(), crate::Error>,
+    taken_in: impl FnOnce(),
 ) -> Result<Stored, crate::Error> {
     #[cfg(test)]
     let part = cost::part("store: rows");
@@ -1757,6 +1775,7 @@ async fn ingest_ordered(
         },
     )
     .await?;
+    taken_in();
     #[cfg(test)]
     drop(part);
     #[cfg(test)]
@@ -3779,6 +3798,13 @@ impl TestDriver {
             Some(latest_user),
         )
     }
+
+    /// Whether the host says that the runner lacks messages of the turn that `latest_user`
+    /// names and that ended ([`crate::runner::host::Host::turn_end_waits`]).
+    pub(crate) fn turn_end_waits(&self, latest_user: &str) -> bool {
+        let session = super::SessionId(self.native.clone());
+        crate::runner::host::Host::turn_end_waits(&*self.driver.host, &session, Some(latest_user))
+    }
 }
 
 #[cfg(test)]
@@ -3789,6 +3815,8 @@ mod live_order_tests;
 mod marker_refused_tests;
 #[cfg(test)]
 mod newest_on_disk_tests;
+#[cfg(test)]
+mod turn_end_tests;
 
 #[cfg(test)]
 mod rewrite_tests;

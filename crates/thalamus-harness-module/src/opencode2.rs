@@ -1061,6 +1061,19 @@ struct EndedTurn {
     prompts: Vec<String>,
     /// How the turn's `idle` row says it ended.
     ended: driver::IdleEnding,
+    /// Whether the runner has the messages that were read with that row.
+    stored: bool,
+}
+
+/// The newest turn among `kept` of `session` that the prompt `latest_user` names.
+fn ended_turn<'a>(
+    kept: &'a HashMap<String, Vec<EndedTurn>>,
+    session: &SessionId,
+    latest_user: Option<&str>,
+) -> Option<&'a EndedTurn> {
+    let latest_user = latest_user?;
+    let mut turns = kept.get(&session.0)?.iter().rev();
+    turns.find(|turn| turn.prompts.iter().any(|id| id == latest_user))
 }
 
 /// A session head's `input` facts for a model taking the input kinds `input`, or unknown
@@ -2079,13 +2092,24 @@ impl Opencode2Host {
         for (prompts, ended) in ends {
             turns.retain(|turn| !turn.prompts.iter().any(|id| prompts.contains(id)));
             if let Some(ended) = ended {
-                turns.push(EndedTurn { prompts, ended });
+                turns.push(EndedTurn {
+                    prompts,
+                    ended,
+                    stored: false,
+                });
             }
         }
         let over = turns.len().saturating_sub(ENDED_TURNS_KEPT);
         turns.drain(..over);
         if !turns.is_empty() {
             kept.insert(native.to_owned(), turns);
+        }
+    }
+
+    /// The runner has every message read with the ends that [`Self::turns_ended`] took.
+    pub(crate) fn turns_stored(&self, native: &str) {
+        if let Some(turns) = self.ended_turns.lock().unwrap().get_mut(native) {
+            turns.iter_mut().for_each(|turn| turn.stored = true);
         }
     }
 
@@ -4159,19 +4183,19 @@ impl Host for Opencode2Host {
         latest_user: Option<&str>,
     ) -> Option<crate::runner::host::TurnEnding> {
         self.session(key).filter(|attached| attached == session)?;
-        let latest_user = latest_user?;
         let kept = self.ended_turns.lock().unwrap();
-        let turn = kept
-            .get(&session.0)?
-            .iter()
-            .rev()
-            .find(|turn| turn.prompts.iter().any(|id| id == latest_user))?;
+        let turn = ended_turn(&kept, session, latest_user)?;
         Some(match &turn.ended {
             driver::IdleEnding::Failed(error) => crate::runner::host::TurnEnding::Failed(Box::new(
                 crate::runner::read::host_error(&crate::runner::read::opencode2_error(error)),
             )),
             driver::IdleEnding::Interrupted => crate::runner::host::TurnEnding::Interrupted,
         })
+    }
+
+    fn turn_end_waits(&self, session: &SessionId, latest_user: Option<&str>) -> bool {
+        let kept = self.ended_turns.lock().unwrap();
+        ended_turn(&kept, session, latest_user).is_some_and(|turn| !turn.stored)
     }
 
     /// The same answer as [`Host::local_turn_ending`], for a caller that asks this way.

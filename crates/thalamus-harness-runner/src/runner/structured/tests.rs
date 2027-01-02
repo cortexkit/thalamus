@@ -507,6 +507,40 @@ async fn counted_submit_skips_later_calls_and_restart_reconstructs_atomic_end() 
     assert_eq!(calls[2].outcome, "not_executed");
 }
 
+/// The host refuses the request after a `submit_result` that counted and reports the turn as
+/// failed. A look at the run that comes before the host's messages are in must not take that
+/// for the run's end.
+#[tokio::test]
+async fn a_failed_turn_whose_messages_are_on_their_way_in_leaves_the_run_open() {
+    let f = fixture();
+    let (reference, run_id) = start(&f, "submit_tool").await;
+    let state = || {
+        let run = f
+            .runner
+            .store
+            .read(&reference, |tx| tx.run_state::<RunRecord>(&run_id));
+        run.unwrap().unwrap().state
+    };
+    *f.host.failed_turn.lock().unwrap() =
+        Some(json!({"type": "unknown", "message": "thalamus_submit_done"}));
+    let waits = |waits| {
+        let set = &f.host.turn_end_waits;
+        set.store(waits, std::sync::atomic::Ordering::SeqCst);
+    };
+    waits(true);
+    f.observe(&reference).await;
+    assert_eq!(state(), "active");
+
+    f.host.push(
+        json!({"id": "msg_submit", "type": "assistant", "finish": "tool-calls",
+        "time": {"created": 5, "completed": 6},
+        "content": [tool("call_submit", "submit_result", json!({"n": 3}), false)]}),
+    );
+    waits(false);
+    f.observe(&reference).await;
+    assert_eq!(state(), "completed");
+}
+
 #[tokio::test]
 async fn a_post_submit_dispatch_mismatch_is_not_falsely_reported_skipped() {
     let (lines, _guard) = crate::logging::tests::Lines::of(&[

@@ -149,6 +149,9 @@ pub struct StandInHost {
     /// failure only for a run whose newest prompt it is, as OpenCode 2 finds a kept turn's
     /// ending by its prompt. Unset, every run is told of the failure.
     pub failed_turn_prompt: Mutex<Option<String>>,
+    /// Whether the messages of the turn that the host reports as ended are still on their way
+    /// to the runner (`Host::turn_end_waits`).
+    pub turn_end_waits: std::sync::atomic::AtomicBool,
     /// Whether the host retries a failed reply in the same turn, as OpenCode 2.3.0 does
     /// (`Host::retries_failed_replies`). Off, a failed reply ends its run as a host that
     /// gives up at once would.
@@ -393,6 +396,7 @@ impl StandInHost {
             failed_turn: Mutex::new(None),
             settle_before_start: AtomicBool::new(false),
             failed_turn_prompt: Mutex::new(None),
+            turn_end_waits: Default::default(),
             retries_failed: std::sync::atomic::AtomicBool::new(false),
             completes_turns: std::sync::atomic::AtomicBool::new(false),
             program_ended: std::sync::atomic::AtomicBool::new(false),
@@ -1686,6 +1690,9 @@ impl host::Host for StandInHost {
     }
     fn turn_endings_local(&self) -> bool {
         true
+    }
+    fn turn_end_waits(&self, _session: &SessionId, _latest_user: Option<&str>) -> bool {
+        self.turn_end_waits.load(Ordering::SeqCst)
     }
     fn local_turn_ending(
         &self,

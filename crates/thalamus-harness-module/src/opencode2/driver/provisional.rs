@@ -28,8 +28,8 @@ mod tests;
 /// Let a test read after the replacement commits but before the pass goes on.
 #[cfg(test)]
 pub(super) struct RetakePause {
-    published: tokio::sync::oneshot::Sender<()>,
-    resume: tokio::sync::oneshot::Receiver<()>,
+    pub(super) published: tokio::sync::oneshot::Sender<()>,
+    pub(super) resume: tokio::sync::oneshot::Receiver<()>,
 }
 
 /// What the driver knows of a session's newest stored reply ([`Driver::newest_replies`]).
