@@ -6,7 +6,7 @@
 use super::closed::read::{not_requested, Form, Members, Named, Span as ClosedSpan};
 use super::harness_move::border::Border;
 use super::read::sealed_first::{self, Asked};
-use super::read::{FRAME_HEADER, FRAME_LIMIT};
+use super::read::FRAME_LIMIT;
 use super::store::moved_messages::Beside;
 use super::*;
 #[cfg(any(test, feature = "test-seams"))]
@@ -603,10 +603,7 @@ impl Runner {
             )
             .await?;
         let frame = |encoded: &str| -> Result<u64, Refusal> {
-            Ok(crate::runner::runner_reply_body(encoded)
-                .map_err(|_| Refusal::transient("history reply unavailable"))?
-                .len() as u64
-                + FRAME_HEADER)
+            Ok(crate::runner::reply_frame_bytes(encoded))
         };
         if fitted.is_empty() {
             // An empty page names the entry on its far side, so a reader can turn around

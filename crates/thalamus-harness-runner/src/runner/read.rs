@@ -113,39 +113,46 @@ pub fn parse_rows(raw: Vec<Box<RawValue>>) -> Vec<Row> {
     raw.into_iter()
         .map(|raw| {
             let value: Value = serde_json::from_str(raw.get()).unwrap_or(Value::Null);
-            if gemini_body(&value) {
-                return gemini_row(raw, &value);
-            }
-            if anthropic_body(&value) {
-                return anthropic_row(raw, &value, String::new());
-            }
-            if value["type"].is_string() {
-                // Every Pi journal entry carries its RFC 3339 `timestamp`; an OpenCode 2
-                // row carries `time` in epoch milliseconds instead.
-                if value["timestamp"].is_string() {
-                    return pi_row(raw, &value);
-                }
-                return opencode2_row(raw, &value);
-            }
-            // No host's row has any other shape: only OpenCode 1's messages kept their
-            // facts under `info`. Such a row reads as nothing at all.
-            Row {
-                id: String::new(),
-                role: String::new(),
-                parent: None,
-                time: Value::Null,
-                finish: None,
-                error: None,
-                completed: false,
-                summary: false,
-                marker: false,
-                text: Vec::new(),
-                tool_calls: Vec::new(),
-                calls_host_tools: false,
-                raw,
-            }
+            row_of(raw, &value, String::new())
         })
         .collect()
+}
+
+/// `raw`, whose decoded form is `value`, as a row. A body that names its own id keeps it, so a
+/// stored body missing its id still shows as one; a body that names none
+/// (`EntryCodec::ids_from_index`) takes `id`.
+fn row_of(raw: Box<RawValue>, value: &Value, id: String) -> Row {
+    if gemini_body(value) {
+        return gemini_row(raw, value);
+    }
+    if anthropic_body(value) {
+        return anthropic_row(raw, value, id);
+    }
+    if value["type"].is_string() {
+        // Every Pi journal entry carries its RFC 3339 `timestamp`; an OpenCode 2
+        // row carries `time` in epoch milliseconds instead.
+        if value["timestamp"].is_string() {
+            return pi_row(raw, value);
+        }
+        return opencode2_row(raw, value);
+    }
+    // No host's row has any other shape: only OpenCode 1's messages kept their
+    // facts under `info`. Such a row reads as nothing at all.
+    Row {
+        id: String::new(),
+        role: String::new(),
+        parent: None,
+        time: Value::Null,
+        finish: None,
+        error: None,
+        completed: false,
+        summary: false,
+        marker: false,
+        text: Vec::new(),
+        tool_calls: Vec::new(),
+        calls_host_tools: false,
+        raw,
+    }
 }
 
 /// Whether `value` is an `anthropic-messages` body: a bare `{role, content}` message, with
@@ -241,19 +248,13 @@ fn anthropic_row(raw: Box<RawValue>, value: &Value, id: String) -> Row {
     }
 }
 
-/// Stored entries as rows, each with the id it is indexed under. A body that names its
-/// own id is read as [`parse_rows`] reads it, so a stored body missing its id still shows
-/// as one; a body that names none (`EntryCodec::ids_from_index`) takes the index's id.
+/// Stored entries as rows ([`row_of`]), each with the id it is indexed under.
 pub(super) fn parse_indexed(entries: Vec<(String, Box<RawValue>)>) -> Vec<Row> {
     entries
         .into_iter()
         .map(|(mid, raw)| {
             let value: Value = serde_json::from_str(raw.get()).unwrap_or(Value::Null);
-            if anthropic_body(&value) {
-                anthropic_row(raw, &value, mid)
-            } else {
-                parse_rows(vec![raw]).pop().expect("one row per body")
-            }
+            row_of(raw, &value, mid)
         })
         .collect()
 }
@@ -1694,10 +1695,7 @@ impl Runner {
                 cap = cap.saturating_sub(answer.len() - asked);
                 continue;
             }
-            let framed = crate::runner::runner_reply_body(&answer)
-                .map_err(|_| Refusal::transient("a page of closed messages cannot be encoded"))?
-                .len() as u64
-                + FRAME_HEADER;
+            let framed = crate::runner::reply_frame_bytes(&answer);
             if framed <= FRAME_LIMIT {
                 return Ok(answer);
             }
@@ -2202,19 +2200,15 @@ impl Runner {
         let mut encode = |stored: &Stored, reasoning: bool| -> Result<String, Refusal> {
             let encode_started = std::time::Instant::now();
             let index = stored.ordinal as usize;
-            let mut parsed = parse_indexed(vec![(
-                stored.mid.clone(),
-                RawValue::from_string(stored.raw.clone())
-                    .map_err(|_| unreadable(index, "not_json"))?,
-            )]);
-            let row = parsed
-                .pop()
-                .ok_or_else(|| unreadable(index, "not_message"))?;
+            // A message can be megabytes large, so its text is decoded once.
+            let raw = RawValue::from_string(stored.raw.clone())
+                .map_err(|_| unreadable(index, "not_json"))?;
+            let mut message: Value =
+                serde_json::from_str(raw.get()).map_err(|_| unreadable(index, "not_json"))?;
+            let row = row_of(raw, &message, stored.mid.clone());
             if row.id.is_empty() {
                 return Err(unreadable(index, "message_id_missing"));
             }
-            let mut message: Value =
-                serde_json::from_str(row.raw.get()).map_err(|_| unreadable(index, "not_json"))?;
             let cleaned = stored.tag_rendered
                 && gemini_body(&message)
                 && store::entry_codec::clean_gemini_answer(
@@ -2254,10 +2248,9 @@ impl Runner {
                 // tool outputs keep their structure, with markers for unindexed media.
                 MediaMode::MediaRefs => {
                     let asked = std::time::Instant::now();
-                    let found = self.stored_description(session_ref, session, stored, true)?;
+                    let mut forced = self.recorded_media(session_ref, session, stored)?;
                     spent(1, asked);
                     let antigravity = session.harness == crate::runner::host::ANTIGRAVITY;
-                    let mut forced = found.described.forced;
                     if antigravity {
                         forced.extend(self.unrecorded_step_pictures(
                             session_ref,
@@ -2294,7 +2287,8 @@ impl Runner {
                             }
                         }
                     }
-                    Some(rendered)
+                    // Most messages have no media, and their stored text is served as it is.
+                    (rendered != message).then_some(rendered).or(shown)
                 }
                 MediaMode::Inline => shown,
                 MediaMode::Blocks if super::step_pictures::names_pictures(&message) => {
@@ -2411,8 +2405,7 @@ impl Runner {
                         super::call_identity::attribution_for_entry(
                             tx,
                             &super::call_identity::CallKeys::of(session),
-                            &serde_json::from_str(row.raw.get())
-                                .map_err(|_| rusqlite::Error::InvalidQuery)?,
+                            &message,
                             &row.id,
                         )
                     })?,
@@ -2653,10 +2646,7 @@ impl Runner {
             }
             page.push('}');
             sealed_first::say(&mut page, options.sealed_through);
-            let framed = crate::runner::runner_reply_body(&page)
-                .map_err(|_| Refusal::transient("a session.read page cannot be encoded"))?
-                .len() as u64
-                + FRAME_HEADER;
+            let framed = crate::runner::reply_frame_bytes(&page);
             if framed <= FRAME_LIMIT {
                 let took = started.elapsed();
                 if took >= SLOW_PAGE {
@@ -2831,6 +2821,27 @@ impl Runner {
             .into_iter()
             .map(|entry| (entry.ordinal as usize, entry))
             .collect())
+    }
+
+    /// The media of `stored` whose bytes its descriptor record names, each with its place in the
+    /// message.
+    fn recorded_media(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        stored: &super::store::entries::Entry,
+    ) -> Result<Vec<super::descriptor::Payload>, Refusal> {
+        // Antigravity's steps are described from what they hold now.
+        if session.harness != crate::runner::host::ANTIGRAVITY {
+            let recorded = self.store.snapshot(session_ref, |tx| {
+                tx.recorded_media(&session.lineage, stored.ordinal)
+            })?;
+            if let Some(recorded) = recorded {
+                return Ok(recorded);
+            }
+        }
+        let found = self.stored_description(session_ref, session, stored, true)?;
+        Ok(found.described.forced)
     }
 
     /// Load the descriptor record for `stored`, backfilling it when absent. `rebuild`

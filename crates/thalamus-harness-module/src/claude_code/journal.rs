@@ -1885,6 +1885,11 @@ impl Journal {
             if !reasoning_alone(message) {
                 // Claude Code leaves an answer of reasoning alone out of every request, so
                 // the user rows on either side of it reach the model merged into one message.
+                if message["model"] == "<synthetic>" {
+                    self.stops.host_answered(&self.user_stretch);
+                } else {
+                    self.stops.model_answered();
+                }
                 self.user_stretch.clear();
                 self.stretch_at = None;
             }

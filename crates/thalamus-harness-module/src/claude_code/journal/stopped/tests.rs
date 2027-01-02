@@ -293,6 +293,115 @@ fn a_stop_after_a_call_ran_keeps_the_answer_and_the_result() {
     );
 }
 
+/// The chat's process ended after the stop. The next one writes an answer of its own behind it
+/// and sends that too.
+#[test]
+fn a_stop_stays_out_when_a_new_process_goes_on() {
+    let call = json!({"type": "tool_use", "id": "toolu_1", "name": "bash", "input": {}});
+    let result = json!({"type": "tool_result", "tool_use_id": "toolu_1", "content": "done"});
+    let marker = || text(MARKER);
+    let said = |block: Value| json!({"role": "assistant", "content": [block]});
+    // What the stopped turn left, what of it the request says, and what of that the chat has.
+    type Case = (
+        Option<(Value, bool)>,
+        Vec<Value>,
+        Vec<Value>,
+        Vec<&'static str>,
+    );
+    let cases: [Case; 3] = [
+        (
+            Some((text("half an ans"), false)),
+            vec![],
+            vec![
+                user(&[text("second")]),
+                said(text("half an ans")),
+                user(&[marker()]),
+            ],
+            vec!["second"],
+        ),
+        (
+            None,
+            vec![],
+            vec![user(&[text("second\n"), marker()])],
+            vec!["second"],
+        ),
+        (
+            Some((call.clone(), true)),
+            vec![result.clone()],
+            vec![
+                user(&[text("second")]),
+                said(call),
+                user(&[result, marker()]),
+            ],
+            vec!["second", "<block>", "<block>"],
+        ),
+    ];
+    for (answered, results, sent, chat) in cases {
+        for decided in [true, false] {
+            let mut file = asked();
+            let before = ids(&file.reader());
+            let mut out = vec!["m2".to_owned()];
+            if let Some((block, finished)) = &answered {
+                file.answer("msg_2", block.clone(), finished.then_some("tool_use"));
+                if !finished {
+                    out.push("msg_2".into());
+                }
+            }
+            if !results.is_empty() {
+                file.user("r2", json!(results));
+            }
+            file.marker("m2");
+            if decided {
+                out.push(also_in_a_new_process("m2"));
+            }
+            let mut live = file.reader();
+            assert!(live.leave_out(out.clone()));
+            file.line(
+                json!({"type": "assistant", "uuid": "host-row", "isSidechain": false,
+                "isApiErrorMessage": false, "timestamp": "2026-12-24T11:00:00.000Z",
+                "message": {"id": "host", "role": "assistant", "model": "<synthetic>",
+                    "content": [text("No response requested.")]}}),
+            );
+            file.user("u3", json!("third"));
+            live.refresh().unwrap();
+            let at = sent.len() - 1;
+            let before_it = at.checked_sub(1).map(|at| message_hash(&sent[at]));
+            let cut = live
+                .stop_cut(&message_hash(&sent[at]), before_it.as_deref())
+                .unwrap();
+            // What an older version sent the model goes out as it did.
+            assert_eq!(cut.is_some(), decided);
+            assert!(cut.is_none_or(|cut| cut.unfinished == (out.len() == 3)));
+            let mut tail = sent.clone();
+            tail.extend([said(text("No response requested.")), user(&[text("third")])]);
+            file.request(2, &tail);
+            live.refresh().unwrap();
+            let mut expected = vec!["first", "one"];
+            if decided {
+                expected.extend(&chat);
+                expected.extend(["No response requested.", "third"]);
+                assert_eq!(texts(&live), expected);
+                assert_eq!(ids(&live)[..before.len()], before);
+            } else {
+                assert!(texts(&live).iter().any(|text| text.contains(MARKER)));
+            }
+            file.answer("msg_3", text("three"), Some("end_turn"));
+            file.user("u4", json!("fourth"));
+            file.request(
+                2 + tail.len(),
+                &[said(text("three")), user(&[text("fourth")])],
+            );
+            live.refresh().unwrap();
+            let out: Vec<&str> = out.iter().map(String::as_str).collect();
+            assert_eq!(ids(&file.reader_leaving_out(&out)), ids(&live));
+            if decided {
+                expected.extend(["three", "fourth"]);
+                assert_eq!(texts(&live), expected);
+            }
+        }
+    }
+}
+
 #[test]
 fn a_stop_the_runner_keeps_stays_as_claude_code_wrote_it() {
     let mut file = asked();

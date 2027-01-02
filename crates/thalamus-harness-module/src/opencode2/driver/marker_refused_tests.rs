@@ -84,7 +84,7 @@ async fn a_refused_marker_read_with_the_final_reply_does_not_fail_the_turn() {
             server.client.clone(),
             &driver.native,
             reference.clone(),
-            true,
+            false,
         )
         .await
         .unwrap();

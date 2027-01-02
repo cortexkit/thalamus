@@ -39,6 +39,7 @@ fn old_rows(conn: &Connection) -> Vec<(String, u32, i64)> {
                                   'thalamus_stopped_steps', 'thalamus_submit_call_index',
                                   'thalamus_import_prepare', 'thalamus_tool_result',
                                   'thalamus_call_recovery', 'thalamus_idle_checks',
+                                  'thalamus_late_calls',
                                   'thalamus_closed_parts', 'thalamus_client_messages',
                                   'thalamus_pre_tool', 'thalamus_post_tool',
                                   'thalamus_step_pictures', 'thalamus_journal_position',
@@ -139,6 +140,7 @@ fn new_chains() -> BTreeMap<String, u32> {
         ("thalamus_head_backup".into(), 1),
         ("thalamus_own_signs".into(), 1),
         ("thalamus_call_recovery".into(), 1),
+        ("thalamus_late_calls".into(), 1),
         ("thalamus_idle_checks".into(), 1),
         ("thalamus_closed_parts".into(), 1),
         ("thalamus_client_messages".into(), 1),
@@ -293,6 +295,7 @@ fn recovery_index_covers_existing_calls_and_tracks_rollback_writes() {
             if !matches!(
                 name,
                 "thalamus_call_recovery"
+                    | "thalamus_late_calls"
                     | "thalamus_idle_checks"
                     | "thalamus_closed_parts"
                     | "thalamus_client_messages"
@@ -781,6 +784,7 @@ fn a_previous_store_upgrades_to_an_indexed_delivery_retirement_lookup() {
     previous.remove("thalamus_budget_release_unused");
     previous.remove("thalamus_own_signs");
     previous.remove("thalamus_call_recovery");
+    previous.remove("thalamus_late_calls");
     previous.remove("thalamus_idle_checks");
     previous.remove("thalamus_closed_parts");
     previous.remove("thalamus_client_messages");
@@ -907,10 +911,13 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
                         | "harness_runner_run_by_id"
                         | "harness_runner_send_client"
                         | "harness_runner_submit_run"
+                        | "harness_runner_command_by_call_key"
+                        | "harness_runner_tool_call_by_provider_key"
                         | "harness_runner_tool_call_prune"
                         | "harness_runner_tool_call_recovery"
                         | "harness_runner_unsettled_run"
                         | "harness_runner_unsettled_send"
+                        | "harness_runner_yielded_call_by_provider_key"
                         | "harness_runner_retirement_erase"
                         | "thalamus_block_order"
                         | "runner_retirement_erase_before_activation"
@@ -931,6 +938,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
             "harness_runner_closed_part_collect",
             "harness_runner_closed_part_locator",
             "harness_runner_closed_session_part",
+            "harness_runner_command_by_call_key",
             "harness_runner_fragment_delete_due",
             "harness_runner_fragment_delete_session",
             "harness_runner_held_step_number",
@@ -955,11 +963,13 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
             "harness_runner_stream_discard_due",
             "harness_runner_stream_discard_warning",
             "harness_runner_submit_run",
+            "harness_runner_tool_call_by_provider_key",
             "harness_runner_tool_call_prune",
             "harness_runner_tool_call_recovery",
             "harness_runner_tool_result_by_part",
             "harness_runner_unsettled_run",
             "harness_runner_unsettled_send",
+            "harness_runner_yielded_call_by_provider_key",
             "runner_move_freeze_cut",
             "runner_move_receive_cut",
             "thalamus_import_pending_cleanup_due",

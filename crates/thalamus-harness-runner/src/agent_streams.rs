@@ -227,6 +227,15 @@ pub fn note_change_for_test(
     note(store, session_ref, change);
 }
 
+/// What a producer of `store` would hear from now on, oldest first.
+#[cfg(feature = "test-seams")]
+pub fn changes_for_test(
+    store: &Arc<cortexkit_store::SqliteStore>,
+) -> impl Fn() -> Vec<(String, Change)> {
+    let (inbox, _) = subscribe(store);
+    move || inbox.lock().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
 fn subscribe(store: &Arc<cortexkit_store::SqliteStore>) -> (Arc<Inbox>, Arc<tokio::sync::Notify>) {
     let inbox: Arc<Inbox> = Arc::default();
     let wake = Arc::new(tokio::sync::Notify::new());
