@@ -361,6 +361,36 @@ impl Tx<'_> {
         }))
     }
 
+    /// The media that the descriptor record of the entry at `ordinal` names, without reading the
+    /// message. `None` when the record can't say it: there is none, or it can still be of the
+    /// reply before it was cleaned ([`Self::described_entry`]).
+    pub(crate) fn recorded_media(
+        &self,
+        lineage: &str,
+        ordinal: u64,
+    ) -> rusqlite::Result<Option<Vec<Payload>>> {
+        if self.replies()?.is_cleaned() && !self.replies_resealed()? {
+            return Ok(None);
+        }
+        let payloads: Option<String> = self
+            .tx
+            .prepare_cached(
+                "SELECT payloads FROM harness_runner_entry_media
+                 WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3",
+            )?
+            .query_row(
+                params![self.session_ref, lineage, sql_i64(ordinal)?],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(payloads) = payloads else {
+            return Ok(None);
+        };
+        let payloads: Vec<Payload> = serde_json::from_str(&payloads).map_err(|e| corrupt(0, e))?;
+        let media = |payload: &Payload| matches!(payload.reference, Reference::MediaRef { .. });
+        Ok(Some(payloads.into_iter().filter(media).collect()))
+    }
+
     /// Whether the entry at `ordinal` has a descriptor record, without loading it.
     pub(crate) fn has_entry_description(
         &self,

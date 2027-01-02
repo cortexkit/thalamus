@@ -1303,10 +1303,7 @@ impl Runner {
                     call["reason"] = json!(reason);
                 }
             }
-            let framed = crate::runner::runner_reply_body(&value.to_string())
-                .expect("tool page is JSON")
-                .len() as u64
-                + super::read::FRAME_HEADER;
+            let framed = crate::runner::reply_frame_bytes(&value.to_string());
             if framed <= super::read::FRAME_LIMIT {
                 break (value, next);
             }

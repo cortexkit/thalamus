@@ -4975,12 +4975,21 @@ fn decode_strict<T: serde::de::DeserializeOwned>(
 }
 pub mod loader_registrations;
 
-/// The RESPONSE body the module's `wire::runner_reply` sends for `text`, the answer the runner encoded:
-/// the answer is taken as JSON rather than wrapped as a string, and encoded again inside
-/// the envelope, which can change its length. A reply that must fit one transport frame
-/// is measured with this function, so it counts the bytes the frame carries.
+const REPLY_OPENS: &str = r#"{"result":"#;
+const REPLY_ENDS: &str = "}";
+
+/// The RESPONSE body the module's `wire::runner_reply` sends for `text`, the answer the runner
+/// encoded: `{"result": <answer>}`, as `cortexkit_role_llm_runner::wire::reply_body` gives it. The
+/// text is checked and goes in as it is. Decoding and encoding it again takes as long as building
+/// a page of messages.
 pub fn runner_reply_body(text: &str) -> Result<Vec<u8>, serde_json::Error> {
     let answer: &serde_json::value::RawValue = serde_json::from_str(text)?;
-    let body = cortexkit_role_llm_runner::wire::reply_body(answer)?;
-    Ok(body)
+    Ok([REPLY_OPENS, answer.get(), REPLY_ENDS]
+        .concat()
+        .into_bytes())
+}
+
+/// The size of the frame that carries the answer `text`, to compare with [`read::FRAME_LIMIT`].
+pub(crate) fn reply_frame_bytes(text: &str) -> u64 {
+    (REPLY_OPENS.len() + text.len() + REPLY_ENDS.len()) as u64 + read::FRAME_HEADER
 }

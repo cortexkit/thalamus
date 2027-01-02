@@ -131,10 +131,7 @@ impl Runner {
 /// reply never truncates the plan: one that wouldn't fit is refused whole.
 pub fn within_frame(view: &PlanView) -> Result<String, Refusal> {
     let encoded = serde_json::to_string(view).expect("a plan view is JSON");
-    let framed = crate::runner::runner_reply_body(&encoded)
-        .expect("an encoded plan view is JSON")
-        .len() as u64
-        + super::read::FRAME_HEADER;
+    let framed = crate::runner::reply_frame_bytes(&encoded);
     if framed > super::read::FRAME_LIMIT {
         return Err(Refusal::new(
             errors::TOO_LARGE,
