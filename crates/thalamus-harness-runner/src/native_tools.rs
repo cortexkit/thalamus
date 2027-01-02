@@ -1030,6 +1030,9 @@ pub(crate) struct CallIdentity<'a> {
     pub record: Option<&'a DispatchRecorder<'a>>,
     /// Sample sibling results after opening the route, immediately before dispatch.
     pub step: Option<&'a StepSnapshot<'a>>,
+    /// The picture types that the model which made the call takes, or `None` when nobody says
+    /// them. A provider then answers with PNG or JPEG.
+    pub image_types: Option<Vec<String>>,
     /// The call's durable record, when the caller keeps one (`head_tools`).
     pub log: Option<Arc<dyn CallLog>>,
     /// A stop accepted since the host first claimed this key, even before the lane existed.
@@ -4276,6 +4279,9 @@ impl OwnerLane {
                         .into();
                     }
                 }
+            }
+            if let Some(types) = &identity.image_types {
+                body[cortexkit_role_tool_provider::call::IMAGE_TYPES_FIELD] = json!(types);
             }
             // When the call was first refused without being forwarded, and when it was last
             // sent again.

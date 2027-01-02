@@ -425,7 +425,12 @@ fn answered(
     computer: Option<String>,
     as_json: bool,
 ) -> io::Result<()> {
-    let sentence = sentence(placed.is_some(), undone, seen, computer.as_deref());
+    let mut sentence = sentence(placed.is_some(), undone, seen, computer.as_deref());
+    if let Some(placed) = placed {
+        for stayed in &placed.stayed {
+            sentence.push_str(&format!(" {} stayed: {}.", stayed.name, stayed.reason));
+        }
+    }
     if as_json {
         // The codes stand for the sentence, so that an app can say it in its own words.
         let answer = match (placed, undone) {
@@ -1035,6 +1040,7 @@ mod tests {
             check_placement: None,
             ask_run: None,
             confirm: None,
+            undo_files: None,
             removals: None,
             chats: None,
             carry: None,

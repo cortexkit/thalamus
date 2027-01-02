@@ -40,6 +40,7 @@ impl Lane {
             name,
             CallIdentity {
                 step: None,
+                image_types: None,
                 tool_call_id: call_id,
                 call_key: call_id,
                 record: None,
