@@ -2,7 +2,7 @@
 use super::*;
 
 async fn ask(chat: &Sealed, history: bool, params: Value) -> Result<Value, Refusal> {
-    let (runner, owner) = (&chat.rig.runner, owner(chat));
+    let (runner, owner) = (&chat.rig.runner, chat.owner());
     let page = if history {
         runner.history(&owner, &params).await?
     } else {
@@ -75,7 +75,7 @@ async fn the_newest_messages_stop_at_the_sealed_ones() {
     let newest = ask(&chat, false, json!({"limit": 200, "sealed_first": true}));
     let newest = newest.await.unwrap();
     assert_eq!(newest["sealed_through"], border.ordinal);
-    let head = chat.rig.runner.head(&owner(&chat), &json!({})).await;
+    let head = chat.rig.runner.head(&chat.owner(), &json!({})).await;
     assert_eq!(head.unwrap()["sealed_through"], border.ordinal);
     assert_eq!(numbers(&newest)[0], border.ordinal + 1);
     assert_eq!(newest.get("row_shape"), None);

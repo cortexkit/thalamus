@@ -42,6 +42,8 @@ const PAGE: u32 = 100;
 /// stored, and an operation starts one on every call, so the first read asks for only a
 /// few messages; a later page asks for [`PAGE`].
 const FIRST_PAGE: u32 = 8;
+/// How long a pass waits for the server's word on whether the chat is at work.
+const ACTIVE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 /// The most messages one batch hands the runner, and how many an intake's first batch does.
 const BATCH: usize = 500;
 const FIRST_BATCH: usize = moved::BATCH;
@@ -153,6 +155,16 @@ struct CatchUp {
     /// the interval after it oldest-first so each committed batch is a durable prefix.
     order: &'static str,
     cursor: Option<String>,
+}
+
+/// Whether the chat is at work, as its server says. A server that is busy with the turns of its
+/// other chats holds nobody up: the chat is looked at again a little later.
+async fn activity_of(client: &Client, native: &str) -> Activity {
+    match tokio::time::timeout(ACTIVE_WAIT, client.active(native)).await {
+        Ok(Ok(true)) => Activity::Busy,
+        Ok(Ok(false)) => Activity::Idle,
+        Ok(Err(_)) | Err(_) => Activity::Unknown,
+    }
 }
 
 struct Pass {
@@ -707,8 +719,8 @@ impl Driver {
     /// Bring `native`'s new finished messages in. Answers whether the session is still
     /// running, and whether the pass handed the runner anything (new or changed messages,
     /// or an undo). With `quiet`, a pass that finds nothing new and nothing removed stops
-    /// there, without reporting to the runner or asking whether the session runs (and
-    /// answers [`Activity::Unknown`]).
+    /// there, without reporting to the runner, and none waits to hear whether the session
+    /// runs (each answers [`Activity::Unknown`]).
     async fn pass(self: &Arc<Self>, native: &str, quiet: bool) -> Result<Pass, Failure> {
         let _activity = self.host.activity();
         let lock = self.pass_lock(native);
@@ -850,6 +862,11 @@ impl Driver {
                 let bytes =
                     rows.iter().map(super::json_size).sum::<usize>() + super::json_size(&cursors);
                 Some((rows, cursors, bytes))
+            } else if let Some(page) = self
+                .page_on_disk(native, order, cursor.as_deref(), size, budget.bytes_left())
+                .await
+            {
+                Some(page)
             } else {
                 #[cfg(test)]
                 let _part = cost::part("list: page from the server");
@@ -1236,10 +1253,35 @@ impl Driver {
             runner.compaction_wrote(&reference);
         }
         let stored_at = started.elapsed();
-        let activity = match client.active(native).await {
-            Ok(true) => Activity::Busy,
-            Ok(false) => Activity::Idle,
-            Err(_) => Activity::Unknown,
+        let handed_over = removed || retaken || !unchanged;
+        if handed_over {
+            // The session's agent stream, if it has one, follows what this pass handed over:
+            // a note never blocks, and the stream is written by its own task.
+            if removed || retaken {
+                runner.note_agent_stream_change(&reference, crate::agent_streams::Change::Removed);
+            }
+            runner.note_agent_stream_change(&reference, crate::agent_streams::Change::Finished);
+        }
+        let ended = {
+            let (runner, reference) = (Arc::downgrade(&runner), reference.clone());
+            move |activity| {
+                if handed_over && activity == Activity::Idle {
+                    let change = crate::agent_streams::Change::RunEnded;
+                    if let Some(runner) = runner.upgrade() {
+                        runner.note_agent_stream_change(&reference, change);
+                    }
+                }
+            }
+        };
+        // Everything is stored by now, and who asked for a quiet pass waits for nothing else.
+        let activity = if quiet {
+            let native = native.to_owned();
+            tokio::spawn(async move { ended(activity_of(&client, &native).await) });
+            Activity::Unknown
+        } else {
+            let activity = activity_of(&client, native).await;
+            ended(activity);
+            activity
         };
         let ms = |from: std::time::Duration, to: std::time::Duration| {
             to.saturating_sub(from).as_millis() as u64
@@ -1252,21 +1294,7 @@ impl Driver {
             store_ms = ms(kept, stored_at),
             active_ms = ms(stored_at, started.elapsed()),
             "a pass handed the runner messages");
-        // The session's agent stream, if it has one, follows what this pass handed over:
-        // a note never blocks, and the stream is written by its own task.
-        if removed || retaken {
-            runner.note_agent_stream_change(&reference, crate::agent_streams::Change::Removed);
-        }
-        if removed || retaken || !unchanged {
-            runner.note_agent_stream_change(&reference, crate::agent_streams::Change::Finished);
-            if activity == Activity::Idle {
-                runner.note_agent_stream_change(&reference, crate::agent_streams::Change::RunEnded);
-            }
-        }
-        Ok(Pass::done(
-            activity,
-            removed || retaken || !unchanged || took_file || edited,
-        ))
+        Ok(Pass::done(activity, handed_over || took_file || edited))
     }
 
     fn save_catch_up(self: &Arc<Self>, native: &str, progress: CatchUp) {
@@ -1320,6 +1348,46 @@ impl Driver {
         }
     }
 
+    /// The page of `native` that the server would list, from the server's database. The server
+    /// answers between the turns of its other chats; an event goes out only after its change is in
+    /// the database. A reply that is being written lacks its live words here, and a pass takes in
+    /// nothing of such a reply. `None` when the server has to be asked, as for a page forwards.
+    async fn page_on_disk(
+        &self,
+        native: &str,
+        order: &str,
+        cursor: Option<&str>,
+        limit: u32,
+        bytes: usize,
+    ) -> Option<(Vec<Value>, Value, usize)> {
+        #[cfg(test)]
+        let _part = cost::part("list: page from the database");
+        let before = match cursor {
+            _ if order != "desc" => return None,
+            Some(cursor) => Some(super::fetch_budget::is_before(cursor)?),
+            None => None,
+        };
+        let (server, native) = (self.host.server_key(), native.to_owned());
+        tokio::task::spawn_blocking(move || {
+            let before = before.as_deref();
+            super::content::page_before(&server, &native, before, limit as usize, bytes)
+        })
+        .await
+        .ok()?
+    }
+
+    /// Message `mid` from the server's database, unless the server may know more of it.
+    async fn finished_on_disk(&self, native: &str, mid: &str) -> Option<Value> {
+        let (server, native) = (self.host.server_key(), native.to_owned());
+        let mid = mid.to_owned();
+        let row = tokio::task::spawn_blocking(move || {
+            super::content::messages_on_disk(&server, &native, &[&mid]).remove(&mid)
+        });
+        row.await
+            .ok()?
+            .filter(|row| row["type"] != "assistant" || row["time"]["completed"].is_number())
+    }
+
     /// The messages OpenCode rewrote since `native`'s last pass, each as the server serves
     /// it now (`None` when it holds none by that id), for the host's kept transcript:
     /// those not among `fresh`, which the pass read anyway. An ascending pass does not
@@ -1347,9 +1415,15 @@ impl Driver {
                 }
                 continue;
             }
-            let Ok(row) = client.message(native, mid).await else {
-                self.keep_rewrites(native, mids);
-                return None;
+            let row = match self.finished_on_disk(native, mid).await {
+                Some(row) => Some(row),
+                None => match client.message(native, mid).await {
+                    Ok(row) => row,
+                    Err(_) => {
+                        self.keep_rewrites(native, mids);
+                        return None;
+                    }
+                },
             };
             rows.push((mid.clone(), row));
         }
@@ -3713,6 +3787,8 @@ mod history_intake_tests;
 mod live_order_tests;
 #[cfg(test)]
 mod marker_refused_tests;
+#[cfg(test)]
+mod newest_on_disk_tests;
 
 #[cfg(test)]
 mod rewrite_tests;

@@ -95,7 +95,7 @@ fn launch(command: &mut Command) -> (OwnerWatch, u32) {
 #[cfg(target_os = "linux")]
 fn launch_check(child_file: &Path) -> (OwnerWatch, u32, u32) {
     let mut command = Command::new("/bin/sh");
-    command.args(["-c", "trap 'exit 0' TERM; (trap '' TERM; exec sleep 8) & printf '%s\\n' \"$!\" > \"$1\"; wait", "check"])
+    command.args(["-c", "trap 'exit 0' TERM; (trap '' TERM; exec sleep 120) & printf '%s\\n' \"$!\" > \"$1\"; wait", "check"])
         .arg(child_file).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     let prepared = PreparedWatch::install_private_group(
         &mut command,
@@ -132,14 +132,20 @@ fn completing_a_private_check_stops_its_app_and_children() {
     let (mut watch, app, child) = launch_check(&scratch.0.join("grandchild"));
     watch.close_owner();
     assert!(watch.wait_supervisor().unwrap().success());
-    let deadline = Instant::now() + Duration::from_secs(2);
+    // A busy machine can take seconds to end a killed process. Left alone, the child lives for
+    // two minutes, so a child that wasn't killed is still found.
+    let deadline = Instant::now() + Duration::from_secs(30);
     while alive(child) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(!alive(app), "check app survived its supervisor");
+    let about = |file: &str| fs::read_to_string(format!("/proc/{child}/{file}"));
     assert!(
         !alive(child),
-        "check app's child ignored TERM and was not killed before the reap"
+        "check app's child ignored TERM and was not killed before the reap: {:?} {:?} {:?}",
+        about("status"),
+        about("wchan"),
+        about("cmdline"),
     );
 }
 
@@ -645,7 +651,8 @@ fn foreign_fork_owner_death(name: &str, during_install: bool, before_registratio
     // The outer test, not the killed module, controls this child's release.
     drop(gate_write);
     owner_event_at(&trace, "foreign fork released");
-    let cleanup = Instant::now() + Duration::from_secs(10);
+    // A busy computer can take long to run the released child.
+    let cleanup = Instant::now() + Duration::from_secs(60);
     while ids.iter().any(|pid| alive(*pid)) && Instant::now() < cleanup {
         std::thread::sleep(Duration::from_millis(5));
     }

@@ -3,6 +3,7 @@
 //! runs that its own sends opened.
 use super::*;
 use crate::runner::stand_in::binding_as;
+use std::collections::BTreeSet;
 use std::sync::atomic::Ordering::SeqCst;
 
 const RUN_READS: [&str; 2] = ["run.result", "run.tool_calls"];
@@ -126,26 +127,30 @@ fn hold(f: &Fixture) {
 }
 
 /// A module that the plan names reads everything there is to read of the session, and one that it
-/// doesn't name nothing. The reads left out here have rules of their own.
+/// doesn't name nothing. Only for output references the session's scope is enough. The statuses
+/// left out here belong to their senders.
 #[tokio::test]
 async fn every_read_of_a_session_is_for_the_readers_that_its_plan_names() {
-    let own_rule = [
-        ops::SESSION_OUTPUT_REFS,
-        ops::SESSION_OUTPUT_REF_READ,
-        ops::SEND_STATUS,
-        ops::SESSION_SEND_STATUS,
-    ];
+    let of_senders = [ops::SEND_STATUS, ops::SESSION_SEND_STATUS];
+    let references = [ops::SESSION_OUTPUT_REFS, ops::SESSION_OUTPUT_REF_READ];
     let (f, own, _) = two_runs(Some(json!(["listed"]))).await;
     let reads = crate::runner::admission::READ_OPS.iter().copied();
-    for method in reads.filter(|method| !own_rule.contains(method)) {
-        for (name, reads) in [("listed", true), ("stranger", false)] {
-            let caller = binding_as(name);
+    for method in reads.filter(|method| !of_senders.contains(method)) {
+        for (name, scoped) in [
+            ("listed", true),
+            ("listed", false),
+            ("else", true),
+            ("else", false),
+        ] {
+            let mut caller = binding_as(name);
+            caller.stamp = caller.stamp.filter(|_| scoped);
             // A subscription isn't an answer, so it has a way of its own in.
             let admitted = match method {
                 ops::SESSION_SUBSCRIBE => f.runner.admit_session(&caller, method).is_ok(),
                 _ => admits(&f, &caller, method, &own).await,
             };
-            assert_eq!(admitted, reads, "{method} for the {name}");
+            let expected = name == "listed" || (scoped && references.contains(&method));
+            assert_eq!(admitted, expected, "{method} for {name}, scoped {scoped}");
         }
     }
 }
@@ -258,4 +263,91 @@ async fn a_message_whose_run_has_no_record_here_ends_that_run() {
         .with_conn_fenced(|tx| tx.execute("DELETE FROM harness_runner_run", []))
         .unwrap();
     assert_eq!(finals().await, [false, true, false, true]);
+}
+
+/// Who may ask for what in a chat whose plan names readers, senders and a compaction provider.
+#[tokio::test]
+async fn every_operation_is_for_those_that_the_plan_names() {
+    let f = fixture();
+    f.host.compaction.store(true, SeqCst);
+    let mut first = send("hello", "first");
+    first["plan"] = worker_plan();
+    first["plan"]["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+    first["plan"]["senders"] = json!([{"module": "sender", "idle_start": true},
+        {"module": "stopper", "idle_start": true, "interrupt": true}]);
+    first["plan"]["readers"] = json!(["reader"]);
+    f.call(&owner(), "session.send", first).await.unwrap();
+    let reader = [
+        ops::ROLE_DESCRIBE,
+        ops::RUN_RESULT,
+        ops::RUN_STATUS,
+        ops::RUN_TOOL_CALLS,
+        ops::SESSION_HEAD,
+        ops::SESSION_HISTORY,
+        ops::SESSION_MEDIA_READ,
+        ops::SESSION_OUTLINE,
+        ops::SESSION_OUTPUT_REF_READ,
+        ops::SESSION_OUTPUT_REFS,
+        ops::SESSION_PLAN_VIEW,
+        ops::SESSION_READ,
+        ops::SESSION_SUBSCRIBE,
+    ];
+    let sender = [
+        ops::SEND_STATUS,
+        ops::SESSION_PROMOTE,
+        ops::SESSION_SEND,
+        ops::SESSION_SEND_STATUS,
+        ops::SESSION_UPLOAD_APPEND,
+        ops::SESSION_UPLOAD_BEGIN,
+        ops::SESSION_UPLOAD_COMMIT,
+        ops::SESSION_UPLOAD_STATUS,
+    ];
+    let stopper = [&sender[..], &[ops::RUN_CANCEL, ops::SESSION_STOP_ALL]].concat();
+    let provider = [
+        ops::ROLE_DESCRIBE,
+        ops::RUN_RESULT,
+        ops::RUN_TOOL_CALLS,
+        ops::SESSION_HEAD,
+        ops::SESSION_HISTORY,
+        ops::SESSION_MEDIA_READ,
+        ops::SESSION_OUTLINE,
+        ops::SESSION_OUTPUT_REF_READ,
+        ops::SESSION_OUTPUT_REFS,
+        ops::SESSION_READ,
+    ];
+    let served = [crate::runner::OPS, crate::runner::OPS_PI].concat();
+    let served: BTreeSet<&str> = served.into_iter().collect();
+    for (name, operations) in [
+        ("reader", &reader[..]),
+        ("sender", &sender[..]),
+        ("stopper", &stopper[..]),
+        ("magic-context", &provider[..]),
+        ("else", &[]),
+    ] {
+        let mut caller = binding_as(name);
+        caller.stamp = None;
+        caller.role_versions = Some([("llm-runner".to_owned(), "v1".to_owned())].into());
+        let admitted = |method: &&str| f.runner.admit_session(&caller, method).is_ok();
+        let may: BTreeSet<&str> = served.iter().copied().filter(admitted).collect();
+        assert_eq!(may, operations.iter().copied().collect(), "{name}");
+    }
+    let mut operator = owner();
+    operator.principal = Some(subc_protocol::Principal::Direct);
+    for caller in [owner(), operator] {
+        let described = f.runner.admit_session(&caller, ops::ROLE_DESCRIBE);
+        described.unwrap();
+    }
+}
+
+/// Without a list of readers a runner keeps who may ask: everybody, as what it can do is no secret.
+#[tokio::test]
+async fn everybody_may_ask_what_the_runner_can_do_when_the_plan_names_no_readers() {
+    let f = fixture();
+    let stranger = binding_as("else");
+    let describe = || f.runner.admit_session(&stranger, ops::ROLE_DESCRIBE);
+    describe().unwrap();
+    let mut first = send("hello", "first");
+    first["plan"] = worker_plan();
+    f.call(&owner(), "session.send", first).await.unwrap();
+    describe().unwrap();
 }
