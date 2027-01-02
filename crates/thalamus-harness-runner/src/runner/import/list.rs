@@ -67,7 +67,7 @@ enum Subagent {
     Maybe,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Code {
     UnprovenVersion,
@@ -79,7 +79,7 @@ pub(crate) enum Code {
     Unreadable,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Unsupported {
     pub(crate) code: Code,
     pub(crate) entry: Option<String>,
@@ -91,7 +91,7 @@ impl Unsupported {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct JournalCheck {
     pub(crate) unsupported: Option<Unsupported>,
     message_count: u64,

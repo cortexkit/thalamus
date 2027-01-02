@@ -57,10 +57,27 @@ pub(super) fn continuation(
     Ok(Some(next.to_owned()))
 }
 
+/// The server's cursor for the messages before `id`, which it gives with a page that ends there.
+pub(super) fn before(id: &str) -> String {
+    cursor(id, "desc")
+}
+
+/// The message that a cursor for the messages before it names.
+pub(super) fn is_before(cursor: &str) -> Option<String> {
+    let cursor = URL_SAFE_NO_PAD.decode(cursor).ok()?;
+    let cursor: serde_json::Value = serde_json::from_slice(&cursor).ok()?;
+    let backward = cursor["order"] == "desc" && cursor["direction"] == "next";
+    backward.then(|| cursor["id"].as_str().map(str::to_owned))?
+}
+
+fn cursor(id: &str, order: &str) -> String {
+    let cursor = serde_json::json!({"id": id, "order": order, "direction": "next"});
+    URL_SAFE_NO_PAD.encode(cursor.to_string())
+}
+
 /// OpenCode 2.4.2's ascending next-page cursor, starting just after a row read as
 /// the surviving anchor in descending order. A reverse-page cursor would instead
 /// skip a different range and return it in descending order.
 pub(super) fn ascending_after(id: &str) -> String {
-    URL_SAFE_NO_PAD
-        .encode(serde_json::json!({"id": id, "order": "asc", "direction": "next"}).to_string())
+    cursor(id, "asc")
 }
