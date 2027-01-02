@@ -1263,11 +1263,13 @@ impl Driver {
             runner.note_agent_stream_change(&reference, crate::agent_streams::Change::Finished);
         }
         let ended = {
-            let (runner, reference) = (runner.clone(), reference.clone());
+            let (runner, reference) = (Arc::downgrade(&runner), reference.clone());
             move |activity| {
                 if handed_over && activity == Activity::Idle {
                     let change = crate::agent_streams::Change::RunEnded;
-                    runner.note_agent_stream_change(&reference, change);
+                    if let Some(runner) = runner.upgrade() {
+                        runner.note_agent_stream_change(&reference, change);
+                    }
                 }
             }
         };
