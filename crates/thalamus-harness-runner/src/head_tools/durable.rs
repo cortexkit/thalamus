@@ -1353,9 +1353,15 @@ impl HeadTools {
             let (late_published, late_ready) = watch::channel(false);
             let kept_restart = || runner.restarting_with_held_session(&sent.reference);
             let execute = async {
-                let position = runner
-                    .model_tool_position(&sent.reference, &sent.key, &sent.call)
-                    .await;
+                let session = runner.session(&sent.reference).ok().flatten();
+                let position = match &session {
+                    Some(session) => {
+                        runner
+                            .model_tool_position(&sent.reference, session, &sent.key, &sent.call)
+                            .await
+                    }
+                    None => None,
+                };
                 let step = |provider: &str| {
                     let position = position.as_ref()?;
                     let prefix = sent.key.strip_suffix(&sent.call)?;
@@ -1390,6 +1396,9 @@ impl HeadTools {
                     call_key: &sent.provider_key,
                     record: Some(&dispatch),
                     step: Some(&step),
+                    image_types: session
+                        .as_ref()
+                        .and_then(|session| runner.image_types(&sent.reference, session)),
                     log: Some(log.clone()),
                     cancelled: Some(&sent.cancelled),
                     upgrade: Some(&runner.daemon_upgrade),

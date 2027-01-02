@@ -478,6 +478,7 @@ impl Rig {
                 "work",
                 CallIdentity {
                     step: None,
+                    image_types: None,
                     upgrade: None,
                     cancelled: None,
                     tool_call_id: "call_1",

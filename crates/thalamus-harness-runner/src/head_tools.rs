@@ -912,6 +912,7 @@ impl HeadTools {
                     &tool,
                     CallIdentity {
                         step: None,
+                        image_types: None,
                         tool_call_id: &key,
                         call_key: &key,
                         record: Some(&dispatch),
