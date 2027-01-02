@@ -320,6 +320,12 @@ pub const TABLES: &[(&str, Treatment, CarryTreatment, SnapshotTreatment)] = {
             Local,
         ),
         (
+            "harness_runner_fetched",
+            NotMoved("fetch provenance describes the computer that fetched the chat"),
+            Ref,
+            Local,
+        ),
+        (
             "harness_runner_stream_version",
             NotMoved("the noted version belongs to the source session-ref container"),
             Ref,

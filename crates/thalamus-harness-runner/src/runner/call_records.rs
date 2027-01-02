@@ -382,11 +382,11 @@ impl Runner {
     pub(crate) async fn model_tool_position(
         &self,
         reference: &str,
+        session: &SessionRecord,
         key: &str,
         call: &str,
     ) -> Option<super::host::ToolPosition> {
-        let session = self.session(reference).ok()??;
-        self.host_for(&session)
+        self.host_for(session)
             .ok()?
             .tool_position(reference, &session.host.as_ref()?.native_id.0, key, call)
             .await

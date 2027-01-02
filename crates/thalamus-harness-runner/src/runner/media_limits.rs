@@ -197,6 +197,15 @@ impl Content {
     }
 }
 
+/// A picture type as the catalog names it, which is a MIME type or its last part alone.
+fn image_format(name: &str) -> String {
+    let name = name.to_ascii_lowercase();
+    match name.strip_prefix("image/").unwrap_or(&name) {
+        "jpg" => "jpeg".to_owned(),
+        format => format.to_owned(),
+    }
+}
+
 impl Candidate<'_> {
     fn kind(&self) -> MediaKind {
         if self.mime.starts_with("image/") {
@@ -214,15 +223,8 @@ impl Candidate<'_> {
             if formats.is_empty() {
                 return Some(MediaNoteReason::Modality);
             }
-            let normalize = |name: &str| {
-                let name = name.to_ascii_lowercase();
-                match name.strip_prefix("image/").unwrap_or(&name) {
-                    "jpg" => "jpeg".to_owned(),
-                    format => format.to_owned(),
-                }
-            };
-            let mime = normalize(&self.mime);
-            if !formats.iter().any(|name| normalize(name) == mime) {
+            let mime = image_format(&self.mime);
+            if !formats.iter().any(|name| image_format(name) == mime) {
                 return Some(MediaNoteReason::Mime);
             }
         }
@@ -806,6 +808,27 @@ impl Runner {
             })
             .ok()
             .flatten()
+    }
+
+    /// The picture types that the model of the session's latest request takes, for the provider
+    /// of a call that this model made: it can then send a smaller type than PNG. `None` when
+    /// the model catalog doesn't name them. On hosts other than Pi it's also `None` after a
+    /// module restart, until the next request.
+    /// When a later request goes to a model that doesn't take a picture's type, that request
+    /// carries a note in its place ([`Candidate::per_item`]).
+    pub(crate) fn image_types(
+        &self,
+        reference: &str,
+        session: &SessionRecord,
+    ) -> Option<Vec<String>> {
+        let facts = self.latest_serving_facts(reference, session)?;
+        let named = facts.media.image_formats.as_ref()?;
+        Some(
+            named
+                .iter()
+                .map(|name| format!("image/{}", image_format(name)))
+                .collect(),
+        )
     }
 
     fn request_media_facts(
