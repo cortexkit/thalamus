@@ -1575,6 +1575,7 @@ LOCAL_HOST_BINARY = {
     # THALAMUS_TEST_CLAUDE_CODE_UPSTREAM=standin sends it to the stand-in model instead.
     # Without either it refuses to run.
     "thalamus-harness-module runner::tests_claude_code_real::compaction_live::real_claude_code_renders_a_view_mid_tool_loop_on_a_live_model",
+    "thalamus-harness-module runner::tests_claude_code_real::stopped_reply::real_claude_code_leaves_a_stopped_answer_out_when_its_program_has_ended",
     "thalamus-harness-module runner::tests_claude_code_real::stopped_reply::real_claude_code_leaves_a_stopped_answer_out_of_the_chat",
     "thalamus-harness-module runner::tests_claude_code_real::stopped_reply::real_claude_code_shows_nothing_of_its_own_right_after_a_stop",
     "thalamus-harness-module antigravity::host::tests_real::stopped_reply::real_antigravity_a_stopped_reply_is_neither_shown_nor_sent",
