@@ -87,6 +87,37 @@ pub(crate) const TEST_SCHEMA: &str = "
     CREATE INDEX `session_message_session_type_seq_idx` ON `session_message` (`session_id`,`type`,`seq`);
     CREATE INDEX `session_part_session_message_idx` ON `session_part` (`session_id`,`message_id`,`ordinal`);";
 
+/// A server's database with one chat in it, for tests.
+#[cfg(test)]
+pub(crate) struct TestChat {
+    database: rusqlite::Connection,
+    chat: String,
+}
+
+#[cfg(test)]
+impl TestChat {
+    pub(crate) fn new(server: &str, chat: &str) -> Self {
+        let path = database(server);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let database = rusqlite::Connection::open(&path).unwrap();
+        database.execute_batch(TEST_SCHEMA).unwrap();
+        let chats = "CREATE TABLE session_v2(id TEXT PRIMARY KEY, directory TEXT NOT NULL,
+            parent_id TEXT, fork_session_id TEXT, fork_boundary TEXT, revert TEXT,
+            version TEXT NOT NULL);";
+        database.execute_batch(chats).unwrap();
+        let row = "INSERT INTO session_v2(id,directory,version) VALUES(?1,'/place','2.7.0')";
+        database.execute(row, [chat]).unwrap();
+        let chat = chat.to_owned();
+        Self { database, chat }
+    }
+
+    pub(crate) fn write(&self, id: &str, kind: &str, seq: i64, data: &str) {
+        let row = rusqlite::params![id, self.chat, kind, seq, data];
+        let insert = "INSERT INTO session_message VALUES(?1,?2,?3,?4,1,1,?5)";
+        self.database.execute(insert, row).unwrap();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

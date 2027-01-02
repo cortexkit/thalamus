@@ -2264,6 +2264,11 @@ message form (`row_shape: "broca"`). Each such page and `session.head` say with
 `sealed_through` up to which message that goes. The number rises with each summary and doesn't
 change `history_version`. It is lower than the summary's end while the files are being written,
 and 0 when nothing is sealed or the files can't be read; the harness's own rows then stand in.
+When a message can't be sealed, or the sealed files are damaged, `session.head` says so with
+`seal_blocked: {reason, message}`: changing the harness of this chat would be refused now with
+`sealed_history_unavailable` for the same reason. A cause that passes by itself, such as a full
+disk, isn't said, and the member can be missing because the runner hasn't looked yet. After a
+restart it looks again.
 
 `session.outline` says what a chat holds without its words: for each message who wrote it, how
 much text and how many files and thoughts it has, which tools it called and how the calls ended,
@@ -2749,7 +2754,8 @@ off. A chat on hold keeps what waits in it until it is woken.
 Reason `start_refused` says that the send's own run was refused before its first step, and the
 run's error says why: no turn can run on its model any more, the session's scope ended, the
 program couldn't start with a plan change that the turn needs, or the send waited for the plan's
-limit for 14 days. A run whose routing decision was refused ends its send with `routing_refused`.
+limit for 14 days. A run whose routing decision was refused ends its send the same way; versions
+before 0.1.14 said `routing_refused` there.
 
 A `session.entries` read that needs messages from before the session's window (the
 messages after its cut) reads just those messages from the host, and numbers their parts

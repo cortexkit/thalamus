@@ -31,7 +31,7 @@ use cortexkit_store::SqliteStore;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -60,6 +60,8 @@ const HURRY: Duration = Duration::from_secs(30);
 const WAITING: &str = "waiting";
 const CHECK: &str = "check";
 pub(super) const WRITTEN_SINCE_RESTORE: &str = "written_since_restore";
+/// Nobody can tell whether the chat's harness data are here.
+const FILES_UNREADABLE: &str = "chat_files_unreadable";
 /// An import into the harness was started and hasn't been checked yet.
 const IMPORTING: &str = "importing";
 const ELSEWHERE: &str = "elsewhere";
@@ -201,9 +203,12 @@ fn list(
                 Ok(true) if agent => listed.push((session, CHECK, now)),
                 Err(error) => {
                     tracing::warn!(target: "agent_streams", %session, %error, "a restored chat's files couldn't be checked");
-                    if agent {
-                        listed.push((session, CHECK, now));
-                    }
+                    // The background task looks for the files again when it takes the chat.
+                    listed.push(if agent {
+                        (session, CHECK, now)
+                    } else {
+                        (session, WAITING, record.last_activity)
+                    });
                 }
                 Ok(true) => {}
             }
@@ -272,15 +277,15 @@ pub(crate) fn list_after_thaw(
 /// runs yet at the start.
 fn present(source: &Source, databases: &mut Databases) -> Result<bool, crate::Error> {
     match source {
-        Source::File { path } => Ok(path.try_exists()?),
-        Source::Journal { file, .. } => Ok(file.try_exists()?),
+        Source::File { path } => is_there(path),
+        Source::Journal { file, .. } => is_there(file),
         Source::Records {
             database, native, ..
         } => {
             let reader = match databases.entry(database.clone()) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    if !database.try_exists()? {
+                    if !is_there(database)? {
                         return Ok(false);
                     }
                     entry.insert(crate::host_db::open_readonly(database)?)
@@ -295,6 +300,32 @@ fn present(source: &Source, databases: &mut Databases) -> Result<bool, crate::Er
             })
         }
     }
+}
+
+/// Whether `path`, which a chat's record names, is there for this user. The record can be from
+/// another account of this computer, whose home is closed to everybody else: what lies there is
+/// no more at hand than on a lost computer.
+fn is_there(path: &Path) -> Result<bool, crate::Error> {
+    match path.try_exists() {
+        Err(error)
+            if error.kind() == std::io::ErrorKind::PermissionDenied
+                && std::env::home_dir().is_some_and(|home| !path.starts_with(home)) =>
+        {
+            Ok(false)
+        }
+        found => Ok(found?),
+    }
+}
+
+/// [`present`] for the chat of `record`, off the async threads.
+async fn has_files(record: &SessionRecord) -> Result<Result<bool, String>, crate::Error> {
+    let source = record.content.as_ref().and_then(Source::of);
+    let look = move || {
+        source.map_or(Ok(false), |(source, _)| {
+            present(&source, &mut HashMap::new()).map_err(|error| error.to_string())
+        })
+    };
+    Ok(tokio::task::spawn_blocking(look).await?)
 }
 
 /// The listed chats, each with what its callers are told.
@@ -555,7 +586,8 @@ impl Row {
     fn failing(&self) -> bool {
         let code = self.code.as_deref();
         (self.waits() && !self.needs_folder() && code.is_some_and(|code| !passes(code)))
-            || (self.state == CHECK && code == Some(WRITTEN_SINCE_RESTORE))
+            || (self.state == CHECK
+                && [Some(WRITTEN_SINCE_RESTORE), Some(FILES_UNREADABLE)].contains(&code))
             || (self.held_files
                 && self.state == ELSEWHERE
                 && code.is_some_and(|code| code != "stream_elsewhere" && !passes(code)))
@@ -1028,21 +1060,14 @@ impl Worker {
         answer: Option<Answer>,
     ) -> Result<(), crate::Error> {
         let session = &row.session;
-        let source = record.content.as_ref().and_then(Source::of);
-        let there = tokio::task::spawn_blocking(move || {
-            source.map_or(Ok(false), |(source, _)| {
-                present(&source, &mut HashMap::new())
-            })
-        })
-        .await?;
-        let there = match there {
+        let there = match has_files(record).await? {
             Ok(there) => there,
-            Err(error) => {
+            Err(why) => {
                 return self.failed(
                     runner,
                     row.clone(),
                     now,
-                    Refused::new("chat_files_unreadable", error.to_string()),
+                    Refused::new(FILES_UNREADABLE, why),
                 )
             }
         };
@@ -1169,9 +1194,37 @@ impl Worker {
                 };
                 self.recover(runner, &next, now, record, Some(answer)).await
             }
-            (Answer::Yes(_) | Answer::NotBackedUp, None) | (Answer::Elsewhere { .. }, Some(_)) => {
-                self.finish_check(runner, session)
+            (answer @ (Answer::Yes(_) | Answer::NotBackedUp), None) => {
+                match has_files(record).await? {
+                    Ok(true) => self.finish_check(runner, session),
+                    // The start couldn't tell, or the files went since. Taken off the list now,
+                    // the chat would never come back: only a restored store makes this list.
+                    Ok(false) => {
+                        if !runner.close_until_back(session)? {
+                            return self.put_off(runner, row, now + AWAY);
+                        }
+                        let next = Row {
+                            state: WAITING.into(),
+                            attempts: 0,
+                            code: None,
+                            reason: None,
+                            ..row.clone()
+                        };
+                        self.recover(runner, &next, now, record, Some(answer)).await
+                    }
+                    Err(why) => {
+                        let next = Row {
+                            due: now + retry_pause(row.attempts),
+                            attempts: row.attempts.saturating_add(1),
+                            code: Some(FILES_UNREADABLE.into()),
+                            reason: Some(why),
+                            ..row.clone()
+                        };
+                        self.save(runner, &next).map(drop)
+                    }
+                }
             }
+            (Answer::Elsewhere { .. }, Some(_)) => self.finish_check(runner, session),
             (Answer::Later { code, reason, .. }, _) => {
                 let keep_failure = row.code.as_deref() == Some(WRITTEN_SINCE_RESTORE);
                 let next = Row {

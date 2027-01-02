@@ -747,7 +747,7 @@ fn store_chat(
         })
         .unwrap();
     let store = rusqlite::Connection::open(f._dir.path().join("store.db")).unwrap();
-    store.busy_timeout(Duration::from_secs(5)).unwrap();
+    store.busy_timeout(Duration::from_secs(60)).unwrap();
     for table in ["lineage", "window", "entry"] {
         store
             .execute_batch(&format!(

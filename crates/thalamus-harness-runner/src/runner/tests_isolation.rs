@@ -780,6 +780,76 @@ async fn a_run_ended_while_a_pass_waited_on_the_host_keeps_its_ending() {
     assert_eq!(status, ended, "the run's ending changed after it ended");
 }
 
+/// The host is done with a whole turn: it answered, took in a steer and answered that, too. The
+/// runner has read only the first answer so far. The run must not end with that one: whoever waits
+/// for its result would get the wrong answer, and the steer would count as undelivered.
+#[tokio::test]
+async fn a_run_does_not_end_with_the_answer_before_a_steer_that_its_host_already_took_in() {
+    let rig = stand_in::fixture();
+    let owner = stand_in::owner();
+    let reference = owner.session_ref().unwrap();
+    rig.call(&owner, "session.send", tests::send("hello", "first"))
+        .await
+        .unwrap();
+    rig.handover_finished(&reference).await;
+    *rig.host.inbox_next_steer.lock().unwrap() = true;
+    let mut steer = tests::send("also this", "steer");
+    steer["delivery"] = json!("steer");
+    let sent = rig.call(&owner, "session.send", steer).await.unwrap();
+    rig.handover_finished(&reference).await;
+    let status = || {
+        let run = json!({"run_id": sent["run_id"]});
+        rig.call(&owner, "run.status", run)
+    };
+
+    let native = rig.host.only();
+    let (delivery, message, text) = {
+        let mut sessions = rig.host.sessions.lock().unwrap();
+        sessions
+            .get_mut(&native)
+            .unwrap()
+            .inbox
+            .pop_front()
+            .unwrap()
+    };
+    rig.host.answer(&native, "to the first");
+    // A host with a waiting steer stays at work between the two answers.
+    rig.host.start_turn(&native);
+    rig.runner.catch_up(&reference).await;
+    let between = status().await.unwrap();
+    assert_eq!(between["state"], "active", "{between}");
+    rig.host
+        .push(json!({"id": message, "type": "user", "time": {"created": 1}, "text": text}));
+    rig.host.answer(&native, "to both");
+    rig.runner.observe(&reference).await;
+    // From the store: the operation would read the host's messages first.
+    let run = sent["run_id"].as_str().unwrap();
+    let early = (rig.runner.store)
+        .read(&reference, |tx| tx.run_state::<super::RunRecord>(run))
+        .unwrap()
+        .unwrap();
+    assert_eq!(early.state, "active");
+
+    // A host's intake settles the receipt before it stores the message.
+    let landed = thalamus_harness::ledger::ReceiptState::Landed {
+        via: thalamus_harness::contract::LandedVia::Native,
+        evidence: thalamus_harness::ledger::LandedEvidence::HostHistory {
+            message_id: thalamus_harness::contract::MessageId(message),
+        },
+    };
+    let now = thalamus_harness::ledger::Timestamp(rig.runner.now());
+    (rig.ledger.lock().unwrap())
+        .transition(&delivery, landed, now)
+        .unwrap();
+    rig.observe(&reference).await;
+    let done = status().await.unwrap();
+    assert_eq!(done["state"], "completed", "{done}");
+    assert_eq!(done["undelivered_steers"], json!([]), "{done}");
+    let result = json!({"run_id": sent["run_id"]});
+    let result = rig.call(&owner, "run.result", result).await.unwrap();
+    assert!(result.to_string().contains("to both"), "{result}");
+}
+
 /// A session on the stand-in host that serves its replies cleaned, after one turn the
 /// host answered with `text`, with the reply's body read back from the host on every
 /// read. Answers the session, the reply's id and the host's row for it.
