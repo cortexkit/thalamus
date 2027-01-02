@@ -1,0 +1,331 @@
+{
+  "reply": {
+    "covered": {
+      "from": 1,
+      "through": 40
+    },
+    "entries": [
+      {
+        "at": 1000,
+        "mid": "msg_00000000",
+        "ordinal": 1,
+        "role": "user",
+        "text_bytes": 300,
+        "type": "message"
+      },
+      {
+        "at": 1001,
+        "calls": [
+          {
+            "count": 2,
+            "name": "bash"
+          }
+        ],
+        "from": {
+          "mid": "msg_00000001",
+          "ordinal": 2
+        },
+        "messages": 4,
+        "thoughts": 2,
+        "through": {
+          "mid": "msg_00000004",
+          "ordinal": 5
+        },
+        "type": "stretch"
+      },
+      {
+        "at": 1005,
+        "mid": "msg_00000005",
+        "ordinal": 6,
+        "role": "user",
+        "text_bytes": 300,
+        "type": "message"
+      },
+      {
+        "at": 1006,
+        "calls": [
+          {
+            "count": 2,
+            "name": "bash"
+          }
+        ],
+        "from": {
+          "mid": "msg_00000006",
+          "ordinal": 7
+        },
+        "messages": 4,
+        "thoughts": 2,
+        "through": {
+          "mid": "msg_00000009",
+          "ordinal": 10
+        },
+        "type": "stretch"
+      },
+      {
+        "at": 1010,
+        "mid": "msg_00000010",
+        "ordinal": 11,
+        "role": "user",
+        "text_bytes": 300,
+        "type": "message"
+      },
+      {
+        "at": 1011,
+        "calls": [
+          {
+            "count": 2,
+            "name": "bash"
+          }
+        ],
+        "from": {
+          "mid": "msg_00000011",
+          "ordinal": 12
+        },
+        "messages": 4,
+        "thoughts": 2,
+        "through": {
+          "mid": "msg_00000014",
+          "ordinal": 15
+        },
+        "type": "stretch"
+      },
+      {
+        "at": 1015,
+        "mid": "msg_00000015",
+        "ordinal": 16,
+        "role": "user",
+        "text_bytes": 300,
+        "type": "message"
+      },
+      {
+        "at": 1016,
+        "calls": [
+          {
+            "count": 2,
+            "name": "bash"
+          }
+        ],
+        "from": {
+          "mid": "msg_00000016",
+          "ordinal": 17
+        },
+        "messages": 4,
+        "thoughts": 2,
+        "through": {
+          "mid": "msg_00000019",
+          "ordinal": 20
+        },
+        "type": "stretch"
+      },
+      {
+        "at": 1020,
+        "mid": "msg_00000020",
+        "ordinal": 21,
+        "role": "user",
+        "text_bytes": 300,
+        "type": "message"
+      },
+      {
+        "at": 1021,
+        "calls": [
+          {
+            "count": 2,
+            "name": "bash"
+          }
+        ],
+        "from": {
+          "mid": "msg_00000021",
+          "ordinal": 22
+        },
+        "messages": 4,
+        "thoughts": 2,
+        "through": {
+          "mid": "msg_00000024",
+          "ordinal": 25
+        },
+        "type": "stretch"
+      },
+      {
+        "at": 1025,
+        "mid": "msg_00000025",
+        "ordinal": 26,
+        "role": "user",
+        "text_bytes": 300,
+        "type": "message"
+      },
+      {
+        "at": 1026,
+        "calls": [
+          {
+            "count": 2,
+            "name": "bash"
+          }
+        ],
+        "from": {
+          "mid": "msg_00000026",
+          "ordinal": 27
+        },
+        "messages": 3,
+        "thoughts": 2,
+        "through": {
+          "mid": "msg_00000028",
+          "ordinal": 29
+        },
+        "type": "stretch"
+      },
+      {
+        "at": 1029,
+        "mid": "msg_00000029",
+        "ordinal": 30,
+        "role": "user",
+        "text_bytes": 0,
+        "type": "message"
+      },
+      {
+        "at": 1030,
+        "mid": "msg_00000030",
+        "ordinal": 31,
+        "role": "user",
+        "text_bytes": 300,
+        "type": "message"
+      },
+      {
+        "at": 1031,
+        "calls": [
+          {
+            "count": 1,
+            "name": "bash"
+          }
+        ],
+        "from": {
+          "mid": "msg_00000031",
+          "ordinal": 32
+        },
+        "messages": 1,
+        "thoughts": 1,
+        "through": {
+          "mid": "msg_00000031",
+          "ordinal": 32
+        },
+        "type": "stretch"
+      },
+      {
+        "at": 1032,
+        "mid": "msg_00000032",
+        "ordinal": 33,
+        "role": "user",
+        "text_bytes": 0,
+        "type": "message"
+      },
+      {
+        "at": 1033,
+        "calls": [
+          {
+            "count": 1,
+            "name": "bash"
+          }
+        ],
+        "from": {
+          "mid": "msg_00000033",
+          "ordinal": 34
+        },
+        "messages": 1,
+        "thoughts": 1,
+        "through": {
+          "mid": "msg_00000033",
+          "ordinal": 34
+        },
+        "type": "stretch"
+      },
+      {
+        "at": 1034,
+        "mid": "msg_00000034",
+        "ordinal": 35,
+        "role": "user",
+        "text_bytes": 0,
+        "type": "message"
+      },
+      {
+        "at": 1035,
+        "mid": "msg_00000035",
+        "ordinal": 36,
+        "role": "user",
+        "text_bytes": 300,
+        "type": "message"
+      },
+      {
+        "at": 1036,
+        "calls": [
+          {
+            "count": 1,
+            "name": "bash"
+          }
+        ],
+        "from": {
+          "mid": "msg_00000036",
+          "ordinal": 37
+        },
+        "messages": 1,
+        "thoughts": 1,
+        "through": {
+          "mid": "msg_00000036",
+          "ordinal": 37
+        },
+        "type": "stretch"
+      },
+      {
+        "at": 1037,
+        "mid": "msg_00000037",
+        "ordinal": 38,
+        "role": "user",
+        "text_bytes": 0,
+        "type": "message"
+      },
+      {
+        "at": 1038,
+        "calls": [
+          {
+            "count": 1,
+            "name": "bash"
+          }
+        ],
+        "from": {
+          "mid": "msg_00000038",
+          "ordinal": 39
+        },
+        "messages": 1,
+        "thoughts": 1,
+        "through": {
+          "mid": "msg_00000038",
+          "ordinal": 39
+        },
+        "type": "stretch"
+      },
+      {
+        "at": 1039,
+        "mid": "msg_00000039",
+        "ordinal": 40,
+        "role": "user",
+        "text_bytes": 0,
+        "type": "message"
+      }
+    ],
+    "history_version": 1,
+    "incarnation": "inc_1ca56601f89843eb93ee682a1584fb5f",
+    "newer": false,
+    "older": false
+  },
+  "request": {
+    "limit": 200,
+    "select": {
+      "any": [
+        {
+          "roles": [
+            "user"
+          ]
+        }
+      ]
+    },
+    "stretches": true
+  }
+}
