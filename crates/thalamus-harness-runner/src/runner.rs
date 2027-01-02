@@ -238,6 +238,8 @@ mod tests_head_tools;
 #[cfg(test)]
 mod tests_hooks_at_acceptance;
 #[cfg(test)]
+mod tests_image_types;
+#[cfg(test)]
 mod tests_live_waits;
 #[cfg(test)]
 mod tests_message_marks;

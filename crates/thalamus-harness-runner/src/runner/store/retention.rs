@@ -214,6 +214,7 @@ const CONTENT_TABLES: &[&str] = &[
     // hold messages in the same part.
     "harness_runner_closed_session",
     "harness_runner_restored_session",
+    "harness_runner_fetched",
     "harness_runner_moved_message",
     "harness_runner_client_message",
     "harness_runner_live_name",
