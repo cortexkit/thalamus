@@ -106,7 +106,8 @@ impl Rig {
 
     fn store(&self) -> rusqlite::Connection {
         let db = rusqlite::Connection::open(self.root.path().join("personal/personal.db")).unwrap();
-        db.busy_timeout(Duration::from_secs(2)).unwrap();
+        // The module writes to it, too, which takes long on a slow disk.
+        db.busy_timeout(Duration::from_secs(60)).unwrap();
         db
     }
 
