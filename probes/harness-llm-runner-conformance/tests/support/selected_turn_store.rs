@@ -184,7 +184,7 @@ pub(super) fn seed(
     let tx = db.transaction().map_err(error)?;
     let mut old = send(&tx, &reference, id)?;
     verify_never_started(&tx, &reference, id, &old)?;
-    if old["not_delivered"]["reason"] != "routing_refused" || !old["prompt"].is_null() {
+    if old["not_delivered"]["reason"] != "start_refused" || !old["prompt"].is_null() {
         return Err(error("the old send was not retired by preflight routing"));
     }
     old.as_object_mut().unwrap().remove("not_delivered");

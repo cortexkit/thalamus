@@ -303,6 +303,32 @@ async fn a_notice_whose_transcript_read_fails_stays_owed_and_is_tried_again() {
     assert!(!listed.stored().outbox.dirty);
 }
 
+/// A notice that waits to be tried again doesn't keep a runner that ended, whose store the next
+/// one takes over.
+#[tokio::test]
+async fn a_waiting_notice_lets_an_ended_runner_go() {
+    let listed = Listed::new().await;
+    listed.step(2_000_000).await;
+    listed.runner.compaction_notify(&listed.key).await.unwrap();
+    let row = pi_row("e2", Some("e1"), "user", "and again", 2);
+    listed.host.rows.lock().unwrap().push(row);
+    *listed.host.fail_next_read.lock().unwrap() =
+        Some(thalamus_harness::read_surface::ReadError::NotAdmitted);
+    listed.runner.compaction_wrote(&listed.key);
+    while listed.host.fail_next_read.lock().unwrap().is_some() {
+        tokio::task::yield_now().await;
+    }
+    assert!(listed.runner.notice_waits(&listed.key));
+    let ended = Arc::downgrade(&listed.runner);
+    drop(listed);
+    // The first wait is a second long.
+    let most = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    while ended.strong_count() > 0 && std::time::Instant::now() < most {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(ended.strong_count(), 0);
+}
+
 /// A managed model step whose views don't change writes none: it records its request
 /// in the small progress row alone. A session's views can be megabytes, and a long
 /// session takes thousands of steps.
