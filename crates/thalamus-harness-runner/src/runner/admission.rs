@@ -121,6 +121,31 @@ impl Runner {
         Ok(())
     }
 
+    /// What a runner can do is no secret, so everybody may ask until the chat's plan names its
+    /// readers. From then on the readers, the owner and the compaction provider may ask, as the
+    /// llm-runner contract says (§9.19). A module that only sends into the chat is refused, too.
+    fn admit_describe(&self, binding: &Binding) -> Result<(), Refusal> {
+        if matches!(binding.principal, Some(Principal::Direct)) {
+            return Ok(());
+        }
+        let reference = binding.session_ref()?;
+        let session = self.store.snapshot(&reference, |tx| tx.admission())?;
+        let Some(session) = session.filter(|session| session.readers.is_some()) else {
+            return Ok(());
+        };
+        let named = session.readers.iter().flatten().chain(&session.provider);
+        let admitted = session.owner.admits(binding)
+            || match binding.attested() {
+                Some(Principal::Reserved { module_id }) => named
+                    .into_iter()
+                    .any(|name| crate::module_identity::same_module(name, module_id)),
+                _ => false,
+            };
+        admitted
+            .then_some(())
+            .ok_or_else(|| Refusal::not_owner(None))
+    }
+
     /// Admit the caller before recovery, observation, or operation-specific store reads.
     /// Provider authority comes from the recorded principal, never the bind harness.
     /// Modules named as senders in the frozen plan may send, upload, read their own
@@ -137,7 +162,7 @@ impl Runner {
         changed: &mut Option<super::billing_owner::Renewal>,
     ) -> Result<(), Refusal> {
         if method == ops::ROLE_DESCRIBE {
-            return Ok(());
+            return self.admit_describe(binding);
         }
         // A local operator tool presents no consumer identity, so it never counts as an
         // attested module below; it is admitted to the operator reads alone. The answers

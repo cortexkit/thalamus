@@ -278,6 +278,7 @@ async fn every_operation_is_for_those_that_the_plan_names() {
     first["plan"]["readers"] = json!(["reader"]);
     f.call(&owner(), "session.send", first).await.unwrap();
     let reader = [
+        ops::ROLE_DESCRIBE,
         ops::RUN_RESULT,
         ops::RUN_STATUS,
         ops::RUN_TOOL_CALLS,
@@ -303,6 +304,7 @@ async fn every_operation_is_for_those_that_the_plan_names() {
     ];
     let stopper = [&sender[..], &[ops::RUN_CANCEL, ops::SESSION_STOP_ALL]].concat();
     let provider = [
+        ops::ROLE_DESCRIBE,
         ops::RUN_RESULT,
         ops::RUN_TOOL_CALLS,
         ops::SESSION_HEAD,
@@ -327,7 +329,25 @@ async fn every_operation_is_for_those_that_the_plan_names() {
         caller.role_versions = Some([("llm-runner".to_owned(), "v1".to_owned())].into());
         let admitted = |method: &&str| f.runner.admit_session(&caller, method).is_ok();
         let may: BTreeSet<&str> = served.iter().copied().filter(admitted).collect();
-        let should = operations.iter().copied().chain([ops::ROLE_DESCRIBE]);
-        assert_eq!(may, should.collect(), "{name}");
+        assert_eq!(may, operations.iter().copied().collect(), "{name}");
     }
+    let mut operator = owner();
+    operator.principal = Some(subc_protocol::Principal::Direct);
+    for caller in [owner(), operator] {
+        let described = f.runner.admit_session(&caller, ops::ROLE_DESCRIBE);
+        described.unwrap();
+    }
+}
+
+/// Without a list of readers a runner keeps who may ask: everybody, as what it can do is no secret.
+#[tokio::test]
+async fn everybody_may_ask_what_the_runner_can_do_when_the_plan_names_no_readers() {
+    let f = fixture();
+    let stranger = binding_as("else");
+    let describe = || f.runner.admit_session(&stranger, ops::ROLE_DESCRIBE);
+    describe().unwrap();
+    let mut first = send("hello", "first");
+    first["plan"] = worker_plan();
+    f.call(&owner(), "session.send", first).await.unwrap();
+    describe().unwrap();
 }

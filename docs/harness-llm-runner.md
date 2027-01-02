@@ -643,6 +643,9 @@ Reader samples: [`thalamus-tag-read-history-v1`](../crates/thalamus-harness-modu
   in the plan, even an empty one, `run.result` and `run.tool_calls` admit the callers of
   `session.read`, and a named sender for the runs that its own sends opened, not for a run
   it only steered. Without the list they stay the owner's.
+  `role.describe` answers everybody until a plan carries the list. From then on it admits the
+  owner, the listed readers, the compaction provider and the person's local tools; a module that
+  only sends can ask under a session name that no chat has.
   An account named in `awaits.person.on` goes only to the owner, the listed readers and the
   person's local tools; everybody else gets the wait without it.
 - **Model.** A send's model is `{provider, model, variant?}`; a provider the host does not
