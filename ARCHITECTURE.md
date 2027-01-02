@@ -188,9 +188,9 @@ The Linux staging script defaults to OpenCode 2.5.1. It also accepts 2.6.7 and 2
    per route. A handed-back call's result reaches its session through the late-results
    feed as a provider notice, keyed by the call so retries do not repeat delivery.
 5. **Stored messages.** OpenCode stores every message in its own database. The module's
-   driver follows the server's event stream and records each finished message's id,
-   number and digests, not its body. A delivery's receipt lands when its message
-   appears.
+   driver follows the server's event stream, reads what is new from that database, and
+   records each finished message's id, number and digests, not its body. A delivery's
+   receipt lands when its message appears.
 6. **Reads.** `session.read`, `session.history` and `session.head` page through the
    runner's index and read each body from OpenCode's database, checking it against the
    digest taken when the message arrived. The server is one process that runs the turns of
