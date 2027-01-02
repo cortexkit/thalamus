@@ -124,6 +124,7 @@ pub(in crate::runner) fn drop_for_a_move(
 /// End what still waits in `source`, which its chat leaves in this transaction, and queue the
 /// notices to the senders. The caller has lifted the fence that keeps the source's rows.
 pub(super) fn end(tx: &Transaction<'_>, source: &str, now: u64) -> rusqlite::Result<()> {
+    crate::agent_streams::fetched::forget(tx, source)?;
     let tx = Tx::detached(tx, source);
     let left = staying(&tx)?;
     end_all(&tx, left, now)

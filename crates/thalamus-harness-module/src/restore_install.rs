@@ -29,6 +29,7 @@ struct BackupRestore {
     kept: BTreeSet<String>,
 }
 
+pub(crate) mod fetched;
 mod holders;
 
 /// The binary name printed on every line.
@@ -86,6 +87,7 @@ pub(crate) fn module(default_dir: PathBuf) -> Module<'static> {
         removals: Some(&crate::removals::REMOVALS),
         chats: Some(count_chats),
         carry: Some(carry_chats),
+        undo_files: Some(fetched::undo_files),
         payer: Some(Companion {
             namespace: "thalamus-harness-payer",
             identifying_namespaces: &[crate::payer::store::NAMESPACE],
@@ -309,6 +311,7 @@ fn backup_marker(
     incoming: &Path,
     source: Source,
 ) -> Result<Option<Vec<u8>>, restore_install::Refusal> {
+    fetched::clear_copied_provenance(incoming)?;
     let verify_failed =
         |error: crate::Error| restore_install::Refusal::VerifyFailed(error.to_string());
     if source == Source::RollbackSnapshot {
@@ -441,6 +444,10 @@ mod tests;
 #[cfg(test)]
 #[path = "restore_install/round_tests.rs"]
 mod round_tests;
+
+#[cfg(test)]
+#[path = "restore_install/fetched_tests.rs"]
+mod fetched_tests;
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "restore_install/trial_tests.rs"]

@@ -256,6 +256,17 @@ checked chat is looked at once more before it leaves the list: when its files ar
 it is brought back, and when nobody can tell, it stays listed with `chat_files_unreadable`.
 A session that was released, has expired or goes on in another harness is left out.
 
+Taking a restore back with `restore --undo` moves the Claude Code, Pi and Antigravity
+chat files fetched since the restore into its undo folder, beside the leaving store.
+It does not move files that were here before the restore. A fetched chat stays if someone
+wrote in it after the fetch or its path cannot be confirmed inside the data folder; the
+command names it and says why. In a shared Pi folder only the fetched journal moves.
+The undo removes the Claude Code and Pi billing entries for the folders it takes before
+moving the files. Undoing the undo puts the files back; on the next start the module
+restores their entries with their original billing positions. A start also repairs the
+billing entries after an interrupted undo. Usage already counted is unchanged. OpenCode
+server data is not moved by the undo.
+
 A closed copy that now belongs here stays held while its history is taken in. A copy whose
 chat lives elsewhere is held once the answer arrives, unless this computer has accepted a
 send or started a run for it since the restore. In that case the module reports
