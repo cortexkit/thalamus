@@ -108,7 +108,7 @@ impl KeptTexts {
 }
 
 /// Whether JSON `text` decodes to `row`.
-fn decodes_to(text: &str, row: &Value) -> bool {
+pub(super) fn decodes_to(text: &str, row: &Value) -> bool {
     serde_json::from_str::<Value>(text).is_ok_and(|decoded| same_message(&decoded, row))
 }
 

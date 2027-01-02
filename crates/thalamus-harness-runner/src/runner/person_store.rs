@@ -446,6 +446,25 @@ impl OpenCodeChat {
         })
     }
 
+    /// The `limit` messages before message `before`, newest first; the newest ones without it.
+    pub fn messages_before(&self, before: Option<&str>, limit: usize) -> Result<Vec<RawMessage>> {
+        check_limit(limit)?;
+        self.store.0.read(|conn, layout, _| {
+            let mut query = conn.prepare_cached(
+                "SELECT id, type, seq, data FROM session_message
+                 WHERE session_id=?1 AND (?3 IS NULL OR
+                     seq<(SELECT seq FROM session_message WHERE id=?3 AND session_id=?1))
+                 ORDER BY seq DESC LIMIT ?2",
+            )?;
+            let mut found = query.query(params![self.id, limit as i64, before])?;
+            let mut rows = Vec::with_capacity(limit);
+            while let Some(row) = found.next()? {
+                rows.push(rows::hydrate(conn, layout, &self.id, rows::stored(row)?)?);
+            }
+            Ok(rows)
+        })
+    }
+
     /// Seek backward through the compaction index, without visiting other message
     /// kinds. Status is inside the row JSON, so a failed or running compaction
     /// must be inspected before moving on to an earlier one.
