@@ -9599,10 +9599,22 @@ async fn real_opencode2_writes_a_marker_at_a_cut_and_requests_keep_their_message
             .copied()
             .unwrap_or(0)
     };
-    assert!(
-        row_reads() > 0,
-        "the rows below the marker weren't read as OpenCode wrote them"
+    assert_eq!(
+        row_reads(),
+        0,
+        "the rows below the marker were asked of the server, one by one"
     );
+    // OpenCode's database holds each message as the server writes it, byte for byte.
+    let server = rig.running.host().server_key();
+    let client = rig.running.host().client().await.unwrap();
+    let rows = host.transcript(&session.key, &handle.id).await.unwrap();
+    let mids: Vec<&str> = rows.iter().filter_map(|row| row["id"].as_str()).collect();
+    let stored = crate::opencode2::content::texts_on_disk(&server, &native, &mids);
+    assert_eq!(stored.len(), rows.len());
+    for mid in mids {
+        let served = client.message_text(&native, mid).await.unwrap();
+        assert_eq!(stored.get(mid), served.as_ref());
+    }
     let reads = (window_requests(&native), row_reads());
     let status = rig
         .turn(

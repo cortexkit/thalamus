@@ -4,6 +4,7 @@ use serde_json::json;
 use serde_json::Value;
 use std::fs;
 use std::fs::File;
+use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::SystemTime;
@@ -359,4 +360,34 @@ fn a_folder_that_cannot_be_read_hides_only_its_own_chats() {
     assert_eq!(reply["source"]["state"], "ok", "{reply}");
     assert_eq!(reply["source"]["skipped"], 1, "{reply}");
     assert_eq!(reply["sessions"].as_array().unwrap().len(), 1, "{reply}");
+}
+
+/// The list is asked for each time somebody opens the page, and a journal can be gigabytes.
+#[test]
+fn only_a_journal_that_changed_is_read_again() {
+    let (root, dir) = rig();
+    let message = |id: &str, parent: Value| json!({"type":"message","id":id,"parentId":parent,"message":{"role":"user","content":"Hello"}});
+    let path = journal(&dir, "chat.jsonl", header(ID), &[message("a", Value::Null)]);
+    let counted = || {
+        let hosts = crate::runner_assembly::test_move_hosts();
+        let page = serde_json::to_value(list(hosts, root.path(), None, 10)).unwrap();
+        page["sessions"][0]["message_count"].clone()
+    };
+    assert_eq!(counted(), 1);
+
+    // A reader of the whole journal would find it cut off behind its header.
+    let cut = TruncateAfterHeader::arm(path.clone());
+    assert_eq!(counted(), 1);
+    drop(cut);
+
+    let mut file = File::options().append(true).open(&path).unwrap();
+    writeln!(file, "{}", message("b", json!("a"))).unwrap();
+    assert_eq!(counted(), 2);
+
+    // Written anew with as many bytes: only the time says so.
+    let text = fs::read_to_string(&path).unwrap();
+    let other = text.replace(r#""id":"a""#, r#""id":"c""#);
+    assert!(other != text && other.len() == text.len());
+    fs::write(&path, other).unwrap();
+    assert_eq!(counted(), 1);
 }

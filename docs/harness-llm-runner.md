@@ -2749,7 +2749,8 @@ off. A chat on hold keeps what waits in it until it is woken.
 Reason `start_refused` says that the send's own run was refused before its first step, and the
 run's error says why: no turn can run on its model any more, the session's scope ended, the
 program couldn't start with a plan change that the turn needs, or the send waited for the plan's
-limit for 14 days. A run whose routing decision was refused ends its send with `routing_refused`.
+limit for 14 days. A run whose routing decision was refused ends its send the same way; versions
+before 0.1.14 said `routing_refused` there.
 
 A `session.entries` read that needs messages from before the session's window (the
 messages after its cut) reads just those messages from the host, and numbers their parts

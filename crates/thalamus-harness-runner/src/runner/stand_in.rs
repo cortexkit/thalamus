@@ -156,6 +156,8 @@ pub struct StandInHost {
     /// Whether the host reports that every turn completed, as OpenCode 2 does for a turn
     /// whose last reply it stored without an error.
     pub completes_turns: std::sync::atomic::AtomicBool,
+    /// Whether the host says that its program ended during the turn.
+    pub program_ended: std::sync::atomic::AtomicBool,
     /// Pause the next question about a prompt the host refused (`refused_prompt`), which
     /// the runner asks with the session's lock released: the host says it was asked,
     /// then waits, so a test can act on the session meanwhile.
@@ -393,6 +395,7 @@ impl StandInHost {
             failed_turn_prompt: Mutex::new(None),
             retries_failed: std::sync::atomic::AtomicBool::new(false),
             completes_turns: std::sync::atomic::AtomicBool::new(false),
+            program_ended: std::sync::atomic::AtomicBool::new(false),
             point_reads: std::sync::atomic::AtomicUsize::new(0),
             delivered_steers: std::sync::atomic::AtomicBool::new(false),
             observations: std::sync::atomic::AtomicUsize::new(0),
@@ -1674,9 +1677,8 @@ impl host::Host for StandInHost {
     }
     fn reports_turn_endings(&self) -> bool {
         self.failed_turn.lock().unwrap().is_some()
-            || self
-                .completes_turns
-                .load(std::sync::atomic::Ordering::SeqCst)
+            || self.program_ended.load(Ordering::SeqCst)
+            || self.completes_turns.load(Ordering::SeqCst)
     }
     fn retries_failed_replies(&self) -> bool {
         self.retries_failed
@@ -1697,6 +1699,9 @@ impl host::Host for StandInHost {
             .load(std::sync::atomic::Ordering::SeqCst)
         {
             return Some(host::TurnEnding::Completed);
+        }
+        if self.program_ended.load(Ordering::SeqCst) {
+            return Some(host::TurnEnding::HostExited);
         }
         let error = self.failed_turn.lock().unwrap().clone()?;
         if let Some(prompt) = self.failed_turn_prompt.lock().unwrap().as_deref() {
