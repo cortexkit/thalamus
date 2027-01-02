@@ -125,6 +125,14 @@ pub(super) async fn of_project(
     pick(project.to_owned(), known.folders, former)
 }
 
+/// The name of the folder at `path`, which can be from a computer with another system: on a Mac
+/// the standard library takes the whole of `C:\\work\\shop` for a name.
+fn last_name(path: &str) -> Option<&str> {
+    let of_windows = path.as_bytes().get(1) == Some(&b':') || path.starts_with("\\\\");
+    path.rsplit(|c| c == '/' || (of_windows && c == '\\'))
+        .find(|name| !name.is_empty())
+}
+
 /// Prefer the former path, then a unique matching name, then the registry's first folder.
 fn pick(project: String, roots: Vec<String>, former: Option<&Path>) -> Result<Folder, ErrorBody> {
     let path = former
@@ -133,10 +141,8 @@ fn pick(project: String, roots: Vec<String>, former: Option<&Path>) -> Result<Fo
                 .iter()
                 .find(|path| Path::new(path) == former)
                 .or_else(|| {
-                    let name = former.file_name()?;
-                    let mut matching = roots
-                        .iter()
-                        .filter(|path| Path::new(path).file_name() == Some(name));
+                    let name = last_name(former.to_str()?)?;
+                    let mut matching = roots.iter().filter(|path| last_name(path) == Some(name));
                     matching.next().filter(|_| matching.next().is_none())
                 })
         })
@@ -373,6 +379,9 @@ pub mod tests {
         for (former, expected) in [
             (Some(second.as_path()), &second),
             (Some(Path::new("/old/work")), &third),
+            (Some(Path::new("/old/work/")), &third),
+            (Some(Path::new(r"C:\Users\old\work")), &third),
+            (Some(Path::new(r"\\server\share\work")), &third),
             (Some(Path::new("/old/checkout")), &first),
             (None, &first),
         ] {

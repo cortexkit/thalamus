@@ -130,6 +130,29 @@ impl Runner {
         self.store.cuts.gate.begin_returning(reference);
     }
 
+    /// Close a chat until its missing harness data are back. So far it was open, and the
+    /// module only asked on which computer its agent lives. `false` while the chat is in use,
+    /// or when nobody asks that about it.
+    pub(crate) fn close_until_back(&self, reference: &str) -> Result<bool, crate::Error> {
+        use crate::agent_streams::bring_back;
+        let gate = &self.store.cuts.gate;
+        let mut held = false;
+        let closed = self.db().with_conn_fenced(|tx| {
+            if self.is_arriving(reference) || !bring_back::checking(tx, reference)? {
+                return Ok(false);
+            }
+            held = gate.hold_for_restore(reference, Returning::Restoring);
+            if held {
+                bring_back::start_checked_recovery(tx, reference)?;
+            }
+            Ok(held)
+        });
+        if held && closed.is_err() {
+            gate.returned(reference);
+        }
+        Ok(closed?)
+    }
+
     pub(crate) fn reopen_from_backup(
         &self,
         reference: &str,

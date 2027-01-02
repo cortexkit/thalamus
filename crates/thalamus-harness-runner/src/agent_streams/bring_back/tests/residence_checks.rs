@@ -314,3 +314,89 @@ async fn ordinary_start_does_not_list_or_ask_about_agent_chats() {
     assert!(rig.agents.asked.lock().unwrap().is_empty());
     assert_eq!(rig.door.calls("session.status"), 0);
 }
+
+/// The store was restored into another account of the computer: the old home is there, but this
+/// user can't look into it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_chat_in_a_home_that_is_closed_to_this_user_comes_back_as_a_missing_one() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut rig = Rig::streaming(&["chat"]).await;
+    rig.an_agent("chat");
+    let home = PathBuf::from(rig.folder("home-of-the-other-user"));
+    let old = home.join("chat.jsonl");
+    std::fs::rename(rig.file("chat"), &old).unwrap();
+    rig.change("chat", |record| {
+        record.content = Some(ContentLocator::Pi {
+            file: old.clone(),
+            session: "native-chat".into(),
+        });
+    });
+    rig.door.keep_only_in_cloud(&reference("chat"));
+    let close = |mode| {
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    close(0o000);
+    if old.try_exists().is_ok() {
+        close(0o700);
+        eprintln!("skipped: this user may look into every folder");
+        return;
+    }
+    let listed = rig.start(true);
+    let state = rig.row("chat").map(|row| row.state);
+    let refused = rig.send("chat").await;
+    *rig.f.host.chat_files.lock().unwrap() = Some(PathBuf::from(rig.folder("chats")));
+    let rest = rig.work(&rig.worker()).await;
+    close(0o700);
+    assert!(listed);
+    assert_eq!(state.as_deref(), Some(WAITING));
+    assert_eq!(refused.unwrap_err().code, "session_restoring");
+    assert_eq!(rest, None);
+    let back = std::fs::read(PathBuf::from(rig.folder("chats")).join("native-chat.jsonl"));
+    assert_eq!(back.unwrap(), b"{\"chat\":\"chat\"}\n");
+}
+
+/// Whether the files are there is looked at again when it is known that the chat belongs here:
+/// a chat that was crossed off without them would never come back.
+#[tokio::test]
+async fn a_checked_chat_whose_files_are_gone_by_then_is_brought_back() {
+    let mut rig = Rig::streaming(&["chat"]).await;
+    rig.an_agent("chat");
+    assert!(rig.start(true));
+    assert_eq!(rig.row("chat").unwrap().state, CHECK);
+    std::fs::remove_file(rig.file("chat")).unwrap();
+    rig.door.keep_only_in_cloud(&reference("chat"));
+    assert_eq!(rig.work(&rig.worker()).await, None);
+    assert!(rig.whole("chat"));
+    assert!(rig.row("chat").is_none());
+    rig.send("chat").await.unwrap();
+}
+
+/// A path that nobody can look at says nothing about the chat, so it stays on the list and
+/// health names it. A quick chat waits closed, an agent's chat as it was.
+#[tokio::test]
+async fn a_chat_whose_files_nobody_can_look_at_stays_listed() {
+    let mut rig = Rig::streaming(&["agent", "quick"]).await;
+    rig.an_agent("agent");
+    for name in ["agent", "quick"] {
+        rig.change(name, |record| {
+            // No system accepts this name, and the error isn't "not found".
+            record.content = Some(ContentLocator::Pi {
+                file: PathBuf::from(format!("/{name}\0.jsonl")),
+                session: format!("native-{name}"),
+            });
+        });
+    }
+    assert!(rig.start(true));
+    assert_eq!(rig.row("agent").unwrap().state, CHECK);
+    assert_eq!(rig.row("quick").unwrap().state, WAITING);
+    let worker = rig.worker();
+    assert_eq!(rig.work(&worker).await, Some(FIRST_PAUSE));
+    for (name, state) in [("agent", CHECK), ("quick", WAITING)] {
+        let row = rig.row(name).unwrap();
+        assert_eq!(row.state, state);
+        assert_eq!(row.code.as_deref(), Some(FILES_UNREADABLE), "{name}");
+        let failed = rig.health(&worker).failed.unwrap();
+        assert!(failed.contains(&reference(name)), "{failed}");
+    }
+}
