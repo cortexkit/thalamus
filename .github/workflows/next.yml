@@ -1,0 +1,60 @@
+name: The next version list's sign-ins
+# Not for main.
+on:
+  push:
+    branches: ['signins-*']
+permissions:
+  contents: read
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+jobs:
+  signins:
+    name: ${{ matrix.code }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { code: next, versions: '2.6.7 2.7.0' }
+          - { code: v0.1.12, versions: '2.6.7' }
+    defaults: { run: { working-directory: thalamus } }
+    steps:
+      - uses: actions/checkout@v5
+        with: { path: thalamus, ref: "${{ matrix.code == 'next' && github.sha || matrix.code }}", persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: actions/setup-node@v4
+        with: { node-version: '24' }
+      - uses: taiki-e/install-action@nextest
+      - run: mkdir -p "$HOME/.local/share" && chmod go-w "$HOME" "$HOME/.local" "$HOME/.local/share"
+      - name: The cases
+        env: { VERSIONS: "${{ matrix.versions }}" }
+        run: |
+          cat > $RUNNER_TEMP/pub.sh <<'SCRIPT'
+          #!/bin/bash
+          # The real sign-in cases with the published packages, for each OpenCode version named in VERSIONS.
+          set -uo pipefail
+          export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0
+          inputs=$(mktemp -d)
+          cargo metadata --locked --format-version 1 >/dev/null
+          for package in anthropic-auth@2.33.1 openai-auth@1.36.4 claustrum-auth@0.8.1 antigravity-auth@3.2.14; do
+            npm install --ignore-scripts --no-fund --no-audit --legacy-peer-deps --prefix "$inputs/oc-auth/${package%@*}" "@cortexkit/opencode-$package" >/dev/null || exit 1
+          done
+          npm install --ignore-scripts --no-fund --no-audit --prefix "$inputs/pi-auth" @earendil-works/pi-coding-agent@1.12.0 @cortexkit/pi-openai-auth@1.36.4 @cortexkit/pi-anthropic-auth@2.33.1 @cortexkit/pi-claustrum-auth@0.8.1 @cortexkit/pi-antigravity-auth@3.2.14 >/dev/null || exit 1
+          npm install -g --prefix "$inputs/own" @opencode/cli@2.6.6 >/dev/null
+          export THALAMUS_TEST_OPENCODE_NPM_PREFIX=$inputs/own THALAMUS_TEST_OPENCODE_AUTH_PACKAGES=$inputs/oc-auth
+          export THALAMUS_TEST_PI_AUTH_PACKAGES=$inputs/pi-auth/node_modules/@cortexkit PI_BIN=$inputs/pi-auth/node_modules/.bin/pi
+          cargo build --locked -p thalamus-harness-module --features test-support --bin ck-thalamus-harness || exit 1
+          export THALAMUS_TEST_HOLDER_IMAGE=${CARGO_TARGET_DIR:-$PWD/target}/debug/ck-thalamus-harness
+          bad=0; pi=' | test(/pi.*sealed_sign_in/)'
+          for v in $VERSIONS; do
+            bash probes/opencode-linux/fetch.sh "$inputs/oc-$v" "$v" >/dev/null 2>&1 || exit 1
+            export THALAMUS_OPENCODE2_BIN=$inputs/oc-$v/opencode
+            echo "== OpenCode $v"
+            cargo nextest run --locked -p thalamus-harness-module --features test-support --lib --run-ignored only --no-fail-fast --success-output never --failure-output final -E "test(/chatgpt_(priority|asks|turn)/) | test(/opencode2.*::installed::real_/)$pi" || bad=1
+            pi=''
+          done
+          exit $bad
+          SCRIPT
+          bash $RUNNER_TEMP/pub.sh

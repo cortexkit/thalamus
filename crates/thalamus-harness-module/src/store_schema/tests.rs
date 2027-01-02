@@ -39,7 +39,7 @@ fn old_rows(conn: &Connection) -> Vec<(String, u32, i64)> {
                                   'thalamus_stopped_steps', 'thalamus_submit_call_index',
                                   'thalamus_import_prepare', 'thalamus_tool_result',
                                   'thalamus_call_recovery', 'thalamus_idle_checks',
-                                  'thalamus_late_calls',
+                                   'thalamus_late_calls', 'thalamus_fetched',
                                   'thalamus_closed_parts', 'thalamus_client_messages',
                                   'thalamus_pre_tool', 'thalamus_post_tool',
                                   'thalamus_step_pictures', 'thalamus_journal_position',
@@ -141,6 +141,7 @@ fn new_chains() -> BTreeMap<String, u32> {
         ("thalamus_own_signs".into(), 1),
         ("thalamus_call_recovery".into(), 1),
         ("thalamus_late_calls".into(), 1),
+        ("thalamus_fetched".into(), 1),
         ("thalamus_idle_checks".into(), 1),
         ("thalamus_closed_parts".into(), 1),
         ("thalamus_client_messages".into(), 1),
@@ -296,6 +297,7 @@ fn recovery_index_covers_existing_calls_and_tracks_rollback_writes() {
                 name,
                 "thalamus_call_recovery"
                     | "thalamus_late_calls"
+                    | "thalamus_fetched"
                     | "thalamus_idle_checks"
                     | "thalamus_closed_parts"
                     | "thalamus_client_messages"
@@ -785,6 +787,7 @@ fn a_previous_store_upgrades_to_an_indexed_delivery_retirement_lookup() {
     previous.remove("thalamus_own_signs");
     previous.remove("thalamus_call_recovery");
     previous.remove("thalamus_late_calls");
+    previous.remove("thalamus_fetched");
     previous.remove("thalamus_idle_checks");
     previous.remove("thalamus_closed_parts");
     previous.remove("thalamus_client_messages");
@@ -889,6 +892,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
                     "harness_delivery_in_flight"
                         | "harness_runner_bring_back"
                         | "harness_runner_bring_back_owed"
+                        | "harness_runner_fetched"
                         | "harness_runner_stream_version"
                         | "harness_runner_head_backup"
                         | "harness_delivery_session"
@@ -983,6 +987,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
             "harness_runner_client_message",
             "harness_runner_closed_part",
             "harness_runner_closed_session",
+            "harness_runner_fetched",
             "harness_runner_fragment_delete",
             "harness_runner_head_backup",
             "harness_runner_held_step",

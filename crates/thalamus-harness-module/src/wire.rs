@@ -606,6 +606,12 @@ fn open_ledger_reporting(
             Ok(handle)
         },
     )?;
+    // Nobody's chats depend on it, so a list of folders that can't be read doesn't hold up the
+    // start. The next one tries again.
+    if let Err(error) = crate::restore_install::fetched::clean_billing(&root) {
+        tracing::error!(target: "billing", %error,
+            "the folders of chats that an undone restore took away are still listed for billing");
+    }
     // The restart sweep of deliveries left in flight runs once the hosts have started
     // (`sweep_in_flight`), since one handed to a host its holder kept settles from that
     // host instead.
