@@ -314,3 +314,60 @@ async fn the_facts_of_a_running_turn_are_asked_for_again() {
     ask(&chat, json!({})).await.unwrap();
     assert!(kept(sealed - 20) && kept(sealed) && !kept(sealed + 1));
 }
+
+/// An outline and the messages that it names, of a small chat that is sealed up to its newest turns,
+/// for readers of both. `THALAMUS_OUTLINE_SAMPLES` names a folder to write them to.
+#[tokio::test]
+async fn the_published_samples_are_what_an_outline_answers() {
+    let mut samples = std::collections::BTreeMap::new();
+    for shape in [Shape::Opencode2, Shape::Pi, Shape::ClaudeCode] {
+        let rows = shape.turns(0, 8, 2, 1_000);
+        let kept = rows.len() / 4;
+        let mut chat = Sealed::on(shape, rows).await;
+        chat.cut(kept).await;
+        chat.seal().await;
+        let (runner, owner) = (&chat.rig.runner, owner(&chat));
+        let mut add = |name: &str, request: &Value, reply: &str| {
+            let reply: Value = serde_json::from_str(reply).unwrap();
+            let both = json!({"request": request, "reply": reply});
+            let text = serde_json::to_string_pretty(&both).unwrap() + "\n";
+            samples.insert(format!("{}.{name}.json", shape.harness()), text);
+        };
+        let whole = json!({"from_ordinal": 1, "limit": 200});
+        add(
+            "outline-whole",
+            &whole,
+            &runner.outline(&owner, &whole).await.unwrap(),
+        );
+        let prompts = json!({"select": {"any": [{"roles": ["user"]}]}, "stretches": true,
+            "limit": 200});
+        let outline = runner.outline(&owner, &prompts).await.unwrap();
+        add("outline-prompts", &prompts, &outline);
+        let page: OutlinePage = serde_json::from_str(&outline).unwrap();
+        let ordinals: Vec<u64> = messages(&page).iter().map(|row| row.ordinal).collect();
+        let named = json!({"ordinals": ordinals, "sealed_first": true,
+            "include_display_facts": true});
+        add(
+            "read-prompts",
+            &named,
+            &runner.read(&owner, &named).await.unwrap(),
+        );
+        assert_eq!(
+            messages(&ask(&chat, whole.clone()).await.unwrap()),
+            from_rows(&chat).await
+        );
+        let all = json!({"from_ordinal": 1, "limit": 200, "sealed_first": true,
+            "include_display_facts": true});
+        add(
+            "read-whole",
+            &all,
+            &runner.read(&owner, &all).await.unwrap(),
+        );
+    }
+    crate::runner::tests::check_samples(VECTORS, "THALAMUS_OUTLINE_SAMPLES", samples);
+}
+
+const VECTORS: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../thalamus-harness-module/test-vectors/thalamus-outline-v1"
+);

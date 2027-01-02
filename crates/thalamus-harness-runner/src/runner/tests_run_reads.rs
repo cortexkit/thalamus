@@ -126,26 +126,30 @@ fn hold(f: &Fixture) {
 }
 
 /// A module that the plan names reads everything there is to read of the session, and one that it
-/// doesn't name nothing. The reads left out here have rules of their own.
+/// doesn't name nothing. Only for output references the session's scope is enough. The statuses
+/// left out here belong to their senders.
 #[tokio::test]
 async fn every_read_of_a_session_is_for_the_readers_that_its_plan_names() {
-    let own_rule = [
-        ops::SESSION_OUTPUT_REFS,
-        ops::SESSION_OUTPUT_REF_READ,
-        ops::SEND_STATUS,
-        ops::SESSION_SEND_STATUS,
-    ];
+    let of_senders = [ops::SEND_STATUS, ops::SESSION_SEND_STATUS];
+    let references = [ops::SESSION_OUTPUT_REFS, ops::SESSION_OUTPUT_REF_READ];
     let (f, own, _) = two_runs(Some(json!(["listed"]))).await;
     let reads = crate::runner::admission::READ_OPS.iter().copied();
-    for method in reads.filter(|method| !own_rule.contains(method)) {
-        for (name, reads) in [("listed", true), ("stranger", false)] {
-            let caller = binding_as(name);
+    for method in reads.filter(|method| !of_senders.contains(method)) {
+        for (name, scoped) in [
+            ("listed", true),
+            ("listed", false),
+            ("else", true),
+            ("else", false),
+        ] {
+            let mut caller = binding_as(name);
+            caller.stamp = caller.stamp.filter(|_| scoped);
             // A subscription isn't an answer, so it has a way of its own in.
             let admitted = match method {
                 ops::SESSION_SUBSCRIBE => f.runner.admit_session(&caller, method).is_ok(),
                 _ => admits(&f, &caller, method, &own).await,
             };
-            assert_eq!(admitted, reads, "{method} for the {name}");
+            let expected = name == "listed" || (scoped && references.contains(&method));
+            assert_eq!(admitted, expected, "{method} for {name}, scoped {scoped}");
         }
     }
 }
