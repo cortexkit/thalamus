@@ -34,7 +34,7 @@ use crate::agent_data::parts::hold::Turn;
 use crate::runner::store::closed_parts::ClosedPart;
 use crate::runner::{Refusal, Runner};
 use cortexkit_role_llm_runner::errors::sealed_part_reasons as reasons;
-use serde_json::{json, Value};
+use cortexkit_role_llm_runner::sealed::SealBlocked;
 
 /// How many messages one sealed step holds. The files name every message again with each
 /// step, and closing a step reads it whole.
@@ -612,7 +612,7 @@ impl Runner {
     /// What `session.head` says when a change of harness would be refused now because the chat
     /// can't be sealed, and time alone doesn't change that (llm-runner `sealed_history.blocked`).
     /// `None` promises nothing: nobody may have looked yet.
-    pub(in crate::runner) async fn seal_blocked(&self, reference: &str) -> Option<Value> {
+    pub(in crate::runner) async fn seal_blocked(&self, reference: &str) -> Option<SealBlocked> {
         let given_up = self.seals.queue().refused.get(reference).cloned();
         let damaged = || {
             let closed = self.store.read(reference, |tx| tx.closed_session());
@@ -635,8 +635,8 @@ impl Runner {
             Some(message) => format!("message {message} can't be sealed"),
             None => "the chat's sealed messages can't be used".to_owned(),
         };
-        Some(json!({"reason": reason,
-            "message": format!("{about}; the log of Third-Party Harnesses says why")}))
+        let message = format!("{about}; the log of Third-Party Harnesses says why");
+        Some(SealBlocked::new(reason).with_message(message))
     }
 
     /// Delete the chat's part and forget it, so that the next try starts at the first message.

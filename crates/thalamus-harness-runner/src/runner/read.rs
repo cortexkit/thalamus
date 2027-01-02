@@ -3845,7 +3845,7 @@ impl Runner {
             reply["sealed_through"] = json!(through);
         }
         if let Some(blocked) = self.seal_blocked(session_ref).await {
-            reply["seal_blocked"] = blocked;
+            reply["seal_blocked"] = json!(blocked);
         }
         reply
     }

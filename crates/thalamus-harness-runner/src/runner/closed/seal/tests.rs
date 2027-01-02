@@ -1,6 +1,8 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use cortexkit_role_llm_runner::sealed::unavailable_reasons;
+use serde_json::json;
 use thalamus_harness_archive::{
     add_key, no_keys, part_folders, DeploymentKey, PartName, Store, HARNESSES, REPLACED_KEPT_MS,
 };
@@ -671,6 +673,9 @@ async fn the_chats_head_says_that_it_cannot_be_sealed() {
             .as_ref()
             .map_or(json!(null), |it| it["reason"].clone());
         assert_eq!(said, refused);
+        if let Some(reason) = said.as_str() {
+            assert!(unavailable_reasons::LASTING.contains(&reason), "{reason}");
+        }
         blocked
     };
     // The vault gives no key now, but may in a minute.
