@@ -178,12 +178,17 @@ const OWN_SIGNS_MIGRATIONS: &[Migration] = &[Migration {
     statements: include_str!("runner/store/own_signs.sql"),
 }];
 
+const LATE_CALL_MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    statements: include_str!("runner/store/late_calls.sql"),
+}];
+
 const HEAD_BACKUP_MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     statements: include_str!("agent_streams/backup.sql"),
 }];
 
-pub const CHAINS: [(&str, &[Migration]); 45] = [
+pub const CHAINS: [(&str, &[Migration]); 46] = [
     (
         thalamus_high_water::NAMESPACE,
         thalamus_high_water::MIGRATIONS,
@@ -218,6 +223,7 @@ pub const CHAINS: [(&str, &[Migration]); 45] = [
     ),
     ("thalamus_tool_result", TOOL_RESULT_MIGRATIONS),
     ("thalamus_call_recovery", CALL_RECOVERY_MIGRATIONS),
+    ("thalamus_late_calls", LATE_CALL_MIGRATIONS),
     ("thalamus_idle_checks", IDLE_CHECK_MIGRATIONS),
     ("thalamus_closed_parts", CLOSED_PART_MIGRATIONS),
     ("thalamus_client_messages", CLIENT_MESSAGE_MIGRATIONS),

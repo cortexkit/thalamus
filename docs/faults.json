@@ -1,0 +1,172 @@
+[
+ {
+  "name": "page-from-the-database-drops-what-it-cant-read",
+  "file": "crates/thalamus-harness-module/src/opencode2/content/on_disk.rs",
+  "from": "Err(error) if error.concerns_one_message() => Ok(Vec::new()),",
+  "to": "Err(error) if error.concerns_one_message() => chat.messages_before(Some(\"reply\"), limit),",
+  "tests": "opencode2::content",
+  "pkgs": [
+   "thalamus-harness-module"
+  ]
+ },
+ {
+  "name": "short-page-has-a-cursor",
+  "file": "crates/thalamus-harness-module/src/opencode2/content/on_disk.rs",
+  "from": "(rows.len() == limit).then(",
+  "to": "(!rows.is_empty()).then(",
+  "tests": "opencode2",
+  "pkgs": [
+   "thalamus-harness-module"
+  ]
+ },
+ {
+  "name": "page-over-the-budget-is-taken",
+  "file": "crates/thalamus-harness-module/src/opencode2/content/on_disk.rs",
+  "from": "    if size > bytes {\n",
+  "to": "    if size > bytes && bytes == 0 {\n",
+  "tests": "opencode2",
+  "pkgs": [
+   "thalamus-harness-module"
+  ]
+ },
+ {
+  "name": "pass-waits-for-the-busy-server",
+  "file": "crates/thalamus-harness-module/src/opencode2/driver.rs",
+  "from": "            _ if order != \"desc\" => return None,",
+  "to": "            _ if !order.is_empty() => return None,",
+  "tests": "opencode2",
+  "pkgs": [
+   "thalamus-harness-module"
+  ]
+ },
+ {
+  "name": "unfinished-rewrite-is-taken-from-the-database",
+  "file": "crates/thalamus-harness-module/src/opencode2/driver.rs",
+  "from": ".filter(|row| row[\"type\"] != \"assistant\" || row[\"time\"][\"completed\"].is_number())",
+  "to": "",
+  "tests": "opencode2",
+  "pkgs": [
+   "thalamus-harness-module"
+  ]
+ },
+ {
+  "name": "page-before-a-message-has-that-message",
+  "file": "crates/thalamus-harness-runner/src/runner/person_store.rs",
+  "from": "seq<(SELECT seq FROM",
+  "to": "seq<=(SELECT seq FROM",
+  "tests": "opencode2::content",
+  "pkgs": [
+   "thalamus-harness-module"
+  ]
+ },
+ {
+  "name": "kept-rows-only-from-the-server",
+  "file": "crates/thalamus-harness-module/src/opencode2/endpoint/kept_texts.rs",
+  "from": "content::texts_on_disk(&server, &session, &mids);",
+  "to": "content::texts_on_disk(&server, &session, &mids[..0]);",
+  "tests": "opencode2::endpoint",
+  "pkgs": [
+   "thalamus-harness-module"
+  ]
+ },
+ {
+  "name": "rewritten-kept-row-is-taken-from-the-database",
+  "file": "crates/thalamus-harness-module/src/opencode2/endpoint/kept_texts.rs",
+  "from": "decodes_to(&text, row).then_some((*at, text))",
+  "to": "Some((*at, text)).filter(|_| row.is_object())",
+  "tests": "opencode2::endpoint",
+  "pkgs": [
+   "thalamus-harness-module"
+  ]
+ },
+ {
+  "name": "kept-row-with-sorted-keys",
+  "file": "crates/thalamus-harness-module/src/opencode2/content/on_disk.rs",
+  "from": "Some((row.id, row.json.ok()?))",
+  "to": "Some((row.id, serde_json::from_str::<Value>(&row.json.ok()?).ok()?.to_string()))",
+  "tests": "opencode2::endpoint",
+  "pkgs": [
+   "thalamus-harness-module"
+  ]
+ },
+ {
+  "name": "a-reader-waits-to-hear-who-works",
+  "file": "crates/thalamus-harness-module/src/opencode2/driver.rs",
+  "from": "let activity = if quiet {",
+  "to": "let activity = if quiet && native.is_empty() {",
+  "tests": "opencode2",
+  "pkgs": [
+   "thalamus-harness-module"
+  ]
+ },
+ {
+  "name": "the-stream-never-hears-that-a-turn-ended",
+  "file": "crates/thalamus-harness-module/src/opencode2/driver.rs",
+  "from": "if handed_over && activity == Activity::Idle {",
+  "to": "if handed_over && activity == Activity::Idle && !removed && removed {",
+  "tests": "opencode2",
+  "pkgs": [
+   "thalamus-harness-module"
+  ]
+ },
+ {
+  "name": "late-results-search-every-call",
+  "file": "crates/thalamus-harness-runner/src/runner/store/late_calls.sql",
+  "from": "    ON harness_runner_tool_call(provider, provider_key);",
+  "to": "    ON harness_runner_tool_call(provider_key, provider) WHERE provider_key IS NULL;",
+  "tests": "native_tools",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ]
+ },
+ {
+  "name": "a-look-ends-a-run-that-goes-on-later",
+  "file": "crates/thalamus-harness-runner/src/runner/events.rs",
+  "from": "if runs.iter().any(|run| run.goes_on_later(resume)) {",
+  "to": "if runs.iter().any(|run| run.goes_on_later(false)) {",
+  "tests": "runner::restart",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ]
+ },
+ {
+  "name": "a-refused-start-says-the-old-word",
+  "file": "crates/thalamus-harness-runner/src/runner/send/run_start.rs",
+  "from": "let reason = cortexkit_role_llm_runner::send::REASON_START_REFUSED;",
+  "to": "let reason = cortexkit_role_llm_runner::send::REASON_ROUTING_REFUSED;",
+  "tests": "runner::",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ]
+ },
+ {
+  "name": "a-pi-journal-is-read-for-every-list",
+  "file": "crates/thalamus-harness-runner/src/runner/import/list_pi.rs",
+  "from": "Some((known.size, known.modified)) == stamp;",
+  "to": "Some((known.size + 1, known.modified)) == stamp;",
+  "tests": "runner_import_list_pi",
+  "pkgs": [
+   "thalamus-harness-module"
+  ]
+ },
+ {
+  "name": "a-rewritten-pi-journal-keeps-its-old-answer",
+  "file": "crates/thalamus-harness-runner/src/runner/import/list_pi.rs",
+  "from": "Some((known.size, known.modified)) == stamp;",
+  "to": "Some(known.size) == stamp.map(|(size, _)| size);",
+  "tests": "runner_import_list_pi",
+  "pkgs": [
+   "thalamus-harness-module"
+  ]
+ },
+ {
+  "name": "a-longer-pi-journal-keeps-its-old-answer",
+  "file": "crates/thalamus-harness-runner/src/runner/import/list_pi.rs",
+  "from": "Some((known.size, known.modified)) == stamp;",
+  "to": "stamp.is_some_and(|(size, _)| size >= known.size);",
+  "tests": "runner_import_list_pi",
+  "pkgs": [
+   "thalamus-harness-module"
+  ]
+ }
+]
