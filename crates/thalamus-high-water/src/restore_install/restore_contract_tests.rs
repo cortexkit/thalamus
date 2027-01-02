@@ -49,6 +49,7 @@ fn module(default_dir: &Path) -> Module<'static> {
         check_placement: None,
         ask_run: None,
         confirm: None,
+        undo_files: None,
         removals: Some(&REPLAY),
         chats: None,
         carry: None,

@@ -118,6 +118,7 @@ fn call_with(
     let module = Module {
         ask_run: Some(&ask),
         confirm: None,
+        undo_files: None,
         ..whole_module(default_dir)
     };
     let mut args: Vec<OsString> = args.iter().map(OsString::from).collect();

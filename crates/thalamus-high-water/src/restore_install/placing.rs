@@ -9,13 +9,18 @@
 //! more.
 
 use super::{
-    discard_undo_dir, sync_dir, write_marker, Fault, Refusal, CLOSED_HISTORY, EXTERNAL_UNDO_FILE,
-    MOVED_ASIDE, PAYER_DIR, PLACING_FILE, REMOVALS_DIR, SIDECAR_FILE, STORE_FILE, SUBCOMMAND,
-    UNDO_DIR,
+    discard_undo_dir, sync_dir, write_marker, Fault, Refusal, Stayed, UndoFiles, UndoPhase,
+    UndoSelection, CLOSED_HISTORY, EXTERNAL_UNDO_FILE, MOVED_ASIDE, PAYER_DIR, PLACING_FILE,
+    REMOVALS_DIR, SIDECAR_FILE, STORE_FILE, SUBCOMMAND, UNDO_DIR,
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+
+mod extra;
+
+#[cfg(test)]
+mod extra_tests;
 
 /// The folder inside an undo folder that holds the new files until they are in place.
 pub(super) const INCOMING_DIR: &str = "incoming";
@@ -70,6 +75,9 @@ pub(super) struct Plan {
     /// carries later rows back. Absent when the payer store stayed or was not tracked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payer_seq: Option<i64>,
+    /// What stayed with the data folder rather than the leaving store.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stayed: Vec<Stayed>,
 }
 
 impl Plan {
@@ -99,6 +107,7 @@ impl Plan {
             takes_back,
             kept_for: None,
             payer_seq: None,
+            stayed: Vec::new(),
         }
     }
 
@@ -130,8 +139,7 @@ impl Plan {
     }
 }
 
-/// Read the plan at `path`. Its names decide what is renamed, so one that this command never
-/// writes is refused.
+/// Read the plan at `path`. Its names decide what is renamed, so validate all three lists.
 pub(super) fn read(path: &Path) -> Result<Plan, Refusal> {
     let refused = |why: String| {
         Refusal::InterruptedInstall(format!("{} {why}; inspect it by hand", path.display()))
@@ -139,7 +147,6 @@ pub(super) fn read(path: &Path) -> Result<Plan, Refusal> {
     let bytes = fs::read(path)?;
     let plan: Plan = serde_json::from_slice(&bytes)
         .map_err(|error| refused(format!("can't be read by this version ({error})")))?;
-    let known = |name: &String| exchangeable().any(|known| known == name);
     // An undo of a folder outside `restore-undo/` records that folder's absolute path;
     // an undo of one of our own records only its sibling's name.
     let earlier = plan.takes_back.as_deref().unwrap_or("earlier");
@@ -155,12 +162,7 @@ pub(super) fn read(path: &Path) -> Result<Plan, Refusal> {
         } else {
             earlier.components().count() == 1
         };
-    if plan.format != FORMAT
-        || !plan.names.iter().all(known)
-        || !plan.moved.iter().all(known)
-        || !plan.placed.iter().all(known)
-        || !earlier_ok
-    {
+    if plan.format != FORMAT || !earlier_ok || !plan.valid_names() {
         return Err(refused("lists files this command never moves".into()));
     }
     Ok(plan)
@@ -214,9 +216,36 @@ const CRASHED: &str = "injected crash";
 
 /// Carry `plan` out. A failure puts everything back; `rolled_back` says whether that worked.
 pub(super) fn place(dir: &Path, undo: &Path, plan: &Plan, fault: Fault) -> Result<(), Refusal> {
+    place_undo(dir, undo, plan, fault, None)
+}
+
+pub(super) fn place_undo(
+    dir: &Path,
+    undo: &Path,
+    plan: &Plan,
+    fault: Fault,
+    files: Option<UndoFiles>,
+) -> Result<(), Refusal> {
+    plan.check_paths(dir, undo)?;
     let bytes = serde_json::to_vec_pretty(plan).map_err(|e| Refusal::Io(e.to_string()))?;
     // Written before anything moves, so a crash in between is found by the next run.
     write_marker(undo, PLACING_FILE, &bytes)?;
+    if let Some(files) = files {
+        let leaving = plan.extra_moved();
+        if let Err(why) = files(dir, UndoPhase::Prepare(&leaving)) {
+            // No rename ran. Leave a failed marker removal for ordinary recovery.
+            let rolled_back = fs::remove_file(undo.join(PLACING_FILE))
+                .and_then(|()| sync_dir(undo))
+                .is_ok();
+            return Err(placement_failed(
+                dir,
+                undo,
+                Some(files),
+                why.to_string(),
+                rolled_back,
+            ));
+        }
+    }
     match exchange(dir, undo, plan, fault) {
         Ok(()) => {
             finish(undo, plan);
@@ -228,22 +257,45 @@ pub(super) fn place(dir: &Path, undo: &Path, plan: &Plan, fault: Fault) -> Resul
         }),
         Err(detail) => {
             let rolled_back = put_back(dir, undo, plan).is_ok();
-            if rolled_back {
-                discard_undo(dir, undo);
-            }
-            Err(Refusal::PlaceFailed {
+            Err(placement_failed(
+                dir,
+                undo,
+                files.filter(|_| rolled_back),
                 detail,
                 rolled_back,
-            })
+            ))
         }
+    }
+}
+
+fn placement_failed(
+    dir: &Path,
+    undo: &Path,
+    repair: Option<UndoFiles>,
+    mut detail: String,
+    rolled_back: bool,
+) -> Refusal {
+    if rolled_back {
+        discard_undo(dir, undo);
+    }
+    if let Some(repair) = repair {
+        if let Err(why) = repair(dir, UndoPhase::RolledBack) {
+            detail.push_str(&format!(
+                "; could not repair the module's bookkeeping: {why}"
+            ));
+        }
+    }
+    Refusal::PlaceFailed {
+        detail,
+        rolled_back,
     }
 }
 
 fn exchange(dir: &Path, undo: &Path, plan: &Plan, fault: Fault) -> Result<(), String> {
     let source = plan.source(undo);
     let mut renames = 0;
-    let mut rename = |from: PathBuf, to: PathBuf| {
-        fs::rename(&from, &to)
+    let mut rename = |from: &Path, to: &Path, name: &str| {
+        extra::rename(from, to, name)
             .map_err(|e| format!("rename {} to {}: {e}", from.display(), to.display()))?;
         renames += 1;
         match fault {
@@ -253,7 +305,7 @@ fn exchange(dir: &Path, undo: &Path, plan: &Plan, fault: Fault) -> Result<(), St
     };
     let sync = |path: &Path| sync_dir(path).map_err(|e| e.to_string());
     for name in &plan.moved {
-        rename(dir.join(name), undo.join(name))?;
+        rename(dir, undo, name)?;
     }
     sync(dir)?;
     sync(undo)?;
@@ -272,7 +324,7 @@ fn exchange(dir: &Path, undo: &Path, plan: &Plan, fault: Fault) -> Result<(), St
                 _ => {}
             }
         }
-        rename(source.join(name), dir.join(name))?;
+        rename(&source, dir, name)?;
     }
     sync(&source)?;
     sync(dir)
@@ -293,16 +345,18 @@ pub(super) fn finish(undo: &Path, plan: &Plan) {
 
 /// Take the new files out again and put the old ones back, the last rename first.
 pub(super) fn put_back(dir: &Path, undo: &Path, plan: &Plan) -> std::io::Result<()> {
+    plan.check_paths(dir, undo)
+        .map_err(|why| std::io::Error::other(why.to_string()))?;
     let source = plan.source(undo);
     for name in plan.placed.iter().rev() {
         let (staged, live) = (source.join(name), dir.join(name));
         if !present(&staged) && present(&live) {
-            fs::rename(live, staged)?;
+            extra::rename(dir, &source, name)?;
         }
     }
     for name in plan.moved.iter().rev() {
         if present(&undo.join(name)) {
-            fs::rename(undo.join(name), dir.join(name))?;
+            extra::rename(undo, dir, name)?;
         }
     }
     sync_dir(dir)?;
@@ -499,6 +553,7 @@ pub(super) fn recover(
             continue;
         }
         let plan = read(&undo.join(PLACING_FILE))?;
+        plan.check_paths(dir, &undo)?;
         if plan.complete(&undo) {
             finish(&undo, &plan);
             completed.push((undo, plan));
@@ -568,6 +623,7 @@ fn recover_external_pointer(
     }
     if present(&external.join(PLACING_FILE)) {
         let plan = read(&external.join(PLACING_FILE))?;
+        plan.check_paths(dir, &external)?;
         if plan.complete(&external) {
             finish(&external, &plan);
             completed.push((external, plan));

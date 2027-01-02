@@ -1025,9 +1025,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-tool-provider"
-version = "0.15.50"
+version = "0.15.51"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8267e155263004373392ee48ff5c2c62a9a8273a489b2b60b2ed72695961c5c2"
+checksum = "819eabe876ff68cb8485a9dc81eba41172418df596d99c30a2287e99c5cf666c"
 dependencies = [
  "cortexkit-bus-naming",
  "cortexkit-role-tool-display",
@@ -3357,7 +3357,7 @@ dependencies = [
 
 [[package]]
 name = "thalamus-harness"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "cortexkit-role-agent-data",
  "cortexkit-role-llm-runner 0.10.138",
@@ -3376,7 +3376,7 @@ dependencies = [
 
 [[package]]
 name = "thalamus-harness-archive"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "base64 0.22.1",
  "broca-neutral",
@@ -3399,7 +3399,7 @@ dependencies = [
 
 [[package]]
 name = "thalamus-harness-module"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "async-nats",
  "async-trait",
@@ -3484,7 +3484,7 @@ dependencies = [
 
 [[package]]
 name = "thalamus-harness-opencode"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "base64 0.22.1",
  "broca-owner-only",
@@ -3504,7 +3504,7 @@ dependencies = [
 
 [[package]]
 name = "thalamus-harness-pi"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "broca-owner-only",
  "rand 0.8.7",
@@ -3517,7 +3517,7 @@ dependencies = [
 
 [[package]]
 name = "thalamus-harness-runner"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "async-nats",
  "async-trait",
@@ -3574,7 +3574,7 @@ dependencies = [
 
 [[package]]
 name = "thalamus-harness-support"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "broca-owner-only",
  "libc",
@@ -3590,7 +3590,7 @@ dependencies = [
 
 [[package]]
 name = "thalamus-high-water"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "broca-owner-only",
  "cortexkit-cli-output",
@@ -3608,7 +3608,7 @@ dependencies = [
 
 [[package]]
 name = "thalamus-holder"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3635,7 +3635,7 @@ dependencies = [
 
 [[package]]
 name = "thalamus-host-supervisor"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "libc",
  "rustix",
