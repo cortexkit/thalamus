@@ -251,6 +251,9 @@ missing (`harness_runner_bring_back`) and brings them back in the background, on
 It also checks where a backed-up agent's chat belongs if the restored record says the chat
 moved away or if its files are still present. A residence check does not change what the
 chat's callers can do while the answer is pending. An ordinary start does not list new work.
+Files in the home folder of another account that this user can't look into count as missing. A
+checked chat is looked at once more before it leaves the list: when its files are missing by then,
+it is brought back, and when nobody can tell, it stays listed with `chat_files_unreadable`.
 A session that was released, has expired or goes on in another harness is left out.
 
 A closed copy that now belongs here stays held while its history is taken in. A copy whose
@@ -290,8 +293,9 @@ these that is a directory here:
 2. the `workdir` of its scope, as `scope.describe` gives it for the live epoch, whatever epoch
    the session was recorded under;
 3. an approved, bound folder of its project. For a restore or a move, prefer the previous path
-   if known, then a folder with the same last name if only one matches, then the first folder
-   in the order that Agents and Projects gives (sorted by path);
+   if known, then a folder with the same last name if only one matches (the previous path can be
+   from another system), then the first folder in the order that Agents and Projects gives (sorted
+   by path);
 4. the recorded folder.
 
 Without any of them the session waits (`needs_folder`), and nothing is downloaded or written. It

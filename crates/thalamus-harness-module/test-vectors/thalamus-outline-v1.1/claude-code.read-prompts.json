@@ -1,0 +1,121 @@
+{
+  "reply": {
+    "history_version": 1,
+    "incarnation": "inc_c8976677fe0b489eb13a6cd1076ab7f0",
+    "messages": [
+      {
+        "message": {
+          "content": [
+            {
+              "text": "[0] the each message window entries and maps request from into provider keeps plans runner reads request entries window provider window provider keeps plans cut entries keeps after keeps maps each message cut after each message view message cut after view reads into reads keeps from into provider an",
+              "type": "text"
+            }
+          ],
+          "role": "user"
+        },
+        "mid": "msg_00000000",
+        "ordinal": 1,
+        "role": "user",
+        "tool_calls": [],
+        "written_at": 1000
+      },
+      {
+        "message": {
+          "content": [
+            {
+              "text": "[5] cut the each message window entries and maps request from into provider keeps maps view from request provider cut reads into entries window from window entries request provider window plans window the request provider each after and from request provider keeps message keeps the window maps and p",
+              "type": "text"
+            }
+          ],
+          "role": "user"
+        },
+        "mid": "msg_00000005",
+        "ordinal": 6,
+        "role": "user",
+        "tool_calls": [],
+        "written_at": 1005
+      },
+      {
+        "message": {
+          "content": [
+            {
+              "text": "[10] entries and maps request from into provider keeps plans runner reads view after request entries request the into entries keeps reads cut from cut plans window after keeps provider keeps the request after each message request from each reads keeps from into provider runner entries cut message re",
+              "type": "text"
+            }
+          ],
+          "role": "user"
+        },
+        "mid": "msg_00000010",
+        "ordinal": 11,
+        "role": "user",
+        "tool_calls": [],
+        "written_at": 1010
+      },
+      {
+        "message": {
+          "content": [
+            {
+              "text": "[15] view after cut the each message window entries and maps request from into reads each plans window after keeps provider request provider each from cut from request provider request maps request maps request from each after keeps the into provider and entries view reads view reads window from eac",
+              "type": "text"
+            }
+          ],
+          "role": "user"
+        },
+        "mid": "msg_00000015",
+        "ordinal": 16,
+        "role": "user",
+        "tool_calls": [],
+        "written_at": 1015
+      },
+      {
+        "message": {
+          "content": [
+            {
+              "text": "[20] reads view after cut the each message window entries and maps request from each reads and maps view after request maps and provider cut from into maps keeps message and message runner after cut maps and the into provider keeps message and plans window after keeps provider view message each afte",
+              "type": "text"
+            }
+          ],
+          "role": "user"
+        },
+        "mid": "msg_00000020",
+        "ordinal": 21,
+        "role": "user",
+        "tool_calls": [],
+        "written_at": 1020
+      },
+      {
+        "message": {
+          "content": [
+            {
+              "text": "[25] each message window entries and maps request from into provider keeps plans window from view plans and message into plans runner after into from each reads view provider cut provider cut from request from each reads window reads each the cut entries and after and from and provider each the and ",
+              "type": "text"
+            }
+          ],
+          "role": "user"
+        },
+        "mid": "msg_00000025",
+        "ordinal": 26,
+        "role": "user",
+        "tool_calls": [],
+        "written_at": 1025
+      }
+    ],
+    "next_ordinal": 31,
+    "row_shape": "broca",
+    "sealed_through": 28
+  },
+  "request": {
+    "include_display_facts": true,
+    "ordinals": [
+      1,
+      6,
+      11,
+      16,
+      21,
+      26,
+      31,
+      36
+    ],
+    "sealed_first": true
+  }
+}

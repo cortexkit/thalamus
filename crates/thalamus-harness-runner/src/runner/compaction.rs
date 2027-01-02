@@ -1711,11 +1711,20 @@ impl Runner {
             }
             runs.insert(session_ref.to_owned(), false);
         }
-        let runner = self.clone();
+        let runner = Arc::downgrade(self);
         let session_ref = session_ref.to_owned();
+        drop(compaction);
         tokio::spawn(async move {
             let mut wait = NOTICE_RETRY_FIRST;
             loop {
+                // A runner that ended isn't kept by its waiting notices, nor is its store. The
+                // next one sends what is owed.
+                let Some(runner) = runner.upgrade() else {
+                    return;
+                };
+                let Some(compaction) = runner.compaction() else {
+                    return;
+                };
                 let failed = match runner.compaction_notify(&session_ref).await {
                     Ok(()) => false,
                     // The chat went on in another session, which tells the provider itself.
@@ -1745,6 +1754,7 @@ impl Runner {
                     }
                 }
                 if failed {
+                    drop((compaction, runner));
                     tokio::time::sleep(wait).await;
                     wait = (wait * 2).min(NOTICE_RETRY_MAX);
                 } else {
