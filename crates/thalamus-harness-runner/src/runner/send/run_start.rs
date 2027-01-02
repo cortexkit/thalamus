@@ -196,7 +196,7 @@ impl Runner {
                 self.end_run_before_delivery(
                     session_ref,
                     &run.run_id,
-                    cortexkit_role_llm_runner::send::REASON_ROUTING_REFUSED,
+                    cortexkit_role_llm_runner::send::REASON_START_REFUSED,
                     decision_refused(),
                 )?;
                 return Ok(true);
@@ -352,7 +352,7 @@ impl Runner {
         if !selection.refusal_causes().is_empty() {
             error.detail = Some(json!({"causes": selection.refusal_causes()}));
         }
-        let reason = cortexkit_role_llm_runner::send::REASON_ROUTING_REFUSED;
+        let reason = cortexkit_role_llm_runner::send::REASON_START_REFUSED;
         self.end_run_before_delivery(session_ref, &run.run_id, reason, error)?;
         Ok(true)
     }

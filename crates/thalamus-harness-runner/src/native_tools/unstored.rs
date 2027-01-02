@@ -238,6 +238,14 @@ fn has_payload(entry: &str) -> bool {
     serde_json::from_str::<Value>(entry).is_ok_and(|entry| !entry["result"].is_null())
 }
 
+/// Whether this store holds the call that a provider's key names. It runs for every result that
+/// nobody waits for, while the ledger is held.
+const OF_THIS_STORE: &str = "SELECT
+    EXISTS(SELECT 1 FROM harness_runner_tool_call WHERE provider=?1 AND provider_key=?2)
+    OR EXISTS(SELECT 1 FROM harness_runner_yielded_call WHERE provider=?1 AND provider_key=?2)
+    OR EXISTS(SELECT 1 FROM harness_runner_user_command WHERE call_key=?2
+          AND json_extract(record,'$.provider')=?1 AND json_extract(record,'$.forwarded'))";
+
 /// Take in a page that ends at `end`: entries that may be stored are, with the cursor after
 /// them unless an entry not yet settled comes before it. Answers whether the stored cursor
 /// moved there.
@@ -256,14 +264,15 @@ pub(super) fn take_in(
         if health.local_dispatches_only && !waiting(&entry.call_key) {
             // The provider reads us as one module. A call in the other store is not one
             // of ours, even if the provider delivers it on a route opened by this runner.
-            let local = ledger.agent_data_store().with_read(|conn| {
-                conn.prepare_cached("SELECT
-                    EXISTS(SELECT 1 FROM harness_runner_tool_call WHERE provider=?1 AND provider_key=?2)
-                    OR EXISTS(SELECT 1 FROM harness_runner_yielded_call WHERE provider=?1 AND provider_key=?2)
-                    OR EXISTS(SELECT 1 FROM harness_runner_user_command WHERE call_key=?2
-                          AND json_extract(record,'$.provider')=?1 AND json_extract(record,'$.forwarded'))")?
-                    .query_row(rusqlite::params![provider, entry.call_key], |row| row.get::<_, bool>(0))
-            }).map_err(|_| Outcome::Cancelled)?;
+            let local = ledger
+                .agent_data_store()
+                .with_read(|conn| {
+                    conn.prepare_cached(OF_THIS_STORE)?
+                        .query_row(rusqlite::params![provider, entry.call_key], |row| {
+                            row.get::<_, bool>(0)
+                        })
+                })
+                .map_err(|_| Outcome::Cancelled)?;
             if !local {
                 continue;
             }
@@ -340,3 +349,21 @@ fn settle(ledger: &SharedLedger, provider: &str, taken: Option<&str>) {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_late_result_finds_its_call_without_reading_the_others() {
+    let fixture = crate::runner::stand_in::fixture();
+    let read = |conn: &rusqlite::Connection| {
+        conn.prepare(&format!("EXPLAIN QUERY PLAN {OF_THIS_STORE}"))?
+            .query_map(["provider", "key"], |row| row.get(3))?
+            .collect::<rusqlite::Result<Vec<String>>>()
+    };
+    let plan = fixture.store.with_read(read).unwrap();
+    let searches = plan.iter().filter(|line| line.starts_with("SEARCH"));
+    assert_eq!(searches.count(), 3, "{plan:?}");
+    assert!(
+        !plan.iter().any(|line| line.contains("SCAN harness")),
+        "{plan:?}"
+    );
+}
