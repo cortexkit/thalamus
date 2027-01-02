@@ -368,6 +368,14 @@ fn only_a_journal_that_changed_is_read_again() {
     let (root, dir) = rig();
     let message = |id: &str, parent: Value| json!({"type":"message","id":id,"parentId":parent,"message":{"role":"user","content":"Hello"}});
     let path = journal(&dir, "chat.jsonl", header(ID), &[message("a", Value::Null)]);
+    let written_at = |at: std::time::SystemTime| {
+        let file = File::options().append(true).open(&path).unwrap();
+        file.set_modified(at).unwrap();
+    };
+    let now = std::time::SystemTime::now();
+    written_at(now - std::time::Duration::from_secs(60));
+    // A time that stays "just now" however long the test takes.
+    let just_now = now + std::time::Duration::from_secs(3600);
     let counted = || {
         let hosts = crate::runner_assembly::test_move_hosts();
         let page = serde_json::to_value(list(hosts, root.path(), None, 10)).unwrap();
@@ -382,12 +390,14 @@ fn only_a_journal_that_changed_is_read_again() {
 
     let mut file = File::options().append(true).open(&path).unwrap();
     writeln!(file, "{}", message("b", json!("a"))).unwrap();
+    written_at(just_now);
     assert_eq!(counted(), 2);
 
-    // Written anew with as many bytes: only the time says so.
+    // Written anew within one step of the clock, with as many bytes: nothing says so.
     let text = fs::read_to_string(&path).unwrap();
     let other = text.replace(r#""id":"a""#, r#""id":"c""#);
     assert!(other != text && other.len() == text.len());
     fs::write(&path, other).unwrap();
+    written_at(just_now);
     assert_eq!(counted(), 1);
 }

@@ -1131,7 +1131,7 @@ async fn a_failed_turn_is_reported_for_the_run_whose_newest_prompt_opened_it() {
     let error = json!({"type": "unknown", "message": "failed"});
     host.turns_ended(
         "ses_a",
-        (0..ENDED_TURNS_KEPT + 2)
+        (0..super::ended_turns::ENDED_TURNS_KEPT + 2)
             .map(|n| {
                 (
                     vec![format!("msg_{n}")],
@@ -1142,7 +1142,7 @@ async fn a_failed_turn_is_reported_for_the_run_whose_newest_prompt_opened_it() {
     );
     assert_eq!(
         host.ended_turns.lock().unwrap()["ses_a"].len(),
-        ENDED_TURNS_KEPT
+        super::ended_turns::ENDED_TURNS_KEPT
     );
     assert_eq!(ending("msg_0").await, None);
     assert!(ending("msg_9").await.is_some());

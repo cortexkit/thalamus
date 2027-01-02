@@ -3020,6 +3020,9 @@ impl Runner {
         // started the same run, and this pass's copy must then be discarded, never
         // written a second time.
         let mut host_endings = BTreeMap::new();
+        // The runs whose turn is over and whose last messages are still on their way in. The
+        // look that follows those ends them.
+        let mut unread_endings = BTreeSet::new();
         // The host is looked up only when a run is active, as before this question was
         // asked, so a pass with no active run never needs the session's host.
         let active = runs
@@ -3052,6 +3055,10 @@ impl Runner {
                 continue;
             }
             let asked = self.host_for(&session)?.clone();
+            if state != host::HostState::Ended && asked.turn_end_waits(&host.id, latest_user) {
+                unread_endings.insert(run.run_id.clone());
+                continue;
+            }
             let ending = if asked.turn_endings_local() {
                 asked.local_turn_ending(&session.key, &host.id, &deliveries, latest_user)
             } else {
@@ -3089,7 +3096,8 @@ impl Runner {
             .iter_mut()
             .filter(|r| r.lineage == session.lineage && r.state == "active")
         {
-            if super::answer_check::delivering(run, &sends) {
+            if super::answer_check::delivering(run, &sends) || unread_endings.contains(&run.run_id)
+            {
                 continue;
             }
             let start = starts
