@@ -229,6 +229,56 @@ impl Runner {
         Ok(())
     }
 
+    /// The active runs whose host stored a steer that the runner hasn't read yet. A host is idle
+    /// when its whole turn is over, and the runner may have read only the first part of that turn:
+    /// the reply it knows is then the one before the steer, and the run ends with the next one.
+    /// Once the steer is read, a reply before it ends nothing ([`super::read::outcome`]).
+    async fn unread_steers(
+        &self,
+        session_ref: &str,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+        session: &SessionRecord,
+        host_session: &thalamus_harness::contract::SessionId,
+        sends: &[SendRecord],
+        runs: &[RunRecord],
+    ) -> Result<BTreeSet<String>, Error> {
+        let mut unread = BTreeSet::new();
+        for send in sends.iter().filter(|send| {
+            send.delivery == "steer"
+                && send.delivered.is_none()
+                && send.ordered.is_none()
+                && runs.iter().any(|run| {
+                    run.state == "active"
+                        && run.run_id == send.run_id
+                        && run.send_id != send.send_id
+                        && run.lineage == session.lineage
+                })
+        }) {
+            let receipt = self
+                .receipts
+                .record(&DeliveryId(send.delivery_id.clone()))?;
+            // Without the id of its message, the host can't be asked about it.
+            let Some(ids) = receipt.and_then(|receipt| receipt.host_metadata) else {
+                continue;
+            };
+            if self.message_stored(session_ref, &ids.message_id.0)? {
+                continue;
+            }
+            let host = self.host_for(session)?;
+            let found = self
+                .session_io(
+                    session_ref,
+                    guard,
+                    host.message(&session.key, host_session, &ids.message_id.0),
+                )
+                .await?;
+            if matches!(found, Ok(Some(_))) {
+                unread.insert(send.run_id.clone());
+            }
+        }
+        Ok(unread)
+    }
+
     /// What an unordered steer is refused with while the run it would join is ending.
     pub const RUN_ENDING: &'static str =
         "the run is ending: its host finished the turn and the run's end isn't recorded yet; retry";
@@ -3018,6 +3068,12 @@ impl Runner {
                 host_endings.insert(run.run_id.clone(), ending);
             }
         }
+        let unread_steers = if state == host::HostState::Idle {
+            self.unread_steers(session_ref, guard, &session, &host.id, &sends, &runs)
+                .await?
+        } else {
+            BTreeSet::new()
+        };
         if let Some((index, _)) = &pi_reservation {
             host_endings
                 .entry(sends[*index].run_id.clone())
@@ -3334,6 +3390,9 @@ impl Runner {
                 }
                 ended => ended,
             };
+            let ended = ended.filter(|(ending, _)| {
+                ending != "completed" || !unread_steers.contains(&run.run_id)
+            });
             let host_over = matches!(state, host::HostState::Idle | host::HostState::Ended);
             let ended = ended.or_else(|| run.reminder_retry_end(host_over));
             if let Some(mut ending) = ended {
