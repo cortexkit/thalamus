@@ -133,6 +133,35 @@ pub type PlacementGuard = fn(&Path) -> Result<(), Refusal>;
 /// Checks the restored file's recorded versions before it is copied or migrated.
 pub type VersionGuard = fn(&[(String, u32)]) -> Result<(), Refusal>;
 
+/// A module's optional participation in an undo, under the writer lease. The path is
+/// the data directory. After a crash the module's next start repairs its own state.
+pub type UndoFiles = fn(&Path, UndoPhase<'_>) -> Result<(), Refusal>;
+
+pub enum UndoPhase<'a> {
+    /// Read the leaving store and fill in the selection. Do not change any files.
+    Select(&'a Connection, &'a mut UndoSelection),
+    /// The paths are checked, the undo is confirmed and the plan is durable. The module
+    /// may change its own bookkeeping for these extra paths before any file moves.
+    Prepare(&'a [String]),
+    /// Preparation failed or the command put the renames back. Repair any bookkeeping
+    /// changed by preparation; a repair error does not replace the original error.
+    RolledBack,
+}
+
+#[derive(Debug, Default)]
+pub struct UndoSelection {
+    /// Existing paths relative to the data folder.
+    pub paths: Vec<String>,
+    pub stayed: Vec<Stayed>,
+}
+
+/// Why an item did not go with its store.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Stayed {
+    pub name: String,
+    pub reason: String,
+}
+
 /// Merge from a migrated snapshot of the live store into the staged backup. Both
 /// stores are closed; only the staged files may be changed. Return the bytes copied
 /// in addition to the database snapshots, and update the optional startup marker.
@@ -188,6 +217,7 @@ pub struct Module<'a> {
     pub chats: Option<CountChats>,
     /// Preserve the live chats during whole backup placement, even with `--replace`.
     pub carry: Option<Carry>,
+    pub undo_files: Option<UndoFiles>,
     /// The module's payer store, when it has one: a backup's copy is checked like the store.
     pub payer: Option<Companion<'a>>,
     /// The folders at the top of [`CLOSED_HISTORY`] that belong to the computer they were
@@ -281,6 +311,8 @@ pub struct Placed {
     pub undo: PathBuf,
     /// The names that were moved into the undo folder, `store.db` first.
     pub moved: Vec<String>,
+    /// What could not be moved with the leaving store, with the reason for each item.
+    pub stayed: Vec<Stayed>,
     /// Why the live store could not be read, when it could not. Its files were moved
     /// into the undo folder like any other.
     pub live_unreadable: Option<String>,
@@ -1038,6 +1070,7 @@ fn placed(dir: &Path, undo: PathBuf, plan: placing::Plan, unreadable: Option<Str
         undo,
         closed_history: plan.placed.iter().any(|name| name == CLOSED_HISTORY),
         moved: plan.moved,
+        stayed: plan.stayed,
         live_unreadable: unreadable,
     }
 }
@@ -1055,8 +1088,8 @@ pub enum UndoOutcome {
 /// change places with what is there now, which gets an undo folder of its own. For a module
 /// that isn't well after a restore, so the copies themselves are not judged here.
 ///
-/// The module may have converted the files in `dir` since. Only the payer store is
-/// read, to keep billing rows made since placement.
+/// The module may have converted the files in `dir` since. Read the payer store to keep
+/// later billing rows, and allow the module to identify files that belong with the store.
 pub fn undo(
     module: &Module<'_>,
     dir: &Path,
@@ -1109,16 +1142,42 @@ pub fn undo(
     let kept_for = kept_for_of_undo(module, dir, folder, &earlier)?;
     seen.comes_back = count(&folder.join(STORE_FILE));
     seen.here_now = None;
-    let payer_seq = prepare_undo(module, dir, folder, &earlier, seen, reporter)?;
-    let undo = create_undo_dir(dir)?;
-    let leaving: Vec<&str> = earlier.names.iter().map(String::as_str).collect();
     let name = folder.file_name().expect("checked above").to_string_lossy();
-    let mut plan = placing::Plan::new(dir, &leaving, folder, Some(name.into_owned()));
-    plan.payer_seq = payer_seq;
+    let mut plan = undo_plan(module, dir, folder, &earlier, name.into_owned())?;
+    plan.payer_seq = prepare_undo(module, dir, folder, &earlier, seen, reporter)?;
     plan.kept_for = kept_for;
-    placing::place(dir, &undo, &plan, fault)?;
+    let undo = create_undo_dir(dir)?;
+    placing::place_undo(dir, &undo, &plan, fault, module.undo_files)?;
     placing::clear_pointer(dir);
     Ok(UndoOutcome::Undone(placed(dir, undo, plan, None)))
+}
+
+fn undo_plan(
+    module: &Module<'_>,
+    dir: &Path,
+    folder: &Path,
+    earlier: &placing::Plan,
+    takes_back: String,
+) -> Result<placing::Plan, Refusal> {
+    let leaving: Vec<&str> = earlier.names.iter().map(String::as_str).collect();
+    let mut plan = placing::Plan::new(dir, &leaving, folder, Some(takes_back));
+    let mut selection = UndoSelection::default();
+    if let Some(select) = module
+        .undo_files
+        .filter(|_| placing::present(&dir.join(STORE_FILE)))
+    {
+        // A broken store is itself a reason to undo. Without reliable records, leave its
+        // additional files alone. Read with the WAL so recent writes are not missed.
+        match here_store::open(&dir.join(STORE_FILE)) {
+            Ok(live) => select(dir, UndoPhase::Select(&live.db, &mut selection))?,
+            Err(reason) => selection.stayed.push(Stayed {
+                name: "Additional files".into(),
+                reason: format!("the leaving store could not be read ({reason})"),
+            }),
+        }
+    }
+    plan.add_undo_files(dir, folder, earlier, selection)?;
+    Ok(plan)
 }
 
 fn prepare_undo(
@@ -1209,6 +1268,7 @@ fn undo_external(
         if plan.takes_back.is_some() {
             return Err(Refusal::UndoFolderUnknown(folder.into()));
         }
+        plan.check_paths(dir, folder)?;
         if !plan.complete(folder) {
             // Half exchanged: put back what moved and answer as an undo.
             placing::put_back(dir, folder, &plan)?;
@@ -1222,6 +1282,7 @@ fn undo_external(
                 store: dir.join(STORE_FILE),
                 undo: folder.to_path_buf(),
                 moved: Vec::new(),
+                stayed: Vec::new(),
                 closed_history: false,
                 live_unreadable: None,
             }));
@@ -1234,25 +1295,23 @@ fn undo_external(
         let kept_for = kept_for_of_undo(module, dir, folder, &earlier)?;
         seen.comes_back = count(&folder.join(STORE_FILE));
         seen.here_now = None;
-        let payer_seq = prepare_undo(module, dir, folder, &earlier, seen, reporter)?;
+        let takes_back = std::path::absolute(folder)
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| folder.to_string_lossy().into_owned());
+        let mut plan = undo_plan(module, dir, folder, &earlier, takes_back)?;
+        plan.payer_seq = prepare_undo(module, dir, folder, &earlier, seen, reporter)?;
+        plan.kept_for = kept_for;
         let own = placing::is_caller_undo(folder);
         let undo = if own {
             placing::taken_back(folder)?
         } else {
             create_undo_dir(dir)?
         };
-        let leaving: Vec<&str> = earlier.names.iter().map(String::as_str).collect();
-        let takes_back = std::path::absolute(folder)
-            .map(|path| path.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| folder.to_string_lossy().into_owned());
-        let mut plan = placing::Plan::new(dir, &leaving, folder, Some(takes_back));
-        plan.payer_seq = payer_seq;
-        plan.kept_for = kept_for;
         if own {
             // It lies outside the data folder, where a start wouldn't find a cut-off undo.
             placing::write_pointer(dir, &undo)?;
         }
-        let exchanged = placing::place(dir, &undo, &plan, fault);
+        let exchanged = placing::place_undo(dir, &undo, &plan, fault, module.undo_files);
         match &exchanged {
             Ok(())
             | Err(Refusal::PlaceFailed {

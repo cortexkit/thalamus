@@ -17,6 +17,7 @@ pub mod bring_back;
 pub mod cursor;
 pub mod discard;
 pub mod door;
+pub mod fetched;
 pub(crate) mod files;
 pub mod frame;
 pub mod hash;

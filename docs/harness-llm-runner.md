@@ -779,6 +779,21 @@ the log line `a tool call's wait for its provider ended` with the provider, the 
 milliseconds waited, how it ended, and the code, state, `expected_back` and reason of the
 last refusal.
 
+### Picture types of a tool's result (`image_types`)
+
+A call that a chat's model made names the picture types that this model takes in `image_types`,
+for example `["image/png","image/jpeg","image/webp"]`. The tool's provider can then answer with
+the smallest picture that the model takes. The list comes from the Model Catalog
+(`capability.image_formats`) and is the one of the model of the chat's latest request, so after a
+change of model in a running turn the next call names the new model's types.
+
+The call carries no list when the catalog names none for the model, in a side question, and in
+people's own OpenCode and Pi. It can also lack one after a restart of this module, until the
+chat's next request. The provider then sends PNG or JPEG.
+
+A chat can go on with a model that doesn't take a picture's type. Each request to it carries a
+short text in the picture's place, and the recorded result stays as it is.
+
 ### Waiting for a running tool
 
 When a provider advertises `call-keepalive/v1` and the runner opts in on the route,

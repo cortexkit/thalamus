@@ -1017,6 +1017,11 @@ pub trait RestoreHeads: Send + Sync {
         Ok(())
     }
 
+    /// Record the path observed absent before publishing any restored data there.
+    fn record_fetch(&self, _head: &super::producer::Head) -> Result<(), crate::Error> {
+        Ok(())
+    }
+
     /// The session's harness data are there.
     fn restored(&self, _session_ref: &str) -> Result<(), crate::Error> {
         Ok(())
@@ -1053,6 +1058,19 @@ pub struct RunnerRecords(pub Weak<crate::runner::Runner>);
 
 #[async_trait::async_trait]
 impl RestoreHeads for RunnerRecords {
+    fn record_fetch(&self, head: &super::producer::Head) -> Result<(), crate::Error> {
+        let runner = self
+            .0
+            .upgrade()
+            .ok_or("the runner stopped before the fetch")?;
+        let root = runner.move_root().ok();
+        let at = runner.now();
+        runner
+            .db()
+            .with_conn_fenced(|tx| super::fetched::record(tx, root, head, at))?;
+        Ok(())
+    }
+
     fn held_files(&self, session_ref: &str) -> Result<bool, crate::Error> {
         let Some(runner) = self.0.upgrade() else {
             return Ok(false);
@@ -1499,7 +1517,7 @@ impl Restorer {
         }
         let _move_activity = self.heads.begin_restore(&cursor.session_ref)?;
         if let Source::Journal { file, native, .. } = &head.source {
-            self.write_chat(cursor, file, native).await?;
+            self.write_chat(cursor, file, native, &head).await?;
             tracing::info!(target: "agent_streams", session = %cursor.session_ref, container = %cursor.container, harness = %cursor.harness,
                 "rebuilt a session's harness data from its stream");
             return Ok("rebuilt");
@@ -1523,6 +1541,7 @@ impl Restorer {
                 }
                 self.heads
                     .fit_to_folder(&cursor.session_ref, &mut replay.file);
+                self.heads.record_fetch(&head).map_err(unavailable)?;
                 write_journal(path, |file| std::io::Write::write_all(file, &replay.file))
                     .map_err(|error| refuse("agent_stream_write_failed", error.to_string()))?;
             }
@@ -1636,6 +1655,9 @@ impl Restorer {
                 self.heads
                     .begin_import(&cursor.session_ref)
                     .map_err(unavailable)?;
+                if !present {
+                    self.heads.record_fetch(&head).map_err(unavailable)?;
+                }
                 let imported = host
                     .import(server, body)
                     .await
@@ -1666,6 +1688,7 @@ impl Restorer {
         cursor: &Cursor,
         file: &std::path::Path,
         native: &str,
+        head: &super::producer::Head,
     ) -> Result<(), (String, String)> {
         use super::journal::write;
         use crate::agent_data::receive::spool::{self, Records};
@@ -1695,9 +1718,13 @@ impl Restorer {
             )
         })?;
         let native = native.to_owned();
+        let (heads, head) = (self.heads.clone(), head.clone());
         blocking(move || {
             let records = records.finish().map_err(|error| refuse(error.message))?;
             let mut records = spool::lock(&records);
+            heads
+                .record_fetch(&head)
+                .map_err(|error| ("unavailable".into(), error.to_string()))?;
             write::write(
                 &write::Order {
                     host: host.as_ref(),

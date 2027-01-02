@@ -1,0 +1,102 @@
+[
+ {
+  "name": "a-call-names-no-picture-types",
+  "file": "crates/thalamus-harness-runner/src/native_tools.rs",
+  "from": "if let Some(types) = &identity.image_types {",
+  "to": "if let Some(types) = identity.image_types.as_ref().filter(|types| types.len() > 99) {",
+  "tests": "tests_image_types",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ]
+ },
+ {
+  "name": "a-short-picture-type-goes-out-as-it-is",
+  "file": "crates/thalamus-harness-runner/src/runner/media_limits.rs",
+  "from": ".map(|name| format!(\"image/{}\", image_format(name)))",
+  "to": ".map(|name| name.to_string())",
+  "tests": "tests_image_types",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ]
+ },
+ {
+  "name": "the-picture-types-of-another-model-go-out",
+  "file": "crates/thalamus-harness-runner/src/runner/effort_catalog.rs",
+  "from": "            .then(|| session.serving_facts_for(provider, model))",
+  "to": "            .then(|| session.serving_facts.as_deref().filter(|_| !provider.is_empty() || !model.is_empty()))",
+  "tests": "tests_image_types",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ]
+ },
+ {
+  "name": "an-undone-restore-takes-a-chat-somebody-wrote-in",
+  "file": "crates/thalamus-harness-runner/src/agent_streams/fetched.rs",
+  "from": "super::bring_back::written_since(conn, session, at).map_err(|why| why.to_string())?",
+  "to": "super::bring_back::written_since(conn, session, at).map_err(|why| why.to_string())? && at == i64::MAX",
+  "tests": "fetched_chat_written_in",
+  "pkgs": [
+   "thalamus-harness-module"
+  ]
+ },
+ {
+  "name": "a-fetch-claims-a-folder-that-was-there",
+  "file": "crates/thalamus-harness-runner/src/agent_streams/fetched.rs",
+  "from": "        if metadata(root, &folder).ok()?.is_none() {",
+  "to": "        if metadata(root, &folder).ok().is_some() {",
+  "tests": "provenance_does_not_claim",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ]
+ },
+ {
+  "name": "a-start-forgets-the-billing-of-folders-that-are-there",
+  "file": "crates/thalamus-harness-module/src/restore_install/fetched.rs",
+  "from": "note.paths.contains(path) && folder_present(root, path) == Some(false)",
+  "to": "note.paths.contains(path) && folder_present(root, path).is_some()",
+  "tests": "billing_cleanup_leaves_existing_folders",
+  "pkgs": [
+   "thalamus-harness-module"
+  ]
+ },
+ {
+  "name": "an-undone-restore-forgets-where-billing-stood",
+  "file": "crates/thalamus-harness-module/src/restore_install/fetched.rs",
+  "from": "note.kept.insert(path, entry.clone());",
+  "to": "note.kept.insert(path, Value::Null);",
+  "tests": "fetched_chats_go_with_undo",
+  "pkgs": [
+   "thalamus-harness-module"
+  ]
+ },
+ {
+  "name": "a-restored-store-brings-its-own-claims",
+  "file": "crates/thalamus-harness-module/src/restore_install/fetched.rs",
+  "from": "\"DELETE FROM harness_runner_fetched\"",
+  "to": "\"DELETE FROM harness_runner_fetched WHERE 1=0\"",
+  "tests": "fetched",
+  "pkgs": [
+   "thalamus-harness-module"
+  ]
+ },
+ {
+  "name": "an-undo-follows-a-link-out-of-the-folder",
+  "file": "crates/thalamus-high-water/src/restore_install/placing/extra.rs",
+  "from": "Ok(meta) if !meta.is_symlink() && (!needs_dir || meta.is_dir()) => (),",
+  "to": "Ok(meta) if meta.is_symlink() || !needs_dir || meta.is_dir() => (),",
+  "tests": "extra_path_refuses_link",
+  "pkgs": [
+   "thalamus-high-water"
+  ]
+ },
+ {
+  "name": "an-undo-goes-on-over-a-chat-that-is-there",
+  "file": "crates/thalamus-high-water/src/restore_install/placing/extra.rs",
+  "from": "if check_under(dir, name)? && !selection.paths.contains(name) {",
+  "to": "if check_under(dir, name)? && selection.paths.len() > 99 {",
+  "tests": "restore_install",
+  "pkgs": [
+   "thalamus-high-water"
+  ]
+ }
+]
