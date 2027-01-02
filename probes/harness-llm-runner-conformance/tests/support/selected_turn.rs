@@ -196,11 +196,11 @@ async fn refuse_old(
     })).await?;
     let reply = wait_status(route, id).await?;
     if reply["state"] != "not_delivered"
-        || reply["reason"] != "routing_refused"
+        || reply["reason"] != "start_refused"
         || !reply["delivered"].is_null()
     {
         return Err(error(format!(
-            "old send: expected not_delivered/routing_refused without delivery, got {reply}"
+            "old send: expected not_delivered/start_refused without delivery, got {reply}"
         )));
     }
     Ok(())

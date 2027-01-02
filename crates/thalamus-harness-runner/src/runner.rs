@@ -4748,7 +4748,8 @@ impl Runner {
                         // sees only the reply.
                         tracing::warn!(target: "runner", session = ?binding.session_ref().ok(),
                         caller = ?binding.principal, code = %refusal.code, detail = ?refusal.detail,
-                        generation = ?params.get("generation"), "a plan change was refused");
+                        generation = ?params.get("generation"),
+                        refetch = ?params.get("refetch"), "a plan change was refused");
                     })?,
             )
                 })
