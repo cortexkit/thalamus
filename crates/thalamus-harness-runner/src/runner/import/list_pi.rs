@@ -10,7 +10,7 @@ use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 // Pi 1.8.0 through 1.12.0 write these entry types under the version 3 header.
 // The header doesn't name the Pi release; don't infer a writer from its version.
@@ -84,6 +84,11 @@ fn finish(candidates: &mut [Candidate]) {
         }
     });
 }
+
+/// How long ago a journal must have been written for what was found in it to be kept. File times
+/// go in steps, of up to 16 ms on Windows and two seconds on some external disks, so a journal
+/// that is written twice within one step has the same time both times.
+const SETTLED_AFTER: Duration = Duration::from_secs(3);
 
 /// What was found in a journal that had this size and was last written at this time.
 struct Known {
@@ -305,7 +310,11 @@ impl Candidate {
             Some(&self.row.title),
         );
         let unreadable = Some(Unsupported::whole_session(Code::Unreadable));
-        if let Some((size, modified)) = stamp.filter(|_| journal.unsupported != unreadable) {
+        let settled = |(_, modified): &(u64, SystemTime)| {
+            modified.elapsed().is_ok_and(|since| since > SETTLED_AFTER)
+        };
+        let stamp = stamp.filter(|_| journal.unsupported != unreadable);
+        if let Some((size, modified)) = stamp.filter(settled) {
             let found = Known {
                 size,
                 modified,

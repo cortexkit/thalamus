@@ -1,0 +1,52 @@
+[
+ {
+  "name": "a-run-ends-before-its-last-messages-are-in",
+  "file": "crates/thalamus-harness-runner/src/runner/events.rs",
+  "from": "state != host::HostState::Ended && asked.turn_end_waits(&host.id, latest_user)",
+  "to": "state == host::HostState::Ended && asked.turn_end_waits(&host.id, latest_user)",
+  "tests": "leaves_the_run_open",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ]
+ },
+ {
+  "name": "a-turns-end-never-says-that-it-waits",
+  "file": "crates/thalamus-harness-module/src/opencode2/ended_turns.rs",
+  "from": "                    ended,\n                    stored: false,",
+  "to": "                    ended,\n                    stored: true,",
+  "tests": "turn_end_tests",
+  "pkgs": [
+   "thalamus-harness-module"
+  ]
+ },
+ {
+  "name": "a-turns-end-waits-for-ever",
+  "file": "crates/thalamus-harness-module/src/opencode2/ended_turns.rs",
+  "from": "turns.iter_mut().for_each(|turn| turn.stored = true);",
+  "to": "turns.iter_mut().for_each(|turn| turn.stored = false);",
+  "tests": "turn_end_tests",
+  "pkgs": [
+   "thalamus-harness-module"
+  ]
+ },
+ {
+  "name": "a-journal-written-just-now-is-kept",
+  "file": "crates/thalamus-harness-runner/src/runner/import/list_pi.rs",
+  "from": "is_ok_and(|since| since > SETTLED_AFTER)",
+  "to": "is_ok_and(|since| since > SETTLED_AFTER) || modified.elapsed().is_err()",
+  "tests": "only_a_journal_that_changed",
+  "pkgs": [
+   "thalamus-harness-module"
+  ]
+ },
+ {
+  "name": "no-journal-is-kept",
+  "file": "crates/thalamus-harness-runner/src/runner/import/list_pi.rs",
+  "from": "is_ok_and(|since| since > SETTLED_AFTER)",
+  "to": "is_ok_and(|since| since > SETTLED_AFTER * 1_000)",
+  "tests": "only_a_journal_that_changed",
+  "pkgs": [
+   "thalamus-harness-module"
+  ]
+ }
+]
